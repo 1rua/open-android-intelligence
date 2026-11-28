@@ -38,6 +38,10 @@ class SharedPreferencesPairingGrantStore(
             decoded to CapabilityPolicy(json.getBoolean("enabled"), CapabilityAuthorizationMode.valueOf(json.getString("mode")),
                 allowedSources, json.getBoolean("includeContent"), scopeMode, keywords)
         }.toMap()
+        val decisions = preferences.getString("$GLOBAL.decision_revisions", null)?.let { text ->
+            val values = org.json.JSONObject(text)
+            values.keys().asSequence().associateWith(values::getLong)
+        }.orEmpty()
         PairingGrantState(
             pairingId = binding.pairingId,
             revision = preferences.getLong("$GLOBAL.revision", 0),
@@ -45,6 +49,7 @@ class SharedPreferencesPairingGrantStore(
             capabilityPolicies = policies,
             granted = preferences.getStringSet("$GLOBAL.local_primitives", emptySet()).orEmpty().toSet(),
             localError = preferences.getString("$GLOBAL.error", null),
+            decisionRevisions = decisions,
         ).withStablePluginCapabilityDenials()
     }
 
@@ -54,6 +59,7 @@ class SharedPreferencesPairingGrantStore(
         val saved = state.withStablePluginCapabilityDenials()
         val edit = preferences.edit()
             .putLong("$GLOBAL.revision", saved.revision)
+            .putString("$GLOBAL.decision_revisions", org.json.JSONObject(saved.decisionRevisions).toString())
             .putStringSet("$GLOBAL.disabled", saved.explicitDisabled.toSet())
             .putStringSet("$GLOBAL.local_primitives", saved.granted.toSet())
             // 圈选能力已移除；键位保留为恒定 false，避免旧状态被判为不完整（LOCAL_AUTHORIZATION_STATE_INCOMPLETE）。

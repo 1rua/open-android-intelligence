@@ -18,7 +18,7 @@ import com.openandroidintelligence.gateway.schema.JsonValue
 internal object TestAlpPackages {
 
     /** The shipped notifications manifest/schema and compiled Rust payload, signed with an isolated test author. */
-    fun compiledNotificationsPackage(pluginId: String = "org.openandroidintelligence.notifications"): ByteArray {
+    fun compiledNotificationsPackage(pluginId: String = "org.openandroidintelligence.notifications", background: Boolean = false): ByteArray {
         val root = generateSequence(File(System.getProperty("user.dir")).absoluteFile) { it.parentFile }
             .first { File(it,"plugins/notifications/manifest.json").isFile }
         val author = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
@@ -29,6 +29,14 @@ internal object TestAlpPackages {
                 "author" -> Json.of(mapOf("algorithm" to "Ed25519","publicKey" to publicKey))
                 "plugin" -> (value as JsonValue.JObject).copy(fields = value.fields.map { (key, item) ->
                     key to if (key == "id") Json.of(pluginId) else item
+                })
+                "capabilities" -> if (!background) value else (value as JsonValue.JObject).copy(fields = value.fields.map { (key, item) ->
+                    key to if (key == "kernelPrimitives") JsonValue.JArray((item as JsonValue.JArray).items + Json.of(mapOf(
+                        "id" to "kernel.background.run", "version" to "1.0.0", "purpose" to "定时读取测试",
+                    ))) else item
+                })
+                "security" -> if (!background) value else (value as JsonValue.JObject).copy(fields = value.fields.map { (key, item) ->
+                    key to if (key == "background") Json.of(mapOf("requested" to true, "minimumIntervalSeconds" to 60)) else item
                 })
                 else -> value
             }

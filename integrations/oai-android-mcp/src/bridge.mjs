@@ -19,6 +19,26 @@ const scopedFileChunk = scopedFileIdentity.extend({
   data: z.instanceof(Uint8Array),
   eof: z.boolean(),
 });
+const completedReceipt = z.object({
+  request_id: requestId,
+  taskSessionId: id,
+  state: z.literal('completed'),
+  execution: z.object({ status: z.literal('succeeded') }).strict(),
+  error: z.null().optional(),
+}).strict();
+const receiptWithoutOldContent = z.discriminatedUnion('resultAvailable', [
+  completedReceipt.extend({ resultAvailable: z.literal(false) }),
+  completedReceipt.extend({
+    resultAvailable: z.literal(true),
+    result: z.object({ performed: z.boolean() }).strict(),
+    ui: z.object({
+      snapshotId: z.null(), nodes: z.tuple([]).optional(), packageName: z.null().optional(), foregroundPackage: z.null().optional(),
+      observationError: z.literal('LOCAL_AUTHORIZATION_CHANGED'),
+      settled: z.boolean().optional(), reason: z.enum(['quiet', 'timeout']).optional(),
+    }).strict(),
+    artifacts: z.tuple([]),
+  }),
+]);
 const inputs = {
   status: z.object({}).strict(),
   list_devices: z.object({}).strict(),
@@ -245,12 +265,16 @@ export class PhoneMcpBridge {
     entry.pending = this.#readResult(fixed, entry.taskSessionId, request_id, signal, fence);
     try { return await entry.pending; } finally { entry.pending = undefined; }
   }
-  async #send(fixed, taskSessionId, request, signal, fence) {
+  async #send(fixed, taskSessionId, request, signal, fence, resolveArtifact = true) {
     const receipt = await this.#tool('remote_send_message', { ...fixed, sessionId: taskSessionId,
       operationId: request.request_id, message: JSON.stringify(request) }, signal, fence);
     if (receipt.status !== 'accepted') return { ...fixed, taskSessionId, request_id: request.request_id, state: 'outcome_unknown', receipt };
-    await this.#tool('remote_wait_sessions', { targets: [{ ...fixed, sessionId: taskSessionId }], timeoutMs: 30000 }, signal, fence);
-    return this.#readResult(fixed, taskSessionId, request.request_id, signal, fence);
+    // 手机在同步受理状态查询时写出回执，可以直接读，不等待同一总线的其他请求。
+    const statusQuery = request.op === 'request.status';
+    if (!statusQuery) {
+      await this.#tool('remote_wait_sessions', { targets: [{ ...fixed, sessionId: taskSessionId }], timeoutMs: 30000 }, signal, fence);
+    }
+    return this.#readResult(fixed, taskSessionId, request.request_id, signal, fence, { allowStatusLookup: !statusQuery, resolveArtifact });
   }
   async #readResultArtifactBytes(fixed, taskSessionId, path, expectedBytes, expectedVersion, signal, fence) {
     const runtime = await this.#current(signal, fence);
@@ -320,6 +344,7 @@ export class PhoneMcpBridge {
       if (signal.aborted) throw error;
       if (error instanceof Error && PASSTHROUGH_BRIDGE_ERRORS.has(error.message)) throw error;
       await this.#current(signal, fence);
+      if (error instanceof Error && (error.code ?? error.message) === 'CONTROL_ARTIFACT_UNAVAILABLE') return null;
       throw Object.assign(new Error('BRIDGE_ARTIFACT_INTEGRITY_FAILED'), { taskSessionId, state: 'outcome_unknown' });
     }
   }
@@ -336,6 +361,19 @@ export class PhoneMcpBridge {
       throw Object.assign(new Error('BRIDGE_ARTIFACT_INTEGRITY_FAILED'), { taskSessionId, state: 'outcome_unknown' });
     }
     const rawBytes = await this.#readResultArtifactBytes(fixed, taskSessionId, path, expectedBytes, expectedVersion, signal, fence);
+    if (rawBytes === null) {
+      // 文件不可用本身不证明撤权或成功。只回读同一请求一次，不再读取任何文件引用。
+      if (summary.state === 'completed' && summary.execution?.status === 'succeeded') {
+        signal.throwIfAborted();
+        const refreshed = await this.#readResult(fixed, taskSessionId, request_id, signal, fence, { resolveArtifact: false });
+        signal.throwIfAborted();
+        const checked = receiptWithoutOldContent.safeParse(refreshed);
+        if (checked.success && checked.data.request_id === request_id && checked.data.taskSessionId === taskSessionId) {
+          return { ...fixed, ...checked.data };
+        }
+      }
+      throw Object.assign(new Error('BRIDGE_ARTIFACT_INTEGRITY_FAILED'), { taskSessionId, state: 'outcome_unknown' });
+    }
     if (rawBytes.length !== expectedBytes) {
       throw Object.assign(new Error('BRIDGE_ARTIFACT_INTEGRITY_FAILED'), { taskSessionId, state: 'outcome_unknown' });
     }
@@ -353,10 +391,11 @@ export class PhoneMcpBridge {
     }
     return { ...fixed, taskSessionId, ...full, resultArtifact: ref };
   }
-  async #readResult(fixed, taskSessionId, request_id, signal, fence) {
+  async #readResult(fixed, taskSessionId, request_id, signal, fence, { allowStatusLookup = true, resolveArtifact = true } = {}) {
     let cursor;
     let history;
     let initialStatus;
+    let localApprovalPending;
     let sawTruncated = false;
     let sessionMissing = false;
     do {
@@ -376,29 +415,42 @@ export class PhoneMcpBridge {
       for (const record of [...(history.records ?? [])].reverse()) {
         if (record.truncated) { sawTruncated = true; continue; }
         let event; try { event = JSON.parse(record.json).event; } catch { continue; }
+        const data = event?.data;
+        // 历史从新到旧读取，只用同一请求的最后一条确认或轮次事件。
+        if (localApprovalPending === undefined && data?.request_id === request_id) {
+          if (event.type === 'turn/start' || event.type === 'turn/end') localApprovalPending = false;
+          if (data.localOnly === true && data.id === `local-${request_id}`
+            && (event.type === 'approval/asked' || event.type === 'approval/decided')) {
+            localApprovalPending = event.type === 'approval/asked';
+            if (allowStatusLookup && !cursor && !sawTruncated && history.status === 'needs_user_input' && localApprovalPending) {
+              return { ...fixed, taskSessionId, request_id, state: 'awaiting_confirmation', resultAvailable: false };
+            }
+          }
+        }
         if (event?.type !== 'assistant/message') continue;
-        const content = event.data?.message?.content;
+        const content = data?.message?.content;
         const text = content?.find(block => block.type === 'text')?.text;
         let result; try { result = JSON.parse(text); } catch { continue; }
         if (result?.request_id !== request_id) continue;
         if (result.taskSessionId !== undefined && result.taskSessionId !== taskSessionId) {
           throw Object.assign(new Error('BRIDGE_RECEIPT_IDENTITY_MISMATCH'), { taskSessionId, state: 'outcome_unknown' });
         }
-        return this.#resolveResultArtifact(fixed, taskSessionId, request_id, result, signal, fence);
+        return resolveArtifact ? this.#resolveResultArtifact(fixed, taskSessionId, request_id, result, signal, fence) : result;
       }
       cursor = history.nextCursor;
     } while (cursor);
     if (!sessionMissing) {
       const status = initialStatus ?? history.status;
       const settled = status === 'idle' || status === 'failed';
-      // 控制总线自身不再递归查询状态；未见截断且会话未进入终态（running/needs_user_input 等）时只返回原状态，不回退 request.status。
-      if (taskSessionId === 'control-bus' || (!sawTruncated && !settled)) {
-        return { ...fixed, taskSessionId, request_id, state: status === 'needs_user_input' ? 'awaiting_confirmation' : 'accepted', resultAvailable: false };
+      // 只有首页的快照同时提供会话状态和事件。旧页的确认记录须回查该请求的当前账本。
+      const needsRecoveryLookup = taskSessionId !== 'control-bus' && (sawTruncated || settled);
+      if (!allowStatusLookup || (!needsRecoveryLookup && localApprovalPending !== true)) {
+        return { ...fixed, taskSessionId, request_id, state: 'accepted', resultAvailable: false };
       }
     }
     const fallbackId = `receipt-${randomUUID()}`;
     const receipt = await this.#send(fixed, 'control-bus', { request_id: fallbackId, op: 'request.status',
-      args: { targetRequestId: request_id, targetTaskSessionId: taskSessionId } }, signal, fence);
+      args: { targetRequestId: request_id, targetTaskSessionId: taskSessionId } }, signal, fence, resolveArtifact);
     // 外层回执属于这次查询。查询没有完成时，原请求状态仍无依据。
     if (receipt.state !== 'completed') {
       return { ...fixed, taskSessionId, request_id, resultAvailable: false, query: {
@@ -412,6 +464,7 @@ export class PhoneMcpBridge {
     if (!nested || nested.request_id !== request_id || nested.taskSessionId !== taskSessionId) {
       throw Object.assign(new Error('BRIDGE_RECEIPT_IDENTITY_MISMATCH'), { taskSessionId, state: 'outcome_unknown' });
     }
+    if (!resolveArtifact) return nested;
     if (nested.resultArtifact) {
       return this.#resolveResultArtifact(fixed, taskSessionId, request_id, nested, signal, fence);
     }

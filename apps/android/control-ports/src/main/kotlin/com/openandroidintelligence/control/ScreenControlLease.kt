@@ -1,5 +1,6 @@
 package com.openandroidintelligence.control
 
+import com.openandroidintelligence.control.remote.ControlRequestException
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.TimeMark
@@ -16,20 +17,58 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
+/** 持久派发标记已写入，首个系统调用前已明确拒绝。 */
+class ScreenEffectNotStartedException(val code: String) : RuntimeException(code)
+
+/** 仅保存本进程确认的完整动作事实。系统回调可直接写入，不获取总线锁或访问账本。 */
+class ScreenEffectConfirmation {
+    @Volatile var isConfirmed = false
+        private set
+
+    internal fun confirm() { isConfirmed = true }
+}
+
 /** In-process control ownership. A caller cannot acquire this through remote parameters. */
 class ScreenControlLease internal constructor(
     val requestId: String,
     private val check: () -> Unit,
     private val renew: () -> Long,
+    private val recordDispatch: (() -> Unit)?,
+    private val effectConfirmation: ScreenEffectConfirmation?,
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<ScreenControlLease>
-    @Volatile internal var dispatchStarted = false
+    @Volatile internal var systemEffectMayHaveStarted = false
         private set
+    internal val systemEffectConfirmed get() = effectConfirmation?.isConfirmed == true
 
-    /** Called only by the native backend at its last guard before a system effect. */
-    fun beforeSystemEffect() {
+    /** 复核目标和租约后，执行系统入口的最后一次检查，再标记系统可能已执行。 */
+    fun beforeSystemEffect(revalidateTarget: () -> Unit = {}, finalSystemCheck: () -> Unit = {}) {
         ensureCurrent()
-        dispatchStarted = true
+        recordDispatch?.invoke()
+        try {
+            if (recordDispatch != null) {
+                revalidateTarget()
+                ensureCurrent()
+            }
+            finalSystemCheck()
+        } catch (failure: Exception) {
+            // 只有持久写入后的首次检查能证明请求还未进入任何系统调用。
+            if (recordDispatch == null || systemEffectMayHaveStarted) throw failure
+            val code = when (failure) {
+                is ControlRequestException -> failure.code
+                is ScreenAuthorizationException -> failure.code
+                is ScreenOperationException -> failure.code
+                else -> throw failure
+            }
+            throw ScreenEffectNotStartedException(code)
+        }
+        systemEffectMayHaveStarted = true
+    }
+
+    /** 系统确认完整动作时立即记录事实。 */
+    fun confirmSystemEffect() {
+        check(systemEffectMayHaveStarted)
+        effectConfirmation?.confirm()
     }
 
     /** Rechecks ownership, expiry and local authorization immediately before a system effect. */
@@ -89,6 +128,8 @@ class ScreenControlLeaseManager(
         requestId: String,
         expiresAtEpochMs: Long,
         revalidate: () -> Unit,
+        recordDispatch: (() -> Unit)? = null,
+        effectConfirmation: ScreenEffectConfirmation? = null,
         action: suspend (ScreenControlLease) -> T,
     ): T {
         require(requestId.isNotBlank())
@@ -134,7 +175,7 @@ class ScreenControlLeaseManager(
                         entry.renewedAtEpochMs = clock()
                         active = entry
                     }
-                    val lease = ScreenControlLease(requestId, { ensureCurrent(entry) }, { heartbeat(entry) })
+                    val lease = ScreenControlLease(requestId, { ensureCurrent(entry) }, { heartbeat(entry) }, recordDispatch, effectConfirmation)
                     heldLease = lease
                     expiryJob = launch {
                         while (true) {
@@ -148,7 +189,7 @@ class ScreenControlLeaseManager(
                     }
                     withContext(lease) {
                         lease.ensureCurrent()
-                        action(lease).also { lease.ensureCurrent() }
+                        action(lease).also { if (!lease.systemEffectConfirmed) lease.ensureCurrent() }
                     }
                 } finally {
                     expiryJob?.cancel()
@@ -160,10 +201,10 @@ class ScreenControlLeaseManager(
                 }
             }
         } catch (cancelled: LeaseCancelled) {
-            if (heldLease?.dispatchStarted == true) throw ScreenOperationException("SCREEN_ACTION_OUTCOME_UNKNOWN")
+            if (heldLease?.systemEffectMayHaveStarted == true) throw ScreenOperationException("SCREEN_ACTION_OUTCOME_UNKNOWN")
             throwFailure(cancelled.code)
         } catch (failure: Exception) {
-            if (heldLease?.dispatchStarted == true &&
+            if (heldLease?.systemEffectMayHaveStarted == true &&
                 (failure is ScreenAuthorizationException ||
                     failure is ScreenOperationException && failure.code in setOf(
                         "SCREEN_REQUEST_EXPIRED", "SCREEN_CONTROL_LEASE_EXPIRED", "SCREEN_CONTROL_LEASE_INACTIVE", "SCREEN_CONTROL_CANCELLED"))) {

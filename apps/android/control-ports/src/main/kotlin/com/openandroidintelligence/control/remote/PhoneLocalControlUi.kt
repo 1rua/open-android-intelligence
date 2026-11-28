@@ -14,6 +14,7 @@ data class LocalUiCaptureProtection(
 
 /** 仅手机本机服务实现；远端协议没有批准、隐藏或停止胶囊的调用入口。 */
 interface PhoneLocalControlUi {
+    /** 返回值只表达本机用户的明确决定；无法完成确认时抛出异常。 */
     suspend fun confirm(requestId: String, capability: String, localParameters: String? = null): Boolean
     suspend fun executing(requestId: String)
     suspend fun finish(requestId: String)

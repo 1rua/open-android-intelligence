@@ -15,8 +15,26 @@ import java.time.Instant
 import java.util.UUID
 import kotlinx.coroutines.*
 
+internal data class StoredJobReadScope(val decisionRevision: Long, val notificationRevision: ULong?) {
+    fun encode(): JsonValue = Json.of(mapOf("decisionRevision" to decisionRevision, "notificationRevision" to notificationRevision?.toString()))
+
+    companion object {
+        fun decode(value: JsonValue): StoredJobReadScope? {
+            val record = JsonFields.obj(value) ?: return null
+            val decision = JsonFields.long(record, "decisionRevision")?.takeIf { it >= 0 } ?: return null
+            val notification = when (val revision = JsonFields.field(record, "notificationRevision")) {
+                JsonValue.JNull -> null
+                is JsonValue.JString -> revision.value.toULongOrNull() ?: return null
+                else -> return null
+            }
+            return StoredJobReadScope(decision, notification)
+        }
+    }
+}
+
 /** 参数只进入本机加密存储；系统调度只保存不可读正文的 jobId。 */
 object PluginJobScheduler {
+    internal data class CompletedRead(val body: JsonValue, val scope: StoredJobReadScope)
     private const val RETENTION_MILLIS = 900_000L
     private val pendingStates = setOf("scheduled", "authorization_unavailable")
     private fun documents(context: Context) = EncryptedDocuments(context,"plugin-jobs-v1")
@@ -64,14 +82,29 @@ object PluginJobScheduler {
     @Synchronized
     fun read(context: Context,call: KernelCallContext,args: JsonValue.JObject): Map<String,Any?> {
         maintain(context)
-        val jobId = JsonFields.string(args,"jobId") ?: error("SCHEMA_INVALID")
-        val doc = load(documents(context), jobId) ?: error("JOB_NOT_FOUND")
         val app = context.applicationContext as OpenAndroidIntelligenceApplication
-        val current = app.pluginHost.remoteBackgroundSubject(call)
+        return readStoredJob(app.pluginHost, documents(context), call, args)
+    }
+
+    internal fun readStoredJob(host: ProductionPluginHost, docs: EncryptedDocuments, call: KernelCallContext,
+        args: JsonValue.JObject): Map<String, Any?> {
+        val jobId = JsonFields.string(args,"jobId") ?: error("SCHEMA_INVALID")
+        val doc = load(docs, jobId) ?: error("JOB_NOT_FOUND")
+        val current = host.remoteBackgroundSubject(call)
         val stored = RemoteBackgroundSubject.decode(JsonFields.field(doc,"remoteSubject"))
         check(JsonFields.string(doc,"pluginId") == call.identity.pluginId && JsonFields.string(doc,"author") == call.identity.authorKeyFingerprint &&
             stored.principal == current.principal && stored.accountEpoch == current.accountEpoch) { "JOB_SCOPE_MISMATCH" }
-        return mapOf("jobId" to jobId,"state" to JsonFields.string(doc,"state"),"result" to JsonFields.field(doc,"result"))
+        val state = JsonFields.string(doc, "state")
+        val result = JsonFields.field(doc, "result")
+        val metadata = mapOf("jobId" to jobId, "state" to state)
+        if (state == "succeeded" && result != null) {
+            val target = storedTarget(host, doc)
+            val readScope = JsonFields.field(doc, "resultScope")?.let { StoredJobReadScope.decode(it) ?: return metadata }
+            // 任务状态批准只覆盖元数据，已保存的正文仍受原查询和系统权限约束。
+            if (stored.localGrantRevision != JsonFields.long(doc, "grantRevision") || target == null ||
+                !host.permitsStoredJobResult(call, target, stored, readScope)) return metadata
+        }
+        return metadata + ("result" to result)
     }
 
     @Synchronized
@@ -125,19 +158,15 @@ object PluginJobScheduler {
             if (admission is RemoteBackgroundAdmission.Waiting) {
                 retry = true
                 save(docs,jobId,doc,"authorization_unavailable",Json.of(mapOf("code" to admission.code)))
-            } else save(docs,jobId,doc,state,result)
+            } else save(docs,jobId,doc,state,result?.body,result?.scope)
         }
         return retry
     }
 
     internal fun executeStoredInvocation(host: ProductionPluginHost,doc: JsonValue.JObject,jobId: String,
-        binding: RemoteBackgroundBinding, nowMillis: Long = System.currentTimeMillis(), checkpoint: (String,JsonValue?) -> Unit) {
+        binding: RemoteBackgroundBinding, nowMillis: Long = System.currentTimeMillis(), checkpoint: (String, CompletedRead?) -> Unit) {
         if (invocationExpired(doc,nowMillis)) { checkpoint("expired",null); return }
-        val identity = PluginIdentity(JsonFields.string(doc,"pluginId")!!,JsonFields.string(doc,"author")!!,JsonFields.string(doc,"version")!!)
-        val target = host.entries(identity.pluginId).firstOrNull {
-            it.identity == identity && it.id == JsonFields.string(doc,"capabilityId") &&
-                it.version == JsonFields.string(doc,"capabilityVersion") && Json.sha256(it.schema) == JsonFields.string(doc,"schemaSha256")
-        }
+        val target = storedTarget(host, doc)
         if (target == null) { checkpoint("target_unavailable",null); return }
         if (binding.principal.accountId != JsonFields.string(doc,"accountId") ||
             !host.backgroundInvocationAllowed(target,JsonFields.field(doc,"query")!!,binding)) {
@@ -146,12 +175,26 @@ object PluginJobScheduler {
         // 原子加密检查点先于真实插件调用；系统重入或进程崩溃都不得重放。
         checkpoint("executing",null)
         try {
+            val initialScope = host.storedJobReadScope(target)
             val output = host.invokeBackground(target,JsonFields.field(doc,"query")!!,jobId,binding)
             if (!binding.isCurrent()) checkpoint("outcome_unknown",null)
-            else checkpoint("succeeded",Json.parse(output.decodeToString()))
+            else {
+                val result = initialScope?.takeIf { it == host.storedJobReadScope(target) }
+                    ?.let { CompletedRead(Json.parse(output.decodeToString()), it) }
+                checkpoint("succeeded", result)
+            }
         } catch (cancelled: CancellationException) { checkpoint("outcome_unknown",null); throw cancelled }
         catch (_: InterruptedException) { checkpoint("outcome_unknown",null); Thread.currentThread().interrupt() }
         catch (_: Exception) { checkpoint("outcome_unknown",null) }
+    }
+
+    private fun storedTarget(host: ProductionPluginHost, doc: JsonValue.JObject): VerifiedCapability? {
+        val identity = PluginIdentity(JsonFields.string(doc, "pluginId") ?: return null,
+            JsonFields.string(doc, "author") ?: return null, JsonFields.string(doc, "version") ?: return null)
+        return host.entries(identity.pluginId).firstOrNull {
+            it.identity == identity && it.id == JsonFields.string(doc, "capabilityId") &&
+                it.version == JsonFields.string(doc, "capabilityVersion") && Json.sha256(it.schema) == JsonFields.string(doc, "schemaSha256")
+        }
     }
 
     private fun requireReady(admission: RemoteBackgroundAdmission) {
@@ -164,13 +207,16 @@ object PluginJobScheduler {
     private fun invocationExpired(doc: JsonValue.JObject,nowMillis: Long): Boolean = (JsonFields.long(doc,"expiresAt") ?: 0L) <= nowMillis
     private fun load(docs: EncryptedDocuments,id: String): JsonValue.JObject? =
         docs.read(id)?.let { JsonFields.obj(Json.parse(it.decodeToString())) ?: error("JOB_INVALID") }
-    private fun save(docs: EncryptedDocuments,id: String,doc: JsonValue.JObject,state: String,result: JsonValue? = null) {
+    private fun save(docs: EncryptedDocuments,id: String,doc: JsonValue.JObject,state: String,result: JsonValue? = null,
+        resultScope: StoredJobReadScope? = null) {
         val fields = doc.fields.toMap().toMutableMap(); fields["state"] = JsonValue.JString(state)
         fields.remove("result")
+        fields.remove("resultScope")
         if (state !in pendingStates && state != "executing") {
             fields["expiresAt"] = Json.of(System.currentTimeMillis()+RETENTION_MILLIS); fields.remove("query")
         }
         if (result != null) fields["result"] = result
+        if (resultScope != null) fields["resultScope"] = resultScope.encode()
         docs.write(id,Json.canonical(JsonValue.JObject(fields.toList())).toByteArray())
     }
     @Synchronized

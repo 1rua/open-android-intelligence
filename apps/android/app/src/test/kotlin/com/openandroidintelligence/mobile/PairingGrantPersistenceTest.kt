@@ -18,6 +18,22 @@ class PairingGrantPersistenceTest {
     private fun context() = ApplicationProvider.getApplicationContext<Application>()
     private fun preferences() = context().getSharedPreferences("open_android_intelligence_pairing_grants", Application.MODE_PRIVATE)
 
+    @Test fun 已保存的授权版本仅随对应决定变化() {
+        fun restore() = PairingGrantStateHolder(SharedPreferencesPairingGrantStore.from(context()), AndroidAuditStore()).apply { bind(binding) }
+        val grants = restore()
+        val reading = CapabilityPolicy(mode = CapabilityAuthorizationMode.READ_ONLY)
+        val original = grants.updateCapabilityPolicy("job-query", reading).decisionRevision(listOf("job-query"))
+        assertTrue(original > 0L)
+
+        grants.updateCapabilityPolicy("job-cancel", CapabilityPolicy(enabled = false))
+        val reopened = restore()
+        assertEquals(original, requireNotNull(reopened.state.value).decisionRevision(listOf("job-query")))
+
+        reopened.updateCapabilityPolicy("job-query", reading.copy(enabled = false))
+        reopened.updateCapabilityPolicy("job-query", reading)
+        assertTrue(requireNotNull(restore().state.value).decisionRevision(listOf("job-query")) > original)
+    }
+
     @Test fun globalPolicySurvivesCoreAccountAndProcessChanges() {
         val store = SharedPreferencesPairingGrantStore.from(context())
         val holder = PairingGrantStateHolder(store, AndroidAuditStore()).apply { bind(binding) }

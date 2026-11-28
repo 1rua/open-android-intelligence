@@ -1,6 +1,7 @@
 package com.openandroidintelligence.mobile.plugins
 
 import android.content.Context
+import com.openandroidintelligence.control.remote.ControlValue
 import com.openandroidintelligence.plugin.ui.*
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.network.HttpsResourceClient
@@ -31,6 +32,12 @@ data class VerifiedCapability(val identity: PluginIdentity, val id: String, val 
 
 data class CapabilitySnapshot(val bindings: List<Map<String,Any?>>, val inventory: List<Map<String,Any?>>,
     val inventoryComplete: Boolean = true)
+
+private val remoteDataPlugins = setOf(NOTIFICATION_PLUGIN_ID, CALL_LOG_PLUGIN_ID, SMS_PLUGIN_ID)
+private val recordReadPrimitives = setOf("kernel.notifications.read", "kernel.call-log.read", "kernel.sms.read")
+
+private fun VerifiedCapability.isSmsJobStatus(): Boolean = identity.pluginId == SMS_PLUGIN_ID &&
+    id == "$SMS_PLUGIN_ID.job-status" && primitives == setOf("kernel.scheduler.read")
 
 /** Installed code is reverified once before registration; invocations use immutable verified bytes. */
 class ProductionPluginHost(private val context: Context, private val grants: PairingGrantStateHolder,
@@ -380,7 +387,8 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
     private data class ActiveAuthorization(val requestId: String, val binding: PairingGrantBinding?,
         val scope: CapabilityRequestScope, val remote: RemoteCapabilityBinding? = null,
         val beforeSystemEffect: (() -> Unit)? = null, val inputSha256: String? = null,
-        val background: RemoteBackgroundBinding? = null) {
+        val background: RemoteBackgroundBinding? = null,
+        val recordStoredJobResultCheck: (((RemoteCapabilityBinding) -> Unit) -> Unit)? = null) {
         val accountId get() = background?.principal?.accountId ?: remote?.access?.principal?.accountId ?: requireNotNull(binding).accountId
         val ownerId get() = background?.id ?: remote?.id ?: requireNotNull(binding).pairingId
     }
@@ -653,13 +661,20 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
         binding: RemoteCapabilityBinding, controlDigest: String? = null): CapabilityAuthorization {
         if (!binding.isCurrent() || grants.currentKernelGrant(binding.id) == null) return CapabilityAuthorization.Denied("REMOTE_AUTHORIZATION_CHANGED")
         captureSmsSubscription(binding.requestKey(requestId), entry, parameters)
-        val policy = capabilityPolicy(entry.identity.pluginId, entry.key)
         val scope = authorizationScope(entry, parameters).let { if (controlDigest == null) it else it.copy(parametersSha256 = controlDigest) }
-        // 新通道只允许明确的只读免确认；写入和控制不会继承旧自动许可。
-        val remotePolicy = if (scope.operation == DeviceOperation.READ && policy.mode == CapabilityAuthorizationMode.READ_ONLY) policy
-            else policy.copy(mode = CapabilityAuthorizationMode.MANUAL)
-        return grants.authorization.evaluate(binding.requestKey(requestId), scope, remotePolicy,
-            grants.state.value?.revision ?: return CapabilityAuthorization.Denied("LOCAL_POLICY_UNAVAILABLE"))
+        return evaluateRemoteAuthorization(requestId, entry, scope, binding)
+    }
+
+    private fun evaluateRemoteAuthorization(requestId: String, entry: VerifiedCapability, scope: CapabilityRequestScope,
+        binding: RemoteCapabilityBinding): CapabilityAuthorization {
+        val grant = grants.currentKernelGrant(binding.id)
+        if (!binding.isCurrent() || grant == null) return CapabilityAuthorization.Denied("REMOTE_AUTHORIZATION_CHANGED")
+        val policy = capabilityPolicy(entry.identity.pluginId, entry.key)
+        // 数据读取沿用本机模式。写入、控制和其他插件原有的确认要求继续生效。
+        val requiresManual = scope.operation != DeviceOperation.READ ||
+            (policy.mode == CapabilityAuthorizationMode.AUTOMATIC && entry.identity.pluginId !in remoteDataPlugins)
+        val remotePolicy = if (requiresManual) policy.copy(mode = CapabilityAuthorizationMode.MANUAL) else policy
+        return grants.authorization.evaluate(binding.requestKey(requestId), scope, remotePolicy, grant.revision)
     }
 
     fun approveRemoteRequest(requestId: String, entry: VerifiedCapability, parameters: JsonValue,
@@ -689,25 +704,103 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
             entry != null && backgroundAuthorizationCurrent(entry, invocation.background)
         } else if (invocation.remote != null) {
             val entry = capabilityForAuthorizationScope(invocation.scope)
-            entry != null && invocation.remote.isCurrent() && grants.authorization.evaluate(invocation.remote.requestKey(requestId),
-                invocation.scope, capabilityPolicy(entry.identity.pluginId, entry.key).let { policy ->
-                    if (invocation.scope.operation == DeviceOperation.READ && policy.mode == CapabilityAuthorizationMode.READ_ONLY) policy
-                    else policy.copy(mode = CapabilityAuthorizationMode.MANUAL)
-                }, grants.state.value?.revision ?: -1) is CapabilityAuthorization.Allowed
+            entry != null && evaluateRemoteAuthorization(requestId, entry, invocation.scope, invocation.remote) is CapabilityAuthorization.Allowed
         } else authorizationScopeIsCurrent(requestId, invocation.scope, null, invocation.binding)
 
     fun invokeRemote(entry: VerifiedCapability, parameters: JsonValue, correlationId: String, binding: RemoteCapabilityBinding,
-        controlDigest: String? = null, background: Boolean = false, beforeSystemEffect: (() -> Unit)? = null): ByteArray {
+        controlDigest: String? = null, background: Boolean = false, beforeSystemEffect: (() -> Unit)? = null,
+        recordStoredJobResultCheck: (((RemoteCapabilityBinding) -> Unit) -> Unit)? = null): ByteArray {
         check(CapabilitySchemaValidator.accepts(entry.schema, parameters)) { "SCHEMA_INVALID" }
         requireRemoteAuthorization(correlationId, entry, parameters, binding, controlDigest)
         val previous = activeAuthorization.get()
-        activeAuthorization.set(ActiveAuthorization(correlationId, null, authorizationScope(entry, parameters).let { if (controlDigest == null) it else it.copy(parametersSha256 = controlDigest) }, binding, beforeSystemEffect, Json.sha256(parameters)))
+        val scope = authorizationScope(entry, parameters).let { if (controlDigest == null) it else it.copy(parametersSha256 = controlDigest) }
+        activeAuthorization.set(ActiveAuthorization(correlationId, null, scope, binding, beforeSystemEffect, Json.sha256(parameters),
+            recordStoredJobResultCheck = recordStoredJobResultCheck))
         return try {
             val output = kernel.invoke(entry.identity, binding.access.principal.accountId, binding.id, entry.key,
                 Json.canonical(parameters).toByteArray(), SessionConstraints(entry.primitives + entry.key, background, correlationId)).output
             requireRemoteAuthorization(correlationId, entry, parameters, binding, controlDigest)
             output
         } finally { if (previous == null) activeAuthorization.remove() else activeAuthorization.set(previous) }
+    }
+
+    /** 保留读取时的许可范围，交付时用已核实归属的当前连接复核。 */
+    internal fun remoteReadContentCheck(entry: VerifiedCapability, initialBinding: RemoteCapabilityBinding,
+        isBackground: () -> Boolean): ((RemoteCapabilityBinding) -> Unit)? {
+        val pluginId = entry.identity.pluginId
+        val primitives = entry.primitives.intersect(recordReadPrimitives)
+        if (primitives.isEmpty()) return null
+        val revision = grants.currentKernelGrant(initialBinding.id)?.revision ?: throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
+        val selection = selector.select(entry.key, initialBinding.id)
+        fun notificationScope() = if ("kernel.notifications.read" in primitives) {
+            NotificationControlRegistry.policyPort().snapshot().let { Triple(it.installed, it.granted, it.revision) }
+        } else null
+        val sourceScope = notificationScope()
+        val revoked = java.util.concurrent.atomic.AtomicBoolean(false)
+        return { deliveryBinding ->
+            if (revoked.get()) throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
+            // 连接状态与本机撤权分别核对。同主体后继连接仍可重新检查许可。
+            if (!deliveryBinding.isCurrent()) throw CapabilityDenied("REMOTE_AUTHORIZATION_CHANGED")
+            val grant = grants.currentKernelGrant(deliveryBinding.id) ?: throw CapabilityDenied("REMOTE_AUTHORIZATION_CHANGED")
+            try {
+                if (grant.revision != revision || kernel.isEmergencyStopped() ||
+                    !isEnabled(pluginId) || entry !in entries(pluginId) || !capabilityPolicy(pluginId, entry.key).enabled ||
+                    selection.identity != entry.identity || selector.select(entry.key, deliveryBinding.id) != selection) {
+                    throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
+                }
+                if (isBackground() && (!grant.backgroundSync || "kernel.background.run" !in entry.primitives ||
+                        !isBackgroundEnabled(pluginId))) {
+                    throw CapabilityDenied("BACKGROUND_PERMISSION_REQUIRED")
+                }
+                requireRecordProviders(primitives)
+                if (notificationScope() != sourceScope) throw CapabilityDenied("POLICY_REVISION_STALE")
+                if (grants.state.value?.revision != revision) {
+                    throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
+                }
+            } catch (failure: Exception) {
+                // 已拒绝的历史正文不能在系统权限恢复后重新出现。
+                revoked.set(true)
+                throw failure
+            }
+            if (!deliveryBinding.isCurrent()) throw CapabilityDenied("REMOTE_AUTHORIZATION_CHANGED")
+        }
+    }
+
+    private fun requireRecordProviders(primitives: Set<String>) {
+        for (primitive in primitives) {
+            val provider = KernelPrimitiveRegistry.provider(primitive) ?: throw CapabilityDenied("PROVIDER_UNAVAILABLE")
+            provider.availability()?.let { throw CapabilityDenied(it) }
+        }
+    }
+
+    internal fun remoteJobStatusContentFallback(entry: VerifiedCapability, result: JsonValue): ControlValue.Object? {
+        if (!entry.isSmsJobStatus()) return null
+        val data = JsonFields.obj(result)
+        val jobId = JsonFields.string(data, "jobId") ?: return null
+        val state = JsonFields.string(data, "state") ?: return null
+        return ControlValue.Object(mapOf("jobId" to ControlValue.Text(jobId), "state" to ControlValue.Text(state)))
+    }
+
+    /** 任务状态有自身的授权，原查询失权时仍按当前主体和状态能力的决定复核。 */
+    internal fun remoteJobStatusMetadataCheck(entry: VerifiedCapability, initialBinding: RemoteCapabilityBinding,
+        isBackground: () -> Boolean): ((RemoteCapabilityBinding) -> Unit)? {
+        if (!entry.isSmsJobStatus()) return null
+        val pluginId = entry.identity.pluginId
+        val statusPolicy = capabilityPolicy(pluginId, entry.key)
+        val statusSelection = selector.select(entry.key, initialBinding.id)
+        return { current ->
+            if (!current.isCurrent() || current.access.principal != initialBinding.access.principal ||
+                current.access.authorizationEpoch != initialBinding.access.authorizationEpoch || grants.currentKernelGrant(current.id) == null) {
+                throw CapabilityDenied("REMOTE_AUTHORIZATION_CHANGED")
+            }
+            if (!statusPolicy.enabled || kernel.isEmergencyStopped() || !isEnabled(pluginId) || entry !in entries(pluginId) ||
+                capabilityPolicy(pluginId, entry.key) != statusPolicy || statusSelection.identity != entry.identity ||
+                selector.select(entry.key, current.id) != statusSelection.copy(pairingId = current.id)) {
+                throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
+            }
+            if (isBackground()) throw CapabilityDenied("BACKGROUND_PERMISSION_REQUIRED")
+            if (!current.isCurrent()) throw CapabilityDenied("REMOTE_AUTHORIZATION_CHANGED")
+        }
     }
 
     /** 原生目录复用用户可见的对应屏幕开关；缺失真实安装策略时默认拒绝。 */
@@ -729,15 +822,58 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
     }
 
     private fun backgroundAuthorizationCurrent(entry: VerifiedCapability, binding: RemoteBackgroundBinding): Boolean {
+        if (!binding.isCurrent()) return false
         val local = grants.state.value ?: return false
+        return local.revision == binding.localGrantRevision && backgroundReadPolicyCurrent(entry, local)
+    }
+
+    private fun backgroundReadPolicyCurrent(entry: VerifiedCapability, local: PairingGrantState): Boolean {
         val policy = capabilityPolicy(entry.identity.pluginId, entry.key)
         val grant = local.asKernelGrant()
-        return binding.isCurrent() && local.revision == binding.localGrantRevision && local.localError == null &&
-            isEnabled(entry.identity.pluginId) && !kernel.isEmergencyStopped() && entry.risk == "read" &&
+        return local.localError == null && isEnabled(entry.identity.pluginId) && !kernel.isEmergencyStopped() && entry.risk == "read" &&
             policy.enabled && policy.mode in setOf(CapabilityAuthorizationMode.READ_ONLY, CapabilityAuthorizationMode.AUTOMATIC) &&
             grant.backgroundSync && grant.permits("kernel.background.run") &&
             grant.permits(identityGrantKey(entry.identity, "kernel.background.run"))
     }
+
+    internal fun storedJobReadScope(entry: VerifiedCapability): StoredJobReadScope? {
+        val local = grants.state.value ?: return null
+        if (!backgroundReadPolicyCurrent(entry, local)) return null
+        val keys = entry.primitives + entry.key
+        val decisionKeys = keys + keys.map { identityGrantKey(entry.identity, it) } +
+            pluginCapabilityDecisionKey(entry.identity) + policyKey(entry)
+        val notificationRevision = if ("kernel.notifications.read" in entry.primitives) {
+            NotificationControlRegistry.policyPort().snapshot().takeIf { it.installed && it.granted }?.revision ?: return null
+        } else null
+        return StoredJobReadScope(local.decisionRevision(decisionKeys), notificationRevision)
+            .takeIf { grants.state.value?.revision == local.revision }
+    }
+
+    internal fun permitsStoredJobResult(call: KernelCallContext, entry: VerifiedCapability, subject: RemoteBackgroundSubject,
+        readScope: StoredJobReadScope?): Boolean = runCatching {
+        val selection = selector.select(entry.key, call.pairingId)
+        val primitives = entry.primitives.intersect(recordReadPrimitives)
+        fun requireCurrentSource(pairingId: String) {
+            if (selection.identity != entry.identity || selector.select(entry.key, pairingId) != selection.copy(pairingId = pairingId) ||
+                entry !in entries(entry.identity.pluginId)) throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
+            requireRecordProviders(primitives)
+            val currentScope = storedJobReadScope(entry) ?: throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
+            // 旧任务没有原通知范围证据。其他旧正文仍须匹配创建时的安装授权版本。
+            val scopeMatches = if (readScope != null) currentScope == readScope else
+                currentScope.notificationRevision == null && grants.state.value?.revision == subject.localGrantRevision
+            if (!scopeMatches) throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
+        }
+        requireCurrentSource(call.pairingId)
+        // 仅可信调度原语登记来源，插件输出不能声明自己的正文访问权限。
+        activeAuthorization.get()?.recordStoredJobResultCheck?.invoke { current ->
+            if (!current.isCurrent() || current.access.principal != subject.principal ||
+                current.access.authorizationEpoch != subject.accountEpoch || grants.currentKernelGrant(current.id) == null) {
+                throw CapabilityDenied("REMOTE_AUTHORIZATION_CHANGED")
+            }
+            requireCurrentSource(current.id)
+        }
+        true
+    }.getOrDefault(false)
 
     private fun requireBackgroundAuthorization(entry: VerifiedCapability, parameters: JsonValue, binding: RemoteBackgroundBinding) {
         if (!backgroundAuthorizationCurrent(entry, binding) || !CapabilitySchemaValidator.accepts(entry.schema, parameters))

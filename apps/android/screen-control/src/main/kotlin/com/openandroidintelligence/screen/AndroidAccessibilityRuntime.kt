@@ -17,6 +17,7 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.openandroidintelligence.control.*
+import com.openandroidintelligence.control.remote.LocalUiCaptureProtection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
@@ -42,6 +43,7 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
     }
 
     override fun generation(): Long = ScreenAccessibilityConnection.generation
+    override fun controlGeneration(): Long = ScreenAccessibilityConnection.controlGeneration
 
     @Suppress("DEPRECATION")
     override fun display(): ScreenDisplay {
@@ -51,20 +53,19 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
         return ScreenDisplay(bounds.width(), bounds.height(), manager.defaultDisplay.rotation)
     }
 
-    override fun windows(): ScreenWindowCapture {
+    override fun windows(): ScreenWindowCapture = readWindows(null)
+
+    override fun windowsForDisplaySom(protection: LocalUiCaptureProtection): ScreenWindowCapture = readWindows(protection)
+
+    private fun readWindows(protection: LocalUiCaptureProtection?): ScreenWindowCapture {
         val service = service()
         val result = ArrayList<ScreenTreeWindow>()
         val states = ArrayList<ScreenWindowState>()
-        var metadataComplete = true
         try {
             val windows = service.windows
             try {
                 for (window in windows) {
-                    val root = try { window.root } catch (_: RuntimeException) {
-                        metadataComplete = false
-                        null
-                    }
-                    if (root == null) metadataComplete = false
+                    val root = try { window.root } catch (_: RuntimeException) { null }
                     var adopted = false
                     try {
                         val id = window.id
@@ -74,17 +75,14 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
                         val focused = window.isFocused
                         val rect = Rect()
                         window.getBoundsInScreen(rect)
-                        val packageName = try { root?.packageName?.toString() } catch (_: RuntimeException) {
-                            metadataComplete = false
-                            null
-                        }
+                        val packageName = try { root?.packageName?.toString() } catch (_: RuntimeException) { null }
                         val bounds = rect.toScreenBounds()
                         states += ScreenWindowState(id, type, layer, active, focused, bounds, packageName)
                         if (type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY && root != null &&
                             result.size < ScreenTreeReader.MAX_WINDOWS + 1) {
                             result += ScreenTreeWindow(
                                 ScreenWindow(id, type, layer, active, focused, bounds),
-                                AndroidTreeNode(root),
+                                AndroidTreeNode(root, requireCompleteChildren = protection != null),
                                 packageName,
                             )
                             adopted = true
@@ -99,6 +97,7 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
             }
             // 仅系统列表为空时读取活动根，避免把已过滤的浮层或不可读窗口重新引入业务树。
             if (windows.isEmpty()) {
+                if (protection != null) throw ScreenOperationException("SCREEN_REDACTION_UNPROVABLE")
                 val root = service.rootInActiveWindow
                 if (root != null) {
                     try {
@@ -111,21 +110,31 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
                     }
                 }
                 // 活跃窗口回退不是同一轮系统窗口枚举，不能据此建立乐观指纹基线。
-                metadataComplete = false
+                return ScreenWindowCapture(result, observed = null)
             }
-            val observed = if (metadataComplete) buildObservedWindows(states, service.packageName) else null
-            return ScreenWindowCapture(result, observed)
-        } catch (_: SecurityException) {
+            val observed = ScreenAccessibilityConnection.classifyWindows(service, states)
+            // 整屏取帧会包含树外的像素。只豁免已确认归属且整个窗口落在保护区域内的本机浮层。
+            if (protection != null && states.any { state ->
+                    if (state.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) {
+                        state.id !in observed.ownOverlayIds || !protection.covers(state.bounds)
+                    } else state.packageName.isNullOrBlank()
+                }) throw ScreenOperationException("SCREEN_REDACTION_UNPROVABLE")
+            return ScreenWindowCapture(result, observed.takeUnless { observation ->
+                // 已确认的本机浮层允许暂时无根。其他窗口身份未知时仍不建立目标基线。
+                observation.targets.any { it.packageName.isNullOrBlank() }
+            })
+        } catch (failure: Exception) {
             result.forEach { it.root.close() }
-            throw ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE")
-        } catch (_: Exception) {
-            result.forEach { it.root.close() }
-            throw ScreenOperationException("SCREEN_READ_FAILED")
+            throw when (failure) {
+                is ScreenOperationException -> failure
+                is SecurityException -> ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE")
+                else -> ScreenOperationException("SCREEN_READ_FAILED")
+            }
         }
     }
 
     override fun nodeAction(expected: ScreenNode, action: NativeNodeAction, text: String?, generation: Long,
-        beforeDispatch: () -> Unit): Boolean {
+        dispatch: ScreenDispatch): Boolean {
         val windows = windows().windows
         val parts = expected.nodeId.substringAfter(':', "").split('.')
         if (parts.firstOrNull() != "0" || parts.size > ScreenTreeReader.MAX_DEPTH + 1) {
@@ -160,10 +169,8 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
             val arguments = if (action == NativeNodeAction.SET_TEXT) Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
             } else null
-            // Resolving and refreshing can cross a local permission expiry/revocation.
-            beforeDispatch()
-            checkGeneration(generation)
-            return node.raw.performAction(nativeAction, arguments)
+            dispatch.before { checkGeneration(generation) }
+            return node.raw.performAction(nativeAction, arguments).also { if (it) dispatch.confirm() }
         } catch (failure: ScreenOperationException) { throw failure }
         catch (failure: ScreenAuthorizationException) { throw failure }
         catch (_: SecurityException) { throw ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE") }
@@ -175,42 +182,46 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
     }
 
     override suspend fun gesture(points: List<Pair<Int, Int>>, durationMs: Long, generation: Long,
-        beforeDispatch: () -> Unit, drag: Boolean): Boolean {
+        dispatch: ScreenDispatch, drag: Boolean): Boolean {
         val path = Path().apply {
             moveTo(points.first().first.toFloat(), points.first().second.toFloat())
             for (point in points.drop(1)) lineTo(point.first.toFloat(), point.second.toFloat())
         }
         if (!drag) {
             val stroke = GestureDescription.StrokeDescription(path, 0, durationMs)
-            return dispatch(stroke, durationMs, generation, beforeDispatch)
+            return dispatchStroke(stroke, durationMs, generation, dispatch, completesAction = true)
         }
         // Android's continued stroke holds the finger down before moving the same pointer.
         val holdPath = Path().apply { moveTo(points.first().first.toFloat(), points.first().second.toFloat()) }
         val hold = GestureDescription.StrokeDescription(holdPath, 0, 500, true)
-        if (!dispatch(hold, 500, generation, beforeDispatch)) return false
+        if (!dispatchStroke(hold, 500, generation, dispatch, completesAction = false)) return false
         // The hold may already have triggered an application's long-click. A failure
         // before/during the continuation must never claim that no operation happened.
         try {
             val movement = hold.continueStroke(path, 0, durationMs, false)
-            if (!dispatch(movement, durationMs, generation, beforeDispatch)) throw ScreenOperationException("SCREEN_ACTION_OUTCOME_UNKNOWN")
+            if (!dispatchStroke(movement, durationMs, generation, dispatch, completesAction = true)) {
+                throw ScreenOperationException("SCREEN_ACTION_OUTCOME_UNKNOWN")
+            }
             return true
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { throw ScreenOperationException("SCREEN_ACTION_OUTCOME_UNKNOWN") }
     }
 
-    private suspend fun dispatch(stroke: GestureDescription.StrokeDescription, durationMs: Long,
-        generation: Long, beforeDispatch: () -> Unit): Boolean {
+    private suspend fun dispatchStroke(stroke: GestureDescription.StrokeDescription, durationMs: Long,
+        generation: Long, dispatch: ScreenDispatch, completesAction: Boolean): Boolean {
         val settled = CompletableDeferred<Unit>()
         var dispatched = false
         try {
             return withTimeout(durationMs + 1500) {
                 currentCoroutineContext().ensureActive()
-                beforeDispatch()
-                checkGeneration(generation)
                 suspendCancellableCoroutine { continuation ->
                     val gesture = GestureDescription.Builder().addStroke(stroke).build()
+                    val accessibility = service()
+                    val handler = Handler(Looper.getMainLooper())
                     val callback = object : AccessibilityService.GestureResultCallback() {
                         override fun onCompleted(gestureDescription: GestureDescription?) {
+                            // 最后一段完成即记录事实，协程可能因断线而无法恢复。
+                            if (completesAction) dispatch.confirm()
                             settled.complete(Unit)
                             if (continuation.isActive) continuation.resume(true)
                         }
@@ -219,8 +230,9 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
                             if (continuation.isActive) continuation.resumeWithException(ScreenOperationException("SCREEN_ACTION_OUTCOME_UNKNOWN"))
                         }
                     }
+                    dispatch.before { checkGeneration(generation) }
                     val accepted = try {
-                        service().dispatchGesture(gesture, callback, Handler(Looper.getMainLooper()))
+                        accessibility.dispatchGesture(gesture, callback, handler)
                     } catch (_: SecurityException) { throw ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE") }
                     dispatched = accepted
                     if (!accepted && continuation.isActive) continuation.resume(false)
@@ -240,7 +252,7 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
         }
     }
 
-    override fun global(action: String, generation: Long, beforeDispatch: () -> Unit): Boolean {
+    override fun global(action: String, generation: Long, dispatch: ScreenDispatch): Boolean {
         checkGeneration(generation)
         val nativeAction = when (action) {
             "back" -> AccessibilityService.GLOBAL_ACTION_BACK
@@ -251,22 +263,21 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
             else -> throw ScreenOperationException("SCHEMA_INVALID")
         }
         val accessibility = service()
-        beforeDispatch()
-        checkGeneration(generation)
-        return try { accessibility.performGlobalAction(nativeAction) }
+        dispatch.before { checkGeneration(generation) }
+        return try { accessibility.performGlobalAction(nativeAction).also { if (it) dispatch.confirm() } }
         catch (_: SecurityException) { throw ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE") }
     }
 
-    override fun launch(packageName: String, generation: Long, beforeDispatch: () -> Unit): Boolean {
+    override fun launch(packageName: String, generation: Long, dispatch: ScreenDispatch): Boolean {
         checkGeneration(generation)
         val intent = context.packageManager.getLaunchIntentForPackage(packageName)
             ?: throw ScreenOperationException("SCREEN_APP_NOT_FOUND")
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val accessibility = service()
-        beforeDispatch()
-        checkGeneration(generation)
+        dispatch.before { checkGeneration(generation) }
         return try {
             accessibility.startActivity(intent)
+            dispatch.confirm()
             true
         } catch (_: SecurityException) { throw ScreenOperationException("SCREEN_APP_LAUNCH_DENIED") }
         catch (_: android.content.ActivityNotFoundException) { throw ScreenOperationException("SCREEN_APP_NOT_FOUND") }
@@ -278,7 +289,10 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
     }
 }
 
-internal class AndroidTreeNode(val raw: AccessibilityNodeInfo) : ScreenTreeNode {
+internal class AndroidTreeNode(
+    val raw: AccessibilityNodeInfo,
+    private val requireCompleteChildren: Boolean = false,
+) : ScreenTreeNode {
     override val text get() = raw.text?.toString()
     override val description get() = raw.contentDescription?.toString()
     override val resourceId get() = raw.viewIdResourceName
@@ -294,9 +308,21 @@ internal class AndroidTreeNode(val raw: AccessibilityNodeInfo) : ScreenTreeNode 
     override val enabled get() = raw.isEnabled
     override val password get() = raw.isPassword
     override val childCount get() = raw.childCount
-    override fun child(index: Int): ScreenTreeNode? = raw.getChild(index)?.let(::AndroidTreeNode)
+    override fun child(index: Int): ScreenTreeNode? {
+        val child = try { raw.getChild(index) } catch (failure: RuntimeException) {
+            if (requireCompleteChildren) throw ScreenOperationException("SCREEN_REDACTION_UNPROVABLE")
+            throw failure
+        }
+        if (child == null && requireCompleteChildren) throw ScreenOperationException("SCREEN_REDACTION_UNPROVABLE")
+        return child?.let { AndroidTreeNode(it, requireCompleteChildren) }
+    }
     override fun close() = recycle(raw)
 }
+
+private fun LocalUiCaptureProtection.covers(bounds: ScreenBounds): Boolean =
+    ready && bounds.left < bounds.right && bounds.top < bounds.bottom && maskedRegions.any { mask ->
+        mask.left <= bounds.left && mask.top <= bounds.top && mask.right >= bounds.right && mask.bottom >= bounds.bottom
+    }
 
 private fun Rect.toScreenBounds() = ScreenBounds(left, top, right, bottom)
 @Suppress("DEPRECATION")
