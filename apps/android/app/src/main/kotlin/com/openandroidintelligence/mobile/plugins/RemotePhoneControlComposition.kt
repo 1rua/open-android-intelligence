@@ -20,7 +20,8 @@ class RemotePhoneControlComposition(
     private val pluginHost: ProductionPluginHost,
     private val grants: PairingGrantStateHolder,
     private val confirmLocally: suspend (String, String, String) -> Boolean = { requestId, capabilityId, localParameters ->
-        PhoneLocalControlUiRegistry.current?.confirm(requestId, capabilityId, localParameters) ?: false
+        val ui = PhoneLocalControlUiRegistry.current ?: throw ControlRequestException("LOCAL_CONFIRMATION_UI_UNAVAILABLE")
+        ui.confirm(requestId, capabilityId, localParameters)
     },
     metadataKeyProvider: AesGcmKeyProvider? = null,
 ) : PhoneControlExecutor, AutoCloseable {
@@ -129,20 +130,32 @@ class RemotePhoneControlComposition(
                 if (isBackground() && grants.currentKernelGrant(connection.binding.id)?.backgroundSync != true) fail("BACKGROUND_PERMISSION_REQUIRED")
             }
             revalidate()
-            val requireContentAccess: ((ControlAccessBinding) -> Unit)? =
-                pluginHost.remoteReadContentCheck(entry, connection.binding, ::isBackground)?.let { check ->
+            fun forDelivery(check: ((RemoteCapabilityBinding) -> Unit)?): ((ControlAccessBinding) -> Unit)? =
+                check?.let {
                     { deliveryAccess ->
                         val binding = deliveryBinding(access, deliveryAccess)
-                        try { check(binding) } catch (failure: CapabilityDenied) { fail(phonePermissionCode(failure)) }
+                        try { it(binding) } catch (failure: CapabilityDenied) { fail(phonePermissionCode(failure)) }
                     }
                 }
+            val directContentCheck = pluginHost.remoteReadContentCheck(entry, connection.binding, ::isBackground)
+            val jobMetadataCheck = pluginHost.remoteJobStatusMetadataCheck(entry, connection.binding, ::isBackground)
+            val requireContentUnavailableAccess = forDelivery(jobMetadataCheck)
             if (entry.id != "org.openandroidintelligence.sms.send") context.beforeDispatch()
+            val storedJobResultChecks = mutableListOf<(RemoteCapabilityBinding) -> Unit>()
             val output = runInterruptible(Dispatchers.IO) { pluginHost.invokeRemote(entry, parameters, id, connection.binding,
-                context.parameterDigest, isBackground(), beforeSystemEffect = context.consumeSmsSendEffect) }
+                context.parameterDigest, isBackground(), beforeSystemEffect = context.consumeSmsSendEffect,
+                recordStoredJobResultCheck = { storedJobResultChecks += it }) }
             val result = Json.parse(output.decodeToString())
             revalidate()
-            requireContentAccess?.invoke(access)
-            return phonePluginResult(entry, result).copy(requireContentAccess = requireContentAccess)
+            val contentChecks = listOfNotNull(directContentCheck, jobMetadataCheck) + storedJobResultChecks
+            val requireContentAccess = if (contentChecks.isEmpty()) null else forDelivery { binding ->
+                contentChecks.forEach { it(binding) }
+            }
+            return phonePluginResult(entry, result).copy(
+                requireContentAccess = requireContentAccess,
+                contentUnavailableResult = pluginHost.remoteJobStatusContentFallback(entry, result),
+                requireContentUnavailableAccess = requireContentUnavailableAccess,
+            )
         } catch (failure: CapabilityDenied) {
             // 只公开可由本机处理的固定错误码，原语参数和插件异常正文不进入回执。
             fail(phonePermissionCode(failure))

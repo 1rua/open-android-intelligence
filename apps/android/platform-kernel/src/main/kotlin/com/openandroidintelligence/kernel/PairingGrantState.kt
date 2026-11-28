@@ -52,13 +52,26 @@ data class PairingGrantState(
     val explicitDisabled: Set<String> = emptySet(),
     val capabilityPolicies: Map<String, CapabilityPolicy> = emptyMap(),
     val localError: String? = null,
+    /** 决策最后变更时的安装版本，供已完成任务按原读取范围复核。 */
+    val decisionRevisions: Map<String, Long> = emptyMap(),
 ) {
     val migrationRequired: Boolean get() = authorizationModelVersion != CURRENT_AUTHORIZATION_MODEL
 
     init {
         require(pairingId.isNotBlank()) { "pairing grant ID must not be blank" }
         require(revision >= 0L) { "pairing grant revision must not be negative" }
+        require(decisionRevisions.values.all { it in 1..revision }) { "LOCAL_POLICY_CORRUPTED" }
         require(authorizationModelVersion in 0..CURRENT_AUTHORIZATION_MODEL) { "unknown local authorization model" }
+    }
+
+    fun decisionRevision(keys: Iterable<String>): Long = keys.maxOfOrNull { decisionRevisions[it] ?: 0L } ?: 0L
+
+    internal fun revisedFrom(previous: PairingGrantState): PairingGrantState {
+        val nextRevision = Math.addExact(previous.revision, 1L)
+        val keys = (granted - previous.granted) + (previous.granted - granted) +
+            (explicitDisabled - previous.explicitDisabled) + (previous.explicitDisabled - explicitDisabled) +
+            (capabilityPolicies.keys + previous.capabilityPolicies.keys).filter { capabilityPolicies[it] != previous.capabilityPolicies[it] }
+        return copy(revision = nextRevision, decisionRevisions = previous.decisionRevisions + keys.associateWith { nextRevision })
     }
 
     fun asKernelGrant(): PairingGrant = PairingGrant(
@@ -140,10 +153,10 @@ class PairingGrantStateHolder(
         if (loaded.localError == "LOCAL_AUTHORIZATION_UPDATE_INCOMPLETE") {
             // Recover an interrupted transaction to manual mode without expanding data access.
             // Explicit off decisions and saved scopes survive; a failed audit remains a deny barrier.
-            val recovered = loaded.copy(localError = null, revision = Math.addExact(loaded.revision, 1L),
+            val recovered = loaded.copy(localError = null,
                 capabilityPolicies = loaded.capabilityPolicies.mapValues { (_, policy) ->
                     policy.copy(mode = CapabilityAuthorizationMode.MANUAL)
-                })
+                }).revisedFrom(loaded)
             loaded = try {
                 audit.record("platform", nextBinding.accountId, nextBinding.pairingId,
                     "capability.policy.recovered", AuditOutcome.ALLOWED, "policy-recovery-${recovered.revision}")
@@ -316,7 +329,7 @@ class PairingGrantStateHolder(
         check(current.localError == null) { current.localError ?: "LOCAL_AUTHORIZATION_STATE_UNAVAILABLE" }
         val next = transform(current).withStablePluginCapabilityDenials()
         if (next == current) return current
-        val persisted = next.copy(revision = Math.addExact(current.revision, 1L))
+        val persisted = next.revisedFrom(current)
         // Commit a durable deny barrier before auditing. A crash or audit failure must never
         // resurrect the previous automatic grant or complete an unconfirmed permission expansion.
         val barrier = persisted.copy(localError = "LOCAL_AUTHORIZATION_UPDATE_INCOMPLETE")

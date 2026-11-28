@@ -77,3 +77,11 @@ DSH 手机的数据插件和原生屏幕曾只识别「允许只读」的免确�
 同一任务的第一个请求待审批时，上游会话返回 `needs_user_input`。旧桥接将同一状态用于排队请求。桥接现在按 `request_id` 匹配手机本机确认事件，并在同一页确认仍处于等待状态。旧页中的确认记录通过同一请求的当前账本复核。手机在受理 `request.status` 时同步写出回执，桥接可直接读取。[桥接实现](../../integrations/oai-android-mcp/src/bridge.mjs#L360)
 
 用固定版本上游工具和 Kotlin 手机门面验证了本机确认、同任务排队和按请求取消。首个请求保留待确认，第二个请求保持已受理，精确取消首个请求后第二个请求完成。该探针使用隔离的系统能力替身。真机延迟与能力矩阵仍需复测。[互通探针](../../integrations/oai-android-mcp/test/original-tools-probe.mjs#L131)
+
+## 11 月 29 日审核修复
+
+- 按已验证的读取原语复核通知、通话记录和短信正文，第三方通知提供者同样受当前系统权限与通知范围限制。短信定时任务的状态和原查询正文分别核对权限。原查询失权或提供者变化时，已有本机授权的任务状态仍可读取，首次交付、历史和缓冲事件都只保留状态。[数据交付](../../apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/ProductionPluginHost.kt) · [任务查询](../../apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginJobScheduler.kt)
+- 定时任务的已完成正文按实际读取时的能力决定版本复核。切换独立的短信取消开关时，仍可读取获准的短信结果。通知范围变化后，旧正文只保留任务状态。[授权存储](../../apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/PairingGrantPersistence.kt)
+- 原生端口在等待界面稳定之前持久记录已确认的动作。此时断线或重启仍可回读成功终态。仅后续观察失权时，回执保留 `performed`、空 `snapshotId`、`observationError` 与空 `artifacts`。首次系统调用前确认已拒绝时返回 `not_started`，无法确认是否执行时仍由账本记录未知。[租约门禁](../../apps/android/control-ports/src/main/kotlin/com/openandroidintelligence/control/ScreenControlLease.kt) · [回执](../../apps/android/gateway-client/src/main/kotlin/com/openandroidintelligence/gateway/remote/facade/PhoneControlBus.kt)
+- 确认超时返回 `LOCAL_CONFIRMATION_TIMEOUT`。本机主动拒绝返回 `LOCAL_USER_REJECTED` 并发布本机决定事件。网速文字变化更新原始捕获代次，之前的截图和截断树引用随之过期。经过完整业务树核实的网速叶文字变化仍允许按原操控修订核对目标。[本机审批](../../apps/android/screen-control/src/main/kotlin/com/openandroidintelligence/screen/PhoneControlOverlay.kt) · [窗口事件](../../apps/android/screen-control/src/main/kotlin/com/openandroidintelligence/screen/ScreenAccessibilityService.kt)
+- MCP 在读取大动作回执的文件时遇到系统拒绝，会重新读取同一请求的回执一次。手机已裁剪观察时，桥接仍返回原动作结果。[桥接回读](../../integrations/oai-android-mcp/src/bridge.mjs)

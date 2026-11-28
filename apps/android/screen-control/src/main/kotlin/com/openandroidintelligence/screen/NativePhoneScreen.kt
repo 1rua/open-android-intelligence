@@ -11,6 +11,7 @@ import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.currentCoroutineContext
@@ -52,24 +53,41 @@ class NativePhoneScreen internal constructor(
                     expiresAtEpochMs = System.currentTimeMillis() + 5 * 60_000,
                     revalidate = { guard(revalidate) },
                     recordDispatch = context.beforeDispatch,
-                ) {
+                    effectConfirmation = context.screenEffectConfirmation,
+                ) { lease ->
                     // 本机批准会换成执行浮层。首次布局前保护范围为全屏，等待已有的窗口布局信号后再复核目标。
                     awaitControlLayout()
                     guard(revalidate)
                     val result = backend.execute(saved.revision, operation.action, observeAfterAction = false) { guard(revalidate) }
+                    if (result.performed) {
+                        lease.confirmSystemEffect()
+                        // 先持久化系统已确认的动作，再等待屏幕观察。
+                        context.confirmScreenEffect()
+                    }
                     val settled = ScreenQuietWait(ScreenAccessibilityConnection.layoutEvents).await()
-                    guard(revalidate)
+                    if (!result.performed) guard(revalidate)
                     val readAllowed = mayRead()
-                    val observed = if (readAllowed) runCatching { withContext(Dispatchers.Main.immediate) { backend.read() } }.getOrNull() else null
-                    guard(revalidate)
+                    val snapshot = if (readAllowed) withContext(Dispatchers.Main.immediate) {
+                        currentCoroutineContext().ensureActive()
+                        if (availability() != null || !mayRead()) return@withContext null
+                        try { backend.read() }
+                        catch (cancelled: CancellationException) { throw cancelled }
+                        catch (_: Exception) { null }
+                    } else null
+                    if (!result.performed) guard(revalidate)
+                    val canDeliver = readAllowed && mayRead()
+                    val observed = snapshot?.takeIf { canDeliver && availability() == null }
                     val ui = (observed?.let { snapshotMap(context.scope.task, it) } ?: mapOf("snapshotId" to null, "foregroundPackage" to null, "nodes" to emptyList<Any>())) +
                         mapOf("settled" to settled.settled, "reason" to settled.reason, "packageName" to observed?.foregroundPackage,
-                            "observationError" to if (!readAllowed) "SCREEN_READ_PERMISSION_REQUIRED" else if (observed == null) "SCREEN_STATE_UNAVAILABLE" else null)
+                            "observationError" to if (!canDeliver) "SCREEN_READ_PERMISSION_REQUIRED" else if (observed == null) "SCREEN_STATE_UNAVAILABLE" else null)
                     PhoneControlResult(objectValue(mapOf("performed" to result.performed)), ui = objectValue(ui))
                 }
             }
             else -> throw ControlRequestException("CONTROL_OPERATION_UNSUPPORTED")
-        } } catch (failure: ScreenOperationException) {
+        } } catch (failure: ScreenEffectNotStartedException) {
+            if (failure.code == "SCREEN_STALE_REFERENCE") throw ScreenEffectNotStartedException("SNAPSHOT_STALE")
+            throw failure
+        } catch (failure: ScreenOperationException) {
             throw ControlRequestException(if (failure.code == "SCREEN_STALE_REFERENCE") "SNAPSHOT_STALE" else failure.code)
         }
     }

@@ -1,10 +1,16 @@
 package com.openandroidintelligence.screen
 
 import android.accessibilityservice.AccessibilityService
+import android.app.KeyguardManager
+import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
 import android.os.SystemClock
+import android.view.WindowInsets
+import android.view.WindowManager
+import android.view.WindowMetrics
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
@@ -12,6 +18,8 @@ import com.openandroidintelligence.control.*
 import com.openandroidintelligence.control.remote.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.resetMain
@@ -20,6 +28,8 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -30,9 +40,12 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowAccessibilityNodeInfo
 import org.robolectric.shadows.ShadowAccessibilityRecord
 import org.robolectric.shadows.ShadowAccessibilityService
 import org.robolectric.shadows.ShadowAccessibilityWindowInfo
+import org.robolectric.shadows.ShadowKeyguardManager
+import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -108,22 +121,28 @@ class ScreenSnapshotInvalidationTest {
         val bar = ScreenWindowState(11, AccessibilityWindowInfo.TYPE_SYSTEM, 2, false, false,
             ScreenBounds(0, 0, 100, 10), "com.android.systemui")
         val windows = buildObservedWindows(listOf(app, bar), service.packageName)
-        ScreenAccessibilityConnection.noteSnapshotWindows(2, windows)
+        ScreenAccessibilityConnection.noteSnapshotWindows(2, windows, setOf(bar.id))
         val generation = ScreenAccessibilityConnection.generation
+        val control = ScreenAccessibilityConnection.controlGeneration
+        val layout = ScreenAccessibilityConnection.layoutEvents.value
         fun event(window: ScreenWindowState, observed: ObservedWindows = windows, knownText: Boolean = true) {
             ScreenAccessibilityConnection.onWindowEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
                 window.packageName, window.id, isStatusTextEvent = { knownText }) { observed }
         }
         event(bar)
-        assertEquals(generation, ScreenAccessibilityConnection.generation)
-        event(bar, knownText = false)
         assertEquals(generation + 1, ScreenAccessibilityConnection.generation)
-        ScreenAccessibilityConnection.noteSnapshotWindows(2, windows)
-        event(app)
+        assertEquals(control, ScreenAccessibilityConnection.controlGeneration)
+        assertEquals(layout, ScreenAccessibilityConnection.layoutEvents.value)
+        event(bar, knownText = false)
         assertEquals(generation + 2, ScreenAccessibilityConnection.generation)
-        ScreenAccessibilityConnection.noteSnapshotWindows(2, windows)
-        event(bar, buildObservedWindows(listOf(app.copy(focused = false), bar), service.packageName))
+        ScreenAccessibilityConnection.noteSnapshotWindows(2, windows, setOf(bar.id))
+        event(app)
         assertEquals(generation + 3, ScreenAccessibilityConnection.generation)
+        ScreenAccessibilityConnection.noteSnapshotWindows(2, windows, setOf(bar.id))
+        event(bar, buildObservedWindows(listOf(app.copy(focused = false), bar), service.packageName))
+        assertEquals(generation + 4, ScreenAccessibilityConnection.generation)
+        assertEquals(control + 3, ScreenAccessibilityConnection.controlGeneration)
+        assertEquals(layout + 3, ScreenAccessibilityConnection.layoutEvents.value)
     }
 
     @Test fun 已知状态栏子树变化使原始帧过期但延后复核操控() {
@@ -150,6 +169,133 @@ class ScreenSnapshotInvalidationTest {
         subtree()
         assertEquals(raw + 3, ScreenAccessibilityConnection.generation)
         assertEquals(control + 2, ScreenAccessibilityConnection.controlGeneration)
+    }
+
+    @Test
+    @Config(sdk = [33])
+    fun 业务树缺少子节点时网速文字事件使旧操控引用失效() = runTest {
+        val port = realScreenPort()
+        val request = request("truncated-tree-network-speed")
+        installTargetAndStatusBarWindows("1 KB/s", missingChild = true)
+        val baseline = port.execute(request, ControlOperation.DumpTree(ScreenReadQuery()), {}, { true })
+        assertEquals(ControlValue.Boolean(true), baseline.result.values.getValue("truncated"))
+        val raw = ScreenAccessibilityConnection.generation
+        val control = ScreenAccessibilityConnection.controlGeneration
+
+        dispatchNetworkSpeedText(installTargetAndStatusBarWindows("9 KB/s", missingChild = true))
+        installTargetAndStatusBarWindows("9 KB/s", missingChild = true)
+        val failure = runCatching {
+            port.execute(request, ControlOperation.Screen(snapshotId(baseline), ScreenAction.Global("back")), {}, { false })
+        }.exceptionOrNull()
+        assertEquals(
+            "原始代次增量=${ScreenAccessibilityConnection.generation - raw}，" +
+                "操控代次增量=${ScreenAccessibilityConnection.controlGeneration - control}，" +
+                "已派发动作=${shadowService.globalActionsPerformed.size}",
+            "SNAPSHOT_STALE", (failure as? ControlRequestException)?.code,
+        )
+        assertTrue(shadowService.globalActionsPerformed.isEmpty())
+        assertEquals(raw + 1, ScreenAccessibilityConnection.generation)
+        assertEquals(control + 1, ScreenAccessibilityConnection.controlGeneration)
+    }
+
+    @Test
+    @Config(sdk = [33])
+    fun 网速文字事件尚未送达时截断树变化也使旧操控引用失效() = runTest {
+        val port = realScreenPort()
+        val request = request("truncated-tree-delayed-network-speed-event")
+        val dump = ControlOperation.DumpTree(ScreenReadQuery())
+        installTargetAndStatusBarWindows("1 KB/s", missingChild = true)
+        val baseline = port.execute(request, dump, {}, { true })
+        assertEquals(ControlValue.Boolean(true), baseline.result.values.getValue("truncated"))
+        val raw = ScreenAccessibilityConnection.generation
+        val control = ScreenAccessibilityConnection.controlGeneration
+
+        // 第二次读取已经看到新文字，但对应的无障碍事件尚未送达。
+        installTargetAndStatusBarWindows("9 KB/s", missingChild = true)
+        val current = port.execute(request, dump, {}, { true })
+        assertEquals(ControlValue.Boolean(true), current.result.values.getValue("truncated"))
+        assertNotEquals(baseline.result.values.getValue("hash"), current.result.values.getValue("hash"))
+
+        installTargetAndStatusBarWindows("9 KB/s", missingChild = true)
+        val failure = runCatching {
+            port.execute(request, ControlOperation.Screen(snapshotId(baseline), ScreenAction.Global("back")), {}, { false })
+        }.exceptionOrNull()
+        assertEquals("事件送达前已派发动作=${shadowService.globalActionsPerformed.size}",
+            "SNAPSHOT_STALE", (failure as? ControlRequestException)?.code)
+        assertTrue(shadowService.globalActionsPerformed.isEmpty())
+        assertEquals(raw, ScreenAccessibilityConnection.generation)
+        assertEquals(control, ScreenAccessibilityConnection.controlGeneration)
+    }
+
+    @Test
+    @Config(sdk = [33])
+    fun 完整树间隔中的网速文字事件使截断快照过期且保留完整快照() = runTest {
+        val port = realScreenPort()
+        val request = request("interleaved-tree-network-speed")
+        val dump = ControlOperation.DumpTree(ScreenReadQuery())
+        installTargetAndStatusBarWindows("1 KB/s", missingChild = true)
+        val partial = port.execute(request, dump, {}, { true })
+        assertEquals(ControlValue.Boolean(true), partial.result.values.getValue("truncated"))
+        installTargetAndStatusBarWindows("1 KB/s", missingChild = false)
+        val complete = port.execute(request, dump, {}, { true })
+        assertEquals(ControlValue.Boolean(false), complete.result.values.getValue("truncated"))
+        val raw = ScreenAccessibilityConnection.generation
+        val control = ScreenAccessibilityConnection.controlGeneration
+        val layout = ScreenAccessibilityConnection.layoutEvents.value
+
+        dispatchNetworkSpeedText(installTargetAndStatusBarWindows("9 KB/s", missingChild = false))
+        installTargetAndStatusBarWindows("9 KB/s", missingChild = false)
+        val result = port.execute(request,
+            ControlOperation.Screen(snapshotId(complete), ScreenAction.Global("home")), {}, { false })
+        assertEquals(ControlValue.Boolean(true), result.result.values["performed"])
+
+        installTargetAndStatusBarWindows("9 KB/s", missingChild = true)
+        val failure = runCatching {
+            port.execute(request, ControlOperation.Screen(snapshotId(partial), ScreenAction.Global("back")), {}, { false })
+        }.exceptionOrNull()
+        assertEquals(
+            "原始代次增量=${ScreenAccessibilityConnection.generation - raw}，" +
+                "系统动作=${shadowService.globalActionsPerformed}",
+            "SNAPSHOT_STALE", (failure as? ControlRequestException)?.code,
+        )
+        assertEquals(listOf(AccessibilityService.GLOBAL_ACTION_HOME), shadowService.globalActionsPerformed)
+        assertEquals(raw + 1, ScreenAccessibilityConnection.generation)
+        assertEquals(control, ScreenAccessibilityConnection.controlGeneration)
+        assertEquals(layout, ScreenAccessibilityConnection.layoutEvents.value)
+    }
+
+    @Test
+    fun 截图期间网速文字来回变化仍使旧帧失效() = runTest {
+        val application = RuntimeEnvironment.getApplication()
+        val manager = object : WindowManager by application.getSystemService(WindowManager::class.java) {
+            override fun getMaximumWindowMetrics() = WindowMetrics(Rect(0, 0, 100, 200), WindowInsets.CONSUMED, 1f)
+        }
+        val context = object : ContextWrapper(application) {
+            override fun getSystemService(name: String): Any? =
+                if (name == Context.WINDOW_SERVICE) manager else super.getSystemService(name)
+        }
+        var frame: SomFrame? = null
+        val port = realScreenPort(context = context, frameSource = SomFrameSource { snapshot ->
+            unownedFrameSource().capture(snapshot).also {
+                frame = it
+                dispatchNetworkSpeedText(installTargetAndStatusBarWindows("9 KB/s", missingChild = false))
+                dispatchNetworkSpeedText(installTargetAndStatusBarWindows("1 KB/s", missingChild = false))
+            }
+        })
+        installTargetAndStatusBarWindows("1 KB/s", missingChild = false)
+        val raw = ScreenAccessibilityConnection.generation
+        val failure = runCatching {
+            port.execute(request("som-network-speed-round-trip"), ControlOperation.CaptureSom, {
+                // 每次复核获得新的窗口对象，模拟系统枚举并避免复用影子中已回收的窗口。
+                if (frame != null) installTargetAndStatusBarWindows("1 KB/s", missingChild = false)
+            }, { true })
+        }.exceptionOrNull()
+
+        assertEquals(
+            "原始代次增量=${ScreenAccessibilityConnection.generation - raw}，已取帧=${frame != null}，异常=$failure",
+            "SNAPSHOT_STALE", (failure as? ControlRequestException)?.code,
+        )
+        assertTrue(checkNotNull(frame).bitmap.isRecycled)
     }
 
     @Test fun 观察浮层卸载时仍由系统提供显示尺寸() {
@@ -207,6 +353,57 @@ class ScreenSnapshotInvalidationTest {
         port.execute(nativeCall, action, {}, { true })
         assertEquals(listOf("back"), backend.effects)
         assertEquals(1, dispatches)
+    }
+
+    @Test fun 系统确认后外层尚未接收结果时已记录进程内事实() = runTest {
+        val app = RuntimeEnvironment.getApplication()
+        val backend = AndroidScreenBackend(AndroidAccessibilityRuntime(app))
+        var returnedByAndroid = false
+        val port = NativePhoneScreen(app, object : ScreenBackend by backend {
+            override suspend fun execute(expectedRevision: String, action: ScreenAction,
+                observeAfterAction: Boolean, beforeDispatch: () -> Unit): ScreenActionResult {
+                returnedByAndroid = backend.execute(expectedRevision, action, observeAfterAction, beforeDispatch).performed
+                awaitCancellation()
+            }
+        }, unownedFrameSource())
+        installTargetWindow()
+        val snapshot = snapshotId(port.execute(request("dump-before-main-confirmation"),
+            ControlOperation.DumpTree(ScreenReadQuery()), {}, { true }))
+        installTargetWindow()
+        var persisted = false
+        val actionContext = request("confirm-before-returning").copy(confirmScreenEffect = { persisted = true })
+        val action = async {
+            port.execute(actionContext, ControlOperation.Screen(snapshot, ScreenAction.Global("home")), {}, { false })
+        }
+        runCurrent()
+        try {
+            assertTrue(returnedByAndroid)
+            assertEquals(listOf(AccessibilityService.GLOBAL_ACTION_HOME), shadowService.globalActionsPerformed)
+            assertFalse(persisted)
+            assertTrue(actionContext.screenEffectConfirmation.isConfirmed)
+        } finally { action.cancelAndJoin() }
+    }
+
+    @Test fun 系统最后一次复核锁屏时明确拒绝首个动作() = runTest {
+        var fences = 0
+        val app = RuntimeEnvironment.getApplication()
+        val keyguard = Shadow.extract<ShadowKeyguardManager>(app.getSystemService(KeyguardManager::class.java))
+        val port = realScreenPort(app)
+        installTargetWindow()
+        val snapshot = snapshotId(port.execute(request("dump-before-final-lock"),
+            ControlOperation.DumpTree(ScreenReadQuery()), {}, { true }))
+        installTargetWindow()
+        val actionContext = request("locked-before-first-system-call").copy(beforeDispatch = { fences++ })
+        val failure = runCatching {
+            port.execute(actionContext, ControlOperation.Screen(snapshot, ScreenAction.Global("home")), revalidate = {
+                // 派发记录写入后，在租约最后一次授权检查返回时锁屏。
+                if (fences == 1) keyguard.setKeyguardLocked(true)
+            }, mayRead = { false })
+        }.exceptionOrNull()
+
+        assertEquals(1, fences)
+        assertTrue(shadowService.globalActionsPerformed.isEmpty())
+        assertEquals("实际异常为 $failure", "SCREEN_DEVICE_LOCKED", (failure as? ScreenEffectNotStartedException)?.code)
     }
 
     @Test fun 操控只在独立读取获准时采集稳定后的屏幕树() = runTest {
@@ -613,8 +810,37 @@ class ScreenSnapshotInvalidationTest {
         shadowService.setWindows(listOf(target, ownOverlay, thirdPartyOverlay))
     }
 
+    private fun installTargetAndStatusBarWindows(speed: String, missingChild: Boolean): AccessibilityNodeInfo {
+        val target = window(TARGET_WINDOW_ID, AccessibilityWindowInfo.TYPE_APPLICATION,
+            active = true, focused = true, packageName = TARGET_PACKAGE) {
+            if (missingChild) {
+                // 空槽模拟系统报告有子节点，却无法读取该节点。
+                ReflectionHelpers.setField(Shadow.extract<ShadowAccessibilityNodeInfo>(this), "children",
+                    listOf<AccessibilityNodeInfo?>(null))
+            }
+        }
+        val bounds = Rect(0, 0, 100, 10)
+        val label = AccessibilityNodeInfo.obtain().apply {
+            packageName = SYSTEM_UI
+            className = "android.widget.TextView"
+            viewIdResourceName = "$SYSTEM_UI:id/network_speed_contentview"
+            text = speed
+            isVisibleToUser = true
+            setBoundsInScreen(bounds)
+            // 事件来源独立持有窗口 ID，窗口枚举回收窗口对象后仍能识别来源。
+            ReflectionHelpers.setField(this, "mWindowId", STATUS_BAR_WINDOW_ID)
+        }
+        val status = window(STATUS_BAR_WINDOW_ID, AccessibilityWindowInfo.TYPE_SYSTEM,
+            active = false, focused = false, packageName = SYSTEM_UI, bounds = bounds) {
+            Shadow.extract<ShadowAccessibilityNodeInfo>(this).addChild(label)
+        }
+        shadowService.setWindows(listOf(target, status))
+        return label
+    }
+
     private fun window(id: Int, type: Int, active: Boolean, focused: Boolean, packageName: String?,
-        bounds: Rect = Rect(0, 0, 100, 200), text: String? = null, clickable: Boolean = false): AccessibilityWindowInfo =
+        bounds: Rect = Rect(0, 0, 100, 200), text: String? = null, clickable: Boolean = false,
+        configureRoot: AccessibilityNodeInfo.() -> Unit = {}): AccessibilityWindowInfo =
         AccessibilityWindowInfo.obtain().also { window ->
             Shadow.extract<ShadowAccessibilityWindowInfo>(window).apply {
                 setId(id)
@@ -629,9 +855,22 @@ class ScreenSnapshotInvalidationTest {
                     isClickable = clickable
                     isVisibleToUser = true
                     setBoundsInScreen(bounds)
+                    configureRoot()
                 })
             }
         }
+
+    private fun dispatchNetworkSpeedText(label: AccessibilityNodeInfo) {
+        val event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED).apply {
+            packageName = SYSTEM_UI
+            contentChangeTypes = AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT
+        }
+        Shadow.extract<ShadowAccessibilityRecord>(event).apply {
+            setWindowId(STATUS_BAR_WINDOW_ID)
+            setSourceNode(label)
+        }
+        try { service.onAccessibilityEvent(event) } finally { event.recycle() }
+    }
 
     private fun dispatchWindowsChanged(windowId: Int = 0, packageName: String? = null) =
         dispatchEvent(AccessibilityEvent.TYPE_WINDOWS_CHANGED, packageName, windowId)
@@ -666,10 +905,13 @@ class ScreenSnapshotInvalidationTest {
     private fun snapshotId(result: PhoneControlResult): String =
         (result.result.values.getValue("snapshotId") as ControlValue.Text).value
 
-    private fun realScreenPort(): NativePhoneScreen = NativePhoneScreen(
-        RuntimeEnvironment.getApplication(),
-        AndroidScreenBackend(AndroidAccessibilityRuntime(RuntimeEnvironment.getApplication())),
-        unownedFrameSource(),
+    private fun realScreenPort(
+        context: Context = RuntimeEnvironment.getApplication(),
+        frameSource: SomFrameSource = unownedFrameSource(),
+    ): NativePhoneScreen = NativePhoneScreen(
+        context,
+        AndroidScreenBackend(AndroidAccessibilityRuntime(context)),
+        frameSource,
     )
 
     private suspend fun assertThirdPartyOverlayChangeInvalidates(
@@ -769,16 +1011,16 @@ class ScreenSnapshotInvalidationTest {
             return ScreenWindowCapture(windows, observedOverride ?: buildObservedWindows(states, targetPackage))
         }
         override fun nodeAction(expected: com.openandroidintelligence.control.ScreenNode, action: NativeNodeAction,
-            text: String?, generation: Long, beforeDispatch: () -> Unit): Boolean = false
+            text: String?, generation: Long, dispatch: ScreenDispatch): Boolean = false
         override suspend fun gesture(points: List<Pair<Int, Int>>, durationMs: Long, generation: Long,
-            beforeDispatch: () -> Unit, drag: Boolean): Boolean = false
-        override fun global(action: String, generation: Long, beforeDispatch: () -> Unit): Boolean {
+            dispatch: ScreenDispatch, drag: Boolean): Boolean = false
+        override fun global(action: String, generation: Long, dispatch: ScreenDispatch): Boolean {
             beforeNative()
-            beforeDispatch()
+            dispatch.before {}
             effects += action
             return true
         }
-        override fun launch(packageName: String, generation: Long, beforeDispatch: () -> Unit): Boolean = false
+        override fun launch(packageName: String, generation: Long, dispatch: ScreenDispatch): Boolean = false
     }
 
     private class TestNode : ScreenTreeNode {
@@ -808,6 +1050,7 @@ class ScreenSnapshotInvalidationTest {
         const val TOAST_WINDOW_ID = 11
         const val FOREIGN_WINDOW_ID = 13
         const val THIRD_PARTY_OVERLAY_WINDOW_ID = 15
+        const val STATUS_BAR_WINDOW_ID = 17
         const val THIRD_PARTY_OVERLAY_PACKAGE = "org.example.floating"
         const val THIRD_PARTY_OVERLAY_TEXT = "第三方浮层按钮"
     }

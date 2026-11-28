@@ -18,10 +18,11 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import com.openandroidintelligence.control.ScreenBounds
-import com.openandroidintelligence.control.remote.ControlRequestException
-import com.openandroidintelligence.control.remote.PhoneControlOverlayColors
-import com.openandroidintelligence.control.remote.PhoneControlOverlayTheme
-import com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry
+import com.openandroidintelligence.control.remote.*
+import com.openandroidintelligence.gateway.remote.facade.ControlRequestParser
+import com.openandroidintelligence.gateway.remote.facade.PhoneControlBus
+import com.openandroidintelligence.gateway.remote.facade.PhoneFacadeStrings
+import com.openandroidintelligence.gateway.schema.JsonFields
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -84,6 +85,10 @@ class PhoneControlOverlayTest {
     @Before fun prepare() { Dispatchers.setMain(UnconfinedTestDispatcher()) }
     @After fun restore() { PhoneLocalControlUiRegistry.current = null; Dispatchers.resetMain() }
     private fun view(overlay: PhoneControlOverlay): LinearLayout = ReflectionHelpers.getField<View>(overlay, "view") as LinearLayout
+    private fun assertConfirmationFailure(code: String, result: Result<Boolean>) {
+        assertEquals(code, (result.exceptionOrNull() as? ControlRequestException)?.code)
+    }
+
     private fun dispatchTouch(button: Button, action: Int) {
         val event = MotionEvent.obtain(0, 1, action, 10f, 10f, 1f, 1f, 0, 1f, 1f, 1, 0)
         event.source = InputDevice.SOURCE_TOUCHSCREEN
@@ -144,11 +149,11 @@ class PhoneControlOverlayTest {
             assertTrue(params.flags and android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE != 0)
             assertTrue(params.flags and android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL != 0)
             allow.performClick(); runCurrent(); assertFalse(first.isCompleted)
-            val second = async { overlay.confirm("owner-second", "ui.tap") }; runCurrent()
+            val second = async { runCatching { overlay.confirm("owner-second", "ui.tap") } }; runCurrent()
             assertSame(firstView, view(overlay)); assertFalse(second.isCompleted)
             press(allow); runCurrent(); assertTrue(first.await()); assertFalse(second.isCompleted)
             overlay.finish("owner-first"); runCurrent(); assertNotSame(firstView, view(overlay))
-            overlay.emergencyStop(); runCurrent(); assertFalse(second.await())
+            overlay.emergencyStop(); runCurrent(); assertConfirmationFailure("LOCAL_EMERGENCY_STOP", second.await())
         } finally { overlay.close() }
     }
     @Test fun emergencyStopNotifiesNativeOwnersAndFailsFutureConfirmationClosed() = runTest {
@@ -156,11 +161,75 @@ class PhoneControlOverlayTest {
         val overlay = PhoneControlOverlay(service); var stops = 0
         val registration = PhoneLocalControlUiRegistry.observeEmergencyStop { stops++ }
         try {
-            val waiting = async { overlay.confirm("owner-stop", "ui.input_text") }; runCurrent()
+            val waiting = async { runCatching { overlay.confirm("owner-stop", "ui.input_text") } }; runCurrent()
             overlay.emergencyStop(); runCurrent()
-            assertFalse(waiting.await()); assertEquals(1, stops)
-            assertFalse(overlay.confirm("owner-later", "ui.tap"))
+            assertConfirmationFailure("LOCAL_EMERGENCY_STOP", waiting.await())
+            assertEquals(1, stops)
+            assertConfirmationFailure("LOCAL_EMERGENCY_STOP", runCatching { overlay.confirm("owner-later", "ui.tap") })
         } finally { registration.close(); overlay.close() }
+    }
+    @Test fun 确认等待五分钟后卸窗并让出队列且仅点拒绝会记录决定() = runTest {
+        val service = Robolectric.buildService(ScreenAccessibilityService::class.java).create().get()
+        val manager = RecordingWindow(service.getSystemService(WindowManager::class.java), attach = true)
+        val overlay = PhoneControlOverlay(service, manager)
+        val ledger = object : ControlMetadataLedger {
+            private val rows = mutableMapOf<String, ControlRequestMetadata>()
+            override fun <T> transaction(change: (MutableMap<String, ControlRequestMetadata>) -> T): T = change(rows)
+        }
+        val executor = object : PhoneControlExecutor {
+            override fun requireCurrentAccess(access: ControlAccessBinding) = Unit
+            override fun cancel(scope: ControlRequestScope) = Unit
+            override fun capabilities(access: ControlAccessBinding) = ControlValue.Object(emptyMap())
+            override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation): PhoneControlResult {
+                context.awaitingConfirmation(true)
+                if (!overlay.confirm(context.scope.key.storageKey, operation.wireName)) {
+                    throw ControlRequestException("LOCAL_USER_REJECTED")
+                }
+                error("本用例没有批准任何操作")
+            }
+        }
+        val bus = PhoneControlBus(this, ledger, executor, PhoneFacadeStrings.from(service))
+        val access = ControlAccessBinding(RemoteControlPrincipal(ControlOrigin.fromCanonical("https://remote.example"),
+            "account", "controller", "phone", "sha256:" + "a".repeat(64), "sha256:" + "b".repeat(64)), 1, "connection", 1)
+        fun submit(task: String, requestId: String) = bus.submit(access, task, ControlRequestParser.parse("""{
+            "request_id":"$requestId", "op":"ui.global_action", "args":{"snapshotId":"snapshot", "globalAction":"home"}
+        }"""))
+        fun events(task: String) = bus.eventsSince(access, task, -1).map {
+            JsonFields.string(JsonFields.obj(JsonFields.field(JsonFields.obj(it), "event")), "type")
+        }
+        fun assertReceipt(task: String, requestId: String, code: String) {
+            val receipt = JsonFields.obj(bus.receipt(access, task, requestId))
+            assertEquals("denied", JsonFields.string(receipt, "state"))
+            assertEquals("not_started", JsonFields.string(JsonFields.obj(JsonFields.field(receipt, "execution")), "status"))
+            assertEquals(code, JsonFields.string(JsonFields.obj(JsonFields.field(receipt, "error")), "code"))
+        }
+        try {
+            val waiting = bus.create(access)
+            val next = bus.create(access)
+            submit(waiting, "approval-timeout-0001")
+            runCurrent()
+            val first = manager.registered.single()
+            submit(next, "approval-denied-0001")
+            runCurrent()
+            advanceTimeBy(5 * 60_000L - 1L)
+            assertSame(first, manager.registered.single())
+            assertEquals(listOf("turn/start", "approval/asked"), events(waiting))
+
+            advanceTimeBy(1L)
+            runCurrent()
+            assertEquals(1, manager.removeCount)
+            val second = manager.registered.single() as LinearLayout
+            assertNotSame(first, second)
+            press(second.getChildAt(2) as Button)
+            runCurrent()
+            assertTrue(manager.registered.isEmpty())
+            assertReceipt(waiting, "approval-timeout-0001", "LOCAL_CONFIRMATION_TIMEOUT")
+            assertEquals(listOf("turn/start", "approval/asked", "assistant/message", "turn/end"), events(waiting))
+            assertReceipt(next, "approval-denied-0001", "LOCAL_USER_REJECTED")
+            assertEquals(listOf("turn/start", "approval/asked", "approval/decided", "assistant/message", "turn/end"), events(next))
+        } finally {
+            overlay.close()
+        }
     }
     @Test fun 首次挂载被系统拒绝时不卸载未登记窗口且可继续下一请求() = runTest {
         val service = Robolectric.buildService(ScreenAccessibilityService::class.java).create().get()
@@ -198,7 +267,7 @@ class PhoneControlOverlayTest {
             press((manager.registered.single() as LinearLayout).getChildAt(1) as Button)
             runCurrent()
             assertTrue(first.await())
-            val queued = backgroundScope.async { old.confirm("queued", "ui.tap") }
+            val queued = backgroundScope.async { runCatching { old.confirm("queued", "ui.tap") } }
             runCurrent()
             assertFalse(queued.isCompleted)
 
@@ -206,7 +275,7 @@ class PhoneControlOverlayTest {
             PhoneLocalControlUiRegistry.current = replacement
             runCurrent()
             assertTrue(queued.isCompleted)
-            assertFalse(queued.await())
+            assertConfirmationFailure("LOCAL_CONFIRMATION_UI_UNAVAILABLE", queued.await())
             assertTrue(manager.registered.isEmpty())
 
             val next = async { replacement.confirm("next", "ui.tap") }
@@ -352,7 +421,8 @@ class PhoneControlOverlayTest {
         val service=Robolectric.buildService(ScreenAccessibilityService::class.java).create().get()
         val overlay=PhoneControlOverlay(service)
         try {
-            assertFalse(overlay.confirm("push-missing","push.bind_recipient","{}"))
+            assertConfirmationFailure("LOCAL_CONFIRMATION_PARAMETERS_UNAVAILABLE",
+                runCatching { overlay.confirm("push-missing", "push.bind_recipient", "{}") })
             assertNull(overlay.protectedBounds)
         } finally { overlay.close() }
     }
@@ -361,8 +431,11 @@ class PhoneControlOverlayTest {
         val service = Robolectric.buildService(ScreenAccessibilityService::class.java).create().get()
         val overlay = PhoneControlOverlay(service)
         try {
-            assertFalse(overlay.confirm("sms-missing-detail", "org.openandroidintelligence.sms.send"))
-            assertNull(overlay.protectedBounds)
+            for (parameters in listOf(null, "{", "{}")) {
+                assertConfirmationFailure("LOCAL_CONFIRMATION_PARAMETERS_UNAVAILABLE",
+                    runCatching { overlay.confirm("sms-missing-detail", "org.openandroidintelligence.sms.send", parameters) })
+                assertNull(overlay.protectedBounds)
+            }
         } finally { overlay.close() }
     }
 
@@ -397,7 +470,7 @@ class PhoneControlOverlayTest {
         }
         val overlay = PhoneControlOverlay(service, window)
         try {
-            val waiting = async { overlay.confirm("capture-history", "ui.capture_som") }; runCurrent()
+            val waiting = async { runCatching { overlay.confirm("capture-history", "ui.capture_som") } }; runCurrent()
             org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
             val layout = view(overlay)
             val first = requireNotNull(overlay.captureProtection())
@@ -411,7 +484,7 @@ class PhoneControlOverlayTest {
             assertTrue(smaller.maskedRegions.single().bottom >= oldBottom)
             layout.elevation = 10f
             assertFalse(requireNotNull(overlay.captureProtection()).ready)
-            overlay.emergencyStop(); runCurrent(); assertFalse(waiting.await())
+            overlay.emergencyStop(); runCurrent(); assertConfirmationFailure("LOCAL_EMERGENCY_STOP", waiting.await())
         } finally { overlay.close() }
     }
 }

@@ -289,6 +289,24 @@ class ScreenBackendTest {
         assertTrue(runtime.effects.isEmpty())
     }
 
+    @Test fun 持久写入期间旋转时明确拒绝原坐标() = runTest {
+        val runtime = FakeRuntime()
+        val backend = AndroidScreenBackend(runtime)
+        val manager = ScreenControlLeaseManager({ 1_000_000L }, testScheduler.timeSource)
+        val revision = backend.read().revision
+        var records = 0
+        val failure = runCatching {
+            manager.withLease("rotation-during-fence", 1_060_000, {}, recordDispatch = {
+                records++
+                runtime.currentDisplay = ScreenDisplay(1920, 1080, 1)
+            }) { backend.execute(revision, ScreenAction.Click(x = 20, y = 20), observeAfterAction = false) }
+        }.exceptionOrNull()
+
+        assertEquals(1, records)
+        assertTrue(runtime.effects.isEmpty())
+        assertEquals("实际异常为 $failure", "SCREEN_STALE_REFERENCE", (failure as? ScreenEffectNotStartedException)?.code)
+    }
+
     @Test fun expiredQueuedNativeActionNeverDispatchesAfterOwnerCompletes() = runTest {
         val runtime = FakeRuntime().apply { gestureCompletion = CompletableDeferred() }
         val backend = AndroidScreenBackend(runtime)
@@ -413,19 +431,19 @@ private class FakeRuntime : ScreenRuntime {
             override fun close() { closed++ }
         }
     }
-    override fun nodeAction(expected: ScreenNode, action: NativeNodeAction, text: String?, generation: Long, beforeDispatch: () -> Unit): Boolean {
+    override fun nodeAction(expected: ScreenNode, action: NativeNodeAction, text: String?, generation: Long, dispatch: ScreenDispatch): Boolean {
         beforeNative()
-        beforeDispatch()
+        dispatch.before {}
         effects += "node:$action" + (text?.let { ":$it" } ?: "")
         return true
     }
     override suspend fun gesture(points: List<Pair<Int, Int>>, durationMs: Long, generation: Long,
-        beforeDispatch: () -> Unit, drag: Boolean): Boolean {
+        dispatch: ScreenDispatch, drag: Boolean): Boolean {
         beforeNative()
-        beforeDispatch()
+        dispatch.before {}
         effects += "gesture:$drag:$durationMs"
         return gestureCompletion?.await() ?: true
     }
-    override fun global(action: String, generation: Long, beforeDispatch: () -> Unit): Boolean { beforeNative(); beforeDispatch(); effects += "global:$action"; return true }
-    override fun launch(packageName: String, generation: Long, beforeDispatch: () -> Unit): Boolean { beforeNative(); beforeDispatch(); effects += "launch:$packageName"; return true }
+    override fun global(action: String, generation: Long, dispatch: ScreenDispatch): Boolean { beforeNative(); dispatch.before {}; effects += "global:$action"; return true }
+    override fun launch(packageName: String, generation: Long, dispatch: ScreenDispatch): Boolean { beforeNative(); dispatch.before {}; effects += "launch:$packageName"; return true }
 }

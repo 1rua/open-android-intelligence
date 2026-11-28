@@ -51,11 +51,18 @@ class NativePhoneControlKernel(
         val ui = PhoneLocalControlUiRegistry.current ?: throw ControlRequestException("LOCAL_CONFIRMATION_UI_UNAVAILABLE")
         ui.executing(context.scope.key.storageKey)
         return try {
-            val result = provider.execute(context, operation, ::revalidate) { mayObserve(binding) }
-            currentCoroutineContext().ensureActive(); revalidate()
+            val result = provider.execute(context, operation, ::revalidate) { mayObserve(binding, revision) }
+            currentCoroutineContext().ensureActive()
+            // 原生端口确认的动作事实独立于当前的观察许可。
+            val performed = operation is ControlOperation.Screen && result.result.values["performed"] == ControlValue.Boolean(true)
+            if (!performed) revalidate()
             val observedOperation = when (operation) {
                 is ControlOperation.DumpTree, ControlOperation.CaptureSom -> operation
-                is ControlOperation.Screen -> readTree.takeIf { result.ui?.values?.get("snapshotId") is ControlValue.Text }
+                is ControlOperation.Screen -> when {
+                    result.artifacts.isNotEmpty() -> ControlOperation.CaptureSom
+                    result.ui?.values?.get("snapshotId") is ControlValue.Text -> readTree
+                    else -> null
+                }
                 else -> null
             }
             if (observedOperation == null) result else result.copy(requireContentAccess = { access ->
@@ -63,17 +70,19 @@ class NativePhoneControlKernel(
                     NativePhoneScreenRegistry.current !== provider) throw ControlRequestException("LOCAL_AUTHORIZATION_CHANGED")
                 val current = resolveDeliveryBinding(access)
                 val grant = checkBinding(current, observedOperation)
-                if (grant.revision != revision || primitives(observedOperation).any { !policy(it).enabled } ||
-                    operation is ControlOperation.Screen && !mayObserve(current)) throw ControlRequestException("LOCAL_AUTHORIZATION_CHANGED")
+                if (grant.revision != revision || primitives(observedOperation).any { primitive ->
+                        val local = policy(primitive)
+                        !local.enabled || operation is ControlOperation.Screen && local.mode == CapabilityAuthorizationMode.MANUAL
+                    }) throw ControlRequestException("LOCAL_AUTHORIZATION_CHANGED")
                 provider.availability()?.let { throw ControlRequestException(it) }
             })
         } finally { ui.finish(context.scope.key.storageKey) }
     }
 
     // 操控批准只覆盖操作本身，随后读树需要独立免确认许可。
-    private fun mayObserve(binding: RemoteCapabilityBinding): Boolean = runCatching {
-        checkBinding(binding, readTree)
-        policy("kernel.screen.read").let { it.enabled && it.mode != CapabilityAuthorizationMode.MANUAL }
+    private fun mayObserve(binding: RemoteCapabilityBinding, revision: Long): Boolean = runCatching {
+        checkBinding(binding, readTree).revision == revision &&
+            policy("kernel.screen.read").let { it.enabled && it.mode != CapabilityAuthorizationMode.MANUAL }
     }.getOrDefault(false)
 
     fun cancel(context: PhoneExecutionContext, binding: RemoteCapabilityBinding) = authorization.cancel(binding.requestKey(context.scope.requestId))

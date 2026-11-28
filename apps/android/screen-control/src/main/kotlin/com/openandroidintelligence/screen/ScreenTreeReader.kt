@@ -88,18 +88,17 @@ internal class ScreenTreeReader {
         val metadata = mapOf("display" to display.toMap(), "foregroundPackage" to foregroundPackage?.take(MAX_TEXT),
             "activeWindowId" to activeWindowId, "windows" to windows.take(MAX_WINDOWS).map { it.window.toMap() },
             "nodes" to out.map { it.toMap() }, "truncated" to truncated)
-        // 观测仍保留实际文字。操控修订只忽略系统网速数值，几何和可交互状态照常比较。
         val hash = Json.sha256(Json.of(metadata))
+        // 业务树完整且窗口已核实时，操控修订才忽略网速数值。
+        val verifiedGeneration = controlGeneration?.takeUnless { truncated }
         val statusBars = windows.filter { isStatusBarWindow(it.window.type, it.packageName, it.window.bounds, it.window.active, it.window.focused) }
             .mapTo(mutableSetOf()) { it.window.id }
-        val controlHash = if (out.any { it.windowId in statusBars && it.isNetworkSpeedLabel() }) {
+        val controlHash = if (verifiedGeneration != null && out.any { it.windowId in statusBars && it.isNetworkSpeedLabel() }) {
             val nodes = out.map { node ->
                 if (node.windowId in statusBars && node.isNetworkSpeedLabel()) node.copy(text = null).toMap() else node.toMap()
             }
             Json.sha256(Json.of(metadata + ("nodes" to nodes)))
         } else hash
-        // 无法完整读取时，旧动作引用仍绑定全部窗口事件。
-        val verifiedGeneration = controlGeneration?.takeUnless { truncated }
         val revision = Json.sha256(Json.of(mapOf("hash" to controlHash, "generation" to (verifiedGeneration ?: generation),
             "statusRecheck" to (verifiedGeneration != null))))
         return ScreenSnapshot(revision, hash, null, display, foregroundPackage?.take(MAX_TEXT), activeWindowId,

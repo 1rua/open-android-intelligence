@@ -227,6 +227,9 @@ object ScreenAccessibilityConnection {
                 if (foreignContentChange && detachedOverlayId == windowId) detachedOverlayId = null
             }
             changed(eventType, deferControlCheck = canDefer)
+        } else if (statusText) {
+            // 已核实的状态栏叶文字只推进捕获代次，使旧帧和截断快照过期。
+            changed(deferControlCheck = true)
         }
     }
 
@@ -261,13 +264,15 @@ object ScreenAccessibilityConnection {
                 (windowId !in 1 until Int.MAX_VALUE || previousAuxiliary?.any { it.id == windowId } == true ||
                     observed.auxiliary.any { it.id == windowId })
             observedAuxiliary = observed.auxiliary
-            val invalidate = !targetUnchanged || !(ownedOverlayEvent || auxiliaryEvent || statusText)
+            // 只有完整业务树中核实过的网速窗口才可豁免操控代次和布局事件。
+            val verifiedStatusText = statusText && windowId in snapshotNetworkSpeedWindows
+            val invalidate = !targetUnchanged || !(ownedOverlayEvent || auxiliaryEvent || verifiedStatusText)
             if (snapshotTargets != null && Log.isLoggable(SCREEN_TRACE, Log.DEBUG)) {
                 val rootlessTargets = observed.targets.count { it.packageName == null }
                 val rootlessOverlays = observed.auxiliary.count { it.packageName == null }
                 Log.d(SCREEN_TRACE, "WINDOW_EVENT type=$eventType sameTargets=$targetUnchanged ownedOverlay=$ownedOverlayEvent " +
                     "liveOverlay=$liveOverlay detachedOverlay=$detachedOverlay auxiliaryChanged=$auxiliaryChanged " +
-                    "rootlessOwned=$rootlessOverlays rootlessTargets=$rootlessTargets statusText=$statusText invalidate=$invalidate")
+                    "rootlessOwned=$rootlessOverlays rootlessTargets=$rootlessTargets statusText=$verifiedStatusText invalidate=$invalidate")
             }
             invalidate
         }

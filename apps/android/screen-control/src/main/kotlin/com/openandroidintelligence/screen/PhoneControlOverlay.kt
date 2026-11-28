@@ -5,7 +5,9 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.gateway.schema.JsonError
 import com.openandroidintelligence.gateway.schema.JsonFields
+import com.openandroidintelligence.gateway.schema.JsonValue
 import com.openandroidintelligence.control.ScreenBounds
 import com.openandroidintelligence.control.ScreenHostRegistry
 import com.openandroidintelligence.control.remote.PhoneControlOverlayTheme
@@ -34,7 +36,7 @@ class PhoneControlOverlay(
     private var view: PhoneControlOverlayView? = null
     @Volatile private var bounds: ScreenBounds? = null
     @Volatile private var protecting = false
-    @Volatile private var stopped = false
+    @Volatile private var stopCode: String? = null
     private var protectionGeneration = 0L
     private var changedAt = SystemClock.uptimeMillis()
     private var historyDisplay: ScreenDisplay? = null
@@ -72,7 +74,7 @@ class PhoneControlOverlay(
         val ready = withTimeoutOrNull(CAPTURE_LAYOUT_TIMEOUT_MS) {
             combine(protectionChanges, PhoneLocalControlUiRegistry.changes) { local, owner -> local to owner }.first {
                 currentCoroutineContext().ensureActive()
-                if (stopped || PhoneLocalControlUiRegistry.current !== this@PhoneControlOverlay ||
+                if (stopCode != null || PhoneLocalControlUiRegistry.current !== this@PhoneControlOverlay ||
                     owner?.id != requestId || view !== ownedView || !protecting) {
                     throw ControlRequestException("SCREEN_LOCAL_UI_CHANGED")
                 }
@@ -110,27 +112,30 @@ class PhoneControlOverlay(
         var retained = false
         try {
             retained = withContext(Dispatchers.Main.immediate) {
-                if (stopped) return@withContext false
+                requireActive()
                 val detail = if (capability == "org.openandroidintelligence.sms.send") {
-                    val parameters = localParameters?.let { JsonFields.obj(Json.parse(it)) } ?: return@withContext false
-                    val text = JsonFields.string(parameters, "text") ?: return@withContext false
+                    val parameters = confirmationParameters(localParameters)
+                    val text = JsonFields.string(parameters, "text") ?: unavailableParameters()
                     service.getString(R.string.remote_phone_sms_confirmation,
-                        JsonFields.string(parameters, "recipient") ?: return@withContext false,
-                        JsonFields.int(parameters, "subscriptionId") ?: return@withContext false,
+                        JsonFields.string(parameters, "recipient") ?: unavailableParameters(),
+                        JsonFields.int(parameters, "subscriptionId") ?: unavailableParameters(),
                         text.take(240), text.length)
                 } else if (capability == "push.bind_recipient") {
-                    val parameters = localParameters?.let { JsonFields.obj(Json.parse(it)) } ?: return@withContext false
+                    val parameters = confirmationParameters(localParameters)
                     val keys = listOf("controllerDeviceId", "controllerKeyFingerprint", "origin", "accountId", "hostDeviceId",
                         "hostKeyFingerprint", "backend", "workspaceId", "sessionId")
-                    val values = keys.map { JsonFields.string(parameters, it) ?: return@withContext false }
+                    val values = keys.map { JsonFields.string(parameters, it) ?: unavailableParameters() }
                     service.getString(R.string.remote_phone_push_recipient_confirmation, *values.toTypedArray())
                 } else null
                 val title = if (capability == "push.bind_recipient") service.getString(R.string.remote_phone_push_recipient_title)
                     else service.getString(R.string.remote_phone_confirm, capability)
                 owner = request
                 mount(title, detail) { pending.complete(it) }
-                val allowed = withTimeoutOrNull(5 * 60_000) { pending.await() } == true
-                if (!allowed || stopped || owner !== request) return@withContext false
+                val allowed = withTimeoutOrNull(5 * 60_000) { pending.await() }
+                requireActive()
+                if (owner !== request) throw ControlRequestException("LOCAL_CONFIRMATION_UI_UNAVAILABLE")
+                if (allowed == null) throw ControlRequestException("LOCAL_CONFIRMATION_TIMEOUT")
+                if (!allowed) return@withContext false
 
                 // 详情和确认按钮移出同一个窗口。重新布局前仍保护整个屏幕。
                 bounds = null
@@ -144,15 +149,26 @@ class PhoneControlOverlay(
         }
     }
 
+    private fun confirmationParameters(raw: String?): JsonValue.JObject {
+        val parameters = try { raw?.let { JsonFields.obj(Json.parse(it)) } } catch (_: JsonError) { null }
+        return parameters ?: unavailableParameters()
+    }
+
+    private fun unavailableParameters(): Nothing = throw ControlRequestException("LOCAL_CONFIRMATION_PARAMETERS_UNAVAILABLE")
+
+    private fun requireActive() {
+        stopCode?.let { throw ControlRequestException(it) }
+    }
+
     override suspend fun executing(requestId: String) {
-        val owns = withContext(Dispatchers.Main.immediate) { owner?.id == requestId }
+        val owns = withContext(Dispatchers.Main.immediate) { requireActive(); owner?.id == requestId }
         if (owns) return
         val request = Request(requestId)
         queue.lock(request)
         var retained = false
         try {
             withContext(Dispatchers.Main.immediate) {
-                if (stopped) throw IllegalStateException("REMOTE_EMERGENCY_STOPPED")
+                requireActive()
                 owner = request
                 mount(service.getString(R.string.remote_phone_executing))
             }
@@ -169,11 +185,16 @@ class PhoneControlOverlay(
     }
 
     override fun emergencyStop() {
-        stopped = true
+        val code = "LOCAL_EMERGENCY_STOP"
+        stopCode = code
         changedProtection()
-        owner?.decision?.complete(false)
-        stopNative()
-        PhoneLocalControlUiRegistry.notifyEmergencyStop()
+        val pending = owner?.decision
+        try {
+            stopNative()
+            PhoneLocalControlUiRegistry.notifyEmergencyStop()
+        } finally {
+            pending?.completeExceptionally(ControlRequestException(code))
+        }
     }
 
     private fun stopNative() { com.openandroidintelligence.control.remote.NativePhoneScreenRegistry.current?.stop(); ScreenHostRegistry.current?.revoke() }
@@ -228,12 +249,12 @@ class PhoneControlOverlay(
             }
         } finally {
             if (queue.holdsLock(request)) queue.unlock(request)
-            request.decision?.complete(false)
+            request.decision?.completeExceptionally(ControlRequestException(stopCode ?: "LOCAL_CONFIRMATION_UI_UNAVAILABLE"))
         }
     }
 
     override fun close() {
-        stopped = true
+        if (stopCode == null) stopCode = "LOCAL_CONFIRMATION_UI_UNAVAILABLE"
         try {
             stopNative()
         } finally {

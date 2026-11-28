@@ -21,6 +21,12 @@ internal data class ScreenWindowCapture(
     val observed: ObservedWindows?,
 )
 
+/** 系统动作入口提供最后一次目标复核，并在完整动作成功时确认。 */
+internal class ScreenDispatch(
+    val before: (() -> Unit) -> Unit,
+    val confirm: () -> Unit,
+)
+
 internal interface ScreenRuntime {
     fun availability(): String?
     fun generation(): Long
@@ -29,10 +35,10 @@ internal interface ScreenRuntime {
     fun windows(): ScreenWindowCapture
     fun windowsForDisplaySom(protection: LocalUiCaptureProtection): ScreenWindowCapture =
         throw ScreenOperationException("SCREEN_REDACTION_UNPROVABLE")
-    fun nodeAction(expected: ScreenNode, action: NativeNodeAction, text: String?, generation: Long, beforeDispatch: () -> Unit = {}): Boolean
-    suspend fun gesture(points: List<Pair<Int, Int>>, durationMs: Long, generation: Long, beforeDispatch: () -> Unit, drag: Boolean = false): Boolean
-    fun global(action: String, generation: Long, beforeDispatch: () -> Unit = {}): Boolean
-    fun launch(packageName: String, generation: Long, beforeDispatch: () -> Unit = {}): Boolean
+    fun nodeAction(expected: ScreenNode, action: NativeNodeAction, text: String?, generation: Long, dispatch: ScreenDispatch): Boolean
+    suspend fun gesture(points: List<Pair<Int, Int>>, durationMs: Long, generation: Long, dispatch: ScreenDispatch, drag: Boolean = false): Boolean
+    fun global(action: String, generation: Long, dispatch: ScreenDispatch): Boolean
+    fun launch(packageName: String, generation: Long, dispatch: ScreenDispatch): Boolean
 }
 
 /**
@@ -97,17 +103,22 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
                 lease.ensureCurrent()
                 val (snapshot, generation) = capture()
                 if (expectedRevision != snapshot.revision) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+                fun checkTarget() {
+                    ready()
+                    if (runtime.generation() != generation || runtime.display() != snapshot.display) {
+                        throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+                    }
+                }
                 fun guard() {
                     lease.ensureCurrent()
-                    ready()
-                    if (runtime.generation() != generation || runtime.display() != snapshot.display) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+                    checkTarget()
                     beforeDispatch()
                     lease.ensureCurrent()
                 }
-                fun dispatchGuard() {
+                val dispatch = ScreenDispatch(before = { checkSystemTarget ->
                     guard()
-                    lease.beforeSystemEffect()
-                }
+                    lease.beforeSystemEffect(::checkTarget, checkSystemTarget)
+                }, confirm = lease::confirmSystemEffect)
                 fun node(id: String): ScreenNode = snapshot.nodes.singleOrNull { it.nodeId == id }
                     ?.also {
                         if (!it.enabled || it.password) throw ScreenOperationException("SCREEN_TARGET_NOT_INTERACTABLE")
@@ -144,7 +155,7 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
                         else -> if (!target.scrollable) throw ScreenOperationException("SCREEN_TARGET_NOT_SCROLLABLE")
                     }
                     guard()
-                    return runtime.nodeAction(target, kind, text, generation, ::dispatchGuard)
+                    return runtime.nodeAction(target, kind, text, generation, dispatch)
                 }
                 val performed = when (action) {
                     is ScreenAction.Click -> {
@@ -155,7 +166,7 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
                         } else {
                             val coordinate = point(action.x, action.y)
                             guard()
-                            runtime.gesture(listOf(coordinate), 100, generation, ::dispatchGuard)
+                            runtime.gesture(listOf(coordinate), 100, generation, dispatch)
                         }
                     }
                     is ScreenAction.LongPress -> {
@@ -167,7 +178,7 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
                         } else {
                             val coordinate = point(action.x, action.y)
                             guard()
-                            runtime.gesture(listOf(coordinate), action.durationMs.coerceAtLeast(500), generation, ::dispatchGuard)
+                            runtime.gesture(listOf(coordinate), action.durationMs.coerceAtLeast(500), generation, dispatch)
                         }
                     }
                     is ScreenAction.SetText -> {
@@ -187,24 +198,24 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
                         val points = listOf(point(action.x, action.y), point(action.endX, action.endY))
                         protectedPath(points)
                         val ms = duration(action.durationMs)
-                        guard(); runtime.gesture(points, ms, generation, ::dispatchGuard)
+                        guard(); runtime.gesture(points, ms, generation, dispatch)
                     }
                     is ScreenAction.Drag -> {
                         val points = listOf(point(action.x, action.y), point(action.endX, action.endY))
                         protectedPath(points)
                         val ms = duration(action.durationMs)
                         // The runtime holds the first point before continuing the same stroke.
-                        guard(); runtime.gesture(points, ms, generation, ::dispatchGuard, drag = true)
+                        guard(); runtime.gesture(points, ms, generation, dispatch, drag = true)
                     }
                     is ScreenAction.Global -> {
                         if (action.globalAction !in setOf("back", "home", "recents", "notifications", "quickSettings")) throw ScreenOperationException("SCHEMA_INVALID")
-                        guard(); runtime.global(action.globalAction, generation, ::dispatchGuard)
+                        guard(); runtime.global(action.globalAction, generation, dispatch)
                     }
                     is ScreenAction.LaunchApp -> {
                         if (!Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+").matches(action.packageName) || action.packageName.length > 256) {
                             throw ScreenOperationException("SCHEMA_INVALID")
                         }
-                        guard(); runtime.launch(action.packageName, generation, ::dispatchGuard)
+                        guard(); runtime.launch(action.packageName, generation, dispatch)
                     }
                 }
                 if (!performed) throw ScreenOperationException("SCREEN_ACTION_REJECTED")

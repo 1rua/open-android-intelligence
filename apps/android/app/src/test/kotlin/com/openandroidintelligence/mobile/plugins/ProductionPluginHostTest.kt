@@ -297,7 +297,7 @@ class ProductionPluginHostTest {
                 val restored=com.openandroidintelligence.gateway.schema.JsonFields.obj(Json.parse(Json.canonical(Json.of(record))))!!
                 PluginJobScheduler.executeStoredInvocation(host,restored,"job_test",testBackgroundBinding(grants.state.value!!.revision,"acct_host"),nowMillis = 999_999L) { state,result ->
                     checkpoints+=state
-                    if(state=="succeeded") assertTrue(Json.canonical(result!!).contains("timer-result"))
+                    if(state=="succeeded") assertTrue(Json.canonical(result!!.body).contains("timer-result"))
                 }
             }
             run(metadata);assertEquals(listOf("executing","succeeded"),checkpoints);assertEquals(1,calls)

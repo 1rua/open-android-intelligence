@@ -134,7 +134,7 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
     }
 
     override fun nodeAction(expected: ScreenNode, action: NativeNodeAction, text: String?, generation: Long,
-        beforeDispatch: () -> Unit): Boolean {
+        dispatch: ScreenDispatch): Boolean {
         val windows = windows().windows
         val parts = expected.nodeId.substringAfter(':', "").split('.')
         if (parts.firstOrNull() != "0" || parts.size > ScreenTreeReader.MAX_DEPTH + 1) {
@@ -169,10 +169,8 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
             val arguments = if (action == NativeNodeAction.SET_TEXT) Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
             } else null
-            // Resolving and refreshing can cross a local permission expiry/revocation.
-            beforeDispatch()
-            checkGeneration(generation)
-            return node.raw.performAction(nativeAction, arguments)
+            dispatch.before { checkGeneration(generation) }
+            return node.raw.performAction(nativeAction, arguments).also { if (it) dispatch.confirm() }
         } catch (failure: ScreenOperationException) { throw failure }
         catch (failure: ScreenAuthorizationException) { throw failure }
         catch (_: SecurityException) { throw ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE") }
@@ -184,42 +182,46 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
     }
 
     override suspend fun gesture(points: List<Pair<Int, Int>>, durationMs: Long, generation: Long,
-        beforeDispatch: () -> Unit, drag: Boolean): Boolean {
+        dispatch: ScreenDispatch, drag: Boolean): Boolean {
         val path = Path().apply {
             moveTo(points.first().first.toFloat(), points.first().second.toFloat())
             for (point in points.drop(1)) lineTo(point.first.toFloat(), point.second.toFloat())
         }
         if (!drag) {
             val stroke = GestureDescription.StrokeDescription(path, 0, durationMs)
-            return dispatch(stroke, durationMs, generation, beforeDispatch)
+            return dispatchStroke(stroke, durationMs, generation, dispatch, completesAction = true)
         }
         // Android's continued stroke holds the finger down before moving the same pointer.
         val holdPath = Path().apply { moveTo(points.first().first.toFloat(), points.first().second.toFloat()) }
         val hold = GestureDescription.StrokeDescription(holdPath, 0, 500, true)
-        if (!dispatch(hold, 500, generation, beforeDispatch)) return false
+        if (!dispatchStroke(hold, 500, generation, dispatch, completesAction = false)) return false
         // The hold may already have triggered an application's long-click. A failure
         // before/during the continuation must never claim that no operation happened.
         try {
             val movement = hold.continueStroke(path, 0, durationMs, false)
-            if (!dispatch(movement, durationMs, generation, beforeDispatch)) throw ScreenOperationException("SCREEN_ACTION_OUTCOME_UNKNOWN")
+            if (!dispatchStroke(movement, durationMs, generation, dispatch, completesAction = true)) {
+                throw ScreenOperationException("SCREEN_ACTION_OUTCOME_UNKNOWN")
+            }
             return true
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { throw ScreenOperationException("SCREEN_ACTION_OUTCOME_UNKNOWN") }
     }
 
-    private suspend fun dispatch(stroke: GestureDescription.StrokeDescription, durationMs: Long,
-        generation: Long, beforeDispatch: () -> Unit): Boolean {
+    private suspend fun dispatchStroke(stroke: GestureDescription.StrokeDescription, durationMs: Long,
+        generation: Long, dispatch: ScreenDispatch, completesAction: Boolean): Boolean {
         val settled = CompletableDeferred<Unit>()
         var dispatched = false
         try {
             return withTimeout(durationMs + 1500) {
                 currentCoroutineContext().ensureActive()
-                beforeDispatch()
-                checkGeneration(generation)
                 suspendCancellableCoroutine { continuation ->
                     val gesture = GestureDescription.Builder().addStroke(stroke).build()
+                    val accessibility = service()
+                    val handler = Handler(Looper.getMainLooper())
                     val callback = object : AccessibilityService.GestureResultCallback() {
                         override fun onCompleted(gestureDescription: GestureDescription?) {
+                            // 最后一段完成即记录事实，协程可能因断线而无法恢复。
+                            if (completesAction) dispatch.confirm()
                             settled.complete(Unit)
                             if (continuation.isActive) continuation.resume(true)
                         }
@@ -228,8 +230,9 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
                             if (continuation.isActive) continuation.resumeWithException(ScreenOperationException("SCREEN_ACTION_OUTCOME_UNKNOWN"))
                         }
                     }
+                    dispatch.before { checkGeneration(generation) }
                     val accepted = try {
-                        service().dispatchGesture(gesture, callback, Handler(Looper.getMainLooper()))
+                        accessibility.dispatchGesture(gesture, callback, handler)
                     } catch (_: SecurityException) { throw ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE") }
                     dispatched = accepted
                     if (!accepted && continuation.isActive) continuation.resume(false)
@@ -249,7 +252,7 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
         }
     }
 
-    override fun global(action: String, generation: Long, beforeDispatch: () -> Unit): Boolean {
+    override fun global(action: String, generation: Long, dispatch: ScreenDispatch): Boolean {
         checkGeneration(generation)
         val nativeAction = when (action) {
             "back" -> AccessibilityService.GLOBAL_ACTION_BACK
@@ -260,22 +263,21 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
             else -> throw ScreenOperationException("SCHEMA_INVALID")
         }
         val accessibility = service()
-        beforeDispatch()
-        checkGeneration(generation)
-        return try { accessibility.performGlobalAction(nativeAction) }
+        dispatch.before { checkGeneration(generation) }
+        return try { accessibility.performGlobalAction(nativeAction).also { if (it) dispatch.confirm() } }
         catch (_: SecurityException) { throw ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE") }
     }
 
-    override fun launch(packageName: String, generation: Long, beforeDispatch: () -> Unit): Boolean {
+    override fun launch(packageName: String, generation: Long, dispatch: ScreenDispatch): Boolean {
         checkGeneration(generation)
         val intent = context.packageManager.getLaunchIntentForPackage(packageName)
             ?: throw ScreenOperationException("SCREEN_APP_NOT_FOUND")
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val accessibility = service()
-        beforeDispatch()
-        checkGeneration(generation)
+        dispatch.before { checkGeneration(generation) }
         return try {
             accessibility.startActivity(intent)
+            dispatch.confirm()
             true
         } catch (_: SecurityException) { throw ScreenOperationException("SCREEN_APP_LAUNCH_DENIED") }
         catch (_: android.content.ActivityNotFoundException) { throw ScreenOperationException("SCREEN_APP_NOT_FOUND") }

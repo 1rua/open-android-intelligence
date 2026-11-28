@@ -393,6 +393,63 @@ test('超长回执直接在内存中分块读取并校验字节长度、SHA-256 
   assert.equal(fallbackDownloadCalled, false);
 });
 
+test('长屏幕动作回执在文件读取期间失去读屏许可时，交付同一请求裁剪后的观察结果', async (t) => {
+  const request_id = 'target-screen-action-0001';
+  const taskSessionId = 'task-1';
+  const facts = { request_id, taskSessionId, state: 'completed', execution: { status: 'succeeded' } };
+  const raw = Buffer.from(JSON.stringify({
+    ...facts, resultAvailable: true, result: { performed: true },
+    ui: { snapshotId: 'snapshot-old', nodes: ['旧屏幕正文'.repeat(60_000)] },
+    artifacts: [{ artifactId: 'old-screenshot' }],
+  }));
+  const version = `sha256:${createHash('sha256').update(raw).digest('hex')}`;
+  const artifactId = `result-${request_id}`;
+  const path = `artifacts/${artifactId}`;
+  const summary = { ...facts, resultAvailable: true, resultArtifact: { artifactId, path, bytes: raw.length, version } };
+  const redacted = {
+    ...facts, resultAvailable: true, result: { performed: true },
+    ui: { snapshotId: null, nodes: [], packageName: null, foregroundPackage: null, observationError: 'LOCAL_AUTHORIZATION_CHANGED' },
+    artifacts: [],
+  };
+
+  for (const [label, failMethod, failCall] of [
+    ['首次 stat', 'stat', 1],
+    ['第二块 readBytes', 'readBytes', 2],
+    ['末次 stat', 'stat', 2],
+  ]) {
+    await t.test(label, async () => {
+      const taskHistory = [assistantRecord(summary)];
+      let callsBeforeRevocation = 0;
+      const runtime = receiptRuntime({
+        taskHistory,
+        scopedFiles(method, args) {
+          assert.equal(args.workspaceFileScopeId, taskSessionId);
+          assert.equal(args.path, path);
+          if (method === failMethod && ++callsBeforeRevocation === failCall) {
+            taskHistory[0] = assistantRecord(redacted);
+            throw Object.assign(new Error('手机产物不可用'), { code: 'CONTROL_ARTIFACT_UNAVAILABLE' });
+          }
+          const file = { absolutePath: `/phone-capabilities/${taskSessionId}/${path}`, version, bytes: raw.length };
+          if (method === 'stat') return file;
+          assert.equal(method, 'readBytes');
+          const { offset, length } = args.range;
+          const end = Math.min(raw.length, offset + length);
+          return { ...file, offset, data: new Uint8Array(raw.subarray(offset, end)), eof: end === raw.length };
+        },
+      });
+      const result = await new PhoneMcpBridge(runtime, authority).call('request_result', {
+        ...fixed, taskSessionId, targetRequestId: request_id,
+      });
+      assert.deepEqual(result, { ...fixed, ...redacted });
+      assert.deepEqual(runtime.calls.filter(call => call.operation === 'remote_read_session').map(call => call.args), [
+        { ...fixed, sessionId: taskSessionId },
+        { ...fixed, sessionId: taskSessionId },
+      ]);
+      assert.equal(runtime.calls.some(call => ['remote_send_message', 'remote_download_file'].includes(call.operation)), false);
+    });
+  }
+});
+
 test('旧任务退出目录报 SESSION_NOT_IN_WORKSPACE 时回查同一目标 control-bus，同时保留授权与连接错误失败语义', async () => {
   // 1. 手机重启后原任务退出目录，remote_read_session 抛出 SESSION_NOT_IN_WORKSPACE -> 回查 control-bus request.status
   const retiredRuntime = receiptRuntime({

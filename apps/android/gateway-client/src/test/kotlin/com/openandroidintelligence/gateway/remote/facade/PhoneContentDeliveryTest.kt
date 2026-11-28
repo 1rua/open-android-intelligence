@@ -36,7 +36,8 @@ class PhoneContentDeliveryTest {
         override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation): PhoneControlResult {
             context.beforeDispatch()
             val screenAction = operation is ControlOperation.Screen
-            return PhoneControlResult(ControlValue.Object(if (screenAction) mapOf("performed" to ControlValue.Boolean(true))
+            return PhoneControlResult(ControlValue.Object(if (screenAction) mapOf(
+                "performed" to ControlValue.Boolean(true), "secret" to ControlValue.Text(SECRET))
                     else mapOf("secret" to ControlValue.Text(SECRET))),
                 listOf(ControlArtifact(artifactIdForRequest(context.scope.key.requestId), "image/webp", "version", SECRET.toByteArray())), requireContentAccess = { access ->
                     lastContentAccess = access
@@ -45,7 +46,11 @@ class PhoneContentDeliveryTest {
                         throw ControlRequestException("REMOTE_AUTHORIZATION_CHANGED")
                     }
                     if (!contentCurrent || contentCurrentByRequest[context.scope.key.requestId] == false) throw ControlRequestException("PUSH_DELIVERY_REVOKED")
-                }, ui = if (screenAction) ControlValue.Object(mapOf("secret" to ControlValue.Text(SECRET))) else null)
+                }, ui = if (screenAction) ControlValue.Object(mapOf(
+                    "snapshotId" to ControlValue.Text("private-snapshot"),
+                    "nodes" to ControlValue.Array(listOf(ControlValue.Text(SECRET))),
+                    "settled" to ControlValue.Boolean(true), "reason" to ControlValue.Text("quiet"),
+                )) else null)
         }
         override fun cancel(scope: ControlRequestScope) {}
         override fun capabilities(access: ControlAccessBinding): ControlValue.Object {
@@ -140,18 +145,97 @@ class PhoneContentDeliveryTest {
                 "args":{"snapshotId":"test-snapshot", "globalAction":"home"}}""")
             bus.submit(access, task, request)
             runCurrent()
+            val buffered = bus.history(access, task)
             if (!revokeBeforePublish) assertTrue(Json.canonical(bus.receipt(access, task, request.requestId)).contains(SECRET))
             executor.contentCurrent = false
-            val receipt = Json.canonical(bus.receipt(access, task, request.requestId))
-            assertTrue(receipt.contains("\"status\":\"succeeded\""))
-            assertTrue(receipt.contains("\"performed\":true"))
-            assertFalse(receipt.contains(SECRET))
-            assertFalse(receipt.contains("\"ui\":"))
+            denied("CONTROL_ARTIFACT_UNAVAILABLE") { bus.artifact(access, task, artifactId(request.requestId)) }
+            val receipt = JsonFields.obj(bus.receipt(access, task, request.requestId))
+            assertEquals("succeeded", JsonFields.string(JsonFields.obj(JsonFields.field(receipt, "execution")), "status"))
+            assertEquals(Json.of(mapOf("performed" to true)), JsonFields.field(receipt, "result"))
+            val ui = JsonFields.obj(JsonFields.field(receipt, "ui"))
+            assertEquals(JsonValue.JNull, JsonFields.field(ui, "snapshotId"))
+            assertEquals(Json.of(emptyList<Any>()), JsonFields.field(ui, "nodes"))
+            assertEquals("LOCAL_AUTHORIZATION_CHANGED", JsonFields.string(ui, "observationError"))
+            assertEquals(true, JsonFields.bool(ui, "settled"))
+            assertEquals("quiet", JsonFields.string(ui, "reason"))
+            assertEquals(Json.of(emptyList<Any>()), JsonFields.field(receipt, "artifacts"))
+            val text = Json.canonical(requireNotNull(receipt))
+            assertFalse(text.contains(SECRET))
+            assertFalse(text.contains("private-snapshot"))
             executor.contentCurrent = true
             denied("CONTROL_ARTIFACT_UNAVAILABLE") { bus.artifact(access, task, artifactId(request.requestId)) }
-            val history = Json.canonical(bus.history(access, task))
-            assertTrue(history.contains("performed"))
-            assertFalse(history.contains(SECRET))
+            val history = bus.history(access, task)
+            val events = bus.eventsSince(access, task, -1)
+            val sanitized = bus.sanitizeContent(access, task, buffered)
+            for (page in listOf(history, Json.of(mapOf("records" to events)), sanitized)) {
+                val records = JsonFields.objects(JsonFields.obj(page), "records")
+                assertEquals(text, assistantText(records))
+                assertFalse(Json.canonical(page).contains(SECRET))
+                assertFalse(Json.canonical(page).contains("private-snapshot"))
+            }
+        }
+    }
+
+    private fun assistantText(records: List<JsonValue.JObject>): String? {
+        val event = records.map { JsonFields.obj(JsonFields.field(it, "event")) }
+            .single { JsonFields.string(it, "type") == "assistant/message" }
+        val data = JsonFields.obj(JsonFields.field(event, "data"))
+        val message = JsonFields.obj(JsonFields.field(data, "message"))
+        val text = JsonFields.string(JsonFields.objects(message, "content").single(), "text")
+        val chunk = JsonFields.objects(data, "stream").map { JsonFields.obj(JsonFields.field(it, "chunk")) }
+            .single { JsonFields.string(it, "type") == "text-delta" }
+        assertEquals(text, JsonFields.string(chunk, "text"))
+        return text
+    }
+
+    @Test fun 正文降级后仍在每次交付前复核安全元数据许可() = runTest {
+        for (revokeBeforePublish in listOf(true, false)) {
+            var bodyAllowed = !revokeBeforePublish
+            var metadataAllowed = true
+            val checked = mutableListOf<ControlAccessBinding>()
+            val executor = object : PhoneControlExecutor {
+                override fun requireCurrentAccess(access: ControlAccessBinding) = Unit
+                override fun cancel(scope: ControlRequestScope) = Unit
+                override fun capabilities(access: ControlAccessBinding) = ControlValue.Object(emptyMap())
+                override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation): PhoneControlResult {
+                    context.beforeDispatch()
+                    return PhoneControlResult(
+                        result = ControlValue.Object(mapOf("value" to ControlValue.Text(SECRET))),
+                        requireContentAccess = { if (!bodyAllowed) throw ControlRequestException("LOCAL_AUTHORIZATION_CHANGED") },
+                        contentUnavailableResult = ControlValue.Object(mapOf("state" to ControlValue.Text("finished"))),
+                        requireContentUnavailableAccess = { binding ->
+                            checked += binding
+                            if (!metadataAllowed) throw ControlRequestException("LOCAL_AUTHORIZATION_CHANGED")
+                        },
+                    )
+                }
+            }
+            val bus = PhoneControlBus(this, Ledger(), executor, phoneFacadeTestStrings)
+            val task = bus.create(access)
+            val request = request()
+            bus.submit(access, task, request)
+            runCurrent()
+            bodyAllowed = false
+            val successor = access.copy(connectionId = "successor", connectionGeneration = 2)
+            val receipt = JsonFields.obj(bus.receipt(successor, task, request.requestId))
+            assertEquals("completed", JsonFields.string(receipt, "state"))
+            assertEquals(Json.of(mapOf("state" to "finished")), JsonFields.field(receipt, "result"))
+            assertFalse(Json.canonical(requireNotNull(receipt)).contains(SECRET))
+            assertEquals(successor, checked.last())
+            val buffered = bus.history(successor, task)
+            assertEquals(Json.canonical(receipt), assistantText(JsonFields.objects(JsonFields.obj(buffered), "records")))
+
+            metadataAllowed = false
+            bodyAllowed = true
+            val minimal = JsonFields.obj(bus.receipt(successor, task, request.requestId))
+            assertEquals("completed", JsonFields.string(minimal, "state"))
+            assertEquals(false, JsonFields.bool(minimal, "resultAvailable"))
+            assertNull(JsonFields.field(minimal, "result"))
+            for (page in listOf(bus.history(successor, task), bus.sanitizeContent(successor, task, buffered))) {
+                assertEquals(Json.canonical(requireNotNull(minimal)), assistantText(JsonFields.objects(JsonFields.obj(page), "records")))
+                assertFalse(Json.canonical(page).contains(SECRET))
+                assertFalse(Json.canonical(page).contains("finished"))
+            }
         }
     }
 

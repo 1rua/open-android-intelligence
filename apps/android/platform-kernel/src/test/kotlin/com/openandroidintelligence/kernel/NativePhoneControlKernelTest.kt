@@ -114,6 +114,58 @@ class NativePhoneControlKernelTest {
             PhoneLocalControlUiRegistry.current = oldUi
         }
     }
+
+    @Test fun 原生端口确认动作后撤销读屏许可仅拦截观察(): Unit = runBlocking {
+        val holder = PairingGrantStateHolder(InMemoryPairingGrantStore(), AndroidAuditStore())
+        val binding = RemoteCapabilityBinding(access()) { true }
+        holder.attachRemoteConnection(binding)
+        val read = "kernel.screen.read"
+        val primitives = setOf(read, "kernel.screen.control")
+        val automaticRead = CapabilityPolicy(mode = CapabilityAuthorizationMode.AUTOMATIC)
+        holder.updateCapabilityPolicy(read, automaticRead)
+        val kernel = NativePhoneControlKernel(holder, holder.authorization, { primitives }, { primitives },
+            holder::capabilityPolicy, { false })
+        val oldScreen = NativePhoneScreenRegistry.current
+        val oldUi = PhoneLocalControlUiRegistry.current
+        var effects = 0
+        NativePhoneScreenRegistry.current = object : NativePhoneScreenPort {
+            override fun availability(): String? = null
+            override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation, revalidate: () -> Unit,
+                mayRead: () -> Boolean): PhoneControlResult {
+                revalidate()
+                context.beforeDispatch()
+                effects++
+                assertTrue(mayRead())
+                holder.updateCapabilityPolicy(read, automaticRead.copy(enabled = false))
+                return PhoneControlResult(ControlValue.Object(mapOf("performed" to ControlValue.Boolean(true))),
+                    ui = ControlValue.Object(mapOf("snapshotId" to ControlValue.Text("observed"))))
+            }
+            override fun stop() = Unit
+        }
+        PhoneLocalControlUiRegistry.current = object : PhoneLocalControlUi {
+            override suspend fun confirm(requestId: String, capability: String, localParameters: String?) = error("本用例独立签发操控批准")
+            override suspend fun executing(requestId: String) = Unit
+            override suspend fun finish(requestId: String) = Unit
+            override fun emergencyStop() = Unit
+            override val protectedBounds = null
+        }
+        try {
+            val operation = ControlOperation.Screen("snapshot", ScreenAction.Global("home"))
+            val context = request(binding.access)
+            kernel.approve(context, binding, operation)
+            val result = kernel.execute(context, binding, operation) { binding }
+            assertEquals(1, effects)
+            assertEquals(ControlValue.Boolean(true), result.result.values["performed"])
+            val checkObservation = requireNotNull(result.requireContentAccess)
+            assertThrows(ControlRequestException::class.java) { checkObservation(binding.access) }
+            holder.updateCapabilityPolicy(read, automaticRead)
+            assertThrows(ControlRequestException::class.java) { checkObservation(binding.access) }
+        } finally {
+            NativePhoneScreenRegistry.current = oldScreen
+            PhoneLocalControlUiRegistry.current = oldUi
+        }
+    }
+
     @Test fun revokedConnectionAndLocalOffDecisionRejectEvenAfterApproval() {
         val holder = PairingGrantStateHolder(InMemoryPairingGrantStore(), AndroidAuditStore())
         var current = true; val access = access(); val binding = RemoteCapabilityBinding(access) { current }; holder.attachRemoteConnection(binding)
