@@ -499,12 +499,17 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         // Codex 分页可能截去 turn/start，只能用日志末轮的编号和结束记录核对 Host 的活跃轮次。
         val openNumberedTurn = lastHistoricalNumberedTurn?.takeUnless { it == endedHistoricalNumberedTurn }
         val openTurn = historicalTurnId ?: openNumberedTurn?.toString().takeUnless { inferTrailingActiveTurnAlias }
-        if (inferTrailingActiveTurnAlias ||
-            (latestTurnNumber != null && openNumberedTurn == latestTurnNumber && openTurn == latestTurnNumber.toString())) {
+        val codexTailMatches = !inferTrailingActiveTurnAlias && latestTurnNumber != null &&
+            openNumberedTurn == latestTurnNumber && openTurn == latestTurnNumber.toString()
+        if (inferTrailingActiveTurnAlias || codexTailMatches) {
             alignHistoricalTurnWithActive(openTurn, reportedActiveGen)
         }
         val aligned = if (inferTrailingActiveTurnAlias) emptyList() else alignCodexHistoryRows(source)
         val activeGen = reportedActiveGen?.takeUnless { !inferTrailingActiveTurnAlias && terminal(it) != null }
+        // 冷打开时可能没有收到实时 turn/started，由已核对的首屏恢复轮次以接收后续终态。
+        if (codexTailMatches && generationId == null && activeGen != null && matchesTurnIdentity(openTurn, activeGen)) {
+            confirmGeneration(activeGen)
+        }
         val skipAcpFlush = activeGen != null &&
             acpMessageId?.startsWith("history-acp:") == true &&
             (matchesTurnIdentity(rows[acpMessageId]?.generationId, activeGen) ||

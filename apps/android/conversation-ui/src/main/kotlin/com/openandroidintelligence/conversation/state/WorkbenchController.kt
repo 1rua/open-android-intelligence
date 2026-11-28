@@ -22,6 +22,7 @@ import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.conversation.workbench.OriginalImagePolicy
 import com.openandroidintelligence.conversation.workbench.ConversationTitleResolver
 import com.openandroidintelligence.conversation.workbench.compressOriginalImageForViewer
+import com.openandroidintelligence.conversation.workbench.mayContainExecutionMarkup
 import com.openandroidintelligence.conversation.workbench.readOriginalBytes
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
@@ -789,7 +790,20 @@ class WorkbenchController(
             cachedMessage?.let { rememberTools(it, StreamPresentationOrigin.SNAPSHOT) }
             rememberTools(message, origin)
         }
-        streamPresentations[message.id] = StreamPresentationMetadata(textOrigin, revision, toolOrigins)
+        val snapshotTextLength = when {
+            textOrigin == StreamPresentationOrigin.SNAPSHOT -> messageTextOf(message)
+                .takeIf(::mayContainExecutionMarkup)?.length ?: 0
+            previous?.snapshotTextLength == 0 || previousMessage == null -> 0
+            else -> {
+                val previousText = messageTextOf(previousMessage)
+                val prefixLength = previous?.snapshotTextLength
+                    ?: (previousText.takeIf(::mayContainExecutionMarkup)?.length ?: 0)
+                prefixLength.takeIf {
+                    it in 1..previousText.length && messageTextOf(message).regionMatches(0, previousText, 0, it)
+                } ?: 0
+            }
+        }
+        streamPresentations[message.id] = StreamPresentationMetadata(textOrigin, revision, toolOrigins, snapshotTextLength)
     }
     private data class MessageStatusReceipt(
         val status: com.openandroidintelligence.conversation.ports.AgentMessageStatus,

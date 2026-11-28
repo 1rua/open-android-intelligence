@@ -120,6 +120,7 @@ data class AssistantTimelineEntryDto(
     val timelineSteps: List<AssistantTimelineStepDto> = emptyList(),
     val orderSequence: Long? = null,
     val toolPresentationOrigins: Map<String, String> = emptyMap(),
+    val snapshotTextLength: Int = 0,
 )
 
 data class AssistantReasoningDto(val id: String, val text: String, val bodyOffset: Int, val complete: Boolean)
@@ -390,6 +391,7 @@ fun TimelineEntry.toDto(): AssistantTimelineEntryDto = AssistantTimelineEntryDto
     presentationOrigin = presentation?.origin?.name,
     presentationRevision = presentation?.revision ?: 0L,
     toolPresentationOrigins = presentation?.toolOrigins.orEmpty().mapValues { it.value.name },
+    snapshotTextLength = presentation?.snapshotTextLength ?: 0,
     reasoning = reasoning.map { AssistantReasoningDto(it.id, it.text, it.bodyOffset, it.complete) },
     timelineSteps = timelineSteps.map { step ->
         when (step) {
@@ -481,7 +483,8 @@ fun AssistantTimelineEntryDto.toTimelineEntry(): TimelineEntry {
                 val toolOrigins = toolPresentationOrigins.mapNotNull { (stepId, name) ->
                     StreamPresentationOrigin.entries.firstOrNull { it.name == name }?.let { stepId to it }
                 }.toMap()
-                StreamPresentationMetadata(rowOrigin, presentationRevision, toolOrigins)
+                val snapshotLength = snapshotTextLength.takeIf { sanitizedText == text && it in 0..text.length } ?: 0
+                StreamPresentationMetadata(rowOrigin, presentationRevision, toolOrigins, snapshotLength)
             },
         reasoning = rebasedReasoning,
         timelineSteps = rebasedTimelineSteps,
@@ -621,6 +624,9 @@ object AssistantWireBudget {
                 val originalText = entry.text
                 entry.copy(
                     text = truncateText(originalText),
+                    presentation = entry.presentation?.let { presentation ->
+                        presentation.copy(snapshotTextLength = rebaseTruncatedOffset(presentation.snapshotTextLength, originalText))
+                    },
                     reasoning = entry.reasoning.map {
                         it.copy(
                             text = truncateText(it.text),
@@ -827,6 +833,7 @@ private fun AssistantTimelineEntryDto.toJson(): JSONObject = JSONObject().apply 
     executionGenerationState?.let { put("executionGenerationState", it) }
     presentationOrigin?.let { put("presentationOrigin", it); put("presentationRevision", presentationRevision) }
     if (toolPresentationOrigins.isNotEmpty()) put("toolPresentationOrigins", JSONObject(toolPresentationOrigins))
+    if (snapshotTextLength > 0) put("snapshotTextLength", snapshotTextLength)
     put("reasoning", reasoning.toJsonArray { block -> JSONObject().apply {
         put("id", block.id); put("text", block.text); put("bodyOffset", block.bodyOffset); put("complete", block.complete)
     } })
@@ -929,6 +936,7 @@ private fun JSONObject.toTimelineEntryDto(): AssistantTimelineEntryDto = Assista
     executionGenerationState = stringOrNull("executionGenerationState"),
     presentationOrigin = stringOrNull("presentationOrigin"),
     presentationRevision = optLong("presentationRevision", 0L),
+    snapshotTextLength = optInt("snapshotTextLength", 0),
     toolPresentationOrigins = optJSONObject("toolPresentationOrigins")?.let { origins ->
         origins.keys().asSequence().mapNotNull { stepId -> origins.stringOrNull(stepId)?.let { stepId to it } }.toMap()
     }.orEmpty(),

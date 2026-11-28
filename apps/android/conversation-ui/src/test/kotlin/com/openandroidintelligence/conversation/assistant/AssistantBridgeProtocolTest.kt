@@ -97,6 +97,18 @@ class AssistantBridgeProtocolTest {
         assertEquals(listOf("restored" to true, "fresh" to false), tools.map { it.nativeStepId to it.isSnapshot })
     }
 
+    @Test fun 恢复的旧格式工具来源可经系统助理桥接传递() {
+        val snapshot = "```bash\n\$ adb devices\n设备已连接\n```"
+        val entry = assistantEntry("stream", "$snapshot\n\n```bash\n\$ adb shell pwd\n/data\n```", streaming = true).copy(
+            presentation = StreamPresentationMetadata(StreamPresentationOrigin.LIVE, 2L, snapshotTextLength = snapshot.length),
+        )
+        val state = requireNotNull(decodeState(encodeState(AssistantStateDto(timeline = listOf(entry.toDto())))))
+        val restored = decodeTimeline(state).single()
+        assertEquals(entry.presentation, restored.presentation)
+        val run = (TimelineDisplayModel().build(listOf(restored)).single() as TimelineDisplayItem.Execution).run
+        assertEquals(listOf(true, false), run.steps.filterIsInstance<ExecutionStep.ToolCall>().map { it.isSnapshot })
+    }
+
     private fun assistantEntry(
         key: String,
         text: String,

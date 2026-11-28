@@ -154,6 +154,31 @@ class WorkbenchRenderReuseTest {
         }
     }
 
+    @Test
+    fun `重连快照里的旧格式工具与同帧新工具各自保留来源`() = runTest {
+        val repository = Repository()
+        val controller = controller(repository)
+        try {
+            runCurrent()
+            val rowId = "remote-stream:legacy-markdown"
+            val recoveredText = "```bash\n\$ adb devices\n设备已连接\n```"
+            val freshText = "```bash\n\$ adb shell pwd\n/data\n```"
+            repository.events.emit(stream(rowId, "gen_a", recoveredText).copy(
+                presentationOrigin = StreamPresentationOrigin.SNAPSHOT,
+            ))
+            repository.events.emit(stream(rowId, "gen_a", "$recoveredText\n\n$freshText").copy(
+                revision = 2L, presentationOrigin = StreamPresentationOrigin.LIVE,
+            ))
+            runCurrent()
+
+            val items = TimelineDisplayModel().build(rows(controller), controller.state.value.generation)
+            val tools = (items.single() as TimelineDisplayItem.Execution).run.steps.filterIsInstance<ExecutionStep.ToolCall>()
+            assertEquals(listOf(true, false), tools.map { it.isSnapshot })
+        } finally {
+            controller.close()
+        }
+    }
+
     private fun rows(controller: WorkbenchController) = (controller.state.value.timeline as Loadable.Ready).value
 
     private var eventNumber = 0

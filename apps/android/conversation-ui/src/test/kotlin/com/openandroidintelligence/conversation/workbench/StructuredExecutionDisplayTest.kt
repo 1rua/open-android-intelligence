@@ -106,6 +106,27 @@ class StructuredExecutionDisplayTest {
     }
 
     @Test
+    fun steeringBeforeFinalAnswerKeepsEarlierAttachmentInProcess() {
+        val attachment = entry("temporary", "turn", steps = listOf(step("export"))).copy(
+            attachments = listOf(TimelineAttachment("draft", "临时报告.pdf", "application/pdf")),
+        )
+        val steering = entry("steering", "turn", "继续检查").copy(isUser = true, sender = "user")
+        val answer = entry("answer", "turn", "核对完成。")
+
+        for (reasoning in listOf(emptyList(), listOf(MessageReasoning("thought", "先导出一份临时报告", 0, true)))) {
+            val process = attachment.copy(reasoning = reasoning)
+            val items = TimelineDisplayModel().build(listOf(process, steering, answer), GenerationState.COMPLETED)
+            assertEquals(3, items.size)
+            val beforeSteering = (items.first() as TimelineDisplayItem.Execution).run
+            assertFalse(beforeSteering.hasCompletedFinalAnswer)
+            assertEquals(listOf(process.key), beforeSteering.steps.filterIsInstance<ExecutionStep.Attachments>().map { it.entryKey })
+            assertEquals(listOf("export"), beforeSteering.steps.filterIsInstance<ExecutionStep.ToolCall>().map { it.nativeStepId })
+            assertEquals(steering, (items[1] as TimelineDisplayItem.Single).entry)
+            assertEquals(answer, (items.last() as TimelineDisplayItem.Single).entry)
+        }
+    }
+
+    @Test
     fun nativeStepsAreOneCardBeforeIndependentFinalAnswer() {
         val items = TimelineDisplayModel().build(listOf(
             entry("call-message-one", "g-one", steps = listOf(step("call-one"))),

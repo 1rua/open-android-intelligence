@@ -1747,16 +1747,21 @@ class CrossBackendExecutionOrderTest {
                 val firstPage = repo.timeline(local, PageRequest())
                 assertEquals(3, firstPage.messages.size)
                 assertEquals(NativeExecutionStatus.RUNNING, firstPage.messages.single { it.id == "history-tool:current-call" }.executionSteps.single().status)
+                assertEquals(nativeTurn, repo.generationSnapshot.value.generationId)
+                assertEquals(GenerationState.RUNNING, repo.generationSnapshot.value.state)
 
                 frames.emit(codex("item/agentMessage/delta", "turnId" to nativeTurn, "itemId" to "current-answer", "delta" to "检查"))
                 frames.emit(codex("item/completed", "turnId" to nativeTurn, "item" to obj("id" to "current-answer", "type" to "agentMessage", "text" to "检查完成")))
                 frames.emit(codex("turn/completed", "turn" to obj("id" to nativeTurn, "status" to "completed")))
                 runCurrent()
+                assertEquals(nativeTurn, repo.generationSnapshot.value.generationId)
+                assertEquals(GenerationState.COMPLETED, repo.generationSnapshot.value.state)
 
                 val messages = repo.fetchReconciliationSnapshot(local).messages.associateBy { it.id }
                 val answer = messages.getValue("current-answer")
                 assertEquals("CONFIRMED", answer.state)
                 assertEquals(nativeTurn, answer.generationId)
+                assertEquals(GenerationState.COMPLETED, repo.generationSnapshot.value.state)
                 assertEquals(NativeExecutionStatus.UNKNOWN, messages.getValue("history-tool:current-call").executionSteps.single().status)
                 for (historical in firstPage.messages) {
                     assertEquals("首屏行 ${historical.id} 应与实时终答共用原生轮次", answer.generationId, historical.generationId)
