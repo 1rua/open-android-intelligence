@@ -566,6 +566,7 @@ class ContextInjectionMirrorAndNotificationTest {
         val convId = "conv-xml-preserve"
         val clientId = ClientMessageId("cli-xml-1")
         val xmlMessage = "<tools><tool>calculator</tool></tools>\n\n请解释这段 XML"
+        val hostPrefix = "<environment_context><cwd>/repo</cwd></environment_context>\n"
 
         localMirror.saveSendAtoms(
             convId,
@@ -585,7 +586,7 @@ class ContextInjectionMirrorAndNotificationTest {
             message = TimelineMessage(
                 id = "srv-xml-1",
                 sender = "user",
-                parts = listOf(MessagePart.Text(xmlMessage)),
+                parts = listOf(MessagePart.Text(hostPrefix + xmlMessage)),
                 timestamp = 110L,
                 state = "CONFIRMED",
                 conversationId = ConversationId(convId),
@@ -595,8 +596,10 @@ class ContextInjectionMirrorAndNotificationTest {
         )
         localMirror.apply(echoEvent)
         val projectedEvent = localMirror.projectEvent(echoEvent) as VerifiedConversationEvent.TimelineUpsert
-        assertEquals(xmlMessage, (projectedEvent.message.parts.single() as MessagePart.Text).value)
-        assertEquals(xmlMessage, (localMirror.loadSendAtoms(convId).single().parts.single() as MessagePart.Text).value)
+        assertEquals("回显投影只应剥离 Host 环境前缀", listOf(MessagePart.Text(xmlMessage)), projectedEvent.message.parts)
+        val storedEchoAtom = mirror(scope).loadSendAtoms(convId).single { it.clientMessageId == clientId }
+        assertEquals(echoEvent.message.id, storedEchoAtom.messageId)
+        assertEquals("回显后恢复的本地发送记录应保持用户原稿", listOf(MessagePart.Text(xmlMessage)), storedEchoAtom.parts)
 
         // 对照：即便本地发送原稿含会被投影剥离的前缀，镜像事件回显原稿时 LocalSendAtom 仍保留用户原稿不被投影覆盖丢失
         val clientId2 = ClientMessageId("cli-xml-raw-draft")
@@ -645,7 +648,7 @@ class ContextInjectionMirrorAndNotificationTest {
             message = TimelineMessage(
                 id = "srv-tools-inj",
                 sender = "user",
-                parts = listOf(MessagePart.Text("<tools source=\"system\"><tool>bash</tool></tools>\n\n请解释这段 XML")),
+                parts = listOf(MessagePart.Text(hostPrefix + "<tools source=\"system\"><tool>bash</tool></tools>\n\n请解释这段 XML")),
                 timestamp = 140L,
                 state = "CONFIRMED",
                 conversationId = ConversationId(convId),
@@ -661,10 +664,10 @@ class ContextInjectionMirrorAndNotificationTest {
         val scope = testScope("mirror_full_long_title")
         val localMirror = mirror(scope)
         val convId = "conv-long-title"
-        val longTitle172 = "完整重命名会话标题-" + "甲".repeat(155) + "-后缀172字"
+        val longTitle172 = "完整重命名  会话标题-" + "甲".repeat(153) + "-后缀172字"
         assertEquals(172, longTitle172.length)
 
-        // 1. save() + 离线重开 load() 完整保留 172 字标题（workbench.title 与 threads 均不截断为 160 字）
+        // 1. 保存并离线重开后，活跃会话和会话列表均保留完整标题与连续空格。
         localMirror.save(
             com.openandroidintelligence.conversation.state.WorkbenchCheckpoint(
                 threads = listOf(ConversationSummary(ConversationId(convId), longTitle172, 100L)),
@@ -687,7 +690,7 @@ class ContextInjectionMirrorAndNotificationTest {
         assertEquals("threads() 必须完整保留 172 字标题", longTitle172, reopenedAfterSave.threads()!!.single().title)
 
         // 2. TitleUpdated 事件（apply + projectEvent）完整保留 172 字标题，并净化含注入标记的长标题
-        val updatedLongTitle172 = "更新后的完整标题-" + "乙".repeat(156) + "-末尾172字"
+        val updatedLongTitle172 = "更新后的  完整标题-" + "乙".repeat(154) + "-末尾172字"
         assertEquals(172, updatedLongTitle172.length)
         val titleEvent = VerifiedConversationEvent.TitleUpdated(
             eventId = "ev-title-long",

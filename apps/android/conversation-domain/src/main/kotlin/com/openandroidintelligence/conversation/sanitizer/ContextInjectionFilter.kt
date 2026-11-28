@@ -381,7 +381,7 @@ object ContextInjectionFilter {
         "agents_md",
     )
 
-    /** 容易与用户普通 XML 示例冲突的裸单词标签；仅在相邻已剥离信封、携带显式注入属性或具备机器指令/工具声明正文特征时剥离。 */
+    /** 容易与用户普通 XML 示例冲突的裸单词标签，须凭自身的注入属性或正文特征判定。 */
     private val CONDITIONAL_SINGLE_WORD_ENVELOPE_TAGS = setOf(
         "tools",
         "memory",
@@ -1505,25 +1505,29 @@ object ContextInjectionFilter {
         messages.mapNotNull { projectMessage(it) }
 
     /**
-     * 净化完整会话标题：过滤上下文注入信封与内部提示、折叠换行为单行，但不截断合法长标题长度。
-     * 供标题持久化、会话列表元数据、重命名及标题更新事件使用；展示摘要截断请使用 [sanitizeSummaryText]。
+     * 净化完整会话标题，过滤上下文注入和内部提示，折叠换行，保留正文中的普通连续空格和完整长度。
+     * 供标题持久化、会话列表元数据、重命名及标题更新事件使用。摘要规整请使用 [sanitizeSummaryText]。
      */
     fun sanitizeTitleText(raw: String?): String {
         if (raw.isNullOrBlank()) return ""
         val sanitized = sanitizeText(raw, role = SenderRole.ASSISTANT, streaming = false)
-        if (sanitized.isEmpty()) return ""
-        return if (hasCollapsibleWhitespace(sanitized)) {
+        if (sanitized.none { it != ' ' && it.isWhitespace() }) return sanitized
+        return sanitized.replace(SUMMARY_WHITESPACE_REGEX) { match ->
+            val whitespace = match.value
+            if (whitespace.all { it == ' ' }) whitespace else " "
+        }.trim()
+    }
+
+    /**
+     * 净化摘要与预览文本，压缩连续空白为单个空格并按 [maxLength] 截断。
+     */
+    fun sanitizeSummaryText(raw: String?, maxLength: Int = 160): String {
+        val sanitized = sanitizeText(raw.orEmpty(), role = SenderRole.ASSISTANT, streaming = false)
+        val cleaned = if (hasCollapsibleWhitespace(sanitized)) {
             sanitized.replace(SUMMARY_WHITESPACE_REGEX, " ").trim()
         } else {
             sanitized
         }
-    }
-
-    /**
-     * 净化会话列表摘要、标题或预览文本，折叠换行为单行并按 [maxLength] 截断。
-     */
-    fun sanitizeSummaryText(raw: String?, maxLength: Int = 160): String {
-        val cleaned = sanitizeTitleText(raw)
         if (cleaned.isEmpty()) return ""
         return if (cleaned.length > maxLength) cleaned.take(maxLength).trimEnd() else cleaned
     }
@@ -1739,7 +1743,7 @@ object ContextInjectionFilter {
         stripLeadingChatMl(text, alreadyStripped)?.let { return it }
 
         // 5. 成对或助手终态截断的结构化 XML 上下文信封（支持同名嵌套与属性）
-        stripLeadingXmlEnvelope(text, protectedRanges, role, streaming, alreadyStripped)?.let { return it }
+        stripLeadingXmlEnvelope(text, protectedRanges, role, streaming)?.let { return it }
 
         // 6. 方括号控制/时间/环境头或成对 [SYSTEM]...[/SYSTEM]
         stripLeadingBracketEnvelope(text, streaming)?.let { return it }
@@ -1766,7 +1770,7 @@ object ContextInjectionFilter {
 
         // 若末尾是 `untrusted metadata` 所带围栏块或根上下文 XML 信封（含内部被截断围栏），各自校验起始标签是否在保护区外
         stripTrailingUntrustedMetadata(text, streaming)?.let { return it }
-        stripTrailingXmlEnvelope(text, protectedRanges, role, streaming, alreadyStripped)?.let { return it }
+        stripTrailingXmlEnvelope(text, protectedRanges, role, streaming)?.let { return it }
 
         if (trailingProtected) return null
 
@@ -2026,11 +2030,9 @@ object ContextInjectionFilter {
         openStart: Int,
         open: ParsedOpenTag,
         closeEnd: Int,
-        alreadyStripped: Boolean,
     ): Boolean {
         if (isContextEnvelopeTag(open.tagName)) return true
         if (!isConditionalEnvelopeTag(open.tagName)) return false
-        if (alreadyStripped) return true
         val openTagRaw = text.substring(openStart, open.endExclusive)
         if (EXPLICIT_INJECTION_ATTR_REGEX.containsMatchIn(openTagRaw)) return true
         if (open.selfClosing) return false
@@ -2060,13 +2062,12 @@ object ContextInjectionFilter {
         protectedRanges: List<IntRange>,
         role: SenderRole,
         streaming: Boolean,
-        alreadyStripped: Boolean,
     ): String? {
         val open = parseOpenTagAt(text, 0) ?: return null
         val unconditional = isContextEnvelopeTag(open.tagName)
         if (!unconditional && !isConditionalEnvelopeTag(open.tagName)) return null
         if (open.selfClosing) {
-            return if (shouldStripXmlEnvelope(text, 0, open, open.endExclusive, alreadyStripped)) {
+            return if (shouldStripXmlEnvelope(text, 0, open, open.endExclusive)) {
                 text.substring(open.endExclusive)
             } else {
                 null
@@ -2074,7 +2075,7 @@ object ContextInjectionFilter {
         }
         val closeEnd = findMatchingXmlCloseEnd(text, 0, open.tagName, protectedRanges)
         if (closeEnd >= 0) {
-            return if (shouldStripXmlEnvelope(text, 0, open, closeEnd, alreadyStripped)) {
+            return if (shouldStripXmlEnvelope(text, 0, open, closeEnd)) {
                 text.substring(closeEnd)
             } else {
                 null
@@ -2091,7 +2092,6 @@ object ContextInjectionFilter {
         protectedRanges: List<IntRange>,
         role: SenderRole,
         streaming: Boolean,
-        alreadyStripped: Boolean,
     ): String? {
         if (text.indexOf('<') < 0) return null
         // 情况 A：文本末尾紧跟闭合标签 </tag>
@@ -2103,7 +2103,7 @@ object ContextInjectionFilter {
                     val openStart = findMatchingXmlOpenStartBackward(text, lt, closeTagName, protectedRanges)
                     if (openStart >= 0) {
                         val open = parseOpenTagAt(text, openStart)
-                        if (open != null && shouldStripXmlEnvelope(text, openStart, open, text.length, alreadyStripped)) {
+                        if (open != null && shouldStripXmlEnvelope(text, openStart, open, text.length)) {
                             return text.substring(0, openStart)
                         }
                     }

@@ -259,12 +259,27 @@ class TimelineDisplayModel(
             return ephemeralToAuthoritativeGeneration[clean] ?: clean
         }
 
+        // 会话级状态只兜底时间线末尾的当前回合。新用户行或不同的任务标识都能划开旧回合。
+        val latestTurnEntry = entries.lastOrNull { it.isUser || isExecutionEligible(it) }
+        val currentTurnKeys = if (generation != null && latestTurnEntry != null && !latestTurnEntry.isUser) {
+            val currentGenerationId = effectiveGenerationId(latestTurnEntry.generationId)
+            entries.asReversed().asSequence()
+                .filter { it.isUser || isExecutionEligible(it) }
+                .takeWhile { !it.isUser && effectiveGenerationId(it.generationId) == currentGenerationId }
+                .map { it.key }
+                .toSet()
+        } else {
+            emptySet()
+        }
+
+        fun turnGenerationFor(entry: TimelineEntry): GenerationState? = generation.takeIf { entry.key in currentTurnKeys }
+
         val items = mutableListOf<TimelineDisplayItem>()
         val turnSegment = mutableListOf<TurnSegmentItem>()
 
         fun flushTurnSegment() {
             if (turnSegment.isEmpty()) return
-            items += buildTurnSegment(turnSegment.toList(), generation)
+            items += buildTurnSegment(turnSegment.toList(), turnGenerationFor(turnSegment.last().entry))
             turnSegment.clear()
         }
 
@@ -298,6 +313,7 @@ class TimelineDisplayModel(
             } else {
                 rawEntry
             }
+            val turnGeneration = turnGenerationFor(entry)
 
             if (turnSegment.isNotEmpty() && turnSegment.last().entry.generationId != entry.generationId) {
                 flushTurnSegment()
@@ -351,12 +367,10 @@ class TimelineDisplayModel(
                         flushTurnSegment()
                         items += TimelineDisplayItem.Single(stripped)
                     } else {
-                        val analysis = analyse(stripped, emptyList(), generation)
+                        val analysis = analyse(stripped, emptyList(), turnGeneration)
                         turnSegment += TurnSegmentItem(stripped, emptyList(), nativeOnly = false, analysis = analysis)
-                        val strippedTerminal = !stripped.isStreaming ||
-                            generation?.isTerminal() == true ||
-                            stripped.executionGenerationState?.isTerminal() == true
-                        val strippedEffectiveGeneration = stripped.executionGenerationState ?: generation
+                        val strippedEffectiveGeneration = stripped.executionGenerationState ?: turnGeneration
+                        val strippedTerminal = !stripped.isStreaming || strippedEffectiveGeneration?.isTerminal() == true
                         val strippedCompletedAttachmentAnswer = strippedTerminal &&
                             !strippedEffectiveGeneration.isActiveExecution() &&
                             stripped.attachments.isNotEmpty() &&
@@ -404,7 +418,7 @@ class TimelineDisplayModel(
                 flushTurnSegment()
             }
 
-            val analysis = analyse(cleanedEntry, sourceSteps, generation)
+            val analysis = analyse(cleanedEntry, sourceSteps, turnGeneration)
             turnSegment += TurnSegmentItem(
                 entry = cleanedEntry,
                 sourceSteps = sourceSteps,
@@ -413,10 +427,8 @@ class TimelineDisplayModel(
             )
             // 已完成且有正常正文或纯附件最终回答的消息在其后不存在同回合执行事实时才作为回答边界收口，
             // 防止同回合多段工具与中间叙述被拆成多张折叠卡片或排到最终回答下方。
-            val entryTerminal = !cleanedEntry.isStreaming ||
-                generation?.isTerminal() == true ||
-                cleanedEntry.executionGenerationState?.isTerminal() == true
-            val entryEffectiveGeneration = cleanedEntry.executionGenerationState ?: generation
+            val entryEffectiveGeneration = cleanedEntry.executionGenerationState ?: turnGeneration
+            val entryTerminal = !cleanedEntry.isStreaming || entryEffectiveGeneration?.isTerminal() == true
             val completedAttachmentAnswer = entryTerminal &&
                 !entryEffectiveGeneration.isActiveExecution() &&
                 cleanedEntry.attachments.isNotEmpty() &&
@@ -430,7 +442,10 @@ class TimelineDisplayModel(
             }
         }
         flushTurnSegment()
-        val withCompletionFlags = markCompletedFinalAnswers(items, generation)
+        val withCompletionFlags = markCompletedFinalAnswers(
+            items,
+            activeTurnKeys = if (generation.isActiveExecution()) currentTurnKeys else emptySet(),
+        )
         return retainUserItemKeys(withCompletionFlags)
     }
 
@@ -440,11 +455,8 @@ class TimelineDisplayModel(
      */
     private fun markCompletedFinalAnswers(
         items: List<TimelineDisplayItem>,
-        generation: GenerationState?,
+        activeTurnKeys: Set<String>,
     ): List<TimelineDisplayItem> {
-        val activeTopGeneration = generation == GenerationState.RUNNING ||
-            generation == GenerationState.QUEUED ||
-            generation == GenerationState.CANCEL_REQUESTED
         return items.mapIndexed { index, item ->
             if (item !is TimelineDisplayItem.Execution) return@mapIndexed item
             val run = item.run
@@ -478,7 +490,7 @@ class TimelineDisplayModel(
                 (nextEntry.text.isNotBlank() || nextEntry.attachments.isNotEmpty()) &&
                 !nextEntry.isStreaming &&
                 (nextEntry.executionGenerationState == null || nextEntry.executionGenerationState.isTerminal()) &&
-                !(activeTopGeneration && index + 1 == items.lastIndex && nextEntry.executionGenerationState?.isTerminal() != true)
+                !(nextEntry.key in activeTurnKeys && nextEntry.executionGenerationState == null)
             if (followedByCompletedSameTurnAnswer == run.hasCompletedFinalAnswer) {
                 item
             } else {
@@ -583,16 +595,13 @@ class TimelineDisplayModel(
             }
         }
 
-        // 回合结束时若段尾是已完成的纯附件最终回答（不含思考/工具步骤），
-        // 优先将其选为最终回答（独立呈现在折叠过程卡外），并将更早的中间正文归入过程步骤。
+        // 完成回合末条的纯附件可以是最终回答，同条的思考与工具仍按原顺序归入过程步骤。
         val lastItem = resolved.last()
         val lastIsCompletedAttachmentAnswer = !allNativeOnly &&
             !streamActive &&
             !effectiveGenerationState.isActiveExecution() &&
             !lastItem.nativeOnly &&
             lastItem.entry.attachments.isNotEmpty() &&
-            lastItem.sourceSteps.isEmpty() &&
-            (lastItem.analysis?.executionCount ?: 0) == 0 &&
             lastItem.analysis?.finalVisible != true
         val finalItem = when {
             allNativeOnly -> resolved.first()

@@ -23,6 +23,66 @@ class StructuredExecutionDisplayTest {
         NativeExecutionStep(id, "event-$revision", "read_file", "{}", "synthetic result", status, revision)
 
     @Test
+    fun finishedAttachmentAnswerKeepsThoughtAndToolFromSameMessageInProcess() {
+        val opening = entry("opening", "turn-1").copy(
+            reasoning = listOf(MessageReasoning("opening-thought", "检查数据", 0, true)),
+        )
+        val progress = entry("progress", "turn-1", "正在生成报告")
+        val answer = entry("answer", "turn-1", steps = listOf(step("export"))).copy(
+            reasoning = listOf(MessageReasoning("answer-thought", "整理结果", 0, true)),
+            attachments = listOf(TimelineAttachment("report", "报告.pdf", "application/pdf")),
+            executionGenerationState = GenerationState.COMPLETED,
+        )
+
+        val item = TimelineDisplayModel().build(listOf(opening, progress, answer)).single()
+        val run = (item as TimelineDisplayItem.Execution).run
+
+        assertEquals(answer.key, run.finalEntry.key)
+        assertEquals(answer.attachments, run.finalEntry.attachments)
+        assertTrue(run.hasCompletedFinalAnswer)
+        assertTrue(run.finalBlocks.isEmpty())
+        assertEquals(listOf(opening.key, answer.key), run.steps.filterIsInstance<ExecutionStep.Thought>().map { it.entryKey })
+        assertEquals(listOf("export"), run.steps.filterIsInstance<ExecutionStep.ToolCall>().map { it.nativeStepId })
+        assertEquals(listOf(progress.key), run.steps.filterIsInstance<ExecutionStep.Narrative>().map { it.entryKey })
+        assertTrue(run.steps.none { it is ExecutionStep.Attachments })
+    }
+
+    @Test
+    fun startingLaterTurnDoesNotReclassifyOldAttachmentAnswer() {
+        val opening = entry("old-opening", "old-turn").copy(
+            reasoning = listOf(MessageReasoning("old-thought", "检查旧轮数据", 0, true)),
+        )
+        val progress = entry("old-progress", "old-turn", "正在生成旧报告")
+        val export = entry("old-export", "old-turn", steps = listOf(step("old-export")))
+        val answer = entry("old-answer", "old-turn").copy(
+            attachments = listOf(TimelineAttachment("old-report", "旧报告.pdf", "application/pdf")),
+        )
+        val oldTurn = listOf(opening, progress, export, answer)
+        val newRequest = entry("new-request", "new-turn", "再检查一份数据").copy(isUser = true, sender = "user")
+        val newProgress = entry("new-progress", "new-turn").copy(
+            reasoning = listOf(MessageReasoning("new-thought", "检查新轮数据", 0, false)),
+            isStreaming = true,
+        )
+        val newAttachment = entry("new-attachment", "new-turn").copy(
+            attachments = listOf(TimelineAttachment("new-report", "处理中的报告.pdf", "application/pdf")),
+        )
+        val model = TimelineDisplayModel()
+
+        val completed = model.build(oldTurn, GenerationState.COMPLETED).single() as TimelineDisplayItem.Execution
+        assertEquals(answer.key, completed.run.finalEntry.key)
+        assertTrue(completed.run.hasCompletedFinalAnswer)
+
+        val beforeNewReply = model.build(oldTurn + newRequest, GenerationState.RUNNING)
+        assertEquals(completed, beforeNewReply.first())
+
+        val duringNewReply = model.build(oldTurn + newRequest + newProgress + newAttachment, GenerationState.RUNNING)
+        assertEquals(completed, duringNewReply.first())
+        val active = (duringNewReply.last() as TimelineDisplayItem.Execution).run
+        assertFalse(active.hasCompletedFinalAnswer)
+        assertEquals(listOf(newAttachment.key), active.steps.filterIsInstance<ExecutionStep.Attachments>().map { it.entryKey })
+    }
+
+    @Test
     fun nativeStepsAreOneCardBeforeIndependentFinalAnswer() {
         val items = TimelineDisplayModel().build(listOf(
             entry("call-message-one", "g-one", steps = listOf(step("call-one"))),

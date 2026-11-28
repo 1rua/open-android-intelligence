@@ -229,7 +229,12 @@ class RemoteConversationRepository(
                         !result.activityKnown &&
                             target.generationState in setOf(GenerationState.QUEUED, GenerationState.RUNNING)
                     }
-                target.finishHistoricalReplay(historyRead = mediaRead, activeGenerationId = activeTurnId)
+                target.finishHistoricalReplay(
+                    historyRead = mediaRead,
+                    activeGenerationId = activeTurnId,
+                    inferTrailingActiveTurnAlias = carrier.backend != "codex",
+                    latestTurnNumber = result.latestTurnNumber.takeIf { result.activityKnown && page.cursor == null },
+                )
                     .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>()
                     .forEach { acceptedPageIds += it.message.id }
             }

@@ -777,7 +777,7 @@ class ContextInjectionFilterTest {
             ContextInjectionFilter.sanitizeText(ordinaryMemoryXml, role = ContextInjectionFilter.SenderRole.USER),
         )
 
-        // 对照：显式系统注入属性、Markdown/TOOLS.md 指令信封、JSON Schema 工具声明与紧跟已剥离注入块的 <tools> 仍可靠剥离
+        // 对照：显式系统注入属性、Markdown/TOOLS.md 指令信封与 JSON Schema 工具声明仍可靠剥离。
         val attrInjectedTools = "<tools source=\"system\"><tool>bash</tool></tools>\n\n请解释这段 XML"
         assertEquals(
             "请解释这段 XML",
@@ -796,11 +796,17 @@ class ContextInjectionFilterTest {
             ContextInjectionFilter.sanitizeText(schemaInjectedTools, role = ContextInjectionFilter.SenderRole.USER),
         )
 
-        val chainedInjectedTools = "<environment_context><cwd>/repo</cwd></environment_context>\n<tools><tool>bash</tool></tools>\n\n继续排查"
+        val hostPrefix = "<environment_context><cwd>/repo</cwd></environment_context>\n"
+        val chainedInjectedTools = hostPrefix + attrInjectedTools
         assertEquals(
-            "继续排查",
+            "请解释这段 XML",
             ContextInjectionFilter.sanitizeText(chainedInjectedTools, role = ContextInjectionFilter.SenderRole.USER),
         )
+        val projectedWithPrefix = ContextInjectionFilter.projectMessage(
+            msg(id = "u-xml-with-host-prefix", sender = "user", text = hostPrefix + ordinaryXmlExample),
+        )
+        assertNotNull(projectedWithPrefix)
+        assertEquals(ordinaryXmlExample, textOf(projectedWithPrefix!!))
     }
 
     @Test
@@ -812,10 +818,11 @@ class ContextInjectionFilterTest {
         assertFalse(ContextInjectionFilter.isHiddenProtocolItemType("commandExecution"))
         assertFalse(ContextInjectionFilter.isHiddenProtocolItemType("read_file"))
 
-        val longTitle172 = "会话标题前缀-" + "长".repeat(158) + "-完整尾部72"
+        val longTitle172 = "会话标题  前缀-" + "长".repeat(156) + "-完整尾部72"
         assertEquals(172, longTitle172.length)
-        assertEquals("sanitizeTitleText 必须完整保留 172 字普通标题", longTitle172, ContextInjectionFilter.sanitizeTitleText(longTitle172))
         assertEquals("sanitizeSummaryText 仍按 160 字截断摘要", 160, ContextInjectionFilter.sanitizeSummaryText(longTitle172).length)
+        assertEquals("版本 复盘 补记", ContextInjectionFilter.sanitizeSummaryText("版本  复盘\n\n补记"))
+        assertEquals("sanitizeTitleText 必须完整保留 172 字标题及连续空格", longTitle172, ContextInjectionFilter.sanitizeTitleText(longTitle172))
 
         val injectedLongTitle = "<environment_context><cwd>/app</cwd></environment_context>\n$longTitle172"
         assertEquals(

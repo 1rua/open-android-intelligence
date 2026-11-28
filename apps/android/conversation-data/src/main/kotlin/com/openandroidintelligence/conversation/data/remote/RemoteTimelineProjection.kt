@@ -474,10 +474,14 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     fun finishHistoricalReplay(
         historyRead: Long? = null,
         activeGenerationId: String? = null,
+        inferTrailingActiveTurnAlias: Boolean = true,
+        latestTurnNumber: Long? = null,
     ): List<VerifiedConversationEvent> {
         val source = Source(historical = true, time = lastHistoricalTimestamp, historyRead = historyRead)
         val activeGen = activeGenerationId?.trim()?.takeIf { it.isNotEmpty() }
-        alignHistoricalTurnWithActive(activeGen)
+        // Codex Host 为已结束轮次写入 turn/end，仍打开的日志末轮才对应 Host 的活跃轮次 ID。
+        val tailMatchesHostTurn = latestTurnNumber != null && historicalTurnId == latestTurnNumber.toString()
+        if (inferTrailingActiveTurnAlias || tailMatchesHostTurn) alignHistoricalTurnWithActive(activeGen)
         val skipAcpFlush = activeGen != null &&
             acpMessageId?.startsWith("history-acp:") == true &&
             (matchesTurnIdentity(rows[acpMessageId]?.generationId, activeGen) ||
@@ -932,7 +936,12 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 generationState = GenerationState.RUNNING
             }
         }
-        return ownerUpdates + upsertContent(rowId, content, source, streaming = true, explicitGeneration = attemptTurn)
+        return ownerUpdates + upsertContent(
+            rowId, content, source,
+            streaming = true,
+            explicitGeneration = attemptTurn,
+            presentationOrigin = StreamPresentationOrigin.SNAPSHOT,
+        )
     }
 
     private fun assistantStream(frame: JsonValue, source: Source): List<VerifiedConversationEvent> {
@@ -1447,6 +1456,11 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         messageTimestamp: Long = source.time,
         explicitOrder: Long? = null,
         explicitGeneration: String? = null,
+        presentationOrigin: StreamPresentationOrigin = if (streaming && !source.historical) {
+            StreamPresentationOrigin.LIVE
+        } else {
+            StreamPresentationOrigin.SNAPSHOT
+        },
     ): List<VerifiedConversationEvent> {
         if (streaming) liveContent[id] = content else liveContent.remove(id)
         val previous = rows[id]
@@ -1521,7 +1535,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             source.time,
             revision,
             row,
-            if (streaming && !source.historical) StreamPresentationOrigin.LIVE else StreamPresentationOrigin.SNAPSHOT,
+            presentationOrigin,
         ))
     }
 

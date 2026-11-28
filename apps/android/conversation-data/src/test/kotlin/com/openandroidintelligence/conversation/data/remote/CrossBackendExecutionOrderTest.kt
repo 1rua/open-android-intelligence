@@ -2,10 +2,12 @@ package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.ExecutionTimelineStep
+import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.MessageReasoning
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
+import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
@@ -1537,6 +1539,75 @@ class CrossBackendExecutionOrderTest {
     }
 
     @Test
+    fun `DSH重连快照补回工具标为SNAPSHOT且后续分片和新工具标为LIVE`() {
+        val projection = RemoteTimelineProjection(local, clock = { 4_000L })
+        projection.accept(
+            obj(
+                "type" to "snapshot",
+                "cursor" to 1,
+                "records" to listOf(
+                    durable(1, "user/message", obj("id" to "before-reconnect", "text" to "读取文件")),
+                ),
+            ),
+        )
+        val attemptId = "reconnected-attempt"
+        val restoredCallId = "restored-tool"
+        val firstArguments = """{"path":"""
+        val recovered = projection.accept(
+            obj(
+                "type" to "snapshot",
+                "cursor" to 2,
+                "records" to listOf(durable(2, "turn/start", obj("turn" to 2))),
+                "assistantStream" to obj(
+                    "activeAttempt" to obj(
+                        "turn" to 2,
+                        "attemptId" to attemptId,
+                        "nextIndex" to 1,
+                        "stream" to listOf(
+                            obj(
+                                "type" to "chunkrow/tool-call-chunks", "index" to 0,
+                                "id" to restoredCallId, "name" to "read_file", "args" to listOf(firstArguments),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ).filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single()
+        assertEquals(StreamPresentationOrigin.SNAPSHOT, recovered.presentationOrigin)
+        assertEquals("STREAMING", recovered.message.state)
+        assertEquals(GenerationState.RUNNING, projection.generationState)
+        assertEquals("2", projection.generationId)
+        assertEquals(restoredCallId, recovered.message.executionSteps.single().stepId)
+        assertEquals(firstArguments, recovered.message.executionSteps.single().arguments)
+        assertEquals(NativeExecutionStatus.RUNNING, recovered.message.executionSteps.single().status)
+
+        fun toolChunk(frameIndex: Int, blockIndex: Int, callId: String, argumentsDelta: String) =
+            obj(
+                "type" to "assistant-stream",
+                "frame" to obj(
+                    "type" to "chunk", "attemptId" to attemptId, "index" to frameIndex,
+                    "chunk" to obj(
+                        "type" to "tool-call-delta", "index" to blockIndex,
+                        "id" to callId, "name" to "read_file", "argumentsDelta" to argumentsDelta,
+                    ),
+                ),
+            )
+
+        assertTrue(projection.accept(toolChunk(0, 0, restoredCallId, firstArguments)).isEmpty())
+        val continued = projection.accept(toolChunk(1, 0, restoredCallId, "\"Main.kt\"}"))
+            .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single()
+        assertEquals(StreamPresentationOrigin.LIVE, continued.presentationOrigin)
+        assertEquals(recovered.message.id, continued.message.id)
+        assertEquals(restoredCallId, continued.message.executionSteps.single().stepId)
+        assertEquals("""{"path":"Main.kt"}""", continued.message.executionSteps.single().arguments)
+
+        val fresh = projection.accept(toolChunk(2, 1, "new-live-tool", """{"path":"Other.kt"}"""))
+            .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single()
+        assertEquals(StreamPresentationOrigin.LIVE, fresh.presentationOrigin)
+        assertEquals(listOf(restoredCallId, "new-live-tool"), fresh.message.executionSteps.map { it.stepId })
+    }
+
+    @Test
     fun `Codex实时原生turnId与历史数字turn序号对齐时活跃工具保持RUNNING不被误改UNKNOWN`() = runTest {
         val projection = RemoteTimelineProjection(local, clock = { 1_000L })
         // 1. 实时链路先用原生 turnId 投影运行中的工具
@@ -1573,13 +1644,82 @@ class CrossBackendExecutionOrderTest {
             durable(1, "turn/start", obj("turn" to 1), time = 2_000L),
             durable(2, "tool/call", obj("turn" to 1, "callId" to "cmd-cold-1", "name" to "commandExecution"), time = 2_010L),
         )
-        val repo = historyRepository("codex", coldRecords, activeGenerationId = "turn_native_cold", activityKnown = true)
+        val repo = historyRepository("codex") { request ->
+            codexHistoryPage(
+                obj("cursor" to 2, "nextTurn" to 1, "activeTurnId" to "turn_native_cold", "records" to coldRecords),
+                isLatestPage = request.cursor == null,
+            )
+        }
         try {
             val page = repo.timeline(local, PageRequest())
             val coldStep = page.messages.single { it.id == "history-tool:cmd-cold-1" }.executionSteps.single()
             assertEquals(NativeExecutionStatus.RUNNING, coldStep.status)
         } finally {
             repo.close()
+        }
+    }
+
+    @Test
+    fun `Codex向上翻页时会话级活跃轮次不能让已结束的旧工具保持RUNNING`() = runTest {
+        val activeTurnId = "turn_native_current"
+        val recentRecords = listOf(
+            durable(3, "turn/end", obj("turn" to 1, "reason" to obj("kind" to "completed"))),
+            durable(4, "turn/start", obj("turn" to 2)),
+            durable(5, "tool/call", obj("turn" to 2, "callId" to "current-call", "name" to "commandExecution")),
+        )
+        val olderRecords = listOf(
+            durable(1, "turn/start", obj("turn" to 1)),
+            durable(2, "tool/call", obj("turn" to 1, "callId" to "older-call", "name" to "commandExecution")),
+        )
+        // 旧页截在工具调用后，服务端仍可在两页返回同一个会话级 activeTurnId。
+        val repo = historyRepository("codex") { request ->
+            val latest = request.cursor == null
+            codexHistoryPage(
+                obj(
+                    "cursor" to 5, "nextTurn" to 2, "activeTurnId" to activeTurnId,
+                    "records" to if (latest) recentRecords else olderRecords, "hasMore" to latest,
+                ),
+                isLatestPage = latest,
+            )
+        }
+        try {
+            val latest = repo.timeline(local, PageRequest())
+            val current = latest.messages.single { it.id == "history-tool:current-call" }
+            assertEquals(NativeExecutionStatus.RUNNING, current.executionSteps.single().status)
+
+            val older = repo.timeline(local, PageRequest(cursor = checkNotNull(latest.nextCursor)))
+            val old = older.messages.single { it.id == "history-tool:older-call" }
+            assertEquals(NativeExecutionStatus.UNKNOWN, old.executionSteps.single().status)
+            assertEquals("1", old.generationId)
+
+            val refreshed = repo.fetchReconciliationSnapshot(local)
+            assertEquals(activeTurnId, refreshed.activeGenerationId)
+            val stillRunning = refreshed.messages.single { it.id == current.id }
+            assertEquals(NativeExecutionStatus.RUNNING, stillRunning.executionSteps.single().status)
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test
+    fun `Codex首屏只有覆盖日志末尾且未结束轮次匹配Host末轮时才可推断轮次身份`() = runTest {
+        val records = listOf(
+            durable(4, "turn/start", obj("turn" to 2)),
+            durable(5, "tool/call", obj("turn" to 2, "callId" to "unconfirmed-call", "name" to "commandExecution")),
+        )
+        for ((cursor, nextTurn) in listOf(6 to 2, 5 to 3)) {
+            val repo = historyRepository("codex") { request ->
+                codexHistoryPage(
+                    obj("cursor" to cursor, "nextTurn" to nextTurn, "activeTurnId" to "turn_native_current", "records" to records),
+                    isLatestPage = request.cursor == null,
+                )
+            }
+            try {
+                val page = repo.timeline(local, PageRequest())
+                assertEquals("cursor=$cursor，nextTurn=$nextTurn", NativeExecutionStatus.UNKNOWN, page.messages.single().executionSteps.single().status)
+            } finally {
+                repo.close()
+            }
         }
     }
 
@@ -1728,6 +1868,13 @@ class CrossBackendExecutionOrderTest {
         records: List<JsonValue>,
         activeGenerationId: String? = null,
         activityKnown: Boolean = false,
+    ): RemoteConversationRepository = historyRepository(backend) {
+        RemoteHistoryPage(records, activeGenerationId = activeGenerationId, activityKnown = activityKnown)
+    }
+
+    private fun kotlinx.coroutines.test.TestScope.historyRepository(
+        backend: String,
+        readPage: (PageRequest) -> RemoteHistoryPage,
     ): RemoteConversationRepository {
         val key = EndpointKey(
             RemoteServiceOrigin.fromCanonicalOrigin("https://remote.example"),
@@ -1751,8 +1898,7 @@ class CrossBackendExecutionOrderTest {
             override suspend fun sessions(workspace: RemoteWorkspace, page: PageRequest) =
                 RemoteSessionPage(listOf(RemoteSessionRow(native, "会话", 0, 1)))
             override suspend fun create(workspace: RemoteWorkspace) = RemoteSessionRow(native, "", 0, 0)
-            override suspend fun history(sessionId: String, page: PageRequest) =
-                RemoteHistoryPage(records, activeGenerationId = activeGenerationId, activityKnown = activityKnown)
+            override suspend fun history(sessionId: String, page: PageRequest) = readPage(page)
             override fun follow(sessionId: String): Flow<JsonValue> = flow {
                 emit(obj("type" to "remote-stream-ready"))
                 MutableSharedFlow<JsonValue>().collect { emit(it) }
