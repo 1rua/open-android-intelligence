@@ -1776,6 +1776,27 @@ class CrossBackendExecutionOrderTest {
     }
 
     @Test
+    fun `Codex实时终态先于冷打开首屏时按已验证轮次结束答复`() {
+        val projection = RemoteTimelineProjection(local)
+        val nativeTurn = "turn_native_current"
+        projection.accept(codex("item/agentMessage/delta", "turnId" to nativeTurn, "itemId" to "answer", "delta" to "检查完成"))
+        projection.accept(codex("turn/completed", "turn" to obj("id" to nativeTurn, "status" to "completed")))
+        projection.accept(durable(4, "turn/start", obj("turn" to 2)), history = true)
+        projection.accept(durable(5, "tool/call", obj("turn" to 2, "callId" to "tool", "name" to "commandExecution")), history = true)
+
+        projection.finishHistoricalReplay(
+            activeGenerationId = nativeTurn,
+            inferTrailingActiveTurnAlias = false,
+            latestTurnNumber = 2L,
+        )
+
+        assertEquals(nativeTurn, projection.generationId)
+        assertEquals(GenerationState.COMPLETED, projection.generationState)
+        assertEquals("CONFIRMED", projection.rows.getValue("answer").state)
+        assertEquals(NativeExecutionStatus.UNKNOWN, projection.rows.getValue("history-tool:tool").executionSteps.single().status)
+    }
+
+    @Test
     fun `Codex内部条目在实时与历史入口使用统一过滤判定且codex_compaction不产生工具卡`() = runTest {
         val projection = RemoteTimelineProjection(local)
         projection.accept(codex("turn/started", "turn" to obj("id" to "T-filter")))

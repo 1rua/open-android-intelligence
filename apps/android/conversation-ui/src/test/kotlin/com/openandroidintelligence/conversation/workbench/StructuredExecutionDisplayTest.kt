@@ -113,14 +113,20 @@ class StructuredExecutionDisplayTest {
         val steering = entry("steering", "turn", "继续检查").copy(isUser = true, sender = "user")
         val answer = entry("answer", "turn", "核对完成。")
 
-        for (reasoning in listOf(emptyList(), listOf(MessageReasoning("thought", "先导出一份临时报告", 0, true)))) {
-            val process = attachment.copy(reasoning = reasoning)
+        val formats = listOf(
+            attachment,
+            attachment.copy(reasoning = listOf(MessageReasoning("thought", "先导出一份临时报告", 0, true))),
+        )
+        val caption = "这是用于核对的临时报告。"
+        for (process in formats + formats.map { it.copy(text = caption) }) {
             val items = TimelineDisplayModel().build(listOf(process, steering, answer), GenerationState.COMPLETED)
             assertEquals(3, items.size)
             val beforeSteering = (items.first() as TimelineDisplayItem.Execution).run
             assertFalse(beforeSteering.hasCompletedFinalAnswer)
             assertEquals(listOf(process.key), beforeSteering.steps.filterIsInstance<ExecutionStep.Attachments>().map { it.entryKey })
             assertEquals(listOf("export"), beforeSteering.steps.filterIsInstance<ExecutionStep.ToolCall>().map { it.nativeStepId })
+            val narrative = beforeSteering.steps.filterIsInstance<ExecutionStep.Narrative>()
+            assertEquals(listOfNotNull(process.text.takeIf { it.isNotEmpty() }), narrative.map { (it.block as TimelineBlock.Paragraph).text })
             assertEquals(steering, (items[1] as TimelineDisplayItem.Single).entry)
             assertEquals(answer, (items.last() as TimelineDisplayItem.Single).entry)
         }

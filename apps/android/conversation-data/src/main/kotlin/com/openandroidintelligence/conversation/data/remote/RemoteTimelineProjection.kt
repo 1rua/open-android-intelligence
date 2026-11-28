@@ -506,10 +506,13 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         }
         val aligned = if (inferTrailingActiveTurnAlias) emptyList() else alignCodexHistoryRows(source)
         val activeGen = reportedActiveGen?.takeUnless { !inferTrailingActiveTurnAlias && terminal(it) != null }
-        // 冷打开时可能没有收到实时 turn/started，由已核对的首屏恢复轮次以接收后续终态。
-        if (codexTailMatches && generationId == null && activeGen != null && matchesTurnIdentity(openTurn, activeGen)) {
-            confirmGeneration(activeGen)
-        }
+        // 冷打开时由已核对的首屏绑定轮次，实时终态若已先到，应一并完成该轮的流式消息。
+        val recoveredTerminal = if (codexTailMatches && generationId == null && reportedActiveGen != null &&
+            matchesTurnIdentity(openTurn, reportedActiveGen)
+        ) {
+            confirmGeneration(reportedActiveGen)
+            terminal(reportedActiveGen)
+        } else null
         val skipAcpFlush = activeGen != null &&
             acpMessageId?.startsWith("history-acp:") == true &&
             (matchesTurnIdentity(rows[acpMessageId]?.generationId, activeGen) ||
@@ -523,7 +526,10 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         lastHistoricalNumberedTurn = null
         endedHistoricalNumberedTurn = null
         lastAcpHistoricalUserId = null
-        return aligned + flushed + settled
+        val finalized = recoveredTerminal?.let { receipt ->
+            finalizeStreaming("codex-recovered-terminal:${receipt.generationId}", source.copy(time = receipt.occurredAt))
+        }.orEmpty()
+        return aligned + flushed + settled + finalized
     }
 
     private fun ensureAcpAssistantMessage(source: Source): String {

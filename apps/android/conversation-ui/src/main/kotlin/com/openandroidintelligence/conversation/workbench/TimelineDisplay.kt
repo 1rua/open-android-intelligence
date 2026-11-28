@@ -185,7 +185,10 @@ class TimelineDisplayModel(
         val nativeOnly: Boolean,
         val analysis: EntryAnalysis?,
         val isLastInTurn: Boolean = false,
-    )
+    ) {
+        val isProcessAttachment: Boolean get() = !isLastInTurn && entry.attachments.isNotEmpty()
+        val hasFinalText: Boolean get() = !isProcessAttachment && analysis?.finalVisible == true
+    }
 
     /** 不依赖 Compose，测试可直接驱动展示身份与执行段矩阵。 */
     fun build(
@@ -327,6 +330,7 @@ class TimelineDisplayModel(
             } else {
                 rawEntry
             }
+            val isProcessAttachment = !isLastInTurn && entry.attachments.isNotEmpty()
             val turnGeneration = turnGenerationFor(entry)
 
             if (turnSegment.isNotEmpty() && turnSegment.last().entry.generationId != entry.generationId) {
@@ -375,7 +379,7 @@ class TimelineDisplayModel(
                 if (entry.text.isNotBlank() || entry.attachments.isNotEmpty()) {
                     val stripped = entry.copy(executionSteps = emptyList(), timelineSteps = emptyList())
                     if (turnSegment.isNotEmpty() && turnSegment.all { it.nativeOnly } &&
-                        (stripped.text.isNotBlank() || isLastInTurn) &&
+                        !isProcessAttachment &&
                         !hasTrailingExecutionInSameGeneration(index, resolvedGenerationId)
                     ) {
                         // 纯原生工具段后的独立正文保持单条气泡（兼容既有一体化源消息与原生步骤契约）。
@@ -392,7 +396,7 @@ class TimelineDisplayModel(
                             !strippedEffectiveGeneration.isActiveExecution() &&
                             stripped.attachments.isNotEmpty() &&
                             analysis.executionCount == 0
-                        if (strippedTerminal &&
+                        if (!isProcessAttachment && strippedTerminal &&
                             (analysis.finalVisible || strippedCompletedAttachmentAnswer) &&
                             !hasTrailingExecutionInSameGeneration(index, resolvedGenerationId)
                         ) {
@@ -429,7 +433,7 @@ class TimelineDisplayModel(
             if (isPlainAnswerWithoutExecution &&
                 turnSegment.isNotEmpty() &&
                 turnSegment.all { it.nativeOnly } &&
-                (cleanedEntry.attachments.isEmpty() || cleanedEntry.text.isNotBlank() || isLastInTurn) &&
+                !isProcessAttachment &&
                 !hasTrailingExecutionInSameGeneration(index, resolvedGenerationId)
             ) {
                 // 纯工具段（无任何思考/标记）紧接纯最终答案时，保持工具段与最终答案独立（既有契约）。
@@ -453,7 +457,7 @@ class TimelineDisplayModel(
                 cleanedEntry.attachments.isNotEmpty() &&
                 sourceSteps.isEmpty() &&
                 analysis.executionCount == 0
-            if (entryTerminal &&
+            if (!isProcessAttachment && entryTerminal &&
                 (analysis.finalVisible || completedAttachmentAnswer) &&
                 !hasTrailingExecutionInSameGeneration(index, resolvedGenerationId)
             ) {
@@ -622,12 +626,12 @@ class TimelineDisplayModel(
             !effectiveGenerationState.isActiveExecution()
         val finalItem = when {
             allNativeOnly -> resolved.first()
-            lastIsCompletedAttachmentAnswer || (endsWithAttachment && !lastItem.isLastInTurn) -> lastItem
-            else -> resolved.lastOrNull { it.analysis?.finalVisible == true } ?: lastItem
+            lastIsCompletedAttachmentAnswer || lastItem.isProcessAttachment -> lastItem
+            else -> resolved.lastOrNull { it.hasFinalText } ?: lastItem
         }
         val finalEntry = finalItem.entry
         val hasFinalAnswer = !allNativeOnly &&
-            (lastIsCompletedAttachmentAnswer || finalItem.analysis?.finalVisible == true)
+            (lastIsCompletedAttachmentAnswer || finalItem.hasFinalText)
         val finalBlocks = if (hasFinalAnswer && !lastIsCompletedAttachmentAnswer) {
             finalItem.analysis?.finalBlocks.orEmpty()
         } else {
@@ -665,7 +669,7 @@ class TimelineDisplayModel(
             if ((!isFinalEntry || !hasFinalAnswer) && entry.attachments.isNotEmpty()) {
                 steps += ExecutionStep.Attachments(entry)
             }
-            val endExclusive = if (isFinalEntry) analysis.tailStartIndex else blocks.size
+            val endExclusive = if (isFinalEntry && !item.isProcessAttachment) analysis.tailStartIndex else blocks.size
             var thoughtOrdinal = 0
             blocks.forEachIndexed { index, ordered ->
                 if (index >= endExclusive) return@forEachIndexed
