@@ -770,10 +770,26 @@ class WorkbenchController(
 
     private fun rememberPresentation(message: TimelineMessage, revision: Long, origin: StreamPresentationOrigin) {
         val previous = streamPresentations[message.id]
+        val previousMessage = mirrored[message.id]
         // 同修订、同正文的历史确认不能把刚收到的实时来源降级成恢复。
-        if (origin == StreamPresentationOrigin.SNAPSHOT && previous?.origin == StreamPresentationOrigin.LIVE &&
-            previous.revision == revision && mirrored[message.id]?.let { messageTextOf(it) == messageTextOf(message) } == true) return
-        streamPresentations[message.id] = StreamPresentationMetadata(origin, revision)
+        val textOrigin = if (origin == StreamPresentationOrigin.SNAPSHOT && previous?.origin == StreamPresentationOrigin.LIVE &&
+            previous.revision == revision && previousMessage?.let { messageTextOf(it) == messageTextOf(message) } == true
+        ) previous.origin else origin
+        val previousToolOrigins = previous?.toolOrigins.orEmpty()
+        val cachedMessage = previousMessage?.takeIf { previous == null && it.hasExecutionSteps }
+        val toolOrigins = if (cachedMessage == null && !message.hasExecutionSteps) previousToolOrigins else buildMap {
+            fun rememberTools(row: TimelineMessage, source: StreamPresentationOrigin) {
+                row.executionSteps.forEach { putIfAbsent(canonicalStepId(it.stepId), source) }
+                row.timelineSteps.forEach { step ->
+                    if (step is ExecutionTimelineStep.ToolCallStep) putIfAbsent(canonicalStepId(step.stepId), source)
+                }
+            }
+
+            putAll(previousToolOrigins)
+            cachedMessage?.let { rememberTools(it, StreamPresentationOrigin.SNAPSHOT) }
+            rememberTools(message, origin)
+        }
+        streamPresentations[message.id] = StreamPresentationMetadata(textOrigin, revision, toolOrigins)
     }
     private data class MessageStatusReceipt(
         val status: com.openandroidintelligence.conversation.ports.AgentMessageStatus,
@@ -1855,11 +1871,12 @@ class WorkbenchController(
                     activeThreadId?.let { rememberExecutionTerminal(it, generationId, generation) } == true
                 update { state ->
                     val reconciledPending = settledPendingBatch(activeThreadId, state.pendingBatch)
-                    val next = if (generation == GenerationState.FAILED && generationId != null && activeThreadId to generationId in cancelledGenerations)
+                    val updated = if (generation == GenerationState.FAILED && generationId != null && activeThreadId to generationId in cancelledGenerations)
                         state.copy(generation=GenerationState.CANCELLED, pendingBatch=reconciledPending)
                     else if (pending != null && generation != GenerationState.COMPLETED)
                         state.copy(generation=GenerationState.CANCEL_REQUESTED, pendingBatch=reconciledPending)
                     else state.copy(generation=generation, pendingBatch=reconciledPending)
+                    val next = updated.copy(generationSnapshot = snapshot.takeIf { tracker.generationSnapshot != null })
                     if ((executionSettled || reconciledPending.size != state.pendingBatch.size) &&
                         (state.timeline is Loadable.Ready || state.timeline is Loadable.Empty))
                         next.copy(timeline = Loadable.Ready(renderTimeline(reconciledPending))) else next
@@ -6693,6 +6710,7 @@ class WorkbenchController(
                 conversationUnarchiveSupported=supportsConversationUnarchive && remoteConversationOnline,
                 conversationRenameSupported=supportsConversationRename && remoteConversationOnline,
                 organizationStoredLocally=organizationStoredLocally,
+                generationSnapshot=transformed.generationSnapshot?.takeIf { it.conversationId == transformed.activeThreadId },
                 busyThreadIds=stableBusyThreadIds)
             if (next.approvalCardsSupported == supportsApprovalCards
             ) next else next.copy(

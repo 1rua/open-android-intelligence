@@ -6,6 +6,7 @@ import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.ConversationOrganization
 import com.openandroidintelligence.conversation.ports.ConversationSummary
+import com.openandroidintelligence.conversation.ports.GenerationSnapshot
 
 /**
  * 供界面渲染的单条时间线条目：既可能是服务端镜像消息，也可能是等待网关受理的本地发送单元。
@@ -129,7 +130,13 @@ data class WorkbenchUiState(
     val busyThreadIds: Set<String> = emptySet(),
     /** 正在随网关发送请求上传中的附件 ID，不再作为新输入草稿的一部分。 */
     val inFlightAttachmentIds: Set<String> = emptySet(),
+    /** 最近一次已应用的同会话生成快照。 */
+    val generationSnapshot: GenerationSnapshot? = null,
 ) {
+    val generationId: String? get() = generationSnapshot
+        ?.takeIf { it.conversationId != null && it.conversationId == activeThreadId && it.state == generation }
+        ?.generationId
+
     /** 在持久化目录分配请求尚未落盘前，保持已确认新建会话在对应文件夹下可见。 */
     val browserOrganization: ConversationOrganization get() =
         if (pendingFolderAssignments.isEmpty()) organization

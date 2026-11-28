@@ -25,8 +25,10 @@ import com.openandroidintelligence.gateway.schema.JsonValue
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1724,6 +1726,51 @@ class CrossBackendExecutionOrderTest {
     }
 
     @Test
+    fun `Codex首屏数字轮次的用户与过程行和实时原生终答归于同一轮`() = runTest {
+        val nativeTurn = "turn_native_current"
+        val records = listOf(
+            durable(4, "turn/start", obj("turn" to 2)),
+            durable(5, "user/message", obj("turn" to 2, "message" to obj("id" to "current-user", "content" to listOf(obj("type" to "text", "text" to "排查问题"))))),
+            durable(6, "assistant/message", obj("turn" to 2, "message" to obj("id" to "current-process", "content" to listOf(obj("type" to "text", "text" to "正在检查"))))),
+            durable(7, "tool/call", obj("turn" to 2, "callId" to "current-call", "name" to "commandExecution")),
+        )
+        // 最新页可能截在轮中，首条记录并不是 turn/start。
+        for (pageRecords in listOf(records, records.drop(1))) {
+            val frames = MutableSharedFlow<JsonValue>()
+            val repo = historyRepository("codex", followFrames = frames) { request ->
+                codexHistoryPage(
+                    obj("cursor" to 7, "nextTurn" to 2, "activeTurnId" to nativeTurn, "records" to pageRecords),
+                    isLatestPage = request.cursor == null,
+                )
+            }
+            try {
+                val firstPage = repo.timeline(local, PageRequest())
+                assertEquals(3, firstPage.messages.size)
+                assertEquals(NativeExecutionStatus.RUNNING, firstPage.messages.single { it.id == "history-tool:current-call" }.executionSteps.single().status)
+
+                frames.emit(codex("item/agentMessage/delta", "turnId" to nativeTurn, "itemId" to "current-answer", "delta" to "检查"))
+                frames.emit(codex("item/completed", "turnId" to nativeTurn, "item" to obj("id" to "current-answer", "type" to "agentMessage", "text" to "检查完成")))
+                frames.emit(codex("turn/completed", "turn" to obj("id" to nativeTurn, "status" to "completed")))
+                runCurrent()
+
+                val messages = repo.fetchReconciliationSnapshot(local).messages.associateBy { it.id }
+                val answer = messages.getValue("current-answer")
+                assertEquals("CONFIRMED", answer.state)
+                assertEquals(nativeTurn, answer.generationId)
+                assertEquals(NativeExecutionStatus.UNKNOWN, messages.getValue("history-tool:current-call").executionSteps.single().status)
+                for (historical in firstPage.messages) {
+                    assertEquals("首屏行 ${historical.id} 应与实时终答共用原生轮次", answer.generationId, historical.generationId)
+                    val replayed = messages.getValue(historical.id)
+                    assertEquals(answer.generationId, replayed.generationId)
+                    assertEquals(historical.orderSequence, replayed.orderSequence)
+                }
+            } finally {
+                repo.close()
+            }
+        }
+    }
+
+    @Test
     fun `Codex内部条目在实时与历史入口使用统一过滤判定且codex_compaction不产生工具卡`() = runTest {
         val projection = RemoteTimelineProjection(local)
         projection.accept(codex("turn/started", "turn" to obj("id" to "T-filter")))
@@ -1874,6 +1921,7 @@ class CrossBackendExecutionOrderTest {
 
     private fun kotlinx.coroutines.test.TestScope.historyRepository(
         backend: String,
+        followFrames: Flow<JsonValue> = MutableSharedFlow(),
         readPage: (PageRequest) -> RemoteHistoryPage,
     ): RemoteConversationRepository {
         val key = EndpointKey(
@@ -1901,7 +1949,7 @@ class CrossBackendExecutionOrderTest {
             override suspend fun history(sessionId: String, page: PageRequest) = readPage(page)
             override fun follow(sessionId: String): Flow<JsonValue> = flow {
                 emit(obj("type" to "remote-stream-ready"))
-                MutableSharedFlow<JsonValue>().collect { emit(it) }
+                emitAll(followFrames)
             }
             override suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?) = obj()
             override suspend fun interrupt(sessionId: String, generationId: String) = obj()

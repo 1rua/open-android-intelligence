@@ -148,6 +148,7 @@ internal fun AssistantSessionRoot(
     threadId: String? = null,
     /** 当前生成状态；用于执行段终态折叠与流式光标，缺省表示尚未拿到。 */
     generation: GenerationState? = null,
+    generationId: String? = null,
     notice: String? = null,
     onDismissNotice: (() -> Unit)? = null,
     previews: AssistantLocalPreviews? = null,
@@ -317,6 +318,7 @@ internal fun AssistantSessionRoot(
                     previews = activePreviews,
                     threadId = threadId,
                     generation = generation,
+                    generationId = generationId,
                     isGenerating = isGenerating,
                     availableHeightPx = availableHeightPx,
                     enabled = enabled,
@@ -343,6 +345,7 @@ private fun ExpandedConversation(
     previews: AssistantLocalPreviews,
     threadId: String?,
     generation: GenerationState?,
+    generationId: String?,
     isGenerating: Boolean,
     availableHeightPx: Int,
     enabled: Boolean,
@@ -355,6 +358,7 @@ private fun ExpandedConversation(
         previews = previews,
         threadId = threadId,
         generation = generation,
+        generationId = generationId,
     )
     val timing = rememberExecutionTimingStore(threadId = threadId)
     val presentations = rememberStreamingPresentations(content.entries, threadId, generation = generation)

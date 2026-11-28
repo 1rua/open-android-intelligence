@@ -435,6 +435,26 @@ class WorkbenchGenerationLifecycleTest {
         controller.close()
     }
 
+    @Test fun `无新消息时仍发布当前会话快照的轮次身份`() = runTest {
+        val repository = Repository().apply { useSnapshot = true }
+        val controller = controller(repository)
+        runCurrent()
+
+        repository.publishSnapshot("old-turn", GenerationState.RUNNING)
+        runCurrent()
+        assertEquals("old-turn", controller.state.value.generationId)
+
+        repository.publishSnapshot("new-turn", GenerationState.RUNNING)
+        runCurrent()
+        assertEquals(GenerationState.RUNNING, controller.state.value.generation)
+        assertEquals("new-turn", controller.state.value.generationId)
+
+        repository.publishSnapshot("other-turn", GenerationState.RUNNING, conversationId = "other-thread")
+        runCurrent()
+        assertEquals("new-turn", controller.state.value.generationId)
+        controller.close()
+    }
+
     @Test fun `同帧轮次快照不会把旧终态拼接到新轮次`() = runTest {
         val repository = Repository().apply { useSnapshot = true }
         val first = CompletableDeferred<CancelGenerationResult>()

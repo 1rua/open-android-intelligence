@@ -75,6 +75,7 @@ internal fun rememberAssistantTimelineContent(
     previews: AssistantLocalPreviews,
     threadId: String?,
     generation: GenerationState?,
+    generationId: String? = null,
 ): AssistantTimelineContent {
     // 本地缩略图/时长是 Compose 状态：写入后读取它的组合会重新解析附件投影。
     // previews 本身也在 key 里：换会话会换掉整个存储实例，即使修订号恰好相同。
@@ -82,7 +83,7 @@ internal fun rememberAssistantTimelineContent(
     val resolvedEntries = remember(entries, previews, previewsRevision) {
         entries.withLocalPreviews(previews)
     }
-    val displayItems = rememberTimelineDisplayItems(resolvedEntries, threadId = threadId, generation = generation)
+    val displayItems = rememberTimelineDisplayItems(resolvedEntries, threadId, generation, generationId)
     return remember(resolvedEntries, displayItems) { AssistantTimelineContent(resolvedEntries, displayItems) }
 }
 

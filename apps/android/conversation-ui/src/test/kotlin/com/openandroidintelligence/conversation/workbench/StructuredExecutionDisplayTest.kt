@@ -72,6 +72,9 @@ class StructuredExecutionDisplayTest {
         assertEquals(answer.key, completed.run.finalEntry.key)
         assertTrue(completed.run.hasCompletedFinalAnswer)
 
+        val beforeNewRows = TimelineDisplayModel().build(oldTurn, GenerationState.RUNNING, generationId = "new-turn")
+        assertEquals(completed, beforeNewRows.single())
+
         val beforeNewReply = model.build(oldTurn + newRequest, GenerationState.RUNNING)
         assertEquals(completed, beforeNewReply.first())
 
@@ -80,6 +83,26 @@ class StructuredExecutionDisplayTest {
         val active = (duringNewReply.last() as TimelineDisplayItem.Execution).run
         assertFalse(active.hasCompletedFinalAnswer)
         assertEquals(listOf(newAttachment.key), active.steps.filterIsInstance<ExecutionStep.Attachments>().map { it.entryKey })
+    }
+
+    @Test
+    fun steeringWithinActiveTurnKeepsItsEarlierAttachmentsInProcess() {
+        val opening = entry("opening", "turn").copy(
+            reasoning = listOf(MessageReasoning("thought", "正在检查", 0, true)),
+        )
+        val progress = entry("progress", "turn", "已生成一份临时报告")
+        val export = entry("export", "turn", steps = listOf(step("export")))
+        val attachment = entry("attachment", "turn").copy(
+            attachments = listOf(TimelineAttachment("draft", "临时报告.pdf", "application/pdf")),
+        )
+        val steering = entry("steering", "turn", "继续检查").copy(isUser = true, sender = "user")
+
+        val items = TimelineDisplayModel().build(listOf(opening, progress, export, attachment, steering), GenerationState.RUNNING)
+        val run = (items.first() as TimelineDisplayItem.Execution).run
+
+        assertTrue(run.isStreaming)
+        assertFalse(run.hasCompletedFinalAnswer)
+        assertEquals(listOf(attachment.key), run.steps.filterIsInstance<ExecutionStep.Attachments>().map { it.entryKey })
     }
 
     @Test

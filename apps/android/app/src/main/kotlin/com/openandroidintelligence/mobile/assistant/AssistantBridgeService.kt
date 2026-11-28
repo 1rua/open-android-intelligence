@@ -512,6 +512,7 @@ class AssistantBridgeService : Service() {
             } else null,
             sessionId = client.sessionToken,
             generation = (state?.generation ?: GenerationState.IDLE).name,
+            generationId = state?.generationId,
             composer = (state?.composer ?: ComposerState.EDITING).name,
             creatingThread = state?.creatingThread == true,
             draft = if (shared) state?.draft.orEmpty() else "",

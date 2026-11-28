@@ -189,6 +189,7 @@ class TimelineDisplayModel(
     fun build(
         entries: List<TimelineEntry>,
         generation: GenerationState? = null,
+        generationId: String? = null,
     ): List<TimelineDisplayItem> {
         if (entries.isEmpty()) {
             userItemKeys.clear()
@@ -259,17 +260,19 @@ class TimelineDisplayModel(
             return ephemeralToAuthoritativeGeneration[clean] ?: clean
         }
 
-        // 会话级状态只兜底时间线末尾的当前回合。新用户行或不同的任务标识都能划开旧回合。
+        // 已知任务身份时按身份关联状态，包括被同轮用户引导分开的执行段。
         val latestTurnEntry = entries.lastOrNull { it.isUser || isExecutionEligible(it) }
-        val currentTurnKeys = if (generation != null && latestTurnEntry != null && !latestTurnEntry.isUser) {
-            val currentGenerationId = effectiveGenerationId(latestTurnEntry.generationId)
-            entries.asReversed().asSequence()
-                .filter { it.isUser || isExecutionEligible(it) }
-                .takeWhile { !it.isUser && effectiveGenerationId(it.generationId) == currentGenerationId }
-                .map { it.key }
-                .toSet()
-        } else {
-            emptySet()
+        val currentGenerationId = effectiveGenerationId(generationId ?: latestTurnEntry?.generationId)
+        val currentTurnKeys = when {
+            generation == null -> emptySet()
+            currentGenerationId != null -> entries.asSequence()
+                .filter { isExecutionEligible(it) && effectiveGenerationId(it.generationId) == currentGenerationId }
+                .mapTo(hashSetOf()) { it.key }
+            // 旧来源没有任务身份时，只能使用末尾用户行之后的助手条目。
+            else -> entries.asReversed().asSequence()
+                .takeWhile { !it.isUser }
+                .filter { isExecutionEligible(it) && effectiveGenerationId(it.generationId) == null }
+                .mapTo(hashSetOf()) { it.key }
         }
 
         fun turnGenerationFor(entry: TimelineEntry): GenerationState? = generation.takeIf { entry.key in currentTurnKeys }
@@ -575,9 +578,7 @@ class TimelineDisplayModel(
                 else -> allNativeSteps.any { it.status == NativeExecutionStatus.RUNNING }
             }
             else -> segment.any { it.entry.isStreaming } ||
-                explicitGenerationState == GenerationState.RUNNING ||
-                explicitGenerationState == GenerationState.QUEUED ||
-                explicitGenerationState == GenerationState.CANCEL_REQUESTED ||
+                effectiveGenerationState.isActiveExecution() ||
                 allNativeSteps.any { it.status == NativeExecutionStatus.RUNNING }
         }
 
@@ -636,7 +637,7 @@ class TimelineDisplayModel(
                         blockIndex = nativeToolOrdinal++,
                         entryIsStreaming = streamActive && status == NativeExecutionStatus.RUNNING,
                         nativeStepId = step.stepId,
-                        isSnapshot = entry.presentation?.origin == StreamPresentationOrigin.SNAPSHOT,
+                        isSnapshot = entry.isSnapshotTool(step.stepId),
                     )
                 }
                 return@forEach
@@ -677,7 +678,7 @@ class TimelineDisplayModel(
                                 entry.isStreaming && streamActive
                             },
                             nativeStepId = ordered.nativeStepId,
-                            isSnapshot = entry.presentation?.origin == StreamPresentationOrigin.SNAPSHOT,
+                            isSnapshot = entry.isSnapshotTool(ordered.nativeStepId),
                         )
                     }
 
@@ -849,6 +850,11 @@ class TimelineDisplayModel(
 
 private fun normalizeNativeStepId(stepId: String): String =
     ToolCallPairing.normalizeCallId(stepId) ?: stepId
+
+private fun TimelineEntry.isSnapshotTool(nativeStepId: String?): Boolean {
+    val toolOrigin = nativeStepId?.let { presentation?.toolOrigins?.get(normalizeNativeStepId(it)) }
+    return (toolOrigin ?: presentation?.origin) == StreamPresentationOrigin.SNAPSHOT
+}
 
 private fun TimelineEntry.allNativeSteps(): List<NativeExecutionStep> {
     if (timelineSteps.isEmpty()) {
@@ -1044,10 +1050,11 @@ fun rememberTimelineDisplayItems(
     entries: List<TimelineEntry>,
     threadId: String? = null,
     generation: GenerationState? = null,
+    generationId: String? = null,
 ): List<TimelineDisplayItem> {
     // 解析缓存与用户展示身份属于当前会话，换会话时重建。
     val model = remember(threadId) { TimelineDisplayModel() }
-    return remember(model, entries, generation) { model.build(entries, generation) }
+    return remember(model, entries, generation, generationId) { model.build(entries, generation, generationId) }
 }
 
 /** 只有明确终态才强制结束流式判定；OUTCOME_UNKNOWN/UNSUPPORTED 仍可能继续输出。 */

@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
@@ -11,6 +12,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
@@ -29,6 +31,69 @@ class RemoteCarrierTest {
             return result(method, params)
         }
         override suspend fun close() = Unit
+    }
+
+    private val conversationScope = ConversationScope("profile", "https://remote.example", "account", "install")
+    private val longTitle = "版本  复盘-" + "长".repeat(160) + "-完整后缀"
+    private val hostContext = "<environment_context><cwd>/work</cwd></environment_context>\n"
+
+    private suspend fun TestScope.repository(carrier: RemoteSessionCarrier) =
+        RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, { null })
+
+    @Test fun `Harness仓储保留会话完整标题与连续空格`() = runTest {
+        val channel = Channel()
+        channel.result = { method, request -> when (method) {
+            "harness.remote.stream.open" -> {
+                assertEquals("workspace/follow", request.text("endpoint"))
+                val workspace = obj("workspaceId" to "workspace", "path" to "/work", "sessionIds" to listOf("named"))
+                val baseline = obj("type" to "baseline", "value" to obj("items" to listOf(workspace)))
+                channel.events.emit(RemoteRpcEvent("harness.remote.frame", obj(
+                    "streamId" to request.requiredText("streamId"), "value" to baseline,
+                )))
+                obj()
+            }
+            "harness.remote.stream.close" -> obj()
+            "harness.remote.call" -> {
+                assertEquals("session/list", request.text("endpoint"))
+                val session = obj("sessionId" to "named", "title" to hostContext + longTitle)
+                obj("ok" to true, "value" to obj("ok" to true, "value" to obj("items" to listOf(session))))
+            }
+            else -> error("意外的 Harness 请求 $method")
+        } }
+        val repo = repository(HarnessSessionCarrier(channel))
+        val listed = repo.listConversations(conversationScope, PageRequest()).conversations.single()
+        assertEquals(longTitle, listed.title)
+        assertEquals(longTitle, repo.readConversation(listed.id.value)?.title)
+    }
+
+    @Test fun `ACP仓储保留会话完整标题与连续空格`() = runTest {
+        val channel = Channel()
+        channel.result = { _, request -> when (request.text("method")) {
+            "dsh/workspaceList" -> JsonValue.JArray(listOf(obj("path" to "/work")))
+            "dsh/sessionList" -> obj("items" to listOf(obj("conversationId" to "named", "title" to hostContext + longTitle)))
+            else -> error("意外的 ACP 请求")
+        } }
+        val repo = repository(AcpSessionCarrier(channel, "hermes"))
+        val listed = repo.listConversations(conversationScope, PageRequest()).conversations.single()
+        assertEquals(longTitle, listed.title)
+        assertEquals(longTitle, repo.readConversation(listed.id.value)?.title)
+    }
+
+    @Test fun `Codex仓储保留完整名称且无名称时仍规整预览`() = runTest {
+        val channel = Channel()
+        channel.result = { _, request -> when (request.text("method")) {
+            "project/list" -> obj("data" to listOf(obj("id" to "project", "roots" to listOf(obj("path" to "/work")))))
+            "thread/list" -> obj("data" to listOf(
+                obj("id" to "named", "name" to hostContext + longTitle, "preview" to "备用预览"),
+                obj("id" to "unnamed", "preview" to hostContext + "摘要  开头\n" + "长".repeat(170)),
+            ))
+            else -> error("意外的 Codex 请求")
+        } }
+        val repo = repository(CodexSessionCarrier(channel))
+        val (named, unnamed) = repo.listConversations(conversationScope, PageRequest()).conversations
+        assertEquals("摘要 开头 " + "长".repeat(154), unnamed.title)
+        assertEquals(longTitle, named.title)
+        assertEquals(longTitle, repo.readConversation(named.id.value)?.title)
     }
 
     @Test fun `ACP保持后端和原生会话身份且不借用Harness调用`() = runTest {

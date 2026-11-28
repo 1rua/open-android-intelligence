@@ -59,9 +59,9 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
     }
 
     private fun row(value: JsonValue) = RemoteSessionRow(value.requiredText("id"),
-        com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter.sanitizeSummaryText(
-            value.text("name") ?: value.text("preview")
-        ),
+        with(com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter) {
+            value.text("name")?.let(::sanitizeTitleText) ?: sanitizeSummaryText(value.text("preview"))
+        },
         secondsMillis(value, "createdAt"), secondsMillis(value, "updatedAt"), value.flag("archived") == true,
         value.text("model")?.let { RemoteModelSelection(ModelKey(it, "codex"), value.text("reasoningEffort")) })
 
