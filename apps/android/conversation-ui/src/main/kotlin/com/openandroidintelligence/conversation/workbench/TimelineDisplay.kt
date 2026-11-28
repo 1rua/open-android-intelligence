@@ -284,8 +284,11 @@ class TimelineDisplayModel(
 
         // 用户引导会切开列表展示段，同一轮的附件仍需按整轮消息顺序判断。
         val lastMessageIndexByTurn = mutableMapOf<String, Int>()
+        val nativeSourceIndices = nativeStepSources.values.toHashSet()
         entries.forEachIndexed { index, entry ->
-            if (entry.isUser || (isExecutionEligible(entry) && !entry.executionFact)) {
+            val hasOwnContent = entry.text.isNotBlank() || entry.attachments.isNotEmpty() ||
+                entry.hasReasoningSteps || index in nativeSourceIndices
+            if (entry.isUser || (isExecutionEligible(entry) && hasOwnContent)) {
                 effectiveGenerationId(entry.generationId)?.let { lastMessageIndexByTurn[it] = index }
             }
         }

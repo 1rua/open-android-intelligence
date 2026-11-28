@@ -411,7 +411,8 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     }
     private var historicalTurnId: String? = null
     private var lastHistoricalNumberedTurn: Long? = null
-    private var endedHistoricalNumberedTurn: Long? = null
+    private data class NumberedTurnEnd(val number: Long, val state: GenerationState, val occurredAt: Long)
+    private var historicalNumberedTurnEnd: NumberedTurnEnd? = null
     private var lastHistoricalTimestamp = 0L
     private val userRequestsByGeneration = mutableMapOf<String, ClientMessageId>()
     private val userItemsByGeneration = mutableMapOf<String, String>()
@@ -497,7 +498,8 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val source = Source(historical = true, time = lastHistoricalTimestamp, historyRead = historyRead)
         val reportedActiveGen = activeGenerationId?.trim()?.takeIf { it.isNotEmpty() }
         // Codex 分页可能截去 turn/start，只能用日志末轮的编号和结束记录核对 Host 的活跃轮次。
-        val openNumberedTurn = lastHistoricalNumberedTurn?.takeUnless { it == endedHistoricalNumberedTurn }
+        val endedTurn = historicalNumberedTurnEnd
+        val openNumberedTurn = lastHistoricalNumberedTurn?.takeUnless { it == endedTurn?.number }
         val openTurn = historicalTurnId ?: openNumberedTurn?.toString().takeUnless { inferTrailingActiveTurnAlias }
         val codexTailMatches = !inferTrailingActiveTurnAlias && latestTurnNumber != null &&
             openNumberedTurn == latestTurnNumber && openTurn == latestTurnNumber.toString()
@@ -513,6 +515,13 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             confirmGeneration(reportedActiveGen)
             terminal(reportedActiveGen)
         } else null
+        // 最新页已收录当前轮的结束事实，可弥补断线期间遗漏的实时终态。
+        val historicalTerminal = if (!inferTrailingActiveTurnAlias && reportedActiveGen == null &&
+            endedTurn != null && endedTurn.number == latestTurnNumber
+        ) {
+            generationId?.takeIf { matchesTurnIdentity(endedTurn.number.toString(), it) && terminal(it) == null }
+                ?.let { rememberTerminal(it, endedTurn.state, endedTurn.occurredAt) }
+        } else null
         val skipAcpFlush = activeGen != null &&
             acpMessageId?.startsWith("history-acp:") == true &&
             (matchesTurnIdentity(rows[acpMessageId]?.generationId, activeGen) ||
@@ -524,9 +533,9 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             .orEmpty()
         historicalTurnId = null
         lastHistoricalNumberedTurn = null
-        endedHistoricalNumberedTurn = null
+        historicalNumberedTurnEnd = null
         lastAcpHistoricalUserId = null
-        val finalized = recoveredTerminal?.let { receipt ->
+        val finalized = (recoveredTerminal ?: historicalTerminal)?.let { receipt ->
             finalizeStreaming("codex-recovered-terminal:${receipt.generationId}", source.copy(time = receipt.occurredAt))
         }.orEmpty()
         return aligned + flushed + settled + finalized
@@ -574,10 +583,13 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         } ?: run { generationState = GenerationState.RUNNING }
     }
     private fun recordTerminal(id: String, state: GenerationState, source: Source) {
-        if (source.historical) return
-        val receipt = terminals.getOrPut(id) { TerminalReceipt(id, state, source.time) }
+        if (!source.historical) rememberTerminal(id, state, source.time)
+    }
+    private fun rememberTerminal(id: String, state: GenerationState, occurredAt: Long): TerminalReceipt {
+        val receipt = terminals.getOrPut(id) { TerminalReceipt(id, state, occurredAt) }
         terminalGeneration = id to receipt.state
         if (id == generationId) generationState = receipt.state
+        return receipt
     }
     fun markUnknown() { generationState = GenerationState.OUTCOME_UNKNOWN }
     fun markApprovalRequested() { generationState = GenerationState.RUNNING }
@@ -661,10 +673,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val numberedTurn = data.number("turn")
         val turn = data.text("turnId") ?: numberedTurn?.toString()
         val type = event.text("type")
-        if (source.historical) {
-            if (numberedTurn != null) lastHistoricalNumberedTurn = numberedTurn
-            if (type == "turn/end") endedHistoricalNumberedTurn = numberedTurn ?: lastHistoricalNumberedTurn
-        }
+        if (source.historical && numberedTurn != null) lastHistoricalNumberedTurn = numberedTurn
         when (type) {
             "turn/start" -> if (source.historical) {
                 historicalTurnId = turn ?: id
@@ -673,16 +682,19 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 clientRequestId = null
             }
             "turn/end" -> {
-                if (source.historical) {
-                    val endedTurn = turn ?: historicalTurnId
-                    val settled = if (endedTurn != null) settleHistoricalRunningTools(endedTurn, source) else emptyList()
-                    if (turn == null || turn == historicalTurnId) historicalTurnId = null
-                    return settled
-                }
                 val terminal = when (data.at("reason")?.text("kind")) {
                     "error" -> GenerationState.FAILED
                     "cancelled", "interrupted" -> GenerationState.CANCELLED
                     else -> GenerationState.COMPLETED
+                }
+                if (source.historical) {
+                    (numberedTurn ?: lastHistoricalNumberedTurn)?.let {
+                        historicalNumberedTurnEnd = NumberedTurnEnd(it, terminal, source.time)
+                    }
+                    val endedTurn = turn ?: historicalTurnId
+                    val settled = if (endedTurn != null) settleHistoricalRunningTools(endedTurn, source) else emptyList()
+                    if (turn == null || turn == historicalTurnId) historicalTurnId = null
+                    return settled
                 }
                 val terminalId = turn ?: generationId
                 terminalId?.let { recordTerminal(it, terminal, source) }

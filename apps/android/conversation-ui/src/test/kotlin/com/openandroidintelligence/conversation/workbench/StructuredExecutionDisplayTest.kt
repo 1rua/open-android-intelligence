@@ -133,6 +133,25 @@ class StructuredExecutionDisplayTest {
     }
 
     @Test
+    fun duplicateToolUpdateAfterAttachmentAnswerDoesNotChangeItsPosition() {
+        val tool = step("export")
+        val opening = entry("opening", "turn", steps = listOf(tool)).copy(
+            reasoning = listOf(MessageReasoning("thought", "导出报告", 0, true)),
+        )
+        val answer = entry("answer", "turn").copy(
+            attachments = listOf(TimelineAttachment("report", "报告.pdf", "application/pdf")),
+        )
+        val duplicate = entry("tool-update", "turn", steps = listOf(tool.copy(revision = tool.revision + 1)))
+
+        val item = TimelineDisplayModel().build(listOf(opening, answer, duplicate), GenerationState.COMPLETED).single()
+        val run = (item as TimelineDisplayItem.Execution).run
+        assertEquals(answer.key, run.finalEntry.key)
+        assertTrue(run.hasCompletedFinalAnswer)
+        assertEquals(listOf("export"), run.steps.filterIsInstance<ExecutionStep.ToolCall>().map { it.nativeStepId })
+        assertTrue(run.steps.none { it is ExecutionStep.Attachments })
+    }
+
+    @Test
     fun nativeStepsAreOneCardBeforeIndependentFinalAnswer() {
         val items = TimelineDisplayModel().build(listOf(
             entry("call-message-one", "g-one", steps = listOf(step("call-one"))),

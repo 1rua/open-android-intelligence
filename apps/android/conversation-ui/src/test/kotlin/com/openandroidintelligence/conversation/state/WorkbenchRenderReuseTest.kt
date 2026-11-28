@@ -163,10 +163,10 @@ class WorkbenchRenderReuseTest {
             val rowId = "remote-stream:legacy-markdown"
             val recoveredText = "```bash\n\$ adb devices\n设备已连接\n```"
             val freshText = "```bash\n\$ adb shell pwd\n/data\n```"
-            repository.events.emit(stream(rowId, "gen_a", recoveredText).copy(
+            repository.events.emit(stream(rowId, "gen_a", "$recoveredText\n\n检查中").copy(
                 presentationOrigin = StreamPresentationOrigin.SNAPSHOT,
             ))
-            repository.events.emit(stream(rowId, "gen_a", "$recoveredText\n\n$freshText").copy(
+            repository.events.emit(stream(rowId, "gen_a", "$recoveredText\n\n检查完成\n\n$freshText").copy(
                 revision = 2L, presentationOrigin = StreamPresentationOrigin.LIVE,
             ))
             runCurrent()

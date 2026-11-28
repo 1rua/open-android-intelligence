@@ -1797,6 +1797,32 @@ class CrossBackendExecutionOrderTest {
     }
 
     @Test
+    fun `Codex刷新用已对齐轮次的结束记录补回漏收的终态`() {
+        val projection = RemoteTimelineProjection(local)
+        val nativeTurn = "turn_native_current"
+        projection.accept(durable(4, "turn/start", obj("turn" to 2)), history = true)
+        projection.accept(durable(5, "tool/call", obj("turn" to 2, "callId" to "tool", "name" to "commandExecution")), history = true)
+        projection.finishHistoricalReplay(
+            activeGenerationId = nativeTurn,
+            inferTrailingActiveTurnAlias = false,
+            latestTurnNumber = 2L,
+        )
+        assertEquals(GenerationState.RUNNING, projection.generationState)
+        projection.accept(codex("item/agentMessage/delta", "turnId" to nativeTurn, "itemId" to "answer", "delta" to "检查完成"))
+
+        val ended = durable(6, "turn/end", obj("turn" to 2, "reason" to obj("kind" to "completed")))
+        projection.accept(ended, history = true)
+        projection.finishHistoricalReplay(inferTrailingActiveTurnAlias = false)
+        assertEquals(GenerationState.RUNNING, projection.generationState)
+
+        projection.accept(ended, history = true)
+        projection.finishHistoricalReplay(inferTrailingActiveTurnAlias = false, latestTurnNumber = 2L)
+        assertEquals(nativeTurn, projection.generationId)
+        assertEquals(GenerationState.COMPLETED, projection.generationState)
+        assertEquals("CONFIRMED", projection.rows.getValue("answer").state)
+    }
+
+    @Test
     fun `Codex内部条目在实时与历史入口使用统一过滤判定且codex_compaction不产生工具卡`() = runTest {
         val projection = RemoteTimelineProjection(local)
         projection.accept(codex("turn/started", "turn" to obj("id" to "T-filter")))

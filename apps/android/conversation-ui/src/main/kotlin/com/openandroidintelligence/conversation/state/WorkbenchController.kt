@@ -798,9 +798,11 @@ class WorkbenchController(
                 val previousText = messageTextOf(previousMessage)
                 val prefixLength = previous?.snapshotTextLength
                     ?: (previousText.takeIf(::mayContainExecutionMarkup)?.length ?: 0)
-                prefixLength.takeIf {
-                    it in 1..previousText.length && messageTextOf(message).regionMatches(0, previousText, 0, it)
-                } ?: 0
+                val newText = messageTextOf(message)
+                val limit = minOf(prefixLength, previousText.length, newText.length)
+                var end = 0
+                while (end < limit && previousText[end] == newText[end]) end++
+                end
             }
         }
         streamPresentations[message.id] = StreamPresentationMetadata(textOrigin, revision, toolOrigins, snapshotTextLength)
