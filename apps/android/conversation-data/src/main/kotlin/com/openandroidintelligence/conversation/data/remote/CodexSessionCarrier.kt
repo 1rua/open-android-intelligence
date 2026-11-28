@@ -59,9 +59,9 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
     }
 
     private fun row(value: JsonValue) = RemoteSessionRow(value.requiredText("id"),
-        com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter.sanitizeSummaryText(
-            value.text("name") ?: value.text("preview")
-        ),
+        with(com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter) {
+            value.text("name")?.let(::sanitizeTitleText) ?: sanitizeSummaryText(value.text("preview"))
+        },
         secondsMillis(value, "createdAt"), secondsMillis(value, "updatedAt"), value.flag("archived") == true,
         value.text("model")?.let { RemoteModelSelection(ModelKey(it, "codex"), value.text("reasoningEffort")) })
 
@@ -77,7 +77,10 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
             params += "throughSeq" to (parsed.number("throughSeq") ?: throw RemoteSessionException("CURSOR_EXPIRED"))
             params += "beforeSeq" to (parsed.number("beforeSeq") ?: throw RemoteSessionException("CURSOR_EXPIRED"))
         }
-        return sessionHistoryPage(call("dsh/sessionHistory", obj(*params.toTypedArray()), transfer = true))
+        return codexHistoryPage(
+            call("dsh/sessionHistory", obj(*params.toTypedArray()), transfer = true),
+            isLatestPage = page.cursor == null,
+        )
     }
 
     override fun follow(sessionId: String): Flow<JsonValue> =
@@ -129,4 +132,12 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
     override suspend fun archive(sessionId: String, archived: Boolean) {
         call(if (archived) "thread/archive" else "thread/unarchive", obj("threadId" to sessionId))
     }
+}
+
+internal fun codexHistoryPage(result: JsonValue, isLatestPage: Boolean): RemoteHistoryPage {
+    val page = sessionHistoryPage(result)
+    val lastRecordSeq = page.records.lastOrNull()?.at("event")?.number("seq")
+    // Host 的 cursor 指向完整日志末尾，nextTurn 是末轮序号，两者在旧页仍是会话级字段。
+    if (!isLatestPage || lastRecordSeq == null || lastRecordSeq != page.revision) return page
+    return page.copy(latestTurnNumber = result.number("nextTurn")?.takeIf { it > 0L })
 }

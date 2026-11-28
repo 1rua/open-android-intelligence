@@ -6,6 +6,8 @@ import com.openandroidintelligence.conversation.model.ExecutionTimelineStep
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
+import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
+import com.openandroidintelligence.conversation.model.ToolCallPairing
 import com.openandroidintelligence.conversation.state.TimelineEntry
 
 /**
@@ -64,6 +66,13 @@ data class AssistantExecutionRun(
     /** 只有最终回答所在消息仍在流式时，才在最终正文末尾画光标。 */
     val finalEntryIsStreaming: Boolean,
     val hasFinalAnswer: Boolean,
+    /**
+     * 本回合是否已结束且输出了最终回答（用于决定是否收拢中间过程大卡片）：
+     * 当 `!isStreaming` 且满足以下任一条件时为 `true`：
+     * 1. 本执行段内部已包含最终回答（`hasFinalAnswer == true`）；
+     * 2. 纯原生工具执行段紧随同回合已完成的独立最终助手回答（兼容 `[Execution, Single(final)]` 拆分契约）。
+     */
+    val hasCompletedFinalAnswer: Boolean = !isStreaming && hasFinalAnswer,
     /** 宿主明确提供的任务身份，与连续展示段的身份分开保存。 */
     val generationId: String? = null,
 )
@@ -96,6 +105,7 @@ sealed interface ExecutionStep {
         val blockIndex: Int,
         val entryIsStreaming: Boolean,
         val nativeStepId: String? = null,
+        val isSnapshot: Boolean = false,
     ) : ExecutionStep {
         override val stepKey: String get() = nativeStepId?.let { "$entryKey:$it" } ?: "$entryKey#$blockIndex"
     }
@@ -126,6 +136,7 @@ internal sealed interface OrderedTimelineBlock {
         override val block: TimelineBlock.ToolCallBlock,
         val nativeStepId: String? = null,
         val entryStreamingOverride: Boolean? = null,
+        val fromSnapshotText: Boolean = false,
     ) : OrderedTimelineBlock
 
     data class Other(
@@ -173,33 +184,112 @@ class TimelineDisplayModel(
         val sourceSteps: List<NativeExecutionStep>,
         val nativeOnly: Boolean,
         val analysis: EntryAnalysis?,
-    )
+        val isLastInTurn: Boolean = false,
+    ) {
+        val isProcessAttachment: Boolean get() = !isLastInTurn && entry.attachments.isNotEmpty()
+        val hasFinalText: Boolean get() = !isProcessAttachment && analysis?.finalVisible == true
+    }
 
     /** 不依赖 Compose，测试可直接驱动展示身份与执行段矩阵。 */
     fun build(
         entries: List<TimelineEntry>,
         generation: GenerationState? = null,
+        generationId: String? = null,
     ): List<TimelineDisplayItem> {
         if (entries.isEmpty()) {
             userItemKeys.clear()
             return emptyList()
         }
 
-        // 同任务同一步的后续快照只更新首次来源位置，不能跨引导复制卡片。
+        // 同任务同一步的后续快照只更新首次来源位置，不能跨引导复制卡片；
+        // 以去空白后的 stepId 为核心键，兼容跨临时 generationId 别名合并，并采用非破坏性字段保留。
         val latestNativeSteps = linkedMapOf<Pair<String, String>, NativeExecutionStep>()
         val nativeStepSources = mutableMapOf<Pair<String, String>, Int>()
+        val identityAliases = mutableMapOf<Pair<String, String>, Pair<String, String>>()
+        val canonicalKeysByStepId = mutableMapOf<String, MutableList<Pair<String, String>>>()
+        val ephemeralToAuthoritativeGeneration = mutableMapOf<String, String>()
+
+        fun hasTurnBreakBetween(fromIndex: Int, toIndex: Int): Boolean {
+            for (idx in (fromIndex + 1) until toIndex) {
+                if (!isExecutionEligible(entries[idx])) return true
+            }
+            return false
+        }
+
         entries.forEachIndexed { index, entry ->
             val generationId = entry.generationId?.takeIf { it.isNotBlank() }
             if (!isExecutionEligible(entry) || generationId == null) return@forEachIndexed
-            entry.allNativeSteps().forEach { step ->
-                val identity = generationId to step.stepId
-                val previous = latestNativeSteps[identity]
-                if (previous == null) {
-                    nativeStepSources[identity] = index
-                    latestNativeSteps[identity] = step
-                } else {
-                    latestNativeSteps[identity] = previous.applyNewerSnapshot(step)
+            entry.allNativeSteps().forEach { rawStep ->
+                val cleanStepId = normalizeNativeStepId(rawStep.stepId)
+                val step = if (rawStep.stepId == cleanStepId) rawStep else rawStep.copy(stepId = cleanStepId)
+                val rawIdentity = generationId to cleanStepId
+                val canonical = identityAliases[rawIdentity] ?: run {
+                    val existingMatch = canonicalKeysByStepId[cleanStepId]
+                        ?.lastOrNull { existingKey ->
+                            val existingGen = existingKey.first
+                            val existingIndex = nativeStepSources[existingKey] ?: return@lastOrNull false
+                            (ToolCallPairing.isProvisionalGenerationId(generationId) ||
+                                ToolCallPairing.isProvisionalGenerationId(existingGen)) &&
+                                !hasTurnBreakBetween(existingIndex, index)
+                        }
+                    if (existingMatch != null) {
+                        val existingGen = existingMatch.first
+                        if (ToolCallPairing.isProvisionalGenerationId(existingGen) &&
+                            !ToolCallPairing.isProvisionalGenerationId(generationId)
+                        ) {
+                            ephemeralToAuthoritativeGeneration[existingGen] = generationId
+                        } else if (!ToolCallPairing.isProvisionalGenerationId(existingGen) &&
+                            ToolCallPairing.isProvisionalGenerationId(generationId)
+                        ) {
+                            ephemeralToAuthoritativeGeneration[generationId] = existingGen
+                        }
+                        existingMatch
+                    } else {
+                        rawIdentity
+                    }
                 }
+                identityAliases[rawIdentity] = canonical
+                val previous = latestNativeSteps[canonical]
+                if (previous == null) {
+                    nativeStepSources[canonical] = index
+                    latestNativeSteps[canonical] = step
+                    canonicalKeysByStepId.getOrPut(cleanStepId) { mutableListOf() }.add(canonical)
+                } else {
+                    latestNativeSteps[canonical] = previous.applyNewerSnapshot(step)
+                }
+            }
+        }
+
+        fun effectiveGenerationId(rawGenerationId: String?): String? {
+            val clean = rawGenerationId?.takeIf { it.isNotBlank() } ?: return null
+            return ephemeralToAuthoritativeGeneration[clean] ?: clean
+        }
+
+        // 已知任务身份时按身份关联状态，包括被同轮用户引导分开的执行段。
+        val latestTurnEntry = entries.lastOrNull { it.isUser || isExecutionEligible(it) }
+        val currentGenerationId = effectiveGenerationId(generationId ?: latestTurnEntry?.generationId)
+        val currentTurnKeys = when {
+            generation == null -> emptySet()
+            currentGenerationId != null -> entries.asSequence()
+                .filter { isExecutionEligible(it) && effectiveGenerationId(it.generationId) == currentGenerationId }
+                .mapTo(hashSetOf()) { it.key }
+            // 旧来源没有任务身份时，只能使用末尾用户行之后的助手条目。
+            else -> entries.asReversed().asSequence()
+                .takeWhile { !it.isUser }
+                .filter { isExecutionEligible(it) && effectiveGenerationId(it.generationId) == null }
+                .mapTo(hashSetOf()) { it.key }
+        }
+
+        fun turnGenerationFor(entry: TimelineEntry): GenerationState? = generation.takeIf { entry.key in currentTurnKeys }
+
+        // 用户引导会切开列表展示段，同一轮的附件仍需按整轮消息顺序判断。
+        val lastMessageIndexByTurn = mutableMapOf<String, Int>()
+        val nativeSourceIndices = nativeStepSources.values.toHashSet()
+        entries.forEachIndexed { index, entry ->
+            val hasOwnContent = entry.text.isNotBlank() || entry.attachments.isNotEmpty() ||
+                entry.hasReasoningSteps || index in nativeSourceIndices
+            if (entry.isUser || (isExecutionEligible(entry) && hasOwnContent)) {
+                effectiveGenerationId(entry.generationId)?.let { lastMessageIndexByTurn[it] = index }
             }
         }
 
@@ -208,57 +298,72 @@ class TimelineDisplayModel(
 
         fun flushTurnSegment() {
             if (turnSegment.isEmpty()) return
-            items += buildTurnSegment(turnSegment.toList(), generation)
+            items += buildTurnSegment(turnSegment.toList(), turnGenerationFor(turnSegment.last().entry))
             turnSegment.clear()
         }
 
-        fun hasTrailingExecutionInSameGeneration(fromIndex: Int, generationId: String?): Boolean {
-            if (generationId.isNullOrBlank()) return false
+        fun hasTrailingExecutionInSameGeneration(fromIndex: Int, resolvedGenerationId: String?): Boolean {
+            if (resolvedGenerationId.isNullOrBlank()) return false
             for (nextIdx in (fromIndex + 1) until entries.size) {
                 val next = entries[nextIdx]
-                if (!isExecutionEligible(next) || next.generationId != generationId) return false
-                val nextIsPureExecutionWithoutText = next.executionFact ||
-                    ((next.allNativeSteps().isNotEmpty() || next.hasReasoningSteps) &&
-                        next.text.isBlank() &&
-                        next.attachments.isEmpty())
-                return nextIsPureExecutionWithoutText
+                if (!isExecutionEligible(next) || effectiveGenerationId(next.generationId) != resolvedGenerationId) {
+                    return false
+                }
+                val hasExecutionPayload = next.executionFact ||
+                    next.allNativeSteps().isNotEmpty() ||
+                    next.hasReasoningSteps ||
+                    mayContainExecutionMarkup(next.text)
+                if (hasExecutionPayload) return true
             }
             return false
         }
 
-        entries.forEachIndexed { index, entry ->
-            if (!isExecutionEligible(entry)) {
+        entries.forEachIndexed { index, rawEntry ->
+            if (!isExecutionEligible(rawEntry)) {
                 flushTurnSegment()
-                items += TimelineDisplayItem.Single(entry)
+                items += TimelineDisplayItem.Single(rawEntry)
                 return@forEachIndexed
             }
+
+            val rawGenerationId = rawEntry.generationId?.takeIf { it.isNotBlank() }
+            val resolvedGenerationId = effectiveGenerationId(rawGenerationId)
+            val isLastInTurn = resolvedGenerationId == null || lastMessageIndexByTurn[resolvedGenerationId] == index
+            val entry = if (rawGenerationId != null && resolvedGenerationId != null && resolvedGenerationId != rawGenerationId) {
+                rawEntry.copy(generationId = resolvedGenerationId)
+            } else {
+                rawEntry
+            }
+            val isProcessAttachment = !isLastInTurn && entry.attachments.isNotEmpty()
+            val turnGeneration = turnGenerationFor(entry)
 
             if (turnSegment.isNotEmpty() && turnSegment.last().entry.generationId != entry.generationId) {
                 flushTurnSegment()
             }
 
-            val generationId = entry.generationId?.takeIf { it.isNotBlank() }
-            val allEntryNative = if (generationId != null) entry.allNativeSteps() else emptyList()
-            val sourceSteps = if (generationId != null && allEntryNative.isNotEmpty()) {
-                allEntryNative.distinctBy { it.stepId }.mapNotNull { step ->
-                    val identity = generationId to step.stepId
-                    if (nativeStepSources[identity] == index) latestNativeSteps[identity] else null
-                }
+            val allEntryNative = if (rawGenerationId != null) rawEntry.allNativeSteps() else emptyList()
+            val sourceSteps = if (rawGenerationId != null && allEntryNative.isNotEmpty()) {
+                allEntryNative
+                    .distinctBy { normalizeNativeStepId(it.stepId) }
+                    .mapNotNull { step ->
+                        val cleanStepId = normalizeNativeStepId(step.stepId)
+                        val canonical = identityAliases[rawGenerationId to cleanStepId] ?: (rawGenerationId to cleanStepId)
+                        if (nativeStepSources[canonical] == index) latestNativeSteps[canonical] else null
+                    }
             } else {
                 emptyList()
             }
-            val sourceStepById = sourceSteps.associateBy { it.stepId }
+            val sourceStepById = sourceSteps.associateBy { normalizeNativeStepId(it.stepId) }
             val hasOwnThinking = entry.hasReasoningSteps
             val hasMarkup = mayContainExecutionMarkup(entry.text)
             val hasTimelineSteps = entry.timelineSteps.isNotEmpty()
             val hasInterleavedToolOffset = entry.timelineSteps.any { it.bodyOffset > 0 }
 
-            if (generationId != null && allEntryNative.isNotEmpty() && !hasOwnThinking && !hasMarkup && !hasInterleavedToolOffset) {
+            if (resolvedGenerationId != null && allEntryNative.isNotEmpty() && !hasOwnThinking && !hasMarkup && !hasInterleavedToolOffset) {
                 // 纯原生工具条目：如果带重复步骤（已在前序渲染），跳过工具卡但保留合法正文/附件。
                 if (sourceSteps.isNotEmpty()) {
                     val toolTimelineSteps = entry.timelineSteps.mapNotNull { step ->
                         if (step is ExecutionTimelineStep.ToolCallStep) {
-                            sourceStepById[step.stepId]?.let { updated -> step.copy(step = updated) }
+                            sourceStepById[normalizeNativeStepId(step.stepId)]?.let { updated -> step.copy(step = updated) }
                         } else null
                     }
                     val toolOnlyEntry = entry.copy(
@@ -277,17 +382,26 @@ class TimelineDisplayModel(
                 if (entry.text.isNotBlank() || entry.attachments.isNotEmpty()) {
                     val stripped = entry.copy(executionSteps = emptyList(), timelineSteps = emptyList())
                     if (turnSegment.isNotEmpty() && turnSegment.all { it.nativeOnly } &&
-                        !hasTrailingExecutionInSameGeneration(index, generationId)
+                        !isProcessAttachment &&
+                        !hasTrailingExecutionInSameGeneration(index, resolvedGenerationId)
                     ) {
                         // 纯原生工具段后的独立正文保持单条气泡（兼容既有一体化源消息与原生步骤契约）。
                         flushTurnSegment()
                         items += TimelineDisplayItem.Single(stripped)
                     } else {
-                        val analysis = analyse(stripped, emptyList(), generation)
-                        turnSegment += TurnSegmentItem(stripped, emptyList(), nativeOnly = false, analysis = analysis)
-                        if ((!stripped.isStreaming || generation?.isTerminal() == true || stripped.executionGenerationState?.isTerminal() == true) &&
-                            analysis.finalVisible &&
-                            !hasTrailingExecutionInSameGeneration(index, generationId)
+                        val analysis = analyse(stripped, emptyList(), turnGeneration)
+                        turnSegment += TurnSegmentItem(
+                            stripped, emptyList(), nativeOnly = false, analysis = analysis, isLastInTurn = isLastInTurn,
+                        )
+                        val strippedEffectiveGeneration = stripped.executionGenerationState ?: turnGeneration
+                        val strippedTerminal = !stripped.isStreaming || strippedEffectiveGeneration?.isTerminal() == true
+                        val strippedCompletedAttachmentAnswer = isLastInTurn && strippedTerminal &&
+                            !strippedEffectiveGeneration.isActiveExecution() &&
+                            stripped.attachments.isNotEmpty() &&
+                            analysis.executionCount == 0
+                        if (!isProcessAttachment && strippedTerminal &&
+                            (analysis.finalVisible || strippedCompletedAttachmentAnswer) &&
+                            !hasTrailingExecutionInSameGeneration(index, resolvedGenerationId)
                         ) {
                             flushTurnSegment()
                         }
@@ -299,12 +413,12 @@ class TimelineDisplayModel(
             // 含思考 / 异构 timelineSteps / 标记工具 / 普通正文
             val filteredTimelineSteps = if (!hasTimelineSteps) {
                 emptyList()
-            } else if (generationId != null) {
+            } else if (resolvedGenerationId != null) {
                 entry.timelineSteps.mapNotNull { step ->
                     when (step) {
                         is ExecutionTimelineStep.ThinkingStep -> step
                         is ExecutionTimelineStep.ToolCallStep ->
-                            sourceStepById[step.stepId]?.let { updated -> step.copy(step = updated) }
+                            sourceStepById[normalizeNativeStepId(step.stepId)]?.let { updated -> step.copy(step = updated) }
                     }
                 }
             } else {
@@ -319,29 +433,96 @@ class TimelineDisplayModel(
                 sourceSteps.isEmpty() &&
                 filteredTimelineSteps.isEmpty()
 
-            if (isPlainAnswerWithoutExecution && turnSegment.isNotEmpty() && turnSegment.all { it.nativeOnly }) {
+            if (isPlainAnswerWithoutExecution &&
+                turnSegment.isNotEmpty() &&
+                turnSegment.all { it.nativeOnly } &&
+                !isProcessAttachment &&
+                !hasTrailingExecutionInSameGeneration(index, resolvedGenerationId)
+            ) {
                 // 纯工具段（无任何思考/标记）紧接纯最终答案时，保持工具段与最终答案独立（既有契约）。
                 flushTurnSegment()
             }
 
-            val analysis = analyse(cleanedEntry, sourceSteps, generation)
+            val analysis = analyse(cleanedEntry, sourceSteps, turnGeneration)
             turnSegment += TurnSegmentItem(
                 entry = cleanedEntry,
                 sourceSteps = sourceSteps,
                 nativeOnly = false,
                 analysis = analysis,
+                isLastInTurn = isLastInTurn,
             )
-            // 已完成且有正常正文的消息在其后不存在同回合纯执行事实时才作为回答边界收口，
-            // 防止排在后方的同回合 execution-fact 工具行在流结束瞬间掉到最终回答下方。
-            val entryTerminal = !cleanedEntry.isStreaming ||
-                generation?.isTerminal() == true ||
-                cleanedEntry.executionGenerationState?.isTerminal() == true
-            if (entryTerminal && analysis.finalVisible && !hasTrailingExecutionInSameGeneration(index, generationId)) {
+            // 已完成且有正常正文或纯附件最终回答的消息在其后不存在同回合执行事实时才作为回答边界收口，
+            // 防止同回合多段工具与中间叙述被拆成多张折叠卡片或排到最终回答下方。
+            val entryEffectiveGeneration = cleanedEntry.executionGenerationState ?: turnGeneration
+            val entryTerminal = !cleanedEntry.isStreaming || entryEffectiveGeneration?.isTerminal() == true
+            val completedAttachmentAnswer = isLastInTurn && entryTerminal &&
+                !entryEffectiveGeneration.isActiveExecution() &&
+                cleanedEntry.attachments.isNotEmpty() &&
+                sourceSteps.isEmpty() &&
+                analysis.executionCount == 0
+            if (!isProcessAttachment && entryTerminal &&
+                (analysis.finalVisible || completedAttachmentAnswer) &&
+                !hasTrailingExecutionInSameGeneration(index, resolvedGenerationId)
+            ) {
                 flushTurnSegment()
             }
         }
         flushTurnSegment()
-        return retainUserItemKeys(items)
+        val withCompletionFlags = markCompletedFinalAnswers(
+            items,
+            activeTurnKeys = if (generation.isActiveExecution()) currentTurnKeys else emptySet(),
+        )
+        return retainUserItemKeys(withCompletionFlags)
+    }
+
+    /**
+     * 为执行段补齐 [AssistantExecutionRun.hasCompletedFinalAnswer]：
+     * 既覆盖段内自带最终正文，也覆盖纯原生工具段紧随同回合独立最终助手气泡（`[Execution, Single(final)]`）的契约。
+     */
+    private fun markCompletedFinalAnswers(
+        items: List<TimelineDisplayItem>,
+        activeTurnKeys: Set<String>,
+    ): List<TimelineDisplayItem> {
+        return items.mapIndexed { index, item ->
+            if (item !is TimelineDisplayItem.Execution) return@mapIndexed item
+            val run = item.run
+            if (run.isStreaming) {
+                return@mapIndexed if (run.hasCompletedFinalAnswer) {
+                    item.copy(run = run.copy(hasCompletedFinalAnswer = false))
+                } else {
+                    item
+                }
+            }
+            if (run.hasFinalAnswer) {
+                return@mapIndexed if (run.hasCompletedFinalAnswer) {
+                    item
+                } else {
+                    item.copy(run = run.copy(hasCompletedFinalAnswer = true))
+                }
+            }
+            val nextSingle = items.getOrNull(index + 1) as? TimelineDisplayItem.Single
+            val nextEntry = nextSingle?.entry
+            val sameTurnGeneration = when {
+                nextEntry == null -> false
+                run.generationId != null && nextEntry.generationId != null ->
+                    nextEntry.generationId == run.generationId ||
+                        ToolCallPairing.isProvisionalGenerationId(run.generationId) ||
+                        ToolCallPairing.isProvisionalGenerationId(nextEntry.generationId)
+                else -> true
+            }
+            val followedByCompletedSameTurnAnswer = nextEntry != null &&
+                isExecutionEligible(nextEntry) &&
+                sameTurnGeneration &&
+                (nextEntry.text.isNotBlank() || nextEntry.attachments.isNotEmpty()) &&
+                !nextEntry.isStreaming &&
+                (nextEntry.executionGenerationState == null || nextEntry.executionGenerationState.isTerminal()) &&
+                !(nextEntry.key in activeTurnKeys && nextEntry.executionGenerationState == null)
+            if (followedByCompletedSameTurnAnswer == run.hasCompletedFinalAnswer) {
+                item
+            } else {
+                item.copy(run = run.copy(hasCompletedFinalAnswer = followedByCompletedSameTurnAnswer))
+            }
+        }
     }
 
     private fun retainUserItemKeys(items: List<TimelineDisplayItem>): List<TimelineDisplayItem> {
@@ -420,9 +601,7 @@ class TimelineDisplayModel(
                 else -> allNativeSteps.any { it.status == NativeExecutionStatus.RUNNING }
             }
             else -> segment.any { it.entry.isStreaming } ||
-                explicitGenerationState == GenerationState.RUNNING ||
-                explicitGenerationState == GenerationState.QUEUED ||
-                explicitGenerationState == GenerationState.CANCEL_REQUESTED ||
+                effectiveGenerationState.isActiveExecution() ||
                 allNativeSteps.any { it.status == NativeExecutionStatus.RUNNING }
         }
 
@@ -440,14 +619,27 @@ class TimelineDisplayModel(
             }
         }
 
-        val finalItem = if (allNativeOnly) {
-            resolved.first()
-        } else {
-            resolved.lastOrNull { it.analysis?.finalVisible == true } ?: resolved.last()
+        // 完成回合末条的纯附件可以是最终回答，同条的思考与工具仍按原顺序归入过程步骤。
+        val lastItem = resolved.last()
+        val endsWithAttachment = !lastItem.nativeOnly && lastItem.entry.attachments.isNotEmpty() &&
+            lastItem.analysis?.finalVisible != true
+        val lastIsCompletedAttachmentAnswer = endsWithAttachment &&
+            lastItem.isLastInTurn &&
+            !streamActive &&
+            !effectiveGenerationState.isActiveExecution()
+        val finalItem = when {
+            allNativeOnly -> resolved.first()
+            lastIsCompletedAttachmentAnswer || lastItem.isProcessAttachment -> lastItem
+            else -> resolved.lastOrNull { it.hasFinalText } ?: lastItem
         }
         val finalEntry = finalItem.entry
-        val hasFinalAnswer = !allNativeOnly && finalItem.analysis?.finalVisible == true
-        val finalBlocks = if (hasFinalAnswer) finalItem.analysis?.finalBlocks.orEmpty() else emptyList()
+        val hasFinalAnswer = !allNativeOnly &&
+            (lastIsCompletedAttachmentAnswer || finalItem.hasFinalText)
+        val finalBlocks = if (hasFinalAnswer && !lastIsCompletedAttachmentAnswer) {
+            finalItem.analysis?.finalBlocks.orEmpty()
+        } else {
+            emptyList()
+        }
         val taskKey = generationId?.let { "execution:$it" }
 
         val steps = mutableListOf<ExecutionStep>()
@@ -468,6 +660,7 @@ class TimelineDisplayModel(
                         blockIndex = nativeToolOrdinal++,
                         entryIsStreaming = streamActive && status == NativeExecutionStatus.RUNNING,
                         nativeStepId = step.stepId,
+                        isSnapshot = entry.isSnapshotTool(step.stepId),
                     )
                 }
                 return@forEach
@@ -479,7 +672,7 @@ class TimelineDisplayModel(
             if ((!isFinalEntry || !hasFinalAnswer) && entry.attachments.isNotEmpty()) {
                 steps += ExecutionStep.Attachments(entry)
             }
-            val endExclusive = if (isFinalEntry) analysis.tailStartIndex else blocks.size
+            val endExclusive = if (isFinalEntry && !item.isProcessAttachment) analysis.tailStartIndex else blocks.size
             var thoughtOrdinal = 0
             blocks.forEachIndexed { index, ordered ->
                 if (index >= endExclusive) return@forEachIndexed
@@ -508,6 +701,7 @@ class TimelineDisplayModel(
                                 entry.isStreaming && streamActive
                             },
                             nativeStepId = ordered.nativeStepId,
+                            isSnapshot = ordered.fromSnapshotText || entry.isSnapshotTool(ordered.nativeStepId),
                         )
                     }
 
@@ -640,7 +834,7 @@ class TimelineDisplayModel(
     ): List<OrderedTimelineBlock> {
         val cacheKey = "${entry.key}@${entry.text.length}@${entry.text.hashCode()}@" +
             "${entry.reasoning.hashCode()}@${entry.timelineSteps.hashCode()}@${sourceSteps.hashCode()}@" +
-            "$terminalGeneration@$streamActive"
+            "$terminalGeneration@$streamActive@${entry.presentation?.snapshotTextLength ?: 0}"
         parsedCache[cacheKey]?.let { return it }
 
         val blocks = runCatching {
@@ -677,19 +871,39 @@ class TimelineDisplayModel(
     }
 }
 
+private fun normalizeNativeStepId(stepId: String): String =
+    ToolCallPairing.normalizeCallId(stepId) ?: stepId
+
+private fun TimelineEntry.isSnapshotTool(nativeStepId: String?): Boolean {
+    val toolOrigin = nativeStepId?.let { presentation?.toolOrigins?.get(normalizeNativeStepId(it)) }
+    return (toolOrigin ?: presentation?.origin) == StreamPresentationOrigin.SNAPSHOT
+}
+
 private fun TimelineEntry.allNativeSteps(): List<NativeExecutionStep> {
-    if (timelineSteps.isEmpty()) return executionSteps
+    if (timelineSteps.isEmpty()) {
+        val combined = linkedMapOf<String, NativeExecutionStep>()
+        executionSteps.forEach { rawStep ->
+            val cleanId = normalizeNativeStepId(rawStep.stepId)
+            val step = if (rawStep.stepId == cleanId) rawStep else rawStep.copy(stepId = cleanId)
+            val existing = combined[cleanId]
+            combined[cleanId] = existing?.applyNewerSnapshot(step) ?: step
+        }
+        return combined.values.toList()
+    }
     val combined = linkedMapOf<String, NativeExecutionStep>()
     timelineSteps.forEach { step ->
         if (step is ExecutionTimelineStep.ToolCallStep) {
-            combined[step.step.stepId] = step.step
+            val cleanId = normalizeNativeStepId(step.step.stepId)
+            val normalized = if (step.step.stepId == cleanId) step.step else step.step.copy(stepId = cleanId)
+            val existing = combined[cleanId]
+            combined[cleanId] = existing?.applyNewerSnapshot(normalized) ?: normalized
         }
     }
-    executionSteps.forEach { step ->
-        val existing = combined[step.stepId]
-        if (existing == null || step.revision > existing.revision) {
-            combined[step.stepId] = step
-        }
+    executionSteps.forEach { rawStep ->
+        val cleanId = normalizeNativeStepId(rawStep.stepId)
+        val step = if (rawStep.stepId == cleanId) rawStep else rawStep.copy(stepId = cleanId)
+        val existing = combined[cleanId]
+        combined[cleanId] = existing?.applyNewerSnapshot(step) ?: step
     }
     return combined.values.toList()
 }
@@ -706,15 +920,6 @@ private fun nativeStepToToolCallBlock(
     executionStatus = effectiveStatus,
 )
 
-private fun wrapParsedBlocks(blocks: List<TimelineBlock>): List<OrderedTimelineBlock> =
-    blocks.filter { it !is TimelineBlock.Paragraph || it.text.isNotBlank() }.map { block ->
-        when (block) {
-            is TimelineBlock.ThoughtBlock -> OrderedTimelineBlock.Thought(block)
-            is TimelineBlock.ToolCallBlock -> OrderedTimelineBlock.ToolCall(block)
-            else -> OrderedTimelineBlock.Other(block)
-        }
-    }
-
 /**
  * 统一单条消息的有序异构块构建器：
  * - 优先使用 [TimelineEntry.timelineSteps] 按 `(bodyOffset, orderIndex)` 单循环交错归并思考、工具与正文切片；
@@ -727,7 +932,28 @@ internal fun buildOrderedEntryBlocks(
     streamActive: Boolean = entry.isStreaming && !terminalGeneration,
     parse: (String) -> List<TimelineBlock> = MarkdownParser::parse,
 ): List<OrderedTimelineBlock> {
-    val nativeById = nativeSteps.associateBy { it.stepId }
+    fun parseBodyRange(start: Int, end: Int): List<OrderedTimelineBlock> {
+        val blocks = parse(entry.text.substring(start, end))
+        val snapshotEnd = entry.presentation?.snapshotTextLength ?: 0
+        // 追加正文时复用同一解析规则，匹配在恢复前缀里已经出现的工具块。
+        val restoredTools = when {
+            snapshotEnd <= start -> 0
+            snapshotEnd >= end -> blocks.size
+            blocks.none { it is TimelineBlock.ToolCallBlock } -> 0
+            else -> parse(entry.text.substring(start, snapshotEnd)).count { it is TimelineBlock.ToolCallBlock }
+        }
+        var toolIndex = 0
+        return blocks.mapNotNull { block ->
+            when (block) {
+                is TimelineBlock.Paragraph -> if (block.text.isBlank()) null else OrderedTimelineBlock.Other(block)
+                is TimelineBlock.ThoughtBlock -> OrderedTimelineBlock.Thought(block)
+                is TimelineBlock.ToolCallBlock -> OrderedTimelineBlock.ToolCall(block, fromSnapshotText = toolIndex++ < restoredTools)
+                else -> OrderedTimelineBlock.Other(block)
+            }
+        }
+    }
+
+    val nativeById = nativeSteps.associateBy { normalizeNativeStepId(it.stepId) }
     val unifiedSteps: List<ExecutionTimelineStep> = when {
         entry.timelineSteps.isNotEmpty() -> {
             val baseSteps = if (entry.timelineSteps.none { it is ExecutionTimelineStep.ThinkingStep } && entry.reasoning.isNotEmpty()) {
@@ -751,8 +977,8 @@ internal fun buildOrderedEntryBlocks(
                 entry.timelineSteps
             }
             val existingToolIds = baseSteps.filterIsInstance<ExecutionTimelineStep.ToolCallStep>()
-                .mapTo(hashSetOf()) { it.stepId }
-            val extraNative = nativeSteps.filterNot { it.stepId in existingToolIds }
+                .mapTo(hashSetOf()) { normalizeNativeStepId(it.stepId) }
+            val extraNative = nativeSteps.filterNot { normalizeNativeStepId(it.stepId) in existingToolIds }
             if (extraNative.isEmpty()) {
                 baseSteps
             } else {
@@ -788,7 +1014,7 @@ internal fun buildOrderedEntryBlocks(
     }
 
     if (unifiedSteps.isEmpty()) {
-        return wrapParsedBlocks(parse(entry.text))
+        return parseBodyRange(0, entry.text.length)
     }
 
     val sortedSteps = unifiedSteps.sortedWith(
@@ -798,11 +1024,8 @@ internal fun buildOrderedEntryBlocks(
     var offset = 0
     sortedSteps.forEach { step ->
         val next = step.bodyOffset.coerceIn(offset, entry.text.length)
-        if (next > offset) {
-            val textSlice = entry.text.substring(offset, next)
-            if (textSlice.isNotBlank()) {
-                result += wrapParsedBlocks(parse(textSlice))
-            }
+        if (next > offset && (offset until next).any { !entry.text[it].isWhitespace() }) {
+            result += parseBodyRange(offset, next)
         }
         when (step) {
             is ExecutionTimelineStep.ThinkingStep -> {
@@ -813,8 +1036,8 @@ internal fun buildOrderedEntryBlocks(
             }
 
             is ExecutionTimelineStep.ToolCallStep -> {
-                val resolvedStep = nativeById[step.stepId]?.let { latest ->
-                    if (latest.revision >= step.step.revision) latest else step.step
+                val resolvedStep = nativeById[normalizeNativeStepId(step.stepId)]?.let { latest ->
+                    step.step.applyNewerSnapshot(latest)
                 } ?: step.step
                 val effectiveStatus = if (terminalGeneration && resolvedStep.status == NativeExecutionStatus.RUNNING) {
                     NativeExecutionStatus.UNKNOWN
@@ -830,11 +1053,8 @@ internal fun buildOrderedEntryBlocks(
         }
         offset = next
     }
-    if (offset < entry.text.length) {
-        val trailing = entry.text.substring(offset)
-        if (trailing.isNotBlank()) {
-            result += wrapParsedBlocks(parse(trailing))
-        }
+    if ((offset until entry.text.length).any { !entry.text[it].isWhitespace() }) {
+        result += parseBodyRange(offset, entry.text.length)
     }
     return result
 }
@@ -859,10 +1079,11 @@ fun rememberTimelineDisplayItems(
     entries: List<TimelineEntry>,
     threadId: String? = null,
     generation: GenerationState? = null,
+    generationId: String? = null,
 ): List<TimelineDisplayItem> {
     // 解析缓存与用户展示身份属于当前会话，换会话时重建。
     val model = remember(threadId) { TimelineDisplayModel() }
-    return remember(model, entries, generation) { model.build(entries, generation) }
+    return remember(model, entries, generation, generationId) { model.build(entries, generation, generationId) }
 }
 
 /** 只有明确终态才强制结束流式判定；OUTCOME_UNKNOWN/UNSUPPORTED 仍可能继续输出。 */
@@ -870,6 +1091,12 @@ internal fun GenerationState.isTerminal(): Boolean =
     this == GenerationState.COMPLETED ||
         this == GenerationState.FAILED ||
         this == GenerationState.CANCELLED
+
+/** 是否仍处于运行、排队或取消确认中的活跃生成态。 */
+private fun GenerationState?.isActiveExecution(): Boolean =
+    this == GenerationState.RUNNING ||
+        this == GenerationState.QUEUED ||
+        this == GenerationState.CANCEL_REQUESTED
 
 /** 只有助手消息或明确的执行事实能进入执行段，审批与系统导航行始终独立。 */
 private fun isExecutionEligible(entry: TimelineEntry): Boolean =

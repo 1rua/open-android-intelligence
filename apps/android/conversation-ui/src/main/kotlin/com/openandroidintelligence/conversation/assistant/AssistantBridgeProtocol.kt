@@ -119,6 +119,8 @@ data class AssistantTimelineEntryDto(
     val reasoning: List<AssistantReasoningDto> = emptyList(),
     val timelineSteps: List<AssistantTimelineStepDto> = emptyList(),
     val orderSequence: Long? = null,
+    val toolPresentationOrigins: Map<String, String> = emptyMap(),
+    val snapshotTextLength: Int = 0,
 )
 
 data class AssistantReasoningDto(val id: String, val text: String, val bodyOffset: Int, val complete: Boolean)
@@ -290,6 +292,7 @@ data class AssistantStateDto(
     val appearance: AssistantAppearanceDto = AssistantAppearanceDto(),
     /** 最近一次交接尝试的结果；从未请求过时为 null（旧帧同样为 null）。 */
     val handoff: AssistantHandoffDto? = null,
+    val generationId: String? = null,
 )
 
 // ---------------------------------------------------------------------------
@@ -304,6 +307,7 @@ fun encodeState(state: AssistantStateDto): String = JSONObject().apply {
     state.account?.let { put("account", it.toJson()) }
     state.sessionId?.let { put("sessionId", it) }
     put("generation", state.generation)
+    state.generationId?.let { put("generationId", it) }
     put("composer", state.composer)
     put("creatingThread", state.creatingThread)
     put("draft", state.draft)
@@ -335,6 +339,7 @@ private fun parseState(root: JSONObject): AssistantStateDto = AssistantStateDto(
     account = root.optJSONObject("account")?.toAccountDto(),
     sessionId = root.stringOrNull("sessionId"),
     generation = root.stringOrEmpty("generation").ifBlank { GenerationState.IDLE.name },
+    generationId = root.stringOrNull("generationId"),
     composer = root.stringOrEmpty("composer").ifBlank { ComposerState.EDITING.name },
     creatingThread = root.optBoolean("creatingThread", false),
     draft = root.stringOrEmpty("draft"),
@@ -385,6 +390,8 @@ fun TimelineEntry.toDto(): AssistantTimelineEntryDto = AssistantTimelineEntryDto
     executionGenerationState = executionGenerationState?.name,
     presentationOrigin = presentation?.origin?.name,
     presentationRevision = presentation?.revision ?: 0L,
+    toolPresentationOrigins = presentation?.toolOrigins.orEmpty().mapValues { it.value.name },
+    snapshotTextLength = presentation?.snapshotTextLength ?: 0,
     reasoning = reasoning.map { AssistantReasoningDto(it.id, it.text, it.bodyOffset, it.complete) },
     timelineSteps = timelineSteps.map { step ->
         when (step) {
@@ -472,7 +479,13 @@ fun AssistantTimelineEntryDto.toTimelineEntry(): TimelineEntry {
         // 未知状态名折成 null：宁可「不知道任务结论」，也不能猜成已完成或失败。
         executionGenerationState = GenerationState.entries.firstOrNull { it.name == executionGenerationState },
         presentation = StreamPresentationOrigin.entries.firstOrNull { it.name == presentationOrigin }
-            ?.let { StreamPresentationMetadata(it, presentationRevision) },
+            ?.let { rowOrigin ->
+                val toolOrigins = toolPresentationOrigins.mapNotNull { (stepId, name) ->
+                    StreamPresentationOrigin.entries.firstOrNull { it.name == name }?.let { stepId to it }
+                }.toMap()
+                val snapshotLength = snapshotTextLength.takeIf { sanitizedText == text && it in 0..text.length } ?: 0
+                StreamPresentationMetadata(rowOrigin, presentationRevision, toolOrigins, snapshotLength)
+            },
         reasoning = rebasedReasoning,
         timelineSteps = rebasedTimelineSteps,
         orderSequence = orderSequence,
@@ -611,6 +624,9 @@ object AssistantWireBudget {
                 val originalText = entry.text
                 entry.copy(
                     text = truncateText(originalText),
+                    presentation = entry.presentation?.let { presentation ->
+                        presentation.copy(snapshotTextLength = rebaseTruncatedOffset(presentation.snapshotTextLength, originalText))
+                    },
                     reasoning = entry.reasoning.map {
                         it.copy(
                             text = truncateText(it.text),
@@ -816,6 +832,8 @@ private fun AssistantTimelineEntryDto.toJson(): JSONObject = JSONObject().apply 
     if (executionFact) put("executionFact", true)
     executionGenerationState?.let { put("executionGenerationState", it) }
     presentationOrigin?.let { put("presentationOrigin", it); put("presentationRevision", presentationRevision) }
+    if (toolPresentationOrigins.isNotEmpty()) put("toolPresentationOrigins", JSONObject(toolPresentationOrigins))
+    if (snapshotTextLength > 0) put("snapshotTextLength", snapshotTextLength)
     put("reasoning", reasoning.toJsonArray { block -> JSONObject().apply {
         put("id", block.id); put("text", block.text); put("bodyOffset", block.bodyOffset); put("complete", block.complete)
     } })
@@ -918,6 +936,10 @@ private fun JSONObject.toTimelineEntryDto(): AssistantTimelineEntryDto = Assista
     executionGenerationState = stringOrNull("executionGenerationState"),
     presentationOrigin = stringOrNull("presentationOrigin"),
     presentationRevision = optLong("presentationRevision", 0L),
+    snapshotTextLength = optInt("snapshotTextLength", 0),
+    toolPresentationOrigins = optJSONObject("toolPresentationOrigins")?.let { origins ->
+        origins.keys().asSequence().mapNotNull { stepId -> origins.stringOrNull(stepId)?.let { stepId to it } }.toMap()
+    }.orEmpty(),
     reasoning = optJSONArray("reasoning").objects().mapNotNull { block ->
         val id = block.stringOrNull("id")?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
         val offset = block.optInt("bodyOffset", -1).takeIf { it >= 0 } ?: return@mapNotNull null

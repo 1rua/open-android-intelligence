@@ -209,6 +209,7 @@ internal fun AssistantSessionContent(
                     threadId = state.activeThread,
                     // 生成状态必须一起传：执行段的终态折叠与流式光标都依赖它。
                     generation = state.generationState,
+                    generationId = state.generationId,
                     notice = state.advisory ?: state.notice.takeIf { it.isNotBlank() },
                     onDismissNotice = if (state.advisory != null) client::clearAdvisory else null,
                     previews = previews,

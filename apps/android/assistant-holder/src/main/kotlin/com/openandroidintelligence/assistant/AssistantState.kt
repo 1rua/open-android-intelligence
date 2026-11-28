@@ -36,6 +36,7 @@ internal data class AssistantState(
     /** 状态帧序号：接收方据此丢弃乱序帧。 */
     val revision: Long = 0L,
     val generation: String = AssistantGeneration.IDLE,
+    val generationId: String? = null,
     val draft: String = "",
     /** 当前活动对话的身份；时间线缓存与执行耗时按它隔离。 */
     val activeThread: String? = null,
@@ -121,6 +122,7 @@ internal fun parseAssistantState(payload: String): AssistantState? {
         sessionId = dto.sessionId,
         revision = dto.revision,
         generation = dto.generation,
+        generationId = dto.generationId,
         draft = dto.draft,
         activeThread = dto.activeThread,
         timeline = decodeTimeline(dto),

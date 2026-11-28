@@ -1,5 +1,7 @@
 package com.openandroidintelligence.assistant
 
+import com.openandroidintelligence.conversation.assistant.AssistantStateDto
+import com.openandroidintelligence.conversation.assistant.encodeState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -21,6 +23,13 @@ import org.robolectric.annotation.Config
 class AssistantStateJsonTest {
     private fun parsed(payload: String): AssistantState =
         requireNotNull(parseAssistantState(payload)) { "payload 应当可以解析：$payload" }
+
+    @Test fun publishedGenerationKeepsItsIdentityAcrossProcess() {
+        val state = parsed(encodeState(AssistantStateDto(generation = "RUNNING", generationId = "new-turn")))
+        assertTrue(state.isGenerating)
+        assertEquals("new-turn", state.generationId)
+        assertNull(parsed("""{"version":2,"generation":"RUNNING"}""").generationId)
+    }
 
     /**
      * 外观必须来自主进程下发的字段：跨进程读 SharedPreferences 会拿到旧缓存，

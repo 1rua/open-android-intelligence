@@ -47,6 +47,7 @@ import com.openandroidintelligence.conversation.workbench.ThinkingIndicator
 import com.openandroidintelligence.conversation.workbench.rememberStreamingPresentations
 import com.openandroidintelligence.conversation.workbench.TimelineDisplayRow
 import com.openandroidintelligence.conversation.workbench.rememberExecutionTimingStore
+import com.openandroidintelligence.conversation.workbench.rememberToolCardRevealTracker
 import kotlin.math.roundToInt
 
 /** 横条拖满时整棵浮层的上移距离：足够表达「正在往上推」，又不至于把内容顶出屏幕。 */
@@ -147,6 +148,7 @@ internal fun AssistantSessionRoot(
     threadId: String? = null,
     /** 当前生成状态；用于执行段终态折叠与流式光标，缺省表示尚未拿到。 */
     generation: GenerationState? = null,
+    generationId: String? = null,
     notice: String? = null,
     onDismissNotice: (() -> Unit)? = null,
     previews: AssistantLocalPreviews? = null,
@@ -316,6 +318,7 @@ internal fun AssistantSessionRoot(
                     previews = activePreviews,
                     threadId = threadId,
                     generation = generation,
+                    generationId = generationId,
                     isGenerating = isGenerating,
                     availableHeightPx = availableHeightPx,
                     enabled = enabled,
@@ -342,6 +345,7 @@ private fun ExpandedConversation(
     previews: AssistantLocalPreviews,
     threadId: String?,
     generation: GenerationState?,
+    generationId: String?,
     isGenerating: Boolean,
     availableHeightPx: Int,
     enabled: Boolean,
@@ -354,9 +358,15 @@ private fun ExpandedConversation(
         previews = previews,
         threadId = threadId,
         generation = generation,
+        generationId = generationId,
     )
     val timing = rememberExecutionTimingStore(threadId = threadId)
     val presentations = rememberStreamingPresentations(content.entries, threadId, generation = generation)
+    val toolCardRevealTracker = rememberToolCardRevealTracker(
+        threadId = threadId,
+        displayItems = content.displayItems,
+        ready = enabled || content.displayItems.isNotEmpty(),
+    )
     // 还没有流式正文时用真实的生成状态说明"在等什么"，而不是显示空态。
     val isThinking = isGenerating && content.entries.none { !it.isUser && it.isStreaming }
 
@@ -382,6 +392,7 @@ private fun ExpandedConversation(
                 TimelineDisplayRow(
                     item = item,
                     presentations = presentations,
+                    toolCardRevealTracker = toolCardRevealTracker,
                     // 审批决策走桥接层的 `approval` 命令；卡片已把自身的 approvalId
                     // 绑定进回调，这里只做转发，不伪造一次已提交的裁决。
                     onDecide = onDecide,

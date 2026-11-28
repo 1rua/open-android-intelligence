@@ -38,7 +38,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         if (page.cursor != null) throw RemoteSessionException("CURSOR_EXPIRED")
         val result = call("dsh/sessionList", obj("path" to workspace.path, "backend" to backend))
         return RemoteSessionPage(result.requiredArray("items").map { row ->
-            RemoteSessionRow(row.requiredText("conversationId"), ContextInjectionFilter.sanitizeSummaryText(row.text("title")),
+            RemoteSessionRow(row.requiredText("conversationId"), ContextInjectionFilter.sanitizeTitleText(row.text("title")),
                 millis(row, "createdAt"), millis(row, "updatedAt"), row.flag("archived") == true)
         })
     }

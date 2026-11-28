@@ -9,12 +9,18 @@ import com.openandroidintelligence.conversation.model.ApprovalRequest
 import com.openandroidintelligence.conversation.model.ApprovalSeverity
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.ComposerState
+import com.openandroidintelligence.conversation.model.ExecutionTimelineStep
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
+import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.model.TimelineAttachment
 import com.openandroidintelligence.conversation.state.ApprovalCardState
+import com.openandroidintelligence.conversation.state.StreamPresentationMetadata
 import com.openandroidintelligence.conversation.state.TimelineEntry
+import com.openandroidintelligence.conversation.workbench.ExecutionStep
+import com.openandroidintelligence.conversation.workbench.TimelineDisplayItem
+import com.openandroidintelligence.conversation.workbench.TimelineDisplayModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -66,6 +72,41 @@ class AssistantBridgeProtocolTest {
         val legacy = requireNotNull(decodeState("""{"version":2,"timeline":[{"id":"old","text":"缓存","sender":"assistant"}]}"""))
         assertFalse(legacy.appearance.streamingHapticFeedback)
         assertNull(decodeTimeline(legacy).single().presentation)
+    }
+
+    @Test fun 工具首次来源经系统助理桥接往返并用于有序步骤展示() {
+        val restored = NativeExecutionStep("restored", "restore-event", "read_file", "{}", status = NativeExecutionStatus.RUNNING)
+        val fresh = restored.copy(stepId = "fresh", eventId = "live-event")
+        val entry = assistantEntry("mixed", "", streaming = true).copy(
+            generationId = "turn",
+            timelineSteps = listOf(
+                ExecutionTimelineStep.ThinkingStep("thought", "正在查看"),
+                ExecutionTimelineStep.ToolCallStep(restored, orderIndex = 1),
+                ExecutionTimelineStep.ToolCallStep(fresh, orderIndex = 2),
+            ),
+            presentation = StreamPresentationMetadata(StreamPresentationOrigin.SNAPSHOT, 3L, mapOf(
+                "restored" to StreamPresentationOrigin.SNAPSHOT,
+                "fresh" to StreamPresentationOrigin.LIVE,
+            )),
+        )
+        val state = requireNotNull(decodeState(encodeState(AssistantStateDto(timeline = listOf(entry.toDto())))))
+        val entries = decodeTimeline(state)
+        assertEquals(entry.presentation, entries.single().presentation)
+        val item = TimelineDisplayModel().build(entries, GenerationState.RUNNING).single() as TimelineDisplayItem.Execution
+        val tools = item.run.steps.filterIsInstance<ExecutionStep.ToolCall>()
+        assertEquals(listOf("restored" to true, "fresh" to false), tools.map { it.nativeStepId to it.isSnapshot })
+    }
+
+    @Test fun 恢复的旧格式工具来源可经系统助理桥接传递() {
+        val snapshot = "```bash\n\$ adb devices\n设备已连接\n```"
+        val entry = assistantEntry("stream", "$snapshot\n\n```bash\n\$ adb shell pwd\n/data\n```", streaming = true).copy(
+            presentation = StreamPresentationMetadata(StreamPresentationOrigin.LIVE, 2L, snapshotTextLength = snapshot.length),
+        )
+        val state = requireNotNull(decodeState(encodeState(AssistantStateDto(timeline = listOf(entry.toDto())))))
+        val restored = decodeTimeline(state).single()
+        assertEquals(entry.presentation, restored.presentation)
+        val run = (TimelineDisplayModel().build(listOf(restored)).single() as TimelineDisplayItem.Execution).run
+        assertEquals(listOf(true, false), run.steps.filterIsInstance<ExecutionStep.ToolCall>().map { it.isSnapshot })
     }
 
     private fun assistantEntry(
