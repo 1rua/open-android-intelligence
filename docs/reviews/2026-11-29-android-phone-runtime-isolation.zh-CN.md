@@ -41,3 +41,9 @@ MCP 真实回执与界面复读确认了启动、点按、长按、拖动、输�
 签名 APK `14201`（`63988ca0`）到期运行一个真实的短信定时读取任务，`job-status` 同时读取该任务。手机日志记录状态查询等待调度锁 579 ms，最终回执为 `outcome_unknown`。原构建没有记录调度异常分类。回归测试固定了同一短信插件执行名额被占用的顺序，基准版在插件调用前已写入执行标记，随后把并发拒绝记为结果未知。
 
 内核现在用专用异常区分尚未进入插件执行的并发拒绝。调度器收到该异常时保留原任务及其有效期，由 Android 退避重排。已开始的任务仍保持原有的结果未知与不重放语义。见 [插件执行入口](../../apps/android/platform-kernel/src/main/kotlin/com/openandroidintelligence/kernel/PluginKernel.kt) 和 [定时任务](../../apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginJobScheduler.kt)。
+
+### 系统抢占与插件派发回执复核
+
+11 月 30 日复核了 JobScheduler 抢占与插件入场的竞态。身份复核期间的线程中断会让未开始的原定时任务继续由系统重排。仅有内核提供同一调用尚未启动的证据时，调度器才可恢复这次执行标记。进程重启只看到执行标记时仍保留未知结果。远程插件获得执行名额后才写入派发记录，落盘后再次检查临时批准和提供者修订。名额已满返回 `PLUGIN_BUDGET_EXCEEDED/not_started`。短信发送继续使用系统发送前的一次性账本入口。
+
+Note20 的通知主动推送页面显示已开启，并且已有两个接收目标。该次仅查看本机设置。验收推送需要一个单独授权的测试接收目标。

@@ -173,9 +173,9 @@ class RemotePhoneControlComposition(
             val output = runInterruptible(Dispatchers.IO) {
                 val background = isBackground()
                 requireRunMode(background)
-                if (entry.id != "org.openandroidintelligence.sms.send") context.beforeDispatch()
                 pluginHost.invokeRemote(entry, parameters, id, connection.binding,
                     context.parameterDigest, background, beforeSystemEffect = context.consumeSmsSendEffect,
+                    beforeInvocation = context.beforeDispatch.takeUnless { entry.id == "org.openandroidintelligence.sms.send" },
                     recordStoredJobResultCheck = { storedJobResultChecks += it })
             }
             val result = Json.parse(output.decodeToString())

@@ -23,8 +23,11 @@ import com.openandroidintelligence.notification.control.NotificationPolicySnapsh
 import com.openandroidintelligence.notification.control.NotificationPolicyUpdate
 import com.openandroidintelligence.notification.control.NotificationPolicyUpdateOutcome
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.job
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.runBlocking
@@ -380,6 +383,42 @@ class RemoteNotificationHostBusTest {
     }
 
     @Test
+    fun 插件并发名额已满时另一项读取的账本保持未派发() {
+        val providerEntered = CompletableDeferred<Unit>()
+        val releaseProvider = CompletableDeferred<Unit>()
+        withPhoneHost(beforeProviderRead = {
+            providerEntered.complete(Unit)
+            releaseProvider.await()
+        }) { host, phone, _ ->
+            val entry = host.entries(NOTIFICATION_PLUGIN_ID).single()
+            host.setCapabilityPolicy(NOTIFICATION_PLUGIN_ID, entry.key, CapabilityPolicy(mode = CapabilityAuthorizationMode.AUTOMATIC))
+            phone.register(access) { true }.use {
+                val first = phone.bus.create(access)
+                val second = phone.bus.create(access)
+                val running = notificationQuery("notification-slot-holder")
+                val busy = notificationQuery("notification-slot-busy")
+                phone.bus.submit(access, first, running)
+                try {
+                    withTimeout(3_000) { providerEntered.await() }
+                    val entered = JsonFields.obj(phone.bus.receipt(access, first, running.requestId))
+                    assertEquals("running", JsonFields.string(entered, "state"))
+                    phone.bus.submit(access, second, busy)
+                    val receipt = withTimeout(3_000) {
+                        phone.bus.changes.map { JsonFields.obj(phone.bus.receipt(access, second, busy.requestId)) }
+                            .first { JsonFields.string(it, "state") in setOf("denied", "outcome_unknown", "completed") }
+                    }
+                    assertEquals("PLUGIN_BUDGET_EXCEEDED", JsonFields.string(JsonFields.obj(JsonFields.field(receipt, "error")), "code"))
+                    assertEquals("not_started", JsonFields.string(JsonFields.obj(JsonFields.field(receipt, "execution")), "status"))
+                    assertEquals("denied", JsonFields.string(receipt, "state"))
+                } finally { releaseProvider.complete(Unit) }
+                coroutineContext.job.children.toList().joinAll()
+                assertEquals("completed", JsonFields.string(JsonFields.obj(phone.bus.receipt(access, first, running.requestId)), "state"))
+                assertEquals(1, systemQueries.size)
+            }
+        }
+    }
+
+    @Test
     fun automaticSmsReadKeepsScopeBackgroundAndWriteConfirmation() = withDataHost(BundledPlugin.SMS) { host, bus ->
         host.setBackgroundEnabled(SMS_PLUGIN_ID, false)
         assertFalse(host.isBackgroundEnabled(SMS_PLUGIN_ID))
@@ -425,6 +464,7 @@ class RemoteNotificationHostBusTest {
         seedSmsJob: Boolean = false,
         allowNotificationSchedule: Boolean = false,
         enableSmsBackground: Boolean = false,
+        beforeProviderRead: suspend () -> Unit = {},
         verify: suspend CoroutineScope.(ProductionPluginHost, RemotePhoneControlComposition, PairingGrantStateHolder) -> Unit) = runBlocking {
         assumeTrue(BuildConfig.ALLOW_RUNTIME_PLUGINS)
         val app = ApplicationProvider.getApplicationContext<Application>()
@@ -441,6 +481,7 @@ class RemoteNotificationHostBusTest {
                 override fun availability(): String? = providerUnavailable
                 override suspend fun invoke(context: LocalGrantContext, input: ByteArray): ByteArray {
                     providerFailure?.let { throw com.openandroidintelligence.kernel.CapabilityDenied(it) }
+                    beforeProviderRead()
                     systemQueries.add(context.accountId to Json.parse(input.decodeToString()))
                     return """{"records":[{"id":"notification-42","text":"仅由通知提供者返回的标记"}]}""".encodeToByteArray()
                 }

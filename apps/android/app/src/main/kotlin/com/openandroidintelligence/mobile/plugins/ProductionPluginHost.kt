@@ -707,6 +707,7 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
 
     fun invokeRemote(entry: VerifiedCapability, parameters: JsonValue, correlationId: String, binding: RemoteCapabilityBinding,
         controlDigest: String? = null, background: Boolean = false, beforeSystemEffect: (() -> Unit)? = null,
+        beforeInvocation: (() -> Unit)? = null,
         recordStoredJobResultCheck: (((RemoteCapabilityBinding) -> Unit) -> Unit)? = null): ByteArray {
         check(CapabilitySchemaValidator.accepts(entry.schema, parameters)) { "SCHEMA_INVALID" }
         requireRemoteAuthorization(correlationId, entry, parameters, binding, controlDigest)
@@ -716,7 +717,8 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
             recordStoredJobResultCheck = recordStoredJobResultCheck))
         return try {
             val output = kernel.invoke(entry.identity, binding.access.principal.accountId, binding.id, entry.key,
-                Json.canonical(parameters).toByteArray(), SessionConstraints(entry.primitives + entry.key, background, correlationId)).output
+                Json.canonical(parameters).toByteArray(), SessionConstraints(entry.primitives + entry.key, background, correlationId),
+                beforeInvocation).output
             requireRemoteAuthorization(correlationId, entry, parameters, binding, controlDigest)
             output
         } finally { if (previous == null) activeAuthorization.remove() else activeAuthorization.set(previous) }
@@ -882,14 +884,16 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
             CapabilitySchemaValidator.accepts(entry.schema,parameters)
 
     /** 用真实内核执行本机只读定时查询；没有旧配对、网络恢复或临时批准继承。 */
-    fun invokeBackground(entry: VerifiedCapability, parameters: JsonValue, correlationId: String, binding: RemoteBackgroundBinding): ByteArray {
+    fun invokeBackground(entry: VerifiedCapability, parameters: JsonValue, correlationId: String, binding: RemoteBackgroundBinding,
+        beforeInvocation: () -> Unit): ByteArray {
         requireBackgroundAuthorization(entry, parameters, binding)
         val registration = grants.attachRemoteBackground(binding)
         val previous = activeAuthorization.get()
         activeAuthorization.set(ActiveAuthorization(correlationId, null, authorizationScope(entry, parameters), background = binding))
         return try {
             val result = kernel.invoke(entry.identity, binding.principal.accountId, binding.id, entry.key,
-                Json.canonical(parameters).toByteArray(), SessionConstraints(entry.primitives + entry.key, true, correlationId)).output
+                Json.canonical(parameters).toByteArray(), SessionConstraints(entry.primitives + entry.key, true, correlationId),
+                beforeInvocation).output
             requireBackgroundAuthorization(entry, parameters, binding)
             result
         } finally {

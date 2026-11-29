@@ -144,9 +144,12 @@ object PluginJobScheduler {
             !local.asKernelGrant().backgroundSync) {
             save(docs,jobId,doc,"authorization_expired"); return false
         }
-        when (val admission = authority.revalidate(subject)) {
+        val initialAdmission = authority.revalidate(subject)
+        // 凭据文件锁被系统抢占中断时，复核可能返回拒绝。先处理线程中断，保留原待执行任务。
+        if (Thread.currentThread().isInterrupted) return true
+        when (initialAdmission) {
             is RemoteBackgroundAdmission.Waiting -> {
-                save(docs,jobId,doc,"authorization_unavailable",Json.of(mapOf("code" to admission.code)))
+                save(docs,jobId,doc,"authorization_unavailable",Json.of(mapOf("code" to initialAdmission.code)))
                 return true
             }
             is RemoteBackgroundAdmission.Denied -> { save(docs,jobId,doc,"authorization_expired"); return false }
@@ -157,15 +160,36 @@ object PluginJobScheduler {
         }
         if (Thread.currentThread().isInterrupted) return true
         var retry = false
-        executeStoredInvocation(host,doc,jobId,binding,nowMillis) { state,result ->
-            val admission = if (state == "authorization_expired") authority.revalidate(subject) else null
-            if (admission is RemoteBackgroundAdmission.Waiting) {
-                retry = true
-                save(docs,jobId,doc,"authorization_unavailable",Json.of(mapOf("code" to admission.code)))
-            } else {
-                if (state == "scheduled") retry = true
-                save(docs,jobId,doc,state,result?.body,result?.scope)
+        fun checkPreDispatchInterrupt() {
+            if (Thread.currentThread().isInterrupted) throw InterruptedException()
+        }
+        try {
+            executeStoredInvocation(host,doc,jobId,binding,nowMillis) { state,result ->
+                if (state == "executing" || state == "authorization_expired") checkPreDispatchInterrupt()
+                val admission = if (state == "authorization_expired") {
+                    authority.revalidate(subject).also { checkPreDispatchInterrupt() }
+                } else null
+                if (admission is RemoteBackgroundAdmission.Waiting) {
+                    retry = true
+                    save(docs,jobId,doc,"authorization_unavailable",Json.of(mapOf("code" to admission.code)))
+                } else {
+                    if (state == "scheduled") retry = true
+                    save(docs,jobId,doc,state,result?.body,result?.scope)
+                }
             }
+        } catch (stopped: PluginInvocationInterruptedBeforeStart) {
+            check(stopped.correlationId == jobId)
+            // 内核确认本次未启动，允许恢复原待执行记录。清除中断只为完成持久化，随后恢复它。
+            Thread.interrupted()
+            try {
+                if (JsonFields.string(load(docs, jobId), "state") == "executing") {
+                    docs.write(jobId, Json.canonical(doc).encodeToByteArray())
+                }
+            } finally { Thread.currentThread().interrupt() }
+            return true
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return true
         }
         return retry
     }
@@ -179,24 +203,38 @@ object PluginJobScheduler {
             !host.backgroundInvocationAllowed(target,JsonFields.field(doc,"query")!!,binding)) {
             checkpoint("authorization_expired",null); return
         }
-        // 原子加密检查点先于真实插件调用；系统重入或进程崩溃都不得重放。
-        checkpoint("executing",null)
+        var executionFenceAttempted = false
         try {
             val initialScope = host.storedJobReadScope(target)
-            val output = host.invokeBackground(target,JsonFields.field(doc,"query")!!,jobId,binding)
+            val output = host.invokeBackground(target, JsonFields.field(doc, "query")!!, jobId, binding) {
+                // 占到内核名额后写入加密检查点。此后系统重入或进程崩溃都不得重放。
+                executionFenceAttempted = true
+                checkpoint("executing", null)
+            }
             if (!binding.isCurrent()) checkpoint("outcome_unknown",null)
             else {
                 val result = initialScope?.takeIf { it == host.storedJobReadScope(target) }
                     ?.let { CompletedRead(Json.parse(output.decodeToString()), it) }
                 checkpoint("succeeded", result)
             }
-        } catch (_: PluginInvocationSlotBusy) {
-            // 只有内核在执行入口前发出的专用信号可以撤销栅栏并保留原任务。
-            if (Log.isLoggable(TRACE, Log.DEBUG)) Log.d(TRACE, "PLUGIN_SLOT_BUSY_BEFORE_EXECUTION")
-            checkpoint("scheduled",null)
-        } catch (cancelled: CancellationException) { checkpoint("outcome_unknown",null); throw cancelled }
-        catch (_: InterruptedException) { checkpoint("outcome_unknown",null); Thread.currentThread().interrupt() }
-        catch (_: Exception) { checkpoint("outcome_unknown",null) }
+        } catch (cancelled: CancellationException) {
+            if (executionFenceAttempted) checkpoint("outcome_unknown", null)
+            throw cancelled
+        } catch (failure: Exception) {
+            if (failure is PluginInvocationInterruptedBeforeStart && failure.correlationId == jobId) throw failure
+            // 文件锁可能把中断折叠进授权或文件错误。没有内核证明时，落盘以后保留保守终态。
+            val interrupted = failure is InterruptedException || Thread.currentThread().isInterrupted
+            if (interrupted && !executionFenceAttempted) throw InterruptedException()
+            when {
+                !executionFenceAttempted && failure is PluginInvocationSlotBusy -> {
+                    if (Log.isLoggable(TRACE, Log.DEBUG)) Log.d(TRACE, "PLUGIN_SLOT_BUSY_BEFORE_EXECUTION")
+                    checkpoint("scheduled", null)
+                }
+                !executionFenceAttempted && failure is CapabilityDenied -> checkpoint("authorization_expired", null)
+                else -> checkpoint("outcome_unknown", null)
+            }
+            if (interrupted) Thread.currentThread().interrupt()
+        }
     }
 
     private fun storedTarget(host: ProductionPluginHost, doc: JsonValue.JObject): VerifiedCapability? {
