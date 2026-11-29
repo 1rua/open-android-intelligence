@@ -31,6 +31,16 @@ data class TimelinePage(
     /** Local fence for a verified idle-generation receipt; distinct from the Gateway history revision. */
     val idleGenerationRevision: Long? = null,
 )
+
+/** 正文来源由 Android 的构造入口或加密镜像确定，与消息身份和修订号独立。 */
+enum class MessageBodyOrigin {
+    LOCAL_SUBMISSION,
+    REMOTE_VISIBLE,
+    UNVERIFIED,
+    /** 仅供仍使用旧过滤规则的非 Remote 构造入口。旧缓存缺字段时读取为 UNVERIFIED。 */
+    LEGACY_COMPAT,
+}
+
 data class TimelineMessage(
     val id: String,
     val sender: String,
@@ -62,6 +72,7 @@ data class TimelineMessage(
     val timelineSteps: List<ExecutionTimelineStep> = emptyList(),
     /** 该消息首次出现在会话时间线中的单调顺序号（协议 seq 或实时到达序），结果更新不改写。 */
     val orderSequence: Long? = null,
+    val bodyOrigin: MessageBodyOrigin = MessageBodyOrigin.LEGACY_COMPAT,
 ) {
     /** 明确删除的消息身份不能因缺少正文而被本地发送副本补回。 */
     val isDeleted: Boolean get() = state.equals("DELETED", ignoreCase = true) || state.equals("TOMBSTONED", ignoreCase = true)
@@ -407,6 +418,8 @@ sealed interface VerifiedConversationEvent {
         val messageId: String,
         val revision: Long,
         val conversationId: ConversationId? = null,
+        /** 仅撤下临时展示，不产生正文或附件删除事实。 */
+        val projectionOnly: Boolean = false,
     ) : VerifiedConversationEvent
 
     data class SnapshotInvalidated(

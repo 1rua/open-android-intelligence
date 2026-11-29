@@ -79,6 +79,7 @@ class ExecutionViewsBubbleTest {
         }
 
         // 验证结构化工具卡片被渲染
+        compose.onNodeWithText("1 次工具调用").performClick()
         compose.onNodeWithText("[adb_shell]").assertIsDisplayed()
         // 核心断言：绝对不出现“此消息没有可显示的文本”占位气泡
         compose.onNodeWithText("此消息没有可显示的文本").assertDoesNotExist()
@@ -129,6 +130,7 @@ class ExecutionViewsBubbleTest {
             }
         }
 
+        compose.onNodeWithText("1 次工具调用").performClick()
         compose.onNodeWithText("[search]").assertIsDisplayed()
         compose.onNodeWithText("此消息没有可显示的文本").assertDoesNotExist()
     }

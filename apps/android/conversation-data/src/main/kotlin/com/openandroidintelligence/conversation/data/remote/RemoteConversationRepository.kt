@@ -137,7 +137,16 @@ class RemoteConversationRepository(
     private fun current() {
         check(isCurrent()) { "REMOTE_CONNECTION_REPLACED" }
     }
-    private fun projection(id: String) = projections.computeIfAbsent(id) { RemoteTimelineProjection(it, clock = clock, mediaReference = mediaSource?.let { source -> source::accept }, persistentMessageSequence = carrier.backend == "harness", matchStartedGenerationToSubmission = carrier.backend != "codex") }
+    private fun projection(id: String) = projections.computeIfAbsent(id) {
+        RemoteTimelineProjection(
+            it,
+            clock = clock,
+            mediaReference = mediaSource?.let { source -> source::accept },
+            persistentMessageSequence = carrier.backend == "harness",
+            matchStartedGenerationToSubmission = carrier.backend != "codex",
+            backend = carrier.backend,
+        )
+    }
     fun activeConversationChanged() = generation.publish {
         val id = activeConversationId()
         val projection = id?.let(projections::get)
@@ -245,8 +254,9 @@ class RemoteConversationRepository(
             val eventType = event.text("type")
             val data = event.at("data") ?: return@flatMap emptyList()
             if (eventType == "tool/call" || eventType == "tool/result") {
+                val turn = data.nonBlankText("turnId") ?: data.number("turn")?.toString()
                 extractToolCallIdsForDurableEvent(eventType, data).map { callId ->
-                    synchronized(target) { target.ownerMessageIdForTool(callId) } ?: "history-tool:$callId"
+                    synchronized(target) { target.ownerMessageIdForTool(callId, turn) } ?: "history-tool:$callId"
                 }
             } else {
                 listOfNotNull((data.at("message") ?: data).nonBlankText("id"))
@@ -337,14 +347,15 @@ class RemoteConversationRepository(
     }
     private suspend fun publish(id: String, event: VerifiedConversationEvent) {
         current()
+        if (event is VerifiedConversationEvent.MessageAccepted) {
+            if (acceptedUserMessages.putIfAbsent(id to event.correlationId, event.messageId) != null) return
+        }
         if (event is VerifiedConversationEvent.TimelineUpsert &&
             ContextInjectionFilter.classifySender(event.message.sender) == ContextInjectionFilter.SenderRole.USER
         ) {
             event.message.clientMessageId?.let { clientId ->
-                if (acceptedUserMessages.putIfAbsent(id to clientId.value, event.message.id) == null) {
-                    publish(id, VerifiedConversationEvent.MessageAccepted("user-accepted:${clientId.value}", event.occurredAt,
-                        event.message.id, clientId.value, ConversationId(id)))
-                }
+                publish(id, VerifiedConversationEvent.MessageAccepted("user-accepted:${clientId.value}", event.occurredAt,
+                    event.message.id, clientId.value, ConversationId(id)))
             }
         }
         onEvent(workspace.endpoint.key, event)
@@ -444,8 +455,12 @@ class RemoteConversationRepository(
                     turn.generation = nativeGeneration
                     val identified = synchronized(target) {
                         target.bindSubmittedGeneration(localGeneration, nativeGeneration)
-                        if (carrier.backend == "codex" && result.at("turn")?.text("id") != null)
-                            target.bindUserRequest(nativeGeneration, message.clientMessageId) else emptyList()
+                        val userItem = if (carrier.backend == "codex" && result.at("turn")?.text("id") != null) {
+                            result.at("turn")?.array("items").orEmpty().filter {
+                                it.text("type") == "userMessage" && !RemoteBodyVisibility.isHidden(it)
+                            }.singleOrNull()?.nonBlankText("id")
+                        } else null
+                        if (userItem != null) target.bindUserRequest(userItem, message.clientMessageId) else emptyList()
                     }
                     identified.forEach { publish(conversationId, it) }
                     turn.identityReady.complete(IdentityResolution.PROMPT_FINISHED)

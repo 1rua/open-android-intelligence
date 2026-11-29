@@ -48,7 +48,7 @@ object ToolCallPairing {
             !isPlaceholderToolName(cleanExisting) -> cleanExisting
             cleanExisting.isNotEmpty() -> cleanExisting
             cleanIncoming.isNotEmpty() -> cleanIncoming
-            else -> "tool"
+            else -> ""
         }
     }
 

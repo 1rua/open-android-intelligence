@@ -385,11 +385,11 @@ class RemoteConversationRepositoryTest {
         // 触发原生用户回声，让订阅方在背压门控处暂停，确保后续 events.emit(MessageAccepted) 直接挂起。
         carrier.frames.emit(obj("method" to "item/completed", "params" to obj(
             "threadId" to "hermes:相同/session", "turnId" to "turn-race",
-            "item" to obj("id" to "user-race", "type" to "userMessage", "content" to listOf(obj("type" to "text", "text" to "测试文本"))))))
+            "item" to obj("id" to "user-race", "type" to "userMessage", "content" to listOf(obj("type" to "text", "source" to obj("kind" to "user"), "text" to "测试文本"))))))
         runCurrent()
 
         // 此时 response.complete 会在 publish(MessageAccepted) 的 events.emit 挂起（持有同会话 sessionLocks）。
-        response.complete(obj("turn" to obj("id" to "turn-race")))
+        response.complete(obj("turn" to obj("id" to "turn-race", "items" to listOf(obj("id" to "user-race", "type" to "userMessage")))))
         runCurrent()
         val completedFrameJob = backgroundScope.launch {
             carrier.frames.emit(obj("method" to "turn/completed", "params" to obj(

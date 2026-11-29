@@ -228,6 +228,29 @@ class WorkbenchNativeExecutionEventsTest {
         } finally { controller.close() }
     }
 
+    @Test fun `没有用户锚点的活动轮收到首个工具立即出现且等待名称时仍然计数`() = runTest {
+        val host = Host().apply { history = emptyList() }
+        val controller = controller(host)
+        try {
+            runCurrent(); controller.openThread("a"); runCurrent()
+            val first = step("first", 1, NativeExecutionStatus.RUNNING).copy(toolName = "", orderSequence = 7)
+            host.events.emit(update("g", 1, first).copy(clientMessageId = null, userMessageId = null)); runCurrent()
+            assertEquals(1, runs(controller).single().toolCallCount)
+            val waiting = runs(controller).single().steps.single() as ExecutionStep.ToolCall
+            assertFalse(waiting.hasVisibleCard)
+
+            val second = step("second", 2, NativeExecutionStatus.RUNNING).copy(orderSequence = 8)
+            host.events.emit(update("g", 2, first.copy(toolName = "read_file", revision = 2), second)
+                .copy(clientMessageId = null, userMessageId = null)); runCurrent()
+            assertEquals(listOf("first", "second"), runs(controller).single().steps
+                .filterIsInstance<ExecutionStep.ToolCall>().map { it.nativeStepId })
+
+            host.events.emit(update("old", 1, step("late", 1).copy(orderSequence = 1))
+                .copy(clientMessageId = null, userMessageId = null)); runCurrent()
+            assertEquals("g", runs(controller).single().generationId)
+        } finally { controller.close() }
+    }
+
     @Test fun executionVersionsDoNotSuppressContentAndLateSnapshotsCannotReopenFinishedSteps() = runTest {
         val host = Host()
         val controller = controller(host)

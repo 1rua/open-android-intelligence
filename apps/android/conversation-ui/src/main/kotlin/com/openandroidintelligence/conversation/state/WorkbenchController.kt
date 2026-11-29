@@ -46,6 +46,7 @@ import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.model.toOutcome
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
+import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.ports.ConversationRepository
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.ConversationSummary
@@ -381,7 +382,7 @@ class WorkbenchController(
 
     private fun recordExecutionFacts(event: VerifiedConversationEvent.ExecutionStepsUpdated) {
         if (event.generationId.isBlank() || event.executionRevision < 0 || event.steps.any {
-                it.stepId.isBlank() || it.eventId.isBlank() || it.toolName.isBlank() || it.revision < 0
+                it.stepId.isBlank() || it.eventId.isBlank() || it.revision < 0
             }) return
         val key = event.conversationId.value to event.generationId
         val previous = executionFacts[key]
@@ -689,24 +690,13 @@ class WorkbenchController(
             }
             is VerifiedConversationEvent.TimelineUpsert -> event.message.conversationId?.value?.let { threadId ->
                 if (event.message.isDeleted) snapshotDeletedIdsByThread.getOrPut(threadId) { linkedSetOf() }.add(event.message.id)
-                val versionedMessage = if (event.message.contentRevision == null) {
-                    event.message.copy(contentRevision = event.revision)
-                } else event.message
-                val projectedForAtom = if (versionedMessage.isDeleted) versionedMessage else ContextInjectionFilter.projectMessage(versionedMessage)
-                val atom = loadSendAtomsOnIo(threadId).firstOrNull {
-                    it.messageId == event.message.id || (event.message.clientMessageId != null && it.clientMessageId == event.message.clientMessageId)
-                }
+                val atom = loadSendAtomsOnIo(threadId).singleOrNull { it.matchesTimelineIdentity(event.message) }
                 atom?.let { known -> changeSendAtom(threadId, known.clientMessageId.value) { old ->
-                    old?.let {
-                        if (event.message.isDeleted) it.identified(event.message.id).copy(parts=emptyList(),snapshotDeleted=true)
-                        else if (it.snapshotDeleted || event.revision <= it.contentRevision || it.tombstoneRevision?.let { revision -> event.revision <= revision } == true) it
-                        else if (projectedForAtom == null) it
-                        else it.identified(event.message.id).copy(parts = projectedForAtom.parts,
-                            contentRevision = event.revision, tombstoneRevision = null)
-                    }
+                    old?.reconcileTimelineBody(event.message, event.revision)
                 } }
             }
             is VerifiedConversationEvent.TimelineTombstoned -> event.conversationId?.value?.let { threadId ->
+                if (event.projectionOnly) return@let
                 val atom = loadSendAtomsOnIo(threadId).firstOrNull { it.messageId == event.messageId }
                 atom?.let { known -> changeSendAtom(threadId, known.clientMessageId.value) { old ->
                     old?.let {
@@ -1023,6 +1013,14 @@ class WorkbenchController(
             is VerifiedConversationEvent.TimelineUpsert -> event.message.conversationId?.value?.let { threadId ->
                 if (event.message.isDeleted) cancelMessageMedia(threadId,event.message.id)
                 else {
+                    if (ContextInjectionFilter.projectMessage(event.message) == null) return@let
+                    val localEcho = event.message.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE && atomsFor(threadId).values.any {
+                        it.bodyOrigin == MessageBodyOrigin.LOCAL_SUBMISSION && it.matchesTimelineIdentity(event.message)
+                    }
+                    if (localEcho) {
+                        event.message.clientMessageId?.let { identifyHistoricalAttachments(threadId, it, event.message.id) }
+                        return@let
+                    }
                     val ids=event.message.parts.filterIsInstance<com.openandroidintelligence.conversation.model.MessagePart.Attachment>().map { it.draftId.value }
                     if (ids.isNotEmpty() && media != null) withContext(mediaDispatcher) {
                         media.applyTransition(com.openandroidintelligence.conversation.ports.HistoricalMediaTransition(threadId,event.message.id,event.revision,ids,false))
@@ -1042,6 +1040,7 @@ class WorkbenchController(
                 }
             }
             is VerifiedConversationEvent.TimelineTombstoned -> event.conversationId?.value?.let { threadId ->
+                if (event.projectionOnly) return@let
                 val ids=mediaOwners.filter { it.key.threadId == threadId && it.value == event.messageId }.keys.map { it.attachmentId }
                 cancelMessageMedia(threadId,event.messageId,event.revision)
                 if (ids.isNotEmpty() && media != null) withContext(mediaDispatcher) {
@@ -1829,7 +1828,7 @@ class WorkbenchController(
                         TimelineEntry(
                             "local_"+m.clientMessageId.value,
                             "user",
-                            ContextInjectionFilter.sanitizeText(m.text, ContextInjectionFilter.SenderRole.USER, streaming = false),
+                            m.command?.rawText ?: m.text,
                             true,
                             atomsFor(b.conversationId)[m.clientMessageId.value]?.timestamp ?: 0L,
                             true,
@@ -3528,13 +3527,8 @@ class WorkbenchController(
             activeThreadId != null) localTurnClientsByThread[requireNotNull(activeThreadId)] = setOf(frozen.clientMessageId)
         GatewayLog.protocolEvidence("send.clicked", mapOf("clientMessageId" to frozen.clientMessageId,
             "conversationId" to frozen.conversationId, "clickedAtNs" to clickedAt))
-        val localDisplayText = ContextInjectionFilter.sanitizeText(
-            frozen.text,
-            role = ContextInjectionFilter.SenderRole.USER,
-            streaming = false,
-        )
         val localEntry = TimelineEntry(
-            key = "local_${frozen.clientMessageId}", sender = "user", text = localDisplayText,
+            key = "local_${frozen.clientMessageId}", sender = "user", text = frozen.text,
             isUser = true, timestamp = activeThreadId?.let { atomsFor(it)[frozen.clientMessageId]?.timestamp }
                 ?: System.currentTimeMillis(), pendingAcceptance = true, batchGroupId = null,
             attachments = current.attachments.filter { it.id.value in frozen.attachmentIds }.map {
@@ -3654,14 +3648,9 @@ class WorkbenchController(
                 submittedAttachments.zip(remoteIds).forEach { (attachment, remoteId) ->
                     rememberHistoricalAttachment(target, attachment.copy(draftId = remoteId), ClientMessageId(submission.clientMessageId))
                 }
-                val fallbackDisplayText = ContextInjectionFilter.sanitizeText(
-                    submission.text,
-                    role = ContextInjectionFilter.SenderRole.USER,
-                    streaming = false,
-                )
                 val entry = submission.optimisticEntry ?: TimelineEntry(
                     key = "local_" + submission.clientMessageId, sender = "user",
-                    text = fallbackDisplayText.ifBlank { if (submittedAttachments.isNotEmpty()) "" else "[附件]" }, isUser = true,
+                    text = submission.text.ifBlank { if (submittedAttachments.isNotEmpty()) "" else "[附件]" }, isUser = true,
                     timestamp = System.currentTimeMillis(), pendingAcceptance = true,
                     batchGroupId = null,
                     attachments = submittedAttachments,
@@ -3680,6 +3669,7 @@ class WorkbenchController(
                         if (message.text.isNotEmpty()) add(com.openandroidintelligence.conversation.model.MessagePart.Text(message.text))
                         submittedAttachments.zip(remoteIds).forEach { (att, id) -> add(verifiedAttachmentPart(id,att.filename,att.mediaType,drafts[att.draftId])) }
                     }, timestamp = entry.timestamp, delivery = submission.delivery,
+                    bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION,
                 ) }
                 flushPendingPersistence()
                 recoveredAttachmentSubmissions.entries.removeAll { it.value.clientMessageId == submission.clientMessageId }
@@ -3897,6 +3887,7 @@ class WorkbenchController(
                                     state = statusReceipt?.status?.wireValue ?: "queued",
                                     errorCode = statusReceipt?.errorCode?.wireValue,
                                     clientMessageId = message.clientMessageId,
+                                    bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION,
                                 ),
                                 revisionOverride = 0L,
                                 presentationOrigin = StreamPresentationOrigin.SNAPSHOT,
@@ -4066,6 +4057,7 @@ class WorkbenchController(
                         errorCode = atomsFor(conversationId)[localId]?.errorCode?.wireValue,
                         batchId = acceptance.batchId,
                         clientMessageId = msg.clientMessageId,
+                        bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION,
                     ),
                     revisionOverride = 0L,
                     presentationOrigin = StreamPresentationOrigin.SNAPSHOT,
@@ -4129,7 +4121,7 @@ class WorkbenchController(
         val batchMembers = collectingUnits.filterValues { it.first == threadId }.keys +
             frozenBatches.values.filter { it.conversationId == threadId }.flatMap { batch -> batch.messages.map { it.clientMessageId.value } }
         return atomsFor(threadId).values.filter {
-            !it.isDeleted && it.batchId == null && it.clientMessageId.value !in batchMembers &&
+            !it.isDeleted && it.bodyOrigin != MessageBodyOrigin.UNVERIFIED && it.batchId == null && it.clientMessageId.value !in batchMembers &&
                 it.submissionState in setOf(LocalSubmissionState.OUTCOME_UNKNOWN, LocalSubmissionState.FAILED)
         }
     }
@@ -5178,10 +5170,13 @@ class WorkbenchController(
                     commitHandledEvent(event.eventId)
                     return
                 }
+                val previousRevision = mirroredRevisions[rawMessage.id]
+                if (previousRevision != null &&
+                    (event.revision < previousRevision || (event.revision == previousRevision && rawMessage.id !in mirrored))) return
                 val message = projectForMirror(rawMessage)
                 if (message == null) {
                     val removed = mirrored.remove(rawMessage.id) != null
-                    mirroredRevisions.remove(rawMessage.id)
+                    mirroredRevisions[rawMessage.id] = event.revision
                     if (removed) {
                         update { state ->
                             if (!eventContext.isActive) state
@@ -5202,13 +5197,9 @@ class WorkbenchController(
                     retireLegacyMessage(currentActiveId,message.id)
                     return
                 }
-                val previousRevision = mirroredRevisions[message.id]
                 // A reply newer than the thread's pre-command state is
                 // the Agent's turn ending.
                 maybeArmCreationGrace(eventConvId, message)
-                if (previousRevision != null && event.revision < previousRevision) {
-                    return
-                }
                 if (isUserRole && currentActiveId in legacyTerminalBarriers &&
                     message.timestamp > legacyTerminalBarriers.getValue(currentActiveId) &&
                     message.id !in mirrored && message.clientMessageId?.value?.let { it in atomsFor(currentActiveId) } != true) {
@@ -5303,11 +5294,16 @@ class WorkbenchController(
 
             is com.openandroidintelligence.conversation.ports.VerifiedConversationEvent.TimelineTombstoned -> {
                 val eventConvId = event.conversationId?.value
-                if (eventConvId == currentActiveId && event.revision >= (mirroredRevisions[event.messageId] ?: 0L)) {
+                val previousRevision = mirroredRevisions[event.messageId] ?: 0L
+                val removeCurrentProjection = event.revision >= previousRevision
+                val refreshDeletedLocalRow = !event.projectionOnly && event.messageId !in mirrored
+                if (eventConvId == currentActiveId && (removeCurrentProjection || refreshDeletedLocalRow)) {
                     mirrored.remove(event.messageId)
-                    mirroredRevisions.remove(event.messageId)
-                    messageStatusRevisions.remove(event.messageId)
-                    messageStatusesById.remove(event.messageId)
+                    mirroredRevisions[event.messageId] = maxOf(previousRevision, event.revision)
+                    if (!event.projectionOnly) {
+                        messageStatusRevisions.remove(event.messageId)
+                        messageStatusesById.remove(event.messageId)
+                    }
                     update { state ->
                         state.copy(timeline = Loadable.Ready(renderTimeline(state.pendingBatch)))
                     }
@@ -5812,15 +5808,9 @@ class WorkbenchController(
                 ?.takeIf { it.message === message && it.cancelled == cancelled && it.entry.presentation == presentationOf(message) }
                 ?.let { return it.entry }
         }
-        val sourceParts = message.rawParts ?: message.parts
         val senderRole = ContextInjectionFilter.classifySender(message.sender)
         val isUserRole = senderRole == ContextInjectionFilter.SenderRole.USER
-        val sanitizedParts = ContextInjectionFilter.sanitizeParts(
-            parts = sourceParts,
-            role = ContextInjectionFilter.contentSanitizationRole(message.sender),
-            streaming = message.state == "STREAMING",
-        )
-        val messageAttachments = sanitizedParts.parts.filterIsInstance<com.openandroidintelligence.conversation.model.MessagePart.Attachment>()
+        val messageAttachments = message.parts.filterIsInstance<com.openandroidintelligence.conversation.model.MessagePart.Attachment>()
             .map { att ->
                 val id = att.draftId.value
                 val visible = activeThreadId?.let { historicalAttachments[historicalAttachmentKey(it, id)]?.attachment }?.let { cached ->
@@ -5854,35 +5844,18 @@ class WorkbenchController(
                     localState=presentation.localState,localError=presentation.localError,
                     downloadState=presentation.downloadState,downloadError=presentation.downloadError)
             }
-        val sanitizedText = sanitizedParts.parts.joinToString("") { part ->
+        val displayText = message.parts.joinToString("") { part ->
             when (part) {
                 is com.openandroidintelligence.conversation.model.MessagePart.Text -> part.value
                 is com.openandroidintelligence.conversation.model.MessagePart.Command -> part.rawText
                 is com.openandroidintelligence.conversation.model.MessagePart.Attachment -> ""
             }
         }
-        val displayText = if (sanitizedText.isBlank() && messageAttachments.isEmpty()) {
-            if (sanitizedParts.parts.any { it is com.openandroidintelligence.conversation.model.MessagePart.Attachment }) "[附件]" else ""
-        } else {
-            sanitizedText
-        }
         val isInternalOrHidden = ContextInjectionFilter.isNonConversationalMessage(
             sender = message.sender,
             isMeta = message.isMeta,
             visibility = message.visibility,
             messageType = message.messageType,
-        )
-        val rebasedReasoning = ContextInjectionFilter.rebaseReasoningOnProjection(
-            message = message,
-            targetParts = sanitizedParts.parts,
-            role = ContextInjectionFilter.contentSanitizationRole(message.sender),
-            streaming = message.state == "STREAMING",
-        )
-        val rebasedTimelineSteps = ContextInjectionFilter.rebaseTimelineStepsOnProjection(
-            message = message,
-            targetParts = sanitizedParts.parts,
-            role = ContextInjectionFilter.contentSanitizationRole(message.sender),
-            streaming = message.state == "STREAMING",
         )
         val entry = TimelineEntry(
             key = message.id,
@@ -5910,8 +5883,8 @@ class WorkbenchController(
             executionSteps = message.executionSteps,
             localPlaceholder = message.localPlaceholder,
             presentation = presentationOf(message),
-            reasoning = rebasedReasoning,
-            timelineSteps = rebasedTimelineSteps,
+            reasoning = message.reasoning,
+            timelineSteps = message.timelineSteps,
             orderSequence = message.orderSequence,
             isMeta = isInternalOrHidden,
         )
@@ -5930,7 +5903,7 @@ class WorkbenchController(
     ): List<TimelineEntry> {
         val activeAtoms = activeThreadId?.let { atomsFor(it).values.toList() }.orEmpty()
         streamPresentations.keys.retainAll(mirrored.keys)
-        val mergedMessages = mergeLocalSendAtoms(mirrored.values.toList(), activeAtoms)
+        val mergedMessages = ContextInjectionFilter.projectTimeline(mergeLocalSendAtoms(mirrored.values.toList(), activeAtoms))
         val queuedClientIds = pendingDeliveries.map { it.clientMessageId.value }.toSet()
         val mirroredEntries = mergedMessages.filterNot {
             it.isDeleted || it.clientMessageId?.value in queuedClientIds
@@ -5955,7 +5928,7 @@ class WorkbenchController(
         val recoveredRows = recoveredAttachmentSubmissions[activeThreadId]?.let { submission ->
             if (submission.clientMessageId in mirroredClientIds || submission.clientMessageId in settledAndDeletedClientIds) emptyList()
             else listOf(TimelineEntry("local_${submission.clientMessageId}","user",
-                ContextInjectionFilter.sanitizeText(submission.text, ContextInjectionFilter.SenderRole.USER, streaming = false),
+                submission.text,
                 true,0L,true,null,
                 clientMessageId=ClientMessageId(submission.clientMessageId),localPlaceholder=true,
                 attachments=submission.attachmentIds.map { id ->
@@ -6225,7 +6198,13 @@ class WorkbenchController(
             if (refreshedAnchors.size > 1) return@forEach
             val anchor = refreshedAnchors.singleOrNull()
             val messageIndex = result.indexOfFirst { !it.executionFact && !it.isUser && it.generationId == generationId }
-            val minIndex = anchor?.index?.plus(1) ?: messageIndex.takeIf { it >= 0 } ?: return@forEach
+            val hasExplicitOrdering = legacy.any { it.orderSequence != null || (it.occurredAt ?: 0L) > 0L }
+            // 无消息锚点的活动轮也可展示已排序的调用。旧轮必须有自己的消息锚点。
+            val activeTail = tracker?.generationId?.value == generationId &&
+                taskState(generationId) in setOf(GenerationState.RUNNING, GenerationState.QUEUED, GenerationState.CANCEL_REQUESTED)
+            val minIndex = anchor?.index?.plus(1) ?: messageIndex.takeIf { it >= 0 }
+                ?: (result.indexOfLast { it.generationId != generationId } + 1).takeIf { activeTail && hasExplicitOrdering }
+                ?: return@forEach
             val maxIndex = ((minIndex until result.size).firstOrNull { idx ->
                 result[idx].isUser && result[idx].generationId != generationId
             }) ?: result.size
@@ -6233,7 +6212,6 @@ class WorkbenchController(
                 val e = result[idx]
                 !e.isUser && entryHasThought(e)
             }
-            val hasExplicitOrdering = legacy.any { it.orderSequence != null || (it.occurredAt ?: 0L) > 0L }
             val clientId = facts.clientMessageId?.let { runCatching { ClientMessageId(it) }.getOrNull() }
 
             if (!hasExplicitOrdering && !hasThoughtsInWindow) {

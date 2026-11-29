@@ -17,7 +17,9 @@ class RemoteTimelineProjectionTest {
     private val local = RemoteLocalIds.encode(native)
     private fun acp(kind: String, content: String? = null, extra: List<Pair<String, Any?>> = emptyList()): JsonValue =
         obj("method" to "session/update", "params" to obj("sessionId" to native,
-            "update" to obj(*(listOf("sessionUpdate" to kind) + listOfNotNull(content?.let { "content" to obj("type" to "text", "text" to it) }) + extra).toTypedArray())))
+            "update" to obj(*(listOf("sessionUpdate" to kind) + listOfNotNull(content?.let { "content" to if (kind == "user_message_chunk") {
+                        obj("type" to "text", "text" to it, "source" to obj("kind" to "user"))
+                    } else obj("type" to "text", "text" to it) }) + extra).toTypedArray())))
     private fun event(seq: Int, kind: String, data: JsonValue): JsonValue = obj("type" to "event", "event" to obj("seq" to seq,
         "type" to kind, "time" to 100, "data" to data))
     private fun text(projection: RemoteTimelineProjection): String = projection.rows.values.joinToString("\n") {
@@ -304,11 +306,11 @@ class RemoteTimelineProjectionTest {
             obj("title" to "Fetch User Info") to "Fetch User Info",
             obj("function" to obj("name" to "get_weather")) to "get_weather",
             obj("type" to "web_fetch") to "web_fetch",
-            obj("unrelated" to "value") to "tool",
+            obj("unrelated" to "value") to "",
         )
         for ((data, expectedToolName) in candidates) {
             val projection = RemoteTimelineProjection(local)
-            val events = projection.accept(event(1, "tool/call", data))
+            val events = projection.accept(event(1, "tool/call", JsonValue.JObject(data.fields + ("callId" to JsonValue.JString("call-1")))))
             val stepEvent = events.filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single()
             assertEquals("工具名称必须准确按候选键顺序提取", expectedToolName, stepEvent.steps.single().toolName)
         }
@@ -319,22 +321,22 @@ class RemoteTimelineProjectionTest {
         val projection = RemoteTimelineProjection(local)
 
         // 1. input 为 JObject
-        val objCall = event(1, "tool/call", obj("name" to "api_post", "input" to obj("query" to "android", "limit" to 10)))
+        val objCall = event(1, "tool/call", obj("callId" to "call-1", "name" to "api_post", "input" to obj("query" to "android", "limit" to 10)))
         val objStep = projection.accept(objCall).filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
         assertEquals("""{"limit":10,"query":"android"}""", objStep.arguments)
 
         // 2. args 为 JArray
-        val arrCall = event(2, "tool/call", obj("name" to "exec", "args" to listOf("ls", "-la")))
+        val arrCall = event(2, "tool/call", obj("callId" to "call-2", "name" to "exec", "args" to listOf("ls", "-la")))
         val arrStep = projection.accept(arrCall).filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
         assertEquals("""["ls","-la"]""", arrStep.arguments)
 
         // 3. command 为字符串
-        val cmdCall = event(3, "tool/call", obj("name" to "shell", "command" to "cat /etc/hosts"))
+        val cmdCall = event(3, "tool/call", obj("callId" to "call-3", "name" to "shell", "command" to "cat /etc/hosts"))
         val cmdStep = projection.accept(cmdCall).filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
         assertEquals("cat /etc/hosts", cmdStep.arguments)
 
         // 4. parameters 为 JObject
-        val paramCall = event(4, "tool/call", obj("name" to "sql", "parameters" to obj("table" to "users")))
+        val paramCall = event(4, "tool/call", obj("callId" to "call-4", "name" to "sql", "parameters" to obj("table" to "users")))
         val paramStep = projection.accept(paramCall).filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
         assertEquals("""{"table":"users"}""", paramStep.arguments)
     }
@@ -372,7 +374,7 @@ class RemoteTimelineProjectionTest {
     @Test
     fun t1_F1_04_No_Params_Hide_Label() {
         val projection = RemoteTimelineProjection(local)
-        val noParamCall = event(1, "tool/call", obj("name" to "get_device_id"))
+        val noParamCall = event(1, "tool/call", obj("callId" to "call-1", "name" to "get_device_id"))
         val step = projection.accept(noParamCall).filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
         assertEquals("无参数调用时arguments必须为空字符串而非null字符串", "", step.arguments)
     }
@@ -409,7 +411,7 @@ class RemoteTimelineProjectionTest {
     fun t2_F1_02_Deeply_Nested_Arguments() {
         val projection = RemoteTimelineProjection(local)
         val deeplyNested = obj("config" to obj("database" to obj("host" to "localhost", "port" to 5432)))
-        val call = event(1, "tool/call", obj("name" to "db_connect", "input" to deeplyNested))
+        val call = event(1, "tool/call", obj("callId" to "call-1", "name" to "db_connect", "input" to deeplyNested))
         val step = projection.accept(call).filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
         assertEquals("""{"config":{"database":{"host":"localhost","port":5432}}}""", step.arguments)
     }
@@ -501,6 +503,7 @@ class RemoteTimelineProjectionTest {
     fun `OpenAI风格带type为function时function_name优先于type提取`() {
         val projection = RemoteTimelineProjection(local)
         val openAiCall = event(1, "tool/call", obj(
+            "callId" to "openai-call",
             "type" to "function",
             "function" to obj("name" to "read_file", "arguments" to obj("path" to "src/Main.kt", "line" to 42))
         ))
@@ -609,5 +612,6 @@ class RemoteTimelineProjectionTest {
         assertTrue("外层 data.isMeta 翻转为 true 后必须移除旧行", projection.rows.isEmpty())
         val tombstone = flipEvents.filterIsInstance<VerifiedConversationEvent.TimelineTombstoned>().single()
         assertEquals("a_flip_meta", tombstone.messageId)
+        assertTrue(tombstone.projectionOnly)
     }
 }

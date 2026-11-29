@@ -35,6 +35,97 @@ class EncryptedSendAtomRecoveryTest {
     }
     private val accountScope = ConversationScope("profile_atoms", "https://gateway.example", "acct_atoms", "install_atoms")
 
+    @Test fun unmarkedCachedClientIdsAndRevisionsCannotProveBodyOrigin() = runBlocking {
+        val original = "  <system-reminder>用户正在讨论这段标签</system-reminder>  "
+        writeVersionOne(listOf(
+            row("msg_cm_local", "旧镜像里的远端回声", "cm_local").copy(contentRevision = 15),
+            row("msg_cm_foreign", "旧镜像里的未验证正文", "cm_foreign").copy(contentRevision = 18),
+            row("msg_cm_batch", "正文不能由旧回声恢复", "cm_batch").copy(contentRevision = 20),
+        ), submission = mapOf("text" to original, "ids" to emptyList<String>(),
+            "revision" to 1, "conversationId" to "conv_a", "clientMessageId" to "cm_local"),
+            batches = listOf(mapOf("batchId" to "batch_saved", "conversationId" to "conv_a",
+                "members" to listOf(mapOf("id" to "cm_batch", "text" to "  批次原稿  ")))))
+
+        EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined).load()
+        val reopened = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
+        val page = reopened.loadTimeline("conv_a")!!
+
+        assertEquals(mapOf("msg_cm_local" to listOf(MessagePart.Text(original)),
+            "msg_cm_batch" to listOf(MessagePart.Text("  批次原稿  "))), page.messages.associate { it.id to it.parts })
+        assertTrue(page.deletedMessageIds.isEmpty())
+    }
+
+    @Test fun readingAnUnmarkedTimelineDoesNotFenceOutNewlyVerifiedHistory() = runBlocking {
+        val legacy = EncryptedDocuments(context,documentScope(),key)
+        legacy.write("timeline:conv_a", Json.canonical(Json.of(mapOf("messages" to listOf(mapOf(
+            "id" to "msg_cached", "sender" to "user", "state" to "CONFIRMED", "conversationId" to "conv_a",
+            "parts" to listOf(mapOf("type" to "text", "text" to "旧的未验证正文")), "contentRevision" to 99L,
+            "clientMessageId" to "host_assigned", "timestamp" to 1L,
+        ))))).toByteArray())
+        val mirror = EncryptedConversationMirror(context,accountScope,key,Dispatchers.Unconfined)
+        assertTrue(mirror.loadTimeline("conv_a")!!.messages.isEmpty())
+        assertEquals(listOf(MessagePart.Text("旧的未验证正文")), mirror.timeline("conv_a")!!.messages.single().parts)
+
+        val verified = row("msg_cached", "新的已验证正文", "host_assigned").copy(
+            contentRevision = 1L, bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE,
+        )
+        val visible = mirror.commitTimeline("conv_a", TimelinePage(listOf(verified),null),null).messages.single()
+        assertEquals(verified.parts, visible.parts)
+        assertEquals(MessageBodyOrigin.REMOTE_VISIBLE, visible.bodyOrigin)
+    }
+
+    @Test fun remoteEchoAndProjectionRetractionKeepLocalOriginalAndAttachmentUntilExplicitDelete() = runBlocking {
+        val mirror = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
+        val original = atom("cm_one", "  <system-reminder>本机原稿</system-reminder>  ").copy(
+            bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION,
+            parts = listOf(MessagePart.Text("  <system-reminder>本机原稿</system-reminder>  "),
+                MessagePart.Attachment(AttachmentDraftId("att_one"), "原图.png", "image/png")),
+        )
+        mirror.saveSendAtoms("conv_a", listOf(original))
+        val echo = row("msg_cm_one", "远端回声不能代替本机原稿", "cm_one").copy(
+            bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE, contentRevision = 5,
+        )
+        assertEquals(original.parts, mirror.reconcileQuery("conv_a", original.clientMessageId, echo).parts)
+        mirror.apply(VerifiedConversationEvent.TimelineUpsert("回声", 6, 6, echo.copy(contentRevision = 6)))
+        mirror.saveTimeline("conv_a", TimelinePage(listOf(echo.copy(contentRevision = 7)), null))
+        mirror.apply(VerifiedConversationEvent.TimelineTombstoned("撤下投影", 9, "msg_cm_one", 9,
+            original.conversationId, projectionOnly = true))
+        val reopened = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
+        val restored = reopened.loadSendAtoms("conv_a").single()
+        assertEquals("msg_cm_one", restored.messageId)
+        assertEquals(MessageBodyOrigin.LOCAL_SUBMISSION, restored.bodyOrigin)
+        assertEquals(original.parts, restored.parts)
+        assertFalse(restored.isDeleted)
+        assertEquals(original.parts, reopened.loadTimeline("conv_a")!!.messages.single().parts)
+        assertTrue(reopened.deletedMediaIds("conv_a", "msg_cm_one").isEmpty())
+
+        reopened.apply(VerifiedConversationEvent.TimelineTombstoned("真正删除", 8, "msg_cm_one", 8, original.conversationId))
+        assertTrue(reopened.loadSendAtoms("conv_a").single().isDeleted)
+        assertEquals(listOf("att_one"), reopened.deletedMediaIds("conv_a", "msg_cm_one"))
+        assertTrue(reopened.loadTimeline("conv_a")!!.messages.isEmpty())
+    }
+
+    @Test fun projectionRetractionHidesRemoteRowAcrossReopenAndKeepsItsEncryptedParts() = runBlocking {
+        val mirror = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
+        val draft = row("assistant_draft", "目前已接收的正文").copy(sender = "assistant", localPlaceholder = true,
+            bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE, parts = listOf(MessagePart.Text("目前已接收的正文"),
+                MessagePart.Attachment(AttachmentDraftId("att_draft"), "附件.png", "image/png")))
+        mirror.apply(VerifiedConversationEvent.TimelineUpsert("草稿", 1, 1, draft))
+        mirror.apply(VerifiedConversationEvent.TimelineTombstoned("停止显示", 3, draft.id, 3, draft.conversationId,
+            projectionOnly = true))
+
+        val reopened = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
+        reopened.apply(VerifiedConversationEvent.TimelineUpsert("晚到的旧草稿", 2, 2,
+            draft.copy(parts = listOf(MessagePart.Text("过期正文")))))
+        assertTrue(reopened.loadTimeline("conv_a")!!.messages.isEmpty())
+        assertTrue(reopened.loadTimeline("conv_a")!!.deletedMessageIds.isEmpty())
+        assertEquals(draft.parts, reopened.timeline("conv_a")!!.messages.single().parts)
+        assertTrue(reopened.deletedMediaIds("conv_a", draft.id).isEmpty())
+
+        reopened.apply(VerifiedConversationEvent.TimelineUpsert("新正文", 4, 4, draft.copy(localPlaceholder = false)))
+        assertEquals(draft.parts, reopened.loadTimeline("conv_a")!!.messages.single().parts)
+    }
+
     @Test fun explicitNewerMessageContentVersionUpdatesTheJournalAndRejectsAnOlderPage() = runBlocking {
         val mirror = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
         mirror.saveSendAtoms("conv_a",listOf(atom("cm_one","旧的可读原文").accepted("msg_cm_one").copy(contentRevision=1)))
@@ -229,18 +320,24 @@ class EncryptedSendAtomRecoveryTest {
         assertEquals("更高修订的远端正文", (MirroredConversationRepository(Host(), reopened).timeline("conv_a", PageRequest()).messages.single().parts.single() as MessagePart.Text).value)
     }
 
-    @Test fun versionOneDeletedRowMigratesWithoutLosingReadableHistoryOrDraft() = runBlocking {
+    @Test fun versionOneMigrationHidesUnverifiedHistoryAndPreservesDraftAndExplicitDeletion() = runBlocking {
         val deleted = row("msg_cm_one", "已删除的旧版正文").copy(state = "DELETED")
         writeVersionOne(listOf(deleted, row("msg_legacy", "仍可读的旧版消息")), null)
         val mirror = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
         mirror.saveSendAtoms("conv_a", listOf(atom("cm_one", "已删除的旧版正文").accepted("msg_cm_one")))
         val loaded = mirror.load()!!
         assertEquals("保留的草稿", loaded.draft)
-        assertEquals(listOf("msg_legacy"), loaded.messages.map { it.id })
+        assertTrue(loaded.messages.isEmpty())
         val reopened = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
         assertTrue(reopened.loadSendAtoms("conv_a").single().snapshotDeleted)
         assertTrue(reopened.loadSendAtoms("conv_a").single().parts.isEmpty())
-        assertEquals("仍可读的旧版消息", (MirroredConversationRepository(Host(), reopened).timeline("conv_a", PageRequest()).messages.single().parts.single() as MessagePart.Text).value)
+        assertTrue(reopened.loadTimeline("conv_a")!!.messages.isEmpty())
+        val host = Host().apply {
+            rows = listOf(row("msg_legacy", "重新验证的历史消息").copy(bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE))
+        }
+        val visible = MirroredConversationRepository(host, reopened).timeline("conv_a", PageRequest()).messages.single()
+        assertEquals("msg_legacy", visible.id)
+        assertEquals(listOf(MessagePart.Text("重新验证的历史消息")), visible.parts)
     }
 
     @Test fun completedPaginationKeepsExplicitDeletionIdentitiesAndDiscardsAnExpiredAttempt() = runBlocking {
@@ -465,7 +562,8 @@ class EncryptedSendAtomRecoveryTest {
         assertEquals(1, reopened.loadSendAtoms("conv_a").size)
         val query = MirroredConversationRepository(Host(), reopened)
         val visible = runBlocking { query.timeline("conv_a", PageRequest()).messages }
-        assertEquals(setOf("msg_legacy", "msg_cm_one"), visible.map { it.id }.toSet())
+        assertEquals(listOf("msg_cm_one"), visible.map { it.id })
+        assertEquals(MessageBodyOrigin.LOCAL_SUBMISSION, visible.single().bodyOrigin)
     }
 
     @Test fun deletionBeforeHttpAcceptanceStillSuppressesTheLateReceipt() = runBlocking {
@@ -683,7 +781,8 @@ class EncryptedSendAtomRecoveryTest {
         val payload = mapOf("version" to 1, "threads" to listOf(mapOf("id" to "conv_a", "title" to "会话", "updatedAt" to 1)),
             "threadId" to "conv_a", "title" to "会话", "messages" to messages.map {
                 mapOf("id" to it.id, "sender" to it.sender, "parts" to it.parts.map { p -> mapOf("type" to "text", "text" to (p as MessagePart.Text).value) },
-                    "timestamp" to it.timestamp, "state" to it.state, "conversationId" to it.conversationId?.value)
+                    "timestamp" to it.timestamp, "state" to it.state, "conversationId" to it.conversationId?.value,
+                    "clientMessageId" to it.clientMessageId?.value, "contentRevision" to it.contentRevision)
             }, "revisions" to emptyMap<String, Long>(), "draft" to "保留的草稿", "draftRevision" to 7,
             "attachments" to attachments, "submission" to submission, "renamed" to emptyList<String>(), "events" to emptyList<String>(), "batches" to batches)
         EncryptedDocuments(context, documentScope(), key).write("workbench", Json.canonical(Json.of(payload)).toByteArray())

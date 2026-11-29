@@ -19,6 +19,43 @@ import kotlin.time.Duration.Companion.milliseconds
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class WorkbenchSendRegressionTest {
+    @Test fun localOriginalSurvivesRemoteEchoAndProjectionRetraction() = runTest {
+        val events = MutableSharedFlow<VerifiedConversationEvent>(extraBufferCapacity = 8)
+        val repository = object : RecordingRepository() {
+            override fun observeEvents(scope: ConversationScope) = events
+        }
+        val controller = controller(repository)
+        val original = "  <system-reminder>用户发送的原稿</system-reminder>  "
+        fun userRow() = (controller.state.value.timeline as Loadable.Ready).value.single { it.isUser }
+        try {
+            runCurrent()
+            controller.openThread("conv_a")
+            runCurrent()
+            controller.editDraft(original)
+            controller.sendDraft()
+            assertEquals(original, userRow().text)
+            advanceUntilIdle()
+            val clientId = repository.sent.single().clientMessageId
+            val echo = TimelineMessage("msg_server", "user", listOf(MessagePart.Text("宿主改写的回声")), 10,
+                conversationId = ConversationId("conv_a"), clientMessageId = clientId, bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE)
+            events.emit(VerifiedConversationEvent.TimelineUpsert("echo", 10, 10, echo))
+            runCurrent()
+            assertEquals("msg_server", userRow().key)
+            assertEquals(original, userRow().text)
+
+            events.emit(VerifiedConversationEvent.TimelineTombstoned("hide", 11, "msg_server", 11,
+                ConversationId("conv_a"), projectionOnly = true))
+            runCurrent()
+            assertEquals(original, userRow().text)
+
+            events.emit(VerifiedConversationEvent.TimelineTombstoned("delete", 10, "msg_server", 10, ConversationId("conv_a")))
+            runCurrent()
+            assertTrue((controller.state.value.timeline as Loadable.Ready).value.none { it.isUser })
+        } finally {
+            controller.cancel()
+        }
+    }
+
     @Test fun restoredAttachmentStatusAndRetryContinueToUpdateTheWorkbench() = runTest {
         val repository=RecordingRepository()
         val restored=AttachmentDraft(AttachmentDraftId("restored"),"note.txt","text/plain",3,"0".repeat(64),AttachmentState.VERIFYING)
