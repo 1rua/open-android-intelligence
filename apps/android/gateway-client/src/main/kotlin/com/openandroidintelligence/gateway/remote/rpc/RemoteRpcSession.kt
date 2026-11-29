@@ -43,6 +43,7 @@ class RemoteRpcSession(
     private val requests = mutableSetOf<String>()
     private var closedCode: String? = null
     private var lastEventSeq: Long? = null
+    @Volatile private var hostEventsAvailable = host != null
     private val incoming = Channel<ByteArray>(128)
     private var messageSubscription: AutoCloseable? = null
     private var closeSubscription: AutoCloseable? = null
@@ -66,20 +67,22 @@ class RemoteRpcSession(
             catch (_: Exception) { terminate("INVALID_MESSAGE") }
         }
         if (host != null) worker.launch {
-            // 上游投影失败止于订阅，只有写入已认证数据面失败才结束隧道。
-            flow { emitAll(host.events(scope)) }.catch { failure ->
-                failure.rethrowRemoteFatalOrCancellation()
-                logger.warning("HOST_EVENT_SUBSCRIPTION_FAILED")
-            }.collect { event ->
-                val bytes = runCatching {
-                    envelope("event", obj("event" to event.event, "data" to event.data, "seq" to outgoingEvents.incrementAndGet()))
-                }.getOrElse { failure ->
+            try {
+                // 观察故障不关闭隧道。事件源停止后，新的流请求会收到明确拒绝。
+                flow { emitAll(host.events(scope)) }.catch { failure ->
                     failure.rethrowRemoteFatalOrCancellation()
-                    logger.warning("HOST_EVENT_ENCODING_FAILED")
-                    return@collect
+                    logger.warning("HOST_EVENT_SUBSCRIPTION_FAILED")
+                }.collect { event ->
+                    val bytes = runCatching {
+                        envelope("event", obj("event" to event.event, "data" to event.data, "seq" to outgoingEvents.incrementAndGet()))
+                    }.getOrElse { failure ->
+                        failure.rethrowRemoteFatalOrCancellation()
+                        logger.warning("HOST_EVENT_ENCODING_FAILED")
+                        return@collect
+                    }
+                    sendFrame(bytes)
                 }
-                sendFrame(bytes)
-            }
+            } finally { hostEventsAvailable = false }
         }
     }
     override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
@@ -165,7 +168,9 @@ class RemoteRpcSession(
         val request = CoroutineScope(worker.coroutineContext + requestLifetime).launch(start = CoroutineStart.LAZY) {
             val response = runCatching {
                 val handler = host ?: throw RemoteRpcException("METHOD_NOT_ALLOWED")
-                val result = handler.invoke(scope, payload.requiredText("method"), payload.value("params").objectValue())
+                val method = payload.requiredText("method")
+                if (method == "harness.remote.stream.open" && !hostEventsAvailable) throw RemoteRpcException("CONTROL_STREAM_UNAVAILABLE")
+                val result = handler.invoke(scope, method, payload.value("params").objectValue())
                 envelope("rpc.response", obj("requestId" to id, "result" to result))
             }.getOrElse { failure ->
                 failure.rethrowRemoteFatalOrCancellation()

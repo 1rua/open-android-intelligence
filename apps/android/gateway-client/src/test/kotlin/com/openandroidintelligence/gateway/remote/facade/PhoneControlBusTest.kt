@@ -92,6 +92,35 @@ class PhoneControlBusTest {
         assertFalse(Json.canonical(bus.history(owner, task)).contains("私有"))
     }
 
+    @Test fun 首次结算存储异常后仍保留本机拒绝与决定事件() = runTest {
+        val rows = Ledger()
+        val ledger = object : ControlMetadataLedger {
+            private var fail = true
+            override fun <T> transaction(change: (MutableMap<String, ControlRequestMetadata>) -> T): T = rows.transaction { next ->
+                change(next).also {
+                    if (fail && next.values.any { it.errorCode == "LOCAL_USER_REJECTED" }) {
+                        fail = false
+                        error("模拟结算写入失败")
+                    }
+                }
+            }
+        }
+        val owner = access()
+        val executor = object : Executor() {
+            override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation): PhoneControlResult {
+                context.awaitingConfirmation(true)
+                throw ControlRequestException("LOCAL_USER_REJECTED")
+            }
+        }
+        val bus = PhoneControlBus(this, ledger, executor, phoneFacadeTestStrings)
+        val task = bus.create(owner)
+        val req = request("local-decline-retry-01")
+        bus.submit(owner, task, req)
+        runCurrent()
+        assertEquals("LOCAL_USER_REJECTED", rows.rows.values.single { it.requestId == req.requestId }.errorCode)
+        assertEquals(1, records(bus.history(owner, task)).count { eventType(it) == "approval/decided" })
+    }
+
     @Test fun 大账本目录仅访问已发布快照且可复用无变化投影() = runTest {
         val owner = access()
         val ledger = object : ControlMetadataLedger {

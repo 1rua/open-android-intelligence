@@ -4,6 +4,7 @@ import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
 import com.openandroidintelligence.gateway.schema.*
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -134,6 +135,30 @@ class PhoneRemoteRpcHostHandlerTest {
         runCurrent()
         assertEquals("baseline", frameType(frames.last()))
         assertEquals(2, frames.size)
+        consumer.cancelAndJoin()
+        handler.close()
+    }
+
+    @Test fun 流终态缓冲期间保留流标识避免迟到关闭误伤新订阅() = runTest {
+        val (_, handler) = configure()
+        val sent = CompletableDeferred<Unit>()
+        val frames = mutableListOf<RemoteRpcEvent>()
+        val consumer = launch {
+            handler.events(rpcScope).collect {
+                if (it.event == "harness.remote.stream.closed") sent.await()
+                frames += it
+            }
+        }
+        runCurrent()
+        handler.open("stream", "unknown/follow", Json.of(emptyMap<String, Any>()))
+        runCurrent()
+        val duplicate = runCatching { handler.open("stream", "workspace/follow", Json.of(emptyMap<String, Any>())) }
+        assertEquals("CONTROL_STREAM_CONFLICT", (duplicate.exceptionOrNull() as? ControlRequestException)?.code)
+        sent.complete(Unit)
+        runCurrent()
+        handler.open("stream", "workspace/follow", Json.of(emptyMap<String, Any>()))
+        runCurrent()
+        assertEquals(listOf("harness.remote.stream.closed", "harness.remote.frame"), frames.map(RemoteRpcEvent::event))
         consumer.cancelAndJoin()
         handler.close()
     }

@@ -5,9 +5,12 @@ import com.openandroidintelligence.control.remote.ControlRequestException
 import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.gateway.schema.*
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** 固定上游 Harness carrier；观察属于真实连接，关闭由执行总线按执行栅栏处理在途请求。 */
 class PhoneRemoteRpcHostHandler(
@@ -17,17 +20,23 @@ class PhoneRemoteRpcHostHandler(
 ) : RemoteRpcHostHandler, AutoCloseable {
     private data class PendingEvent(
         val streamId: String,
-        val source: Job,
+        val source: Observation,
         val event: RemoteRpcEvent,
         val epoch: Long,
         val metadataOnly: Boolean,
         val sanitizeContent: ((JsonValue) -> JsonValue)? = null,
     )
+    private class Observation {
+        lateinit var job: Job
+        val delivery = Mutex()
+        val ending = AtomicBoolean()
+    }
+
     private class Connection(val scope: RemoteRpcConnectionScope, parent: CoroutineScope) {
         val lifetime = SupervisorJob(parent.coroutineContext[Job])
         val worker = CoroutineScope(parent.coroutineContext + lifetime)
         val events = MutableSharedFlow<PendingEvent>(extraBufferCapacity = 128)
-        val streams = ConcurrentHashMap<String, Job>()
+        val streams = ConcurrentHashMap<String, Observation>()
         val closed = MutableStateFlow(false)
     }
     private val connectionLock = Any()
@@ -50,28 +59,33 @@ class PhoneRemoteRpcHostHandler(
             connection.closed.first { it }
             collector.cancel()
         }.buffer(Channel.RENDEZVOUS).transform { pending ->
-            // 交付绑定本次订阅和授权。窗口内若重新使用流 ID，旧流排队的事件直接丢弃。
-            val registered = connection.streams[pending.streamId]
-            if (registered !== pending.source && (registered != null || pending.source.isCancelled)) return@transform
-            if (authenticatedAccess(scope) != access) throw ControlRequestException("REMOTE_AUTHORIZATION_CHANGED")
-            val sanitize = pending.sanitizeContent
-            val output = if (sanitize == null) {
-                router.outputEpoch(access)
-                pending.event
-            } else runCatching {
-                router.requireOutput(access, pending.epoch, pending.metadataOnly)
-                val fields = pending.event.data as JsonValue.JObject
-                pending.event.copy(data = JsonValue.JObject(fields.fields.map { (key, value) ->
-                    key to if (key == "value") sanitize(value) else value
-                }))
-            }.getOrElse { failure ->
-                failure.rethrowRemoteFatalOrCancellation()
-                if (!connection.streams.remove(pending.streamId, pending.source)) return@transform
-                pending.source.cancel()
-                router.outputEpoch(access)
-                streamUnavailable(pending.streamId)
+            val stream = pending.source
+            stream.delivery.withLock {
+                if (connection.streams[pending.streamId] !== stream) return@withLock
+                if (authenticatedAccess(scope) != access) throw ControlRequestException("REMOTE_AUTHORIZATION_CHANGED")
+                val sanitize = pending.sanitizeContent
+                var terminal = sanitize == null
+                val output = if (sanitize == null) {
+                    router.outputEpoch(access)
+                    pending.event
+                } else runCatching {
+                    // 最终出队时核对授权，等待发送的旧正文不能绕过撤权。
+                    router.requireOutput(access, pending.epoch, pending.metadataOnly)
+                    val fields = pending.event.data as JsonValue.JObject
+                    pending.event.copy(data = JsonValue.JObject(fields.fields.map { (key, value) ->
+                        key to if (key == "value") sanitize(value) else value
+                    }))
+                }.getOrElse { failure ->
+                    failure.rethrowRemoteFatalOrCancellation()
+                    stream.ending.set(true)
+                    terminal = true
+                    stream.job.cancel()
+                    router.outputEpoch(access)
+                    streamUnavailable(pending.streamId)
+                }
+                try { emit(output) }
+                finally { if (terminal) connection.streams.remove(pending.streamId, stream) }
             }
-            emit(output)
         }
     }
 
@@ -95,8 +109,8 @@ class PhoneRemoteRpcHostHandler(
                 val input = fields.getValue("payload")
                 val epoch = router.outputEpoch(access)
                 val metadataOnly = router.metadataStream(endpoint, input)
-                lateinit var job: Job
-                job = connection.worker.launch(start = CoroutineStart.LAZY) {
+                val stream = Observation()
+                stream.job = connection.worker.launch(start = CoroutineStart.LAZY) {
                     runCatching {
                         // SharedFlow 无重放，等事件消费者就绪后再生成首帧。
                         connection.events.subscriptionCount.first { it > 0 }
@@ -107,25 +121,37 @@ class PhoneRemoteRpcHostHandler(
                             val frame = RemoteRpcEvent("harness.remote.frame", Json.of(mapOf(
                                 "streamId" to streamId, "hasValue" to true, "value" to value,
                             )))
-                            connection.events.emit(PendingEvent(streamId, job, frame, epoch, metadataOnly) { output ->
+                            connection.events.emit(PendingEvent(streamId, stream, frame, epoch, metadataOnly) { output ->
                                 router.sanitizeStreamContent(access, endpoint, input, output)
                             })
                         }
                     }.onFailure { failure ->
                         failure.rethrowRemoteFatalOrCancellation()
-                        connection.events.emit(PendingEvent(streamId, job, streamUnavailable(streamId), epoch, true))
+                        stream.ending.set(true)
+                        connection.events.emit(PendingEvent(streamId, stream, streamUnavailable(streamId), epoch, true))
                     }
                 }
-                job.invokeOnCompletion { connection.streams.remove(streamId, job) }
+                stream.job.invokeOnCompletion {
+                    // 错误帧出队前保留流 ID，后续同 ID 的订阅不会收到旧流的终态。
+                    if (!stream.ending.get()) connection.streams.remove(streamId, stream)
+                }
                 synchronized(connection) {
-                    if (connection.closed.value) { job.cancel(); throw ControlRequestException("REMOTE_CONNECTION_CLOSED") }
-                    if (connection.streams.putIfAbsent(streamId, job) != null) { job.cancel(); throw ControlRequestException("CONTROL_STREAM_CONFLICT") }
-                    job.start()
+                    if (connection.closed.value) { stream.job.cancel(); throw ControlRequestException("REMOTE_CONNECTION_CLOSED") }
+                    if (connection.streams.putIfAbsent(streamId, stream) != null) {
+                        stream.job.cancel()
+                        throw ControlRequestException("CONTROL_STREAM_CONFLICT")
+                    }
+                    stream.job.start()
                 }
                 Json.of(emptyMap<String, Any>())
             }
             "harness.remote.stream.close" -> {
-                exact(fields, setOf("streamId")); connection.streams.remove(text(fields, "streamId"))?.cancelAndJoin()
+                exact(fields, setOf("streamId"))
+                val streamId = text(fields, "streamId")
+                connection.streams[streamId]?.let { stream ->
+                    val removed = stream.delivery.withLock { connection.streams.remove(streamId, stream) }
+                    if (removed) stream.job.cancelAndJoin()
+                }
                 Json.of(emptyMap<String, Any>())
             }
             else -> throw ControlRequestException("METHOD_NOT_FOUND")

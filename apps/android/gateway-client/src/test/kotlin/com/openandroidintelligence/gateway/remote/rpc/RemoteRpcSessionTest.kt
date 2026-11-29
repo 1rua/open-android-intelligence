@@ -138,6 +138,7 @@ class RemoteRpcSessionTest {
         inbound.respond("rpc.request", obj("method" to "failed", "params" to obj()), "failed-id")
         inbound.respond("rpc.request", obj("method" to "cancelled", "params" to obj()), "cancelled-id")
         inbound.respond("rpc.request", obj("method" to "healthy", "params" to obj()), "healthy-id")
+        inbound.respond("rpc.request", obj("method" to "harness.remote.stream.open", "params" to obj()), "stream-id")
         val unrelated = async { activeClient.invoke("session/list", obj(), "active-id", 1000) }
         runCurrent()
         outbound.respond("rpc.response", obj("requestId" to "active-id", "result" to "still-online"))
@@ -145,7 +146,8 @@ class RemoteRpcSessionTest {
 
         assertEquals(JsonValue.JString("still-online"), unrelated.await())
         val responses = inbound.writes.map { it.decodeToString() }
-        assertEquals(2, responses.size)
+        assertEquals(3, responses.size)
+        assertTrue(responses.any { it.contains("stream-id") && it.contains("CONTROL_STREAM_UNAVAILABLE") })
         assertTrue(responses.any { it.contains("failed-id") && it.contains("RPC_FAILED") })
         assertTrue(responses.any { it.contains("healthy-id") && it.contains("ready") })
         assertTrue(responses.none { it.contains("私有") || it.contains("cancelled-id") })

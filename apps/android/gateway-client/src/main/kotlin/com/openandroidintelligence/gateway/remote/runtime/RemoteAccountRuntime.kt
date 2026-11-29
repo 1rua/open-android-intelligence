@@ -513,6 +513,7 @@ class RemoteAccountRuntime(
                             true
                         }
                         if (online) {
+                            android.util.Log.d("OAI-Remote-Client", "CONTROL_ONLINE")
                             retryAttempt = 0
                             wake.clear()
                             refreshedAfterRejection = false
@@ -520,6 +521,7 @@ class RemoteAccountRuntime(
                         }
                         // 握手确认后也可能立即被接管，是否重连由该连接的首次关闭原因决定。
                         failureCode = safeClientErrorCode(ended.await(), "TRANSPORT_CLOSED")
+                        android.util.Log.d("OAI-Remote-Client", "CONTROL_CLOSED $failureCode")
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (error: Throwable) {

@@ -10,6 +10,7 @@ import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.logging.Logger
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -43,6 +44,7 @@ class PhoneControlBus(
     ) {
         lateinit var job: Job
         private val presentation = AtomicBoolean(true)
+        var pendingFailure: Throwable? = null
 
         fun retirePresentation() {
             presentation.set(false)
@@ -200,18 +202,27 @@ class PhoneControlBus(
         runCatching {
             task.queue.withLock {
                 runCatching { execute(task, request, work) }.onFailure { failure ->
-                    // 当前轮次的普通失败先结算，再交出队列。
-                    if (failure is CancellationException) {
-                        try { settleFailure(task, request, work, failure) } finally { throw failure }
-                    }
-                    failure.rethrowRemoteFatalOrCancellation()
-                    settleFailure(task, request, work, failure)
+                    work.pendingFailure = failure
+                    try { settleWorkFailure(task, request, work, failure) }
+                    finally { failure.rethrowRemoteFatalOrCancellation() }
                 }
             }
         }.onFailure { failure ->
             failure.rethrowRemoteFatalOrCancellation()
-            settleFailure(task, request, work, failure)
+            settleWorkFailure(task, request, work, work.pendingFailure ?: failure)
         }
+    }
+
+    private fun settleWorkFailure(task: Task, request: ParsedControlRequest, work: RequestWork, failure: Throwable): Boolean {
+        if (failure is VirtualMachineError || failure is ThreadDeath) throw failure
+        // 单次持久化异常只重试原裁决，不会再次执行请求。
+        repeat(2) {
+            runCatching { settleFailure(task, request, work, failure) }
+                .onSuccess { return true }
+                .onFailure(Throwable::rethrowRemoteFatalOrCancellation)
+        }
+        ledgerLogger.warning("CONTROL_REQUEST_SETTLEMENT_FAILED")
+        return false
     }
 
     private suspend fun execute(task: Task, request: ParsedControlRequest, work: RequestWork) {
@@ -359,13 +370,11 @@ class PhoneControlBus(
                 val id = request.requestId
                 if (task.requests[id] !== work) return
                 // 排队或启动前取消时，执行体可能未进入。完成回调仍负责结算和清理。
-                if (cause != null && cause !is VirtualMachineError && cause !is ThreadDeath) {
-                    runCatching { settleFailure(task, request, work, cause) }
-                }
-                // 连接失权时保留归属和已发生的动作事实，直到断线补齐历史。
-                if (stopped || task.frozen || runCatching { requireCurrentAccess(work.access) }.isSuccess) {
-                    task.requests.remove(id)
-                }
+                val failure = work.pendingFailure ?: cause
+                if (failure is VirtualMachineError || failure is ThreadDeath) return
+                val settled = failure == null || settleWorkFailure(task, request, work, failure)
+                // 仅在已结算时清掉归属。断线时仍保留用于补齐历史的动作事实。
+                if (settled && runCatching { requireCurrentAccess(work.access) }.isSuccess) task.requests.remove(id)
             }
         } finally {
             work.supervisor.complete()
@@ -505,11 +514,19 @@ class PhoneControlBus(
                     work.retirePresentation()
                     val settle: () -> Unit = {
                         var alreadySucceeded = false
+                        var settled = false
                         closeRemoteConnectionResources(
-                            { alreadySucceeded = closeRequestForConnection(access, task, id) },
+                            {
+                                alreadySucceeded = try { closeRequestForConnection(access, task, id) }
+                                catch (_: IllegalStateException) { closeRequestForConnection(access, task, id) }
+                                settled = true
+                            },
                             { if (!alreadySucceeded) executor.cancel(ControlRequestScope(task.scope, id)) },
                             { if (!alreadySucceeded) work.job.cancel() },
-                            { task.requests.remove(id, work); if (task.activeRequestId == id) task.activeRequestId = null },
+                            {
+                                if (settled) task.requests.remove(id, work)
+                                if (task.activeRequestId == id) task.activeRequestId = null
+                            },
                         )
                     }
                     settle
@@ -804,6 +821,10 @@ class PhoneControlBus(
         "execution" to mapOf("status" to row.execution.wire), "resultAvailable" to available,
         "error" to row.errorCode?.let { mapOf("code" to it, "message" to strings.requestFailed) })
     private fun fail(code: String): Nothing = throw ControlRequestException(code)
+
+    private companion object {
+        val ledgerLogger: Logger = Logger.getLogger("PhoneControlBus")
+    }
 }
 
 internal fun controlJson(value: ControlValue): JsonValue = when (value) {

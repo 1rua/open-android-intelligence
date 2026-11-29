@@ -242,8 +242,14 @@ class PhoneControlOverlay(
             throw ControlRequestException("LOCAL_CONFIRMATION_UI_UNAVAILABLE")
         }
         view = layout
-        // addView 可能与断线并发。登记后再次检查，失败会在同一主线程返回前撤下窗口。
-        requirePresentationCurrent()
+        // addView 可能与断线并发。在当前主线程调用返回之前撤下失权的窗口。
+        try { requirePresentationCurrent() }
+        catch (failure: Exception) {
+            owner?.let { request ->
+                runCatching { release(request) }.onFailure(failure::addSuppressed)
+            }
+            throw failure
+        }
     }
 
     private fun release(request: Request) {
