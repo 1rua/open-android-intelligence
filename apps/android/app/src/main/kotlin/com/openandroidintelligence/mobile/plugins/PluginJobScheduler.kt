@@ -131,6 +131,7 @@ object PluginJobScheduler {
     @Synchronized
     internal fun runStoredJob(host: ProductionPluginHost, grants: PairingGrantStateHolder, authority: RemoteBackgroundAuthority,
         docs: EncryptedDocuments, jobId: String, nowMillis: Long = System.currentTimeMillis()): Boolean {
+        if (Thread.currentThread().isInterrupted) return true
         val doc = load(docs,jobId) ?: return false
         // executing 已经越过持久栅栏；进程重启后只能报告未知，绝不能再次调用插件。
         if (JsonFields.string(doc,"state") == "executing") { save(docs,jobId,doc,"outcome_unknown"); return false }
@@ -154,6 +155,7 @@ object PluginJobScheduler {
         val binding = RemoteBackgroundBinding(subject.principal,subject.accountEpoch,subject.localGrantRevision) {
             grants.state.value?.revision == subject.localGrantRevision && authority.revalidate(subject) == RemoteBackgroundAdmission.Ready
         }
+        if (Thread.currentThread().isInterrupted) return true
         var retry = false
         executeStoredInvocation(host,doc,jobId,binding,nowMillis) { state,result ->
             val admission = if (state == "authorization_expired") authority.revalidate(subject) else null
@@ -253,19 +255,39 @@ object PluginJobScheduler {
 }
 
 class PluginTimerService : JobService() {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val jobs = java.util.concurrent.ConcurrentHashMap<Int,Job>()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val jobs = mutableMapOf<Int, Job>()
+
     override fun onStartJob(params: JobParameters): Boolean {
         val id = params.extras.getString("jobId") ?: return false
+        if (jobs.containsKey(params.jobId)) return false
         val task = scope.launch(start = CoroutineStart.LAZY) {
             var retry = false
-            try { retry = runInterruptible { PluginJobScheduler.run(this@PluginTimerService,id) } }
-            finally { jobs.remove(params.jobId); jobFinished(params,retry) }
+            try {
+                retry = runInterruptible(Dispatchers.IO) { PluginJobScheduler.run(this@PluginTimerService, id) }
+            } finally {
+                // 停止已交由系统处理，旧协程不得发送结束回执或清除新一轮登记。
+                if (jobs[params.jobId] === coroutineContext.job) {
+                    jobs.remove(params.jobId)
+                    jobFinished(params, retry)
+                }
+            }
         }
-        if (jobs.putIfAbsent(params.jobId,task) != null) { task.cancel(); return false }
+        jobs[params.jobId] = task
         task.start()
         return true
     }
-    override fun onStopJob(params: JobParameters): Boolean { jobs.remove(params.jobId)?.cancel(); return false }
-    override fun onDestroy() { scope.cancel(); super.onDestroy() }
+
+    override fun onStopJob(params: JobParameters): Boolean {
+        jobs.remove(params.jobId)?.cancel()
+        // 系统停止与完成回调可能交错。下次只处理仍可执行的持久任务，已开始的任务依原有状态结算。
+        return params.extras.getString("jobId") != null && params.stopReason != JobParameters.STOP_REASON_CANCELLED_BY_APP &&
+            params.stopReason != JobParameters.STOP_REASON_USER
+    }
+
+    override fun onDestroy() {
+        jobs.clear()
+        scope.cancel()
+        super.onDestroy()
+    }
 }

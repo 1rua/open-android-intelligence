@@ -2,6 +2,8 @@ package com.openandroidintelligence.mobile.plugins
 
 import android.app.Application
 import android.app.job.JobScheduler
+import android.app.job.JobParameters
+import android.os.PersistableBundle
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.gateway.schema.CapabilitySchemaValidator
 import com.openandroidintelligence.gateway.schema.Json
@@ -17,8 +19,10 @@ import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
@@ -523,6 +527,27 @@ class ClientCapabilityAuthorizationTest {
         host.setBackgroundEnabled(SMS_PLUGIN_ID,false)
         assertFalse(PluginJobScheduler.runStoredJob(host,grants,authority,docs,"job-recovery",1000L))
         assertEquals("authorization_expired",state()); assertEquals(1,calls())
+    }
+
+    @Test
+    @Config(sdk = [33])
+    fun 调度系统抢占会重排但用户和应用的取消仍然停用() {
+        val service = Robolectric.buildService(PluginTimerService::class.java).create()
+        fun stopped(reason: Int, ownsJob: Boolean = true): Boolean {
+            val bundle = PersistableBundle()
+            if (ownsJob) bundle.putString("jobId", "job-test-stop")
+            val params = ReflectionHelpers.newInstance(JobParameters::class.java)
+            ReflectionHelpers.setField(params, "extras", bundle)
+            ReflectionHelpers.setField(params, "mStopReason", reason)
+            return service.get().onStopJob(params)
+        }
+        try {
+            // 当完成回调与停止交错时，本进程可能已经没有该次运行的协程记录。
+            assertTrue(stopped(JobParameters.STOP_REASON_PREEMPT))
+            assertFalse(stopped(JobParameters.STOP_REASON_CANCELLED_BY_APP))
+            assertFalse(stopped(JobParameters.STOP_REASON_USER))
+            assertFalse(stopped(JobParameters.STOP_REASON_PREEMPT, ownsJob = false))
+        } finally { service.destroy() }
     }
 
     @Test
