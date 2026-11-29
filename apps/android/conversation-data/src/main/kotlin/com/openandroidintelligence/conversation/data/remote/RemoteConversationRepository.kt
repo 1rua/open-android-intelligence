@@ -36,6 +36,7 @@ class RemoteConversationRepository(
     private val onEvent: suspend (EndpointKey, VerifiedConversationEvent) -> Unit = { _, _ -> },
     private val onTimelineSnapshot: (EndpointKey, String, RemoteReconciliationSnapshot) -> Unit = { _, _, _ -> },
     private val prepareTimelineSnapshot: ((EndpointKey, String) -> ((RemoteReconciliationSnapshot) -> Unit)?)? = null,
+    private val allocateProjectionRevision: (() -> Long)? = null,
 ) : ConversationRepository, GenerationTracker, EventCommitBarrier, StreamHealthSource, MessageOutcomeQuery {
     private val connectionScope = carrier.channel.scope
     private val lifetime = SupervisorJob(parentScope.coroutineContext[Job])
@@ -145,6 +146,7 @@ class RemoteConversationRepository(
             persistentMessageSequence = carrier.backend == "harness",
             matchStartedGenerationToSubmission = carrier.backend != "codex",
             backend = carrier.backend,
+            allocateRevision = allocateProjectionRevision,
         )
     }
     fun activeConversationChanged() = generation.publish {
@@ -226,12 +228,19 @@ class RemoteConversationRepository(
         current()
         val target = projection(conversationId)
         val acceptedPageIds = linkedSetOf<String>()
-        withSessionLock(conversationId) {
-            synchronized(target) {
+        val projectionRetractions = linkedMapOf<String, Long>()
+        val (snapshotRows, snapshotMessages) = withSessionLock(conversationId) {
+            val rows = synchronized(target) {
                 result.records.forEach { record ->
-                    target.accept(record, history = true, historyRead = mediaRead)
-                        .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>()
-                        .forEach { acceptedPageIds += it.message.id }
+                    target.accept(record, history = true, historyRead = mediaRead).forEach { event ->
+                        when (event) {
+                            is VerifiedConversationEvent.TimelineUpsert -> acceptedPageIds += event.message.id
+                            is VerifiedConversationEvent.TimelineTombstoned -> if (event.projectionOnly) {
+                                projectionRetractions[event.messageId] = event.revision
+                            }
+                            else -> Unit
+                        }
+                    }
                 }
                 val activeTurnId = result.activeGenerationId
                     ?: target.generationId?.takeIf {
@@ -246,24 +255,24 @@ class RemoteConversationRepository(
                 )
                     .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>()
                     .forEach { acceptedPageIds += it.message.id }
+                val pageIds = acceptedPageIds + result.records.flatMap { record ->
+                    val event = record.at("event") ?: record
+                    val eventType = event.text("type")
+                    val data = event.at("data") ?: return@flatMap emptyList()
+                    if (eventType == "tool/call" || eventType == "tool/result") {
+                        val turn = data.nonBlankText("turnId") ?: data.number("turn")?.toString()
+                        extractToolCallIdsForDurableEvent(eventType, data).mapNotNull { callId ->
+                            target.ownerMessageIdForTool(callId, turn)
+                        }
+                    } else {
+                        listOfNotNull((data.at("message") ?: data).nonBlankText("id"))
+                    }
+                }
+                projectionRetractions.keys.removeAll(target.rows.keys)
+                target.rows.values.filter { it.id in pageIds } to target.rows.values.toList()
             }
             activeConversationChanged()
-        }
-        val pageIds = acceptedPageIds + result.records.flatMap { record ->
-            val event = record.at("event") ?: record
-            val eventType = event.text("type")
-            val data = event.at("data") ?: return@flatMap emptyList()
-            if (eventType == "tool/call" || eventType == "tool/result") {
-                val turn = data.nonBlankText("turnId") ?: data.number("turn")?.toString()
-                extractToolCallIdsForDurableEvent(eventType, data).map { callId ->
-                    synchronized(target) { target.ownerMessageIdForTool(callId, turn) } ?: "history-tool:$callId"
-                }
-            } else {
-                listOfNotNull((data.at("message") ?: data).nonBlankText("id"))
-            }
-        }.toSet()
-        val (snapshotRows, snapshotMessages) = synchronized(target) {
-            target.rows.values.filter { it.id in pageIds } to target.rows.values.toList()
+            rows
         }
         val snapshot = RemoteReconciliationSnapshot(result.activeGenerationId, result.activityKnown, snapshotMessages)
         if (shouldNotifySnapshot) {
@@ -278,7 +287,7 @@ class RemoteConversationRepository(
                 }
             }
         }
-        return TimelinePage(snapshotRows, result.nextCursor, result.revision) to snapshot
+        return TimelinePage(snapshotRows, result.nextCursor, result.revision, projectionRetractions = projectionRetractions) to snapshot
     }
     private suspend fun ensureFollow(id: String) {
         val opened = ready.computeIfAbsent(id) { CompletableDeferred() }

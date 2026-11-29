@@ -185,6 +185,8 @@ class TimelineDisplayModel(
     private val userItemKeys = mutableMapOf<String, String>()
     private data class ProcessKey(val generationId: String?, val key: String)
     private var processKeysByAnchor = emptyMap<String, List<ProcessKey>>()
+    private data class ThoughtHandoff(val generationId: String, val boundaryKey: String?)
+    private var thoughtHandoffKeys = emptyMap<ThoughtHandoff, String>()
 
     /** 当前缓存条数（测试用于验证上限）。 */
     internal val cachedEntryCount: Int get() = parsedCache.size
@@ -209,6 +211,7 @@ class TimelineDisplayModel(
         if (entries.isEmpty()) {
             userItemKeys.clear()
             processKeysByAnchor = emptyMap()
+            thoughtHandoffKeys = emptyMap()
             return emptyList()
         }
 
@@ -531,13 +534,21 @@ class TimelineDisplayModel(
         }
     }
 
-    /** 只用共享的消息或步骤身份衔接相邻快照，绝不只按任务身份把边界两侧合并。 */
+    /** 优先按共享消息或步骤衔接相邻快照，纯思考缺少共同锚点时只允许确证回合一对一交接。 */
     private fun retainProcessKeys(items: List<TimelineDisplayItem>): List<TimelineDisplayItem> {
         val usedKeys = items.filterIsInstance<TimelineDisplayItem.Single>().mapTo(hashSetOf()) { it.key }
+        val segmentCounts = items.asSequence().filterIsInstance<TimelineDisplayItem.Execution>()
+            .mapNotNull { it.run.generationId }.groupingBy { it }.eachCount()
         val keysFromPreviousFrame = processKeysByAnchor
         val nextKeysByAnchor = mutableMapOf<String, MutableList<ProcessKey>>()
+        val nextThoughtHandoffKeys = mutableMapOf<ThoughtHandoff, String>()
+        var boundaryKey: String? = null
         val resolvedItems = items.map { item ->
-            if (item !is TimelineDisplayItem.Execution) return@map item
+            if (item is TimelineDisplayItem.Single) {
+                if (!isExecutionEligible(item.entry)) boundaryKey = item.key
+                return@map item
+            }
+            check(item is TimelineDisplayItem.Execution)
             val run = item.run
             val anchors = buildSet {
                 add("row:${item.key}")
@@ -561,7 +572,14 @@ class TimelineDisplayModel(
                 }
                 matches.singleOrNull()?.key?.takeUnless { it in usedKeys }
             }
-            var key = previousKey ?: item.key
+            val handoff = run.generationId?.takeIf { id ->
+                segmentCounts[id] == 1 && id.isNotBlank() && !ToolCallPairing.isProvisionalGenerationId(id) &&
+                    run.stepCount > 0 && run.toolCallCount == 0
+            }?.let { ThoughtHandoff(it, boundaryKey) }
+            val handoffKey = if (handoff != null && !NativeExecutionStep.isTemporarySourceMessageId(item.key) &&
+                !run.finalEntry.localPlaceholder && !run.finalEntry.pendingAcceptance
+            ) thoughtHandoffKeys[handoff]?.takeUnless { it in usedKeys } else null
+            var key = previousKey ?: handoffKey ?: item.key
             if (!usedKeys.add(key)) {
                 val base = "$key:${run.steps.firstNotNullOfOrNull { it.stepKey } ?: run.finalEntry.key}"
                 key = base
@@ -569,9 +587,11 @@ class TimelineDisplayModel(
                 while (!usedKeys.add(key)) key = "$base:${suffix++}"
             }
             anchors.forEach { nextKeysByAnchor.getOrPut(it) { mutableListOf() }.add(ProcessKey(run.generationId, key)) }
+            if (handoff != null && item.key.startsWith("remote-stream:")) nextThoughtHandoffKeys[handoff] = key
             if (key == item.key) item else item.copy(run = run.copy(segmentKey = key))
         }
         processKeysByAnchor = nextKeysByAnchor
+        thoughtHandoffKeys = nextThoughtHandoffKeys
         return resolvedItems
     }
 

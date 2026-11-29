@@ -30,7 +30,8 @@ class StreamingTimelineBoundaryTest {
         )))
         assertTrue(target.accept(user(1, obj("kind" to "goal"))).isEmpty())
         assertTrue(target.accept(user(2, null)).isEmpty())
-        assertTrue(target.accept(user(3, obj("kind" to "runtime-context")), history = true).isEmpty())
+        assertTrue(target.accept(user(3, obj("kind" to "runtime-context")), history = true)
+            .filterIsInstance<VerifiedConversationEvent.TimelineTombstoned>().single().projectionOnly)
         assertEquals(listOf(MessagePart.Text("示例正文")), target.accept(user(3, obj("kind" to "user")))
             .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message.parts)
     }
@@ -99,6 +100,77 @@ class StreamingTimelineBoundaryTest {
             assertEquals(backend, listOf(MessagePart.Text("独立用户输入")),
                 target.accept(transcript(2, "visible", visible), history = true)
                     .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message.parts)
+        }
+    }
+
+    @Test
+    fun `Harness快照和实时框架的外层标记在累计前生效`() {
+        val target = projection()
+        val hidden = obj("type" to "chunkrow/text-chunks", "data" to obj(
+            "index" to 0, "isMeta" to true, "texts" to listOf("快照中的内部正文")))
+        val snapshot = obj("type" to "snapshot", "records" to emptyList<JsonValue>(), "assistantStream" to obj(
+            "activeAttempt" to obj("turn" to 1, "attemptId" to "a", "nextIndex" to 0, "stream" to listOf(hidden))))
+        assertTrue(target.accept(snapshot).none { it is VerifiedConversationEvent.TimelineUpsert })
+        fun frame(seq: Int, block: Int, text: String, hidden: Boolean = false) = obj(
+            "type" to "assistant-stream", "frame" to obj("type" to "chunk", "index" to seq,
+                "attemptId" to "a", "isMeta" to hidden,
+                "chunk" to obj("type" to "text-delta", "index" to block, "text" to text)))
+        assertTrue(target.accept(frame(0, 0, "同一个隐藏块的尾部")).isEmpty())
+        assertTrue(target.accept(frame(1, 1, "标记在框架外层", hidden = true)).isEmpty())
+        assertEquals(listOf(MessagePart.Text("可见正文")), target.accept(frame(2, 2, "可见正文"))
+            .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message.parts)
+    }
+
+    @Test
+    fun `Codex同一工具的条目和调用标识可以交替更新`() {
+        val target = RemoteTimelineProjection("s", nativeSessionId = "s", backend = "codex")
+        fun frame(method: String, vararg fields: Pair<String, Any?>) = obj(
+            "method" to method, "params" to obj("threadId" to "s", "turnId" to "t", *fields),
+        )
+        target.accept(frame("turn/started", "turn" to obj("id" to "t")))
+        assertTrue(target.accept(frame("item/commandExecution/outputDelta", "itemId" to "item", "delta" to "先到")).isEmpty())
+        val start = target.accept(frame("item/started", "item" to obj("type" to "commandExecution",
+            "id" to "item", "callId" to "call", "command" to "pwd")))
+            .filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
+        assertEquals("先到", start.output)
+        val updated = target.accept(frame("item/commandExecution/outputDelta", "itemId" to "item", "delta" to "后到"))
+            .filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
+        assertEquals(start.stepId, updated.stepId)
+        assertEquals("先到后到", updated.output)
+
+        val firstByItem = target.accept(frame("item/started", "item" to obj("type" to "commandExecution",
+            "id" to "another-item", "command" to "pwd")))
+            .filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
+        val completedByCall = target.accept(frame("item/completed", "item" to obj("type" to "commandExecution",
+            "id" to "another-item", "callId" to "another-call", "command" to "pwd", "output" to "完成")))
+            .filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
+        assertEquals(firstByItem.stepId, completedByCall.stepId)
+        assertEquals(NativeExecutionStatus.COMPLETED, completedByCall.status)
+    }
+
+    @Test
+    fun `ACP从工具首帧开始的外部回合立即配对完成结果`() {
+        val target = RemoteTimelineProjection("s", nativeSessionId = "s", backend = "claude")
+        val call = target.accept(acp("tool_call", "toolCallId" to "cold", "title" to "read_file"))
+            .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message
+        val result = target.accept(acp("tool_call_update", "toolCallId" to "cold", "status" to "completed", "rawOutput" to "结果"))
+            .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message
+        assertEquals(call.id, result.id)
+        assertEquals(call.generationId, result.generationId)
+        assertEquals(NativeExecutionStatus.COMPLETED, result.executionSteps.single().status)
+        assertEquals("结果", result.executionSteps.single().output)
+    }
+
+    @Test
+    fun `历史合成助手角色不能恢复未标记的正文`() {
+        for (backend in listOf("codex", "claude", "hermes", "opencode")) {
+            val target = RemoteTimelineProjection("s", nativeSessionId = "s", backend = backend)
+            fun record(seq: Int, content: JsonValue) = durable(seq, "assistant/message", obj(
+                "message" to obj("id" to "assistant-$seq", "source" to obj("kind" to "model"), "content" to listOf(content))))
+            assertTrue(backend, target.accept(record(1, part("被宿主历史转换扁平化的提示")), history = true).isEmpty())
+            val verified = obj("type" to "text", "source" to obj("kind" to "model"), "text" to "可见回答")
+            assertEquals(listOf(MessagePart.Text("可见回答")), target.accept(record(2, verified), history = true)
+                .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message.parts)
         }
     }
 }

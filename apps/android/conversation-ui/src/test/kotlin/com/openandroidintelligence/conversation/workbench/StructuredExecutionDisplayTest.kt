@@ -362,6 +362,53 @@ class StructuredExecutionDisplayTest {
         assertFalse(historyRun.hasFinalAnswer)
     }
 
+    private fun thoughtEntry(key: String, generation: String?, streaming: Boolean = false) =
+        entry(key, generation).copy(
+            reasoning = listOf(MessageReasoning("thought:$key", "检查状态", 0, !streaming)),
+            isStreaming = streaming,
+        )
+
+    @Test
+    fun `同轮唯一纯思考段在历史行接替临时行时保留首键`() {
+        val live = thoughtEntry("remote-stream:a", "turn", streaming = true)
+        val confirmed = thoughtEntry("confirmed", "turn").copy(text = "检查完成")
+
+        for (overlap in listOf(false, true)) {
+            val model = TimelineDisplayModel()
+            assertEquals(live.key, model.build(listOf(live)).single().key)
+            if (overlap) assertEquals(live.key, model.build(listOf(live, confirmed)).single().key)
+
+            val history = (model.build(listOf(confirmed)).single() as TimelineDisplayItem.Execution).run
+            assertEquals(live.key, history.segmentKey)
+            assertEquals(confirmed.key, history.finalEntry.key)
+            assertEquals(0, history.toolCallCount)
+            assertEquals(live.key, model.build(listOf(confirmed.copy(text = "检查完成。"))).single().key)
+        }
+    }
+
+    @Test
+    fun `纯思考回退要求前后回合同一确证标识且各有唯一段`() {
+        val live = thoughtEntry("remote-stream:a", "turn", streaming = true)
+        val confirmed = thoughtEntry("confirmed", "turn")
+        val user = TimelineEntry("user", "user", "继续", true, 1L, false, null)
+        val another = thoughtEntry("another", "turn")
+        val cases = listOf(
+            listOf(live, user, another) to listOf(confirmed),
+            listOf(live) to listOf(confirmed, user, another),
+            listOf(live, user) to listOf(user, confirmed),
+            listOf(live) to listOf(confirmed.copy(generationId = "other-turn")),
+            listOf(live.copy(generationId = "request:a")) to listOf(confirmed.copy(generationId = "request:a")),
+            listOf(live.copy(generationId = null)) to listOf(confirmed.copy(generationId = null)),
+            listOf(live) to listOf(thoughtEntry("remote-stream:b", "turn", streaming = true)),
+            listOf(confirmed) to listOf(another),
+        )
+        for ((before, after) in cases) {
+            val model = TimelineDisplayModel()
+            model.build(before)
+            assertEquals(after.map { it.key }, model.build(after).map { it.key })
+        }
+    }
+
     @Test
     fun `已知调用标识的空名称在多次快照中只计一次`() {
         val pending = step(" call ", status = NativeExecutionStatus.RUNNING).copy(toolName = "", output = null)

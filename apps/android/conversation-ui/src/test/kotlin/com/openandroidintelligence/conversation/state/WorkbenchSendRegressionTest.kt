@@ -21,8 +21,10 @@ import kotlin.time.Duration.Companion.milliseconds
 class WorkbenchSendRegressionTest {
     @Test fun localOriginalSurvivesRemoteEchoAndProjectionRetraction() = runTest {
         val events = MutableSharedFlow<VerifiedConversationEvent>(extraBufferCapacity = 8)
+        var snapshot = TimelinePage(emptyList(), null)
         val repository = object : RecordingRepository() {
             override fun observeEvents(scope: ConversationScope) = events
+            override suspend fun timeline(conversationId: String, page: PageRequest) = snapshot
         }
         val controller = controller(repository)
         val original = "  <system-reminder>用户发送的原稿</system-reminder>  "
@@ -42,6 +44,37 @@ class WorkbenchSendRegressionTest {
             runCurrent()
             assertEquals("msg_server", userRow().key)
             assertEquals(original, userRow().text)
+
+            val assistant = echo.copy(id = "assistant_draft", sender = "assistant", clientMessageId = null,
+                state = "STREAMING", localPlaceholder = true, parts = listOf(MessagePart.Text("临时回复")))
+            fun assistantVisible() = (controller.state.value.timeline as Loadable.Ready).value.any { it.key == assistant.id }
+            events.emit(VerifiedConversationEvent.TimelineUpsert("assistant", 10, 10, assistant))
+            runCurrent()
+            assertTrue(assistantVisible())
+            snapshot = TimelinePage(emptyList(), null, projectionRetractions = mapOf(assistant.id to 11L, echo.id to 11L))
+            controller.retryTimeline()
+            runCurrent()
+            assertFalse(assistantVisible())
+            assertEquals(original, userRow().text)
+
+            // 镜像为新连接分配更高的修订，后续事件仍按同一序列比较。
+            val reconnected = assistant.copy(contentRevision = 200L)
+            snapshot = TimelinePage(listOf(reconnected), null)
+            controller.retryTimeline()
+            runCurrent()
+            assertTrue(assistantVisible())
+            events.emit(VerifiedConversationEvent.TimelineTombstoned("hide-new", 12L, assistant.id, 201L,
+                assistant.conversationId, projectionOnly = true))
+            runCurrent()
+            events.emit(VerifiedConversationEvent.TimelineUpsert("late-old", 13L, 100L, assistant))
+            runCurrent()
+            controller.retryTimeline()
+            runCurrent()
+            assertFalse(assistantVisible())
+            events.emit(VerifiedConversationEvent.TimelineTombstoned("actual-delete", 14L, assistant.id, 202L, assistant.conversationId))
+            events.emit(VerifiedConversationEvent.TimelineUpsert("after-delete", 15L, 300L, assistant.copy(contentRevision = 300L)))
+            runCurrent()
+            assertFalse(assistantVisible())
 
             events.emit(VerifiedConversationEvent.TimelineTombstoned("hide", 11, "msg_server", 11,
                 ConversationId("conv_a"), projectionOnly = true))

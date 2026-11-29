@@ -56,6 +56,8 @@ internal object RemoteBodyVisibility {
         }
     }
 
+    fun hasAssistantBlockSource(value: JsonValue): Boolean = sourceKind(value) in assistantSources && allowsAssistantBody(value)
+
     private val hiddenFlags = setOf(
         "isMeta", "is_meta", "hidden", "isHidden", "is_hidden", "internal", "isInternal", "is_internal",
         "ephemeral", "isEphemeral", "is_ephemeral", "synthetic", "isSynthetic", "is_synthetic",

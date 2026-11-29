@@ -183,7 +183,7 @@ class RemoteSessionDeliveryIntegrationTest {
             "type" to "user/message", "data" to obj("id" to "ack-user", "source" to obj("kind" to "user"),
                 "content" to listOf(obj("type" to "text", "text" to "重复历史验证"))))),
             obj("type" to "event", "event" to obj("seq" to 2, "time" to System.currentTimeMillis(), "type" to "assistant/message",
-                "data" to obj("message" to obj("id" to "history-watermark", "content" to listOf(obj("type" to "text", "text" to "历史水位")))))))
+                "data" to obj("message" to obj("id" to "history-watermark", "content" to listOf(obj("type" to "text", "source" to obj("kind" to "model"), "text" to "历史水位")))))))
         controller.retryTimeline()
         withTimeout(5_000) { connection.rpc.historyReads.receive() }
         awaitReply(controller, "历史水位")

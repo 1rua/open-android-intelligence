@@ -62,6 +62,7 @@ class EncryptedSendAtomRecoveryTest {
             "parts" to listOf(mapOf("type" to "text", "text" to "旧的未验证正文")), "contentRevision" to 99L,
             "clientMessageId" to "host_assigned", "timestamp" to 1L,
         ))))).toByteArray())
+        legacy.write("event-revision:conv_a:msg_cached", Json.canonical(Json.of(mapOf("revision" to 99L))).toByteArray())
         val mirror = EncryptedConversationMirror(context,accountScope,key,Dispatchers.Unconfined)
         assertTrue(mirror.loadTimeline("conv_a")!!.messages.isEmpty())
         assertEquals(listOf(MessagePart.Text("旧的未验证正文")), mirror.timeline("conv_a")!!.messages.single().parts)
@@ -69,9 +70,17 @@ class EncryptedSendAtomRecoveryTest {
         val verified = row("msg_cached", "新的已验证正文", "host_assigned").copy(
             contentRevision = 1L, bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE,
         )
+        val retraction = mapOf(verified.id to 0L)
+        val hidden = mirror.commitTimeline("conv_a", TimelinePage(emptyList(), null, projectionRetractions = retraction), null)
+        assertEquals(retraction, hidden.projectionRetractions)
         val visible = mirror.commitTimeline("conv_a", TimelinePage(listOf(verified),null),null).messages.single()
         assertEquals(verified.parts, visible.parts)
         assertEquals(MessageBodyOrigin.REMOTE_VISIBLE, visible.bodyOrigin)
+
+        mirror.apply(VerifiedConversationEvent.TimelineTombstoned("delete", 2, verified.id, 2, verified.conversationId))
+        val deleted = mirror.commitTimeline("conv_a", TimelinePage(listOf(verified), null, projectionRetractions = retraction), null)
+        assertTrue(deleted.messages.isEmpty())
+        assertTrue(deleted.projectionRetractions.isEmpty())
     }
 
     @Test fun remoteEchoAndProjectionRetractionKeepLocalOriginalAndAttachmentUntilExplicitDelete() = runBlocking {
@@ -124,6 +133,73 @@ class EncryptedSendAtomRecoveryTest {
 
         reopened.apply(VerifiedConversationEvent.TimelineUpsert("新正文", 4, 4, draft.copy(localPlaceholder = false)))
         assertEquals(draft.parts, reopened.loadTimeline("conv_a")!!.messages.single().parts)
+    }
+
+    @Test fun paginatedSnapshotRetractionsReachReadersAndLeaveArchivedRowsIntact() = runBlocking {
+        val mirror = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
+        val draft = row("assistant_draft", "缓存的流式正文").copy(sender = "assistant", state = "STREAMING",
+            localPlaceholder = true, bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE, contentRevision = 1L)
+        val current = draft.copy(id = "assistant_current", localPlaceholder = false, state = "CONFIRMED", contentRevision = 4L)
+        mirror.saveTimeline("conv_a", TimelinePage(listOf(draft, current), null))
+        val retractions = mapOf(draft.id to 2L, current.id to 3L, "unpersisted_draft" to 2L)
+        val secondPage = TimelinePage(emptyList(), null, 5L, projectionRetractions = retractions)
+        val host = Host().apply { pages = mutableListOf(secondPage) }
+        val repository = MirroredConversationRepository(host, mirror)
+        assertEquals(retractions, repository.timeline("conv_a", PageRequest(cursor = "next")).projectionRetractions)
+        host.pages = mutableListOf(TimelinePage(emptyList(), "next", 5L), secondPage)
+
+        val merged = repository.timeline("conv_a", PageRequest())
+        val expected = retractions - current.id
+        assertEquals(expected, merged.projectionRetractions)
+        assertEquals(listOf(current.id), merged.messages.map { it.id })
+        val reopened = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
+        assertEquals(expected, reopened.loadTimeline("conv_a")!!.projectionRetractions)
+        assertEquals(draft.parts, reopened.timeline("conv_a")!!.messages.single { it.id == draft.id }.parts)
+        assertTrue(reopened.loadTimeline("conv_a")!!.deletedMessageIds.isEmpty())
+    }
+
+    @Test fun onlyTheCurrentRemoteSourceCanRevalidateARetractedBodyAfterItsRevisionRestarts() = runBlocking {
+        val mirror = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
+        val draft = row("assistant_draft", "重连前正文").copy(sender = "assistant",
+            bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE, contentRevision = 100L)
+        val otherDraft = draft.copy(id = "assistant_live")
+        val deleted = draft.copy(id = "assistant_deleted")
+        val snapshotDeleted = draft.copy(id = "assistant_snapshot_deleted")
+        mirror.commitTimeline("conv_a", TimelinePage(listOf(draft, otherDraft, deleted, snapshotDeleted), null), null)
+        val hidden = TimelinePage(emptyList(), null, deletedMessageIds = setOf(snapshotDeleted.id),
+            projectionRetractions = mapOf(draft.id to 101L, otherDraft.id to 101L))
+        mirror.apply(VerifiedConversationEvent.TimelineTombstoned("delete", 1L, deleted.id, 101L, deleted.conversationId))
+        assertTrue(mirror.commitTimeline("conv_a", hidden, null).messages.isEmpty())
+        val oldSource = mirror.openRemoteProjectionSource()
+        assertEquals(102L, oldSource())
+
+        val reopened = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
+        val currentSource = reopened.openRemoteProjectionSource()
+        val latestRevision = currentSource()
+        val latest = draft.copy(parts = listOf(MessagePart.Text("新连接确认的正文")), contentRevision = latestRevision)
+        val refreshed = reopened.commitTimeline("conv_a", TimelinePage(listOf(latest, deleted.copy(contentRevision = latestRevision),
+            snapshotDeleted.copy(contentRevision = latestRevision)), null), null)
+        assertEquals(listOf(latest), refreshed.messages)
+        assertTrue(snapshotDeleted.id in refreshed.deletedMessageIds)
+
+        val liveRevision = currentSource()
+        val live = latest.copy(id = otherDraft.id, contentRevision = liveRevision)
+        val update = VerifiedConversationEvent.TimelineUpsert("new-live", 10L, liveRevision, live)
+        reopened.commitNativeEvents(listOf(update))
+        assertEquals(update, reopened.projectEvent(update))
+        val resurrect = update.copy(message = deleted.copy(contentRevision = liveRevision))
+        reopened.commitNativeEvents(listOf(resurrect))
+        assertNull(reopened.projectEvent(resurrect))
+
+        val hiddenRevision = currentSource()
+        reopened.commitTimeline("conv_a", TimelinePage(emptyList(), null, projectionRetractions = mapOf(draft.id to hiddenRevision)), null)
+        val delayedRevision = oldSource()
+        val delayed = update.copy(eventId = "late-old", revision = delayedRevision, message = draft.copy(contentRevision = delayedRevision))
+        reopened.commitNativeEvents(listOf(delayed))
+        assertNull(reopened.projectEvent(delayed))
+        val afterLatePage = reopened.commitTimeline("conv_a", TimelinePage(listOf(delayed.message,latest), null), null)
+        assertEquals(mapOf(draft.id to hiddenRevision), afterLatePage.projectionRetractions)
+        assertEquals(listOf(live.id), afterLatePage.messages.map { it.id })
     }
 
     @Test fun explicitNewerMessageContentVersionUpdatesTheJournalAndRejectsAnOlderPage() = runBlocking {

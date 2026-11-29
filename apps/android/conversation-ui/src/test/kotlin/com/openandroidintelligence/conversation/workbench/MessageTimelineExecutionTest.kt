@@ -9,10 +9,12 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.MessageReasoning
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
@@ -105,6 +107,34 @@ class MessageTimelineExecutionTest {
         compose.onNodeWithText("正在思考", substring = true).assertIsDisplayed()
         compose.onNodeWithText("正在查询系统时间", substring = true).assertIsDisplayed()
         compose.onNodeWithText("已完成", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun `无共同步骤标识的纯思考卡交接到历史行后仍展开`() {
+        val live = assistant("", key = "remote-stream:a", timestamp = 2L, isStreaming = true).copy(
+            generationId = "turn",
+            reasoning = listOf(MessageReasoning("live-thought", "检查状态", 0, false)),
+            presentation = StreamPresentationMetadata(StreamPresentationOrigin.LIVE, 1),
+        )
+        val confirmed = live.copy(
+            key = "confirmed",
+            text = "检查完成。",
+            isStreaming = false,
+            reasoning = listOf(MessageReasoning("history-thought", "已核对状态", 0, true)),
+            presentation = StreamPresentationMetadata(StreamPresentationOrigin.SNAPSHOT, 2),
+        )
+        val request = user("检查一下")
+        var current by mutableStateOf(live)
+        compose.setContent { MaterialTheme { MessageTimeline(listOf(request, current)) } }
+
+        val process = compose.onNodeWithText("思考过程")
+        process.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已收起"))
+        process.performClick()
+        compose.runOnIdle { current = confirmed }
+
+        process.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已展开"))
+        compose.onNodeWithText("已思考", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("检查完成。").assertIsDisplayed()
     }
 
     @Test

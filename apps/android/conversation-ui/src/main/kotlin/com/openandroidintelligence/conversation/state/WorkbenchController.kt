@@ -47,6 +47,7 @@ import com.openandroidintelligence.conversation.model.toOutcome
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
 import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
+import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.conversation.ports.ConversationRepository
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.ConversationSummary
@@ -351,6 +352,46 @@ class WorkbenchController(
         return ContextInjectionFilter.projectMessage(withStatus)
     }
 
+    private fun retractMirroredProjection(messageId: String, revision: Long): Boolean {
+        val current = mirrored[messageId]
+        if (current?.bodyOrigin == MessageBodyOrigin.LOCAL_SUBMISSION) return false
+        if (current?.bodyOrigin != MessageBodyOrigin.UNVERIFIED && revision < (mirroredRevisions[messageId] ?: -1L)) return false
+        mirrored.remove(messageId)
+        mirroredRevisions[messageId] = revision
+        streamPresentations.remove(messageId)
+        return true
+    }
+
+    private fun snapshotProjectionRows(threadId: String, page: TimelinePage): List<TimelineMessage> {
+        page.projectionRetractions.forEach { (id, revision) ->
+            if (id !in page.deletedMessageIds && snapshotDeletedIdsByThread[threadId]?.contains(id) != true) {
+                retractMirroredProjection(id, revision)
+            }
+        }
+        return page.messages.filter { row ->
+            if (isRemoteBodyDeleted(threadId,row)) return@filter false
+            if (row.bodyOrigin == MessageBodyOrigin.UNVERIFIED && mirrored[row.id]?.let { it.bodyOrigin != MessageBodyOrigin.UNVERIFIED } == true) {
+                return@filter false
+            }
+            val revision = row.contentRevision?.takeUnless { row.bodyOrigin == MessageBodyOrigin.UNVERIFIED } ?: 0L
+            val hiddenRevision = maxOf(page.projectionRetractions[row.id] ?: -1L,
+                mirroredRevisions[row.id]?.takeUnless { row.id in mirrored } ?: -1L)
+            row.isDeleted || row.bodyOrigin == MessageBodyOrigin.LOCAL_SUBMISSION || revision > hiddenRevision
+        }
+    }
+
+    private fun isRemoteBodyDeleted(threadId: String, row: TimelineMessage): Boolean =
+        !row.isDeleted && row.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE &&
+            MediaMessageKey(scopeFactory(),threadId,row.id) in mediaDeletions
+
+    private fun replacesUnverifiedProjection(message: TimelineMessage): Boolean =
+        mirrored[message.id]?.bodyOrigin == MessageBodyOrigin.UNVERIFIED && message.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE
+
+    private fun restoreMirroredRevisions(messages: List<TimelineMessage>, revisions: Map<String, Long>) {
+        val unverifiedIds = messages.filter { it.bodyOrigin == MessageBodyOrigin.UNVERIFIED }.mapTo(hashSetOf()) { it.id }
+        mirroredRevisions.putAll(revisions.filterKeys { it !in unverifiedIds })
+    }
+
     private fun ingestMirroredMessage(
         threadId: String,
         rawMessage: TimelineMessage,
@@ -366,11 +407,13 @@ class WorkbenchController(
             }
             return null
         }
-        val targetRevision = revisionOverride ?: projected.contentRevision ?: 0L
+        val targetRevision = if (projected.bodyOrigin == MessageBodyOrigin.UNVERIFIED) 0L
+            else revisionOverride ?: projected.contentRevision ?: 0L
+        val previousRevision = if (replacesUnverifiedProjection(projected)) 0L else mirroredRevisions[projected.id] ?: 0L
         rememberPresentation(projected, targetRevision, presentationOrigin)
         recordMessageArrival(threadId, projected.id)
         mirrored[projected.id] = preserveOrderSequence(projected)
-        mirroredRevisions[projected.id] = maxOf(mirroredRevisions[projected.id] ?: 0L, targetRevision)
+        mirroredRevisions[projected.id] = maxOf(previousRevision, targetRevision)
         return projected
     }
 
@@ -1795,7 +1838,7 @@ class WorkbenchController(
                         .mapNotNull(::projectForMirror)
                         .associateBy { it.id }
                 )
-                mirroredRevisions.putAll(saved.revisions)
+                restoreMirroredRevisions(saved.messages,saved.revisions)
             }
             handledEventIds.addAll(saved.eventIds)
             userRenamedThreads.addAll(saved.renamedThreads)
@@ -2237,7 +2280,7 @@ class WorkbenchController(
                     .onEach { recordMessageArrival(threadId, it.id) }
                     .associateBy { it.id }
             )
-            mirroredRevisions.putAll(saved.revisions)
+            restoreMirroredRevisions(saved.messages,saved.revisions)
         }
         restored?.let { saved ->
             draftRevision = saved.draftRevision
@@ -2247,7 +2290,7 @@ class WorkbenchController(
                     .onEach { recordMessageArrival(threadId, it.id) }
                     .associateBy { it.id }
             )
-            mirroredRevisions.putAll(saved.revisions)
+            restoreMirroredRevisions(saved.messages,saved.revisions)
         }
         timelineJob?.cancel()
         disarmReplyWatchdog()
@@ -2316,8 +2359,9 @@ class WorkbenchController(
             result.fold(
                 onSuccess = { page ->
                     if (!isActive || activeThreadId != threadId) return@launch
-                    scheduleHistoricalMedia(threadId,page.messages)
-                    page.messages.sortedWith(timelineMessageOrderComparator).forEach { rawMessage ->
+                    val rows = snapshotProjectionRows(threadId,page)
+                    scheduleHistoricalMedia(threadId,rows)
+                    rows.sortedWith(timelineMessageOrderComparator).forEach { rawMessage ->
                         if (rawMessage.isDeleted || snapshotDeletedIdsByThread[threadId]?.contains(rawMessage.id) == true) return@forEach
                         val message = projectForMirror(rawMessage) ?: run {
                             mirrored.remove(rawMessage.id)
@@ -2325,7 +2369,8 @@ class WorkbenchController(
                             return@forEach
                         }
                         val currentRevision = mirroredRevisions[message.id] ?: 0L
-                        if (!mirrored.containsKey(message.id) || (message.contentRevision?.let { it > currentRevision } == true) || (message.state == "CONFIRMED" && currentRevision == 0L)) {
+                        if (!mirrored.containsKey(message.id) || replacesUnverifiedProjection(message) ||
+                            (message.contentRevision?.let { it > currentRevision } == true) || (message.state == "CONFIRMED" && currentRevision == 0L)) {
                             if (ContextInjectionFilter.classifySender(message.sender) == ContextInjectionFilter.SenderRole.ASSISTANT && message.state == "CONFIRMED") {
                                 pruneConfirmedAssistantDuplicates(message)
                             }
@@ -5034,6 +5079,8 @@ class WorkbenchController(
         // 未携带线程身份的正文或删除事件不能借用当前屏幕的线程身份。
         if ((event is VerifiedConversationEvent.TimelineUpsert && event.message.conversationId == null) ||
             (event is VerifiedConversationEvent.TimelineTombstoned && event.conversationId == null)) return
+        if (event is VerifiedConversationEvent.TimelineUpsert && eventThreadId != null &&
+            isRemoteBodyDeleted(eventThreadId,event.message)) return
         // 在事件推进 source/client 关联之前核对，不能用本帧自己改写的身份为本帧背书。
         val settlesCurrentTurn = when (event) {
             is VerifiedConversationEvent.MessageStatus -> terminalBelongsToCurrentTurn(
@@ -5171,7 +5218,7 @@ class WorkbenchController(
                     return
                 }
                 val previousRevision = mirroredRevisions[rawMessage.id]
-                if (previousRevision != null &&
+                if (previousRevision != null && !replacesUnverifiedProjection(rawMessage) &&
                     (event.revision < previousRevision || (event.revision == previousRevision && rawMessage.id !in mirrored))) return
                 val message = projectForMirror(rawMessage)
                 if (message == null) {
@@ -5296,14 +5343,19 @@ class WorkbenchController(
                 val eventConvId = event.conversationId?.value
                 val previousRevision = mirroredRevisions[event.messageId] ?: 0L
                 val removeCurrentProjection = event.revision >= previousRevision
-                val refreshDeletedLocalRow = !event.projectionOnly && event.messageId !in mirrored
-                if (eventConvId == currentActiveId && (removeCurrentProjection || refreshDeletedLocalRow)) {
-                    mirrored.remove(event.messageId)
-                    mirroredRevisions[event.messageId] = maxOf(previousRevision, event.revision)
-                    if (!event.projectionOnly) {
+                val changed = when {
+                    eventConvId != currentActiveId -> false
+                    event.projectionOnly -> retractMirroredProjection(event.messageId,event.revision)
+                    removeCurrentProjection || event.messageId !in mirrored -> {
+                        mirrored.remove(event.messageId)
+                        mirroredRevisions[event.messageId] = maxOf(previousRevision, event.revision)
                         messageStatusRevisions.remove(event.messageId)
                         messageStatusesById.remove(event.messageId)
+                        true
                     }
+                    else -> false
+                }
+                if (changed) {
                     update { state ->
                         state.copy(timeline = Loadable.Ready(renderTimeline(state.pendingBatch)))
                     }
@@ -5442,7 +5494,6 @@ class WorkbenchController(
                 if (!isActive || activeThreadId != threadId) return@launch
                 val deletedIds=page.deletedMessageIds + page.messages.filter { it.isDeleted }.map { it.id }
                 deletedIds.forEach { cancelMessageMedia(threadId,it) }
-                scheduleHistoricalMedia(threadId,page.messages)
                 snapshotDeletedIdsByThread.getOrPut(threadId) { linkedSetOf() }.addAll(deletedIds)
                 sendAtomsMutex.withLock {
                     val latestAtoms=loadSendAtomsOnIo(threadId)
@@ -5457,14 +5508,17 @@ class WorkbenchController(
                     if (!closed) sendAtomsByThread[threadId]=latest.associateByTo(linkedMapOf()) { it.clientMessageId.value }
                     latest.forEach(activeWork::atomChanged)
                 }
+                if (!isActive || activeThreadId != threadId || threadEpoch != remoteEpoch) return@launch
                 reconcileDeletedRecoveryUnits(threadId)
                 deletedIds.forEach { id -> mirrored.remove(id); mirroredRevisions.remove(id); messageStatusesById.remove(id) }
+                val rows = snapshotProjectionRows(threadId,page)
+                scheduleHistoricalMedia(threadId,rows)
                 historicalAttachments.snapshot().forEach { (key,value) ->
                     if (key.scope == scopeFactory() && key.threadId == threadId && (value.messageId in deletedIds ||
                         value.clientMessageId?.value?.let { atomsFor(threadId)[it]?.isDeleted } == true)) historicalAttachments.remove(key)
                 }
                 var receivedConfirmedAssistantForCurrentTurn = false
-                page.messages.sortedWith(timelineMessageOrderComparator).forEach { rawMessage ->
+                rows.sortedWith(timelineMessageOrderComparator).forEach { rawMessage ->
                     if (rawMessage.isDeleted || snapshotDeletedIdsByThread[threadId]?.contains(rawMessage.id) == true) return@forEach
                     val message = projectForMirror(rawMessage) ?: run {
                         mirrored.remove(rawMessage.id)
@@ -5478,7 +5532,8 @@ class WorkbenchController(
                         message.clientMessageId?.value?.let { activeWork.settledClient(threadId, it) }
                     }
                     val currentRevision = mirroredRevisions[message.id] ?: 0L
-                    if (!mirrored.containsKey(message.id) || (message.contentRevision?.let { it > currentRevision } == true) || (message.state == "CONFIRMED" && currentRevision == 0L)) {
+                    if (!mirrored.containsKey(message.id) || replacesUnverifiedProjection(message) ||
+                        (message.contentRevision?.let { it > currentRevision } == true) || (message.state == "CONFIRMED" && currentRevision == 0L)) {
                         if (isAssistantRole && message.state == "CONFIRMED") {
                             val matched = pruneConfirmedAssistantDuplicates(message)
                             if (matched) {
@@ -5555,14 +5610,15 @@ class WorkbenchController(
             val deleted = page.deletedMessageIds + page.messages.filter { it.isDeleted }.map { it.id }
             snapshotDeletedIdsByThread.getOrPut(threadId) { linkedSetOf() }.addAll(deleted)
             deleted.forEach { mirrored.remove(it); mirroredRevisions.remove(it) }
-            page.messages.filterNot { it.isDeleted || it.id in deleted }.forEach { rawMessage ->
+            val rows = snapshotProjectionRows(threadId,page)
+            rows.filterNot { it.isDeleted || snapshotDeletedIdsByThread[threadId]?.contains(it.id) == true }.forEach { rawMessage ->
                 val message = projectForMirror(rawMessage) ?: return@forEach
                 val revision = message.contentRevision ?: 0L
-                if (message.id !in mirrored || revision > (mirroredRevisions[message.id] ?: 0L)) {
+                if (message.id !in mirrored || replacesUnverifiedProjection(message) || revision > (mirroredRevisions[message.id] ?: 0L)) {
                     ingestMirroredMessage(threadId, message, revisionOverride = revision, presentationOrigin = StreamPresentationOrigin.SNAPSHOT)
                 }
             }
-            scheduleHistoricalMedia(threadId,page.messages)
+            scheduleHistoricalMedia(threadId,rows)
         }
         val rows = renderTimeline()
         update { state ->

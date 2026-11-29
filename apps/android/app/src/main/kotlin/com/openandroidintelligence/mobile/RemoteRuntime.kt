@@ -2098,6 +2098,7 @@ class RemoteRuntime(
             Json.canonical(Json.of(listOf(account.epoch, peer.localFingerprint, peer.peerFingerprint, peer.role.name))),
             isAuthorized,
         )
+        val allocateProjectionRevision = mirror.openRemoteProjectionSource()
         val createRepo: (AtomicReference<String?>) -> RemoteConversationRepository = { ref ->
             RemoteConversationRepository(
                 carrier,
@@ -2115,6 +2116,7 @@ class RemoteRuntime(
                 prepareTimelineSnapshot = { key, conversationId ->
                     prepareTimelineSnapshotReconciliation(local, key, conversationId)
                 },
+                allocateProjectionRevision = allocateProjectionRevision,
             )
         }
         return OnlineWorkspaceBinding(

@@ -30,6 +30,8 @@ data class TimelinePage(
     val deletedMessageIds: Set<String> = emptySet(),
     /** Local fence for a verified idle-generation receipt; distinct from the Gateway history revision. */
     val idleGenerationRevision: Long? = null,
+    /** 已确认不应展示的行，保留原档和附件。 */
+    val projectionRetractions: Map<String, Long> = emptyMap(),
 )
 
 /** 正文来源由 Android 的构造入口或加密镜像确定，与消息身份和修订号独立。 */
@@ -608,6 +610,7 @@ suspend fun ConversationRepository.completeTimeline(conversationId: String): Tim
     repeat(3) { attempt ->
         val messages = linkedMapOf<String, TimelineMessage>()
         val deletedMessageIds = linkedSetOf<String>()
+        val projectionRetractions = linkedMapOf<String, Long>()
         val cursors = mutableSetOf<String>()
         var cursor: String? = null
         var revision: Long? = null
@@ -620,6 +623,9 @@ suspend fun ConversationRepository.completeTimeline(conversationId: String): Tim
                 idleGenerationRevision = page.idleGenerationRevision
                 page.messages.forEach { messages[it.id] = it }
                 deletedMessageIds.addAll(page.deletedMessageIds)
+                page.projectionRetractions.forEach { (id, hiddenRevision) ->
+                    projectionRetractions[id] = maxOf(projectionRetractions[id] ?: -1L, hiddenRevision)
+                }
                 page.messages.filter { it.isDeleted }.forEach { deletedMessageIds.add(it.id) }
                 cursor = page.nextCursor
                 check(cursor == null || cursors.add(cursor)) { "TIMELINE_CURSOR_CYCLE" }
@@ -631,7 +637,10 @@ suspend fun ConversationRepository.completeTimeline(conversationId: String): Tim
                 if (idleReceiptIsCurrent && message.sender == "assistant" && message.state == "STREAMING")
                     message.copy(state = "CONFIRMED") else message
             }
-            return TimelinePage(completeMessages, null, revision, deletedMessageIds, idleGenerationRevision)
+            return TimelinePage(completeMessages, null, revision, deletedMessageIds, idleGenerationRevision,
+                projectionRetractions.filter { (id, hiddenRevision) ->
+                    id !in deletedMessageIds && (messages[id]?.contentRevision ?: -1L) <= hiddenRevision
+                })
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (cause: Exception) {

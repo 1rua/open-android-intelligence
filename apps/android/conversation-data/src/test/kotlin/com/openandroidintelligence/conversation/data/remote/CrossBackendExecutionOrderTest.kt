@@ -1733,7 +1733,7 @@ class CrossBackendExecutionOrderTest {
         val records = listOf(
             durable(4, "turn/start", obj("turn" to 2)),
             durable(5, "user/message", obj("turn" to 2, "message" to obj("id" to "current-user", "content" to listOf(obj("type" to "text", "source" to obj("kind" to "user"), "text" to "排查问题"))))),
-            durable(6, "assistant/message", obj("turn" to 2, "message" to obj("id" to "current-process", "content" to listOf(obj("type" to "text", "text" to "正在检查"))))),
+            durable(6, "assistant/message", obj("turn" to 2, "message" to obj("id" to "current-process", "content" to listOf(obj("type" to "text", "source" to obj("kind" to "model"), "text" to "正在检查"))))),
             durable(7, "tool/call", obj("turn" to 2, "callId" to "current-call", "name" to "commandExecution")),
         )
         // 最新页可能截在轮中，首条记录并不是 turn/start。
@@ -1962,6 +1962,21 @@ class CrossBackendExecutionOrderTest {
         ).filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
         assertEquals(NativeExecutionStatus.COMPLETED, regCompleted.status)
         assertEquals("第一行\n第二行", regCompleted.output)
+    }
+
+    @Test
+    fun `分页返回历史隐藏事实但不将其当成删除或正文`() = runTest {
+        val visible = durable(1, "assistant/message", obj("id" to "reply", "text" to "暂存回答"))
+        val hidden = durable(2, "assistant/message", obj("id" to "reply", "isMeta" to true, "text" to "宿主内部正文"))
+        val repo = historyRepository("harness", listOf(visible, hidden))
+        try {
+            val page = repo.timeline(local, PageRequest())
+            assertEquals(setOf("reply"), page.projectionRetractions.keys)
+            assertTrue(page.messages.isEmpty())
+            assertTrue(page.deletedMessageIds.isEmpty())
+        } finally {
+            repo.close()
+        }
     }
 
     private fun kotlinx.coroutines.test.TestScope.historyRepository(
