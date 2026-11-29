@@ -509,7 +509,7 @@ class RemoteRuntime(
                 attachments = hotAttach,
                 local = local,
                 active = activeRef,
-                restore = true,
+                primarySurface = true,
                 initialOnline = false,
                 canReadConversations = { hotRepo.isOnline },
             )
@@ -2347,7 +2347,7 @@ class RemoteRuntime(
                 attachments = hotAttach,
                 local = local,
                 active = active,
-                restore = true,
+                primarySurface = true,
                 initialOnline = true,
                 canReadConversations = { hotRepo.isOnline },
                 capabilitiesOverride = carrier.capabilities,
@@ -2453,7 +2453,7 @@ class RemoteRuntime(
         attachments: AttachmentDraftCoordinator?,
         local: ConversationScope,
         active: AtomicReference<String?>,
-        restore: Boolean = true,
+        primarySurface: Boolean,
         initialOnline: Boolean = true,
         canReadConversations: () -> Boolean = { true },
         capabilitiesOverride: Set<SessionCapability>? = null,
@@ -2465,6 +2465,10 @@ class RemoteRuntime(
             override val generationState = MutableStateFlow(GenerationState.IDLE)
         }
         val history = object : ConversationRepository by repo, GenerationTracker by tracker, EventCommitBarrier, MessageOutcomeQuery {
+            override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage =
+                if (primarySurface) repo.timeline(conversationId, page)
+                else mirror.readRemoteTimeline(repo, conversationId, page, media)
+
             override suspend fun awaitPendingEventCommits() {
                 (repo as? EventCommitBarrier)?.awaitPendingEventCommits()
             }
@@ -2480,7 +2484,7 @@ class RemoteRuntime(
             catalogRepository = catalogRepo,
             scopeFactory = { local },
             attachmentCoordinator = attachments,
-            restoreLastThread = restore,
+            restoreLastThread = primarySurface,
             supportsApprovalCards = SessionCapability.APPROVAL in supported,
             onActiveThreadChanged = { id ->
                 active.set(id)
@@ -2493,11 +2497,11 @@ class RemoteRuntime(
                         updateLayerStates(agentTransform = { it.copy(errorCode = null) })
                     }
                     repository?.activeConversationChanged()
-                    if (restore) refreshModels(id)
+                    if (primarySurface) refreshModels(id)
                 }
             },
             streamHealthSource = repo as? StreamHealthSource,
-            persistence = mirror.takeIf { restore },
+            persistence = mirror.takeIf { primarySurface },
             sendAtomPersistence = mirror,
             media = media,
             downloads = AndroidAttachmentDownloads(context, media, local, localDocumentKeyProvider),
@@ -3082,7 +3086,7 @@ class RemoteRuntime(
             wrapper,
             local,
             active,
-            restore = false,
+            primarySurface = false,
             initialOnline = true,
             capabilitiesOverride = repo.carrier.capabilities,
         ).also { controller ->

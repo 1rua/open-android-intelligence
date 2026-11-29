@@ -628,6 +628,22 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         return retraction >= (previous?.bodyVisibilityRevision ?: 0L)
     }
 
+    internal suspend fun readRemoteTimeline(
+        repository: ConversationRepository,
+        conversationId: String,
+        page: PageRequest,
+        media: HistoricalMediaPort?,
+    ): TimelinePage = try {
+        if (page.cursor == null) {
+            commitTimeline(conversationId, repository.completeTimeline(conversationId), media)
+        } else {
+            projectHistoricalPage(conversationId, repository.timeline(conversationId, page))
+        }
+    } catch (e: java.io.IOException) {
+        if (page.cursor != null) throw e
+        loadTimeline(conversationId) ?: throw e
+    }
+
     internal suspend fun projectHistoricalPage(id: String, page: TimelinePage): TimelinePage = withContext(ioDispatcher) {
         if (page.messages.none(::incompleteAssistantBody)) return@withContext page.copy(messages = ContextInjectionFilter.projectTimeline(page.messages))
         synchronized(this@EncryptedConversationMirror) {
@@ -1400,15 +1416,8 @@ class MirroredConversationRepository(private val delegate: ConversationRepositor
         if (!managementCommittedByDelegate) mirror.deleteConversationDurably(conversationId)
         if (media != null) mirror.applyPendingMediaTransitions(media)
     }
-    override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage = try {
-        if (page.cursor == null) {
-            val baseline=delegate.completeTimeline(conversationId)
-            mirror.commitTimeline(conversationId,baseline,media)
-        }
-        else mirror.projectHistoricalPage(conversationId,delegate.timeline(conversationId,page))
-    } catch (c: CancellationException) { throw c } catch (e: java.io.IOException) {
-        if (page.cursor == null) mirror.loadTimeline(conversationId) ?: throw e else throw e
-    }
+    override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage =
+        mirror.readRemoteTimeline(delegate, conversationId, page, media)
     override fun observeEvents(scope: ConversationScope) = flow {
         if (media != null) mirror.applyPendingMediaTransitions(media)
         delegate.observeEvents(scope).collect { event ->

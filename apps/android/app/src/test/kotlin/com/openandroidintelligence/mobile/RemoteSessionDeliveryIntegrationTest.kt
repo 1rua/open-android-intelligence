@@ -89,6 +89,30 @@ class RemoteSessionDeliveryIntegrationTest {
         return controller
     }
     private fun rows(controller: WorkbenchController) = (controller.state.value.timeline as? Loadable.Ready)?.value.orEmpty()
+
+    @Test fun `打开助手历史时从镜像恢复远端历史缺少来源的已验证回答`() = runBlocking {
+        val main = ready()
+        connection.rpc.frame("item/completed", obj("turnId" to "archived-turn", "item" to obj(
+            "id" to "archived-reply", "type" to "agentMessage", "text" to "此前确认的完整回答",
+        )))
+        awaitReply(main, "此前确认的完整回答")
+        connection.rpc.historyRecords = listOf(obj("type" to "event", "event" to obj(
+            "seq" to 1, "type" to "assistant/message", "time" to 1L, "data" to obj(
+                "turnId" to "archived-turn", "message" to obj("id" to "archived-reply", "role" to "assistant",
+                    "source" to obj("kind" to "model"),
+                    "content" to listOf(obj("type" to "text", "text" to "缺少来源的远端文字")),
+                ),
+            ),
+        )))
+        val assistant = requireNotNull(runtime.createAssistantSessionController("archived-assistant"))
+        assistant.openThread(local)
+        withTimeout(5_000) {
+            assistant.state.first { it.activeThreadId == local && (it.timeline is Loadable.Ready || it.timeline is Loadable.Empty) }
+        }
+        assertEquals("此前确认的完整回答", rows(assistant).singleOrNull { it.key == "archived-reply" }?.text)
+        runtime.releaseAssistantSession("archived-assistant")
+    }
+
     private fun assertSettledUserBeforeReply(controller: WorkbenchController, userId: String, replyId: String) {
         val currentRows = rows(controller)
         val user = currentRows.single { it.key == userId && it.isUser }

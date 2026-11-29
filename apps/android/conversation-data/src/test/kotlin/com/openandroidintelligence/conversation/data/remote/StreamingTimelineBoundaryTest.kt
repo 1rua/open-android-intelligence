@@ -1,5 +1,7 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.model.AttachmentDraftId
+import com.openandroidintelligence.conversation.model.ExecutionTimelineStep
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
@@ -69,6 +71,51 @@ class StreamingTimelineBoundaryTest {
         val confirmed = target.accept(result).filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message.executionSteps.single()
         assertEquals("call-1", confirmed.stepId)
         assertEquals(NativeExecutionStatus.COMPLETED, confirmed.status)
+    }
+
+    @Test
+    fun `先到的匿名工具有身份后在原位置显示并且此前不计数`() {
+        val target = projection()
+        fun stream(frame: JsonValue) = obj("type" to "assistant-stream", "frame" to frame)
+        fun chunk(seq: Int, index: Int, vararg fields: Pair<String, Any?>) = stream(obj(
+            "type" to "chunk", "index" to seq, "attemptId" to "a", "turn" to 1,
+            "chunk" to obj("type" to "tool-call-delta", "index" to index, *fields),
+        ))
+        target.accept(stream(obj("type" to "start", "attemptId" to "a", "turn" to 1, "nextIndex" to 0)))
+        val anonymous = target.accept(chunk(0, 0, "argumentsDelta" to "{"))
+        assertTrue(anonymous.none { it is VerifiedConversationEvent.TimelineUpsert })
+        val second = target.accept(chunk(1, 1, "callId" to "second", "name" to "read_file"))
+            .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message
+        assertEquals(listOf("second"), second.executionSteps.map { it.stepId })
+        val resolved = target.accept(chunk(2, 0, "callId" to "first", "name" to "list_files", "argumentsDelta" to "}"))
+            .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message
+        val steps = resolved.timelineSteps.filterIsInstance<ExecutionTimelineStep.ToolCallStep>().map { it.step }
+        assertEquals(listOf("first", "second"), steps.map { it.stepId })
+        assertEquals("{}", steps.first().arguments)
+        assertTrue(steps.first().orderSequence!! < steps.last().orderSequence!!)
+        assertEquals(second.executionSteps.single().orderSequence, steps.last().orderSequence)
+    }
+
+    @Test
+    fun `无块号的同一调用先入场时后续按块号认领最早位置和参数`() {
+        val target = projection()
+        fun stream(frame: JsonValue) = obj("type" to "assistant-stream", "frame" to frame)
+        fun chunk(seq: Int, vararg fields: Pair<String, Any?>) = stream(obj(
+            "type" to "chunk", "index" to seq, "attemptId" to "a", "turn" to 1,
+            "chunk" to obj("type" to "tool-call-delta", *fields),
+        ))
+        target.accept(stream(obj("type" to "start", "attemptId" to "a", "turn" to 1, "nextIndex" to 0)))
+        target.accept(chunk(0, "index" to 0, "argumentsDelta" to "{"))
+        target.accept(chunk(1, "index" to 1, "callId" to "second", "name" to "read_file"))
+        val beforeAlias = target.accept(chunk(2, "callId" to "first", "name" to "list_files", "argumentsDelta" to "\"count\":"))
+            .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message
+        assertEquals(setOf("first", "second"), beforeAlias.executionSteps.map { it.stepId }.toSet())
+        val resolved = target.accept(chunk(3, "index" to 0, "callId" to "first", "argumentsDelta" to "1}"))
+            .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message
+        val steps = resolved.timelineSteps.filterIsInstance<ExecutionTimelineStep.ToolCallStep>().map { it.step }
+        assertEquals(listOf("first", "second"), steps.map { it.stepId })
+        assertEquals("{\"count\":1}", steps.first().arguments)
+        assertTrue(steps.first().orderSequence!! < steps.last().orderSequence!!)
     }
 
     @Test
@@ -232,6 +279,39 @@ class StreamingTimelineBoundaryTest {
     }
 
     @Test
+    fun `Codex重连首帧声明隐藏时撤下未载入的原生消息`() {
+        val target = RemoteTimelineProjection("s", nativeSessionId = "s", backend = "codex")
+        val events = target.accept(obj("method" to "item/completed", "params" to obj(
+            "threadId" to "s", "turnId" to "t", "item" to obj(
+                "id" to "archived-answer", "type" to "agentMessage", "visibility" to "model_only",
+                "text" to "宿主上下文",
+            ),
+        )))
+        val hidden = events.single() as VerifiedConversationEvent.TimelineTombstoned
+        assertEquals("archived-answer", hidden.messageId)
+        assertEquals("s", hidden.conversationId?.value)
+        assertTrue(hidden.projectionOnly)
+        assertTrue(target.rows.isEmpty())
+    }
+
+    @Test
+    fun `Codex历史图片进入媒体校验且相邻来源不明正文仍不可见`() {
+        val attachment = MessagePart.Attachment(AttachmentDraftId("image-1"), "图.png", "image/png")
+        val image = obj("type" to "image", "attachment" to obj("attachmentId" to "image-1", "mediaType" to "image/png"))
+        val hidden = obj("type" to "image", "visibility" to "model_only", "attachment" to obj("attachmentId" to "internal"))
+        val checkedMedia = mutableListOf<JsonValue>()
+        val target = RemoteTimelineProjection("s", nativeSessionId = "s", backend = "codex",
+            mediaReference = { _, block, _ -> checkedMedia += block; attachment })
+        val history = durable(1, "user/message", obj(
+            "id" to "remote-user", "role" to "user", "source" to obj("kind" to "user"),
+            "content" to listOf(part("缺少块来源的文字"), image, hidden),
+        ))
+        val row = target.accept(history, history = true).filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message
+        assertEquals(listOf(image), checkedMedia)
+        assertEquals(listOf(attachment), row.parts)
+    }
+
+    @Test
     fun `Codex刷新时可信附件不覆盖已验证的同条回答`() {
         val target = RemoteTimelineProjection("s", nativeSessionId = "s", backend = "codex")
         val verified = target.accept(obj("method" to "item/agentMessage/delta", "params" to obj(
@@ -249,6 +329,47 @@ class StreamingTimelineBoundaryTest {
         assertEquals(1, row.parts.filterIsInstance<MessagePart.Attachment>().size)
         assertEquals("有来源的思考", row.reasoning.single().text)
         assertEquals(verified.contentRevision, row.verifiedBodyRevision)
+    }
+
+    @Test
+    fun `历史仅验证部分正文时沿用同条回答的完整已验证正文`() {
+        val target = RemoteTimelineProjection("s", nativeSessionId = "s", backend = "codex")
+        val verified = target.accept(obj("method" to "item/agentMessage/delta", "params" to obj(
+            "threadId" to "s", "turnId" to "t", "itemId" to "answer", "delta" to "第一段\n第二段",
+        ))).filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message
+        val history = durable(1, "assistant/message", obj("turnId" to "t", "message" to obj(
+            "id" to "answer", "source" to obj("kind" to "model"), "content" to listOf(
+                obj("type" to "text", "source" to obj("kind" to "model"), "text" to "第一段"),
+                part("缺少来源的后半段"),
+                obj("type" to "image", "id" to "image-1", "name" to "图.png"),
+            ),
+        )))
+        val row = target.accept(history, history = true, historyRead = 1L)
+            .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message
+        assertEquals(verified.parts, row.parts.filterIsInstance<MessagePart.Text>())
+        assertEquals(verified.bodyVisibilityRevision, row.bodyVisibilityRevision)
+        assertEquals(1, row.parts.filterIsInstance<MessagePart.Attachment>().size)
+    }
+
+    @Test
+    fun `部分正文明确隐藏时不回填含隐藏内容的旧回答`() {
+        val target = RemoteTimelineProjection("s", nativeSessionId = "s", backend = "codex")
+        target.accept(obj("method" to "item/agentMessage/delta", "params" to obj(
+            "threadId" to "s", "turnId" to "t", "itemId" to "answer", "delta" to "可见段落\n稍后被隐藏的段落",
+        )))
+        val hidden = obj("type" to "text", "visibility" to "model_only", "text" to "稍后被隐藏的段落")
+        val visible = obj("type" to "text", "source" to obj("kind" to "model"), "text" to "可见段落")
+        fun snapshot(seq: Int, id: String, vararg content: JsonValue) = durable(seq, "assistant/message", obj(
+            "turnId" to "t", "message" to obj("id" to id, "source" to obj("kind" to "model"), "content" to content.toList()),
+        ))
+        val visibleEvents = target.accept(snapshot(1, "answer", visible, hidden, part("来源不明的段落")), history = true, historyRead = 1L)
+        val row = visibleEvents.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message
+        assertEquals(listOf(MessagePart.Text("可见段落")), row.parts)
+        assertTrue(!row.hasUnverifiedBody)
+        val hiddenEvents = target.accept(snapshot(2, "未载入的存档", hidden, part("来源不明的段落")), history = true, historyRead = 2L)
+        val retraction = hiddenEvents.filterIsInstance<VerifiedConversationEvent.TimelineTombstoned>().single()
+        assertTrue(retraction.projectionOnly)
+        assertEquals("未载入的存档", retraction.messageId)
     }
 
     @Test

@@ -67,19 +67,22 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         class Tool(var step: NativeExecutionStep, var complete: Boolean = false) : ContentBlock() {
             override val kind: String = "tool_call"
         }
+        class PendingTool(val orderSequence: Long) : ContentBlock() {
+            override val kind: String = "tool_call"
+            var name: String? = null
+            val arguments = StringBuilder()
+        }
     }
     private class AssistantContent {
         private val blocks = linkedMapOf<String, ContentBlock>()
         private val toolIdsByIndex = mutableMapOf<String, String>()
-        private val pendingToolDeltas = mutableMapOf<String, StringBuilder>()
-        private val pendingToolNames = mutableMapOf<String, String>()
         private val hiddenBlocks = mutableSetOf<String>()
         private val foreignBodyBlocks = mutableSetOf<String>()
         fun hide(key: String): Boolean {
             hiddenBlocks += key
-            pendingToolDeltas.remove(key)
-            pendingToolNames.remove(key)
-            return blocks.remove(key) != null
+            val removed = blocks.remove(key)
+            val reservedTool = blocks.remove(reservedToolKey(key))
+            return removed != null || reservedTool is ContentBlock.Tool
         }
         fun isHidden(key: String): Boolean = key in hiddenBlocks
 
@@ -100,6 +103,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             is ContentBlock.Text -> normalizedKind == "text"
             is ContentBlock.Reasoning -> normalizedKind == "reasoning"
             is ContentBlock.Tool -> normalizedKind in TOOL_USE_BLOCK_TYPES
+            is ContentBlock.PendingTool -> false
         }
         private fun findToolBlock(key: String, callId: String?): ContentBlock.Tool? {
             val normalizedId = ToolCallPairing.normalizeCallId(callId)
@@ -127,6 +131,11 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             if (candidate !in blocks) return candidate
             return "$prefix:$preferredKey:${blocks.size}"
         }
+        private fun reservedToolKey(key: String): String = "pending-tool:$key"
+
+        private fun pendingTool(key: String): ContentBlock.PendingTool? =
+            blocks[reservedToolKey(key)] as? ContentBlock.PendingTool
+
         fun firstReasoningKey(): String? =
             blocks.entries.firstOrNull { it.value is ContentBlock.Reasoning }?.key
         fun finishTrailingReasoning() {
@@ -175,6 +184,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 is ContentBlock.Text -> block.text.append(text)
                 is ContentBlock.Reasoning -> block.text.append(text)
                 is ContentBlock.Tool -> block.step = block.step.copy(arguments = block.step.arguments + text)
+                is ContentBlock.PendingTool -> Unit
             }
         }
         fun append(kind: String, text: String) {
@@ -191,6 +201,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         fun upsertTool(step: NativeExecutionStep, key: String = "tool:${step.stepId}"): NativeExecutionStep {
             val existing = findToolBlock(key, step.stepId)
             if (existing != null) {
+                claimEarlierToolSlot(key, existing)
                 val merged = mergeExecutionStep(existing.step, step)
                 existing.step = merged
                 if (merged.status == NativeExecutionStatus.COMPLETED || merged.status == NativeExecutionStatus.FAILED) {
@@ -198,13 +209,19 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 }
                 return merged
             }
-            finishTrailingReasoning()
-            val insertKey = allocateInsertKey(key, "tool:${step.stepId}")
+            val pending = pendingTool(key)
+            val insertKey = if (pending != null) {
+                reservedToolKey(key)
+            } else {
+                finishTrailingReasoning()
+                allocateInsertKey(key, "tool:${step.stepId}")
+            }
+            val positioned = if (pending != null) step.copy(orderSequence = pending.orderSequence) else step
             blocks[insertKey] = ContentBlock.Tool(
-                step = step,
-                complete = step.status == NativeExecutionStatus.COMPLETED || step.status == NativeExecutionStatus.FAILED,
+                step = positioned,
+                complete = positioned.status == NativeExecutionStatus.COMPLETED || positioned.status == NativeExecutionStatus.FAILED,
             )
-            return step
+            return positioned
         }
 
         fun rememberToolIndex(key: String, callId: String) {
@@ -213,23 +230,32 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
 
         fun callIdForIndex(key: String): String? = toolIdsByIndex[key]
 
-        fun updateToolDelta(
-            key: String,
-            callId: String?,
-            name: String?,
-            delta: String,
-            noIndex: Boolean,
-        ): Pair<String?, String> {
-            if (callId == null) {
-                if (!noIndex) {
-                    if (delta.isNotEmpty()) pendingToolDeltas.getOrPut(key, ::StringBuilder).append(delta)
-                    name?.takeIf(String::isNotBlank)?.let { pendingToolNames[key] = it }
-                }
-                return name to delta
+        fun bufferToolDelta(key: String, name: String?, delta: String, allocateOrderSeq: () -> Long) {
+            // 先记录到达位置。确认调用 ID 后原地补齐，此前不生成任何执行步骤。
+            val pending = pendingTool(key) ?: ContentBlock.PendingTool(allocateOrderSeq()).also {
+                finishTrailingReasoning()
+                blocks[reservedToolKey(key)] = it
             }
-            val pendingName = pendingToolNames.remove(key)
-            val pendingDelta = pendingToolDeltas.remove(key)
-            return (name?.takeIf(String::isNotBlank) ?: pendingName) to (pendingDelta?.append(delta)?.toString() ?: delta)
+            pending.arguments.append(delta)
+            name?.takeIf(String::isNotBlank)?.let { pending.name = it }
+        }
+
+        fun pendingToolPayload(key: String): Pair<String?, String> =
+            pendingTool(key)?.let { it.name to it.arguments.toString() } ?: (null to "")
+
+        private fun claimEarlierToolSlot(key: String, existing: ContentBlock.Tool): Boolean {
+            val pending = pendingTool(key) ?: return false
+            val reservedKey = reservedToolKey(key)
+            val currentOrder = existing.step.orderSequence
+            if (currentOrder != null && currentOrder <= pending.orderSequence) {
+                blocks.remove(reservedKey)
+                return false
+            }
+            val currentKey = blocks.entries.first { it.value === existing }.key
+            blocks.remove(currentKey)
+            existing.step = existing.step.copy(orderSequence = pending.orderSequence)
+            blocks[reservedKey] = existing
+            return true
         }
 
         fun appendToolDelta(
@@ -242,47 +268,48 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             allocateOrderSeq: () -> Long,
             sourceMessageId: String?,
         ): NativeExecutionStep {
+            val pending = pendingTool(key)
+            val resolvedName = name?.takeIf(String::isNotBlank) ?: pending?.name
+            val bufferedArguments = pending?.arguments?.toString().orEmpty()
             val existing = blocks.values.filterIsInstance<ContentBlock.Tool>().firstOrNull { it.step.stepId == callId }
             if (existing != null) {
+                val bufferArrivedFirst = claimEarlierToolSlot(key, existing)
                 if (ToolCallPairing.isTerminalStatus(existing.step.status) && existing.step.toolName.isNotBlank()) return existing.step
-                val mergedArguments = if (existing.step.arguments == "{}" && argumentsDelta.isNotEmpty()) {
-                    argumentsDelta
-                } else {
-                    existing.step.arguments + argumentsDelta
-                }
+                val existingArguments = existing.step.arguments.takeUnless {
+                    it == "{}" && (bufferedArguments.isNotEmpty() || argumentsDelta.isNotEmpty())
+                }.orEmpty()
+                val mergedArguments = if (bufferArrivedFirst) bufferedArguments + existingArguments else existingArguments + bufferedArguments
                 val updated = existing.step.copy(
-                    toolName = ToolCallPairing.chooseToolName(existing.step.toolName, name).asToolDisplayName(),
-                    arguments = mergedArguments,
+                    toolName = ToolCallPairing.chooseToolName(existing.step.toolName, resolvedName).asToolDisplayName(),
+                    arguments = mergedArguments + argumentsDelta,
                     revision = maxOf(existing.step.revision, revision),
                 )
                 existing.step = updated
                 return updated
             }
-            finishTrailingReasoning()
             val created = NativeExecutionStep(
                 stepId = callId,
                 eventId = callId,
-                toolName = name.orEmpty().asToolDisplayName(),
-                arguments = argumentsDelta,
+                toolName = resolvedName.orEmpty().asToolDisplayName(),
+                arguments = bufferedArguments + argumentsDelta,
                 status = NativeExecutionStatus.RUNNING,
                 revision = revision,
                 sourceMessageId = sourceMessageId,
                 occurredAt = occurredAt,
-                orderSequence = allocateOrderSeq(),
+                orderSequence = pending?.orderSequence ?: allocateOrderSeq(),
             )
-            val insertKey = allocateInsertKey(key, "tool:$callId")
-            blocks[insertKey] = ContentBlock.Tool(created, complete = false)
-            return created
+            return upsertTool(created, key)
         }
         fun finish(key: String) {
-            val target = blocks[key]
+            val target = blocks[reservedToolKey(key)]
+                ?: blocks[key]
                 ?: blocks["tool:$key"]
                 ?: key.toIntOrNull()?.let { idx -> blocks.values.elementAtOrNull(idx) }
             when (target) {
                 is ContentBlock.Text -> target.complete = true
                 is ContentBlock.Reasoning -> target.complete = true
                 is ContentBlock.Tool -> target.complete = true
-                null -> Unit
+                is ContentBlock.PendingTool, null -> Unit
             }
         }
         fun finish(completeReasoningAndText: Boolean = true, terminalToolsAsUnknown: Boolean = false) {
@@ -296,6 +323,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                             block.step = block.step.copy(status = NativeExecutionStatus.UNKNOWN)
                         }
                     }
+                    is ContentBlock.PendingTool -> Unit
                 }
             }
         }
@@ -320,6 +348,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                         bodyOffset = offset,
                         orderIndex = index,
                     )
+                    is ContentBlock.PendingTool -> Unit
                 }
             }
             return result
@@ -791,7 +820,8 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             val durableSource = Source(history, effectiveTime, historyRead)
             if (RemoteBodyVisibility.isHidden(value) || RemoteBodyVisibility.isHidden(event)) {
                 val data = event.at("data")
-                return (data?.at("message") ?: data)?.nonBlankText("id")?.let { hideTimelineRow(it, durableSource) }.orEmpty()
+                return (data?.at("message") ?: data)?.nonBlankText("id")
+                    ?.let { hideTimelineRow(it, durableSource, mayBeArchived = true) }.orEmpty()
             }
             return inToolTurn(turn) { durable(event, durableSource) }
         }
@@ -883,7 +913,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                     turn ?: if (source.historical) historicalTurnId else generationId)
                 val humanSource = RemoteBodyVisibility.sourceKind(message) ?: RemoteBodyVisibility.sourceKind(data)
                 if (RemoteBodyVisibility.isHidden(data) || RemoteBodyVisibility.isHidden(message)) {
-                    return message.nonBlankText("id")?.let { hideTimelineRow(it, source) }.orEmpty()
+                    return message.nonBlankText("id")?.let { hideTimelineRow(it, source, mayBeArchived = true) }.orEmpty()
                 }
                 if (backend == "harness" && humanSource != "user") {
                     return message.nonBlankText("id")?.let { hideTimelineRow(it, source) }.orEmpty()
@@ -1009,14 +1039,16 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     ): Boolean {
         val id = callId ?: index?.let(content::callIdForIndex)
         val key = index ?: id?.let { "tool:$it" } ?: return false
-        val (name, argumentsDelta) = content.updateToolDelta(key, id, toolName, delta, noIndex = index == null)
-        if (id == null) return false
+        if (id == null) {
+            content.bufferToolDelta(key, toolName, delta) { allocateOrder(null, historical = source.historical) }
+            return false
+        }
         content.rememberToolIndex(key, id)
         val updatedRaw = content.appendToolDelta(
             key = key,
             callId = id,
-            name = name,
-            argumentsDelta = argumentsDelta,
+            name = toolName,
+            argumentsDelta = delta,
             revision = nextRevision(),
             occurredAt = source.time,
             allocateOrderSeq = {
@@ -1069,7 +1101,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                     }
                     val toolKey = explicitIndex ?: "tool:$callId"
                     content.rememberToolIndex(toolKey, callId)
-                    val (name, delta) = content.updateToolDelta(toolKey, callId, null, "", noIndex = explicitIndex == null)
+                    val (name, delta) = content.pendingToolPayload(toolKey)
                     val step = applyBufferedResultToCall(
                         parseToolBlockStep(
                             block = chunk,
@@ -1401,7 +1433,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                     hiddenCodexItems += id
                     codexAgentMessages.remove(id)
                     codexContent.remove(id)
-                    return hideTimelineRow(id, source)
+                    return hideTimelineRow(id, source, mayBeArchived = true)
                 }
                 if (item.nonBlankText("id") in hiddenCodexItems) return emptyList()
                 val turnGen = params.nonBlankText("turnId") ?: item.nonBlankText("turnId") ?: if (source.historical) historicalTurnId else generationId
@@ -1652,11 +1684,11 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         return update.at("content")?.takeIf { RemoteBodyVisibility.allowsUserBlock(it, inheritsHumanSource = false) }
     }
 
-    private fun hideTimelineRow(id: String, source: Source): List<VerifiedConversationEvent> {
+    private fun hideTimelineRow(id: String, source: Source, mayBeArchived: Boolean = false): List<VerifiedConversationEvent> {
         if (source.historical && rowHistorical[id] == false) return emptyList()
         liveContent.remove(id)
-        // 分页可首次遇到已在磁盘上显示过的行，因此即使连接内没有旧行也传递隐藏事实。
-        if (rows.remove(id) == null && !source.historical) return emptyList()
+        // 历史分页和带原生消息身份的明确隐藏帧都可能指向当前投影尚未加载的存档。
+        if (rows.remove(id) == null && !source.historical && !mayBeArchived) return emptyList()
         rowHistorical.remove(id)
         return listOf(VerifiedConversationEvent.TimelineTombstoned(
             source.id("hide-message:$id:${nextRevision()}"), source.time, id, revision, ConversationId(sessionId),
@@ -1976,12 +2008,12 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 return@forEachIndexed
             }
             when (block.text("type")) {
-                "text", "input_text", "output_text" -> {
+                in TEXT_BLOCK_TYPES -> {
                     val value = block.text("text").orEmpty()
                     parts += MessagePart.Text(value)
                     offset += value.length
                 }
-                "image", "file" -> {
+                in ATTACHMENT_BLOCK_TYPES -> {
                     val attachment = if (mediaReference != null) {
                         mediaReference.invoke(sessionId, block, mediaRevision)
                     } else {
@@ -2087,7 +2119,8 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             metadataObj?.text("sender"),
         )
         val role = ContextInjectionFilter.canonicalSender(explicitSenderPresent ?: fallbackRole)
-        val id = message.nonBlankText("id") ?: seq?.let { "event-message:$it" } ?: throw RemoteSessionException("REMOTE_MESSAGE_ID_MISSING")
+        val nativeId = message.nonBlankText("id")
+        val id = nativeId ?: seq?.let { "event-message:$it" } ?: throw RemoteSessionException("REMOTE_MESSAGE_ID_MISSING")
         if (persistentMessageSequence && seq != null && rowSequences[id]?.let { it > seq } == true) return emptyList()
         if (source.historical && source.historyRead == null && rowHistorical[id] == false) return emptyList()
         if (seq != null) rowSequences[id] = seq
@@ -2119,17 +2152,27 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         )
         val isToolResultMessage = isToolResultMessage(message, role, messageType)
         if ((!isToolResultMessage && role != fallbackRole) || RemoteBodyVisibility.isHidden(value, isToolResultMessage) ||
-            RemoteBodyVisibility.isHidden(message, isToolResultMessage)) return hideTimelineRow(id, source)
+            RemoteBodyVisibility.isHidden(message, isToolResultMessage)) {
+            return hideTimelineRow(id, source, mayBeArchived = nativeId != null)
+        }
         if (role == "assistant" && !isToolResultMessage &&
             (!RemoteBodyVisibility.allowsAssistantBody(value) || !RemoteBodyVisibility.allowsAssistantBody(message))) {
             return hideTimelineRow(id, source)
         }
         val clientId = confirmedClientId ?: userRequestsByItem[id] ?: rows[id]?.clientMessageId
         val visibleBlocks = when {
-            role == "user" && !isToolResultMessage -> blocks.filter { RemoteBodyVisibility.allowsUserBlock(it, inheritsHumanSource) }
+            role == "user" && !isToolResultMessage -> {
+                val hasUserEnvelope = (RemoteBodyVisibility.sourceKind(message) ?: RemoteBodyVisibility.sourceKind(value)) == "user"
+                blocks.filter { block ->
+                    // Codex 历史把用户来源放在消息外层，结构化附件仍须经过独立媒体校验。
+                    val hasStructuredUserAttachment = hasUserEnvelope && block.text("type") in ATTACHMENT_BLOCK_TYPES &&
+                        block.at("attachment")?.nonBlankText("attachmentId") != null
+                    RemoteBodyVisibility.allowsUserBlock(block, inheritsHumanSource || hasStructuredUserAttachment)
+                }
+            }
             requireAssistantBlockSource && !isToolResultMessage -> blocks.filter { block ->
                 val type = block.text("type")
-                type in TOOL_USE_BLOCK_TYPES || type in TOOL_RESULT_BLOCK_TYPES || type in setOf("image", "file") ||
+                type in TOOL_USE_BLOCK_TYPES || type in TOOL_RESULT_BLOCK_TYPES || type in ATTACHMENT_BLOCK_TYPES ||
                     RemoteBodyVisibility.hasAssistantBlockSource(block)
             }
             role == "assistant" -> blocks.filter { block ->
@@ -2200,9 +2243,16 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             timelineSteps = rawTimelineSteps,
         )
         val executionSteps = mergeDerivedExecutionSteps(sanitizedResult.timelineSteps, previous?.executionSteps.orEmpty())
-        // 历史适配器可能擦掉块级来源。没有新证据时，附件和工具事实可以独立更新。
-        val hasUnverifiedBody = requireAssistantBlockSource && role == "assistant" &&
-            rawCandidateParts.none { it is MessagePart.Text }
+        val hasExplicitlyHiddenBody = requireAssistantBlockSource && role == "assistant" && blocks.any { block ->
+            block.text("type") in ASSISTANT_BODY_BLOCK_TYPES && RemoteBodyVisibility.isHidden(block)
+        }
+        // 有正文块缺证时保留已验证正文。若明确撤下部分正文且无法逐块对齐，只展示本帧验证通过的内容。
+        val hasUnverifiedBody = requireAssistantBlockSource && role == "assistant" && !hasExplicitlyHiddenBody && (
+            rawCandidateParts.none { it is MessagePart.Text } || blocks.any { block ->
+                block.text("type") in TEXT_BLOCK_TYPES && !block.text("text").isNullOrEmpty() &&
+                    RemoteBodyVisibility.allowsAssistantBody(block) && !RemoteBodyVisibility.hasAssistantBlockSource(block)
+            }
+        )
         val candidate = TimelineMessage(
             id, role, sanitizedResult.parts, previous?.timestamp?.takeIf { it > 0L } ?: messageTimestamp,
             if (streaming) "STREAMING" else "CONFIRMED", ConversationId(sessionId),
@@ -2232,6 +2282,9 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 visibility = visibility,
                 messageType = messageType,
             )) {
+            if (hasExplicitlyHiddenBody) {
+                return extracted.updatedOwnerEvents + topLevelToolUpdates + hideTimelineRow(id, source, mayBeArchived = nativeId != null)
+            }
             if (role == "user" || hasUnverifiedBody) {
                 return listOfNotNull(confirmedClientId?.takeUnless { source.historical }
                     ?.let { userEchoAccepted(id, it, source.time) })
@@ -2856,7 +2909,9 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
 
 }
 
-private val ASSISTANT_BODY_BLOCK_TYPES = setOf("text", "input_text", "output_text", "reasoning", "thinking", "thought")
+private val ATTACHMENT_BLOCK_TYPES = setOf("image", "file")
+private val TEXT_BLOCK_TYPES = setOf("text", "input_text", "output_text")
+private val ASSISTANT_BODY_BLOCK_TYPES = TEXT_BLOCK_TYPES + setOf("reasoning", "thinking", "thought")
 private val ASSISTANT_BODY_DELTA_TYPES = setOf("text-delta", "reasoning-delta", "thinking-delta", "thought-delta")
 
 private val TOOL_USE_BLOCK_TYPES = setOf(
