@@ -134,8 +134,9 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
     }
 
     override fun nodeAction(expected: ScreenNode, action: NativeNodeAction, text: String?, generation: Long,
-        dispatch: ScreenDispatch): Boolean {
-        val windows = windows().windows
+        dispatch: ScreenDispatch, protectedScrollWindow: ScreenWindowState?): Boolean {
+        val capture = windows()
+        val windows = capture.windows
         val parts = expected.nodeId.substringAfter(':', "").split('.')
         if (parts.firstOrNull() != "0" || parts.size > ScreenTreeReader.MAX_DEPTH + 1) {
             windows.forEach { it.root.close() }
@@ -143,6 +144,10 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
         }
         val children = ArrayList<ScreenTreeNode>()
         try {
+            if (protectedScrollWindow != null && (!action.scrollsNode || expected.windowId != protectedScrollWindow.id ||
+                    capture.activeApplicationWindow() != protectedScrollWindow)) {
+                throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+            }
             var target = windows.singleOrNull { it.window.id == expected.windowId }?.root
                 ?: throw ScreenOperationException("SCREEN_STALE_REFERENCE")
             for (part in parts.drop(1)) {
@@ -154,6 +159,10 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
             val node = target as AndroidTreeNode
             if (!node.raw.refresh() || !node.visible || ScreenTreeReader().describe(node, expected.nodeId, expected.windowId,
                     expected.parentId, expected.depth) != expected) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+            if (protectedScrollWindow != null &&
+                (node.raw.windowId != protectedScrollWindow.id || node.raw.packageName?.toString() != protectedScrollWindow.packageName)) {
+                throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+            }
             checkGeneration(generation)
             val nativeAction = when (action) {
                 NativeNodeAction.CLICK -> AccessibilityNodeInfo.ACTION_CLICK
@@ -169,7 +178,14 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
             val arguments = if (action == NativeNodeAction.SET_TEXT) Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
             } else null
-            dispatch.before { checkGeneration(generation) }
+            dispatch.before {
+                if (protectedScrollWindow != null) {
+                    // 持久派发记录写入后，再核对系统中焦点仍属于同一应用窗。
+                    val current = ScreenAccessibilityConnection.observeWindows(service())?.targets?.singleOrNull { it.active }
+                    if (current != protectedScrollWindow) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+                }
+                checkGeneration(generation)
+            }
             return node.raw.performAction(nativeAction, arguments).also { if (it) dispatch.confirm() }
         } catch (failure: ScreenOperationException) { throw failure }
         catch (failure: ScreenAuthorizationException) { throw failure }

@@ -367,6 +367,28 @@ class ScreenBackendTest {
         } finally { com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry.current = null }
     }
 
+    @Test fun 前台列表与胶囊重叠时仍可通过已核对节点滚动() = runTest {
+        val localUi = object : com.openandroidintelligence.control.remote.PhoneLocalControlUi {
+            override val protectedBounds = ScreenBounds(570, 40, 1080, 310)
+            override suspend fun confirm(requestId: String, capability: String, localParameters: String?) = false
+            override suspend fun executing(requestId: String) {}
+            override suspend fun finish(requestId: String) {}
+            override fun emergencyStop() {}
+        }
+        val registry = com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry
+        registry.current = localUi
+        try {
+            val list = Spec(text = "应用列表", bounds = ScreenBounds(0, 277, 1080, 1920))
+            val runtime = FakeRuntime().apply { roots = listOf(list, list) }
+            val backend = AndroidScreenBackend(runtime)
+            val revision = backend.read().revision
+            fails("SCREEN_LOCAL_UI_PROTECTED") { backend.executeLeased(revision, ScreenAction.Scroll("w2:0", "forward")) }
+            fails("SCREEN_LOCAL_UI_PROTECTED") { backend.executeLeased(revision, ScreenAction.Click("w1:0")) }
+            assertTrue(backend.executeLeased(revision, ScreenAction.Scroll("w1:0", "forward")).performed)
+            assertEquals(listOf("node:SCROLL_FORWARD"), runtime.effects)
+        } finally { registry.current = null }
+    }
+
     private suspend fun fails(code: String, action: suspend () -> Unit) {
         try { action(); fail("expected $code") }
         catch (failure: ScreenOperationException) { assertEquals(code, failure.code) }
@@ -431,7 +453,8 @@ private class FakeRuntime : ScreenRuntime {
             override fun close() { closed++ }
         }
     }
-    override fun nodeAction(expected: ScreenNode, action: NativeNodeAction, text: String?, generation: Long, dispatch: ScreenDispatch): Boolean {
+    override fun nodeAction(expected: ScreenNode, action: NativeNodeAction, text: String?, generation: Long,
+        dispatch: ScreenDispatch, protectedScrollWindow: ScreenWindowState?): Boolean {
         beforeNative()
         dispatch.before {}
         effects += "node:$action" + (text?.let { ":$it" } ?: "")

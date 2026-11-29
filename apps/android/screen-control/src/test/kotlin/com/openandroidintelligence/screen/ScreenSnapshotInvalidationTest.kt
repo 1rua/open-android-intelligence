@@ -1011,7 +1011,7 @@ class ScreenSnapshotInvalidationTest {
             return ScreenWindowCapture(windows, observedOverride ?: buildObservedWindows(states, targetPackage))
         }
         override fun nodeAction(expected: com.openandroidintelligence.control.ScreenNode, action: NativeNodeAction,
-            text: String?, generation: Long, dispatch: ScreenDispatch): Boolean = false
+            text: String?, generation: Long, dispatch: ScreenDispatch, protectedScrollWindow: ScreenWindowState?): Boolean = false
         override suspend fun gesture(points: List<Pair<Int, Int>>, durationMs: Long, generation: Long,
             dispatch: ScreenDispatch, drag: Boolean): Boolean = false
         override fun global(action: String, generation: Long, dispatch: ScreenDispatch): Boolean {

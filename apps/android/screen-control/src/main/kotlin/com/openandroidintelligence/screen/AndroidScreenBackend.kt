@@ -3,6 +3,7 @@
 package com.openandroidintelligence.screen
 
 import android.content.Context
+import android.view.accessibility.AccessibilityWindowInfo
 import com.openandroidintelligence.control.*
 import com.openandroidintelligence.control.remote.LocalUiCaptureProtection
 import kotlinx.coroutines.CancellationException
@@ -13,13 +14,24 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-internal enum class NativeNodeAction { CLICK, LONG_CLICK, SET_TEXT, SCROLL_FORWARD, SCROLL_BACKWARD, SCROLL_UP, SCROLL_DOWN, SCROLL_LEFT, SCROLL_RIGHT }
+internal enum class NativeNodeAction(val scrollsNode: Boolean = false) {
+    CLICK, LONG_CLICK, SET_TEXT,
+    SCROLL_FORWARD(true), SCROLL_BACKWARD(true), SCROLL_UP(true), SCROLL_DOWN(true), SCROLL_LEFT(true), SCROLL_RIGHT(true),
+}
 
 /** 业务树窗口与事件指纹必须来自同一次系统窗口枚举，但两者仍保持不同暴露范围。 */
 internal data class ScreenWindowCapture(
     val windows: List<ScreenTreeWindow>,
     val observed: ObservedWindows?,
-)
+) {
+    /** 只有本轮系统枚举中唯一活动、有焦点且有包名的应用窗可作为重叠滚动目标。 */
+    fun activeApplicationWindow(): ScreenWindowState? {
+        val active = windows.singleOrNull { it.window.active } ?: return null
+        if (active.window.id !in 0 until Int.MAX_VALUE || active.window.type != AccessibilityWindowInfo.TYPE_APPLICATION ||
+            !active.window.focused || active.packageName.isNullOrBlank()) return null
+        return observed?.targets?.singleOrNull { it.active }?.takeIf { it.matches(active) }
+    }
+}
 
 /** 系统动作入口提供最后一次目标复核，并在完整动作成功时确认。 */
 internal class ScreenDispatch(
@@ -35,7 +47,8 @@ internal interface ScreenRuntime {
     fun windows(): ScreenWindowCapture
     fun windowsForDisplaySom(protection: LocalUiCaptureProtection): ScreenWindowCapture =
         throw ScreenOperationException("SCREEN_REDACTION_UNPROVABLE")
-    fun nodeAction(expected: ScreenNode, action: NativeNodeAction, text: String?, generation: Long, dispatch: ScreenDispatch): Boolean
+    fun nodeAction(expected: ScreenNode, action: NativeNodeAction, text: String?, generation: Long, dispatch: ScreenDispatch,
+        protectedScrollWindow: ScreenWindowState? = null): Boolean
     suspend fun gesture(points: List<Pair<Int, Int>>, durationMs: Long, generation: Long, dispatch: ScreenDispatch, drag: Boolean = false): Boolean
     fun global(action: String, generation: Long, dispatch: ScreenDispatch): Boolean
     fun launch(packageName: String, generation: Long, dispatch: ScreenDispatch): Boolean
@@ -49,17 +62,18 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
     constructor(context: Context) : this(AndroidAccessibilityRuntime(context.applicationContext))
     private val reader = ScreenTreeReader()
     private val actionLock = Mutex()
+    private data class Capture(val snapshot: ScreenSnapshot, val generation: Long, val activeApplication: ScreenWindowState?)
 
     override fun availability(): String? = runtime.availability()
 
     internal fun captureGeneration(): Long = runtime.generation()
 
-    override fun read(query: ScreenReadQuery): ScreenSnapshot = reader.select(capture().first, query)
+    override fun read(query: ScreenReadQuery): ScreenSnapshot = reader.select(capture().snapshot, query)
 
     internal fun readForDisplaySom(query: ScreenReadQuery, protection: LocalUiCaptureProtection): ScreenSnapshot =
-        reader.select(capture { runtime.windowsForDisplaySom(protection) }.first, query)
+        reader.select(capture { runtime.windowsForDisplaySom(protection) }.snapshot, query)
 
-    private fun capture(readWindows: () -> ScreenWindowCapture = runtime::windows): Pair<ScreenSnapshot, Long> {
+    private fun capture(readWindows: () -> ScreenWindowCapture = runtime::windows): Capture {
         ready()
         val generation = runtime.generation()
         val controlGeneration = runtime.controlGeneration()
@@ -84,7 +98,7 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
                 }
             ScreenAccessibilityConnection.noteSnapshotWindows(windows.size, observed, statusIds)
             if (runtime.generation() != generation) throw ScreenOperationException("SCREEN_CHANGED")
-            return snapshot to generation
+            return Capture(snapshot, generation, windowCapture.activeApplicationWindow())
         } catch (failure: ScreenOperationException) { throw failure }
         catch (_: SecurityException) { throw ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE") }
         catch (_: RuntimeException) { throw ScreenOperationException("SCREEN_READ_FAILED") }
@@ -101,7 +115,7 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
             withContext(Dispatchers.Main.immediate) {
                 currentCoroutineContext().ensureActive()
                 lease.ensureCurrent()
-                val (snapshot, generation) = capture()
+                val (snapshot, generation, activeApplication) = capture()
                 if (expectedRevision != snapshot.revision) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
                 fun checkTarget() {
                     ready()
@@ -122,10 +136,6 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
                 fun node(id: String): ScreenNode = snapshot.nodes.singleOrNull { it.nodeId == id }
                     ?.also {
                         if (!it.enabled || it.password) throw ScreenOperationException("SCREEN_TARGET_NOT_INTERACTABLE")
-                        val b = it.bounds
-                        val protected = com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry.current?.protectedBounds
-                        if (protected != null && b.left < protected.right && b.right > protected.left && b.top < protected.bottom && b.bottom > protected.top)
-                            throw ScreenOperationException("SCREEN_LOCAL_UI_PROTECTED")
                     }
                     ?: throw ScreenOperationException("SCREEN_NODE_NOT_FOUND")
                 fun point(x: Int?, y: Int?): Pair<Int, Int> {
@@ -148,6 +158,14 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
                 }
                 fun semantic(id: String, kind: NativeNodeAction, text: String? = null): Boolean {
                     val target = node(id)
+                    val protected = com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry.current?.protectedBounds
+                    val protectedScrollWindow = if (protected != null && overlaps(target.bounds, protected)) {
+                        // 系统滚动直接投递给业务节点。等待本机窗口布局时仍按全屏保护。
+                        activeApplication?.takeIf {
+                            kind.scrollsNode && it.id == target.windowId && protected.right <= snapshot.display.widthPixels &&
+                                protected.bottom <= snapshot.display.heightPixels
+                        } ?: throw ScreenOperationException("SCREEN_LOCAL_UI_PROTECTED")
+                    } else null
                     when (kind) {
                         NativeNodeAction.CLICK -> if (!target.clickable) throw ScreenOperationException("SCREEN_TARGET_NOT_INTERACTABLE")
                         NativeNodeAction.LONG_CLICK -> if (!target.longClickable) throw ScreenOperationException("SCREEN_TARGET_NOT_INTERACTABLE")
@@ -155,7 +173,7 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
                         else -> if (!target.scrollable) throw ScreenOperationException("SCREEN_TARGET_NOT_SCROLLABLE")
                     }
                     guard()
-                    return runtime.nodeAction(target, kind, text, generation, dispatch)
+                    return runtime.nodeAction(target, kind, text, generation, dispatch, protectedScrollWindow)
                 }
                 val performed = when (action) {
                     is ScreenAction.Click -> {
@@ -242,13 +260,13 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
 
 private fun ObservedWindows.matchesBusinessWindows(windows: List<ScreenTreeWindow>): Boolean {
     val states = targets + auxiliary
-    return windows.all { captured ->
-        val state = states.firstOrNull { it.id == captured.window.id } ?: return@all false
-        state.type == captured.window.type &&
-            state.layer == captured.window.layer &&
-            state.active == captured.window.active &&
-            state.focused == captured.window.focused &&
-            state.bounds == captured.window.bounds &&
-            state.packageName == captured.packageName
-    }
+    return windows.all { captured -> states.firstOrNull { it.id == captured.window.id }?.matches(captured) == true }
 }
+
+private fun ScreenWindowState.matches(captured: ScreenTreeWindow): Boolean =
+    id == captured.window.id && type == captured.window.type && layer == captured.window.layer &&
+        active == captured.window.active && focused == captured.window.focused &&
+        bounds == captured.window.bounds && packageName == captured.packageName
+
+private fun overlaps(a: ScreenBounds, b: ScreenBounds): Boolean =
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top

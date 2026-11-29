@@ -7,3 +7,11 @@
 - 短测电池温度从 34.3°C 到 34.4°C。修复后须分别验证主动客户端连续在线、手动确认窗及持续调用的温度和帧时间。原始日志及轨迹留在本地，仅公开耗时、栈归属和脱敏回执。
 
 工作跟踪见 Issue #262，关联 #258、#259。
+
+## 独立子 Agent 真机复测
+
+同日，Note20 Ultra 运行签名 APK `14131`（`4861a9bc`）。各子 Agent 通过 DSH 原生 LAN 或真实 MCP 桥调用手机号对应的 Virtual Host。短信与通话各返回一条，通知返回空数组。语义树长回执的 38,839 字节与摘要校验一致。受控条件下，原生和 MCP 均从手机下载并核验了含 5 个标号的 279,212 字节 WebP。恢复侧屏面板后，系统截图的遮蔽条件仍有限制。
+
+MCP 真实回执与界面复读确认了启动、点按、长按、拖动、输入和 Home。输入只修改临时草稿，事后取消。语义滚动对照中，应用列表与右上角胶囊相交，已经本机批准的请求返回 `SCREEN_LOCAL_UI_PROTECTED/not_started`。语义滚动的保护例外只匹配当前唯一活动、有焦点且身份核实的应用窗。Android 节点解析后再核对包名和窗口 ID，系统派发前重查前台。见 [滚动入口](../../apps/android/screen-control/src/main/kotlin/com/openandroidintelligence/screen/AndroidScreenBackend.kt) 和 [系统派发](../../apps/android/screen-control/src/main/kotlin/com/openandroidintelligence/screen/AndroidAccessibilityRuntime.kt)。
+
+短信定时读取已核对真实创建、运行前取消和同一 `jobId` 回读。另一个作业按计划触发后返回 `succeeded`，测试过滤条件下为零条。手机报告 `SEND_SMS_REQUIRED`。发送前仍需要系统权限、指定测试号码及本机确认。分项回执保留在 Issue #262 与 PR #263，截图及敏感正文留在本机。

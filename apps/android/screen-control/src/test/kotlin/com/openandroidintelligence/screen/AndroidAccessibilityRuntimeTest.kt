@@ -104,6 +104,46 @@ class AndroidAccessibilityRuntimeTest {
         root.recycle()
     }
 
+    @Suppress("DEPRECATION")
+    @Test fun 重叠滚动在系统派发前发现应用窗失去焦点时拒绝() {
+        val root = AccessibilityNodeInfo.obtain().apply {
+            packageName = "org.example.list"
+            isVisibleToUser = true
+            isEnabled = true
+            isScrollable = true
+            setBoundsInScreen(Rect(0, 277, 1080, 1920))
+        }
+        var dispatched = false
+        Shadow.extract<ShadowAccessibilityNodeInfo>(root).apply {
+            setRefreshReturnValue(true)
+            setOnPerformActionListener { _, _ -> dispatched = true; true }
+        }
+        val bounds = ScreenBounds(0, 0, 1080, 1920)
+        val verifiedWindow = ScreenWindowState(9, AccessibilityWindowInfo.TYPE_APPLICATION, 0, true, true,
+            bounds, "org.example.list")
+        fun installWindow(focused: Boolean) {
+            val window = AccessibilityWindowInfo.obtain()
+            Shadow.extract<ShadowAccessibilityWindowInfo>(window).apply {
+                setId(verifiedWindow.id); setType(verifiedWindow.type); setLayer(verifiedWindow.layer)
+                setActive(true); setFocused(focused); setBoundsInScreen(Rect(0, 0, 1080, 1920)); setRoot(root)
+            }
+            Shadow.extract<ShadowAccessibilityNodeInfo>(root).setAccessibilityWindowInfo(window)
+            shadowService.setWindows(listOf(window))
+        }
+        val node = ScreenTreeReader().describe(AndroidTreeNode(root), "w9:0", 9, null, 0)
+        try {
+            installWindow(true)
+            var reachedDispatch = false
+            val failure = runCatching {
+                runtime.nodeAction(node, NativeNodeAction.SCROLL_FORWARD, null, runtime.generation(),
+                    dispatch(before = { reachedDispatch = true; installWindow(false) }), verifiedWindow)
+            }.exceptionOrNull()
+            assertTrue(reachedDispatch)
+            assertEquals("SCREEN_STALE_REFERENCE", (failure as? ScreenOperationException)?.code)
+            assertFalse(dispatched)
+        } finally { root.recycle() }
+    }
+
     @Test fun backAndHomeUsePlatformGlobalActionConstants() {
         assertTrue(runtime.global("back", runtime.generation(), dispatch()))
         assertTrue(runtime.global("home", runtime.generation(), dispatch()))
