@@ -41,14 +41,19 @@ class ScreenControlLease internal constructor(
         private set
     internal val systemEffectConfirmed get() = effectConfirmation?.isConfirmed == true
 
-    /** 复核目标和租约后，执行系统入口的最后一次检查，再标记系统可能已执行。 */
-    fun beforeSystemEffect(revalidateTarget: () -> Unit = {}, finalSystemCheck: () -> Unit = {}) {
+    /** 系统目标刷新后复核租约，紧邻系统入口检查锁屏和代次。 */
+    fun beforeSystemEffect(
+        revalidateTarget: () -> Unit = {},
+        refreshSystemTarget: (() -> Unit)? = null,
+        finalSystemCheck: () -> Unit = {},
+    ) {
         ensureCurrent()
         recordDispatch?.invoke()
         try {
             if (recordDispatch != null) revalidateTarget()
+            refreshSystemTarget?.invoke()
+            if (recordDispatch != null || refreshSystemTarget != null) ensureCurrent()
             finalSystemCheck()
-            ensureCurrent()
         } catch (failure: Exception) {
             // 只有持久写入后的首次检查能证明请求还未进入任何系统调用。
             if (recordDispatch == null || systemEffectMayHaveStarted) throw failure

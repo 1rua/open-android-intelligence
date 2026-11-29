@@ -181,14 +181,14 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
             val arguments = if (action == NativeNodeAction.SET_TEXT) Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
             } else null
-            dispatch.before {
-                if (protectedScrollWindow != null) {
+            val refreshScrollTarget: (() -> Unit)? = protectedScrollWindow?.let { window ->
+                {
                     // 持久派发记录写入后，重新向系统核对焦点和节点。
-                    requireCurrentScrollWindow(protectedScrollWindow)
+                    requireCurrentScrollWindow(window)
                     requireCurrentNode()
                 }
-                checkGeneration(generation)
             }
+            dispatch.before(refreshScrollTarget) { checkGeneration(generation) }
             return node.raw.performAction(nativeAction, arguments).also { if (it) dispatch.confirm() }
         } catch (failure: ScreenOperationException) { throw failure }
         catch (failure: ScreenAuthorizationException) { throw failure }

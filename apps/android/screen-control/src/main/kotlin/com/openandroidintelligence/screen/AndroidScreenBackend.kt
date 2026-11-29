@@ -35,9 +35,11 @@ internal data class ScreenWindowCapture(
 
 /** 系统动作入口提供最后一次目标复核，并在完整动作成功时确认。 */
 internal class ScreenDispatch(
-    val before: (() -> Unit) -> Unit,
+    private val prepare: (refreshTarget: (() -> Unit)?, checkTarget: () -> Unit) -> Unit,
     val confirm: () -> Unit,
-)
+) {
+    fun before(refreshTarget: (() -> Unit)? = null, checkTarget: () -> Unit) = prepare(refreshTarget, checkTarget)
+}
 
 internal interface ScreenRuntime {
     fun availability(): String?
@@ -132,9 +134,9 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
                     beforeDispatch()
                     lease.ensureCurrent()
                 }
-                val dispatch = ScreenDispatch(before = { checkSystemTarget ->
+                val dispatch = ScreenDispatch(prepare = { refreshSystemTarget, checkSystemTarget ->
                     guard()
-                    lease.beforeSystemEffect(::checkTarget, checkSystemTarget)
+                    lease.beforeSystemEffect(::checkTarget, refreshSystemTarget, checkSystemTarget)
                 }, confirm = lease::confirmSystemEffect)
                 fun node(id: String): ScreenNode = snapshot.nodes.singleOrNull { it.nodeId == id }
                     ?.also {
