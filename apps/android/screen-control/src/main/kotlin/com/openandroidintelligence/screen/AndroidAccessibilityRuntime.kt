@@ -60,8 +60,17 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
     override fun supportsWindowRefresh(): Boolean = Build.VERSION.SDK_INT >= 33
 
     override fun freshControlWindows(): ScreenWindowCapture {
-        if (Build.VERSION.SDK_INT < 33 || !service().clearCache()) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+        clearControlCache()
         return windows()
+    }
+
+    override fun freshControlTopology(): ObservedWindows = ScreenAccessibilityConnection.observeWindows(clearControlCache())
+        ?: throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+
+    private fun clearControlCache(): ScreenAccessibilityService {
+        val accessibility = service()
+        if (Build.VERSION.SDK_INT < 33 || !accessibility.clearCache()) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+        return accessibility
     }
 
     override fun windowsForDisplaySom(protection: LocalUiCaptureProtection): ScreenWindowCapture = readWindows(protection)

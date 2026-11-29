@@ -49,6 +49,7 @@ internal interface ScreenRuntime {
     fun foregroundGeneration(): Long = generation()
     fun supportsWindowRefresh(): Boolean = false
     fun freshControlWindows(): ScreenWindowCapture = throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+    fun freshControlTopology(): ObservedWindows = throw ScreenOperationException("SCREEN_STALE_REFERENCE")
     fun display(): ScreenDisplay
     fun windows(): ScreenWindowCapture
     fun windowsForDisplaySom(protection: LocalUiCaptureProtection): ScreenWindowCapture =
@@ -74,7 +75,7 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
     private val reader = ScreenTreeReader()
     private val actionLock = Mutex()
     private data class Capture(val snapshot: ScreenSnapshot, val generation: Long, val activeApplication: ScreenWindowState?,
-        val observedTargets: List<ScreenWindowState>, val statusBars: List<ScreenWindowState>)
+        val observed: ObservedWindows?, val statusBars: List<ScreenWindowState>)
 
     override fun availability(): String? = runtime.availability()
 
@@ -122,8 +123,7 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
             ScreenAccessibilityConnection.noteSnapshotWindows(windows.size, observed, statusIds,
                 verifiedStatusBars.mapTo(mutableSetOf()) { it.id })
             if (runtime.generation() != generation) throw ScreenOperationException("SCREEN_CHANGED")
-            return Capture(snapshot, generation, activeApplication,
-                observed?.let { it.targets + it.auxiliary }.orEmpty(), verifiedStatusBars)
+            return Capture(snapshot, generation, activeApplication, observed, verifiedStatusBars)
         } catch (failure: ScreenOperationException) { throw failure }
         catch (_: SecurityException) { throw ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE") }
         catch (_: RuntimeException) { throw ScreenOperationException("SCREEN_READ_FAILED") }
@@ -146,8 +146,9 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
                 val captured = capture()
                 val (snapshot, generation, activeApplication) = captured
                 val needsScopedRevision = expectedRevision != snapshot.revision
+                val coordinateAction = action.isCoordinateAction()
                 val scopedApplication = activeApplication?.takeIf {
-                    (needsScopedRevision || action is ScreenAction.Drag) && foregroundRevision != null &&
+                    (needsScopedRevision || coordinateAction) && foregroundRevision != null &&
                         foregroundRevision == snapshot.foregroundRevision && actionTargetsApplication(action, captured, it)
                 }
                 if (needsScopedRevision && scopedApplication == null) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
@@ -183,10 +184,15 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
                     }
                     lease.beforeSystemEffect(check, refresh) {
                         checkSystemTarget()
-                        checkTarget()
-                        if (scopedApplication != null && !actionTargetsApplication(action, verified, scopedApplication)) {
-                            throw ScreenOperationException("SCREEN_LOCAL_UI_PROTECTED")
+                        if (scopedApplication != null) {
+                            // 坐标由系统按当时的窗口栈投递。最后一次授权复核结束后再读窗口几何。
+                            val finalWindows = if (coordinateAction) runtime.freshControlTopology() else verified.observed
+                            if (finalWindows?.targets != verified.observed?.targets ||
+                                !actionTargetsApplication(action, verified, scopedApplication, finalWindows)) {
+                                throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+                            }
                         }
+                        checkTarget()
                     }
                 }, confirm = lease::confirmSystemEffect, rechecksApplication = scopedApplication != null)
                 fun node(id: String): ScreenNode = snapshot.nodes.singleOrNull { it.nodeId == id }
@@ -311,7 +317,8 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
         }
     }
 
-    private fun actionTargetsApplication(action: ScreenAction, captured: Capture, application: ScreenWindowState): Boolean {
+    private fun actionTargetsApplication(action: ScreenAction, captured: Capture, application: ScreenWindowState,
+        observed: ObservedWindows? = captured.observed): Boolean {
         val statusBounds = captured.statusBars.map { it.bounds }
         val protected = com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry.current?.protectedBounds
         fun inApplication(nodeId: String): Boolean = captured.snapshot.nodes.any { node ->
@@ -325,9 +332,12 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
             if (x !in bounds.left until bounds.right || endX !in bounds.left until bounds.right ||
                 y !in bounds.top until bounds.bottom || endY !in bounds.top until bounds.bottom) return false
             val pathBounds = ScreenBounds(minOf(x, endX), minOf(y, endY), maxOf(x, endX) + 1, maxOf(y, endY) + 1)
-            return captured.observedTargets.none {
+            val windows = observed ?: return false
+            val interceptsPath: (ScreenWindowState) -> Boolean = {
                 it.id != application.id && it.layer >= application.layer && overlaps(pathBounds, it.bounds)
-            } && statusBounds.none { overlaps(pathBounds, it) } && (protected == null || !overlaps(pathBounds, protected))
+            }
+            return windows.targets.none(interceptsPath) && windows.auxiliary.none(interceptsPath) &&
+                statusBounds.none { overlaps(pathBounds, it) } && (protected == null || !overlaps(pathBounds, protected))
         }
         return when (action) {
             is ScreenAction.Click -> action.nodeId?.let(::inApplication) ?: pathInApplication(action.x, action.y)
@@ -352,6 +362,13 @@ private fun ScreenWindowState.matches(captured: ScreenTreeWindow): Boolean =
     id == captured.window.id && type == captured.window.type && layer == captured.window.layer &&
         active == captured.window.active && focused == captured.window.focused &&
         bounds == captured.window.bounds && packageName == captured.packageName
+
+private fun ScreenAction.isCoordinateAction(): Boolean = when (this) {
+    is ScreenAction.Click -> nodeId == null
+    is ScreenAction.LongPress -> nodeId == null
+    is ScreenAction.Swipe, is ScreenAction.Drag -> true
+    else -> false
+}
 
 private fun overlaps(a: ScreenBounds, b: ScreenBounds): Boolean =
     a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top

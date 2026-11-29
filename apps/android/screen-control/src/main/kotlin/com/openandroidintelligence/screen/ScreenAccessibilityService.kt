@@ -44,7 +44,8 @@ class ScreenAccessibilityService : AccessibilityService() {
         if (event == null || ScreenAccessibilityConnection.service !== this) return
         // 只保留窗口 ID、类型、状态和包名等失效判定所需信息，不保留事件源或界面文本。
         ScreenAccessibilityConnection.onWindowEvent(event.eventType, event.packageName?.toString(), event.windowId,
-            isStatusTextEvent = event::isNetworkSpeedTextEvent, isStatusSubtreeEvent = event::isStatusBarSubtreeEvent) {
+            isStatusTextEvent = event::isNetworkSpeedTextEvent, isStatusSubtreeEvent = event::isStatusBarSubtreeEvent,
+            isPassiveStatusEvent = event::isPassiveStatusPresentationEvent) {
             ScreenAccessibilityConnection.observeWindows(this)
         }
     }
@@ -209,6 +210,7 @@ object ScreenAccessibilityConnection {
         windowId: Int,
         isStatusTextEvent: () -> Boolean = { false },
         isStatusSubtreeEvent: () -> Boolean = { false },
+        isPassiveStatusEvent: () -> Boolean = { false },
         observe: () -> ObservedWindows?,
     ) {
         // 外部应用的内容变化不满足本机浮层或系统状态栏例外，直接使旧快照失效。
@@ -225,13 +227,16 @@ object ScreenAccessibilityConnection {
         val statusText = statusWindow && isStatusTextEvent()
         if (requiresInvalidation(eventType, eventPackage, windowId, observed, statusText)) {
             // 系统可能同时上报网速文字和状态栏根变化。取帧仍须失效，操控执行前重新读全量快照比对。
-            val canDefer = statusWindow && synchronized(windowStateLock) {
-                windowId in snapshotNetworkSpeedWindows && snapshotTargets == observed?.targets
-            } && isStatusSubtreeEvent()
-            val statusContentChange = eventPackage == SYSTEM_UI && (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
-                eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED)
-            val canDeferForeground = statusWindow && statusContentChange && synchronized(windowStateLock) {
-                windowId in snapshotStatusBarWindows && snapshotTargets == observed?.targets
+            var canDefer = false
+            var canDeferForeground = false
+            if (statusWindow) {
+                val (knownSpeedBar, knownStatusBar) = synchronized(windowStateLock) {
+                    val sameTargets = snapshotTargets == observed?.targets
+                    (sameTargets && windowId in snapshotNetworkSpeedWindows) to (sameTargets && windowId in snapshotStatusBarWindows)
+                }
+                val knownSubtree = (knownSpeedBar || knownStatusBar) && isStatusSubtreeEvent()
+                canDefer = knownSpeedBar && knownSubtree
+                canDeferForeground = knownStatusBar && (knownSubtree || isPassiveStatusEvent())
             }
             if (!canDefer && !canDeferForeground) synchronized(windowStateLock) {
                 snapshotTargets = null

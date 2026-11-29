@@ -429,10 +429,16 @@ class ScrollCacheServiceShadow : ShadowAccessibilityService() {
 /** 测试中每次读取返回独立窗口副本，与系统实际交付行为一致。 */
 @Implements(AccessibilityService::class)
 class SnapshotWindowServiceShadow : ShadowAccessibilityService() {
+    var cacheClears = 0
+        private set
+
     @Implementation
     protected override fun getWindows(): List<AccessibilityWindowInfo> =
         super.getWindows().map { AccessibilityWindowInfo.obtain(it) }
 
     @Implementation
-    protected fun clearCache(): Boolean = true
+    protected fun clearCache(): Boolean {
+        cacheClears++
+        return true
+    }
 }

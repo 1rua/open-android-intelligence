@@ -281,6 +281,60 @@ class ScreenSnapshotInvalidationTest {
 
     @Test
     @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
+    fun 原修订相等时滑动也须在最后授权复核后检查新窗口() = runTest {
+        val port = realScreenPort(context = gestureContext())
+        shadowService.setCanDispatchGestures(true)
+        val shadow = Shadow.extract<SnapshotWindowServiceShadow>(service)
+        val request = request("window-after-last-authorization-check")
+        val dump = ControlOperation.DumpTree(ScreenReadQuery())
+        installTargetAndStatusBarWindows("1 KB/s", missingChild = false)
+        val saved = port.execute(request, dump, {}, { true })
+        dispatchNetworkSpeedText(installTargetAndStatusBarWindows("9 KB/s", missingChild = false))
+        val current = port.execute(request, dump, {}, { true })
+        assertEquals(saved.result.values["revision"], current.result.values["revision"])
+        var covered = false
+        val failure = runCatching {
+            port.execute(request, ControlOperation.Screen(snapshotId(saved), ScreenAction.Swipe(20, 50, 20, 140)), revalidate = {
+                if (shadow.cacheClears == 1 && !covered) {
+                    val newWindow = window(58, AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY,
+                        active = false, focused = false, packageName = "org.example.foreign", bounds = Rect(10, 40, 40, 160))
+                    shadowService.setWindows(service.windows + newWindow)
+                    covered = true
+                }
+            }, mayRead = { false })
+        }.exceptionOrNull()
+        assertTrue(covered)
+        assertEquals(2, shadow.cacheClears)
+        assertEquals("SNAPSHOT_STALE", (failure as? ScreenEffectNotStartedException)?.code)
+        assertTrue(shadowService.gesturesDispatched.isEmpty())
+    }
+
+    @Test
+    @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
+    fun 状态栏口令文字事件不走被动刷新例外() = runTest {
+        val port = realScreenPort()
+        val request = request("status-bar-password-event")
+        val actions = mutableListOf<Int>()
+        installTargetAndStatusBarWindows("1 KB/s", missingChild = false, missingAuxiliaryChild = true, scroll = { actions += it })
+        val saved = port.execute(request, ControlOperation.DumpTree(ScreenReadQuery()), {}, { true })
+        val baseline = ScreenAccessibilityConnection.foregroundGeneration
+        val source = AccessibilityNodeInfo.obtain().apply {
+            packageName = SYSTEM_UI
+            isPassword = true
+            ReflectionHelpers.setField(this, "mWindowId", STATUS_BAR_WINDOW_ID)
+        }
+        dispatchStatusEvent(AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED, source)
+        assertEquals(baseline + 1, ScreenAccessibilityConnection.foregroundGeneration)
+        val failure = runCatching {
+            port.execute(request,
+                ControlOperation.Screen(snapshotId(saved), ScreenAction.Scroll("w$TARGET_WINDOW_ID:0", "forward")), {}, { false })
+        }.exceptionOrNull()
+        assertEquals("SNAPSHOT_STALE", (failure as? ControlRequestException)?.code)
+        assertTrue(actions.isEmpty())
+    }
+
+    @Test
+    @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
     fun 拖动按住后只刷新状态栏时仍可复核并继续同一手势() = runTest {
         val port = realScreenPort(context = gestureContext())
         shadowService.setCanDispatchGestures(true)
@@ -1010,10 +1064,13 @@ class ScreenSnapshotInvalidationTest {
             }
         }
 
-    private fun dispatchNetworkSpeedText(label: AccessibilityNodeInfo) {
-        val event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED).apply {
+    private fun dispatchNetworkSpeedText(label: AccessibilityNodeInfo) =
+        dispatchStatusEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, label, AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT)
+
+    private fun dispatchStatusEvent(eventType: Int, label: AccessibilityNodeInfo, changeTypes: Int = 0) {
+        val event = AccessibilityEvent.obtain(eventType).apply {
             packageName = SYSTEM_UI
-            contentChangeTypes = AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT
+            contentChangeTypes = changeTypes
         }
         Shadow.extract<ShadowAccessibilityRecord>(event).apply {
             setWindowId(STATUS_BAR_WINDOW_ID)
