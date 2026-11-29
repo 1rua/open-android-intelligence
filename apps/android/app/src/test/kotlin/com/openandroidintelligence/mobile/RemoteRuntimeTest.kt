@@ -2,9 +2,11 @@ package com.openandroidintelligence.mobile
 
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.data.remote.RemoteModelSelection
 import com.openandroidintelligence.conversation.remote.*
+import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
 import com.openandroidintelligence.gateway.remote.auth.RemoteLoginResult
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
@@ -15,6 +17,7 @@ import com.openandroidintelligence.gateway.remote.runtime.*
 import com.openandroidintelligence.gateway.schema.*
 import com.openandroidintelligence.kernel.*
 import com.openandroidintelligence.mobile.assistant.AssistantHandoffResult
+import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
 import com.openandroidintelligence.mobile.plugins.thirdPartyOnlyHost
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.*
@@ -252,6 +255,47 @@ class RemoteRuntimeTest {
         assertTrue(runtime.consumeAssistantHandoff("assistant-token"))
         runtime.releaseAssistantSession("assistant-token")
         assertEquals("助手草稿", main.state.value.draft)
+    }
+
+    @Test fun `已发送的助手原稿交接到已打开会话并保留主窗口草稿`() = runBlocking {
+        ready("one")
+        val main = runtime.controller.value!!
+        val threadId = requireNotNull(main.state.value.activeThreadId)
+        main.editDraft("主窗口未发送草稿")
+        main.flushPendingPersistence()
+
+        val assistant = runtime.createAssistantSessionController("assistant-sender")!!
+        assistant.openThread(threadId)
+        eventually { assistant.state.value.timeline is Loadable.Empty }
+        assertEquals("", assistant.state.value.draft)
+
+        val original = "  系统助手本机原稿\n保留原始换行  "
+        val promptStarted = CompletableDeferred<Unit>()
+        connection.channels.last().onPrompt = { promptStarted.complete(Unit) }
+        assistant.editDraft(original)
+        assistant.sendDraft()
+        withTimeout(5_000) { promptStarted.await() }
+        assertEquals("", assistant.state.value.draft)
+
+        val mirror = EncryptedConversationMirror(context, main.localConversationScope, key)
+        try {
+            assertEquals(listOf(MessagePart.Text(original)), mirror.loadSendAtoms(threadId).singleOrNull()?.parts)
+            val checkpoint = requireNotNull(mirror.load())
+            assertEquals(threadId, checkpoint.threadId)
+            assertEquals("主窗口未发送草稿", checkpoint.draft)
+        } finally {
+            mirror.closeStore()
+        }
+
+        assertTrue(runtime.prepareAssistantHandoff("assistant-sender") is AssistantHandoffResult.Accepted)
+        assertTrue(runtime.consumeAssistantHandoff("assistant-sender"))
+        runtime.releaseAssistantSession("assistant-sender")
+        eventually {
+            (main.state.value.timeline as? Loadable.Ready)?.value.orEmpty().any { it.isUser && it.text == original }
+        }
+        assertEquals(threadId, main.state.value.activeThreadId)
+        assertEquals("主窗口未发送草稿", main.state.value.draft)
+        main.flushPendingPersistence()
     }
 
     @Test fun `通知点击切回准确端点并保留同名会话隔离`() = runBlocking {
@@ -877,6 +921,7 @@ class RemoteRuntimeTest {
         val pageReads: Int get() = pageReadCount.get()
         @Volatile var models: suspend () -> JsonValue = { catalog("宿主模型") }
         @Volatile var sessionPage: suspend () -> Map<String, Any?> = connection.defaultSessionPage
+        @Volatile var onPrompt: () -> Unit = {}
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
             if (closed) throw RemoteRpcException("TRANSPORT_CLOSED", RemoteDeliveryOutcome.NOT_SENT)
             if (method == "harness.remote.stream.open") {
@@ -891,6 +936,10 @@ class RemoteRuntimeTest {
                 "session/list" -> Json.of(mapOf("items" to listOf(mapOf("sessionId" to "same:原生/session", "title" to "会话", "updatedAt" to 1))))
                 "session/page" -> { pageReadCount.incrementAndGet(); Json.of(sessionPage()) }
                 "session/models" -> { modelReadCount.incrementAndGet(); models() }
+                "session/prompt" -> {
+                    onPrompt()
+                    Json.of(emptyMap<String, Any>())
+                }
                 "commands/list" -> Json.of(mapOf("items" to emptyList<Any>()))
                 else -> Json.of(emptyMap<String, Any>())
             }

@@ -202,6 +202,85 @@ class EncryptedSendAtomRecoveryTest {
         assertEquals(listOf(live.id), afterLatePage.messages.map { it.id })
     }
 
+    @Test fun sourceIncompleteRefreshKeepsVerifiedBodyFromDiskUntilAnExplicitReplacement() = runBlocking {
+        val thought = ExecutionTimelineStep.ThinkingStep("reasoning", "此前已验证的思考", bodyOffset = 3)
+        val archivedImage = MessagePart.Attachment(AttachmentDraftId("att_old"), "旧图.png", "image/png")
+        val pendingTool = NativeExecutionStep("call", "evt_running", "read", "{}", status = NativeExecutionStatus.RUNNING, revision = 10L)
+        val verified = row("assistant_verified", "此前已验证的回答").copy(sender = "assistant",
+            bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE, contentRevision = 10L,
+            executionSteps = listOf(pendingTool),
+            reasoning = listOf(MessageReasoning(thought.stepId, thought.text, thought.bodyOffset, true)),
+            timelineSteps = listOf(thought, ExecutionTimelineStep.ToolCallStep(pendingTool, bodyOffset = 3, orderIndex = 1)))
+            .let { it.copy(parts = it.parts + archivedImage) }
+        EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined).let { mirror ->
+            mirror.saveTimeline("conv_a", TimelinePage(listOf(verified), null))
+            mirror.closeNativeStore()
+        }
+
+        val image = MessagePart.Attachment(AttachmentDraftId("att_verified"), "图片.png", "image/png")
+        val tool = NativeExecutionStep("call", "evt_tool", "read", "{}", "结果", NativeExecutionStatus.COMPLETED, 11L)
+        val nextTool = tool.copy(stepId = "next_call", eventId = "evt_next_tool")
+        val incomplete = verified.copy(parts = listOf(image), reasoning = emptyList(), contentRevision = 11L,
+            executionSteps = listOf(tool, nextTool), timelineSteps = listOf(ExecutionTimelineStep.ToolCallStep(tool),
+                ExecutionTimelineStep.ToolCallStep(nextTool, orderIndex = 1)),
+            hasUnverifiedBody = true)
+        assertEquals(incomplete, incomplete.retainingVerifiedBody(verified.copy(conversationId = ConversationId("conv_b"))))
+        assertEquals(incomplete, incomplete.retainingVerifiedBody(verified.copy(state = "DELETED")))
+        val mirror = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
+        val merged = mirror.commitTimeline("conv_a", TimelinePage(listOf(incomplete), null), null).messages.single()
+        assertEquals(verified.parts + image, merged.parts)
+        assertEquals(verified.reasoning, merged.reasoning)
+        assertEquals(listOf(tool, nextTool), merged.executionSteps)
+        assertEquals(thought, merged.timelineSteps.first())
+        assertEquals(ExecutionTimelineStep.ToolCallStep(tool, bodyOffset = 3, orderIndex = 1), merged.timelineSteps[1])
+
+        val live = VerifiedConversationEvent.TimelineUpsert("incomplete-live", 12L, 12L, incomplete.copy(contentRevision = 12L))
+        mirror.apply(live)
+        assertEquals(merged.parts, (mirror.projectEvent(live) as VerifiedConversationEvent.TimelineUpsert).message.parts)
+        val archived = mirror.timeline("conv_a")!!.messages.single()
+        assertEquals(merged.parts, archived.parts)
+        assertTrue(archived.hasUnverifiedBody)
+
+        mirror.apply(VerifiedConversationEvent.TimelineTombstoned("hide", 13L, verified.id, 13L, verified.conversationId,
+            projectionOnly = true))
+        val refreshed = mirror.commitTimeline("conv_a", TimelinePage(listOf(incomplete.copy(contentRevision = 14L)), null), null)
+        assertTrue(refreshed.messages.isEmpty())
+        assertEquals(mapOf(verified.id to 13L), refreshed.projectionRetractions)
+        val afterHide = live.copy(eventId = "after-hide", revision = 15L, message = incomplete.copy(contentRevision = 15L))
+        mirror.apply(afterHide)
+        assertNull(mirror.projectEvent(afterHide))
+        val pagedHost = Host().apply { rows = listOf(afterHide.message.retainingVerifiedBody(archived)) }
+        assertTrue(MirroredConversationRepository(pagedHost, mirror).timeline("conv_a", PageRequest(cursor = "next")).messages.isEmpty())
+        assertEquals(merged.parts, mirror.timeline("conv_a")!!.messages.single().parts)
+
+        val replacement = incomplete.copy(parts = listOf(MessagePart.Text("有明确来源的新正文")), contentRevision = 16L,
+            hasUnverifiedBody = false)
+        assertEquals(replacement.parts, mirror.commitTimeline("conv_a", TimelinePage(listOf(replacement), null), null).messages.single().parts)
+        mirror.apply(VerifiedConversationEvent.TimelineTombstoned("delete", 17L, verified.id, 17L, verified.conversationId))
+        assertTrue(mirror.commitTimeline("conv_a", TimelinePage(listOf(incomplete.copy(contentRevision = 18L)), null), null).messages.isEmpty())
+        assertTrue(mirror.timeline("conv_a")!!.messages.isEmpty())
+    }
+
+    @Test fun anIncompletePageCannotLiftARetractionInTheSameHistoryRead() = runBlocking {
+        val mirror = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
+        val verified = row("assistant_verified", "此前已验证的回答").copy(sender = "assistant",
+            bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE, contentRevision = 10L)
+        mirror.saveTimeline("conv_a", TimelinePage(listOf(verified), null))
+        val incomplete = verified.copy(parts = listOf(MessagePart.Attachment(AttachmentDraftId("att_verified"))),
+            contentRevision = 12L, hasUnverifiedBody = true)
+        val retractions = mapOf(verified.id to 11L)
+        val host = Host().apply { pages = mutableListOf(
+            TimelinePage(emptyList(), "next", 1L, projectionRetractions = retractions),
+            TimelinePage(listOf(incomplete), null, 1L),
+        ) }
+
+        val refreshed = MirroredConversationRepository(host, mirror).timeline("conv_a", PageRequest())
+
+        assertTrue(refreshed.messages.isEmpty())
+        assertEquals(retractions, refreshed.projectionRetractions)
+        assertEquals(verified.parts, mirror.timeline("conv_a")!!.messages.single().parts)
+    }
+
     @Test fun explicitNewerMessageContentVersionUpdatesTheJournalAndRejectsAnOlderPage() = runBlocking {
         val mirror = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
         mirror.saveSendAtoms("conv_a",listOf(atom("cm_one","旧的可读原文").accepted("msg_cm_one").copy(contentRevision=1)))

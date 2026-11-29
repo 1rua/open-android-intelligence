@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.ports
 
 import com.openandroidintelligence.conversation.model.*
+import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import java.io.InputStream
 import java.io.FilterInputStream
 import java.io.IOException
@@ -75,6 +76,8 @@ data class TimelineMessage(
     /** 该消息首次出现在会话时间线中的单调顺序号（协议 seq 或实时到达序），结果更新不改写。 */
     val orderSequence: Long? = null,
     val bodyOrigin: MessageBodyOrigin = MessageBodyOrigin.LEGACY_COMPAT,
+    /** 正文来源缺失，当前帧没有新验证的正文或思考；继承旧正文后仍保留此标记。 */
+    val hasUnverifiedBody: Boolean = false,
 ) {
     /** 明确删除的消息身份不能因缺少正文而被本地发送副本补回。 */
     val isDeleted: Boolean get() = state.equals("DELETED", ignoreCase = true) || state.equals("TOMBSTONED", ignoreCase = true)
@@ -86,6 +89,46 @@ data class TimelineMessage(
     /** 是否包含思考块或统一时间线中的思考步骤。 */
     val hasReasoningSteps: Boolean
         get() = reasoning.isNotEmpty() || timelineSteps.any { it is ExecutionTimelineStep.ThinkingStep }
+
+    /** 在同一助手消息内沿用已验证的正文和思考，并独立合并附件和工具事实。 */
+    fun retainingVerifiedBody(previous: TimelineMessage?): TimelineMessage {
+        if (!hasUnverifiedBody || previous == null || id != previous.id ||
+            conversationId == null || conversationId != previous.conversationId ||
+            !hasVerifiedAssistantProjection() || !previous.hasVerifiedAssistantProjection()
+        ) return this
+
+        val previousBodyLength = previous.parts.filterIsInstance<MessagePart.Text>().sumOf { it.value.length }
+        if (previousBodyLength == 0 && !previous.hasReasoningSteps) return this
+
+        val updatedAttachments = parts.filterIsInstance<MessagePart.Attachment>().associateBy { it.draftId }
+        val existingAttachmentIds = previous.parts.filterIsInstance<MessagePart.Attachment>().mapTo(hashSetOf()) { it.draftId }
+        val mergedParts = previous.parts.map { part ->
+            if (part is MessagePart.Attachment) updatedAttachments[part.draftId] ?: part else part
+        } + updatedAttachments.values.filterNot { it.draftId in existingAttachmentIds }
+
+        fun toolId(step: NativeExecutionStep) = ToolCallPairing.normalizeCallId(step.stepId) ?: step.stepId
+        val previousTools = previous.timelineSteps.filterIsInstance<ExecutionTimelineStep.ToolCallStep>()
+        val incomingTools = timelineSteps.filterIsInstance<ExecutionTimelineStep.ToolCallStep>()
+        val tools = linkedMapOf<String, NativeExecutionStep>()
+        (previous.executionSteps + previousTools.map { it.step } + executionSteps + incomingTools.map { it.step }).forEach { step ->
+            val key = toolId(step)
+            tools[key] = tools[key]?.applyNewerSnapshot(step) ?: step
+        }
+        val anchoredTools = previousTools.mapTo(hashSetOf()) { toolId(it.step) }
+        val previousOrder = previous.timelineSteps.maxOfOrNull { it.orderIndex } ?: -1
+        val mergedSteps = previous.timelineSteps.map { step ->
+            if (step is ExecutionTimelineStep.ToolCallStep) step.copy(step = tools.getValue(toolId(step.step))) else step
+        } + incomingTools.filterNot { toolId(it.step) in anchoredTools }.distinctBy { toolId(it.step) }
+            .mapIndexed { index, tool -> tool.copy(step = tools.getValue(toolId(tool.step)),
+                bodyOffset = previousBodyLength, orderIndex = previousOrder + index + 1) }
+
+        return copy(parts = mergedParts, rawParts = null, reasoning = previous.reasoning,
+            executionSteps = tools.values.toList(), timelineSteps = mergedSteps)
+    }
+
+    private fun hasVerifiedAssistantProjection(): Boolean = bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE && !isDeleted &&
+        ContextInjectionFilter.classifySender(sender) == ContextInjectionFilter.SenderRole.ASSISTANT &&
+        !ContextInjectionFilter.isNonConversationalMessage(sender, isMeta, visibility, messageType)
 }
 
 data class MessageBatch(
@@ -639,7 +682,8 @@ suspend fun ConversationRepository.completeTimeline(conversationId: String): Tim
             }
             return TimelinePage(completeMessages, null, revision, deletedMessageIds, idleGenerationRevision,
                 projectionRetractions.filter { (id, hiddenRevision) ->
-                    id !in deletedMessageIds && (messages[id]?.contentRevision ?: -1L) <= hiddenRevision
+                    val row = messages[id]
+                    id !in deletedMessageIds && (row?.hasUnverifiedBody == true || (row?.contentRevision ?: -1L) <= hiddenRevision)
                 })
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled

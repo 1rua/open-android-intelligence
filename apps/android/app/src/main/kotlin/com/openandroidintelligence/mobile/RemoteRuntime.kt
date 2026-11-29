@@ -2498,6 +2498,7 @@ class RemoteRuntime(
             },
             streamHealthSource = repo as? StreamHealthSource,
             persistence = mirror.takeIf { restore },
+            sendAtomPersistence = mirror,
             media = media,
             downloads = AndroidAttachmentDownloads(context, media, local, localDocumentKeyProvider),
             allowSending = true,
@@ -3090,7 +3091,10 @@ class RemoteRuntime(
         }
         val draft = sender.assistantDraftForHandoff()
         val conversation = sender.state.value.activeThreadId
-        conversation?.let(receiver::openThread)
+        conversation?.let { threadId ->
+            if (receiver.state.value.activeThreadId == threadId) receiver.retryTimeline()
+            else receiver.openThread(threadId)
+        }
         val skipped = receiver.adoptAssistantDraft(draft.text, draft.attachments)
         assistantWrappers[token]?.let { wrapper -> draft.attachments.forEach { wrapper.disown(it.id.value) } }
         val target = AssistantHandoffTarget(

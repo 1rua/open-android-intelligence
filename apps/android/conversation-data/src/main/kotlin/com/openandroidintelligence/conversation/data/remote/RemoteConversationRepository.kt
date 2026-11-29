@@ -268,8 +268,11 @@ class RemoteConversationRepository(
                         listOfNotNull((data.at("message") ?: data).nonBlankText("id"))
                     }
                 }
-                projectionRetractions.keys.removeAll(target.rows.keys)
-                target.rows.values.filter { it.id in pageIds } to target.rows.values.toList()
+                projectionRetractions.entries.removeAll { (id, hiddenRevision) ->
+                    target.rows[id]?.let { !it.hasUnverifiedBody && (it.contentRevision ?: -1L) > hiddenRevision } == true
+                }
+                val visibleRows = target.rows.values.filterNot { it.id in projectionRetractions }
+                visibleRows.filter { it.id in pageIds } to visibleRows
             }
             activeConversationChanged()
             rows

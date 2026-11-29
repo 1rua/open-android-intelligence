@@ -56,6 +56,10 @@ internal object RemoteBodyVisibility {
         }
     }
 
+    fun declaresBodySource(value: JsonValue): Boolean = metadata(value).any { node ->
+        declaredSources(node).isNotEmpty() || declaredRoles(node).isNotEmpty()
+    }
+
     fun hasAssistantBlockSource(value: JsonValue): Boolean = sourceKind(value) in assistantSources && allowsAssistantBody(value)
 
     private val hiddenFlags = setOf(

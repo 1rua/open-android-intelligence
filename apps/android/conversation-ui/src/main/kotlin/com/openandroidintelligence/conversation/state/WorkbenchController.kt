@@ -159,6 +159,8 @@ class WorkbenchController(
     private val canReadConversations: () -> Boolean = { true },
     /** Cache-First 冷启动阶段以离线只读态构造，后台建链成功后原地升级为在线态。 */
     private val initialOnline: Boolean = allowSending,
+    /** 发送记录可借用宿主镜像，工作台 checkpoint 及镜像关闭仍由持有者管理。 */
+    private val sendAtomPersistence: WorkbenchPersistence? = persistence,
 ) : AutoCloseable {
     private val controllerJob=SupervisorJob(scope.coroutineContext[Job])
     // 控制器协程里的未捕获异常只应结束这一条订阅，而不是带走整个进程：
@@ -528,10 +530,10 @@ class WorkbenchController(
     /** 构造器由宿主在 IO 调用；仅装载选中线程和明确保留的待恢复批次。 */
     private fun hydrateInitialSendAtoms(threadIds: Set<String>) {
         threadIds.forEach { threadId ->
-            val saved=persistence?.loadSendAtoms(threadId).orEmpty()
+            val saved=sendAtomPersistence?.loadSendAtoms(threadId).orEmpty()
             val recovered=recoveredAtoms(saved)
-            if (recovered!=saved) persistence?.saveSendAtoms(threadId,recovered)
-            val latest=if (recovered!=saved && persistence!=null) persistence.loadSendAtoms(threadId) else recovered
+            if (recovered!=saved) sendAtomPersistence?.saveSendAtoms(threadId,recovered)
+            val latest=if (recovered!=saved && sendAtomPersistence!=null) sendAtomPersistence.loadSendAtoms(threadId) else recovered
             sendAtomsByThread[threadId]=latest.associateByTo(linkedMapOf()) { it.clientMessageId.value }
         }
     }
@@ -542,9 +544,10 @@ class WorkbenchController(
             val epoch=sendAtomsEpoch
             val saved=loadSendAtomsOnIo(threadId)
             if (epoch!=sendAtomsEpoch) continue
-            val recovered=if (threadId in sendAtomsByThread) saved else recoveredAtoms(saved)
+            // 借用宿主镜像的界面可能读到另一界面正在提交的发送记录。
+            val recovered=if (persistence != null && threadId !in sendAtomsByThread) recoveredAtoms(saved) else saved
             if (recovered!=saved) saveAtoms(threadId,recovered)
-            val latest=if (recovered!=saved && persistence!=null) loadSendAtomsOnIo(threadId) else recovered
+            val latest=if (recovered!=saved) loadSendAtomsOnIo(threadId) else recovered
             if (epoch!=sendAtomsEpoch) continue
             currentCoroutineContext().ensureActive()
             check(!closed) { "WORKBENCH_CLOSED" }
@@ -555,7 +558,7 @@ class WorkbenchController(
     }
 
     private suspend fun saveAtoms(threadId: String, atoms: List<LocalSendAtom>) {
-        val store=persistence ?: return
+        val store=sendAtomPersistence ?: return
         withContext(persistenceDispatcher) {
             val durable=store as? AwaitableWorkbenchPersistence
             if (durable!=null) durable.saveSendAtomsDurably(threadId,atoms) else store.saveSendAtoms(threadId,atoms)
@@ -564,7 +567,7 @@ class WorkbenchController(
 
     /** 媒体与发送恢复统一等待磁盘读取，不能依赖 SQLite 明文缓存永远命中。 */
     private suspend fun loadSendAtomsOnIo(threadId: String): List<LocalSendAtom> {
-        val store=persistence ?: return atomsFor(threadId).values.toList()
+        val store=sendAtomPersistence ?: return atomsFor(threadId).values.toList()
         return withContext(persistenceDispatcher) { store.loadSendAtoms(threadId) }
     }
 
@@ -576,7 +579,7 @@ class WorkbenchController(
         existing[clientId] = updated
         saveAtoms(threadId, existing.values.toList())
         var epoch=sendAtomsEpoch
-        var latest=if (persistence!=null) loadSendAtomsOnIo(threadId) else existing.values.toList()
+        var latest=if (sendAtomPersistence!=null) loadSendAtomsOnIo(threadId) else existing.values.toList()
         while (epoch!=sendAtomsEpoch) { epoch=sendAtomsEpoch; latest=loadSendAtomsOnIo(threadId) }
         currentCoroutineContext().ensureActive()
         check(!closed) { "WORKBENCH_CLOSED" }
@@ -613,7 +616,7 @@ class WorkbenchController(
                     else atom
                 }
                 if (updated != latest) saveAtoms(threadId,updated)
-                val durable = if (persistence != null) loadSendAtomsOnIo(threadId) else updated
+                val durable = if (sendAtomPersistence != null) loadSendAtomsOnIo(threadId) else updated
                 sendAtomsByThread[threadId] = durable.associateByTo(linkedMapOf()) { it.clientMessageId.value }
                 durable.forEach(activeWork::atomChanged)
             }
@@ -2254,7 +2257,7 @@ class WorkbenchController(
         failedSubmission = recoveredAttachmentSubmissions[threadId] ?: failedSubmission?.takeIf { it.conversationId == threadId }
         draftRevision = savedComposer?.revision ?: restored?.draftRevision ?: 0L
         onActiveThreadChanged(threadId)
-        if (persistence==null) sendAtomsByThread.putIfAbsent(threadId,linkedMapOf())
+        if (sendAtomPersistence==null) sendAtomsByThread.putIfAbsent(threadId,linkedMapOf())
         mirrored.clear(); streamPresentations.clear()
         renderedEntryCache.clear()
         mirroredRevisions.clear()
@@ -2311,7 +2314,7 @@ class WorkbenchController(
                     }
                 } ?: savedComposer?.text.orEmpty(),
                 attachments = restored?.attachments ?: savedComposer?.attachments.orEmpty(),
-                historyHydrated = memory?.hydrated == true || persistence==null,
+                historyHydrated = memory?.hydrated == true || sendAtomPersistence==null,
                 timeline = if (memory != null) renderTimeline(waitingRows).let { rows ->
                     if (rows.isEmpty()) Loadable.Empty else Loadable.Ready(rows)
                 } else Loadable.Loading,
@@ -5502,7 +5505,7 @@ class WorkbenchController(
                     }
                     if (reconciled!=latestAtoms) saveAtoms(threadId,reconciled)
                     var epoch=sendAtomsEpoch
-                    var latest=if (persistence!=null) loadSendAtomsOnIo(threadId) else reconciled
+                    var latest=if (sendAtomPersistence!=null) loadSendAtomsOnIo(threadId) else reconciled
                     while (epoch!=sendAtomsEpoch) { epoch=sendAtomsEpoch; latest=loadSendAtomsOnIo(threadId) }
                     currentCoroutineContext().ensureActive()
                     if (!closed) sendAtomsByThread[threadId]=latest.associateByTo(linkedMapOf()) { it.clientMessageId.value }

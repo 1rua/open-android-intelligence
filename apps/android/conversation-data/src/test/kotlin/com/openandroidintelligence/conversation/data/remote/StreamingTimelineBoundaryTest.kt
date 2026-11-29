@@ -122,6 +122,29 @@ class StreamingTimelineBoundaryTest {
     }
 
     @Test
+    fun `Harness助手正文只拼接属于助手的分片与历史块`() {
+        val target = projection()
+        fun frame(raw: JsonValue) = obj("type" to "assistant-stream", "frame" to raw)
+        fun text(index: Int, value: String, kind: String?) = frame(obj("type" to "chunk", "attemptId" to "a",
+            "index" to index, "chunk" to obj("type" to "text-delta", "index" to 0, "text" to value,
+                "source" to kind?.let { obj("kind" to it) })))
+        target.accept(frame(obj("type" to "start", "attemptId" to "a", "turn" to 1, "nextIndex" to 0)))
+        target.accept(text(0, "已验证", "model"))
+        assertTrue(target.accept(text(1, "其他用户", "user")).isEmpty())
+        assertTrue(target.accept(text(2, "来源未知", "adapter-internal")).isEmpty())
+        assertTrue(target.accept(text(3, "来源未知的续段", null)).isEmpty())
+        assertEquals(listOf(MessagePart.Text("已验证正文")), target.accept(text(4, "正文", "model"))
+            .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message.parts)
+        assertTrue(target.accept(obj("type" to "assistant-stream", "source" to obj("kind" to "user"), "frame" to obj(
+            "type" to "chunk", "attemptId" to "a", "index" to 5,
+            "chunk" to obj("type" to "text-delta", "index" to 0, "text" to "外层异源内容")))).isEmpty())
+        val history = durable(1, "assistant/message", obj("id" to "assistant", "source" to obj("kind" to "model"),
+            "content" to listOf(part("历史正文"), obj("type" to "text", "text" to "异源", "source" to obj("kind" to "user")))))
+        assertEquals(listOf(MessagePart.Text("历史正文")), target.accept(history, history = true)
+            .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message.parts)
+    }
+
+    @Test
     fun `Codex同一工具的条目和调用标识可以交替更新`() {
         val target = RemoteTimelineProjection("s", nativeSessionId = "s", backend = "codex")
         fun frame(method: String, vararg fields: Pair<String, Any?>) = obj(
@@ -159,6 +182,49 @@ class StreamingTimelineBoundaryTest {
         assertEquals(call.generationId, result.generationId)
         assertEquals(NativeExecutionStatus.COMPLETED, result.executionSteps.single().status)
         assertEquals("结果", result.executionSteps.single().output)
+    }
+
+    @Test
+    fun `ACP上一轮结束后的先到结果由新调用认领`() {
+        val target = RemoteTimelineProjection("s", nativeSessionId = "s", backend = "claude")
+        target.beginTurn("old")
+        target.accept(acp("agent_message_chunk", "content" to part("旧轮正文")))
+        target.accept(acp("prompt_completed", "stopReason" to "end_turn"))
+        assertTrue(target.accept(acp("tool_call_update", "toolCallId" to "future", "status" to "completed", "rawOutput" to "先到结果")).isEmpty())
+        assertEquals("old", target.generationId)
+        val started = target.accept(acp("tool_call", "toolCallId" to "future", "title" to "read_file"))
+            .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message
+        assertTrue(started.generationId != "old")
+        assertEquals(NativeExecutionStatus.COMPLETED, started.executionSteps.single().status)
+        assertEquals("先到结果", started.executionSteps.single().output)
+    }
+
+    @Test
+    fun `ACP两次连接中的合成行和轮次身份不会冲突`() {
+        fun reply(text: String) = RemoteTimelineProjection("s", nativeSessionId = "s", backend = "claude")
+            .accept(acp("agent_message_chunk", "content" to part(text)))
+            .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message
+        val first = reply("第一次连接的回答")
+        val second = reply("重连后的回答")
+        assertTrue(first.id != second.id)
+        assertTrue(first.generationId != second.generationId)
+        assertEquals(listOf(MessagePart.Text("第一次连接的回答")), first.parts)
+    }
+
+    @Test
+    fun `Codex刷新时可信附件不覆盖已验证的同条回答`() {
+        val target = RemoteTimelineProjection("s", nativeSessionId = "s", backend = "codex")
+        target.accept(obj("method" to "item/agentMessage/delta", "params" to obj(
+            "threadId" to "s", "turnId" to "t", "itemId" to "answer", "delta" to "可信回答")))
+        val history = durable(1, "assistant/message", obj("turnId" to "t", "message" to obj(
+            "id" to "answer", "source" to obj("kind" to "model"), "content" to listOf(
+                part("缺少可信来源的正文"), obj("type" to "image", "id" to "image-1", "name" to "图.png"),
+            ),
+        )))
+        val row = target.accept(history, history = true, historyRead = 1L)
+            .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message
+        assertEquals(listOf(MessagePart.Text("可信回答")), row.parts.filterIsInstance<MessagePart.Text>())
+        assertEquals(1, row.parts.filterIsInstance<MessagePart.Attachment>().size)
     }
 
     @Test

@@ -1979,6 +1979,23 @@ class CrossBackendExecutionOrderTest {
         }
     }
 
+    @Test
+    fun `同页图片不能重新显示已撤下的助手正文`() = runTest {
+        val hidden = durable(1, "assistant/message", obj("id" to "reply", "isMeta" to true, "text" to "宿主内部正文"))
+        val incomplete = durable(2, "assistant/message", obj("id" to "reply", "content" to listOf(
+            obj("type" to "text", "text" to "无来源正文"), obj("type" to "image", "id" to "image-1"),
+        )))
+        val repo = historyRepository("codex", listOf(hidden, incomplete))
+        try {
+            val page = repo.timeline(local, PageRequest())
+            assertEquals(setOf("reply"), page.projectionRetractions.keys)
+            assertTrue(page.messages.isEmpty())
+            assertTrue(page.deletedMessageIds.isEmpty())
+        } finally {
+            repo.close()
+        }
+    }
+
     private fun kotlinx.coroutines.test.TestScope.historyRepository(
         backend: String,
         records: List<JsonValue>,
