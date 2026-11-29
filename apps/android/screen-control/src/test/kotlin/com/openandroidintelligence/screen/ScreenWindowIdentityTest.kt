@@ -77,6 +77,18 @@ class ScreenWindowIdentityTest {
         assertEquals(0, reads)
     }
 
+    @Test fun 无关的无根窗口不会掩盖已核对的前台滚动窗口() {
+        val listWindow = window(17, "org.example.list")
+        Shadow.extract<ShadowAccessibilityWindowInfo>(listWindow).setFocused(true)
+        system.listed = listOf(window(11, null, active = false, readable = false), listWindow)
+        val captured = AndroidAccessibilityRuntime(service).windows()
+        try {
+            val verified = captured.activeApplicationWindow()
+            assertEquals(17, verified?.id)
+            assertEquals("org.example.list", verified?.packageName)
+        } finally { captured.windows.forEach { it.root.close() } }
+    }
+
     @Test fun 活动业务窗口缺失不唯一或身份不全时保留业务树并留空身份对() {
         system.activeRoot = { window(27, "org.example.later").root }
         for (listed in listOf(listOf(window(17, "org.example.one", active = false)),

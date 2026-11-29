@@ -105,6 +105,7 @@ class AndroidAccessibilityRuntimeTest {
     }
 
     @Suppress("DEPRECATION")
+    @Config(sdk = [33], shadows = [ScrollCacheServiceShadow::class])
     @Test fun 重叠滚动在系统派发前发现应用窗失去焦点时拒绝() {
         val root = AccessibilityNodeInfo.obtain().apply {
             packageName = "org.example.list"
@@ -139,6 +140,7 @@ class AndroidAccessibilityRuntimeTest {
                     dispatch(before = { reachedDispatch = true; installWindow(false) }), verifiedWindow)
             }.exceptionOrNull()
             assertTrue(reachedDispatch)
+            assertEquals(1, Shadow.extract<ScrollCacheServiceShadow>(service).cacheClears)
             assertEquals("SCREEN_STALE_REFERENCE", (failure as? ScreenOperationException)?.code)
             assertFalse(dispatched)
         } finally { root.recycle() }
@@ -404,4 +406,16 @@ class RefreshRevokingNodeShadow : ShadowAccessibilityNodeInfo() {
     companion object { var afterRefresh: (() -> Unit)? = null }
     @Implementation
     protected override fun refresh(): Boolean = super.refresh().also { afterRefresh?.invoke() }
+}
+
+@Implements(AccessibilityService::class)
+class ScrollCacheServiceShadow : ShadowAccessibilityService() {
+    var cacheClears = 0
+        private set
+
+    @Implementation
+    protected fun clearCache(): Boolean {
+        cacheClears++
+        return true
+    }
 }

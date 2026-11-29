@@ -46,11 +46,9 @@ class ScreenControlLease internal constructor(
         ensureCurrent()
         recordDispatch?.invoke()
         try {
-            if (recordDispatch != null) {
-                revalidateTarget()
-                ensureCurrent()
-            }
+            if (recordDispatch != null) revalidateTarget()
             finalSystemCheck()
+            ensureCurrent()
         } catch (failure: Exception) {
             // 只有持久写入后的首次检查能证明请求还未进入任何系统调用。
             if (recordDispatch == null || systemEffectMayHaveStarted) throw failure

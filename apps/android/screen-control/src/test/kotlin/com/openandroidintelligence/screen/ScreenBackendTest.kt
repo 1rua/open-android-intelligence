@@ -386,6 +386,9 @@ class ScreenBackendTest {
             fails("SCREEN_LOCAL_UI_PROTECTED") { backend.executeLeased(revision, ScreenAction.Click("w1:0")) }
             assertTrue(backend.executeLeased(revision, ScreenAction.Scroll("w1:0", "forward")).performed)
             assertEquals(listOf("node:SCROLL_FORWARD"), runtime.effects)
+            val verified = runtime.lastProtectedScrollWindow
+            assertEquals(1, verified?.id)
+            assertEquals("org.example.app", verified?.packageName)
         } finally { registry.current = null }
     }
 
@@ -413,6 +416,7 @@ private class FakeRuntime : ScreenRuntime {
     val effects = mutableListOf<String>()
     var gestureCompletion: CompletableDeferred<Boolean>? = null
     var beforeNative: () -> Unit = {}
+    var lastProtectedScrollWindow: ScreenWindowState? = null
     override fun availability() = denial
     override fun generation() = sequence
     override fun controlGeneration() = controlSequenceOverride ?: sequence
@@ -457,6 +461,7 @@ private class FakeRuntime : ScreenRuntime {
         dispatch: ScreenDispatch, protectedScrollWindow: ScreenWindowState?): Boolean {
         beforeNative()
         dispatch.before {}
+        lastProtectedScrollWindow = protectedScrollWindow
         effects += "node:$action" + (text?.let { ":$it" } ?: "")
         return true
     }

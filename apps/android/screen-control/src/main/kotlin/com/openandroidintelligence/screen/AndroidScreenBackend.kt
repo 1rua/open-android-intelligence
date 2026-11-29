@@ -86,7 +86,10 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
             val active = windows.singleOrNull { it.window.active }?.takeIf {
                 !it.packageName.isNullOrBlank() && it.window.id in 0 until Int.MAX_VALUE
             }
-            val observed = windowCapture.observed?.takeIf { it.matchesBusinessWindows(windows) }
+            // 整体快照仍要求所有业务窗口身份可核对。单独的前台滚动证明只使用当前应用窗。
+            val observed = windowCapture.observed?.takeIf { observed ->
+                observed.targets.none { it.packageName.isNullOrBlank() } && observed.matchesBusinessWindows(windows)
+            }
             val snapshot = reader.capture(windows, display, generation, active?.packageName, active?.window?.id,
                 controlGeneration.takeIf { observed != null })
             if (runtime.generation() != generation || runtime.display() != display) throw ScreenOperationException("SCREEN_CHANGED")

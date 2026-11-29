@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Path
 import android.graphics.Rect
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -119,10 +120,7 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
                         state.id !in observed.ownOverlayIds || !protection.covers(state.bounds)
                     } else state.packageName.isNullOrBlank()
                 }) throw ScreenOperationException("SCREEN_REDACTION_UNPROVABLE")
-            return ScreenWindowCapture(result, observed.takeUnless { observation ->
-                // 已确认的本机浮层允许暂时无根。其他窗口身份未知时仍不建立目标基线。
-                observation.targets.any { it.packageName.isNullOrBlank() }
-            })
+            return ScreenWindowCapture(result, observed)
         } catch (failure: Exception) {
             result.forEach { it.root.close() }
             throw when (failure) {
@@ -157,12 +155,17 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
                 children += target
             }
             val node = target as AndroidTreeNode
-            if (!node.raw.refresh() || !node.visible || ScreenTreeReader().describe(node, expected.nodeId, expected.windowId,
-                    expected.parentId, expected.depth) != expected) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
-            if (protectedScrollWindow != null &&
-                (node.raw.windowId != protectedScrollWindow.id || node.raw.packageName?.toString() != protectedScrollWindow.packageName)) {
-                throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+            fun requireCurrentNode() {
+                if (!node.raw.refresh() || !node.visible || ScreenTreeReader().describe(node, expected.nodeId,
+                        expected.windowId, expected.parentId, expected.depth) != expected) {
+                    throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+                }
+                if (protectedScrollWindow != null &&
+                    (node.raw.windowId != protectedScrollWindow.id || node.raw.packageName?.toString() != protectedScrollWindow.packageName)) {
+                    throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+                }
             }
+            requireCurrentNode()
             checkGeneration(generation)
             val nativeAction = when (action) {
                 NativeNodeAction.CLICK -> AccessibilityNodeInfo.ACTION_CLICK
@@ -180,9 +183,9 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
             } else null
             dispatch.before {
                 if (protectedScrollWindow != null) {
-                    // 持久派发记录写入后，再核对系统中焦点仍属于同一应用窗。
-                    val current = ScreenAccessibilityConnection.observeWindows(service())?.targets?.singleOrNull { it.active }
-                    if (current != protectedScrollWindow) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+                    // 持久派发记录写入后，重新向系统核对焦点和节点。
+                    requireCurrentScrollWindow(protectedScrollWindow)
+                    requireCurrentNode()
                 }
                 checkGeneration(generation)
             }
@@ -195,6 +198,23 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
             children.asReversed().forEach { it.close() }
             windows.forEach { it.root.close() }
         }
+    }
+
+    private fun requireCurrentScrollWindow(expected: ScreenWindowState) {
+        val currentService = service()
+        val matches = if (Build.VERSION.SDK_INT >= 33 && currentService.clearCache()) {
+            ScreenAccessibilityConnection.observeWindows(currentService)?.targets?.singleOrNull { it.active } == expected
+        } else {
+            // Android 12 用系统焦点查询和活动根确认身份。窗口列表本身可能来自缓存。
+            fun belongsToTarget(node: AccessibilityNodeInfo?): Boolean {
+                if (node == null) return false
+                return try { node.windowId == expected.id && node.packageName?.toString() == expected.packageName }
+                finally { recycle(node) }
+            }
+            belongsToTarget(currentService.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)) &&
+                belongsToTarget(currentService.rootInActiveWindow)
+        }
+        if (!matches) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
     }
 
     override suspend fun gesture(points: List<Pair<Int, Int>>, durationMs: Long, generation: Long,
