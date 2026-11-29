@@ -430,6 +430,7 @@ class ScrollCacheServiceShadow : ShadowAccessibilityService() {
 @Implements(AccessibilityService::class)
 class SnapshotWindowServiceShadow : ShadowAccessibilityService() {
     var failClear = false
+    var onCacheClear: ((Int) -> Unit)? = null
     var cacheClears = 0
         private set
 
@@ -441,6 +442,7 @@ class SnapshotWindowServiceShadow : ShadowAccessibilityService() {
     protected fun clearCache(): Boolean {
         if (failClear) throw IllegalStateException("模拟缓存刷新失败")
         cacheClears++
+        onCacheClear?.invoke(cacheClears)
         return true
     }
 }

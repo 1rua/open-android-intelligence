@@ -33,6 +33,14 @@ import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+internal val SYSTEM_NAVIGATION_ACTION_IDS = mapOf(
+    "back" to AccessibilityService.GLOBAL_ACTION_BACK,
+    "home" to AccessibilityService.GLOBAL_ACTION_HOME,
+    "recents" to AccessibilityService.GLOBAL_ACTION_RECENTS,
+    "notifications" to AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS,
+    "quickSettings" to AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS,
+)
+
 internal class AndroidAccessibilityRuntime(private val context: Context) : ScreenRuntime {
     private fun service(): ScreenAccessibilityService = ScreenAccessibilityConnection.service
         ?: throw ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE")
@@ -311,16 +319,9 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
 
     override fun global(action: String, generation: Long, dispatch: ScreenDispatch): Boolean {
         checkGeneration(generation)
-        val nativeAction = when (action) {
-            "back" -> AccessibilityService.GLOBAL_ACTION_BACK
-            "home" -> AccessibilityService.GLOBAL_ACTION_HOME
-            "recents" -> AccessibilityService.GLOBAL_ACTION_RECENTS
-            "notifications" -> AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS
-            "quickSettings" -> AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS
-            else -> throw ScreenOperationException("SCHEMA_INVALID")
-        }
+        val nativeAction = SYSTEM_NAVIGATION_ACTION_IDS[action] ?: throw ScreenOperationException("SCHEMA_INVALID")
         val accessibility = service()
-        dispatch.before { checkGeneration(generation) }
+        dispatch.before { if (!dispatch.rechecksApplication) checkGeneration(generation) }
         return try { accessibility.performGlobalAction(nativeAction).also { if (it) dispatch.confirm() } }
         catch (_: SecurityException) { throw ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE") }
     }

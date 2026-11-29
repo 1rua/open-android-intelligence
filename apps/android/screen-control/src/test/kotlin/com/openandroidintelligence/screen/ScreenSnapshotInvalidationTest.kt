@@ -53,6 +53,13 @@ import org.robolectric.util.ReflectionHelpers
 class ScreenSnapshotInvalidationTest {
     private lateinit var service: ScreenAccessibilityService
     private lateinit var shadowService: ShadowAccessibilityService
+    private val navigationActions = listOf(
+        "back" to AccessibilityService.GLOBAL_ACTION_BACK,
+        "home" to AccessibilityService.GLOBAL_ACTION_HOME,
+        "recents" to AccessibilityService.GLOBAL_ACTION_RECENTS,
+        "notifications" to AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS,
+        "quickSettings" to AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS,
+    )
 
     @Before
     fun prepare() {
@@ -217,16 +224,160 @@ class ScreenSnapshotInvalidationTest {
             port.execute(request, ControlOperation.Screen(snapshot, ScreenAction.Click(x = 20, y = 5)), {}, { false })
         }.exceptionOrNull()
         assertEquals("SNAPSHOT_STALE", (statusClick as? ControlRequestException)?.code)
-        val systemHome = runCatching {
-            port.execute(request, ControlOperation.Screen(snapshot, ScreenAction.Global("home")), {}, { false })
-        }.exceptionOrNull()
-        assertEquals("SNAPSHOT_STALE", (systemHome as? ControlRequestException)?.code)
-        assertTrue(shadowService.globalActionsPerformed.isEmpty())
         val result = port.execute(request,
             ControlOperation.Screen(snapshot, ScreenAction.Scroll("w$TARGET_WINDOW_ID:0", "forward")), {}, { false })
         assertEquals(ControlValue.Boolean(true), result.result.values["performed"])
         assertEquals(listOf(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD), actions)
         assertEquals(generation + 1, ScreenAccessibilityConnection.generation)
+    }
+
+    @Test
+    @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
+    fun 已核实窗口只刷新状态栏时系统导航仍能派发() = runTest {
+        val port = realScreenPort()
+        val request = request("navigation-status-refresh")
+        installTargetAndStatusBarWindows("1 KB/s", missingChild = false, missingAuxiliaryChild = true)
+        val snapshot = port.execute(request, ControlOperation.DumpTree(ScreenReadQuery()), {}, { true })
+        assertEquals(ControlValue.Boolean(true), snapshot.result.values["truncated"])
+        dispatchNetworkSpeedText(installTargetAndStatusBarWindows("9 KB/s", missingChild = false, missingAuxiliaryChild = true))
+        for ((action, _) in navigationActions) {
+            val result = port.execute(request, ControlOperation.Screen(snapshotId(snapshot), ScreenAction.Global(action)), {}, { false })
+            assertEquals(ControlValue.Boolean(true), result.result.values["performed"])
+        }
+        assertEquals(navigationActions.map { it.second }, shadowService.globalActionsPerformed)
+    }
+
+    @Test
+    @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
+    fun 可见输入法或第三方浮层时返回仍须校验完整快照() = runTest {
+        val port = realScreenPort()
+        for (type in listOf(AccessibilityWindowInfo.TYPE_INPUT_METHOD, AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY)) {
+            val request = request("navigation-interceptor-$type")
+            fun install(speed: String): AccessibilityNodeInfo {
+                val label = installTargetAndStatusBarWindows(speed, missingChild = false, missingAuxiliaryChild = true)
+                val interceptor = window(58, type, active = false, focused = false,
+                    packageName = THIRD_PARTY_OVERLAY_PACKAGE, bounds = Rect(10, 80, 100, 200))
+                shadowService.setWindows(service.windows + interceptor)
+                return label
+            }
+            install("1 KB/s")
+            val snapshot = port.execute(request, ControlOperation.DumpTree(ScreenReadQuery()), {}, { true })
+            dispatchNetworkSpeedText(install("9 KB/s"))
+            val failure = runCatching {
+                port.execute(request, ControlOperation.Screen(snapshotId(snapshot), ScreenAction.Global("back")), {}, { false })
+            }.exceptionOrNull()
+            assertEquals("窗口类型 $type 的真实结果 $failure", "SNAPSHOT_STALE", (failure as? ControlRequestException)?.code)
+        }
+        assertTrue(shadowService.globalActionsPerformed.isEmpty())
+    }
+
+    @Test
+    @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
+    fun 未获焦的输入法允许已核实的桌面操作而外部浮层不允许() = runTest {
+        val port = realScreenPort()
+        for (type in listOf(AccessibilityWindowInfo.TYPE_INPUT_METHOD, AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY)) {
+            val request = request("home-interceptor-$type")
+            fun install(speed: String): AccessibilityNodeInfo {
+                val label = installTargetAndStatusBarWindows(speed, missingChild = false, missingAuxiliaryChild = true)
+                val interceptor = window(58, type, active = false, focused = false,
+                    packageName = THIRD_PARTY_OVERLAY_PACKAGE, bounds = Rect(10, 80, 100, 200))
+                shadowService.setWindows(service.windows + interceptor)
+                return label
+            }
+            install("1 KB/s")
+            val snapshot = port.execute(request, ControlOperation.DumpTree(ScreenReadQuery()), {}, { true })
+            dispatchNetworkSpeedText(install("9 KB/s"))
+            val result = runCatching {
+                port.execute(request, ControlOperation.Screen(snapshotId(snapshot), ScreenAction.Global("home")), {}, { false })
+            }
+            if (type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                assertEquals(ControlValue.Boolean(true), result.getOrThrow().result.values["performed"])
+            } else {
+                assertEquals("SNAPSHOT_STALE", (result.exceptionOrNull() as? ControlRequestException)?.code)
+            }
+        }
+        assertEquals(listOf(AccessibilityService.GLOBAL_ACTION_HOME), shadowService.globalActionsPerformed)
+    }
+
+    @Test
+    @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
+    fun 现有本机浮层在最终复核时获得焦点会阻止所有全局导航() = runTest {
+        val port = realScreenPort()
+        val shadow = Shadow.extract<SnapshotWindowServiceShadow>(service)
+        for ((action, _) in navigationActions) {
+            val request = request("navigation-overlay-focus-$action")
+            fun install(speed: String, focused: Boolean = false): AccessibilityNodeInfo {
+                val label = installTargetAndStatusBarWindows(speed, missingChild = false, missingAuxiliaryChild = true)
+                val overlay = window(OVERLAY_WINDOW_ID, AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY,
+                    active = false, focused = focused, packageName = service.packageName, bounds = Rect(10, 80, 70, 150))
+                shadowService.setWindows(service.windows + overlay)
+                return label
+            }
+            install("1 KB/s")
+            val snapshot = port.execute(request, ControlOperation.DumpTree(ScreenReadQuery()), {}, { true })
+            dispatchNetworkSpeedText(install("9 KB/s"))
+            val clearsBefore = shadow.cacheClears
+            var focused = false
+            val failure = runCatching {
+                port.execute(request, ControlOperation.Screen(snapshotId(snapshot), ScreenAction.Global(action)), revalidate = {
+                    if (shadow.cacheClears == clearsBefore + 1 && !focused) {
+                        install("9 KB/s", focused = true)
+                        focused = true
+                    }
+                }, mayRead = { false })
+            }.exceptionOrNull()
+            assertTrue("$action 必须到达复核后的焦点变化", focused)
+            assertEquals(clearsBefore + 2, shadow.cacheClears)
+            assertEquals("SNAPSHOT_STALE", (failure as? ScreenEffectNotStartedException)?.code)
+        }
+        assertTrue(shadowService.globalActionsPerformed.isEmpty())
+    }
+
+    @Test
+    @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
+    fun 最后读取系统窗口时撤权应阻止已确认的系统导航() = runTest {
+        val port = realScreenPort()
+        val shadow = Shadow.extract<SnapshotWindowServiceShadow>(service)
+        val request = request("navigation-revoked-during-final-window-read")
+        installTargetAndStatusBarWindows("1 KB/s", missingChild = false, missingAuxiliaryChild = true)
+        val snapshot = port.execute(request, ControlOperation.DumpTree(ScreenReadQuery()), {}, { true })
+        dispatchNetworkSpeedText(installTargetAndStatusBarWindows("9 KB/s", missingChild = false, missingAuxiliaryChild = true))
+        var revoked = false
+        shadow.onCacheClear = { if (it == 2) revoked = true }
+        val failure = runCatching {
+            port.execute(request, ControlOperation.Screen(snapshotId(snapshot), ScreenAction.Global("quickSettings")), revalidate = {
+                if (revoked) throw ControlRequestException("LOCAL_AUTHORIZATION_CHANGED")
+            }, mayRead = { false })
+        }.exceptionOrNull()
+        assertTrue(revoked)
+        assertTrue(shadowService.globalActionsPerformed.isEmpty())
+        assertEquals("LOCAL_AUTHORIZATION_CHANGED", (failure as? ScreenEffectNotStartedException)?.code)
+    }
+
+    @Test
+    @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
+    fun 新前台焦点在最终批准后出现时拒绝全局导航() = runTest {
+        val port = realScreenPort()
+        val shadow = Shadow.extract<SnapshotWindowServiceShadow>(service)
+        val request = request("navigation-late-focused-window")
+        installTargetAndStatusBarWindows("1 KB/s", missingChild = false, missingAuxiliaryChild = true)
+        val snapshot = port.execute(request, ControlOperation.DumpTree(ScreenReadQuery()), {}, { true })
+        dispatchNetworkSpeedText(installTargetAndStatusBarWindows("9 KB/s", missingChild = false, missingAuxiliaryChild = true))
+        var switched = false
+        val failure = runCatching {
+            port.execute(request, ControlOperation.Screen(snapshotId(snapshot), ScreenAction.Global("back")), revalidate = {
+                if (shadow.cacheClears == 1 && !switched) {
+                    val dialog = window(58, AccessibilityWindowInfo.TYPE_SYSTEM, active = true, focused = true,
+                        packageName = SYSTEM_UI, bounds = Rect(10, 40, 80, 160))
+                    shadowService.setWindows(service.windows + dialog)
+                    switched = true
+                }
+            }, mayRead = { false })
+        }.exceptionOrNull()
+        assertTrue(switched)
+        assertEquals(2, shadow.cacheClears)
+        assertEquals("SNAPSHOT_STALE", (failure as? ScreenEffectNotStartedException)?.code)
+        assertTrue(shadowService.globalActionsPerformed.isEmpty())
     }
 
     @Test

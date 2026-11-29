@@ -145,6 +145,7 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
                 val snapshot = tree.snapshot
                 val needsScopedRevision = expectedRevision != snapshot.revision
                 val coordinateAction = action.isCoordinateAction()
+                val recheckScopedTopology = coordinateAction || action is ScreenAction.Global
                 val scopedApplication = activeApplication?.takeIf {
                     (needsScopedRevision || coordinateAction) && foregroundRevision != null &&
                         foregroundRevision == snapshot.foregroundRevision && actionTargetsApplication(action, captured, it)
@@ -184,8 +185,8 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
                     lease.beforeSystemEffect(check, refresh) {
                         checkSystemTarget()
                         if (scopedApplication != null) {
-                            // 坐标由系统按当时的窗口栈投递。最后一次授权复核结束后再读窗口几何。
-                            val finalWindows = if (coordinateAction) runtime.freshControlTopology() else verified.observed
+                            // 坐标和系统导航由 Android 按当前窗口派发。最后一次授权复核后再读取窗口和焦点。
+                            val finalWindows = if (recheckScopedTopology) runtime.freshControlTopology() else verified.observed
                             if (finalWindows?.targets != verified.observed?.targets ||
                                 !actionTargetsApplication(action, verified, scopedApplication, finalWindows)) {
                                 throw ScreenOperationException("SCREEN_STALE_REFERENCE")
@@ -198,6 +199,11 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
                                 it.windowId == scopedApplication.id && action.x in it.bounds.left until it.bounds.right &&
                                     action.y in it.bounds.top until it.bounds.bottom
                             }.associate { it.nodeId to it.selected }
+                        }
+                        if (scopedApplication != null && recheckScopedTopology) {
+                            // 系统窗口读取可能跨过撤权或到期时间，实际派发前再次核对租约。
+                            lease.ensureCurrent()
+                            if (runtime.generation() != verified.generation) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
                         }
                     }
                 }, confirm = lease::confirmSystemEffect, rechecksApplication = scopedApplication != null)
@@ -294,7 +300,7 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
                         guard(); runtime.gesture(points, ms, generation, dispatch, drag = true)
                     }
                     is ScreenAction.Global -> {
-                        if (action.globalAction !in setOf("back", "home", "recents", "notifications", "quickSettings")) throw ScreenOperationException("SCHEMA_INVALID")
+                        if (action.globalAction !in SYSTEM_NAVIGATION_ACTION_IDS) throw ScreenOperationException("SCHEMA_INVALID")
                         guard(); runtime.global(action.globalAction, generation, dispatch)
                     }
                     is ScreenAction.LaunchApp -> {
@@ -352,7 +358,17 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
             is ScreenAction.Scroll -> inApplication(action.nodeId)
             is ScreenAction.Swipe -> pathInApplication(action.x, action.y, action.endX, action.endY)
             is ScreenAction.Drag -> pathInApplication(action.x, action.y, action.endX, action.endY)
-            is ScreenAction.Global, is ScreenAction.LaunchApp -> false
+            is ScreenAction.Global -> {
+                // 只能从同一有焦点的业务应用派发。返回还可能由输入法接收，输入法可见时走整树门禁。
+                val windows = observed ?: return false
+                action.globalAction in SYSTEM_NAVIGATION_ACTION_IDS &&
+                    windows.targets.singleOrNull { it.active || it.focused } == application &&
+                    windows.targets.none {
+                        it.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY ||
+                            (action.globalAction == "back" && it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD)
+                    } && windows.auxiliary.none { it.active || it.focused }
+            }
+            is ScreenAction.LaunchApp -> false
         }
     }
 
