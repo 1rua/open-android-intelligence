@@ -746,8 +746,7 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
                     selection.identity != entry.identity || selector.select(entry.key, deliveryBinding.id) != selection) {
                     throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
                 }
-                if (isBackground() && (!grant.backgroundSync || "kernel.background.run" !in entry.primitives ||
-                        !isBackgroundEnabled(pluginId))) {
+                if (isBackground() && !allowsRemoteBackground(entry, grant)) {
                     throw CapabilityDenied("BACKGROUND_PERMISSION_REQUIRED")
                 }
                 requireRecordProviders(primitives)
@@ -933,6 +932,10 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
         val state = grants.state.value ?: return false
         return state.permits("kernel.background.run") && state.permits(identityGrantKey(identity, "kernel.background.run"))
     }
+
+    /** 后台运行须同时通过会话授权、能力声明和该插件独立的本机许可。 */
+    internal fun allowsRemoteBackground(entry: VerifiedCapability, grant: PairingGrant?): Boolean =
+        grant?.backgroundSync == true && "kernel.background.run" in entry.primitives && isBackgroundEnabled(entry.identity.pluginId)
 
     /** A separate, explicit Android-local background decision; ordinary defaults never change here. */
     fun setBackgroundEnabled(pluginId: String, enabled: Boolean) {

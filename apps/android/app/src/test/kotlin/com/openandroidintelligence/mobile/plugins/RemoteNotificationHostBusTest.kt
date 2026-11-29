@@ -325,6 +325,61 @@ class RemoteNotificationHostBusTest {
     }
 
     @Test
+    fun 通知自动允许不能借用其他插件的后台许可() = verifyBackgroundDenial(BundledPlugin.NOTIFICATIONS)
+
+    @Test
+    fun 通话自动允许不能借用其他插件的后台许可() = verifyBackgroundDenial(BundledPlugin.CALL_LOG)
+
+    private fun verifyBackgroundDenial(plugin: BundledPlugin) = withPhoneHost(plugin, enableSmsBackground = true) { host, phone, grants ->
+        val entry = host.entries(plugin.pluginId).single { it.id == "${plugin.pluginId}.query" }
+        host.setCapabilityPolicy(plugin.pluginId, entry.key, CapabilityPolicy(mode = CapabilityAuthorizationMode.AUTOMATIC))
+        assertTrue(host.isBackgroundEnabled(SMS_PLUGIN_ID))
+        assertTrue(grants.state.value?.asKernelGrant()?.backgroundSync == true)
+        assertFalse(host.isBackgroundEnabled(plugin.pluginId))
+        phone.register(access) { true }.use {
+            val task = phone.bus.create(access)
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val keyguard = shadowOf(app.getSystemService(KeyguardManager::class.java))
+            keyguard.setKeyguardLocked(true)
+            try {
+                val denied = submitAndRead(phone.bus, task, dataRequest("read-with-foreign-background-grant", plugin.pluginId))
+                assertEquals("denied", JsonFields.string(denied, "state"))
+                assertEquals("not_started", JsonFields.string(JsonFields.obj(JsonFields.field(denied, "execution")), "status"))
+                assertEquals("BACKGROUND_PERMISSION_REQUIRED", JsonFields.string(JsonFields.obj(JsonFields.field(denied, "error")), "code"))
+                assertTrue(systemQueries.isEmpty())
+                assertEquals(0, confirmations)
+            } finally { keyguard.setKeyguardLocked(false) }
+            val allowed = submitAndRead(phone.bus, task, dataRequest("read-on-return-to-foreground", plugin.pluginId))
+            assertEquals("completed", JsonFields.string(allowed, "state"))
+            assertEquals(1, systemQueries.size)
+            assertEquals(0, confirmations)
+        }
+    }
+
+    @Test
+    fun 前台通知的完成回执在锁屏后仍可复查但不交付正文() = withPhoneHost(enableSmsBackground = true) { host, phone, _ ->
+        val entry = host.entries(NOTIFICATION_PLUGIN_ID).single { it.id == "$NOTIFICATION_PLUGIN_ID.query" }
+        host.setCapabilityPolicy(NOTIFICATION_PLUGIN_ID, entry.key, CapabilityPolicy(mode = CapabilityAuthorizationMode.AUTOMATIC))
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val keyguard = shadowOf(app.getSystemService(KeyguardManager::class.java))
+        phone.register(access) { true }.use {
+            val task = phone.bus.create(access)
+            val request = notificationQuery("locked-after-completed-read")
+            val beforeLock = submitAndRead(phone.bus, task, request)
+            assertEquals(true, JsonFields.bool(beforeLock, "resultAvailable"))
+            keyguard.setKeyguardLocked(true)
+            try {
+                val receipt = JsonFields.obj(phone.bus.receipt(access, task, request.requestId))
+                assertEquals("completed", JsonFields.string(receipt, "state"))
+                assertEquals("succeeded", JsonFields.string(JsonFields.obj(JsonFields.field(receipt, "execution")), "status"))
+                assertEquals(false, JsonFields.bool(receipt, "resultAvailable"))
+                assertEquals(1, systemQueries.size)
+                assertEquals(0, confirmations)
+            } finally { keyguard.setKeyguardLocked(false) }
+        }
+    }
+
+    @Test
     fun automaticSmsReadKeepsScopeBackgroundAndWriteConfirmation() = withDataHost(BundledPlugin.SMS) { host, bus ->
         host.setBackgroundEnabled(SMS_PLUGIN_ID, false)
         assertFalse(host.isBackgroundEnabled(SMS_PLUGIN_ID))
@@ -369,6 +424,7 @@ class RemoteNotificationHostBusTest {
     private fun withPhoneHost(plugin: BundledPlugin = BundledPlugin.NOTIFICATIONS, providerId: String = plugin.pluginId,
         seedSmsJob: Boolean = false,
         allowNotificationSchedule: Boolean = false,
+        enableSmsBackground: Boolean = false,
         verify: suspend CoroutineScope.(ProductionPluginHost, RemotePhoneControlComposition, PairingGrantStateHolder) -> Unit) = runBlocking {
         assumeTrue(BuildConfig.ALLOW_RUNTIME_PLUGINS)
         val app = ApplicationProvider.getApplicationContext<Application>()
@@ -399,6 +455,7 @@ class RemoteNotificationHostBusTest {
                 val host = thirdPartyOnlyHost(app, grants, trust, NativePluginLoader(trust), "notification-bus-test")
                 host.installStore.install(if (providerId == plugin.pluginId) TestAlpPackages.compiledBundledPackage(plugin)
                     else TestAlpPackages.compiledNotificationsPackage(providerId, background = allowNotificationSchedule))
+                if (enableSmsBackground) host.installStore.install(TestAlpPackages.compiledBundledPackage(BundledPlugin.SMS))
                 val jobDocs = if (seedSmsJob) EncryptedDocuments(app, "remote-job-status-test", TestDocumentKeys) else null
                 host.attach(PluginKernel(HostEnvelope(host.hostCapabilities), PhoneLimits(host.phoneCapabilities),
                     host.runtimes, audit, trust, host.nativeLoader, host.selector, grants::currentKernelGrant,
@@ -411,6 +468,11 @@ class RemoteNotificationHostBusTest {
                     }, authorizeInvocation = host::authorizeKernelInvocation))
                 host.enable(providerId, true)
                 host.grant(providerId, true)
+                if (enableSmsBackground) {
+                    host.enable(SMS_PLUGIN_ID, true)
+                    host.grant(SMS_PLUGIN_ID, true)
+                    host.setBackgroundEnabled(SMS_PLUGIN_ID, true)
+                }
 
                 withTimeout(15_000) {
                     RemotePhoneControlComposition(app, this, host, grants, metadataKeyProvider = TestDocumentKeys,

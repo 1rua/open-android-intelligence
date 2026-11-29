@@ -29,3 +29,9 @@ MCP 真实回执与界面复读确认了启动、点按、长按、拖动、输�
 | 坐标滑动 | 5,808 ms | 8,142 ms |
 
 同包通过 MCP 重测 `phone.capabilities`、短信、通知与通话记录查询，耗时依次为 907、965、1,534、975 ms。三项查询分别返回 1、0、1 条，均匹配原请求。手机仍报告短信发送缺少系统 `SEND_SMS` 权限。
+
+### 拖动续段与前后台权限
+
+签名 APK `14191`（`14a0e8ec`）在 Note20 Ultra 保持网速显示时完成两段拖动。DSH 原生与 Stdio MCP 分别耗时 5,995 和 8,351 ms。动作均返回 `completed/succeeded` 和 `performed:true`，真实读树再次确认列表变化。在同一提交上，屏幕模块 185 项测试通过，远端 CI 通过。
+
+同包的前后台对照中，客户端在前台时短信、通知和通话记录均成功并可回读持久回执。在其他应用处于前台时，短信仍在其后台授权范围内，通知和通话被内核拒绝。旧链路先记录派发，导致两项请求误显示 `CAPABILITY_DENIED/outcome_unknown`。修复在派发之前复核插件的后台权限，前台查询完成后的正文仍按当前授权交付。见 [手机远程能力入口](../../apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/RemotePhoneControlComposition.kt) 和 [插件授权检查](../../apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/ProductionPluginHost.kt)。

@@ -132,10 +132,17 @@ class RemotePhoneControlComposition(
         activeRequests[context.scope] = id to connection
         try {
             val (entry, parameters) = resolve(operation)
+            fun requireRunMode(background: Boolean) {
+                if (background && !pluginHost.allowsRemoteBackground(entry, grants.currentKernelGrant(connection.binding.id))) {
+                    fail("BACKGROUND_PERMISSION_REQUIRED")
+                }
+            }
             when (val decision = pluginHost.requestRemoteAuthorization(id, entry, parameters, connection.binding, context.parameterDigest)) {
                 is CapabilityAuthorization.Denied -> fail(decision.code)
                 is CapabilityAuthorization.Allowed -> Unit
                 CapabilityAuthorization.AwaitingConfirmation -> {
+                    // 后台许可不足时无需展示本机确认。
+                    requireRunMode(isBackground())
                     context.awaitingConfirmation(true)
                     val accepted = confirmation.ask(entry.id, Json.canonical(parameters))
                     if (!accepted) fail("LOCAL_USER_REJECTED")
@@ -162,11 +169,15 @@ class RemotePhoneControlComposition(
             val directContentCheck = pluginHost.remoteReadContentCheck(entry, connection.binding, ::isBackground)
             val jobMetadataCheck = pluginHost.remoteJobStatusMetadataCheck(entry, connection.binding, ::isBackground)
             val requireContentUnavailableAccess = forDelivery(jobMetadataCheck)
-            if (entry.id != "org.openandroidintelligence.sms.send") context.beforeDispatch()
             val storedJobResultChecks = mutableListOf<(RemoteCapabilityBinding) -> Unit>()
-            val output = runInterruptible(Dispatchers.IO) { pluginHost.invokeRemote(entry, parameters, id, connection.binding,
-                context.parameterDigest, isBackground(), beforeSystemEffect = context.consumeSmsSendEffect,
-                recordStoredJobResultCheck = { storedJobResultChecks += it }) }
+            val output = runInterruptible(Dispatchers.IO) {
+                val background = isBackground()
+                requireRunMode(background)
+                if (entry.id != "org.openandroidintelligence.sms.send") context.beforeDispatch()
+                pluginHost.invokeRemote(entry, parameters, id, connection.binding,
+                    context.parameterDigest, background, beforeSystemEffect = context.consumeSmsSendEffect,
+                    recordStoredJobResultCheck = { storedJobResultChecks += it })
+            }
             val result = Json.parse(output.decodeToString())
             revalidate()
             val contentChecks = listOfNotNull(directContentCheck, jobMetadataCheck) + storedJobResultChecks
