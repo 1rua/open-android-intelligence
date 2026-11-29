@@ -1684,8 +1684,13 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         return update.at("content")?.takeIf { RemoteBodyVisibility.allowsUserBlock(it, inheritsHumanSource = false) }
     }
 
-    private fun hideTimelineRow(id: String, source: Source, mayBeArchived: Boolean = false): List<VerifiedConversationEvent> {
-        if (source.historical && rowHistorical[id] == false) return emptyList()
+    private fun hideTimelineRow(
+        id: String,
+        source: Source,
+        mayBeArchived: Boolean = false,
+        retractLiveBody: Boolean = false,
+    ): List<VerifiedConversationEvent> {
+        if (source.historical && rowHistorical[id] == false && !retractLiveBody) return emptyList()
         liveContent.remove(id)
         // 历史分页和带原生消息身份的明确隐藏帧都可能指向当前投影尚未加载的存档。
         if (rows.remove(id) == null && !source.historical && !mayBeArchived) return emptyList()
@@ -2283,7 +2288,10 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 messageType = messageType,
             )) {
             if (hasExplicitlyHiddenBody) {
-                return extracted.updatedOwnerEvents + topLevelToolUpdates + hideTimelineRow(id, source, mayBeArchived = nativeId != null)
+                // 带读取代次的快照若明确撤回正文，已实时投影的同一原生消息也须撤下。
+                return extracted.updatedOwnerEvents + topLevelToolUpdates + hideTimelineRow(
+                    id, source, mayBeArchived = nativeId != null, retractLiveBody = source.historyRead != null,
+                )
             }
             if (role == "user" || hasUnverifiedBody) {
                 return listOfNotNull(confirmedClientId?.takeUnless { source.historical }

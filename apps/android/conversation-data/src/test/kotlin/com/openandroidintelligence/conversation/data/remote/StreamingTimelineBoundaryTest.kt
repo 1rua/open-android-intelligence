@@ -370,6 +370,17 @@ class StreamingTimelineBoundaryTest {
         val retraction = hiddenEvents.filterIsInstance<VerifiedConversationEvent.TimelineTombstoned>().single()
         assertTrue(retraction.projectionOnly)
         assertEquals("未载入的存档", retraction.messageId)
+
+        target.accept(obj("method" to "item/completed", "params" to obj(
+            "threadId" to "s", "turnId" to "t", "item" to obj(
+                "id" to "answer", "type" to "agentMessage", "text" to "稍后被隐藏的段落",
+            ),
+        )))
+        val liveRetraction = target.accept(snapshot(3, "answer", hidden, part("来源不明的段落")), history = true, historyRead = 3L)
+            .filterIsInstance<VerifiedConversationEvent.TimelineTombstoned>().single()
+        assertTrue(liveRetraction.projectionOnly)
+        assertEquals("answer", liveRetraction.messageId)
+        assertTrue("answer" !in target.rows)
     }
 
     @Test
