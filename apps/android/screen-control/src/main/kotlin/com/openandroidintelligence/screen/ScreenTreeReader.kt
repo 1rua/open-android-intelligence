@@ -47,13 +47,26 @@ internal class ScreenTreeReader {
         const val MAX_TEXT = 256
     }
 
-    fun capture(
+    internal class Observation(
+        val display: ScreenDisplay,
+        val nodes: List<ScreenNode>,
+        val foregroundRevision: String?,
+        val verifiedStatusBarIds: Set<Int>,
+        val networkSpeedWindowIds: Set<Int>,
+        buildSnapshot: () -> ScreenSnapshot,
+    ) {
+        // 派发前复核只用前台证明，无需重新编码会发给客户端的完整快照。
+        val snapshot by lazy(LazyThreadSafetyMode.NONE, buildSnapshot)
+    }
+
+    fun observe(
         windows: List<ScreenTreeWindow>, display: ScreenDisplay, generation: Long,
         foregroundPackage: String?, activeWindowId: Int?,
         controlGeneration: Long? = null,
         foregroundGeneration: Long? = null,
         foregroundWindows: List<ScreenWindowState> = emptyList(),
-    ): ScreenSnapshot {
+        dragSelection: Map<String, Boolean> = emptyMap(),
+    ): Observation {
         val out = ArrayList<ScreenNode>()
         var visited = 0
         var truncated = windows.size > MAX_WINDOWS
@@ -93,30 +106,27 @@ internal class ScreenTreeReader {
             if (window.window.id == activeWindowId) activeTreeComplete = windowComplete
         }
         val nodeMaps = out.map { it.toMap() }
+        val screenWindows = windows.take(MAX_WINDOWS).map { it.window }
         val metadata = mapOf("display" to display.toMap(), "foregroundPackage" to foregroundPackage?.take(MAX_TEXT),
-            "activeWindowId" to activeWindowId, "windows" to windows.take(MAX_WINDOWS).map { it.window.toMap() },
+            "activeWindowId" to activeWindowId, "windows" to screenWindows.map { it.toMap() },
             "nodes" to nodeMaps, "truncated" to truncated)
-        val hash = Json.sha256(Json.of(metadata))
         // 业务树完整且窗口已核实时，操控修订才忽略网速数值。
         val verifiedGeneration = controlGeneration?.takeUnless { truncated }
-        val statusBars = windows.filter { isStatusBarWindow(it.window.type, it.packageName, it.window.bounds, it.window.active, it.window.focused) }
-            .mapTo(mutableSetOf()) { it.window.id }
-        val controlHash = if (verifiedGeneration != null && out.any { it.windowId in statusBars && it.isNetworkSpeedLabel() }) {
-            val nodes = out.mapIndexed { index, node ->
-                if (node.windowId in statusBars && node.isNetworkSpeedLabel()) nodeMaps[index] + ("text" to null) else nodeMaps[index]
-            }
-            Json.sha256(Json.of(metadata + ("nodes" to nodes)))
-        } else hash
-        val revision = Json.sha256(Json.of(mapOf("hash" to controlHash, "generation" to (verifiedGeneration ?: generation),
-            "statusRecheck" to (verifiedGeneration != null))))
+        val speedWindows = if (verifiedGeneration == null) emptySet() else windows.filter {
+            isStatusBarWindow(it.window.type, it.packageName, it.window.bounds, it.window.active, it.window.focused)
+        }.mapNotNullTo(mutableSetOf()) { win ->
+            win.window.id.takeIf { id -> out.any { it.windowId == id && it.isNetworkSpeedLabel() } }
+        }
         val verifiedStatusBars = if (foregroundGeneration != null && activeTreeComplete && windows.size <= MAX_WINDOWS) {
             windows.filter { isVerifiedStatusBar(it.window, it.packageName, out) }.mapTo(mutableSetOf()) { it.window.id }
         } else emptySet()
         val foregroundRevision = if (verifiedStatusBars.isNotEmpty()) {
             Json.sha256(Json.of(metadata + mapOf(
-                "nodes" to nodeMaps.filterIndexed { index, _ ->
+                "nodes" to nodeMaps.mapIndexedNotNull { index, fields ->
                     val node = out[index]
-                    node.windowId !in verifiedStatusBars || !node.isPassiveStatusPresentation()
+                    if (node.windowId in verifiedStatusBars && node.isPassiveStatusPresentation()) return@mapIndexedNotNull null
+                    val previousSelection = dragSelection[node.nodeId]
+                    if (previousSelection == null || previousSelection == node.selected) fields else fields + ("selected" to previousSelection)
                 },
                 "statusBarIds" to verifiedStatusBars.sorted(),
                 "targetWindows" to foregroundWindows.map {
@@ -125,8 +135,19 @@ internal class ScreenTreeReader {
                 "foregroundGeneration" to foregroundGeneration,
             )))
         } else null
-        return ScreenSnapshot(revision, hash, null, display, foregroundPackage?.take(MAX_TEXT), activeWindowId,
-            windows.take(MAX_WINDOWS).map { it.window }, out, truncated, foregroundRevision)
+        return Observation(display, out, foregroundRevision, verifiedStatusBars, speedWindows) {
+            val hash = Json.sha256(Json.of(metadata))
+            val controlHash = if (speedWindows.isEmpty()) hash else {
+                val nodes = out.mapIndexed { index, node ->
+                    if (node.windowId in speedWindows && node.isNetworkSpeedLabel()) nodeMaps[index] + ("text" to null) else nodeMaps[index]
+                }
+                Json.sha256(Json.of(metadata + ("nodes" to nodes)))
+            }
+            val revision = Json.sha256(Json.of(mapOf("hash" to controlHash, "generation" to (verifiedGeneration ?: generation),
+                "statusRecheck" to (verifiedGeneration != null))))
+            ScreenSnapshot(revision, hash, null, display, foregroundPackage?.take(MAX_TEXT), activeWindowId,
+                screenWindows, out, truncated, foregroundRevision)
+        }
     }
 
     fun select(snapshot: ScreenSnapshot, query: ScreenReadQuery): ScreenSnapshot {

@@ -335,11 +335,12 @@ class ScreenSnapshotInvalidationTest {
 
     @Test
     @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
-    fun 拖动按住后只刷新状态栏时仍可复核并继续同一手势() = runTest {
+    fun 拖动按住变为选中且并行读树缺失窗口根后仍可继续同一手势() = runTest {
         val port = realScreenPort(context = gestureContext())
         shadowService.setCanDispatchGestures(true)
         val request = request("network-speed-between-drag-strokes")
-        installTargetAndStatusBarWindows("1 KB/s", missingChild = false, missingAuxiliaryChild = true)
+        val scroll: (Int) -> Unit = {}
+        installTargetAndStatusBarWindows("1 KB/s", missingChild = false, missingAuxiliaryChild = true, scroll = scroll)
         val saved = port.execute(request, ControlOperation.DumpTree(ScreenReadQuery()), {}, { true })
         val outcome = async {
             port.execute(request, ControlOperation.Screen(snapshotId(saved), ScreenAction.Drag(20, 50, 20, 140)), {}, { false })
@@ -347,13 +348,40 @@ class ScreenSnapshotInvalidationTest {
         runCurrent()
         val hold = shadowService.gesturesDispatched.single()
         assertTrue(hold.description().getStroke(0).willContinue())
-        dispatchNetworkSpeedText(installTargetAndStatusBarWindows("9 KB/s", missingChild = false, missingAuxiliaryChild = true))
+        val secondary = request("concurrent-partial-tree")
+        installTargetAndStatusBarWindows("1 KB/s", missingChild = false, missingAuxiliaryChild = true, scroll = scroll,
+            selected = true, missingAuxiliaryRoot = true)
+        port.execute(secondary, ControlOperation.DumpTree(ScreenReadQuery()), {}, { true })
+        val foreground = ScreenAccessibilityConnection.foregroundGeneration
+        dispatchNetworkSpeedText(installTargetAndStatusBarWindows("9 KB/s", missingChild = false, missingAuxiliaryChild = true,
+            scroll = scroll, selected = true))
+        assertEquals(foreground, ScreenAccessibilityConnection.foregroundGeneration)
         hold.callback().onCompleted(hold.description())
         runCurrent()
         val movement = shadowService.gesturesDispatched[1]
         assertFalse(movement.description().getStroke(0).willContinue())
         movement.callback().onCompleted(movement.description())
         assertEquals(ControlValue.Boolean(true), outcome.await().result.values["performed"])
+    }
+
+    @Test
+    @Config(sdk = [33], shadows = [SnapshotWindowServiceShadow::class])
+    fun 首段缓存刷新异常返回未开始且零派发() = runTest {
+        val port = realScreenPort(context = gestureContext())
+        shadowService.setCanDispatchGestures(true)
+        val request = request("clear-cache-failure-before-first-stroke")
+        val shadow = Shadow.extract<SnapshotWindowServiceShadow>(service)
+        installTargetAndStatusBarWindows("1 KB/s", missingChild = false, missingAuxiliaryChild = true)
+        val saved = port.execute(request, ControlOperation.DumpTree(ScreenReadQuery()), {}, { true })
+        dispatchNetworkSpeedText(installTargetAndStatusBarWindows("9 KB/s", missingChild = false, missingAuxiliaryChild = true))
+        var recorded = false
+        val actionRequest = request.copy(beforeDispatch = { recorded = true; shadow.failClear = true })
+        val failure = runCatching {
+            port.execute(actionRequest, ControlOperation.Screen(snapshotId(saved), ScreenAction.Swipe(20, 50, 20, 140)), {}, { false })
+        }.exceptionOrNull()
+        assertTrue(recorded)
+        assertEquals("SNAPSHOT_STALE", (failure as? ScreenEffectNotStartedException)?.code)
+        assertTrue(shadowService.gesturesDispatched.isEmpty())
     }
 
     @Test
@@ -989,13 +1017,14 @@ class ScreenSnapshotInvalidationTest {
 
     private fun installTargetAndStatusBarWindows(speed: String, missingChild: Boolean,
         missingAuxiliaryChild: Boolean = false, scroll: ((Int) -> Unit)? = null,
-        statusControl: Boolean = false): AccessibilityNodeInfo {
+        statusControl: Boolean = false, selected: Boolean = false, missingAuxiliaryRoot: Boolean = false): AccessibilityNodeInfo {
         val target = window(TARGET_WINDOW_ID, AccessibilityWindowInfo.TYPE_APPLICATION,
             active = true, focused = true, packageName = TARGET_PACKAGE) {
             if (scroll != null) {
                 viewIdResourceName = "$TARGET_PACKAGE:id/list"
                 isScrollable = true
                 isEnabled = true
+                isSelected = selected
                 setBoundsInScreen(Rect(0, 20, 90, 150))
                 ReflectionHelpers.setField(this, "mWindowId", TARGET_WINDOW_ID)
                 Shadow.extract<ShadowAccessibilityNodeInfo>(this).apply {
@@ -1034,7 +1063,8 @@ class ScreenSnapshotInvalidationTest {
         }
         val windows = mutableListOf(target, status)
         if (missingAuxiliaryChild) windows += window(59, AccessibilityWindowInfo.TYPE_SYSTEM,
-            active = false, focused = false, packageName = "org.example.auxiliary", bounds = Rect(95, 80, 100, 120)) {
+            active = false, focused = false, packageName = "org.example.auxiliary".takeUnless { missingAuxiliaryRoot },
+            bounds = Rect(95, 80, 100, 120)) {
             ReflectionHelpers.setField(Shadow.extract<ShadowAccessibilityNodeInfo>(this), "children",
                 listOf<AccessibilityNodeInfo?>(null))
         }

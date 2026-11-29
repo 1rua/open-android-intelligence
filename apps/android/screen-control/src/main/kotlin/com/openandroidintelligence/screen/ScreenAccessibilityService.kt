@@ -132,7 +132,8 @@ object ScreenAccessibilityConnection {
     private val windowStateLock = Any()
     private var snapshotTargets: List<ScreenWindowState>? = null
     private var snapshotNetworkSpeedWindows = emptySet<Int>()
-    private var snapshotStatusBarWindows = emptySet<Int>()
+    private data class StatusBarSnapshot(val targets: List<ScreenWindowState>, val ids: Set<Int>)
+    private var verifiedStatusBars: StatusBarSnapshot? = null
     private var observedAuxiliary: Set<ScreenWindowState>? = emptySet()
     private var detachedOverlayId: Int? = null
 
@@ -195,12 +196,14 @@ object ScreenAccessibilityConnection {
                 "fingerprint=${observed != null} rootlessOwned=$rootlessOverlays")
         }
         synchronized(windowStateLock) {
-            // 不完整的并发读树不能建立新证明，也不应清除同一窗口布局上已核实的状态栏身份。
-            val previousStatusBars = snapshotStatusBarWindows.takeIf { observed != null && snapshotTargets == observed.targets }
             snapshotTargets = observed?.targets
             observedAuxiliary = observed?.auxiliary
             snapshotNetworkSpeedWindows = networkSpeedWindows
-            snapshotStatusBarWindows = statusBarWindows.ifEmpty { previousStatusBars.orEmpty() }
+            // 不完整的读树不参与状态栏身份判定。之后的事件仍须用实测窗口拓扑佐证。
+            if (observed != null) {
+                if (statusBarWindows.isNotEmpty()) verifiedStatusBars = StatusBarSnapshot(observed.targets, statusBarWindows)
+                else if (verifiedStatusBars?.targets != observed.targets) verifiedStatusBars = null
+            }
         }
     }
 
@@ -220,7 +223,8 @@ object ScreenAccessibilityConnection {
         val shouldObserve = synchronized(windowStateLock) {
             // 曾卸载的另一个窗口可能已被第三方复用，有待核实的 ID 时仍检查归属。
             val otherDetachedWindow = detachedOverlayId?.let { it != windowId } == true
-            snapshotTargets != null && (!foreignContentChange || otherDetachedWindow)
+            val statusEventWithBaseline = eventPackage == SYSTEM_UI && verifiedStatusBars != null
+            (snapshotTargets != null || statusEventWithBaseline) && (!foreignContentChange || otherDetachedWindow)
         }
         val observed = if (shouldObserve) observe() else null
         val statusWindow = observed?.targets?.any { it.id == windowId && it.isStatusBar() } == true
@@ -231,18 +235,19 @@ object ScreenAccessibilityConnection {
             var canDeferForeground = false
             if (statusWindow) {
                 val (knownSpeedBar, knownStatusBar) = synchronized(windowStateLock) {
-                    val sameTargets = snapshotTargets == observed?.targets
-                    (sameTargets && windowId in snapshotNetworkSpeedWindows) to (sameTargets && windowId in snapshotStatusBarWindows)
+                    val knownSpeed = snapshotTargets == observed?.targets && windowId in snapshotNetworkSpeedWindows
+                    val knownBar = verifiedStatusBars?.let { it.targets == observed?.targets && windowId in it.ids } == true
+                    knownSpeed to knownBar
                 }
                 val knownSubtree = (knownSpeedBar || knownStatusBar) && isStatusSubtreeEvent()
                 canDefer = knownSpeedBar && knownSubtree
-                canDeferForeground = knownStatusBar && (knownSubtree || isPassiveStatusEvent())
+                canDeferForeground = knownStatusBar && (statusText || knownSubtree || isPassiveStatusEvent())
             }
             if (!canDefer && !canDeferForeground) synchronized(windowStateLock) {
                 snapshotTargets = null
                 observedAuxiliary = null
                 snapshotNetworkSpeedWindows = emptySet()
-                snapshotStatusBarWindows = emptySet()
+                verifiedStatusBars = null
                 if (foreignContentChange && detachedOverlayId == windowId) detachedOverlayId = null
             }
             changed(eventType, deferControlCheck = canDefer, deferForegroundCheck = canDefer || canDeferForeground)
@@ -349,7 +354,7 @@ object ScreenAccessibilityConnection {
         synchronized(windowStateLock) {
             snapshotTargets = null
             snapshotNetworkSpeedWindows = emptySet()
-            snapshotStatusBarWindows = emptySet()
+            verifiedStatusBars = null
             observedAuxiliary = emptySet()
             detachedOverlayId = null
         }

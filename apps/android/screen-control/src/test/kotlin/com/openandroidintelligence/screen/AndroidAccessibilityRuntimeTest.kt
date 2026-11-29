@@ -93,7 +93,7 @@ class AndroidAccessibilityRuntimeTest {
         installWindow()
         val windows = runtime.windows().windows
         val snapshot = try {
-            ScreenTreeReader().capture(windows, ScreenDisplay(1080, 1920, 0), runtime.generation(), "org.example", 9)
+            ScreenTreeReader().observe(windows, ScreenDisplay(1080, 1920, 0), runtime.generation(), "org.example", 9).snapshot
         } finally { windows.forEach { it.root.close() } }
         val expected = snapshot.nodes.single()
         installWindow()
@@ -429,6 +429,7 @@ class ScrollCacheServiceShadow : ShadowAccessibilityService() {
 /** 测试中每次读取返回独立窗口副本，与系统实际交付行为一致。 */
 @Implements(AccessibilityService::class)
 class SnapshotWindowServiceShadow : ShadowAccessibilityService() {
+    var failClear = false
     var cacheClears = 0
         private set
 
@@ -438,6 +439,7 @@ class SnapshotWindowServiceShadow : ShadowAccessibilityService() {
 
     @Implementation
     protected fun clearCache(): Boolean {
+        if (failClear) throw IllegalStateException("模拟缓存刷新失败")
         cacheClears++
         return true
     }

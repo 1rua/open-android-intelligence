@@ -27,9 +27,9 @@ class AndroidTreeNodeTest {
         }
         val node = AndroidTreeNode(raw)
         try {
-            val snapshot = ScreenTreeReader().capture(listOf(ScreenTreeWindow(
+            val snapshot = ScreenTreeReader().observe(listOf(ScreenTreeWindow(
                 ScreenWindow(7, 1, 0, true, true, ScreenBounds(0, 0, 1080, 1920)), node)),
-                ScreenDisplay(1080, 1920, 0), 1, "org.example", 7)
+                ScreenDisplay(1080, 1920, 0), 1, "org.example", 7).snapshot
             val record = snapshot.nodes.single()
             assertEquals("w7:0", record.nodeId)
             assertEquals("org.example:id/password", record.resourceId)

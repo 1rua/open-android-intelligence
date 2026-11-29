@@ -58,7 +58,7 @@ class ScreenBackendTest {
         }
         val reader = ScreenTreeReader()
         val windows = runtime.windows().windows
-        val snapshot = try { reader.capture(windows, runtime.display(), runtime.generation(), "fixture", 1) }
+        val snapshot = try { reader.observe(windows, runtime.display(), runtime.generation(), "fixture", 1).snapshot }
         finally { windows.forEach { it.root.close() } }
         assertFalse(snapshot.truncated)
         assertEquals(runtime.created, runtime.closed)

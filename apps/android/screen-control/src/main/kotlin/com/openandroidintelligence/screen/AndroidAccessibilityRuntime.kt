@@ -69,7 +69,11 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
 
     private fun clearControlCache(): ScreenAccessibilityService {
         val accessibility = service()
-        if (Build.VERSION.SDK_INT < 33 || !accessibility.clearCache()) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+        val cleared = try { Build.VERSION.SDK_INT >= 33 && accessibility.clearCache() }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: SecurityException) { throw ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE") }
+        catch (_: RuntimeException) { throw ScreenOperationException("SCREEN_STALE_REFERENCE") }
+        if (!cleared) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
         return accessibility
     }
 

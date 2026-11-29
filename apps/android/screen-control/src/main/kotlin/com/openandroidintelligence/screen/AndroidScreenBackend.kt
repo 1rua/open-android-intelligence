@@ -74,19 +74,22 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
     constructor(context: Context) : this(AndroidAccessibilityRuntime(context.applicationContext))
     private val reader = ScreenTreeReader()
     private val actionLock = Mutex()
-    private data class Capture(val snapshot: ScreenSnapshot, val generation: Long, val activeApplication: ScreenWindowState?,
+    private data class Capture(val tree: ScreenTreeReader.Observation, val generation: Long, val activeApplication: ScreenWindowState?,
         val observed: ObservedWindows?, val statusBars: List<ScreenWindowState>)
 
     override fun availability(): String? = runtime.availability()
 
     internal fun captureGeneration(): Long = runtime.generation()
 
-    override fun read(query: ScreenReadQuery): ScreenSnapshot = reader.select(capture().snapshot, query)
+    override fun read(query: ScreenReadQuery): ScreenSnapshot = reader.select(capture().tree.snapshot, query)
 
     internal fun readForDisplaySom(query: ScreenReadQuery, protection: LocalUiCaptureProtection): ScreenSnapshot =
-        reader.select(capture { runtime.windowsForDisplaySom(protection) }.snapshot, query)
+        reader.select(capture { runtime.windowsForDisplaySom(protection) }.tree.snapshot, query)
 
-    private fun capture(readWindows: () -> ScreenWindowCapture = runtime::windows): Capture {
+    private fun capture(
+        dragSelection: Map<String, Boolean> = emptyMap(),
+        readWindows: () -> ScreenWindowCapture = runtime::windows,
+    ): Capture {
         ready()
         val generation = runtime.generation()
         val controlGeneration = runtime.controlGeneration()
@@ -108,22 +111,16 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
             val statusBars = observed?.targets.orEmpty().filter {
                 isStatusBarWindow(it.type, it.packageName, it.bounds, it.active, it.focused)
             }
-            val snapshot = reader.capture(windows, display, generation, active?.packageName, active?.window?.id,
+            val tree = reader.observe(windows, display, generation, active?.packageName, active?.window?.id,
                 controlGeneration.takeIf { observed != null },
                 foregroundGeneration.takeIf { runtime.supportsWindowRefresh() && activeApplication != null && statusBars.isNotEmpty() },
-                observed?.targets.orEmpty())
+                observed?.targets.orEmpty(), dragSelection)
             if (runtime.generation() != generation || runtime.display() != display) throw ScreenOperationException("SCREEN_CHANGED")
             ready()
-            val statusIds = if (snapshot.truncated) emptySet() else statusBars.mapNotNullTo(mutableSetOf()) { status ->
-                status.id.takeIf { id -> snapshot.nodes.any { it.windowId == id && it.isNetworkSpeedLabel() } }
-            }
-            val verifiedStatusBars = if (snapshot.foregroundRevision != null) statusBars.filter { status ->
-                snapshot.windows.any { window -> window.id == status.id && isVerifiedStatusBar(window, status.packageName, snapshot.nodes) }
-            } else emptyList()
-            ScreenAccessibilityConnection.noteSnapshotWindows(windows.size, observed, statusIds,
-                verifiedStatusBars.mapTo(mutableSetOf()) { it.id })
+            val verifiedStatusBars = statusBars.filter { it.id in tree.verifiedStatusBarIds }
+            ScreenAccessibilityConnection.noteSnapshotWindows(windows.size, observed, tree.networkSpeedWindowIds, tree.verifiedStatusBarIds)
             if (runtime.generation() != generation) throw ScreenOperationException("SCREEN_CHANGED")
-            return Capture(snapshot, generation, activeApplication, observed, verifiedStatusBars)
+            return Capture(tree, generation, activeApplication, observed, verifiedStatusBars)
         } catch (failure: ScreenOperationException) { throw failure }
         catch (_: SecurityException) { throw ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE") }
         catch (_: RuntimeException) { throw ScreenOperationException("SCREEN_READ_FAILED") }
@@ -144,7 +141,8 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
                 currentCoroutineContext().ensureActive()
                 lease.ensureCurrent()
                 val captured = capture()
-                val (snapshot, generation, activeApplication) = captured
+                val (tree, generation, activeApplication) = captured
+                val snapshot = tree.snapshot
                 val needsScopedRevision = expectedRevision != snapshot.revision
                 val coordinateAction = action.isCoordinateAction()
                 val scopedApplication = activeApplication?.takeIf {
@@ -153,6 +151,7 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
                 }
                 if (needsScopedRevision && scopedApplication == null) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
                 var verified = captured
+                var dragSelection = emptyMap<String, Boolean>()
                 fun checkDisplay() {
                     ready()
                     if (runtime.display() != snapshot.display) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
@@ -173,8 +172,8 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
                     val refresh: (() -> Unit)? = if (scopedApplication == null) refreshSystemTarget else {
                         {
                             // 持久记录之后再读取真实窗口和前台子树。手势续段也须通过同一证明。
-                            val current = capture(runtime::freshControlWindows)
-                            if (current.activeApplication != scopedApplication || current.snapshot.foregroundRevision != foregroundRevision ||
+                            val current = capture(dragSelection, runtime::freshControlWindows)
+                            if (current.activeApplication != scopedApplication || current.tree.foregroundRevision != foregroundRevision ||
                                 !actionTargetsApplication(action, current, scopedApplication)) {
                                 throw ScreenOperationException("SCREEN_STALE_REFERENCE")
                             }
@@ -193,6 +192,13 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
                             }
                         }
                         checkTarget()
+                        if (scopedApplication != null && action is ScreenAction.Drag && dragSelection.isEmpty()) {
+                            // 按住本身可切换选中态。沿用本次动作已核实的节点与坐标，只对续段恢复原选中态哈希。
+                            dragSelection = verified.tree.nodes.filter {
+                                it.windowId == scopedApplication.id && action.x in it.bounds.left until it.bounds.right &&
+                                    action.y in it.bounds.top until it.bounds.bottom
+                            }.associate { it.nodeId to it.selected }
+                        }
                     }
                 }, confirm = lease::confirmSystemEffect, rechecksApplication = scopedApplication != null)
                 fun node(id: String): ScreenNode = snapshot.nodes.singleOrNull { it.nodeId == id }
@@ -321,10 +327,10 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
         observed: ObservedWindows? = captured.observed): Boolean {
         val statusBounds = captured.statusBars.map { it.bounds }
         val protected = com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry.current?.protectedBounds
-        fun inApplication(nodeId: String): Boolean = captured.snapshot.nodes.any { node ->
+        fun inApplication(nodeId: String): Boolean = captured.tree.nodes.any { node ->
             node.nodeId == nodeId && node.windowId == application.id && statusBounds.none { overlaps(node.bounds, it) } &&
                 (protected == null || !overlaps(node.bounds, protected) || action is ScreenAction.Scroll &&
-                    protected.right <= captured.snapshot.display.widthPixels && protected.bottom <= captured.snapshot.display.heightPixels)
+                    protected.right <= captured.tree.display.widthPixels && protected.bottom <= captured.tree.display.heightPixels)
         }
         fun pathInApplication(x: Int?, y: Int?, endX: Int? = x, endY: Int? = y): Boolean {
             if (x == null || y == null || endX == null || endY == null) return false
