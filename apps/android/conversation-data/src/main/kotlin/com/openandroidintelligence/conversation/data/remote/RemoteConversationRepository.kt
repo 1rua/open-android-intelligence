@@ -269,7 +269,7 @@ class RemoteConversationRepository(
                     }
                 }
                 projectionRetractions.entries.removeAll { (id, hiddenRevision) ->
-                    target.rows[id]?.let { !it.hasUnverifiedBody && (it.contentRevision ?: -1L) > hiddenRevision } == true
+                    target.rows[id]?.let { it.bodyVisibilityRevision > hiddenRevision } == true
                 }
                 val visibleRows = target.rows.values.filterNot { it.id in projectionRetractions }
                 visibleRows.filter { it.id in pageIds } to visibleRows

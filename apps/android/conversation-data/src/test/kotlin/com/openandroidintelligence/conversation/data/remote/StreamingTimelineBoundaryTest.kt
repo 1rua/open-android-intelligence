@@ -122,6 +122,26 @@ class StreamingTimelineBoundaryTest {
     }
 
     @Test
+    fun `Harness恢复快照只接受助手流和尝试的来源`() {
+        for (which in listOf("stream", "attempt", "entries")) {
+            val target = projection()
+            val foreign = "source" to obj("kind" to "user")
+            val attempt = obj("attemptId" to "a", "turn" to 1,
+                "stream" to listOf(obj("type" to "text-chunks", "texts" to listOf("未获授权的正文"))),
+                "source" to foreign.second.takeIf { which == "attempt" })
+            val stream = if (which == "entries") {
+                obj("entries" to listOf(obj("attemptId" to "a", "text" to "未获授权的正文", foreign)))
+            } else {
+                obj("activeAttempt" to attempt, "source" to foreign.second.takeIf { which == "stream" })
+            }
+            val snapshot = obj("type" to "snapshot", "assistantStream" to stream)
+            assertTrue(which, target.accept(snapshot).none { it is VerifiedConversationEvent.TimelineUpsert })
+            assertTrue(which, target.accept(obj("type" to "assistant-stream", "frame" to obj("type" to "chunk",
+                "attemptId" to "a", "chunk" to obj("type" to "text-delta", "text" to "后续片段")))).isEmpty())
+        }
+    }
+
+    @Test
     fun `Harness助手正文只拼接属于助手的分片与历史块`() {
         val target = projection()
         fun frame(raw: JsonValue) = obj("type" to "assistant-stream", "frame" to raw)
@@ -214,17 +234,21 @@ class StreamingTimelineBoundaryTest {
     @Test
     fun `Codex刷新时可信附件不覆盖已验证的同条回答`() {
         val target = RemoteTimelineProjection("s", nativeSessionId = "s", backend = "codex")
-        target.accept(obj("method" to "item/agentMessage/delta", "params" to obj(
+        val verified = target.accept(obj("method" to "item/agentMessage/delta", "params" to obj(
             "threadId" to "s", "turnId" to "t", "itemId" to "answer", "delta" to "可信回答")))
+            .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message
         val history = durable(1, "assistant/message", obj("turnId" to "t", "message" to obj(
             "id" to "answer", "source" to obj("kind" to "model"), "content" to listOf(
                 part("缺少可信来源的正文"), obj("type" to "image", "id" to "image-1", "name" to "图.png"),
+                obj("type" to "reasoning", "id" to "thought", "source" to obj("kind" to "model"), "text" to "有来源的思考"),
             ),
         )))
         val row = target.accept(history, history = true, historyRead = 1L)
             .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message
         assertEquals(listOf(MessagePart.Text("可信回答")), row.parts.filterIsInstance<MessagePart.Text>())
         assertEquals(1, row.parts.filterIsInstance<MessagePart.Attachment>().size)
+        assertEquals("有来源的思考", row.reasoning.single().text)
+        assertEquals(verified.contentRevision, row.verifiedBodyRevision)
     }
 
     @Test

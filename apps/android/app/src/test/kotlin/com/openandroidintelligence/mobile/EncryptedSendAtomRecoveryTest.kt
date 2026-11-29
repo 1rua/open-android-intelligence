@@ -281,6 +281,44 @@ class EncryptedSendAtomRecoveryTest {
         assertEquals(verified.parts, mirror.timeline("conv_a")!!.messages.single().parts)
     }
 
+    @Test fun lateRetractionUsesTheVerifiedBodyRevisionAfterNewerMediaAndReopen() = runBlocking {
+        val verified = row("assistant_verified", "已验证正文").copy(sender = "assistant",
+            bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE, contentRevision = 10L)
+        val image = MessagePart.Attachment(AttachmentDraftId("att_new"), "新图.png", "image/png")
+        val media = verified.copy(parts = listOf(image), contentRevision = 12L, hasUnverifiedBody = true)
+        val liveMedia = VerifiedConversationEvent.TimelineUpsert("new-media", 12L, 12L, media)
+        EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined).let { mirror ->
+            mirror.saveTimeline("conv_a", TimelinePage(listOf(verified), null))
+            mirror.apply(liveMedia)
+            assertEquals(verified.parts + image, mirror.loadTimeline("conv_a")!!.messages.single().parts)
+            mirror.closeNativeStore()
+        }
+
+        val mirror = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
+        val archived = mirror.timeline("conv_a")!!.messages.single()
+        assertEquals(12L, archived.contentRevision)
+        assertEquals(10L, archived.verifiedBodyRevision)
+        val retract = VerifiedConversationEvent.TimelineTombstoned("late-hide", 11L, verified.id, 11L,
+            verified.conversationId, projectionOnly = true)
+        val repository = MirroredConversationRepository(Host(listOf(retract)), mirror)
+        assertEquals(listOf(retract), repository.observeEvents(accountScope).toList())
+
+        val hidden = mirror.loadTimeline("conv_a")!!
+        assertEquals(mapOf(verified.id to 11L), hidden.projectionRetractions)
+        assertEquals(hidden.projectionRetractions, mirror.mergeTimeline("conv_a", TimelinePage(emptyList(), null)).projectionRetractions)
+        assertTrue(hidden.messages.isEmpty())
+        assertTrue(hidden.deletedMessageIds.isEmpty())
+        assertTrue(mirror.deletedMediaIds("conv_a",verified.id).isEmpty())
+        assertEquals(archived, mirror.timeline("conv_a")!!.messages.single())
+        assertNull(mirror.projectEvent(liveMedia))
+
+        val next = verified.copy(parts = listOf(MessagePart.Text("较新的已验证正文")), contentRevision = 13L)
+        val shown = mirror.commitTimeline("conv_a", TimelinePage(listOf(next), null), null)
+        assertEquals(next.parts, shown.messages.single().parts)
+        assertTrue(shown.projectionRetractions.isEmpty())
+        assertNull(mirror.projectEvent(retract))
+    }
+
     @Test fun explicitNewerMessageContentVersionUpdatesTheJournalAndRejectsAnOlderPage() = runBlocking {
         val mirror = EncryptedConversationMirror(context, accountScope, key, Dispatchers.Unconfined)
         mirror.saveSendAtoms("conv_a",listOf(atom("cm_one","旧的可读原文").accepted("msg_cm_one").copy(contentRevision=1)))

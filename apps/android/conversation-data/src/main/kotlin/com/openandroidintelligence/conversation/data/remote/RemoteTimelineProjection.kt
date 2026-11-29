@@ -734,14 +734,20 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             events += finishHistoricalReplay(historyRead = historyRead, activeGenerationId = snapshotActiveTurn)
             value.number("cursor")?.let { cursor -> if (lastSeq == null || cursor > lastSeq!!) lastSeq = cursor }
             streamSnapshot?.let { snapshot ->
+                val allowed = RemoteBodyVisibility.allowsAssistantBody(value) && RemoteBodyVisibility.allowsAssistantBody(snapshot)
                 snapshot.array("entries")?.forEach { entry ->
                     events += inToolTurn(explicitTurn(entry) ?: snapshotActiveTurn) {
-                        assistantSnapshot(entry, Source(true, 0, historyRead))
+                        assistantSnapshot(entry, Source(true, 0, historyRead), allowed)
                     }
                 }
                 snapshot.at("message")?.let { message ->
-                    events += inToolTurn(explicitTurn(message) ?: snapshotActiveTurn) {
-                        upsert(message, "assistant", true, null, Source(true, 0, historyRead), toolTurn)
+                    val source = Source(true, 0, historyRead)
+                    if (allowed) {
+                        events += inToolTurn(explicitTurn(message) ?: snapshotActiveTurn) {
+                            upsert(message, "assistant", true, null, source, toolTurn)
+                        }
+                    } else {
+                        message.nonBlankText("id")?.let { events += hideTimelineRow(it, source) }
                     }
                 }
                 activeAttempt?.let { attempt ->
@@ -750,6 +756,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                             activeAttempt = attempt,
                             source = Source(history, if (history) 0L else receivedAt, historyRead),
                             fallbackTurn = snapshotActiveTurn,
+                            allowsEnvelope = allowed,
                         )
                     }
                 }
@@ -1110,10 +1117,11 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         return true
     }
 
-    private fun assistantSnapshot(entry: JsonValue, source: Source): List<VerifiedConversationEvent> {
+    private fun assistantSnapshot(entry: JsonValue, source: Source, allowsEnvelope: Boolean): List<VerifiedConversationEvent> {
         val attempt = entry.requiredText("attemptId")
         val rowId = "remote-stream:$attempt"
-        if (RemoteBodyVisibility.isHidden(entry) || entry.at("message")?.let { RemoteBodyVisibility.isHidden(it) } == true) {
+        if (!allowsEnvelope || !RemoteBodyVisibility.allowsAssistantBody(entry) ||
+            entry.at("message")?.let { !RemoteBodyVisibility.allowsAssistantBody(it) } == true) {
             hiddenAttempts += attempt
             return hideTimelineRow(rowId, source)
         }
@@ -1135,6 +1143,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         activeAttempt: JsonValue,
         source: Source,
         fallbackTurn: String?,
+        allowsEnvelope: Boolean,
     ): List<VerifiedConversationEvent> {
         val attemptId = activeAttempt.nonBlankText("attemptId") ?: return emptyList()
         val rowId = "remote-stream:$attemptId"
@@ -1143,7 +1152,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             ?: fallbackTurn
             ?: generationId
         val content = AssistantContent()
-        if (RemoteBodyVisibility.isHidden(activeAttempt)) {
+        if (!allowsEnvelope || !RemoteBodyVisibility.allowsAssistantBody(activeAttempt)) {
             hiddenAttempts += attemptId
             return hideTimelineRow(rowId, source)
         }
@@ -2193,7 +2202,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val executionSteps = mergeDerivedExecutionSteps(sanitizedResult.timelineSteps, previous?.executionSteps.orEmpty())
         // 历史适配器可能擦掉块级来源。没有新证据时，附件和工具事实可以独立更新。
         val hasUnverifiedBody = requireAssistantBlockSource && role == "assistant" &&
-            rawCandidateParts.none { it is MessagePart.Text } && rawReasoning.isEmpty()
+            rawCandidateParts.none { it is MessagePart.Text }
         val candidate = TimelineMessage(
             id, role, sanitizedResult.parts, previous?.timestamp?.takeIf { it > 0L } ?: messageTimestamp,
             if (streaming) "STREAMING" else "CONFIRMED", ConversationId(sessionId),

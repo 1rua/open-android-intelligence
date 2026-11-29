@@ -2692,36 +2692,63 @@ class RemoteRuntime(
 
     /** 关闭当前工作区控制器与镜像上下文，但保留底层 Host 通道以供同 Agent/同 Host 复用。 */
     private suspend fun retireWorkspaceContextKeepingChannel() {
-        modelSequence.incrementAndGet()
-        hotRepository?.detachOnline(StreamHealth.IDLE)
-        hotAttachments?.detach()
-        hotMediaSource?.detach()
-        hotCatalog?.detach()
-        lastHydratedAtMs = 0L
-        ownerMediaSource?.close(); ownerMediaSource = null
-        ownerMedia?.retireConnection()
-        ownerConversationScope?.let { nativeConversationNotifications.disconnectEndpoint(it.profileId, it.accountId, it.gatewayId) }
-        synchronized(backgroundOwnership) { ownerActive = false; keepAlive.stop() }
-        workObserver?.cancelAndJoin(); workObserver = null
-        reconcileObserver?.cancelAndJoin(); reconcileObserver = null
-        controller.value?.closeAndAwait()
-        assistantWorkspace?.closeAndAwait(); assistantWorkspace = null
-        assistantControllers.values.forEach { it.closeAndAwait() }; assistantControllers.clear()
-        assistantRepositories.values.forEach { it.close() }; assistantRepositories.clear()
-        assistantWrappers.values.forEach { it.close(scope).join() }; assistantWrappers.clear()
-        repository?.close(); repository = null
-        workspaceOwnerJob?.cancelAndJoin(); workspaceOwnerJob = null
-        hotRepository = null
-        hotAttachments = null
-        hotMediaSource = null
-        hotCatalog = null
-        activeThreadRef = null
-        ownerAttachments = null
-        ownerMirror = null
-        ownerMedia = null
-        ownerConversationScope = null
-        surfaceRepository = null
-        mutableAssistantVersion.value++
+        withContext(NonCancellable) {
+            var cleanupFailure: Throwable? = null
+            suspend fun closeResource(close: suspend () -> Unit) {
+                try {
+                    close()
+                } catch (error: Throwable) {
+                    val first = cleanupFailure
+                    if (first == null) cleanupFailure = error
+                    else if (first !== error) first.addSuppressed(error)
+                }
+            }
+
+            modelSequence.incrementAndGet()
+            val main = controller.value
+            val retiringAssistantWorkspace = assistantWorkspace
+            assistantWorkspace = null
+            surfaceRepository = null
+            main?.setRemoteConversationOnline(false)
+            assistantControllers.values.forEach { it.setRemoteConversationOnline(false) }
+            hotRepository?.detachOnline(StreamHealth.IDLE)
+            hotAttachments?.detach()
+            hotMediaSource?.detach()
+            hotCatalog?.detach()
+            lastHydratedAtMs = 0L
+            closeResource { ownerMediaSource?.close() }
+            ownerMediaSource = null
+            closeResource { ownerMedia?.retireConnection() }
+            ownerConversationScope?.let { nativeConversationNotifications.disconnectEndpoint(it.profileId, it.accountId, it.gatewayId) }
+            synchronized(backgroundOwnership) { ownerActive = false; keepAlive.stop() }
+            workObserver?.cancelAndJoin(); workObserver = null
+            reconcileObserver?.cancelAndJoin(); reconcileObserver = null
+
+            // 助手借用主工作台的镜像，先等待助手提交在途发送的收尾状态。
+            closeResource { retiringAssistantWorkspace?.closeAndAwait() }
+            assistantControllers.values.forEach { assistant -> closeResource { assistant.closeAndAwait() } }
+            assistantControllers.clear()
+            assistantRepositories.values.forEach { repo -> closeResource { repo.close() } }
+            assistantRepositories.clear()
+            assistantWrappers.values.forEach { wrapper -> closeResource { wrapper.close(scope).join() } }
+            assistantWrappers.clear()
+            closeResource { main?.closeAndAwait() }
+            closeResource { repository?.close() }
+            repository = null
+            workspaceOwnerJob?.cancelAndJoin(); workspaceOwnerJob = null
+            hotRepository = null
+            hotAttachments = null
+            hotMediaSource = null
+            hotCatalog = null
+            activeThreadRef = null
+            ownerAttachments = null
+            ownerMirror = null
+            ownerMedia = null
+            ownerConversationScope = null
+            mutableAssistantVersion.value++
+            cleanupFailure?.let { throw it }
+        }
+        currentCoroutineContext().ensureActive()
     }
 
     private suspend fun closeChannelOnly() {

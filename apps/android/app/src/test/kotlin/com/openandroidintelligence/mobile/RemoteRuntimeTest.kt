@@ -2,6 +2,7 @@ package com.openandroidintelligence.mobile
 
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.conversation.model.LocalSubmissionState
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.data.remote.RemoteModelSelection
@@ -153,6 +154,49 @@ class RemoteRuntimeTest {
         ready("one")
         assertEquals("第一个工作区草稿", runtime.controller.value!!.state.value.draft)
         assertEquals("one", runtime.state.value.selected!!.workspaceId)
+    }
+
+    @Test fun `切工作区先收尾助手发送再关闭主工作台的共享镜像`() = runBlocking {
+        ready("one")
+        val main = runtime.controller.value!!
+        val threadId = requireNotNull(main.state.value.activeThreadId)
+        eventually { main.state.value.timeline is Loadable.Empty }
+        val channel = connection.channels.single()
+        val followStarted = CompletableDeferred<Unit>()
+        val followClosed = CompletableDeferred<Unit>()
+        channel.beforeSessionFollow = {
+            if (followStarted.complete(Unit)) {
+                // 卡住助手的订阅握手，让发送记录已经落盘，但提交协程仍在等待。
+                try { awaitCancellation() } finally { followClosed.complete(Unit) }
+            }
+        }
+        val assistant = runtime.createAssistantSessionController("switch-assistant")!!
+        assistant.openThread(threadId)
+        withTimeout(5_000) { followStarted.await() }
+        eventually { assistant.state.value.historyHydrated }
+
+        val mirror = EncryptedConversationMirror(context, main.localConversationScope, key)
+        try {
+            val original = "切换工作区时保留的助手原稿"
+            assistant.editDraft(original)
+            assistant.sendDraft()
+            eventually { mirror.loadSendAtoms(threadId).singleOrNull()?.submissionState == LocalSubmissionState.PREPARED }
+            val prepared = mirror.loadSendAtoms(threadId).single()
+
+            ready("two")
+
+            val settled = mirror.loadSendAtoms(threadId).single()
+            assertEquals(LocalSubmissionState.OUTCOME_UNKNOWN, settled.submissionState)
+            assertEquals(prepared.clientMessageId, settled.clientMessageId)
+            assertEquals(listOf(MessagePart.Text(original)), settled.parts)
+            assertTrue(followClosed.isCompleted)
+            assertFalse(main.state.value.isOnline)
+            assertFalse(assistant.state.value.isOnline)
+            assertNull(runtime.reattachAssistantSession("switch-assistant"))
+            assertFalse(channel.closed)
+        } finally {
+            mirror.closeStore()
+        }
     }
 
     @Test fun `重新发现宿主后离线恢复不能覆盖完整工作区目录`() = runBlocking {
@@ -922,9 +966,11 @@ class RemoteRuntimeTest {
         @Volatile var models: suspend () -> JsonValue = { catalog("宿主模型") }
         @Volatile var sessionPage: suspend () -> Map<String, Any?> = connection.defaultSessionPage
         @Volatile var onPrompt: () -> Unit = {}
+        @Volatile var beforeSessionFollow: suspend () -> Unit = {}
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
             if (closed) throw RemoteRpcException("TRANSPORT_CLOSED", RemoteDeliveryOutcome.NOT_SENT)
             if (method == "harness.remote.stream.open") {
+                if (JsonFields.string(params, "endpoint") == "session/follow") beforeSessionFollow()
                 if (JsonFields.string(params, "endpoint") == "workspace/follow") events.emit(RemoteRpcEvent("harness.remote.frame", Json.of(mapOf(
                     "streamId" to JsonFields.string(params, "streamId"), "value" to mapOf("type" to "baseline", "value" to mapOf("items" to listOf(
                         mapOf("workspaceId" to "one", "path" to "/one", "sessionIds" to listOf("same:原生/session")),

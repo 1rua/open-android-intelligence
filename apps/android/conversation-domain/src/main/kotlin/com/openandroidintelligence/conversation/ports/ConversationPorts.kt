@@ -76,9 +76,17 @@ data class TimelineMessage(
     /** 该消息首次出现在会话时间线中的单调顺序号（协议 seq 或实时到达序），结果更新不改写。 */
     val orderSequence: Long? = null,
     val bodyOrigin: MessageBodyOrigin = MessageBodyOrigin.LEGACY_COMPAT,
-    /** 正文来源缺失，当前帧没有新验证的正文或思考；继承旧正文后仍保留此标记。 */
+    /** 当前帧缺少可信正文，附件、思考或工具可独立更新。 */
     val hasUnverifiedBody: Boolean = false,
+    /** 继承正文时记录它实际通过校验的修订。 */
+    val verifiedBodyRevision: Long? = null,
 ) {
+    val bodyVisibilityRevision: Long get() = when {
+        bodyOrigin == MessageBodyOrigin.UNVERIFIED -> 0L
+        hasUnverifiedBody -> verifiedBodyRevision ?: 0L
+        else -> contentRevision ?: 0L
+    }
+
     /** 明确删除的消息身份不能因缺少正文而被本地发送副本补回。 */
     val isDeleted: Boolean get() = state.equals("DELETED", ignoreCase = true) || state.equals("TOMBSTONED", ignoreCase = true)
 
@@ -116,14 +124,25 @@ data class TimelineMessage(
         }
         val anchoredTools = previousTools.mapTo(hashSetOf()) { toolId(it.step) }
         val previousOrder = previous.timelineSteps.maxOfOrNull { it.orderIndex } ?: -1
+        val addedThoughts = timelineSteps.filterIsInstance<ExecutionTimelineStep.ThinkingStep>()
+            .takeUnless { previous.hasReasoningSteps }.orEmpty()
+            .mapIndexed { index, thought ->
+                thought.copy(bodyOffset = thought.bodyOffset.coerceIn(0, previousBodyLength), orderIndex = previousOrder + index + 1)
+            }
         val mergedSteps = previous.timelineSteps.map { step ->
             if (step is ExecutionTimelineStep.ToolCallStep) step.copy(step = tools.getValue(toolId(step.step))) else step
-        } + incomingTools.filterNot { toolId(it.step) in anchoredTools }.distinctBy { toolId(it.step) }
+        } + addedThoughts + incomingTools.filterNot { toolId(it.step) in anchoredTools }.distinctBy { toolId(it.step) }
             .mapIndexed { index, tool -> tool.copy(step = tools.getValue(toolId(tool.step)),
-                bodyOffset = previousBodyLength, orderIndex = previousOrder + index + 1) }
+                bodyOffset = previousBodyLength, orderIndex = previousOrder + addedThoughts.size + index + 1) }
 
-        return copy(parts = mergedParts, rawParts = null, reasoning = previous.reasoning,
-            executionSteps = tools.values.toList(), timelineSteps = mergedSteps)
+        return copy(
+            parts = mergedParts,
+            rawParts = null,
+            reasoning = if (previous.hasReasoningSteps) previous.reasoning else reasoning,
+            executionSteps = tools.values.toList(),
+            timelineSteps = mergedSteps,
+            verifiedBodyRevision = previous.bodyVisibilityRevision,
+        )
     }
 
     private fun hasVerifiedAssistantProjection(): Boolean = bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE && !isDeleted &&
@@ -683,7 +702,7 @@ suspend fun ConversationRepository.completeTimeline(conversationId: String): Tim
             return TimelinePage(completeMessages, null, revision, deletedMessageIds, idleGenerationRevision,
                 projectionRetractions.filter { (id, hiddenRevision) ->
                     val row = messages[id]
-                    id !in deletedMessageIds && (row?.hasUnverifiedBody == true || (row?.contentRevision ?: -1L) <= hiddenRevision)
+                    id !in deletedMessageIds && (row?.bodyVisibilityRevision ?: -1L) <= hiddenRevision
                 })
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled

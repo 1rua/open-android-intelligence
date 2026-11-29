@@ -357,7 +357,10 @@ class WorkbenchController(
     private fun retractMirroredProjection(messageId: String, revision: Long): Boolean {
         val current = mirrored[messageId]
         if (current?.bodyOrigin == MessageBodyOrigin.LOCAL_SUBMISSION) return false
-        if (current?.bodyOrigin != MessageBodyOrigin.UNVERIFIED && revision < (mirroredRevisions[messageId] ?: -1L)) return false
+        val visibleRevision = if (current?.hasUnverifiedBody == true || current?.bodyOrigin == MessageBodyOrigin.UNVERIFIED) {
+            current.bodyVisibilityRevision
+        } else mirroredRevisions[messageId] ?: -1L
+        if (revision < visibleRevision) return false
         mirrored.remove(messageId)
         mirroredRevisions[messageId] = revision
         streamPresentations.remove(messageId)
@@ -375,7 +378,7 @@ class WorkbenchController(
             if (row.bodyOrigin == MessageBodyOrigin.UNVERIFIED && mirrored[row.id]?.let { it.bodyOrigin != MessageBodyOrigin.UNVERIFIED } == true) {
                 return@filter false
             }
-            val revision = row.contentRevision?.takeUnless { row.bodyOrigin == MessageBodyOrigin.UNVERIFIED } ?: 0L
+            val revision = row.bodyVisibilityRevision
             val hiddenRevision = maxOf(page.projectionRetractions[row.id] ?: -1L,
                 mirroredRevisions[row.id]?.takeUnless { row.id in mirrored } ?: -1L)
             row.isDeleted || row.bodyOrigin == MessageBodyOrigin.LOCAL_SUBMISSION || revision > hiddenRevision
@@ -5222,7 +5225,9 @@ class WorkbenchController(
                 }
                 val previousRevision = mirroredRevisions[rawMessage.id]
                 if (previousRevision != null && !replacesUnverifiedProjection(rawMessage) &&
-                    (event.revision < previousRevision || (event.revision == previousRevision && rawMessage.id !in mirrored))) return
+                    (event.revision < previousRevision || (rawMessage.id !in mirrored &&
+                        (event.revision == previousRevision ||
+                            (rawMessage.hasUnverifiedBody && rawMessage.bodyVisibilityRevision <= previousRevision))))) return
                 val message = projectForMirror(rawMessage)
                 if (message == null) {
                     val removed = mirrored.remove(rawMessage.id) != null
