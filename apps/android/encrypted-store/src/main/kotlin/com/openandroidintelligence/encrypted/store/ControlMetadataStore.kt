@@ -8,13 +8,17 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.util.Collections
 
 private const val METADATA_V1 = "OAI_CONTROL_METADATA_V1"
 private const val METADATA_V2 = "OAI_CONTROL_METADATA_V2"
 
 /** 重启仅恢复去重事实；执行栅栏之后的不确定请求保守结束，绝不恢复队列或正文。 */
 class ControlMetadataStore(private val encrypted: AesGcmEncryptedBlobStore) : ControlMetadataLedger {
-    private var records: Map<String, ControlRequestMetadata> = restore()
+    @Volatile
+    private var records: Map<String, ControlRequestMetadata> = Collections.unmodifiableMap(restore())
+
+    override fun <T> read(query: (Map<String, ControlRequestMetadata>) -> T): T = query(records)
 
     @Synchronized
     override fun <T> transaction(change: (MutableMap<String, ControlRequestMetadata>) -> T): T {
@@ -22,7 +26,8 @@ class ControlMetadataStore(private val encrypted: AesGcmEncryptedBlobStore) : Co
         val result = change(next)
         if (next != records) {
             encrypted.writePlaintext(encode(next))
-            records = next.toMap()
+            // 回调可能持有可写事务，发布前复制，读侧只共享已提交的不可变映射。
+            records = Collections.unmodifiableMap(next.toMap())
         }
         return result
     }

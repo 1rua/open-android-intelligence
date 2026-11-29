@@ -33,7 +33,6 @@ data class VerifiedCapability(val identity: PluginIdentity, val id: String, val 
 data class CapabilitySnapshot(val bindings: List<Map<String,Any?>>, val inventory: List<Map<String,Any?>>,
     val inventoryComplete: Boolean = true)
 
-private val remoteDataPlugins = setOf(NOTIFICATION_PLUGIN_ID, CALL_LOG_PLUGIN_ID, SMS_PLUGIN_ID)
 private val recordReadPrimitives = setOf("kernel.notifications.read", "kernel.call-log.read", "kernel.sms.read")
 
 private fun VerifiedCapability.isSmsJobStatus(): Boolean = identity.pluginId == SMS_PLUGIN_ID &&
@@ -670,9 +669,8 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
         val grant = grants.currentKernelGrant(binding.id)
         if (!binding.isCurrent() || grant == null) return CapabilityAuthorization.Denied("REMOTE_AUTHORIZATION_CHANGED")
         val policy = capabilityPolicy(entry.identity.pluginId, entry.key)
-        // 数据读取沿用本机模式。写入、控制和其他插件原有的确认要求继续生效。
-        val requiresManual = scope.operation != DeviceOperation.READ ||
-            (policy.mode == CapabilityAuthorizationMode.AUTOMATIC && entry.identity.pluginId !in remoteDataPlugins)
+        // 已验证只读能力沿用本机模式，写入及高权限操作继续要求本机确认。
+        val requiresManual = scope.operation != DeviceOperation.READ
         val remotePolicy = if (requiresManual) policy.copy(mode = CapabilityAuthorizationMode.MANUAL) else policy
         return grants.authorization.evaluate(binding.requestKey(requestId), scope, remotePolicy, grant.revision)
     }

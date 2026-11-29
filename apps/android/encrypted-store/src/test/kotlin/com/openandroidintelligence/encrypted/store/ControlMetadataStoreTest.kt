@@ -8,6 +8,26 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ControlMetadataStoreTest {
+    @Test fun 读取共享不可变已提交快照且写入异常不发布() {
+        val persistence = InMemoryOutboxPersistence()
+        val store = ControlMetadataStore(AesGcmEncryptedBlobStore(persistence, SecretKeySpec(ByteArray(32) { 3 }, "AES")))
+        val before = store.read { it }
+        assertSame(before, store.read { it })
+        val row = ControlRequestMetadata("owner", "request-test-00001", "task", "session.create", "摘要",
+            ControlRequestState.COMPLETED, ControlExecutionStatus.SUCCEEDED)
+        assertThrows(IllegalStateException::class.java) {
+            store.transaction { rows -> rows[row.key] = row; error("事务中断") }
+        }
+        assertSame(before, store.read { it })
+        assertNull(persistence.bytes)
+        val mutable = store.transaction { rows -> rows[row.key] = row; rows }
+        val committed = store.read { it }
+        mutable.clear()
+        assertEquals(listOf(row), committed.values.toList())
+        assertSame(committed, store.read { it })
+        assertThrows(UnsupportedOperationException::class.java) { (committed as MutableMap).clear() }
+    }
+
     @Test fun restartKeepsConfirmedFactsAndConservativelyEndsUnfinishedRequests() {
         val persistence = InMemoryOutboxPersistence()
         fun store() = ControlMetadataStore(AesGcmEncryptedBlobStore(persistence, SecretKeySpec(ByteArray(32) { 3 }, "AES")))

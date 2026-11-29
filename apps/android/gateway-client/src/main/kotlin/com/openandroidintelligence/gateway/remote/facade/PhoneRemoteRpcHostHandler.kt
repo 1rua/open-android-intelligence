@@ -15,8 +15,14 @@ class PhoneRemoteRpcHostHandler(
     private val router: PhoneVirtualHostRouter,
     private val authenticatedAccess: (RemoteRpcConnectionScope) -> ControlAccessBinding,
 ) : RemoteRpcHostHandler, AutoCloseable {
-    private data class PendingEvent(val event: RemoteRpcEvent, val epoch: Long, val metadataOnly: Boolean, val content: Boolean = true,
-        val sanitizeContent: (JsonValue) -> JsonValue = { it })
+    private data class PendingEvent(
+        val streamId: String,
+        val source: Job,
+        val event: RemoteRpcEvent,
+        val epoch: Long,
+        val metadataOnly: Boolean,
+        val sanitizeContent: ((JsonValue) -> JsonValue)? = null,
+    )
     private class Connection(val scope: RemoteRpcConnectionScope, parent: CoroutineScope) {
         val lifetime = SupervisorJob(parent.coroutineContext[Job])
         val worker = CoroutineScope(parent.coroutineContext + lifetime)
@@ -43,17 +49,29 @@ class PhoneRemoteRpcHostHandler(
             val collector = launch { connection.events.collect { send(it) } }
             connection.closed.first { it }
             collector.cancel()
-        }.buffer(Channel.RENDEZVOUS).map { pending ->
-            // 复核放在无额外缓冲的最终出队处，慢消费者等待期间不获得旧正文的发送权。
+        }.buffer(Channel.RENDEZVOUS).transform { pending ->
+            // 交付绑定本次订阅和授权。窗口内若重新使用流 ID，旧流排队的事件直接丢弃。
+            val registered = connection.streams[pending.streamId]
+            if (registered !== pending.source && (registered != null || pending.source.isCancelled)) return@transform
             if (authenticatedAccess(scope) != access) throw ControlRequestException("REMOTE_AUTHORIZATION_CHANGED")
-            if (pending.content) router.requireOutput(access, pending.epoch, pending.metadataOnly)
-            else router.outputEpoch(access)
-            if (!pending.content) pending.event else {
-                val fields=pending.event.data as? JsonValue.JObject
-                if (fields == null) pending.event else pending.event.copy(data=JsonValue.JObject(fields.fields.map { (key,value) ->
-                    key to if (key == "value") pending.sanitizeContent(value) else value
+            val sanitize = pending.sanitizeContent
+            val output = if (sanitize == null) {
+                router.outputEpoch(access)
+                pending.event
+            } else runCatching {
+                router.requireOutput(access, pending.epoch, pending.metadataOnly)
+                val fields = pending.event.data as JsonValue.JObject
+                pending.event.copy(data = JsonValue.JObject(fields.fields.map { (key, value) ->
+                    key to if (key == "value") sanitize(value) else value
                 }))
+            }.getOrElse { failure ->
+                failure.rethrowRemoteFatalOrCancellation()
+                if (!connection.streams.remove(pending.streamId, pending.source)) return@transform
+                pending.source.cancel()
+                router.outputEpoch(access)
+                streamUnavailable(pending.streamId)
             }
+            emit(output)
         }
     }
 
@@ -65,33 +83,37 @@ class PhoneRemoteRpcHostHandler(
             "harness.transport.describe" -> { exact(fields, emptySet()); router.route(access, method, params) }
             "harness.remote.call" -> {
                 exact(fields, setOf("endpoint", "payload"))
-                business { router.route(access, text(fields, "endpoint"), fields.getValue("payload")) }
+                val endpoint = text(fields, "endpoint")
+                business(endpoint) { router.route(access, endpoint, fields.getValue("payload")) }
             }
             "harness.remote.stream.open" -> {
                 if (!fields.keys.all { it in setOf("streamId", "endpoint", "payload", "transferFrames") } ||
                     !fields.keys.containsAll(setOf("streamId", "endpoint", "payload")) || fields["transferFrames"] == JsonValue.JBool(true))
                     throw ControlRequestException("CONTROL_PARAMETERS_INVALID")
                 val streamId = text(fields, "streamId")
+                val endpoint = text(fields, "endpoint")
+                val input = fields.getValue("payload")
                 val epoch = router.outputEpoch(access)
-                val metadataOnly = router.metadataStream(text(fields, "endpoint"), fields.getValue("payload"))
+                val metadataOnly = router.metadataStream(endpoint, input)
                 lateinit var job: Job
                 job = connection.worker.launch(start = CoroutineStart.LAZY) {
-                    try {
-                        // SharedFlow 无 replay：先等真实事件消费者登记，再启动上游流产生 baseline/snapshot。
+                    runCatching {
+                        // SharedFlow 无重放，等事件消费者就绪后再生成首帧。
                         connection.events.subscriptionCount.first { it > 0 }
                         authenticatedAccess(scope)
                         router.requireOutput(access, epoch, metadataOnly)
-                        router.stream(access, text(fields, "endpoint"), fields.getValue("payload")).collect { value ->
+                        router.stream(access, endpoint, input).collect { value ->
                             authenticatedAccess(scope)
-                            connection.events.emit(PendingEvent(RemoteRpcEvent("harness.remote.frame", Json.of(mapOf("streamId" to streamId,
-                                "hasValue" to true, "value" to value))), epoch, metadataOnly,sanitizeContent={ output ->
-                                    router.sanitizeStreamContent(access,text(fields,"endpoint"),fields.getValue("payload"),output)
-                                }))
+                            val frame = RemoteRpcEvent("harness.remote.frame", Json.of(mapOf(
+                                "streamId" to streamId, "hasValue" to true, "value" to value,
+                            )))
+                            connection.events.emit(PendingEvent(streamId, job, frame, epoch, metadataOnly) { output ->
+                                router.sanitizeStreamContent(access, endpoint, input, output)
+                            })
                         }
-                    } catch (_: CancellationException) { throw CancellationException() }
-                    catch (_: Exception) {
-                        connection.events.emit(PendingEvent(RemoteRpcEvent("harness.remote.stream.closed", Json.of(mapOf("streamId" to streamId,
-                            "reason" to "failed", "failure" to mapOf("code" to "CONTROL_STREAM_UNAVAILABLE", "message" to router.strings.streamUnavailable, "details" to emptyMap<String, Any>())))), epoch, true, content = false))
+                    }.onFailure { failure ->
+                        failure.rethrowRemoteFatalOrCancellation()
+                        connection.events.emit(PendingEvent(streamId, job, streamUnavailable(streamId), epoch, true))
                     }
                 }
                 job.invokeOnCompletion { connection.streams.remove(streamId, job) }
@@ -127,8 +149,21 @@ class PhoneRemoteRpcHostHandler(
         }
         retired.forEach(::retire)
     }
-    private suspend fun business(call: suspend () -> JsonValue): JsonValue = try { Json.of(mapOf("ok" to true, "value" to call())) }
-    catch (failure: ControlRequestException) { Json.of(mapOf("ok" to false, "error" to mapOf("code" to failure.code, "message" to router.strings.requestRejected, "details" to emptyMap<String, Any>()))) }
+    private suspend fun business(endpoint: String, call: suspend () -> JsonValue): JsonValue =
+        runCatching { Json.of(mapOf("ok" to true, "value" to call())) }.getOrElse { failure ->
+            failure.rethrowRemoteFatalOrCancellation()
+            val code = (failure as? ControlRequestException)?.code
+                ?: if (endpoint == "session/create") "CONTROL_SESSION_CREATE_FAILED" else "CONTROL_REQUEST_FAILED"
+            Json.of(mapOf("ok" to false, "error" to mapOf(
+                "code" to code, "message" to router.strings.requestRejected, "details" to emptyMap<String, Any>(),
+            )))
+        }
+
+    private fun streamUnavailable(streamId: String) = RemoteRpcEvent("harness.remote.stream.closed", Json.of(mapOf(
+        "streamId" to streamId, "reason" to "failed", "failure" to mapOf(
+            "code" to "CONTROL_STREAM_UNAVAILABLE", "message" to router.strings.streamUnavailable, "details" to emptyMap<String, Any>(),
+        ),
+    )))
     private fun exact(fields: Map<String, JsonValue>, keys: Set<String>) { if (fields.keys != keys) throw ControlRequestException("CONTROL_PARAMETERS_INVALID") }
     private fun text(fields: Map<String, JsonValue>, name: String) = (fields[name] as? JsonValue.JString)?.value?.takeIf { it.isNotEmpty() }
         ?: throw ControlRequestException("CONTROL_PARAMETERS_INVALID")

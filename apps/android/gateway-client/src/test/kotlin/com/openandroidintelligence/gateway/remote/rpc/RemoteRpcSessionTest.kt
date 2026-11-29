@@ -5,6 +5,7 @@ import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.test.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -19,11 +20,16 @@ class RemoteRpcSessionTest {
         var afterWrite: ((ByteArray) -> Unit)? = null
         var closes = 0
         var failMessageDetach = false
-        override suspend fun send(bytes: ByteArray) { writes += bytes; afterWrite?.invoke(bytes) }
+        var beforeWrite: suspend () -> Unit = {}
+        override suspend fun send(bytes: ByteArray) {
+            beforeWrite()
+            writes += bytes
+            afterWrite?.invoke(bytes)
+        }
         override fun onMessage(handler: (ByteArray) -> Unit): AutoCloseable { receive = handler; return AutoCloseable { receive = null; if (failMessageDetach) throw IllegalStateException("模拟订阅解绑失败") } }
         override fun onClose(handler: (String) -> Unit): AutoCloseable { closed = handler; return AutoCloseable { closed = null } }
         override suspend fun close() { closes++ }
-        fun respond(type: String, payload: JsonValue.JObject) { receive?.invoke(Json.canonical(obj("v" to 1, "id" to "response", "timestamp" to 1,
+        fun respond(type: String, payload: JsonValue.JObject, id: String = "response") { receive?.invoke(Json.canonical(obj("v" to 1, "id" to id, "timestamp" to 1,
             "type" to type, "payload" to payload)).encodeToByteArray()) }
     }
     @Test fun 真实连接三种关闭均通知一次且普通观察取消不关闭连接() = runTest {
@@ -111,6 +117,65 @@ class RemoteRpcSessionTest {
         assertNull(localTimeout.diagnostic)
         assertEquals(2, wire.writes.size); channel.close()
     }
+    @Test fun 订阅或单次业务异常不关闭隧道及同一父级的主动客户端() = runTest {
+        val inbound = Wire()
+        val outbound = Wire()
+        val closures = mutableListOf<String>()
+        val host = object : RemoteRpcHostHandler {
+            override suspend fun invoke(scope: RemoteRpcConnectionScope, method: String, params: JsonValue.JObject) =
+                when (method) {
+                    "failed" -> throw AssertionError("私有插件输入")
+                    "cancelled" -> throw CancellationException("本次操作取消")
+                    else -> obj("ready" to true)
+                }
+            override fun events(scope: RemoteRpcConnectionScope) = flow<RemoteRpcEvent> {
+                throw IllegalStateException("私有投影内容")
+            }
+        }
+        val session = RemoteRpcSession(identity, emptySet(), inbound, backgroundScope, host, closures::add)
+        val activeClient = RemoteRpcSession(identity.copy(connectionId = "active-client"), emptySet(), outbound, backgroundScope)
+        runCurrent()
+        inbound.respond("rpc.request", obj("method" to "failed", "params" to obj()), "failed-id")
+        inbound.respond("rpc.request", obj("method" to "cancelled", "params" to obj()), "cancelled-id")
+        inbound.respond("rpc.request", obj("method" to "healthy", "params" to obj()), "healthy-id")
+        val unrelated = async { activeClient.invoke("session/list", obj(), "active-id", 1000) }
+        runCurrent()
+        outbound.respond("rpc.response", obj("requestId" to "active-id", "result" to "still-online"))
+        runCurrent()
+
+        assertEquals(JsonValue.JString("still-online"), unrelated.await())
+        val responses = inbound.writes.map { it.decodeToString() }
+        assertEquals(2, responses.size)
+        assertTrue(responses.any { it.contains("failed-id") && it.contains("RPC_FAILED") })
+        assertTrue(responses.any { it.contains("healthy-id") && it.contains("ready") })
+        assertTrue(responses.none { it.contains("私有") || it.contains("cancelled-id") })
+        assertEquals(emptyList<String>(), closures)
+        assertEquals(0, inbound.closes)
+        session.close()
+        activeClient.close()
+    }
+
+    @Test fun 调用方超时不会中断已进入传输的写入或关闭连接() = runTest {
+        val wire = Wire()
+        val session = RemoteRpcSession(identity, emptySet(), wire, backgroundScope)
+        val allowWrite = CompletableDeferred<Unit>()
+        wire.beforeWrite = { allowWrite.await() }
+        val result = async { runCatching { session.invoke("slow", obj(), "timed-out", 10) }.exceptionOrNull() }
+        runCurrent()
+        advanceTimeBy(11)
+        runCurrent()
+        assertEquals(RemoteDeliveryOutcome.UNKNOWN, (result.await() as RemoteRpcException).deliveryOutcome)
+        allowWrite.complete(Unit)
+        runCurrent()
+        assertEquals(1, wire.writes.size)
+        assertEquals(0, wire.closes)
+        val next = async { session.invoke("healthy", obj(), "next", 1000) }
+        runCurrent()
+        wire.respond("rpc.response", obj("requestId" to "next", "result" to "ok"))
+        assertEquals(JsonValue.JString("ok"), next.await())
+        session.close()
+    }
+
     @Test fun 关闭结束旧事件且迟到帧不能投给新连接() = runTest {
         val wire = Wire(); val old = RemoteRpcSession(identity, emptySet(), wire, backgroundScope)
         val observed = mutableListOf<RemoteRpcEvent>()

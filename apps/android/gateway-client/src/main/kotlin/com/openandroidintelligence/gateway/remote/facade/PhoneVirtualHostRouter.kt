@@ -9,6 +9,7 @@ import java.util.Base64
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 
 /** 只公开手机工作区。网络层负责 Noise 身份，门面从不接受业务正文中的主体字段。 */
@@ -101,9 +102,11 @@ class PhoneVirtualHostRouter(private val bus: PhoneControlBus) {
         val args = carrierArgs(input)
         when (method) {
             "\$events" -> remoteEvents.open(access, args).collect { emit(it) }
-            "workspace/follow" -> bus.changes.collect { emit(Json.of(mapOf("type" to "baseline", "value" to workspace(access)))) }
-            "session/control" -> bus.changes.collect {
-                emit(Json.of(mapOf("type" to "baseline", "value" to mapOf("projections" to bus.controlProjections(access)))))
+            "workspace/follow" -> bus.changes.map { workspace(access) }.distinctUntilChanged().collect { value ->
+                emit(Json.of(mapOf("type" to "baseline", "value" to value)))
+            }
+            "session/control" -> bus.changes.map { bus.controlProjections(access) }.distinctUntilChanged().collect { projections ->
+                emit(Json.of(mapOf("type" to "baseline", "value" to mapOf("projections" to projections))))
             }
             "session/follow" -> {
                 val request = request(args)

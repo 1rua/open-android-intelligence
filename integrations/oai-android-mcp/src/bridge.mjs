@@ -108,6 +108,11 @@ function connectionSnapshot(runtime) {
   };
 }
 
+function wasBlockedBeforeSend(receipt) {
+  return receipt?.status === 'rejected' && receipt.dispatched === false
+    && ['PHONE_TARGET_NOT_CONNECTED', 'PHONE_TARGET_CONNECTION_CHANGED'].includes(receipt.error?.code);
+}
+
 function sameConnection(before, after) {
   if (!before || !after) return before === after;
   return before.connected === after.connected
@@ -157,7 +162,7 @@ export class PhoneMcpBridge {
   async #tool(operation, args, signal, fence) {
     const runtime = await this.#current(signal, fence);
     const result = await runtime.runSessionTool(operation, args, signal);
-    await this.#current(signal, fence);
+    await this.#current(signal, wasBlockedBeforeSend(result) ? undefined : fence);
     return result;
   }
   async #target(args, signal, requireConnected = false, fence = undefined) {
@@ -250,6 +255,10 @@ export class PhoneMcpBridge {
       if (resume) return this.#readResult(fixed, entry.taskSessionId, key, signal, fence);
       if (!entry.taskSessionId) {
         const created = await this.#tool('remote_create_session', { ...fixed, operationId: randomUUID() }, signal, fence);
+        if (wasBlockedBeforeSend(created)) {
+          this.#ledger.delete(key);
+          throw new Error(created.error.code);
+        }
         if (created.status !== 'accepted' || !created.sessionId) throw new Error('PHONE_TASK_CREATE_UNCERTAIN');
         entry.taskSessionId = created.sessionId;
       }
@@ -268,6 +277,9 @@ export class PhoneMcpBridge {
   async #send(fixed, taskSessionId, request, signal, fence, resolveArtifact = true) {
     const receipt = await this.#tool('remote_send_message', { ...fixed, sessionId: taskSessionId,
       operationId: request.request_id, message: JSON.stringify(request) }, signal, fence);
+    if (wasBlockedBeforeSend(receipt)) {
+      return { ...fixed, taskSessionId, request_id: request.request_id, state: 'rejected', execution: { status: 'not_started' }, error: receipt.error };
+    }
     if (receipt.status !== 'accepted') return { ...fixed, taskSessionId, request_id: request.request_id, state: 'outcome_unknown', receipt };
     // 手机在同步受理状态查询时写出回执，可以直接读，不等待同一总线的其他请求。
     const statusQuery = request.op === 'request.status';

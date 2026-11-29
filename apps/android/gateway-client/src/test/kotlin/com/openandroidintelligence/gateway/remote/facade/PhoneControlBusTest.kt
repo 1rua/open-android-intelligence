@@ -62,6 +62,74 @@ class PhoneControlBusTest {
         for (field in listOf("result", "ui", "artifacts")) assertNull(JsonFields.field(receipt, field))
     }
 
+    @Test fun 插件或窗口异常只结束当前请求并保留其他请求与连接() = runTest {
+        val ledger = Ledger()
+        val owner = access()
+        val executor = object : Executor() {
+            override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation): PhoneControlResult {
+                if (context.scope.requestId == "bad-before-dispatch") throw AssertionError("私有窗口参数")
+                if (context.scope.requestId == "bad-after-dispatch-1") {
+                    context.beforeDispatch()
+                    throw LinkageError("私有插件路径")
+                }
+                return super.execute(context, operation)
+            }
+        }
+        val bus = PhoneControlBus(this, ledger, executor, phoneFacadeTestStrings)
+        val task = bus.create(owner)
+        val second = bus.create(owner)
+        bus.submit(owner, task, request("bad-before-dispatch"))
+        bus.submit(owner, task, request("bad-after-dispatch-1"))
+        bus.submit(owner, task, request("healthy-after-errors"))
+        bus.submit(owner, second, request("healthy-other-session"))
+        runCurrent()
+        val receipts = ledger.rows.values.associateBy { it.requestId }
+        assertEquals(ControlExecutionStatus.NOT_STARTED, receipts.getValue("bad-before-dispatch").execution)
+        assertEquals("CONTROL_EXECUTION_FAILED", receipts.getValue("bad-before-dispatch").errorCode)
+        assertEquals(ControlRequestState.OUTCOME_UNKNOWN, receipts.getValue("bad-after-dispatch-1").state)
+        assertEquals(ControlRequestState.COMPLETED, receipts.getValue("healthy-after-errors").state)
+        assertEquals(ControlRequestState.COMPLETED, receipts.getValue("healthy-other-session").state)
+        assertFalse(Json.canonical(bus.history(owner, task)).contains("私有"))
+    }
+
+    @Test fun 大账本目录仅访问已发布快照且可复用无变化投影() = runTest {
+        val owner = access()
+        val ledger = object : ControlMetadataLedger {
+            var snapshots = 0
+            var writes = 0
+            private var rows = (1..800).associate { index ->
+                val row = ControlRequestMetadata(owner.principal.storageKey, "archived-$index", "old-task", "plugin.invoke",
+                    "摘要", ControlRequestState.COMPLETED, ControlExecutionStatus.SUCCEEDED)
+                row.key to row
+            }
+            override fun <T> read(query: (Map<String, ControlRequestMetadata>) -> T): T {
+                snapshots++
+                return query(rows)
+            }
+            override fun <T> transaction(change: (MutableMap<String, ControlRequestMetadata>) -> T): T {
+                writes++
+                val next = rows.toMutableMap()
+                return change(next).also { rows = next.toMap() }
+            }
+        }
+        val bus = PhoneControlBus(this, ledger, Executor(), phoneFacadeTestStrings)
+        repeat(24) { bus.create(owner, "task-$it") }
+        val firstDirectory = bus.sessions(owner)
+        val firstProjection = bus.controlProjections(owner)
+        val reads = ledger.snapshots
+        val writes = ledger.writes
+        assertEquals(25, firstDirectory.size)
+        repeat(4) {
+            assertSame(firstDirectory, bus.sessions(owner))
+            assertSame(firstProjection, bus.controlProjections(owner))
+        }
+        assertEquals(writes, ledger.writes)
+        assertEquals(8, ledger.snapshots - reads)
+        bus.submit(owner, "task-0", request("fresh-visible-row-01"))
+        runCurrent()
+        assertNotSame(firstProjection, bus.controlProjections(owner))
+    }
+
     @Test fun 本机拒绝会结束审批观察且从未进入执行栅栏() = runTest {
         val decision = CompletableDeferred<Unit>()
         val executor = object : Executor() {

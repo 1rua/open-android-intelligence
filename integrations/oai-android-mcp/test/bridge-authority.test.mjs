@@ -41,6 +41,8 @@ function fakeRuntime(deviceId, overrides = {}) {
     async devices() { return []; },
     async discoverToolWorkspaces() { return { workspaces: [{ backend: 'harness', workspaceId: 'phone-capabilities' }] }; },
     async runSessionTool() { return { status: 'idle', records: [] }; },
+    activeRemote() { return undefined; },
+    async withToolRemote() { throw new Error('测试未设置连接'); },
     async clearClientAuthorization() {
       logoutCount += 1;
       hasCredentials = false;

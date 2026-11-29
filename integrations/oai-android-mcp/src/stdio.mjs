@@ -37,7 +37,7 @@ function register(name, title, description, schema, operation, map = value => va
     try { const output = await bridge(operation, map(args)); return { content: [{ type: 'text', text: JSON.stringify(output) }], structuredContent: output }; }
     catch (error) {
       const code = error instanceof Error ? error.message : 'UNKNOWN';
-      const hint = code === 'PHONE_TARGET_NOT_CONNECTED' || code === 'PHONE_TARGET_CONNECTION_MISMATCH'
+      const hint = ['PHONE_TARGET_NOT_CONNECTED', 'PHONE_TARGET_CONNECTION_MISMATCH', 'PHONE_TARGET_CONNECTION_CHANGED'].includes(code)
         ? '请先在 DSH 的 Remote 面板连接目标手机。本次请求未发送。'
         : '请查询原 request_id，勿自动重发副作用。';
       return {

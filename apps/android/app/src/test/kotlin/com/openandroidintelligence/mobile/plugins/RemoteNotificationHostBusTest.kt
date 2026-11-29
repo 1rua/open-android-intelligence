@@ -32,6 +32,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -108,6 +109,28 @@ class RemoteNotificationHostBusTest {
         providerUnavailable = null
         assertOnlyReceipt(second)
         assertEquals(0, confirmations)
+    }
+
+    @Test
+    fun 第三方只读能力在两档免确认模式下均能交付正文() = withPhoneHost(providerId = "org.example.review-notifications") { host, phone, _ ->
+        val providerId = "org.example.review-notifications"
+        val capability = host.entries(providerId).single().key
+        phone.register(access) { true }.use {
+            val bus = phone.bus
+            val task = bus.create(access)
+            listOf(CapabilityAuthorizationMode.READ_ONLY, CapabilityAuthorizationMode.AUTOMATIC).forEachIndexed { index, mode ->
+                host.setCapabilityPolicy(providerId, capability, CapabilityPolicy(mode = mode))
+                val request = dataRequest("third-party-read-tier-$index", providerId, capabilityId = capability)
+                val receipt = submitAndRead(bus, task, request)
+                assertEquals(mode.name, "completed", JsonFields.string(receipt, "state"))
+                assertTrue(Json.canonical(receipt).contains("仅由通知提供者返回的标记"))
+            }
+            assertFalse(bus.eventsSince(access, task, -1).any { event ->
+                Json.canonical(event).contains("approval/asked")
+            })
+            assertEquals(0, confirmations)
+            assertEquals(2, systemQueries.size)
+        }
     }
 
     @Test

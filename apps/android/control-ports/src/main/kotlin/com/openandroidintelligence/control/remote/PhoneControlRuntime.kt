@@ -5,7 +5,10 @@ import com.openandroidintelligence.control.ScreenEffectConfirmation
 enum class ControlRequestState(val wire: String) {
     ACCEPTED("accepted"), AWAITING_CONFIRMATION("awaiting_confirmation"), RUNNING("running"),
     COMPLETED("completed"), FAILED("failed"), DENIED("denied"), CANCELLED("cancelled"), OUTCOME_UNKNOWN("outcome_unknown");
-    val terminal: Boolean get() = this in setOf(COMPLETED, FAILED, DENIED, CANCELLED, OUTCOME_UNKNOWN)
+    val terminal: Boolean get() = when (this) {
+        ACCEPTED, AWAITING_CONFIRMATION, RUNNING -> false
+        COMPLETED, FAILED, DENIED, CANCELLED, OUTCOME_UNKNOWN -> true
+    }
 }
 
 enum class ControlExecutionStatus(val wire: String) {
@@ -46,6 +49,9 @@ data class ControlRequestMetadata(
 
 /** 实现必须在写入成功后才发布新状态，失败时不能授予副作用执行权。 */
 interface ControlMetadataLedger {
+    /** 读取已发布的快照，同一映射实例发布后不能再修改。 */
+    fun <T> read(query: (Map<String, ControlRequestMetadata>) -> T): T = transaction { query(it.toMap()) }
+
     fun <T> transaction(change: (MutableMap<String, ControlRequestMetadata>) -> T): T
 }
 
@@ -80,6 +86,8 @@ data class PhoneExecutionContext(
     val confirmScreenEffect: () -> Unit = {},
     /** 租约可在系统确认时立即写入，供持久写入前发生的中断读取。 */
     val screenEffectConfirmation: ScreenEffectConfirmation = ScreenEffectConfirmation(),
+    /** 挂窗前快速复核原请求与原连接的展示许可。 */
+    val requirePresentationCurrent: () -> Unit = {},
 )
 
 interface PhoneControlExecutor {

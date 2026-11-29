@@ -129,7 +129,9 @@ class RemoteRuntime(
             delegate.value.invoke(scope, method, params)
         override fun events(scope: RemoteRpcConnectionScope) = flow { emitAll(delegate.value.events(scope)) }
         override fun connectionClosed(scope: RemoteRpcConnectionScope) {
-            val retired = synchronized(registrationLock) { registered.remove(scope) }
+            val retired = synchronized(registrationLock) {
+                registered.remove(scope)?.also { it.access.retirePresentation() }
+            }
             // 取消与授权清理可能回调执行总线，不能占用登记锁。
             try { if (delegate.isInitialized()) delegate.value.disconnect(scope) }
             finally { retired?.registration?.close() }

@@ -19,13 +19,32 @@ class RemotePhoneControlComposition(
     scope: CoroutineScope,
     private val pluginHost: ProductionPluginHost,
     private val grants: PairingGrantStateHolder,
-    private val confirmLocally: suspend (String, String, String) -> Boolean = { requestId, capabilityId, localParameters ->
-        val ui = PhoneLocalControlUiRegistry.current ?: throw ControlRequestException("LOCAL_CONFIRMATION_UI_UNAVAILABLE")
-        ui.confirm(requestId, capabilityId, localParameters)
-    },
+    private val confirmLocally: (suspend (String, String, String) -> Boolean)? = null,
     metadataKeyProvider: AesGcmKeyProvider? = null,
 ) : PhoneControlExecutor, AutoCloseable {
     private data class Connection(val binding: RemoteCapabilityBinding, val registration: AutoCloseable)
+
+    /** 只清理实际参与本请求的窗口，服务重建后的新窗口由自己的请求负责。 */
+    private inner class LocalConfirmation(private val request: PhoneExecutionContext) {
+        var ui: PhoneLocalControlUi? = null
+            private set
+
+        suspend fun ask(capability: String, parameters: String): Boolean {
+            request.requirePresentationCurrent()
+            val requestId = request.scope.key.storageKey
+            val owner = PhoneLocalControlUiRegistry.current
+            ui = owner
+            val allowed = if (confirmLocally != null) confirmLocally.invoke(requestId, capability, parameters)
+            else (owner ?: fail("LOCAL_CONFIRMATION_UI_UNAVAILABLE"))
+                .confirm(requestId, capability, parameters, request.requirePresentationCurrent)
+            currentCoroutineContext().ensureActive()
+            request.requirePresentationCurrent()
+            return allowed
+        }
+
+        suspend fun finish() { ui?.finish(request.scope.key.storageKey) }
+    }
+
     private val connections = ConcurrentHashMap<ControlAccessBinding, Connection>()
     private val activeRequests = ConcurrentHashMap<ControlRequestScope, Pair<String, Connection>>()
     private val nativeContexts = ConcurrentHashMap<ControlRequestScope, PhoneExecutionContext>()
@@ -58,16 +77,18 @@ class RemotePhoneControlComposition(
         val registration = grants.attachRemoteConnection(binding)
         val connection = Connection(binding, registration)
         check(connections.putIfAbsent(access, connection) == null) { "REMOTE_CONNECTION_ALREADY_REGISTERED" }
-        return AutoCloseable {
-            if (connections.remove(access, connection)) {
-                closeRemoteConnectionResources(
-                    { registration.close() },
-                    *activeRequests.filterValues { it.second === connection }.keys.map { request -> { cancel(request) } }.toTypedArray(),
-                    *nativeContexts.values.filter { it.access == access }.map { native -> { nativeKernel.cancel(native, connection.binding) } }.toTypedArray(),
-                    { bus.connectionClosed(access) },
-                )
-            }
-        }
+        return AutoCloseable { closeConnection(access, connection) }
+    }
+
+    private fun closeConnection(access: ControlAccessBinding, connection: Connection) {
+        if (!connections.remove(access, connection)) return
+        connection.binding.access.retirePresentation()
+        closeRemoteConnectionResources(
+            { connection.registration.close() },
+            *activeRequests.filterValues { it.second === connection }.keys.map { request -> { cancel(request) } }.toTypedArray(),
+            *nativeContexts.values.filter { it.access == access }.map { native -> { nativeKernel.cancel(native, connection.binding) } }.toTypedArray(),
+            { bus.connectionClosed(access) },
+        )
     }
 
     override fun capabilities(access: ControlAccessBinding): ControlValue.Object {
@@ -85,13 +106,14 @@ class RemotePhoneControlComposition(
     override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation): PhoneControlResult {
         val access = context.access
         val connection = connection(access)
+        val confirmation = LocalConfirmation(context)
         if (operation is ControlOperation.Delivery) {
             val app=this.context.applicationContext as? com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
                 ?: fail("PUSH_RUNTIME_UNAVAILABLE")
             val push=app.devicePush ?: fail("PUSH_RUNTIME_UNAVAILABLE")
             try {
                 push.authorizeDelivery(context.access,operation,{ connection(context.access) },context.awaitingConfirmation) { parameters ->
-                    confirmLocally(context.scope.key.storageKey,"push.bind_recipient",parameters)
+                    confirmation.ask("push.bind_recipient", parameters)
                 }
                 val result=pushKernel.execute(connection.binding,{ push.deliveryPolicy(context.access,operation) },context.beforeDispatch) {
                     push.delivery(context.access,operation)
@@ -101,11 +123,11 @@ class RemotePhoneControlComposition(
                     deliveryBinding(access, deliveryAccess)
                     push.requireDeliveryContent(deliveryAccess, operation)
                 })
-            } finally { PhoneLocalControlUiRegistry.current?.finish(context.scope.key.storageKey) }
+            } finally { confirmation.finish() }
         }
 
         if (operation is ControlOperation.DumpTree || operation is ControlOperation.Screen || operation == ControlOperation.CaptureSom)
-            return executeNative(context, connection, operation)
+            return executeNative(context, connection, operation, confirmation)
         val id = "remote-${UUID.randomUUID()}"
         activeRequests[context.scope] = id to connection
         try {
@@ -115,7 +137,7 @@ class RemotePhoneControlComposition(
                 is CapabilityAuthorization.Allowed -> Unit
                 CapabilityAuthorization.AwaitingConfirmation -> {
                     context.awaitingConfirmation(true)
-                    val accepted = confirmLocally(context.scope.key.storageKey, entry.id, Json.canonical(parameters))
+                    val accepted = confirmation.ask(entry.id, Json.canonical(parameters))
                     if (!accepted) fail("LOCAL_USER_REJECTED")
                     connection(context.access)
                     pluginHost.approveRemoteRequest(id, entry, parameters, connection.binding, context.parameterDigest)
@@ -165,8 +187,8 @@ class RemotePhoneControlComposition(
           catch (_: com.openandroidintelligence.plugin.wasm.PluginRejected) { fail("PLUGIN_RUNTIME_REJECTED") }
         finally {
             activeRequests.remove(context.scope)
-            PhoneLocalControlUiRegistry.current?.finish(context.scope.key.storageKey)
-            pluginHost.finishRemoteRequest(id, connection.binding)
+            try { pluginHost.finishRemoteRequest(id, connection.binding) }
+            finally { confirmation.finish() }
         }
     }
 
@@ -187,7 +209,8 @@ class RemotePhoneControlComposition(
             pluginHost.cancelRemoteRequest(id, connection.binding)
         }
     }
-    private suspend fun executeNative(context: PhoneExecutionContext, connection: Connection, operation: ControlOperation): PhoneControlResult {
+    private suspend fun executeNative(context: PhoneExecutionContext, connection: Connection, operation: ControlOperation,
+        confirmation: LocalConfirmation): PhoneControlResult {
         nativeContexts[context.scope] = context
         try {
             when (val decision = nativeKernel.evaluate(context, connection.binding, operation)) {
@@ -195,16 +218,16 @@ class RemotePhoneControlComposition(
                 is CapabilityAuthorization.Allowed -> Unit
                 CapabilityAuthorization.AwaitingConfirmation -> {
                     context.awaitingConfirmation(true)
-                    if (!confirmLocally(context.scope.key.storageKey, operation.wireName, "")) fail("LOCAL_USER_REJECTED")
+                    if (!confirmation.ask(operation.wireName, "")) fail("LOCAL_USER_REJECTED")
                     nativeKernel.approve(context, connection.binding, operation)
                     context.awaitingConfirmation(false)
                 }
             }
-            return nativeKernel.execute(context, connection.binding, operation) { access -> connection(access).binding }
+            return nativeKernel.execute(context, connection.binding, operation, confirmation.ui) { access -> connection(access).binding }
         } finally {
             nativeContexts.remove(context.scope)
-            nativeKernel.finish(context, connection.binding)
-            PhoneLocalControlUiRegistry.current?.finish(context.scope.key.storageKey)
+            try { nativeKernel.finish(context, connection.binding) }
+            finally { confirmation.finish() }
         }
     }
     private fun deliveryBinding(owner: ControlAccessBinding, access: ControlAccessBinding): RemoteCapabilityBinding {
@@ -216,7 +239,10 @@ class RemotePhoneControlComposition(
     private fun connection(access: ControlAccessBinding) = connections[access]?.takeIf { !stopped && it.binding.isCurrent() } ?: fail("REMOTE_AUTHORIZATION_CHANGED")
     private fun isBackground(): Boolean = context.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked != false ||
         !androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
-    override fun close() { stopObserver.close(); kernelStopObserver.close(); connections.values.forEach { it.registration.close() }; connections.clear() }
+    override fun close() = closeRemoteConnectionResources(
+        { stopObserver.close() }, { kernelStopObserver.close() },
+        *connections.map { (access, connection) -> { closeConnection(access, connection) } }.toTypedArray(),
+    )
     private fun fail(code: String): Nothing = throw ControlRequestException(code)
 }
 

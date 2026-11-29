@@ -385,7 +385,10 @@ class RemoteAccountRuntime(
     private fun peerClosed(connection: RemoteRpcConnectionScope, code: String) {
         peers.computeIfPresent(connection.connectionId) { _, peer -> peer.takeUnless { it.scope == connection } }
         mutableDataConnectionClosures.tryEmit(RemoteDataConnectionClosure(connection, safeRoleErrorCode(code, "TRANSPORT_CLOSED")))
-        hostHandler?.connectionClosed(connection)
+        runCatching { hostHandler?.connectionClosed(connection) }.onFailure { failure ->
+            failure.rethrowRemoteFatalOrCancellation()
+            android.util.Log.w(RemoteHostControl.TAG, "PEER_CLEANUP_FAILED")
+        }
     }
     fun authenticatedPeer(connectionId: String): AuthenticatedRemotePeer = peers[connectionId] ?: throw RemoteRpcException("CONNECTION_BINDING_MISMATCH")
     suspend fun logout() {
