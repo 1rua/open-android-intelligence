@@ -53,6 +53,8 @@ data class ScreenSnapshot(
     val revision: String, val hash: String, val changed: Boolean?, val display: ScreenDisplay,
     val foregroundPackage: String?, val activeWindowId: Int?, val windows: List<ScreenWindow>,
     val nodes: List<ScreenNode>, val truncated: Boolean,
+    /** 仅本机用于核对前台动作，不随语义树序列化。 */
+    val foregroundRevision: String? = null,
 ) {
     fun toMap(): Map<String, Any?> = mapOf("revision" to revision, "hash" to hash, "changed" to changed,
         "display" to display.toMap(), "foregroundPackage" to foregroundPackage, "activeWindowId" to activeWindowId,

@@ -45,6 +45,7 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
 
     override fun generation(): Long = ScreenAccessibilityConnection.generation
     override fun controlGeneration(): Long = ScreenAccessibilityConnection.controlGeneration
+    override fun foregroundGeneration(): Long = ScreenAccessibilityConnection.foregroundGeneration
 
     @Suppress("DEPRECATION")
     override fun display(): ScreenDisplay {
@@ -55,6 +56,13 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
     }
 
     override fun windows(): ScreenWindowCapture = readWindows(null)
+
+    override fun supportsWindowRefresh(): Boolean = Build.VERSION.SDK_INT >= 33
+
+    override fun freshControlWindows(): ScreenWindowCapture {
+        if (Build.VERSION.SDK_INT < 33 || !service().clearCache()) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+        return windows()
+    }
 
     override fun windowsForDisplaySom(protection: LocalUiCaptureProtection): ScreenWindowCapture = readWindows(protection)
 
@@ -132,7 +140,7 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
     }
 
     override fun nodeAction(expected: ScreenNode, action: NativeNodeAction, text: String?, generation: Long,
-        dispatch: ScreenDispatch, protectedScrollWindow: ScreenWindowState?): Boolean {
+        dispatch: ScreenDispatch, applicationWindow: ScreenWindowState?): Boolean {
         val capture = windows()
         val windows = capture.windows
         val parts = expected.nodeId.substringAfter(':', "").split('.')
@@ -142,8 +150,8 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
         }
         val children = ArrayList<ScreenTreeNode>()
         try {
-            if (protectedScrollWindow != null && (!action.scrollsNode || expected.windowId != protectedScrollWindow.id ||
-                    capture.activeApplicationWindow() != protectedScrollWindow)) {
+            if (applicationWindow != null && (expected.windowId != applicationWindow.id ||
+                    capture.activeApplicationWindow() != applicationWindow)) {
                 throw ScreenOperationException("SCREEN_STALE_REFERENCE")
             }
             var target = windows.singleOrNull { it.window.id == expected.windowId }?.root
@@ -160,8 +168,8 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
                         expected.windowId, expected.parentId, expected.depth) != expected) {
                     throw ScreenOperationException("SCREEN_STALE_REFERENCE")
                 }
-                if (protectedScrollWindow != null &&
-                    (node.raw.windowId != protectedScrollWindow.id || node.raw.packageName?.toString() != protectedScrollWindow.packageName)) {
+                if (applicationWindow != null &&
+                    (node.raw.windowId != applicationWindow.id || node.raw.packageName?.toString() != applicationWindow.packageName)) {
                     throw ScreenOperationException("SCREEN_STALE_REFERENCE")
                 }
             }
@@ -181,14 +189,14 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
             val arguments = if (action == NativeNodeAction.SET_TEXT) Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
             } else null
-            val refreshScrollTarget: (() -> Unit)? = protectedScrollWindow?.let { window ->
+            val refreshApplicationTarget: (() -> Unit)? = applicationWindow?.let { window ->
                 {
                     // 持久派发记录写入后，重新向系统核对焦点和节点。
-                    requireCurrentScrollWindow(window)
+                    if (!dispatch.rechecksApplication) requireCurrentApplicationWindow(window)
                     requireCurrentNode()
                 }
             }
-            dispatch.before(refreshScrollTarget) { checkGeneration(generation) }
+            dispatch.before(refreshApplicationTarget) { if (!dispatch.rechecksApplication) checkGeneration(generation) }
             return node.raw.performAction(nativeAction, arguments).also { if (it) dispatch.confirm() }
         } catch (failure: ScreenOperationException) { throw failure }
         catch (failure: ScreenAuthorizationException) { throw failure }
@@ -200,7 +208,7 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
         }
     }
 
-    private fun requireCurrentScrollWindow(expected: ScreenWindowState) {
+    override fun requireCurrentApplicationWindow(expected: ScreenWindowState) {
         val currentService = service()
         val matches = if (Build.VERSION.SDK_INT >= 33 && currentService.clearCache()) {
             ScreenAccessibilityConnection.observeWindows(currentService)?.targets?.singleOrNull { it.active } == expected
@@ -266,7 +274,7 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
                             if (continuation.isActive) continuation.resumeWithException(ScreenOperationException("SCREEN_ACTION_OUTCOME_UNKNOWN"))
                         }
                     }
-                    dispatch.before { checkGeneration(generation) }
+                    dispatch.before { if (!dispatch.rechecksApplication) checkGeneration(generation) }
                     val accepted = try {
                         accessibility.dispatchGesture(gesture, callback, handler)
                     } catch (_: SecurityException) { throw ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE") }

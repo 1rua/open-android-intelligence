@@ -124,12 +124,14 @@ object ScreenAccessibilityConnection {
     @Volatile private var reference = WeakReference<ScreenAccessibilityService>(null)
     private val sequence = AtomicLong()
     private val controlSequence = AtomicLong()
+    private val foregroundSequence = AtomicLong()
     private val layoutChanges = kotlinx.coroutines.flow.MutableStateFlow(0L)
     val layoutEvents: kotlinx.coroutines.flow.StateFlow<Long> get() = layoutChanges
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
     private val windowStateLock = Any()
     private var snapshotTargets: List<ScreenWindowState>? = null
     private var snapshotNetworkSpeedWindows = emptySet<Int>()
+    private var snapshotStatusBarWindows = emptySet<Int>()
     private var observedAuxiliary: Set<ScreenWindowState>? = emptySet()
     private var detachedOverlayId: Int? = null
 
@@ -140,11 +142,13 @@ object ScreenAccessibilityConnection {
     }
     internal val generation: Long get() = sequence.get()
     internal val controlGeneration: Long get() = controlSequence.get()
+    internal val foregroundGeneration: Long get() = foregroundSequence.get()
     internal val service: ScreenAccessibilityService?
         get() = reference.get()?.takeIf { ScreenHostRegistry.accessibilityConnected.value }
-    internal fun changed(eventType: Int? = null, deferControlCheck: Boolean = false) {
+    internal fun changed(eventType: Int? = null, deferControlCheck: Boolean = false, deferForegroundCheck: Boolean = deferControlCheck) {
         sequence.incrementAndGet()
         if (!deferControlCheck) controlSequence.incrementAndGet()
+        if (!deferForegroundCheck) foregroundSequence.incrementAndGet()
         when (eventType) {
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
             AccessibilityEvent.TYPE_WINDOWS_CHANGED -> layoutChanges.value += 1
@@ -181,7 +185,8 @@ object ScreenAccessibilityConnection {
     }
 
     /** 快照成功后记录与业务树同次枚举的完整窗口指纹；缺失时不建立乐观基线。 */
-    internal fun noteSnapshotWindows(businessWindowCount: Int, observed: ObservedWindows?, networkSpeedWindows: Set<Int> = emptySet()) {
+    internal fun noteSnapshotWindows(businessWindowCount: Int, observed: ObservedWindows?,
+        networkSpeedWindows: Set<Int> = emptySet(), statusBarWindows: Set<Int> = emptySet()) {
         if (service == null) return
         if (Log.isLoggable(SCREEN_TRACE, Log.DEBUG)) {
             val rootlessOverlays = observed?.auxiliary?.count { it.packageName == null } ?: 0
@@ -189,9 +194,12 @@ object ScreenAccessibilityConnection {
                 "fingerprint=${observed != null} rootlessOwned=$rootlessOverlays")
         }
         synchronized(windowStateLock) {
+            // 不完整的并发读树不能建立新证明，也不应清除同一窗口布局上已核实的状态栏身份。
+            val previousStatusBars = snapshotStatusBarWindows.takeIf { observed != null && snapshotTargets == observed.targets }
             snapshotTargets = observed?.targets
             observedAuxiliary = observed?.auxiliary
             snapshotNetworkSpeedWindows = networkSpeedWindows
+            snapshotStatusBarWindows = statusBarWindows.ifEmpty { previousStatusBars.orEmpty() }
         }
     }
 
@@ -220,13 +228,19 @@ object ScreenAccessibilityConnection {
             val canDefer = statusWindow && synchronized(windowStateLock) {
                 windowId in snapshotNetworkSpeedWindows && snapshotTargets == observed?.targets
             } && isStatusSubtreeEvent()
-            if (!canDefer) synchronized(windowStateLock) {
+            val statusContentChange = eventPackage == SYSTEM_UI && (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+                eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED)
+            val canDeferForeground = statusWindow && statusContentChange && synchronized(windowStateLock) {
+                windowId in snapshotStatusBarWindows && snapshotTargets == observed?.targets
+            }
+            if (!canDefer && !canDeferForeground) synchronized(windowStateLock) {
                 snapshotTargets = null
                 observedAuxiliary = null
                 snapshotNetworkSpeedWindows = emptySet()
+                snapshotStatusBarWindows = emptySet()
                 if (foreignContentChange && detachedOverlayId == windowId) detachedOverlayId = null
             }
-            changed(eventType, deferControlCheck = canDefer)
+            changed(eventType, deferControlCheck = canDefer, deferForegroundCheck = canDefer || canDeferForeground)
         } else if (statusText) {
             // 已核实的状态栏叶文字只推进捕获代次，使旧帧和截断快照过期。
             changed(deferControlCheck = true)
@@ -330,6 +344,7 @@ object ScreenAccessibilityConnection {
         synchronized(windowStateLock) {
             snapshotTargets = null
             snapshotNetworkSpeedWindows = emptySet()
+            snapshotStatusBarWindows = emptySet()
             observedAuxiliary = emptySet()
             detachedOverlayId = null
         }

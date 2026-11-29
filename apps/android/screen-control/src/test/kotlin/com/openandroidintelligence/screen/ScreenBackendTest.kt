@@ -458,10 +458,10 @@ private class FakeRuntime : ScreenRuntime {
         }
     }
     override fun nodeAction(expected: ScreenNode, action: NativeNodeAction, text: String?, generation: Long,
-        dispatch: ScreenDispatch, protectedScrollWindow: ScreenWindowState?): Boolean {
+        dispatch: ScreenDispatch, applicationWindow: ScreenWindowState?): Boolean {
         beforeNative()
         dispatch.before {}
-        lastProtectedScrollWindow = protectedScrollWindow
+        lastProtectedScrollWindow = applicationWindow
         effects += "node:$action" + (text?.let { ":$it" } ?: "")
         return true
     }

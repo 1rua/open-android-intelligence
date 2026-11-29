@@ -29,7 +29,7 @@ class NativePhoneScreen internal constructor(
 ) : NativePhoneScreenPort {
     constructor(context: Context, backend: ScreenBackend = AndroidScreenBackend(context)) :
         this(context, backend, AndroidSomFrameSource(context))
-    private data class SnapshotReference(val task: ControlTaskScope, val revision: String)
+    private data class SnapshotReference(val task: ControlTaskScope, val revision: String, val foregroundRevision: String?)
     private val snapshots = ConcurrentHashMap<String, SnapshotReference>()
     @Volatile private var stopped = false
     override fun availability(): String? = when {
@@ -58,7 +58,9 @@ class NativePhoneScreen internal constructor(
                     // 本机批准会换成执行浮层。首次布局前保护范围为全屏，等待已有的窗口布局信号后再复核目标。
                     awaitControlLayout()
                     guard(revalidate)
-                    val result = backend.execute(saved.revision, operation.action, observeAfterAction = false) { guard(revalidate) }
+                    val result = if (backend is AndroidScreenBackend) {
+                        backend.executeWithRevision(saved.revision, saved.foregroundRevision, operation.action, observeAfterAction = false) { guard(revalidate) }
+                    } else backend.execute(saved.revision, operation.action, observeAfterAction = false) { guard(revalidate) }
                     if (result.performed) {
                         lease.confirmSystemEffect()
                         // 先持久化系统已确认的动作，再等待屏幕观察。
@@ -173,7 +175,7 @@ class NativePhoneScreen internal constructor(
     }
     private fun snapshotMap(task: ControlTaskScope, screen: ScreenSnapshot): Map<String, Any?> {
         val id = UUID.randomUUID().toString()
-        snapshots[id] = SnapshotReference(task, screen.revision)
+        snapshots[id] = SnapshotReference(task, screen.revision, screen.foregroundRevision)
         return screen.toMap() + ("snapshotId" to id)
     }
     override fun stop() { stopped = true; snapshots.clear(); ScreenHostRegistry.controlLeases.revokeAll() }

@@ -51,12 +51,17 @@ internal class ScreenTreeReader {
         windows: List<ScreenTreeWindow>, display: ScreenDisplay, generation: Long,
         foregroundPackage: String?, activeWindowId: Int?,
         controlGeneration: Long? = null,
+        foregroundGeneration: Long? = null,
+        foregroundWindows: List<ScreenWindowState> = emptyList(),
     ): ScreenSnapshot {
         val out = ArrayList<ScreenNode>()
         var visited = 0
         var truncated = windows.size > MAX_WINDOWS
+        var activeTreeComplete = false
+        var windowComplete = true
+        fun truncateWindow() { truncated = true; windowComplete = false }
         fun walk(node: ScreenTreeNode, windowId: Int, path: String, depth: Int, parent: String?) {
-            if (visited >= MAX_VISITED || out.size >= MAX_NODES) { truncated = true; return }
+            if (visited >= MAX_VISITED || out.size >= MAX_NODES) { truncateWindow(); return }
             visited++
             val nodeId = "w$windowId:$path"
             val record = describe(node, nodeId, windowId, parent, depth)
@@ -65,16 +70,16 @@ internal class ScreenTreeReader {
                     record.clickable || record.longClickable || record.scrollable || record.editable || record.password)) {
                 out += record
             }
-            if (depth >= MAX_DEPTH) { if (node.childCount > 0) truncated = true; return }
+            if (depth >= MAX_DEPTH) { if (node.childCount > 0) truncateWindow(); return }
             // childCount itself can be enormous even when getChild returns null.
             val children = node.childCount.coerceAtMost(MAX_VISITED - visited)
-            if (children < node.childCount) truncated = true
+            if (children < node.childCount) truncateWindow()
             for (index in 0 until children) {
-                if (visited >= MAX_VISITED || out.size >= MAX_NODES) { truncated = true; return }
+                if (visited >= MAX_VISITED || out.size >= MAX_NODES) { truncateWindow(); return }
                 val child = node.child(index)
                 if (child == null) {
                     visited++
-                    truncated = true
+                    truncateWindow()
                     continue
                 }
                 try { walk(child, windowId, "$path.$index", depth + 1, nodeId) }
@@ -82,27 +87,46 @@ internal class ScreenTreeReader {
             }
         }
         for (window in windows.take(MAX_WINDOWS)) {
-            if (visited >= MAX_VISITED || out.size >= MAX_NODES) { truncated = true; break }
+            if (visited >= MAX_VISITED || out.size >= MAX_NODES) { truncateWindow(); break }
+            windowComplete = true
             walk(window.root, window.window.id, "0", 0, null)
+            if (window.window.id == activeWindowId) activeTreeComplete = windowComplete
         }
+        val nodeMaps = out.map { it.toMap() }
         val metadata = mapOf("display" to display.toMap(), "foregroundPackage" to foregroundPackage?.take(MAX_TEXT),
             "activeWindowId" to activeWindowId, "windows" to windows.take(MAX_WINDOWS).map { it.window.toMap() },
-            "nodes" to out.map { it.toMap() }, "truncated" to truncated)
+            "nodes" to nodeMaps, "truncated" to truncated)
         val hash = Json.sha256(Json.of(metadata))
         // 业务树完整且窗口已核实时，操控修订才忽略网速数值。
         val verifiedGeneration = controlGeneration?.takeUnless { truncated }
         val statusBars = windows.filter { isStatusBarWindow(it.window.type, it.packageName, it.window.bounds, it.window.active, it.window.focused) }
             .mapTo(mutableSetOf()) { it.window.id }
         val controlHash = if (verifiedGeneration != null && out.any { it.windowId in statusBars && it.isNetworkSpeedLabel() }) {
-            val nodes = out.map { node ->
-                if (node.windowId in statusBars && node.isNetworkSpeedLabel()) node.copy(text = null).toMap() else node.toMap()
+            val nodes = out.mapIndexed { index, node ->
+                if (node.windowId in statusBars && node.isNetworkSpeedLabel()) nodeMaps[index] + ("text" to null) else nodeMaps[index]
             }
             Json.sha256(Json.of(metadata + ("nodes" to nodes)))
         } else hash
         val revision = Json.sha256(Json.of(mapOf("hash" to controlHash, "generation" to (verifiedGeneration ?: generation),
             "statusRecheck" to (verifiedGeneration != null))))
+        val verifiedStatusBars = if (foregroundGeneration != null && activeTreeComplete && windows.size <= MAX_WINDOWS) {
+            windows.filter { isVerifiedStatusBar(it.window, it.packageName, out) }.mapTo(mutableSetOf()) { it.window.id }
+        } else emptySet()
+        val foregroundRevision = if (verifiedStatusBars.isNotEmpty()) {
+            Json.sha256(Json.of(metadata + mapOf(
+                "nodes" to nodeMaps.filterIndexed { index, _ ->
+                    val node = out[index]
+                    node.windowId !in verifiedStatusBars || !node.isPassiveStatusPresentation()
+                },
+                "statusBarIds" to verifiedStatusBars.sorted(),
+                "targetWindows" to foregroundWindows.map {
+                    listOf(it.id, it.type, it.layer, it.active, it.focused, it.bounds.toMap(), it.packageName)
+                },
+                "foregroundGeneration" to foregroundGeneration,
+            )))
+        } else null
         return ScreenSnapshot(revision, hash, null, display, foregroundPackage?.take(MAX_TEXT), activeWindowId,
-            windows.take(MAX_WINDOWS).map { it.window }, out, truncated)
+            windows.take(MAX_WINDOWS).map { it.window }, out, truncated, foregroundRevision)
     }
 
     fun select(snapshot: ScreenSnapshot, query: ScreenReadQuery): ScreenSnapshot {
