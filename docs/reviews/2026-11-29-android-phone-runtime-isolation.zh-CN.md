@@ -35,3 +35,9 @@ MCP 真实回执与界面复读确认了启动、点按、长按、拖动、输�
 签名 APK `14191`（`14a0e8ec`）在 Note20 Ultra 保持网速显示时完成两段拖动。DSH 原生与 Stdio MCP 分别耗时 5,995 和 8,351 ms。动作均返回 `completed/succeeded` 和 `performed:true`，真实读树再次确认列表变化。在同一提交上，屏幕模块 185 项测试通过，远端 CI 通过。
 
 同包的前后台对照中，客户端在前台时短信、通知和通话记录均成功并可回读持久回执。在其他应用处于前台时，短信仍在其后台授权范围内，通知和通话被内核拒绝。旧链路先记录派发，导致两项请求误显示 `CAPABILITY_DENIED/outcome_unknown`。修复在派发之前复核插件的后台权限，前台查询完成后的正文仍按当前授权交付。见 [手机远程能力入口](../../apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/RemotePhoneControlComposition.kt) 和 [插件授权检查](../../apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/ProductionPluginHost.kt)。
+
+### 短信定时读取遇到插件并发限制
+
+签名 APK `14201`（`63988ca0`）到期运行一个真实的短信定时读取任务，`job-status` 同时读取该任务。手机日志记录状态查询等待调度锁 579 ms，最终回执为 `outcome_unknown`。原构建没有记录调度异常分类。回归测试固定了同一短信插件执行名额被占用的顺序，基准版在插件调用前已写入执行标记，随后把并发拒绝记为结果未知。
+
+内核现在用专用异常区分尚未进入插件执行的并发拒绝。调度器收到该异常时保留原任务及其有效期，由 Android 退避重排。已开始的任务仍保持原有的结果未知与不重放语义。见 [插件执行入口](../../apps/android/platform-kernel/src/main/kotlin/com/openandroidintelligence/kernel/PluginKernel.kt) 和 [定时任务](../../apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginJobScheduler.kt)。

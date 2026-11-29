@@ -5,7 +5,10 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Semaphore
 
 /** Raised when an invocation exceeds a resource the plugin declared. */
-class BudgetExceeded(code: String) : IllegalArgumentException("BUDGET_EXCEEDED:$code")
+open class BudgetExceeded(code: String) : IllegalArgumentException("BUDGET_EXCEEDED:$code")
+
+/** 仅内核在插件尚未进入执行时发出，保留原并发预算错误的兼容性。 */
+class PluginInvocationSlotBusy internal constructor() : BudgetExceeded("CONCURRENCY")
 
 /** Raised when an operation names a plugin the kernel has not registered. */
 class PluginNotRegistered(val pluginId: String) :
@@ -278,7 +281,7 @@ class PluginKernel(
                 // acquire preserves FIFO and removes cancelled waiters by interruption.
                 semaphore.acquire()
             } else if (!semaphore.tryAcquire()) {
-                throw BudgetExceeded("CONCURRENCY")
+                throw PluginInvocationSlotBusy()
             }
             val output = try {
                 if (screenControl) {

@@ -7,6 +7,7 @@ import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
 import android.os.PersistableBundle
+import android.util.Log
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import com.openandroidintelligence.gateway.schema.*
 import com.openandroidintelligence.kernel.*
@@ -36,6 +37,7 @@ internal data class StoredJobReadScope(val decisionRevision: Long, val notificat
 object PluginJobScheduler {
     internal data class CompletedRead(val body: JsonValue, val scope: StoredJobReadScope)
     private const val RETENTION_MILLIS = 900_000L
+    private const val TRACE = "OAI-Plugin-Timer"
     private val pendingStates = setOf("scheduled", "authorization_unavailable")
     private fun documents(context: Context) = EncryptedDocuments(context,"plugin-jobs-v1")
 
@@ -119,7 +121,7 @@ object PluginJobScheduler {
         return mapOf("jobId" to jobId,"state" to "cancelled")
     }
 
-    /** 返回 true 只表示密钥暂时不可读，应交回系统调度退避，不连接或切换任何聊天。 */
+    /** 返回 true 时继续交由系统调度退避，适用于等待密钥或插件执行名额。 */
     @Synchronized
     fun run(context: Context,jobId: String): Boolean {
         val app = context.applicationContext as OpenAndroidIntelligenceApplication
@@ -158,7 +160,10 @@ object PluginJobScheduler {
             if (admission is RemoteBackgroundAdmission.Waiting) {
                 retry = true
                 save(docs,jobId,doc,"authorization_unavailable",Json.of(mapOf("code" to admission.code)))
-            } else save(docs,jobId,doc,state,result?.body,result?.scope)
+            } else {
+                if (state == "scheduled") retry = true
+                save(docs,jobId,doc,state,result?.body,result?.scope)
+            }
         }
         return retry
     }
@@ -183,6 +188,10 @@ object PluginJobScheduler {
                     ?.let { CompletedRead(Json.parse(output.decodeToString()), it) }
                 checkpoint("succeeded", result)
             }
+        } catch (_: PluginInvocationSlotBusy) {
+            // 只有内核在执行入口前发出的专用信号可以撤销栅栏并保留原任务。
+            if (Log.isLoggable(TRACE, Log.DEBUG)) Log.d(TRACE, "PLUGIN_SLOT_BUSY_BEFORE_EXECUTION")
+            checkpoint("scheduled",null)
         } catch (cancelled: CancellationException) { checkpoint("outcome_unknown",null); throw cancelled }
         catch (_: InterruptedException) { checkpoint("outcome_unknown",null); Thread.currentThread().interrupt() }
         catch (_: Exception) { checkpoint("outcome_unknown",null) }

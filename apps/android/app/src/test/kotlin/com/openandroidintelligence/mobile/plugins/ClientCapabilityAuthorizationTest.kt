@@ -10,6 +10,9 @@ import com.openandroidintelligence.kernel.*
 import com.openandroidintelligence.mobile.BuildConfig
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import com.openandroidintelligence.mobile.SharedPreferencesPairingGrantStore
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -520,6 +523,53 @@ class ClientCapabilityAuthorizationTest {
         host.setBackgroundEnabled(SMS_PLUGIN_ID,false)
         assertFalse(PluginJobScheduler.runStoredJob(host,grants,authority,docs,"job-recovery",1000L))
         assertEquals("authorization_expired",state()); assertEquals(1,calls())
+    }
+
+    @Test
+    fun 短信插件并发名额被占时定时读取保留原任务并由系统重排() {
+        val foregroundEntered = CountDownLatch(1)
+        val releaseForeground = CountDownLatch(1)
+        withCapabilityHost(beforePrimitive = { _, call, primitive, _ ->
+            if (primitive == "kernel.sms.read" && call.session.correlationId == "foreground-occupies-sms") {
+                foregroundEntered.countDown()
+                check(releaseForeground.await(10, TimeUnit.SECONDS))
+            }
+        }) { host, grants, calls, _ ->
+            val entry = host.entries(SMS_PLUGIN_ID).first { it.id.endsWith(".query") }
+            host.setCapabilityPolicy(SMS_PLUGIN_ID, entry.key, CapabilityPolicy(mode = CapabilityAuthorizationMode.AUTOMATIC))
+            host.setBackgroundEnabled(SMS_PLUGIN_ID, true)
+            val subject = testBackgroundSubject(grants.state.value!!.revision)
+            val authority = RemoteBackgroundAuthority { RemoteBackgroundAdmission.Ready }
+            val context = ApplicationProvider.getApplicationContext<Application>()
+            val docs = EncryptedDocuments(context, "remote-scheduled-job-concurrency", com.openandroidintelligence.mobile.TestDocumentKeys)
+            val jobId = "job-while-sms-slot-busy"
+            val query = Json.of(mapOf("limit" to 1))
+            docs.write(jobId, Json.canonical(Json.of(mapOf("state" to "scheduled", "pluginId" to entry.identity.pluginId,
+                "author" to entry.identity.authorKeyFingerprint, "version" to entry.identity.version,
+                "accountId" to subject.principal.accountId, "grantRevision" to subject.localGrantRevision, "remoteSubject" to subject.encode(),
+                "capabilityId" to entry.id, "capabilityVersion" to entry.version, "schemaSha256" to Json.sha256(entry.schema),
+                "query" to query, "expiresAt" to 2_000L))).toByteArray())
+            fun stored() = com.openandroidintelligence.gateway.schema.JsonFields.obj(Json.parse(docs.read(jobId)!!.decodeToString()))
+            val foreground = FutureTask {
+                host.invoke(entry.identity, binding.accountId, entry.key, query, "foreground-occupies-sms")
+            }
+            Thread(foreground, "foreground-sms-test").start()
+            try {
+                assertTrue(foregroundEntered.await(5, TimeUnit.SECONDS))
+                assertTrue(PluginJobScheduler.runStoredJob(host, grants, authority, docs, jobId, 1_000L))
+                assertEquals("scheduled", com.openandroidintelligence.gateway.schema.JsonFields.string(stored(), "state"))
+                assertEquals(query, com.openandroidintelligence.gateway.schema.JsonFields.field(stored(), "query"))
+            } finally {
+                releaseForeground.countDown()
+                foreground.get(5, TimeUnit.SECONDS)
+            }
+            assertEquals(1, calls())
+            assertFalse(PluginJobScheduler.runStoredJob(host, grants, authority, docs, jobId, 1_000L))
+            assertEquals("succeeded", com.openandroidintelligence.gateway.schema.JsonFields.string(stored(), "state"))
+            assertEquals(2, calls())
+            assertFalse(PluginJobScheduler.runStoredJob(host, grants, authority, docs, jobId, 1_000L))
+            assertEquals(2, calls())
+        }
     }
 
     @Test
