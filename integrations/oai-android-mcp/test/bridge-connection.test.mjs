@@ -144,3 +144,18 @@ test('request.cancel 精确携带原任务与原请求，不取消同任务其�
   assert.equal(sent[1].sessionId, 'task-1');
   assert.deepEqual(JSON.parse(sent[1].message), { request_id: 'cancel-exact-0001', op: 'request.cancel', args: { targetRequestId: 'target-exact-0001' } });
 });
+
+test('手机相同且计数未变化时仍禁止从旧连接创建跨到新连接派发', async () => {
+  const runtime = runtimeFor();
+  let selected = { target: { deviceId: fixed.hostId } };
+  runtime.activeRemote = () => selected;
+  const original = runtime.runSessionTool;
+  runtime.runSessionTool = async (operation, args) => {
+    const result = await original(operation, args);
+    if (operation === 'remote_create_session') selected = { target: { deviceId: fixed.hostId } };
+    return result;
+  };
+  const bridge = new PhoneMcpBridge(runtime, authority);
+  await assert.rejects(bridge.call('start', { ...fixed, request: { request_id: 'same-target-new-conn-1', op: 'ui.dump_tree', args: {} } }), /BRIDGE_CONNECTION_CHANGED/u);
+  assert.deepEqual(runtime.calls.map(([name]) => name), ['discover', 'remote_create_session']);
+});

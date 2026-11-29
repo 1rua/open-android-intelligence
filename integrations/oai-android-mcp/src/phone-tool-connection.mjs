@@ -57,6 +57,8 @@ function install(runtime) {
   let generation = 0;
   let users = 0;
   let inFlight = 0;
+  const isCurrent = guard => users > 0 && guard.generation === generation && guard.remote && activeRemote.call(runtime) === guard.remote;
+  const block = guard => guard.blocked ??= guard.remote ? connectionChanged : notConnected;
   function guardTool(operation, input, signal) {
     const endpoint = endpoints.get(operation);
     if (this !== runtime || !endpoint || input?.backend !== 'harness' || input.workspaceId !== 'phone-capabilities'
@@ -72,7 +74,9 @@ function install(runtime) {
         return guard.blocked && result?.status === 'rejected' ? rejected(input, guard.blocked) : result;
       } catch (error) {
         // 上游仅在没有派发时清除已有的预检条目。有原回执的重复调用仍返回原结果。
-        if (guard.blocked && error?.message?.startsWith('REMOTE_PREFLIGHT_FAILED:')) return rejected(input, guard.blocked);
+        if (error?.message?.startsWith('REMOTE_PREFLIGHT_FAILED:') && (guard.blocked || !isCurrent(guard))) {
+          return rejected(input, block(guard));
+        }
         throw error;
       } finally {
         inFlight--;
@@ -83,18 +87,16 @@ function install(runtime) {
   function guardCarrier(hostId, signal, query) {
     const guard = scope.getStore();
     if (this !== runtime || !guard || guard.hostId !== hostId) return withToolRemote.call(this, hostId, signal, query);
-    const isCurrent = () => users > 0 && guard.generation === generation && guard.remote && activeRemote.call(runtime) === guard.remote;
-    const block = () => guard.blocked ??= guard.remote ? connectionChanged : notConnected;
-    if (!isCurrent()) throw new Error(block());
+    if (!isCurrent(guard)) throw new Error(block(guard));
     // 上游在任何挂起前选择当前连接。传递原连接的数据面，只在业务写入前再核对一次。
     return withToolRemote.call(runtime, hostId, signal, (remote, active) => {
-      if (remote !== guard.remote || !isCurrent()) throw new Error(block());
+      if (remote !== guard.remote || !isCurrent(guard)) throw new Error(block(guard));
       const client = remote.client;
       const guardedClient = new Proxy(client, {
         get(target, key) {
           if (key === 'rpc') return (method, params, callSignal) => {
-            if (method === 'harness.remote.call' && params?.endpoint === guard.endpoint && !isCurrent()) {
-              return Promise.resolve({ ok: false, error: { code: block(), message: '目标手机连接已变化', details: {} } });
+            if (method === 'harness.remote.call' && params?.endpoint === guard.endpoint && !isCurrent(guard)) {
+              return Promise.resolve({ ok: false, error: { code: block(guard), message: '目标手机连接已变化', details: {} } });
             }
             return target.rpc(method, params, callSignal);
           };

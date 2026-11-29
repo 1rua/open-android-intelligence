@@ -128,6 +128,8 @@ class RemoteRuntime(
         override suspend fun invoke(scope: RemoteRpcConnectionScope, method: String, params: JsonValue.JObject) =
             delegate.value.invoke(scope, method, params)
         override fun events(scope: RemoteRpcConnectionScope) = flow { emitAll(delegate.value.events(scope)) }
+        override suspend fun failEventStreams(scope: RemoteRpcConnectionScope, emitFailure: suspend (RemoteRpcEvent) -> Unit) =
+            delegate.value.failEventStreams(scope, emitFailure)
         override fun connectionClosed(scope: RemoteRpcConnectionScope) {
             val retired = synchronized(registrationLock) {
                 registered.remove(scope)?.also { it.access.retirePresentation() }

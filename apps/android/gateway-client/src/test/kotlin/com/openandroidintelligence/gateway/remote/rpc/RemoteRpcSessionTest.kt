@@ -121,6 +121,7 @@ class RemoteRpcSessionTest {
         val inbound = Wire()
         val outbound = Wire()
         val closures = mutableListOf<String>()
+        var eventAttempts = 0
         val host = object : RemoteRpcHostHandler {
             override suspend fun invoke(scope: RemoteRpcConnectionScope, method: String, params: JsonValue.JObject) =
                 when (method) {
@@ -128,8 +129,13 @@ class RemoteRpcSessionTest {
                     "cancelled" -> throw CancellationException("本次操作取消")
                     else -> obj("ready" to true)
                 }
-            override fun events(scope: RemoteRpcConnectionScope) = flow<RemoteRpcEvent> {
-                throw IllegalStateException("私有投影内容")
+            override fun events(scope: RemoteRpcConnectionScope) = flow {
+                if (eventAttempts++ == 0) throw IllegalStateException("私有投影内容")
+                emit(RemoteRpcEvent("恢复采集", obj()))
+                awaitCancellation()
+            }
+            override suspend fun failEventStreams(scope: RemoteRpcConnectionScope, emitFailure: suspend (RemoteRpcEvent) -> Unit) {
+                emitFailure(RemoteRpcEvent("harness.remote.stream.closed", obj("streamId" to "affected-stream")))
             }
         }
         val session = RemoteRpcSession(identity, emptySet(), inbound, backgroundScope, host, closures::add)
@@ -146,8 +152,11 @@ class RemoteRpcSessionTest {
 
         assertEquals(JsonValue.JString("still-online"), unrelated.await())
         val responses = inbound.writes.map { it.decodeToString() }
-        assertEquals(3, responses.size)
-        assertTrue(responses.any { it.contains("stream-id") && it.contains("CONTROL_STREAM_UNAVAILABLE") })
+        assertEquals(5, responses.size)
+        assertEquals(2, eventAttempts)
+        assertTrue(responses.any { it.contains("stream-id") && it.contains("ready") })
+        assertTrue(responses.any { it.contains("affected-stream") && it.contains("harness.remote.stream.closed") })
+        assertTrue(responses.any { it.contains("恢复采集") })
         assertTrue(responses.any { it.contains("failed-id") && it.contains("RPC_FAILED") })
         assertTrue(responses.any { it.contains("healthy-id") && it.contains("ready") })
         assertTrue(responses.none { it.contains("私有") || it.contains("cancelled-id") })

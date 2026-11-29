@@ -10,8 +10,6 @@ import java.util.logging.Logger
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 
 /** 已认证的字节通道；每个实例只能拥有一个 Noise/连接代际。 */
@@ -43,7 +41,7 @@ class RemoteRpcSession(
     private val requests = mutableSetOf<String>()
     private var closedCode: String? = null
     private var lastEventSeq: Long? = null
-    @Volatile private var hostEventsAvailable = host != null
+    private val eventDemand = Channel<Unit>(Channel.CONFLATED)
     private val incoming = Channel<ByteArray>(128)
     private var messageSubscription: AutoCloseable? = null
     private var closeSubscription: AutoCloseable? = null
@@ -66,25 +64,37 @@ class RemoteRpcSession(
             catch (_: CancellationException) { throw CancellationException() }
             catch (_: Exception) { terminate("INVALID_MESSAGE") }
         }
-        if (host != null) worker.launch {
+        if (host != null) worker.launch { observeHostEvents(host) }
+    }
+
+    private suspend fun observeHostEvents(handler: RemoteRpcHostHandler) {
+        while (currentCoroutineContext().isActive) {
             try {
-                // 观察故障不关闭隧道。事件源停止后，新的流请求会收到明确拒绝。
-                flow { emitAll(host.events(scope)) }.catch { failure ->
-                    failure.rethrowRemoteFatalOrCancellation()
-                    logger.warning("HOST_EVENT_SUBSCRIPTION_FAILED")
-                }.collect { event ->
-                    val bytes = runCatching {
-                        envelope("event", obj("event" to event.event, "data" to event.data, "seq" to outgoingEvents.incrementAndGet()))
-                    }.getOrElse { failure ->
-                        failure.rethrowRemoteFatalOrCancellation()
-                        logger.warning("HOST_EVENT_ENCODING_FAILED")
-                        return@collect
-                    }
-                    sendFrame(bytes)
-                }
-            } finally { hostEventsAvailable = false }
+                handler.events(scope).collect(::sendHostEvent)
+            } catch (failure: Throwable) {
+                failure.rethrowRemoteFatalOrCancellation()
+                logger.warning("HOST_EVENT_SUBSCRIPTION_FAILED")
+            }
+            runCatching { handler.failEventStreams(scope, ::sendHostEvent) }.onFailure { failure ->
+                failure.rethrowRemoteFatalOrCancellation()
+                logger.warning("HOST_EVENT_CLEANUP_FAILED")
+            }
+            // 后续开流才恢复事件采集。真实认证连接和普通 RPC 始终独立。
+            eventDemand.receive()
         }
     }
+
+    private suspend fun sendHostEvent(event: RemoteRpcEvent) {
+        val bytes = runCatching {
+            envelope("event", obj("event" to event.event, "data" to event.data, "seq" to outgoingEvents.incrementAndGet()))
+        }.getOrElse { failure ->
+            failure.rethrowRemoteFatalOrCancellation()
+            logger.warning("HOST_EVENT_ENCODING_FAILED")
+            return
+        }
+        sendFrame(bytes)
+    }
+
     override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
         require(method.isNotBlank() && requestId.isNotBlank() && timeoutMs > 0)
         val bytes = runCatching { envelope("rpc.request", obj("method" to method, "params" to params), requestId) }.getOrElse {
@@ -169,8 +179,8 @@ class RemoteRpcSession(
             val response = runCatching {
                 val handler = host ?: throw RemoteRpcException("METHOD_NOT_ALLOWED")
                 val method = payload.requiredText("method")
-                if (method == "harness.remote.stream.open" && !hostEventsAvailable) throw RemoteRpcException("CONTROL_STREAM_UNAVAILABLE")
                 val result = handler.invoke(scope, method, payload.value("params").objectValue())
+                if (method == "harness.remote.stream.open") eventDemand.trySend(Unit)
                 envelope("rpc.response", obj("requestId" to id, "result" to result))
             }.getOrElse { failure ->
                 failure.rethrowRemoteFatalOrCancellation()

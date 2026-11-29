@@ -158,6 +158,19 @@ class PhoneRemoteRpcHostHandler(
         }
     }
 
+    override suspend fun failEventStreams(scope: RemoteRpcConnectionScope, emitFailure: suspend (RemoteRpcEvent) -> Unit) {
+        val connection = synchronized(connectionLock) { connections[scope] } ?: return
+        for ((id, stream) in connection.streams.toList()) {
+            stream.delivery.withLock {
+                if (connection.streams[id] !== stream) return@withLock
+                stream.ending.set(true)
+                stream.job.cancel()
+                try { emitFailure(streamUnavailable(id)) }
+                finally { connection.streams.remove(id, stream) }
+            }
+        }
+    }
+
     override fun connectionClosed(scope: RemoteRpcConnectionScope) = disconnect(scope)
     fun disconnect(scope: RemoteRpcConnectionScope) {
         val connection = synchronized(connectionLock) { connections.remove(scope) } ?: return

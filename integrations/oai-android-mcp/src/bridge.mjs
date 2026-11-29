@@ -105,6 +105,7 @@ function connectionSnapshot(runtime) {
     connected: status.connected,
     connectedTargetDeviceId: liveConnectedTarget(status),
     recoveryGeneration: status.recoveryGeneration,
+    selectedConnection: runtime.activeRemote?.(),
   };
 }
 
@@ -117,7 +118,8 @@ function sameConnection(before, after) {
   if (!before || !after) return before === after;
   return before.connected === after.connected
     && before.connectedTargetDeviceId === after.connectedTargetDeviceId
-    && before.recoveryGeneration === after.recoveryGeneration;
+    && before.recoveryGeneration === after.recoveryGeneration
+    && before.selectedConnection === after.selectedConnection;
 }
 
 /** 经固定上游公开 runSessionTool 与受限 scoped 文件载体访问手机，始终显式传手机 target，不选择或切换桌面工作区。 */

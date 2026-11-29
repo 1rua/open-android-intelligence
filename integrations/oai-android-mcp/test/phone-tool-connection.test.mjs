@@ -138,3 +138,16 @@ test('卸载时未派发的调用结束预检且不会退回临时拨号', async
   assert.deepEqual(fixture.writes, []);
   assert.equal(fixture.runtime.runSessionTool, original);
 });
+
+test('载体预检期间断开且上游确认未派发时返回明确的连接换代错误', async () => {
+  const fixture = setup();
+  const release = installPhoneToolConnectionGuard(fixture.runtime);
+  try {
+    fixture.select('phone-a');
+    fixture.afterPreflight(async () => { fixture.select(); throw new Error('预检读失败'); });
+    const result = await fixture.runtime.runSessionTool('remote_create_session', { ...fixed, operationId: 'preflight-read-error' }, guardSignal);
+    assert.equal(result.error.code, 'PHONE_TARGET_CONNECTION_CHANGED');
+    assert.equal(result.dispatched, false);
+    assert.deepEqual(fixture.writes, []);
+  } finally { release(); }
+});
