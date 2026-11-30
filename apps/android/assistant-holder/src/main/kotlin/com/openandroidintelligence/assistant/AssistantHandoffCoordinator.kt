@@ -24,6 +24,8 @@ internal class AssistantHandoffCoordinator(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var job: Job? = null
+    var awaitingWorkbench = false
+        private set
 
     fun request() {
         if (job?.isActive == true) return
@@ -54,12 +56,14 @@ internal class AssistantHandoffCoordinator(
                     showRejected(prepared)
                     return@launch
                 }
+                awaitingWorkbench = true
                 if (!onPrepared(prepared, key)) {
                     client.cancelHandoff(key.handoffId)
                     client.showHandoffAdvisory(AssistantHandoffMessages.rejected(client.context))
                     return@launch
                 }
                 val committed = awaitResult(key, deadline, AssistantHandoffState.ACCEPTED, AssistantHandoffState.REJECTED)
+                awaitingWorkbench = false
                 when (AssistantHandoffState.of(committed?.state)) {
                     AssistantHandoffState.ACCEPTED -> onCommitted()
                     AssistantHandoffState.REJECTED -> showRejected(requireNotNull(committed))
@@ -70,6 +74,7 @@ internal class AssistantHandoffCoordinator(
                     }
                 }
             } finally {
+                awaitingWorkbench = false
                 onFinished()
             }
         }.also { it.start() }

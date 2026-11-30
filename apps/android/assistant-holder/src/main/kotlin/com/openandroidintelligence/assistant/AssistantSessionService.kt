@@ -40,7 +40,7 @@ class AssistantSessionService : VoiceInteractionSessionService() {
  *   互相打架（窗口被系统缩一次、内容又让一次）。
  *
  * 生命周期与数据：
- * - `onShow` 建 Compose 宿主并绑定主进程桥接，`onHide` 立即释放桥接、销毁组合；
+ * - `onShow` 建 Compose 宿主并绑定主进程桥接。启动主工作台期间系统收起浮窗时，保留桥接等待接管；
  * - 所有数据来自主进程桥接，没有连接就显示未连接引导；
  * - 返回键：定格截图态直接结束会话（空草稿时）；已有圈选附件则先退回紧凑输入栏，
  *   以便把刚圈的内容发出去。其余覆盖层先退出、再结束会话。返回键**不会**中断生成，
@@ -139,6 +139,7 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
     private var pickerSuspended = false
 
     private var handoffCoordinator: AssistantHandoffCoordinator? = null
+    private var resumeHiddenHandoff = false
     private val mainHandler = Handler(Looper.getMainLooper())
 
     /** 结束会话只执行一次：返回键与界面结束回调可能同时到达。 */
@@ -221,12 +222,11 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
             "request",
             "showFlags=$showFlags screenshotFlag=$wantsScreenshot args=${args?.keySet()?.joinToString(",")} presented=$presented",
         )
-        // 一次 onShow 就是一次新的系统唤起。上一次 onHide 正常会释放桥接；但用户也可能
-        // 在浮层仍可见时再次触发助理手势，此时旧客户端与旧会话都还在。只有那时才需要
-        // 丢弃旧客户端重开；首次展示的客户端刚由 onCreateContentView 建好，必须沿用。
+        val resumedHandoff = resumeHiddenHandoff
+        resumeHiddenHandoff = false
+        // 重复唤起可见窗口时重开会话。系统先收起浮窗导致的交接中断，可沿用原来的输入与附件。
         if (presented) {
-            client?.let(AssistantSessionLifecycle::leave)
-            client = null
+            releaseBridge()
             host?.destroy()
             host = null
             // 上一轮的截图与选区只属于上一次唤起。系统本次可能还没交付新截图，
@@ -237,9 +237,6 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
         // 没有可用客户端（上一次 onHide 已释放）时，重建一套干净的宿主与桥接。
         if (client == null || host == null) setContentView(onCreateContentView())
         presented = true
-        // 每次唤起都是新的一次会话：上一轮未完成的交接请求不能延续到这一轮。
-        handoffCoordinator?.reset()
-        handoffCoordinator = null
         // 卡片是上一次唤起的临时状态：新一次唤起必须从收起状态开始。
         attachmentSheetOpen.value = false
         // 每次唤起都从紧凑输入开始：不继承上一次会话的展开态与覆盖层。
@@ -250,32 +247,24 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
         if (screenshot.value != null && canFreezeForSelection()) enterFrozenSelection()
         // 系统明确没有请求截图：不会再有 onHandleScreenshot，必须现在就说清楚，
         // 否则用户会一直等着画圈，或在超时后才看到一条误导性的「系统未提供截图」。
-        if (!wantsScreenshot) {
+        if (!wantsScreenshot && !resumedHandoff) {
             AssistantDiagnostics.screenshot("request", "系统未请求截图，无法圈选") // i18n-ignore: internal diagnostics
             client?.showAdvisory(context.getString(UiR.string.assistant_screenshot_not_included_advisory))
         }
         applyWindowLayout()
         host?.resume()
-        // 每次唤起都必然新建会话，不需要再发 `session.new`：`connect` 会为主进程
-        // 建一个全新客户端，主进程随即 `openSession(client, UUID.randomUUID())`
-        // （restoreLastThread=false），即新的会话身份与空的控制器。
         client?.let(AssistantSessionLifecycle::enter)
     }
 
     override fun onHide() {
-        // 停止本窗口等待。主工作台仍可在期限内确认已经准备好的交接。
-        handoffCoordinator?.reset()
-        handoffCoordinator = null
-        // 隐藏即会话结束：桥接立刻释放，宿主退回 CREATED，组合随视图解绑被回收。
-        // 先置位再推进状态：SessionHidden 会走到"结束"分支，不能让它再触发一次 hide。
-        // 退出只断开连接、不取消生成：已提交的任务由主进程继续。
+        // 系统可能先收起窗口、再启动主工作台。继续等待接管，失败时下次唤起可恢复同一份草稿。
+        resumeHiddenHandoff = resumeHiddenHandoff || (!closing && handoffCoordinator?.awaitingWorkbench == true)
+        if (resumeHiddenHandoff) client?.setPresence(false) else releaseBridge()
         closing = true
         presented = false
         // 选择器仍打开时被系统收起：窗口必须恢复，下一次唤起才建得出界面。
         restoreSessionUi()
         uiState.dispatch(AssistantUiEvent.SessionHidden)
-        client?.let(AssistantSessionLifecycle::leave)
-        client = null
         host?.stop()
         userHasStartedTyping = false
         attachmentSheetOpen.value = false
@@ -287,12 +276,17 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
         super.onHide()
     }
 
-    override fun onDestroy() {
+    private fun releaseBridge() {
         handoffCoordinator?.reset()
         handoffCoordinator = null
-        restoreSessionUi()
         client?.let(AssistantSessionLifecycle::leave)
         client = null
+    }
+
+    override fun onDestroy() {
+        resumeHiddenHandoff = false
+        releaseBridge()
+        restoreSessionUi()
         pendingPickerCallback = null
         pendingCaptureCallback = null
         pendingPickerFinished = null
@@ -681,12 +675,7 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
         }
     }
 
-    /**
-     * 上滑交接：先把会话 + 草稿 + 附件交给主进程，**拿到 ACCEPTED 后**才打开主 App 并关闭浮层。
-     *
-     * 严格模式：命令送不出去、回执被拒或超时都留在浮层，并把原因说清楚。草稿与附件
-     * 在失败时原样保留 —— 这是「先迁移成功再关闭」的全部意义。
-     */
+    /** 上滑时准备交接，主工作台确认接管后完成本次会话。 */
     private fun requestHandoff() {
         val bridge = client ?: run {
             setDragWindowExpanded(false)
@@ -696,7 +685,10 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
             client = bridge,
             onFinished = { setDragWindowExpanded(false) },
             onPrepared = ::openPreparedHandoff,
-            onCommitted = ::hide,
+            onCommitted = {
+                resumeHiddenHandoff = false
+                if (presented) hide() else releaseBridge()
+            },
         ).also { handoffCoordinator = it }
         coordinator.request()
     }

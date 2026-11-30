@@ -11,6 +11,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -625,6 +626,54 @@ class AssistantSessionServiceLifecycleTest {
         val requestId = sent.single { it.getString("command") == "handoff" }.getString("handoffId")
         assertEquals(requestId, started.getStringExtra(AssistantHandoffKey.EXTRA_HANDOFF_ID))
         assertTrue(commands().none { it == "disconnect" })
+    }
+
+    @Test fun aFailedHandoffAfterSystemHideRetainsTheClientDraftAndAttachmentsForTheNextShow() {
+        val prepared = AssistantHandoffTargetFrame("thread-9", "profile-1", "account-1", "agent-1")
+        val session = session(handoffFrame = prepared)
+        session.onShow(Bundle(), 0)
+        attachFakeBridge()
+        val client = requireNotNull(session.clientOrNull())
+        client.updateDraft("仍由助手保留的原稿")
+        invokeRequestHandoff(session)
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        val requestId = sent.single { it.getString("command") == "handoff" }.getString("handoffId").orEmpty()
+
+        session.onHide()
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertEquals(false, sent.last { it.getString("command") == "presence" }.getBoolean("visible"))
+        assertTrue(commands().none { it == "disconnect" })
+        val attachment = """[{"draftId":"draft-a","filename":"photo.png","mediaType":"image/png","localState":"READY"}]"""
+        handoffReply?.send(handoffStateMessage(++handoffRevisions,
+            AssistantHandoffRejectedFrame("主工作台尚未接管"), requestId, attachment))
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+
+        session.onShow(Bundle(), 0)
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertSame(client, session.clientOrNull())
+        assertEquals("仍由助手保留的原稿", client.state.value.draft)
+        assertEquals("draft-a", client.state.value.attachments.single().draftId)
+        assertEquals("主工作台尚未接管", client.state.value.advisory)
+        assertTrue(sent.last { it.getString("command") == "presence" }.getBoolean("visible"))
+    }
+
+    @Test fun aConfirmedHandoffAfterSystemHideReleasesTheClient() {
+        val prepared = AssistantHandoffTargetFrame("thread-9", "profile-1", "account-1", "agent-1")
+        val session = session(handoffFrame = prepared)
+        session.onShow(Bundle(), 0)
+        attachFakeBridge()
+        invokeRequestHandoff(session)
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        val requestId = sent.single { it.getString("command") == "handoff" }.getString("handoffId").orEmpty()
+
+        session.onHide()
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertTrue(commands().none { it == "disconnect" })
+        handoffReply?.send(handoffStateMessage(++handoffRevisions,
+            prepared.copy(phase = AssistantHandoffState.ACCEPTED), requestId))
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertNull(session.clientOrNull())
+        assertEquals(1, commands().count { it == "disconnect" })
     }
 
     /** 上一轮被拒后，第二轮按新的请求标识等待准备回执。 */

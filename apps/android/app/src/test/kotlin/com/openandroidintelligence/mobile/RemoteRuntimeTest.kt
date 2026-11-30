@@ -418,6 +418,35 @@ class RemoteRuntimeTest {
         assertTrue(runtime.consumeAssistantHandoff(retry) is AssistantHandoffResult.Rejected)
         assertEquals("主窗口独立编辑", main.state.value.draft)
         assertEquals("打开失败后继续编辑的草稿", assistant.state.value.draft)
+
+        main.editDraft("")
+        val afterClear = AssistantHandoffKey(token, "after-clear")
+        assertTrue(runtime.prepareAssistantHandoff(afterClear) is AssistantHandoffResult.Prepared)
+        assertTrue(runtime.consumeAssistantHandoff(afterClear) is AssistantHandoffResult.Accepted)
+        assertEquals("打开失败后继续编辑的草稿", main.state.value.draft)
+    }
+
+    @Test fun `准备阶段附件等待失败后重试仍保护主窗口的新草稿`() = runBlocking {
+        ready("one")
+        val token = "retry-after-import-timeout"
+        val main = requireNotNull(runtime.controller.value)
+        val assistant = requireNotNull(runtime.createAssistantSessionController(token))
+        main.editDraft("主窗口原稿")
+        assistant.editDraft("助手原稿")
+        assistant.beginAttachmentImport()
+        try {
+            val first = AssistantHandoffKey(token, "first")
+            val deadline = android.os.SystemClock.elapsedRealtime() + 100L
+            assertTrue(runtime.prepareAssistantHandoff(first, deadline) is AssistantHandoffResult.Rejected)
+        } finally {
+            assistant.finishAttachmentImport()
+        }
+
+        main.editDraft("主窗口独立编辑")
+        assistant.editDraft("助手独立编辑")
+        assertTrue(runtime.prepareAssistantHandoff(AssistantHandoffKey(token, "retry")) is AssistantHandoffResult.Rejected)
+        assertEquals("主窗口独立编辑", main.state.value.draft)
+        assertEquals("助手独立编辑", assistant.state.value.draft)
     }
 
     @Test fun `准备完成后任一输入框继续编辑使原交接失效`() = runBlocking {

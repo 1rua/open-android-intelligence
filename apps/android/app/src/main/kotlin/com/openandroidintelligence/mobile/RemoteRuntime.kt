@@ -3275,8 +3275,15 @@ class RemoteRuntime(
             controller.value === receiver && assistantWorkspace === workspace && assistantAccess() == access
         if (!stillCurrent()) return handoffNotReady()
         if (remaining() <= 0L) return handoffTimedOut()
-
         val initial = sender.state.value
+        val initialReceiverThread = initial.activeThreadId ?: receiver.state.value.activeThreadId
+        // 附件或首发可能在准备阶段超时。记录第一次请求时的草稿，重试才能识别期间的独立编辑。
+        val initialReceiverEditor = receiver.assistantHandoffEditorSnapshot(initialReceiverThread) ?: return handoffNotReady()
+        synchronized(assistantHandoffLock) {
+            if (!stillCurrent()) return handoffNotReady()
+            pinHandoffReceiver(token, receiver, initialReceiverThread, initialReceiverEditor)
+        }
+
         // 首发已经排队时等待实际远端会话，避免导航到主工作台原来的对话。
         val conversation = if (initial.activeThreadId == null &&
             (initial.pendingBatch.isNotEmpty() || initial.creatingThread)
@@ -3307,8 +3314,7 @@ class RemoteRuntime(
             synchronized(assistantHandoffLock) {
                 if (!stillCurrent()) return@synchronized handoffNotReady()
                 if (remaining() <= 0L) return@synchronized handoffTimedOut()
-                val pin = handoffReceivers[token]?.takeIf { it.controller === receiver && it.threadId == receiverThread }
-                    ?: HandoffReceiver(receiver, receiverThread, receiverEditor).also { handoffReceivers[token] = it }
+                val pin = pinHandoffReceiver(token, receiver, receiverThread, receiverEditor)
                 if (handoffConflicts(pin.editor, receiverEditor, draft)) return@synchronized handoffConflict()
                 val prepared = PreparedAssistantHandoff(key, target, identity, workspace, sender, senderEditor, pin,
                     draft, deadlineElapsedRealtimeMs)
@@ -3321,6 +3327,14 @@ class RemoteRuntime(
             }
         }
     }
+
+    private fun pinHandoffReceiver(
+        token: String,
+        controller: WorkbenchController,
+        threadId: String?,
+        editor: WorkbenchController.AssistantHandoffEditorSnapshot,
+    ): HandoffReceiver = handoffReceivers[token]?.takeIf { it.controller === controller && it.threadId == threadId }
+        ?: HandoffReceiver(controller, threadId, editor).also { handoffReceivers[token] = it }
 
     internal fun cancelAssistantHandoff(key: AssistantHandoffKey) {
         finishPreparedHandoff(key, handoffConflict())
@@ -3379,8 +3393,13 @@ class RemoteRuntime(
         previous: WorkbenchController.AssistantHandoffEditorSnapshot,
         current: WorkbenchController.AssistantHandoffEditorSnapshot,
         draft: AssistantDraftSnapshot,
-    ): Boolean = (draft.text.isNotBlank() && (previous.revision != current.revision || previous.text != current.text)) ||
-        (draft.attachments.isNotEmpty() && previous.attachmentIds != current.attachmentIds)
+    ): Boolean {
+        val hasTextConflict = draft.text.isNotBlank() && current.text.isNotBlank() &&
+            (previous.revision != current.revision || previous.text != current.text)
+        val hasAttachmentConflict = draft.attachments.isNotEmpty() && current.attachmentIds.isNotEmpty() &&
+            previous.attachmentIds != current.attachmentIds
+        return hasTextConflict || hasAttachmentConflict
+    }
 
     private fun handoffNotReady() = AssistantHandoffResult.Rejected(AssistantHandoffReasons.workbenchNotReady(context))
     private fun handoffTimedOut() = AssistantHandoffResult.Rejected(context.getString(UiR.string.assistant_handoff_timeout))
