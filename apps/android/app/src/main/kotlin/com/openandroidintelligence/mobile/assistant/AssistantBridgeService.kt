@@ -11,6 +11,7 @@ import com.openandroidintelligence.conversation.assistant.AssistantSendReceiptDt
 import com.openandroidintelligence.conversation.assistant.AssistantAccountDto
 import com.openandroidintelligence.conversation.assistant.AssistantAppearanceDto
 import com.openandroidintelligence.conversation.assistant.AssistantAttachmentDto
+import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffDto
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffState
 import com.openandroidintelligence.conversation.assistant.AssistantNoticeDto
@@ -58,7 +59,7 @@ class AssistantBridgeService : Service() {
     /** 一个客户端的会话与发布状态；全部字段只在主线程读写。 */
     private class Client(
         val reply: Messenger,
-        val token: String,
+        var token: String,
         val scope: AssistantClientScope,
         var account: RemoteActiveAccount?,
         var identity: RemoteRuntime.AssistantWorkspaceIdentity? = null,
@@ -108,7 +109,9 @@ class AssistantBridgeService : Service() {
             return@Handler true
         }
         val client = clients[reply.binder] ?: return@Handler true
-        if (b.getString("token") != client.token) return@Handler true
+        // 工作区变更与消息投递可能交错，先轮换凭据再验证排队中的旧命令。
+        if (rotateIdentityIfNeeded(client)) publish(client)
+        if (!assistantCommandAllowed(b.getString("token"), client.token)) return@Handler true
         when (command) {
             "disconnect" -> {
                 clients.remove(reply.binder)
@@ -116,6 +119,7 @@ class AssistantBridgeService : Service() {
                 return@Handler true
             }
             "session.new" -> {
+                cancelCurrentHandoff(client)
                 val created = openSession(client, UUID.randomUUID().toString())
                 publish(client, if (created == null) "无法创建新会话，请检查当前连接" else null)
             }
@@ -125,6 +129,16 @@ class AssistantBridgeService : Service() {
                 publish(client)
             }
             "handoff" -> runHandoff(client, b)
+            "handoff.cancel" -> {
+                if (b.getString("handoffId") == client.handoffId) {
+                    cancelCurrentHandoff(client)
+                    client.handoffJob?.cancel()
+                    client.handoffJob = null
+                    client.handoff = null
+                    client.handoffId = null
+                    publish(client)
+                }
+            }
             "send" -> send(client, b)
             else -> {
                 val controller = controllerFor(client) ?: run {
@@ -316,8 +330,8 @@ class AssistantBridgeService : Service() {
                     }
                     withContext(Dispatchers.Main) {
                         // 会话/控制器一旦变化就停止，剩余文件不再加入别人的草稿。
-                        if (clients[client.reply.binder] !== client || client.controller !== controller ||
-                            controller.attachmentTargetRevision != targetRevision) return@withContext
+                        if (clients[client.reply.binder] !== client || controllerFor(client) !== controller ||
+                            client.controller !== controller || controller.attachmentTargetRevision != targetRevision) return@withContext
                         if (controller.availableAttachmentSlots == 0) return@withContext
                         controller.addAttachment(selection)
                     }
@@ -332,7 +346,7 @@ class AssistantBridgeService : Service() {
                     dropped > 0 -> getString(UiR.string.assistant_bridge_attachment_limit_partial_accepted, accepted.size)
                     else -> null
                 }
-                if (clients[client.reply.binder] !== client) return@withContext
+                if (clients[client.reply.binder] !== client || controllerFor(client) !== controller) return@withContext
                 if (reason != null) publish(client, reason)
             }
         }
@@ -392,7 +406,7 @@ class AssistantBridgeService : Service() {
                 throw cancelled
             } catch (_: Exception) {
                 withContext(Dispatchers.Main) {
-                    if (clients[client.reply.binder] === client) publish(client, failureNotice)
+                    if (clients[client.reply.binder] === client && controllerFor(client) === controller) publish(client, failureNotice)
                 }
             } finally {
                 handler.removeCallbacks(watchdog)
@@ -446,14 +460,17 @@ class AssistantBridgeService : Service() {
         val deadline = body.getLong("deadlineElapsedRealtimeMs", maximum).coerceAtMost(maximum)
         client.handoff = null
         client.handoffId = handoffId
+        val key = AssistantHandoffKey(token, handoffId)
         val attempt = client to handoffId
         activeHandoff = attempt
         client.handoffJob = jobs.launch(start = CoroutineStart.LAZY) {
             fun current(): Boolean = clients[client.reply.binder] === client &&
                 client.sessionToken == token && client.handoffId == handoffId && controllerFor(client) === sender
             try {
-                val result = runtime.prepareAssistantHandoff(token, deadline, ::current)
-                if (current()) settle(result)
+                val result = runtime.prepareAssistantHandoff(key, deadline, ::current)
+                // 完成通知可能先于准备结果到达，不能把终态退回准备态。
+                if (current() && client.handoff !is AssistantHandoffResult.Accepted &&
+                    client.handoff !is AssistantHandoffResult.Rejected) settle(result)
             } finally {
                 if (activeHandoff === attempt) activeHandoff = null
             }
@@ -478,13 +495,33 @@ class AssistantBridgeService : Service() {
         return client.controller
     }
 
+    private fun cancelCurrentHandoff(client: Client) {
+        val session = client.sessionToken ?: return
+        val handoff = client.handoffId ?: return
+        runtime.cancelAssistantHandoff(AssistantHandoffKey(session, handoff))
+    }
+
+    /** 仅已验证的新身份触发轮换；旧指令与旧会话同时失效。 */
+    private fun rotateIdentityIfNeeded(client: Client): Boolean {
+        val identity = runtime.assistantAccess().identity
+        if (assistantIdentityAction(client.identity, identity) != AssistantIdentityAction.ROTATE) return false
+        cancelCurrentHandoff(client)
+        val oldToken = client.token
+        releaseSession(client)
+        runtime.releaseAssistantClient(oldToken)
+        client.token = UUID.randomUUID().toString()
+        client.identity = null
+        client.account = identity?.account
+        client.sessionToken = UUID.randomUUID().toString()
+        bindSession(client)
+        return true
+    }
+
     private fun bindSession(client: Client) {
+        if (rotateIdentityIfNeeded(client)) return
         val token = client.sessionToken ?: return
         val access = runtime.assistantAccess()
-        val identity = access.identity?.takeIf {
-            (client.account == null || client.account == it.account) &&
-                (client.identity == null || client.identity == it)
-        }
+        val identity = access.identity?.takeIf { client.identity == null || client.identity == it }
         val current = if (identity != null) {
             client.account = identity.account
             client.identity = identity
@@ -633,6 +670,17 @@ class AssistantBridgeService : Service() {
     override fun onCreate() {
         super.onCreate()
         runtime.restoreSessionIfAvailable()
+        jobs.launch {
+            runtime.assistantHandoffCompletions.collect { (key, result) ->
+                clients.values.toList().forEach { client ->
+                    if (assistantHandoffMatches(client.sessionToken, client.handoffId, key.sessionToken, key.handoffId) &&
+                        (result is AssistantHandoffResult.Accepted || result is AssistantHandoffResult.Rejected)) {
+                        client.handoff = result
+                        publish(client)
+                    }
+                }
+            }
+        }
         // 设置变化也主动发布，不能等下一条网络内容才同步助理开关。
         jobs.launch {
             (application as OpenAndroidIntelligenceApplication).appearancePreferences.settings.collect {
@@ -706,6 +754,14 @@ internal fun AssistantHandoffResult.toDto(
     profileId: String?,
     handoffId: String = "",
 ): AssistantHandoffDto = when (this) {
+    is AssistantHandoffResult.Prepared -> AssistantHandoffDto(
+        handoffId = handoffId,
+        state = AssistantHandoffState.PREPARED.wireValue,
+        conversationId = target.conversationId,
+        profileId = target.profileId.ifBlank { profileId.orEmpty() },
+        accountId = target.accountId.ifBlank { accountId.orEmpty() },
+        agentId = target.agentId,
+    )
     is AssistantHandoffResult.Accepted -> AssistantHandoffDto(
         handoffId = handoffId,
         state = AssistantHandoffState.ACCEPTED.wireValue,

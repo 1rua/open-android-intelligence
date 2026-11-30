@@ -71,7 +71,9 @@ import com.openandroidintelligence.core.model.AssistantHandoffDenialReason
 import com.openandroidintelligence.core.model.AssistantHandoffGate
 import com.openandroidintelligence.core.model.AssistantHandoffRequest
 import com.openandroidintelligence.core.model.DefaultAssistantHandoffGate
-import com.openandroidintelligence.mobile.assistant.handoffSessionToken
+import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
+import com.openandroidintelligence.mobile.assistant.handoffKey
+import com.openandroidintelligence.mobile.assistant.isAssistantHandoffIntent
 import com.openandroidintelligence.mobile.onboarding.OnboardingFlow
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import kotlinx.coroutines.Dispatchers
@@ -102,19 +104,19 @@ class MainActivity : ComponentActivity() {
     private val sharedAttachments: SharedConversationAttachments by viewModels()
     private val pendingReply = androidx.compose.runtime.mutableStateOf<ReplyNotificationTarget?>(null)
 
-    /** 助手浮层「上滑交接」带来的会话身份（只由主进程刚刚接受过的那一次产生）。 */
-    private val pendingHandoff = androidx.compose.runtime.mutableStateOf<String?>(null)
+    /** 助手上滑时，主工作台按会话和请求编号确认接管。 */
+    private val pendingHandoff = androidx.compose.runtime.mutableStateOf<AssistantHandoffKey?>(null)
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         receiveSharedConversationAttachments(this, sharedAttachments, intent)
-        // 助手交接的深链与回复通知同形（同一 action、同一条 oai-reply:// 路径），
-        // 两者都会被解析出来。交接意图必须**只**进 pendingHandoff：否则回复通知那条
-        // 路径会先跑、忽略 agentId 去 openThread，把用户带到旧 Agent 的同名会话或直接失败，
-        // 而真正的交接导航又被它抢先消费掉。
-        val handoffToken = intent.handoffSessionToken()
-        if (handoffToken != null) {
-            pendingHandoff.value = handoffToken
+        receiveConversationNavigation(intent)
+    }
+
+    private fun receiveConversationNavigation(intent: Intent) {
+        // 两种入口共用深链格式，交接字段存在时只按交接请求路由。
+        if (intent.isAssistantHandoffIntent()) {
+            intent.handoffKey()?.let { pendingHandoff.value = it }
         } else {
             ReplyNotificationTarget.from(intent)?.let { pendingReply.value = it }
         }
@@ -132,8 +134,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) receiveSharedConversationAttachments(this, sharedAttachments, intent)
-        intent.handoffSessionToken()?.let { pendingHandoff.value = it }
-            ?: run { ReplyNotificationTarget.from(intent)?.let { pendingReply.value = it } }
+        receiveConversationNavigation(intent)
         val app = application as OpenAndroidIntelligenceApplication
         applySystemBarContrast(appearanceIsDark(app.appearancePreferences.settings.value))
         setContent { RemoteWorkbenchRoot(app, sharedAttachments, pendingReply, pendingHandoff) }

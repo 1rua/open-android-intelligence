@@ -101,20 +101,18 @@ class AssistantActivity : Activity() {
         val coordinator = AssistantHandoffCoordinator(
             client = bridge,
             onFinished = {},
-            onAccepted = { result, token ->
+            onPrepared = { result, key ->
                 val link = AssistantHandoffLink.from(
                     profileId = result.profileId,
                     accountId = result.accountId,
                     conversationId = result.conversationId,
                     agentId = result.agentId,
-                    sessionToken = token,
+                    sessionToken = key.sessionToken,
+                    handoffId = key.handoffId,
                 )
-                if (link != null && openAssistantMainApp(this, link)) {
-                    finish()
-                } else {
-                    bridge.showHandoffAdvisory(getString(com.openandroidintelligence.ui.resources.R.string.assistant_handoff_open_failed))
-                }
+                link != null && openAssistantMainApp(this, link)
             },
+            onCommitted = ::finish,
         ).also { handoffCoordinator = it }
         val composeHost = AssistantComposeHost(this).also { host = it }
         val localPreviews = AssistantLocalPreviews().also { previews = it }

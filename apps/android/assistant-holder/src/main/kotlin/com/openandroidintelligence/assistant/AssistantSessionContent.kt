@@ -69,8 +69,8 @@ internal fun AssistantSessionContent(
     onExit: () -> Unit = {},
     initialText: String? = null,
     onContentHeightChanged: (Int) -> Unit = {},
-    /** 见 [AssistantSessionRoot] 的同名参数：兜底页不是系统唤起，不重置为紧凑输入。 */
-    resetOnEntry: Boolean = true,
+    /** 会话重置由入口负责；普通界面重新挂载不能当成一次新的系统唤起。 */
+    resetOnEntry: Boolean = false,
     /** 解析出的最终深浅色：宿主据此设置状态栏/导航栏图标明暗。 */
     onResolvedAppearance: (darkTheme: Boolean) -> Unit = {},
     /**

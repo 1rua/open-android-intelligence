@@ -17,6 +17,7 @@ import android.os.Handler
 import android.os.Looper
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_HANDOFF_RESULT_TIMEOUT_MILLIS
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffDto
+import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
 import com.openandroidintelligence.ui.resources.R as UiR
 
 class AssistantSessionService : VoiceInteractionSessionService() {
@@ -173,6 +174,8 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
                 controller = uiState,
                 previews = previews,
                 selection = selectionState.value,
+                // 真正的系统唤起由 onShow 重置；退出定格时普通界面重挂载需保留展开态。
+                resetOnEntry = false,
                 // 系统会话没有第二个圈选入口：唤起后直接在定格截图上画圈。
                 // 「本入口无系统截图」的说明路径只属于 ASSIST 兜底页（见 AssistantActivity）。
                 onStartSelection = null,
@@ -260,7 +263,7 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
     }
 
     override fun onHide() {
-        // 会话结束：本轮交接代次一并作废，下一次唤起必须从头开始。
+        // 停止本窗口等待。主工作台仍可在期限内确认已经准备好的交接。
         handoffCoordinator?.reset()
         handoffCoordinator = null
         // 隐藏即会话结束：桥接立刻释放，宿主退回 CREATED，组合随视图解绑被回收。
@@ -692,41 +695,23 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
         val coordinator = handoffCoordinator ?: AssistantHandoffCoordinator(
             client = bridge,
             onFinished = { setDragWindowExpanded(false) },
-            onAccepted = { handoff, token -> proceedWithAcceptedHandoff(bridge, handoff, token) },
+            onPrepared = ::openPreparedHandoff,
+            onCommitted = ::hide,
         ).also { handoffCoordinator = it }
         coordinator.request()
     }
 
-    /**
-     * 主进程已接管：打开主 App 的对应会话，然后才关闭浮层。
-     *
-     * 打开失败（后台启动被系统拒绝等）时留在浮层并说明 —— 数据已经安全地在主进程里，
-     * 但用户不该在什么都没看到的情况下被关掉界面。
-     */
-    private fun proceedWithAcceptedHandoff(bridge: AssistantBridgeClient, handoff: AssistantHandoffDto, token: String) {
-        // 交接成功即全部附件都已迁移：主进程会等未就绪附件完成，不会再有「跳过」。
-        // 仍保留服务端计数作兜底展示（旧主进程可能给出非零值），但不伪造成功。
-        val hasSkipped = handoff.skippedAttachments > 0
+    /** 只启动目标工作台。窗口生命周期由本次交接的接管回执驱动。 */
+    private fun openPreparedHandoff(handoff: AssistantHandoffDto, key: AssistantHandoffKey): Boolean {
         val link = AssistantHandoffLink.from(
             profileId = handoff.profileId,
             accountId = handoff.accountId,
             conversationId = handoff.conversationId,
             agentId = handoff.agentId,
-            sessionToken = token,
+            sessionToken = key.sessionToken,
+            handoffId = key.handoffId,
         )
-        if (link != null && launchMainActivity(context, link.toIntent(context), session = this)) {
-            if (hasSkipped) {
-                bridge.showAdvisory(context.getString(UiR.string.assistant_handoff_opened_in_app_with_skipped, handoff.skippedAttachments))
-            }
-            hide()
-        } else {
-            val msg = if (hasSkipped) {
-                context.getString(UiR.string.assistant_handoff_open_failed_with_skipped, handoff.skippedAttachments)
-            } else {
-                context.getString(UiR.string.assistant_handoff_open_failed)
-            }
-            bridge.showHandoffAdvisory(msg)
-        }
+        return link != null && launchMainActivity(context, link.toIntent(context), session = this)
     }
 
     /**

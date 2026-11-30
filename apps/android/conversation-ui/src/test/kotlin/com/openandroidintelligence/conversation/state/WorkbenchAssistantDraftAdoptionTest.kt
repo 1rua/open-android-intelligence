@@ -198,15 +198,15 @@ class WorkbenchAssistantDraftAdoptionTest {
     }
 
     @Test
-    fun retryWithdrawsOnlyTheAttachmentRemovedFromTheAssistantDraft() = runTest {
+    fun emptyHandoffDoesNotRemoveExistingWorkbenchAttachments() = runTest {
         val (coordinator, _) = coordinator(listOf("assistant", "main"))
         val controller = controller(CoroutineScope(SupervisorJob() + UnconfinedTestDispatcher(testScheduler)), coordinator)
         try {
             val transferred = draft("assistant", AttachmentState.VERIFIED)
             val independent = draft("main", AttachmentState.VERIFIED)
             controller.adoptAssistantDraft("", listOf(transferred, independent))
-            controller.adoptAssistantDraft("", emptyList(), AssistantDraftSnapshot("", listOf(transferred)))
-            assertEquals(listOf("main"), controller.state.value.attachments.map { it.id.value })
+            controller.adoptAssistantDraft("", emptyList())
+            assertEquals(listOf("assistant", "main"), controller.state.value.attachments.map { it.id.value })
         } finally {
             controller.close()
         }

@@ -2,6 +2,7 @@ package com.openandroidintelligence.mobile
 
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
 import com.openandroidintelligence.conversation.batch.DebouncePolicy
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.state.Loadable
@@ -31,6 +32,7 @@ import com.openandroidintelligence.gateway.remote.runtime.RemoteHostConnectionSt
 import com.openandroidintelligence.gateway.schema.*
 import com.openandroidintelligence.kernel.*
 import com.openandroidintelligence.mobile.plugins.thirdPartyOnlyHost
+import com.openandroidintelligence.mobile.assistant.AssistantHandoffResult
 import java.util.Base64
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.*
@@ -136,8 +138,9 @@ class RemoteSessionDeliveryIntegrationTest {
         awaitReply(assistant, "流式")
         assertTrue(rows(assistant).any { it.hasReasoningSteps })
         assertTrue(rows(assistant).any { it.hasExecutionSteps })
-        assertTrue(runtime.prepareAssistantHandoff(token) is com.openandroidintelligence.mobile.assistant.AssistantHandoffResult.Accepted)
-        assertTrue(runtime.consumeAssistantHandoff(token))
+        val handoff = AssistantHandoffKey(token, "live-turn")
+        assertTrue(runtime.prepareAssistantHandoff(handoff) is AssistantHandoffResult.Prepared)
+        assertTrue(runtime.consumeAssistantHandoff(handoff) is AssistantHandoffResult.Accepted)
         assertEquals(threadId, main.state.value.activeThreadId)
         withTimeout(5_000) { connection.rpc.historyReads.receive() }
         awaitReply(main, "流式")

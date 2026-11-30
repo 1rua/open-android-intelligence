@@ -364,6 +364,9 @@ internal class AssistantBridgeClient(
         }
     }
 
+    fun cancelHandoff(handoffId: String): Boolean =
+        command("handoff.cancel") { putString("handoffId", handoffId) }
+
     /**
      * 请求把本进程选中的文件加入主进程的草稿（一次最多 [MAX_COMPOSER_ATTACHMENTS] 个）。
      *

@@ -1,5 +1,6 @@
 package com.openandroidintelligence.assistant
 
+import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -81,6 +82,7 @@ internal data class AssistantHandoffLink(
     val conversationId: String?,
     val agentId: String?,
     val sessionToken: String,
+    val handoffId: String,
 ) {
     fun toIntent(context: Context): Intent {
         val builder = Uri.Builder()
@@ -96,13 +98,14 @@ internal data class AssistantHandoffLink(
             .setClassName(context.packageName, MAIN_ACTIVITY)
             .setAction(ASSISTANT_REPLY_ACTION)
             .putExtra(EXTRA_SESSION_TOKEN, sessionToken)
+            .putExtra(AssistantHandoffKey.EXTRA_HANDOFF_ID, handoffId)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         if (conversationId != null) intent.data = builder.build()
         return intent
     }
 
     companion object {
-        const val EXTRA_SESSION_TOKEN = "com.openandroidintelligence.assistant.SESSION_TOKEN"
+        const val EXTRA_SESSION_TOKEN = AssistantHandoffKey.EXTRA_SESSION_TOKEN
 
         /**
          * 从主进程下发的交接身份构造深链；身份不合法（空白、含路径分隔符）时返回 null。
@@ -116,13 +119,14 @@ internal data class AssistantHandoffLink(
             conversationId: String?,
             agentId: String?,
             sessionToken: String,
+            handoffId: String,
         ): AssistantHandoffLink? {
             fun valid(value: String) = value.isNotBlank() && value.length <= MAX_DEEP_LINK_SEGMENT &&
                 '/' !in value && value.none { it.isWhitespace() }
-            if (!valid(profileId) || !valid(accountId) || !valid(sessionToken)) return null
+            if (!valid(profileId) || !valid(accountId) || !AssistantHandoffKey(sessionToken, handoffId).isValid()) return null
             if (conversationId != null && !valid(conversationId)) return null
             if (agentId != null && !valid(agentId)) return null
-            return AssistantHandoffLink(profileId, accountId, conversationId, agentId, sessionToken)
+            return AssistantHandoffLink(profileId, accountId, conversationId, agentId, sessionToken, handoffId)
         }
     }
 }

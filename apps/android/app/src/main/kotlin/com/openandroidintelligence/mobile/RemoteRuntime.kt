@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.SystemClock
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_HANDOFF_ATTACHMENT_WAIT_MILLIS
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_HANDOFF_RESULT_TIMEOUT_MILLIS
+import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
 import com.openandroidintelligence.conversation.data.remote.*
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
@@ -166,13 +167,34 @@ class RemoteRuntime(
 
     private val assistantControllers = ConcurrentHashMap<String, WorkbenchController>()
     private val assistantPresence = ConcurrentHashMap<String, Pair<String?, Boolean>>()
-    private data class CommittedAssistantHandoff(
-        val target: AssistantHandoffTarget,
-        val draft: AssistantDraftSnapshot,
-        val receiverThread: String?,
-        val receiverEditRevision: Long,
+    private data class HandoffReceiver(
+        val controller: WorkbenchController,
+        val threadId: String?,
+        val editor: WorkbenchController.AssistantHandoffEditorSnapshot,
     )
-    private val handoffs = ConcurrentHashMap<String, CommittedAssistantHandoff>()
+
+    private class PreparedAssistantHandoff(
+        val key: AssistantHandoffKey,
+        val target: AssistantHandoffTarget,
+        val identity: AssistantWorkspaceIdentity,
+        val workspace: AssistantConversationWorkspace,
+        val sender: WorkbenchController,
+        val senderEditor: WorkbenchController.AssistantHandoffEditorSnapshot,
+        val receiver: HandoffReceiver,
+        val draft: AssistantDraftSnapshot,
+        val deadline: Long,
+    ) {
+        var expiryJob: Job? = null
+        var detached = false
+    }
+
+    private val assistantHandoffLock = Any()
+    private val preparedHandoffs = mutableMapOf<String, PreparedAssistantHandoff>()
+    private val handoffReceivers = mutableMapOf<String, HandoffReceiver>()
+    private val mutableAssistantHandoffCompletions = MutableSharedFlow<Pair<AssistantHandoffKey, AssistantHandoffResult>>(
+        extraBufferCapacity = 16,
+    )
+    internal val assistantHandoffCompletions = mutableAssistantHandoffCompletions.asSharedFlow()
     private val assistantWrappers = ConcurrentHashMap<String, AssistantAttachmentDraftCoordinator>()
     private class AssistantSurface(
         val active: AtomicReference<String?>,
@@ -2168,6 +2190,7 @@ class RemoteRuntime(
         create = ::createAssistantOwned,
         onSessionReleased = { token ->
             assistantControllers.remove(token)
+            synchronized(assistantHandoffLock) { handoffReceivers.remove(token) }
             assistantWrappers.remove(token)?.close(scope)
             val old = synchronized(assistantSurfaceLock) {
                 assistantSurfaces.remove(token)?.also { it.repo.detachOnline(); it.catalog.detach() }?.online
@@ -2835,7 +2858,11 @@ class RemoteRuntime(
             activeThreadRef = null
             closeResource { ownerAttachmentDraftState?.close() }
             ownerAttachmentDraftState = null
-            handoffs.clear()
+            synchronized(assistantHandoffLock) {
+                preparedHandoffs.values.forEach { it.expiryJob?.cancel() }
+                preparedHandoffs.clear()
+                handoffReceivers.clear()
+            }
             ownerMirror = null
             ownerMedia = null
             ownerConversationScope = null
@@ -3208,7 +3235,11 @@ class RemoteRuntime(
     internal fun reattachAssistantSession(token: String) = assistantControllers[token]
 
     internal fun releaseAssistantSession(token: String) {
-        assistantWorkspace?.release(token)
+        val retained = synchronized(assistantHandoffLock) {
+            preparedHandoffs[token]?.let { it.detached = true } != null
+        }
+        // 系统启动主页面时可能先收起浮窗。已准备的请求在确认或到期之前继续持有助手草稿。
+        if (!retained) assistantWorkspace?.release(token)
     }
 
     internal fun setAssistantPresence(clientToken: String, sessionToken: String?, visible: Boolean) {
@@ -3220,75 +3251,141 @@ class RemoteRuntime(
     }
 
     internal suspend fun prepareAssistantHandoff(
-        token: String,
+        key: AssistantHandoffKey,
         deadlineElapsedRealtimeMs: Long = SystemClock.elapsedRealtime() + ASSISTANT_HANDOFF_RESULT_TIMEOUT_MILLIS,
         isRequestCurrent: () -> Boolean = { true },
     ): AssistantHandoffResult {
-        fun notReady() = AssistantHandoffResult.Rejected(AssistantHandoffReasons.workbenchNotReady(context))
-        fun timedOut() = AssistantHandoffResult.Rejected(context.getString(UiR.string.assistant_handoff_timeout))
+        val token = key.sessionToken
+        if (!key.isValid() || !isRequestCurrent()) return handoffNotReady()
+        val previous = synchronized(assistantHandoffLock) { preparedHandoffs[token] }
+        if (previous?.key == key) {
+            return if (SystemClock.elapsedRealtime() < previous.deadline) AssistantHandoffResult.Prepared(previous.target)
+            else handoffTimedOut()
+        }
+        previous?.let { cancelAssistantHandoff(it.key) }
         fun remaining() = deadlineElapsedRealtimeMs - SystemClock.elapsedRealtime()
-        val sender = assistantControllers[token] ?: return notReady()
-        val receiver = controller.value ?: return notReady()
+        val sender = assistantControllers[token] ?: return handoffNotReady()
+        val receiver = controller.value ?: return handoffNotReady()
+        val workspace = assistantWorkspace ?: return handoffNotReady()
         val access = assistantAccess()
         if (!access.connected) return AssistantHandoffResult.Rejected(AssistantHandoffReasons.notConnected(context))
-        val identity = access.identity ?: return notReady()
-        val profile = connectedProfileId ?: return notReady()
-        val account = identity.account.accountId
+        val identity = access.identity ?: return handoffNotReady()
+        val profile = connectedProfileId ?: return handoffNotReady()
         fun stillCurrent() = isRequestCurrent() && assistantControllers[token] === sender &&
-            controller.value === receiver && assistantAccess() == access
-        if (!stillCurrent()) return notReady()
-        if (remaining() <= 0L) return timedOut()
+            controller.value === receiver && assistantWorkspace === workspace && assistantAccess() == access
+        if (!stillCurrent()) return handoffNotReady()
+        if (remaining() <= 0L) return handoffTimedOut()
 
         val initial = sender.state.value
-        // 首发已进入本地队列时，必须等它取得实际对话，不能交接到主界面的上一条对话。
+        // 首发已经排队时等待实际远端会话，避免导航到主工作台原来的对话。
         val conversation = if (initial.activeThreadId == null &&
             (initial.pendingBatch.isNotEmpty() || initial.creatingThread)
         ) {
             withTimeoutOrNull(remaining()) { sender.state.first { state ->
                 state.activeThreadId != null || !stillCurrent() ||
                     (state.pendingBatch.isEmpty() && !state.creatingThread)
-            }.activeThreadId } ?: return if (remaining() <= 0L) timedOut() else notReady()
+            }.activeThreadId } ?: return if (remaining() <= 0L) handoffTimedOut() else handoffNotReady()
         } else initial.activeThreadId
         val attachmentWait = minOf(remaining(), ASSISTANT_HANDOFF_ATTACHMENT_WAIT_MILLIS)
-        if (attachmentWait <= 0L) return timedOut()
-        if (!sender.awaitHandoffAttachments(attachmentWait)) {
-            return AssistantHandoffResult.Rejected(AssistantHandoffReasons.attachmentsNotReady(context))
-        }
+        if (attachmentWait <= 0L) return handoffTimedOut()
+        if (!sender.awaitHandoffAttachments(attachmentWait)) return handoffAttachmentsNotReady()
 
         return selection.withLock {
-            if (remaining() <= 0L) return@withLock timedOut()
+            if (remaining() <= 0L) return@withLock handoffTimedOut()
             val current = sender.state.value
             if (!stillCurrent() || current.activeThreadId != conversation ||
                 (conversation == null && (current.creatingThread || current.pendingBatch.isNotEmpty()))
-            ) return@withLock notReady()
+            ) return@withLock handoffNotReady()
             val draft = sender.assistantDraftForHandoff()
-            if (draft.attachments.size > MAX_COMPOSER_ATTACHMENTS ||
+            if (!sender.isAssistantHandoffReady() || draft.attachments.size > MAX_COMPOSER_ATTACHMENTS ||
                 draft.attachments.any { it.state != AttachmentState.VERIFIED }
-            ) return@withLock AssistantHandoffResult.Rejected(AssistantHandoffReasons.attachmentsNotReady(context))
-
-            val target = AssistantHandoffTarget(profile, account, endpointId(identity.endpoint), conversation)
+            ) return@withLock handoffAttachmentsNotReady()
+            val senderEditor = sender.assistantHandoffEditorSnapshot(conversation) ?: return@withLock handoffNotReady()
             val receiverThread = conversation ?: receiver.state.value.activeThreadId
-            val previous = handoffs[token]?.takeIf { it.target == target && it.receiverThread == receiverThread }
-            // 打开失败后允许补发回执。用户修改过草稿或附件时仍须交接本次内容。
-            if (previous?.draft == draft) return@withLock AssistantHandoffResult.Accepted(target)
-            if (conversation != null && !receiver.openThreadFromAssistant(sender, conversation)) return@withLock notReady()
-            val superseded = previous?.let {
-                if (receiver.composerEditRevision == it.receiverEditRevision) it.draft else it.draft.copy(text = "")
+            val receiverEditor = receiver.assistantHandoffEditorSnapshot(receiverThread) ?: return@withLock handoffNotReady()
+            val target = AssistantHandoffTarget(profile, identity.account.accountId, endpointId(identity.endpoint), conversation)
+            synchronized(assistantHandoffLock) {
+                if (!stillCurrent()) return@synchronized handoffNotReady()
+                if (remaining() <= 0L) return@synchronized handoffTimedOut()
+                val pin = handoffReceivers[token]?.takeIf { it.controller === receiver && it.threadId == receiverThread }
+                    ?: HandoffReceiver(receiver, receiverThread, receiverEditor).also { handoffReceivers[token] = it }
+                if (handoffConflicts(pin.editor, receiverEditor, draft)) return@synchronized handoffConflict()
+                val prepared = PreparedAssistantHandoff(key, target, identity, workspace, sender, senderEditor, pin,
+                    draft, deadlineElapsedRealtimeMs)
+                preparedHandoffs[token] = prepared
+                prepared.expiryJob = scope.launch {
+                    delay(remaining().coerceAtLeast(1L))
+                    finishPreparedHandoff(key, handoffTimedOut())
+                }
+                AssistantHandoffResult.Prepared(target)
             }
-            receiver.adoptAssistantDraft(draft.text, draft.attachments, superseded)
-            assistantWrappers[token]?.let { wrapper -> draft.attachments.forEach { wrapper.disown(it.id.value) } }
-            handoffs[token] = CommittedAssistantHandoff(target, draft, receiverThread, receiver.composerEditRevision)
-            AssistantHandoffResult.Accepted(target)
         }
     }
 
-    internal fun consumeAssistantHandoff(token: String): Boolean = handoffs.remove(token)?.target?.let { target ->
-        if (!isBubbleTargetCurrent(ReplyNotificationTarget(target.profileId, target.accountId, target.conversationId ?: "", target.agentId))) {
-            return false
+    internal fun cancelAssistantHandoff(key: AssistantHandoffKey) {
+        finishPreparedHandoff(key, handoffConflict())
+    }
+
+    private fun finishPreparedHandoff(key: AssistantHandoffKey, result: AssistantHandoffResult) {
+        val prepared = synchronized(assistantHandoffLock) {
+            preparedHandoffs[key.sessionToken]?.takeIf { it.key == key }
+                ?.also { preparedHandoffs.remove(key.sessionToken) }
+        } ?: return
+        publishHandoffCompletion(prepared, result)
+    }
+
+    private fun publishHandoffCompletion(prepared: PreparedAssistantHandoff, result: AssistantHandoffResult) {
+        prepared.expiryJob?.cancel()
+        mutableAssistantHandoffCompletions.tryEmit(prepared.key to result)
+        if (prepared.detached) prepared.workspace.release(prepared.key.sessionToken)
+    }
+
+    /** 只有目标主工作台消费同一次有效请求时才写入草稿与划转附件。 */
+    internal suspend fun consumeAssistantHandoff(key: AssistantHandoffKey): AssistantHandoffResult = selection.withLock {
+        val (prepared, result) = synchronized(assistantHandoffLock) {
+            val stage = preparedHandoffs[key.sessionToken]?.takeIf { it.key == key }
+                ?: return@withLock handoffNotReady()
+            preparedHandoffs.remove(key.sessionToken)
+            stage to commitAssistantHandoff(stage)
         }
-        target.conversationId?.let { controller.value?.openThread(it) }
-        true
-    } ?: false
+        publishHandoffCompletion(prepared, result)
+        result
+    }
+
+    private fun commitAssistantHandoff(prepared: PreparedAssistantHandoff): AssistantHandoffResult {
+        val (receiver, receiverThread, receiverEditor) = prepared.receiver
+        val token = prepared.key.sessionToken
+        val conversation = prepared.target.conversationId
+        if (SystemClock.elapsedRealtime() >= prepared.deadline) return handoffTimedOut()
+        if (assistantAccess() != AssistantAccess(prepared.identity, true) || controller.value !== receiver ||
+            assistantWorkspace !== prepared.workspace || assistantControllers[token] !== prepared.sender ||
+            prepared.sender.state.value.activeThreadId != conversation ||
+            (conversation == null && receiver.state.value.activeThreadId != receiverThread)
+        ) return handoffNotReady()
+        if (!prepared.sender.isAssistantHandoffReady() ||
+            prepared.sender.assistantHandoffEditorSnapshot(conversation) != prepared.senderEditor ||
+            prepared.sender.assistantDraftForHandoff() != prepared.draft
+        ) return handoffConflict()
+        val current = receiver.assistantHandoffEditorSnapshot(receiverThread) ?: return handoffNotReady()
+        if (!receiver.isAssistantHandoffReady() || handoffConflicts(receiverEditor, current, prepared.draft)) return handoffConflict()
+        if (conversation != null && !receiver.openThreadFromAssistant(prepared.sender, conversation)) return handoffNotReady()
+        receiver.adoptAssistantDraft(prepared.draft.text, prepared.draft.attachments)
+        assistantWrappers[token]?.let { wrapper -> prepared.draft.attachments.forEach { wrapper.disown(it.id.value) } }
+        handoffReceivers.remove(token)
+        return AssistantHandoffResult.Accepted(prepared.target)
+    }
+
+    private fun handoffConflicts(
+        previous: WorkbenchController.AssistantHandoffEditorSnapshot,
+        current: WorkbenchController.AssistantHandoffEditorSnapshot,
+        draft: AssistantDraftSnapshot,
+    ): Boolean = (draft.text.isNotBlank() && (previous.revision != current.revision || previous.text != current.text)) ||
+        (draft.attachments.isNotEmpty() && previous.attachmentIds != current.attachmentIds)
+
+    private fun handoffNotReady() = AssistantHandoffResult.Rejected(AssistantHandoffReasons.workbenchNotReady(context))
+    private fun handoffTimedOut() = AssistantHandoffResult.Rejected(context.getString(UiR.string.assistant_handoff_timeout))
+    private fun handoffAttachmentsNotReady() = AssistantHandoffResult.Rejected(AssistantHandoffReasons.attachmentsNotReady(context))
+    private fun handoffConflict() = AssistantHandoffResult.Rejected(context.getString(UiR.string.assistant_handoff_rejected))
 
     internal fun isBubbleTargetCurrent(target: ReplyNotificationTarget): Boolean =
         target.profileId == connectedProfileId &&

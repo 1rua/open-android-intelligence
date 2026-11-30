@@ -13,6 +13,8 @@ import android.os.Messenger
 import android.os.ParcelFileDescriptor
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_ALLOWED_KEYS
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSION
+import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
+import com.openandroidintelligence.conversation.assistant.AssistantHandoffState
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
 import org.junit.After
@@ -77,16 +79,16 @@ class AssistantBridgeClientTest {
         return target
     }
 
-    private fun frame(version: Int, state: String): Message = Message.obtain().apply {
+    private fun frame(version: Int, state: String, bridgeToken: String = "test-session"): Message = Message.obtain().apply {
         data = Bundle().apply {
             putInt("version", version)
-            putString("token", "test-session")
+            putString("token", bridgeToken)
             putString("state", state)
         }
     }
 
-    private fun publish(version: Int, state: String) {
-        reply?.send(frame(version, state))
+    private fun publish(version: Int, state: String, bridgeToken: String = "test-session") {
+        reply?.send(frame(version, state, bridgeToken))
         shadowOf(Looper.getMainLooper()).idle()
     }
 
@@ -318,11 +320,19 @@ class AssistantBridgeClientTest {
         publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"sessionId":null,"connected":false}""")
         assertEquals("", target.state.value.draft)
 
-        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":3,"sessionId":"session-b","connected":true,"draft":"新会话的草稿","sendReceipt":{"requestId":"request-a","clientMessageId":"m"}}""")
+        publish(
+            ASSISTANT_BRIDGE_VERSION,
+            """{"version":2,"revision":3,"sessionId":"session-b","connected":true,"draft":"新会话的草稿","sendReceipt":{"requestId":"request-a","clientMessageId":"m"}}""",
+            bridgeToken = "bridge-token-b",
+        )
         assertEquals("新会话的草稿", target.state.value.draft)
         assertEquals(null, target.state.value.acceptedSendRequestId)
         assertEquals(listOf("旧会话的原稿"), draftEdits())
         assertTrue(target.send("新会话的草稿", "request-b"))
+        shadowOf(Looper.getMainLooper()).idle()
+        val send = sent.last { it.getString("command") == "send" }
+        assertEquals("bridge-token-b", send.getString("token"))
+        assertEquals("新会话的草稿", send.getString("text"))
     }
 
     @Test fun sameSessionCanRecoverAnAlreadyEchoedDraft() {
@@ -369,26 +379,30 @@ class AssistantBridgeClientTest {
 
     @Test fun editingAfterMainAppFailsToOpenRequiresAnotherHandoffReceipt() {
         val target = connect()
-        val attempted = mutableListOf<Pair<String?, String>>()
-        fun open(conversationId: String?, sessionId: String): Boolean {
-            attempted += conversationId to sessionId
-            return attempted.size != 1
-        }
+        val attempted = mutableListOf<Pair<String?, AssistantHandoffKey>>()
+        var committed = 0
         val coordinator = AssistantHandoffCoordinator(
             client = target,
             onFinished = {},
-            onAccepted = { result, sessionId -> open(result.conversationId, sessionId) },
+            onPrepared = { result, key ->
+                attempted += result.conversationId to key
+                attempted.size != 1
+            },
+            onCommitted = { committed++ },
         )
-        fun publishAccepted(revision: Int, requestId: String, thread: String) {
-            publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":$revision,"sessionId":"session-a","connected":true,"handoff":{"handoffId":"$requestId","state":"ACCEPTED","conversationId":"$thread"}}""")
+        fun publishHandoff(revision: Int, requestId: String, thread: String, phase: AssistantHandoffState) {
+            publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":$revision,"sessionId":"session-a","connected":true,"handoff":{"handoffId":"$requestId","state":"${phase.name}","conversationId":"$thread"}}""")
         }
 
         try {
             coordinator.request()
             shadowOf(Looper.getMainLooper()).idle()
             val firstId = sent.single { it.getString("command") == "handoff" }.getString("handoffId").orEmpty()
-            publishAccepted(2, firstId, "thread-before")
-            assertEquals(listOf("thread-before" to "session-a"), attempted)
+            publishHandoff(2, firstId, "thread-before", AssistantHandoffState.PREPARED)
+            val first = "thread-before" to AssistantHandoffKey("session-a", firstId)
+            assertEquals(listOf(first), attempted)
+            assertEquals(firstId, sent.single { it.getString("command") == "handoff.cancel" }.getString("handoffId"))
+            assertEquals(0, committed)
 
             val afterFirstAttempt = sent.size
             target.updateDraft("打开失败后继续编辑")
@@ -400,10 +414,14 @@ class AssistantBridgeClientTest {
             val secondId = commands.last().getString("handoffId").orEmpty()
             assertTrue(secondId.isNotBlank() && firstId != secondId)
 
-            publishAccepted(3, firstId, "thread-before")
-            assertEquals(listOf("thread-before" to "session-a"), attempted)
-            publishAccepted(4, secondId, "thread-after")
-            assertEquals(listOf("thread-before" to "session-a", "thread-after" to "session-a"), attempted)
+            publishHandoff(3, firstId, "thread-before", AssistantHandoffState.PREPARED)
+            assertEquals(listOf(first), attempted)
+            publishHandoff(4, secondId, "thread-after", AssistantHandoffState.PREPARED)
+            assertEquals(listOf(first, "thread-after" to AssistantHandoffKey("session-a", secondId)), attempted)
+            publishHandoff(5, firstId, "thread-before", AssistantHandoffState.ACCEPTED)
+            assertEquals(0, committed)
+            publishHandoff(6, secondId, "thread-after", AssistantHandoffState.ACCEPTED)
+            assertEquals(1, committed)
         } finally {
             coordinator.reset()
         }

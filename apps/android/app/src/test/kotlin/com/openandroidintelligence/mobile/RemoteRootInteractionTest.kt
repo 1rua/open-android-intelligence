@@ -14,6 +14,7 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.lifecycle.SavedStateHandle
 import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.state.WorkbenchController
@@ -27,6 +28,8 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountConnectionState
 import com.openandroidintelligence.gateway.remote.runtime.RemoteHostConnectionState
 import com.openandroidintelligence.kernel.*
+import com.openandroidintelligence.mobile.assistant.AssistantHandoffResult
+import com.openandroidintelligence.mobile.assistant.AssistantHandoffTarget
 import com.openandroidintelligence.mobile.plugins.thirdPartyOnlyHost
 import com.openandroidintelligence.ui.resources.R as UiR
 import kotlinx.coroutines.*
@@ -102,18 +105,24 @@ class RemoteRootInteractionTest {
 
     @Test fun replyAndAssistantOnlyCloseTheActualDrawerAfterTheConsumerAccepts() {
         val reply = mutableStateOf<ReplyNotificationTarget?>(null)
-        val handoff = mutableStateOf<String?>(null)
+        val handoff = mutableStateOf<AssistantHandoffKey?>(null)
         var open by mutableStateOf(true)
         var accepted = false
         var opened = 0
         var replyCalls = 0
         var handoffCalls = 0
+        val rejections = mutableListOf<String>()
         compose.setContent {
             OpenAndroidIntelligenceTheme(reduceMotion = true) {
-                RemotePendingConversationNavigation(null, null, reply, handoff,
+                RemotePendingConversationNavigation(null, reply, handoff,
                     openReply = { replyCalls++; accepted },
-                    consumeHandoff = { handoffCalls++; accepted },
-                    onOpened = { opened++; open = false })
+                    consumeHandoff = {
+                        handoffCalls++
+                        if (accepted) AssistantHandoffResult.Accepted(AssistantHandoffTarget("profile", "account", null, null))
+                        else AssistantHandoffResult.Rejected("交接拒绝")
+                    },
+                    onOpened = { opened++; open = false },
+                    onHandoffRejected = rejections::add)
                 PlatformSettingsDrawer(open, { open = false },
                     settingsContent = { _, _ -> Text("设置面板") }) { Text("会话内容") }
             }
@@ -124,10 +133,10 @@ class RemoteRootInteractionTest {
         compose.onNodeWithText("设置面板").assertIsDisplayed()
         compose.runOnIdle { accepted = true; reply.value = ReplyNotificationTarget("profile", "account", "accepted") }
         compose.onNodeWithTag("phone-fullscreen-settings-container").assertDoesNotExist()
-        compose.runOnIdle { assertNull(reply.value); assertEquals(1, opened); open = true; accepted = false; handoff.value = "failed" }
+        compose.runOnIdle { assertNull(reply.value); assertEquals(1, opened); open = true; accepted = false; handoff.value = AssistantHandoffKey("session", "failed") }
         compose.onNodeWithText("设置面板").assertIsDisplayed()
-        compose.runOnIdle { assertEquals("failed", handoff.value); assertTrue(open); assertEquals(1, opened) }
-        compose.runOnIdle { accepted = true; handoff.value = "accepted" }
+        compose.runOnIdle { assertNull(handoff.value); assertEquals(listOf("交接拒绝"), rejections); assertTrue(open); assertEquals(1, opened) }
+        compose.runOnIdle { accepted = true; handoff.value = AssistantHandoffKey("session", "accepted") }
         compose.onNodeWithTag("phone-fullscreen-settings-container").assertDoesNotExist()
         compose.runOnIdle {
             assertNull(handoff.value)

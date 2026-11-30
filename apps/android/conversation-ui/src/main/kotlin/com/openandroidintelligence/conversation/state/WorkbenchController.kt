@@ -3194,7 +3194,6 @@ class WorkbenchController(
     fun adoptAssistantDraft(
         draftText: String,
         attachments: List<com.openandroidintelligence.conversation.model.AttachmentDraft>,
-        superseded: AssistantDraftSnapshot? = null,
     ): Int {
         if (closed) return attachments.size
         val verified = attachments.filter { it.state == AttachmentState.VERIFIED }
@@ -3204,29 +3203,38 @@ class WorkbenchController(
                 // 槽位按主 App 自己的上限收口：多出来的部分同样算「未迁移」，不能静默丢弃。
                 if (accepted.size >= MAX_COMPOSER_ATTACHMENTS) accepted else accepted + next
             }
-        val keptIds = kept.map { it.id.value }.toSet()
         val coordinator = attachmentCoordinator
-        val previousIds = superseded?.attachments.orEmpty().mapTo(mutableSetOf()) { it.id.value }
-        val withdrawn = _state.value.attachments.map { it.id.value }.filter { it in previousIds && it !in keptIds }
-        withdrawn.forEach(::removeAttachment)
         update { state ->
             state.copy(
-                // 重试时只撤回上次接管且主页面尚未修改的文字。
-                draft = when {
-                    draftText.isNotBlank() -> draftText
-                    superseded?.text?.isNotBlank() == true && state.draft == superseded.text -> ""
-                    else -> state.draft
-                },
+                draft = draftText.takeIf(String::isNotBlank) ?: state.draft,
                 // 助手侧没有附件 = 没有要交接的附件：保留主 App 现有附件列表。
                 attachments = if (kept.isEmpty()) state.attachments else kept,
             )
         }
         if (coordinator != null) kept.forEach { observeAttachment(coordinator, it.id.value) }
-        return skipped + (verified.size - keptIds.size)
+        return skipped + (verified.size - kept.size)
     }
 
-    /** 当前会话的草稿修订，离开会话再返回时从该会话的草稿恢复。 */
-    val composerEditRevision: Long get() = draftRevision
+    data class AssistantHandoffEditorSnapshot(val revision: Long, val text: String, val attachmentIds: List<String>)
+
+    /** 读取指定会话的接收版本，准备交接时无需切换当前工作台。 */
+    fun assistantHandoffEditorSnapshot(threadId: String?): AssistantHandoffEditorSnapshot? {
+        if (closed || retiring || threadId in deletedThreads) return null
+        if (threadId == activeThreadId) {
+            val state = _state.value
+            return AssistantHandoffEditorSnapshot(draftRevision, state.draft, state.attachments.map { it.id.value })
+        }
+        val saved = composerDrafts[threadId]
+        val checkpoint = deferredThreadCheckpoint?.takeIf { it.threadId == threadId }
+        return AssistantHandoffEditorSnapshot(
+            saved?.revision ?: checkpoint?.draftRevision ?: 0L,
+            saved?.text ?: checkpoint?.draft.orEmpty(),
+            (saved?.attachments ?: checkpoint?.attachments.orEmpty()).map { it.id.value },
+        )
+    }
+
+    fun isAssistantHandoffReady(): Boolean =
+        !closed && !retiring && pendingAttachmentImports.value == 0 && attachmentPreparations == 0
 
     /**
      * 交给主 App 的草稿快照：文字 + 尚未发送的附件。

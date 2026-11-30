@@ -4,6 +4,8 @@ import android.os.Bundle
 import android.view.WindowManager
 import android.service.voice.VoiceInteractionSession
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSION
+import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
+import com.openandroidintelligence.conversation.assistant.AssistantHandoffState
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -99,8 +101,8 @@ class AssistantSessionServiceLifecycleTest {
         val handoffJson = when (frame) {
             is AssistantHandoffRejectedFrame ->
                 """{"handoffId":"$handoffId","state":"REJECTED","reason":"${frame.reason}"}"""
-            is AssistantHandoffAcceptedFrame -> buildString {
-                append("""{"handoffId":"$handoffId","state":"ACCEPTED",""")
+            is AssistantHandoffTargetFrame -> buildString {
+                append("""{"handoffId":"$handoffId","state":"${frame.phase.name}",""")
                 append(""""conversationId":"${frame.conversationId}",""")
                 append(""""profileId":"${frame.profileId}",""")
                 append(""""accountId":"${frame.accountId}"""")
@@ -165,6 +167,17 @@ class AssistantSessionServiceLifecycleTest {
         // 再发 `session.new`。给出这条约束，避免以后重复发命令造成会话被重建两次。
         assertEquals(1, commands().count { it == "connect" })
         assertTrue("connect already opens a new session", "session.new" !in commands())
+    }
+
+    @Test fun aNewSystemShowResetsAnExpandedConversation() {
+        val session = session()
+        session.onShow(Bundle(), 0)
+        session.uiStateOrNull()?.dispatch(AssistantUiEvent.SendRequested(accepted = true))
+        assertEquals(AssistantSurfaceState.EXPANDED_CONVERSATION, session.uiStateOrNull()?.visible()?.surface)
+
+        session.onShow(Bundle(), 0)
+        assertEquals(AssistantSurfaceState.COMPACT_INPUT, session.uiStateOrNull()?.visible()?.surface)
+        assertEquals(AssistantOverlay.NONE, session.uiStateOrNull()?.visible()?.overlay)
     }
 
     // ---- 唤起即画圈（定格截图） ----
@@ -547,7 +560,7 @@ class AssistantSessionServiceLifecycleTest {
         assertTrue("没有回执前不得关闭浮层", commands().none { it == "disconnect" })
     }
 
-    @Test fun expiredHandoffDoesNotOpenOnLateAcceptance() {
+    @Test fun expiredHandoffDoesNotOpenOnLatePreparation() {
         val session = session()
         session.onShow(Bundle(), 0)
         attachFakeBridge()
@@ -558,7 +571,7 @@ class AssistantSessionServiceLifecycleTest {
         val requestId = command.getString("handoffId").orEmpty()
 
         shadowOf(android.os.Looper.getMainLooper()).idleFor(6, java.util.concurrent.TimeUnit.SECONDS)
-        handoffReply?.send(handoffStateMessage(2, AssistantHandoffAcceptedFrame(
+        handoffReply?.send(handoffStateMessage(2, AssistantHandoffTargetFrame(
             conversationId = "thread-9",
             profileId = "profile-1",
             accountId = "account-1",
@@ -584,9 +597,9 @@ class AssistantSessionServiceLifecycleTest {
         assertTrue("失败时不得断开连接", afterHandoff.none { it == "disconnect" })
     }
 
-    @Test fun anAcceptedHandoffOpensTheMainAppWithTheConversationIdentity() {
+    @Test fun aPreparedHandoffOpensTheMainAppWithTheExactHandoffIdentity() {
         val session = session(
-            handoffFrame = AssistantHandoffAcceptedFrame(
+            handoffFrame = AssistantHandoffTargetFrame(
                 conversationId = "thread-9",
                 profileId = "profile-1",
                 accountId = "account-1",
@@ -607,23 +620,19 @@ class AssistantSessionServiceLifecycleTest {
         assertEquals(listOf("profile-1", "account-1", "thread-9", "agent-1"), started.data?.pathSegments)
         assertEquals(
             "test-session",
-            started.getStringExtra("com.openandroidintelligence.assistant.SESSION_TOKEN"),
+            started.getStringExtra(AssistantHandoffKey.EXTRA_SESSION_TOKEN),
         )
+        val requestId = sent.single { it.getString("command") == "handoff" }.getString("handoffId")
+        assertEquals(requestId, started.getStringExtra(AssistantHandoffKey.EXTRA_HANDOFF_ID))
+        assertTrue(commands().none { it == "disconnect" })
     }
 
-    /**
-     * 上一轮被拒、这一轮被接受：必须打开主 App。
-     *
-     * 真实主进程会把结果留在状态帧里，`StateFlow` 订阅时立即重放当前值。新一轮请求
-     * 若把重放的旧 REJECTED 当成自己的结果，就会把本轮判成失败；随后真正的 ACCEPTED
-     * 又被「已结束」挡掉——主进程已经接管草稿，浮层却停在失败状态，也没有打开 App。
-     * 回执必须按请求代次归属。
-     */
+    /** 上一轮被拒后，第二轮按新的请求标识等待准备回执。 */
     @Test fun aSecondHandoffIsNotJudgedByThePreviousRejection() {
         val session = session(
             handoffFrames = listOf(
                 AssistantHandoffRejectedFrame("附件仍在上传，交接未完成"),
-                AssistantHandoffAcceptedFrame(
+                AssistantHandoffTargetFrame(
                     conversationId = "thread-9",
                     profileId = "profile-1",
                     accountId = "account-1",
@@ -643,12 +652,12 @@ class AssistantSessionServiceLifecycleTest {
             session.clientOrNull()?.state?.value?.advisory,
         )
 
-        // 第二次：状态里仍残留上一轮的 REJECTED，但本轮回执是 ACCEPTED。
+        // 第二次请求按自己的标识读取准备回执。
         invokeRequestHandoff(session)
         shadowOf(android.os.Looper.getMainLooper()).idle()
 
         val started = startedMainIntent(session)
-        requireNotNull(started) { "本轮 ACCEPTED 必须打开主 App，不能被上一轮的拒绝挡住" }
+        requireNotNull(started) { "本轮准备完成后必须打开主 App" }
         assertEquals("com.openandroidintelligence.mobile.MainActivity", started.component?.className)
     }
 
@@ -842,11 +851,12 @@ class AssistantSessionServiceLifecycleTest {
 
     private sealed interface HandoffFrame
     private data class AssistantHandoffRejectedFrame(val reason: String) : HandoffFrame
-    private data class AssistantHandoffAcceptedFrame(
+    private data class AssistantHandoffTargetFrame(
         val conversationId: String,
         val profileId: String,
         val accountId: String,
         val agentId: String?,
+        val phase: AssistantHandoffState = AssistantHandoffState.PREPARED,
     ) : HandoffFrame
 
     @Test fun reInvokingWhileVisibleDropsThePreviousScreenshot() {

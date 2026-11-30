@@ -2,12 +2,15 @@ package com.openandroidintelligence.mobile
 
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
+import com.openandroidintelligence.conversation.model.AttachmentState
 import com.openandroidintelligence.conversation.model.LocalSubmissionState
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.data.remote.RemoteModelSelection
 import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.conversation.state.Loadable
+import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
 import com.openandroidintelligence.gateway.remote.auth.RemoteLoginResult
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
@@ -17,9 +20,11 @@ import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.gateway.remote.runtime.*
 import com.openandroidintelligence.gateway.schema.*
 import com.openandroidintelligence.kernel.*
+import com.openandroidintelligence.mobile.assistant.AssistantAttachmentDraftCoordinator
 import com.openandroidintelligence.mobile.assistant.AssistantHandoffResult
 import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
 import com.openandroidintelligence.mobile.plugins.thirdPartyOnlyHost
+import java.io.ByteArrayInputStream
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -31,6 +36,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
 
 /** 经过实际 RemoteRuntime、Workbench 与加密镜像的回归；网络只替换认证后的 RPC 边界。 */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -292,11 +298,12 @@ class RemoteRuntimeTest {
         main.editDraft("主页面草稿")
         val assistant = requireNotNull(runtime.createAssistantSessionController("handoff-deadline"))
         assistant.editDraft("助手草稿")
+        val key = AssistantHandoffKey("handoff-deadline", "attempt")
         val expired = android.os.SystemClock.elapsedRealtime() - 1L
 
-        assertTrue(runtime.prepareAssistantHandoff("handoff-deadline", expired) is AssistantHandoffResult.Rejected)
-        assertTrue(runtime.prepareAssistantHandoff("handoff-deadline", isRequestCurrent = { false }) is AssistantHandoffResult.Rejected)
-        assertTrue(!runtime.consumeAssistantHandoff("handoff-deadline"))
+        assertTrue(runtime.prepareAssistantHandoff(key, expired) is AssistantHandoffResult.Rejected)
+        assertTrue(runtime.prepareAssistantHandoff(key, isRequestCurrent = { false }) is AssistantHandoffResult.Rejected)
+        assertTrue(runtime.consumeAssistantHandoff(key) is AssistantHandoffResult.Rejected)
         assertEquals("主页面草稿", main.state.value.draft)
         assertEquals("助手草稿", assistant.state.value.draft)
     }
@@ -339,77 +346,125 @@ class RemoteRuntimeTest {
         assertEquals("two", runtime.state.value.selected!!.workspaceId)
     }
 
-    @Test fun `助手草稿独立且交接后主窗口接收原草稿`() = runBlocking {
-        ready("one")
-        val main = runtime.controller.value!!
-        main.editDraft("主窗口已有草稿")
-        val assistant = runtime.createAssistantSessionController("assistant-token")!!
-        assistant.editDraft("助手草稿")
-        assertEquals("主窗口已有草稿", main.state.value.draft)
-        assertTrue(runtime.prepareAssistantHandoff("assistant-token") is AssistantHandoffResult.Accepted)
-        assertEquals("助手草稿", main.state.value.draft)
-        assertTrue(runtime.consumeAssistantHandoff("assistant-token"))
-        runtime.releaseAssistantSession("assistant-token")
-        assertEquals("助手草稿", main.state.value.draft)
+    private suspend fun stageHandoffAttachment(controller: WorkbenchController, filename: String): String {
+        controller.addAttachment(LocalAttachmentSelection(filename, "text/plain", AttachmentContentSource {
+            ByteArrayInputStream(filename.encodeToByteArray())
+        }))
+        eventually { controller.state.value.attachments.singleOrNull()?.state == AttachmentState.VERIFIED }
+        return controller.state.value.attachments.single().id.value
     }
 
-    @Test fun retryHandoffAdoptsNewDraftAndReplaysUnchangedReceipt() = runBlocking {
+    @Test fun `准备打开失败与超时保留双方草稿和附件 只有同一次接管才转移`() = runBlocking {
+        ready("one")
+        val token = "assistant-token"
+        val main = requireNotNull(runtime.controller.value)
+        val assistant = requireNotNull(runtime.createAssistantSessionController(token))
+        main.editDraft("主窗口草稿")
+        assistant.editDraft("助手草稿")
+        val mainAttachment = stageHandoffAttachment(main, "main.txt")
+        val assistantAttachment = stageHandoffAttachment(assistant, "assistant.txt")
+        val owners = ReflectionHelpers.getField<Map<String, AssistantAttachmentDraftCoordinator>>(runtime, "assistantWrappers")
+        val assistantOwner = owners.getValue(token)
+        fun assertOriginalEditors() {
+            assertEquals("主窗口草稿", main.state.value.draft)
+            assertEquals(listOf(mainAttachment), main.state.value.attachments.map { it.id.value })
+            assertEquals("助手草稿", assistant.state.value.draft)
+            assertEquals(listOf(assistantAttachment), assistant.state.value.attachments.map { it.id.value })
+            assertEquals(listOf(assistantAttachment), assistantOwner.restoredDrafts().map { it.id.value })
+        }
+
+        val failed = AssistantHandoffKey(token, "failed-launch")
+        assertTrue(runtime.prepareAssistantHandoff(failed) is AssistantHandoffResult.Prepared)
+        assertOriginalEditors()
+        runtime.cancelAssistantHandoff(failed)
+        assertTrue(runtime.consumeAssistantHandoff(failed) is AssistantHandoffResult.Rejected)
+        assertOriginalEditors()
+
+        val timedOut = AssistantHandoffKey(token, "late-launch")
+        val deadline = android.os.SystemClock.elapsedRealtime() + 1_000L
+        assertTrue(runtime.prepareAssistantHandoff(timedOut, deadline) is AssistantHandoffResult.Prepared)
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(1))
+        assertTrue(runtime.consumeAssistantHandoff(timedOut) is AssistantHandoffResult.Rejected)
+        assertOriginalEditors()
+
+        val opened = AssistantHandoffKey(token, "actually-opened")
+        assertTrue(runtime.prepareAssistantHandoff(opened) is AssistantHandoffResult.Prepared)
+        assertTrue(runtime.consumeAssistantHandoff(failed) is AssistantHandoffResult.Rejected)
+        // 系统启动新页面时允许先断开浮窗，再由主工作台接管同一个请求。
+        runtime.releaseAssistantSession(token)
+        assertTrue(runtime.consumeAssistantHandoff(opened) is AssistantHandoffResult.Accepted)
+        assertTrue(runtime.consumeAssistantHandoff(opened) is AssistantHandoffResult.Rejected)
+        assertEquals("助手草稿", main.state.value.draft)
+        assertEquals(assistantAttachment, main.state.value.attachments.single().id.value)
+        assertEquals(AttachmentState.VERIFIED, main.state.value.attachments.single().state)
+        assertTrue(assistantOwner.restoredDrafts().isEmpty())
+    }
+
+    @Test fun `交接失败后双方继续编辑 重试不能覆盖主窗口的新草稿`() = runBlocking {
         ready("one")
         val token = "retry-handoff"
         val main = requireNotNull(runtime.controller.value)
         val assistant = requireNotNull(runtime.createAssistantSessionController(token))
+        main.editDraft("主窗口草稿")
         assistant.editDraft("第一次交接的草稿")
-        assertTrue(runtime.prepareAssistantHandoff(token) is AssistantHandoffResult.Accepted)
-        assertEquals("第一次交接的草稿", main.state.value.draft)
+        val first = AssistantHandoffKey(token, "first")
+        assertTrue(runtime.prepareAssistantHandoff(first) is AssistantHandoffResult.Prepared)
+        runtime.cancelAssistantHandoff(first)
 
-        // 第一次打开失败，回执尚未被主页面消费；本次上滑必须接管继续编辑的内容。
+        main.editDraft("主窗口独立编辑")
         assistant.editDraft("打开失败后继续编辑的草稿")
-        assertTrue(runtime.prepareAssistantHandoff(token) is AssistantHandoffResult.Accepted)
-        assertEquals("打开失败后继续编辑的草稿", main.state.value.draft)
-        main.editDraft("接管后主页面的新编辑")
-        assertTrue(runtime.prepareAssistantHandoff(token) is AssistantHandoffResult.Accepted)
-        assertEquals("接管后主页面的新编辑", main.state.value.draft)
-        assertTrue(runtime.consumeAssistantHandoff(token))
+        val retry = AssistantHandoffKey(token, "retry")
+        assertTrue(runtime.prepareAssistantHandoff(retry) is AssistantHandoffResult.Rejected)
+        assertTrue(runtime.consumeAssistantHandoff(retry) is AssistantHandoffResult.Rejected)
+        assertEquals("主窗口独立编辑", main.state.value.draft)
+        assertEquals("打开失败后继续编辑的草稿", assistant.state.value.draft)
     }
 
-    @Test fun retryHandoffWithdrawsClearedTextWithoutErasingIndependentMainEdits() = runBlocking {
+    @Test fun `准备完成后任一输入框继续编辑使原交接失效`() = runBlocking {
         ready("one")
-        val token = "cleared-handoff"
         val main = requireNotNull(runtime.controller.value)
+        val token = "stale-handoff"
         val assistant = requireNotNull(runtime.createAssistantSessionController(token))
-        assistant.editDraft("助手交接的文字")
-        assertTrue(runtime.prepareAssistantHandoff(token) is AssistantHandoffResult.Accepted)
-        assistant.editDraft("")
-        assertTrue(runtime.prepareAssistantHandoff(token) is AssistantHandoffResult.Accepted)
-        assertEquals("", main.state.value.draft)
+        main.editDraft("主窗口草稿")
+        assistant.editDraft("助手草稿")
+        val senderChanged = AssistantHandoffKey(token, "sender-changed")
+        assertTrue(runtime.prepareAssistantHandoff(senderChanged) is AssistantHandoffResult.Prepared)
+        assistant.editDraft("助手新草稿")
+        assertTrue(runtime.consumeAssistantHandoff(senderChanged) is AssistantHandoffResult.Rejected)
+        assertEquals("主窗口草稿", main.state.value.draft)
+        assertEquals("助手新草稿", assistant.state.value.draft)
 
-        assistant.editDraft("第二次交接的文字")
-        assertTrue(runtime.prepareAssistantHandoff(token) is AssistantHandoffResult.Accepted)
-        main.editDraft("主页面独立编辑")
-        assistant.editDraft("")
-        assertTrue(runtime.prepareAssistantHandoff(token) is AssistantHandoffResult.Accepted)
-        assertEquals("主页面独立编辑", main.state.value.draft)
+        val receiverChanged = AssistantHandoffKey(token, "receiver-changed")
+        assertTrue(runtime.prepareAssistantHandoff(receiverChanged) is AssistantHandoffResult.Prepared)
+        main.editDraft("主窗口新草稿")
+        assertTrue(runtime.consumeAssistantHandoff(receiverChanged) is AssistantHandoffResult.Rejected)
+        assertEquals("主窗口新草稿", main.state.value.draft)
+        assertEquals("助手新草稿", assistant.state.value.draft)
     }
 
-    @Test fun retryHandoffWithdrawsClearedTextAfterTheMainPageReturnsToTheSameThread() = runBlocking {
+    @Test fun `切回目标会话并清空助手草稿后 原主窗口草稿仍保留`() = runBlocking {
         ready("one")
         val token = "return-to-handoff"
         val main = requireNotNull(runtime.controller.value)
         val first = requireNotNull(main.state.value.activeThreadId)
+        main.editDraft("目标会话原来的草稿")
         val otherNative = "other-handoff-thread"
         connection.channels.single().additionalSessionId = otherNative
         val other = RemoteLocalIds.encode(otherNative)
         val assistant = requireNotNull(runtime.createAssistantSessionController(token))
         assistant.openThread(first)
         assistant.editDraft("上次交接的草稿")
-        assertTrue(runtime.prepareAssistantHandoff(token) is AssistantHandoffResult.Accepted)
+        val old = AssistantHandoffKey(token, "old")
+        assertTrue(runtime.prepareAssistantHandoff(old) is AssistantHandoffResult.Prepared)
+        runtime.cancelAssistantHandoff(old)
 
         main.openThread(other)
         main.openThread(first)
-        assertEquals("上次交接的草稿", main.state.value.draft)
         assistant.editDraft("")
-        assertTrue(runtime.prepareAssistantHandoff(token) is AssistantHandoffResult.Accepted)
-        assertEquals("", main.state.value.draft)
+        val retry = AssistantHandoffKey(token, "cleared")
+        assertTrue(runtime.prepareAssistantHandoff(retry) is AssistantHandoffResult.Prepared)
+        assertTrue(runtime.consumeAssistantHandoff(retry) is AssistantHandoffResult.Accepted)
+        assertEquals("目标会话原来的草稿", main.state.value.draft)
     }
 
     @Test fun `已发送的助手原稿交接到已打开会话并保留主窗口草稿`() = runBlocking {
@@ -442,8 +497,9 @@ class RemoteRuntimeTest {
             mirror.closeStore()
         }
 
-        assertTrue(runtime.prepareAssistantHandoff("assistant-sender") is AssistantHandoffResult.Accepted)
-        assertTrue(runtime.consumeAssistantHandoff("assistant-sender"))
+        val handoff = AssistantHandoffKey("assistant-sender", "sent-turn")
+        assertTrue(runtime.prepareAssistantHandoff(handoff) is AssistantHandoffResult.Prepared)
+        assertTrue(runtime.consumeAssistantHandoff(handoff) is AssistantHandoffResult.Accepted)
         runtime.releaseAssistantSession("assistant-sender")
         eventually {
             (main.state.value.timeline as? Loadable.Ready)?.value.orEmpty().any { it.isUser && it.text == original }

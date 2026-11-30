@@ -23,6 +23,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
+import com.openandroidintelligence.mobile.assistant.clearAssistantHandoff
 import com.openandroidintelligence.conversation.data.remote.RemoteModelSelection
 import com.openandroidintelligence.conversation.motion.AppSharedTransitionHost
 import com.openandroidintelligence.conversation.motion.AppTransitions
@@ -54,7 +56,7 @@ import kotlinx.coroutines.launch
 @OptIn(ExperimentalSharedTransitionApi::class, ExperimentalComposeUiApi::class)
 @Composable
 internal fun RemoteWorkbenchRoot(app: OpenAndroidIntelligenceApplication, sharedAttachments: SharedConversationAttachments,
-    pendingReply: MutableState<ReplyNotificationTarget?>, pendingHandoff: MutableState<String?>) {
+    pendingReply: MutableState<ReplyNotificationTarget?>, pendingHandoff: MutableState<AssistantHandoffKey?>) {
     val runtime = app.remoteRuntime
     val loginEntry = rememberRemoteLoginEntryBridge(runtime)
     val loginEntryState by loginEntry.state.collectAsState()
@@ -234,10 +236,13 @@ internal fun RemoteWorkbenchRoot(app: OpenAndroidIntelligenceApplication, shared
     LaunchedEffect(runtime) { runtime.restoreSessionIfAvailable() }
     ReceivePendingConversationShares(sharedAttachments, controller, picks.receive) { settings = false }
     RemotePendingConversationNavigation(
-        agentConn.account, controller, pendingReply, pendingHandoff,
+        agentConn.account, pendingReply, pendingHandoff,
         openReply = runtime::openReplyNotification,
-        consumeHandoff = runtime::consumeAssistantHandoff,
+        consumeHandoff = { key ->
+            runtime.consumeAssistantHandoff(key).also { activity.intent.clearAssistantHandoff(key) }
+        },
         onOpened = { settings = false; activity.intent.data = null },
+        onHandoffRejected = { reason -> uiScope.launch { snackbar.showSnackbar(reason) } },
     )
     OpenAndroidIntelligenceTheme(darkTheme = dark, dynamicColor = appearance.dynamicColor, palette = appearance.palette,
         reduceMotion = appearance.reduceMotion, streamingHapticFeedback = appearance.streamingHapticFeedback) {

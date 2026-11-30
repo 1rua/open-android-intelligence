@@ -222,12 +222,27 @@ data class AssistantAppearanceDto(
     val streamingHapticFeedback: Boolean = false,
 )
 
-/** 交接请求的三种状态，与 [AssistantHandoffDto.state] 的线上字面量一一对应。 */
+/** 主进程按同一个会话令牌和请求代次暂存、消费和回执。 */
+data class AssistantHandoffKey(val sessionToken: String, val handoffId: String) {
+    fun isValid(): Boolean = listOf(sessionToken, handoffId).all { value ->
+        value.isNotBlank() && value.length <= 128 && value.none { it == '/' || it.isWhitespace() }
+    }
+
+    companion object {
+        const val EXTRA_SESSION_TOKEN = "com.openandroidintelligence.assistant.SESSION_TOKEN"
+        const val EXTRA_HANDOFF_ID = "com.openandroidintelligence.assistant.HANDOFF_ID"
+    }
+}
+
+/** 交接状态，与 [AssistantHandoffDto.state] 的线上字面量一一对应。 */
 enum class AssistantHandoffState(val wireValue: String) {
     /** 主进程正在接管；客户端应继续等待回执。 */
     PENDING("PENDING"),
 
-    /** 主进程已经接管草稿与附件，可以打开主 App 并关闭浮层。 */
+    /** 草稿与附件仍由助手持有，主工作台可在期限内确认接管。 */
+    PREPARED("PREPARED"),
+
+    /** 主工作台已经确认接管，可以关闭浮层。 */
     ACCEPTED("ACCEPTED"),
 
     /** 主进程拒绝（未连接、账号/Agent 不一致等）；[AssistantHandoffDto.reason] 是原因原文。 */
@@ -258,7 +273,7 @@ data class AssistantHandoffDto(
     val state: String = AssistantHandoffState.PENDING.wireValue,
     /** 已本地化的原因；ACCEPTED/PENDING 时为空。 */
     val reason: String = "",
-    /** 主进程接管的会话身份；ACCEPTED 时才有值（尚未产生会话时为 null）。 */
+    /** 准备交接的远端会话，尚未产生会话时为 null。 */
     val conversationId: String? = null,
     /** 交接目标身份：助手据此构造打开主 App 的深链，不需要额外的命令字段。 */
     val profileId: String = "",
