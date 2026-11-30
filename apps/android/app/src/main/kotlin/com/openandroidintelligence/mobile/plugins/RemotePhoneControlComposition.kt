@@ -171,10 +171,8 @@ class RemotePhoneControlComposition(
             val requireContentUnavailableAccess = forDelivery(jobMetadataCheck)
             val storedJobResultChecks = mutableListOf<(RemoteCapabilityBinding) -> Unit>()
             val output = runInterruptible(Dispatchers.IO) {
-                val background = isBackground()
-                requireRunMode(background)
                 pluginHost.invokeRemote(entry, parameters, id, connection.binding,
-                    context.parameterDigest, background, beforeSystemEffect = context.consumeSmsSendEffect,
+                    context.parameterDigest, ::isBackground, beforeSystemEffect = context.consumeSmsSendEffect,
                     beforeInvocation = context.beforeDispatch.takeUnless { entry.id == "org.openandroidintelligence.sms.send" },
                     recordStoredJobResultCheck = { storedJobResultChecks += it })
             }

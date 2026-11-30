@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { installPhoneToolConnectionGuard } from '../src/phone-tool-connection.mjs';
+import { installPhoneToolConnectionGuard, runPhoneSessionTool, selectedPhoneToolConnection } from '../src/phone-tool-connection.mjs';
 
 const fixed = { hostId: 'phone-a', backend: 'harness', workspaceId: 'phone-capabilities' };
 const guardSignal = new AbortController().signal;
@@ -32,6 +32,7 @@ function setup() {
     // 与固定上游一致，先返回已有回执，预检无派发时拒绝，受理后保留原回执。
     async runSessionTool(operation, input, signal) {
       if (receipts.has(input.operationId)) return receipts.get(input.operationId);
+      if (operation === 'remote_get_operation') return { operationId: input.operationId, status: 'not_found' };
       const endpoint = operation === 'remote_create_session' ? 'session/create' : 'session/prompt';
       let receipt;
       try {
@@ -102,10 +103,17 @@ test('预检前掉线或预检后同一目标换代都不会退回临时连接�
     const release = installPhoneToolConnectionGuard(fixture.runtime);
     try {
       fixture.select('phone-a');
+      const operationId = `create-${moment}`;
+      const args = { ...fixed, operationId };
       fixture[moment](async () => fixture.select(moment === 'beforePreflight' ? undefined : 'phone-a'));
-      const result = await fixture.runtime.runSessionTool('remote_create_session', { ...fixed, operationId: `create-${moment}` }, guardSignal);
+      const result = await fixture.runtime.runSessionTool('remote_create_session', args, guardSignal);
       assert.equal(result.error.code, 'PHONE_TARGET_CONNECTION_CHANGED');
       assert.equal(result.dispatched, false);
+      assert.deepEqual(await fixture.runtime.runSessionTool('remote_get_operation', { operationId }, guardSignal), result);
+      fixture.select('phone-a');
+      fixture[moment](async () => {});
+      assert.deepEqual(await fixture.runtime.runSessionTool('remote_create_session', args, guardSignal), result);
+      await assert.rejects(fixture.runtime.runSessionTool('remote_create_session', { ...args, workspaceId: 'desktop' }, guardSignal), /OPERATION_ID_CONFLICT/u);
       assert.equal(fixture.temporary(), 0);
       assert.deepEqual(fixture.writes, []);
     } finally { release(); }
@@ -150,4 +158,62 @@ test('载体预检期间断开且上游确认未派发时返回明确的连接�
     assert.equal(result.dispatched, false);
     assert.deepEqual(fixture.writes, []);
   } finally { release(); }
+});
+
+
+test('桥入口核对后的同设备换线不得被原生守卫重新采样为可写连接', async (t) => {
+  const fixture = setup();
+  t.after(installPhoneToolConnectionGuard(fixture.runtime));
+  fixture.select('phone-a');
+  const original = selectedPhoneToolConnection(fixture.runtime);
+  fixture.select('phone-a');
+  assert.notEqual(selectedPhoneToolConnection(fixture.runtime), original);
+
+  const receipt = await runPhoneSessionTool(fixture.runtime, 'remote_send_message', {
+    ...fixed, sessionId: 'task-a', message: '读取手机', operationId: 'old-selection-000001',
+  }, guardSignal, { expectedConnection: original });
+  assert.equal(receipt.error.code, 'PHONE_TARGET_CONNECTION_CHANGED');
+  assert.equal(receipt.dispatched, false);
+  assert.equal(fixture.temporary(), 0);
+  assert.deepEqual(fixture.writes, []);
+});
+
+test('缺少固定上游写入适配入口时拒绝写入，但保留公开的诊断工具', async (t) => {
+  const calls = [];
+  const runtime = {
+    async runSessionTool(operation, input) {
+      calls.push(operation);
+      return operation === 'remote_get_operation' ? { operationId: input.operationId, status: 'not_found' } : { status: 'accepted' };
+    },
+  };
+  t.after(installPhoneToolConnectionGuard(runtime));
+  const operationId = 'guard-unavailable-0001';
+  const receipt = await runtime.runSessionTool('remote_create_session', { ...fixed, operationId }, guardSignal);
+  assert.equal(receipt.error.code, 'DSH_PHONE_CONNECTION_GUARD_UNAVAILABLE');
+  assert.equal(receipt.dispatched, false);
+  assert.deepEqual(await runtime.runSessionTool('remote_get_operation', { operationId }, guardSignal), receipt);
+  const capability = await runtime.runSessionTool('remote_send_message', {
+    ...fixed, sessionId: 'control-bus', message: '{"request_id":"capability-query-1","op":"phone.capabilities","args":{}}', operationId: 'capability-call-00001',
+  }, guardSignal);
+  assert.equal(capability.status, 'accepted');
+  assert.deepEqual(calls, ['remote_get_operation', 'remote_get_operation', 'remote_send_message']);
+});
+
+test('未派发裁决容量用完后仍可访问已有原生回执和已选连接', async (t) => {
+  const fixture = setup();
+  t.after(installPhoneToolConnectionGuard(fixture.runtime));
+  fixture.select('phone-a');
+  const warmArgs = { ...fixed, operationId: 'warm-before-limit-01' };
+  const accepted = await fixture.runtime.runSessionTool('remote_create_session', warmArgs, guardSignal);
+  fixture.select();
+  for (let i = 0; i < 512; i++) {
+    const args = { ...fixed, operationId: `cold-receipt-${String(i).padStart(4, '0')}` };
+    assert.equal((await fixture.runtime.runSessionTool('remote_create_session', args, guardSignal)).dispatched, false);
+  }
+  const overflow = { ...fixed, operationId: 'cold-receipt-overflow' };
+  await assert.rejects(fixture.runtime.runSessionTool('remote_create_session', overflow, guardSignal), /OPERATION_RECEIPT_LIMIT/u);
+  fixture.select('phone-a');
+  assert.deepEqual(await fixture.runtime.runSessionTool('remote_create_session', warmArgs, guardSignal), accepted);
+  assert.equal((await fixture.runtime.runSessionTool('remote_create_session', { ...fixed, operationId: 'warm-after-limit-001' }, guardSignal)).status, 'accepted');
+  assert.equal(fixture.writes.length, 2);
 });

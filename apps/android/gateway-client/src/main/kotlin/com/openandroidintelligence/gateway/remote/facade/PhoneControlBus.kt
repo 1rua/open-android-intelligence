@@ -22,6 +22,9 @@ private const val HISTORY_RECORD_BUDGET = 16_000
 /** 回执溢出产物保留前缀；普通执行器产物不得占用以免发生静默覆盖。 */
 private const val RESULT_ARTIFACT_PREFIX = "result-"
 
+private fun ControlOperation.isSmsSend(): Boolean = this is ControlOperation.PluginInvoke &&
+    pluginId == "org.openandroidintelligence.sms" && capabilityId == "org.openandroidintelligence.sms.send@1.0.0"
+
 /** 当前进程唯一手机执行总线。Session 门面与 MCP 最终进入同一账本和内核执行器。 */
 class PhoneControlBus(
     private val coroutineScope: CoroutineScope,
@@ -263,11 +266,7 @@ class PhoneControlBus(
                     requireOutput(access, deliveryEpoch)
                     work.requirePresentationCurrent()
                     if (task.frozen) fail("CONTROL_TASK_CANCELLED")
-                    val operation = request.operation as? ControlOperation.PluginInvoke
-                    if (operation?.pluginId != "org.openandroidintelligence.sms" ||
-                        operation.capabilityId != "org.openandroidintelligence.sms.send@1.0.0") {
-                        fail("SMS_EXECUTION_SCOPE_REQUIRED")
-                    }
+                    if (!request.operation.isSmsSend()) fail("SMS_EXECUTION_SCOPE_REQUIRED")
                     ledger.transaction { rows ->
                         val old = rows.getValue("${access.principal.storageKey}:${request.requestId}")
                         if (old.state.terminal) fail("CONTROL_REQUEST_CANCELLED")
@@ -348,12 +347,20 @@ class PhoneControlBus(
         if (runCatching { access.requirePresentationCurrent() }.isFailure) return@synchronized
         val old = find(access, task.scope.taskSessionId, request.requestId)
         if (old.state.terminal) return@synchronized
-        // 派发标记保留。只有本进程可信屏幕端口能证明首个系统调用尚未发生。
-        val notStarted = (failure as? ScreenEffectNotStartedException)?.takeIf { request.operation is ControlOperation.Screen }
-        val code = notStarted?.code ?: (failure as? ControlRequestException)?.code ?: "CONTROL_EXECUTION_FAILED"
+        // 派发标记保留，仅接受与操作匹配的本机未开始证明。
+        val notStartedCode = when (val operation = request.operation) {
+            is ControlOperation.Screen -> (failure as? ScreenEffectNotStartedException)?.code
+            is ControlOperation.PluginInvoke -> when {
+                failure is PluginBackgroundPermissionDeniedBeforeStart -> "BACKGROUND_PERMISSION_REQUIRED"
+                failure is SmsSendBackgroundPermissionDeniedBeforeSystemEffect && operation.isSmsSend() -> "BACKGROUND_PERMISSION_REQUIRED"
+                else -> null
+            }
+            else -> null
+        }
+        val code = notStartedCode ?: (failure as? ControlRequestException)?.code ?: "CONTROL_EXECUTION_FAILED"
         update(access, task.scope.taskSessionId, request.requestId) { saved ->
             val row = task.withScreenEffectConfirmation(saved)
-            val interrupted = notStarted == null && (row.executionFence || failure is CancellationException)
+            val interrupted = notStartedCode == null && (row.executionFence || failure is CancellationException)
             if (row.screenEffectConfirmed || interrupted) row.settleInterrupted(code)
             else row.copy(state = ControlRequestState.DENIED, execution = ControlExecutionStatus.NOT_STARTED, errorCode = code)
         }

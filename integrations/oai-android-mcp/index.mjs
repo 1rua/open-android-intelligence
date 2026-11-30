@@ -3,7 +3,7 @@ import { mkdir, writeFile, rename, chmod } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PhoneMcpBridge, registerPhoneMcpRoute } from './src/bridge.mjs';
-import { installPhoneToolConnectionGuard } from './src/phone-tool-connection.mjs';
+import { installPhoneToolConnectionGuard, invalidatePhoneToolAuthority } from './src/phone-tool-connection.mjs';
 
 export const name = 'oai-android-mcp';
 export const inject = ['dshRemoteClient', 'connection', 'webServer'];
@@ -260,13 +260,16 @@ export async function apply(ctx, config) {
   await ctx.effect(async () => {
     let registration;
     let releasePhoneToolGuard;
+    let guardedRuntime;
     const authority = createRuntimeAuthority(() => {
+      if (guardedRuntime) invalidatePhoneToolAuthority(guardedRuntime);
       if (registration) void registration.revoke().catch(() => {});
     });
     const bridge = new PhoneMcpBridge(() => ctx.get('dshRemoteClient'), authority);
     try {
       await bridge.bind();
-      releasePhoneToolGuard = installPhoneToolConnectionGuard(ctx.get('dshRemoteClient'));
+      guardedRuntime = ctx.get('dshRemoteClient');
+      releasePhoneToolGuard = installPhoneToolConnectionGuard(guardedRuntime);
       registration = registerPhoneMcpRoute({ webServer, connection, bridge });
       const directory = dirname(config.privateConfigPath);
       await mkdir(directory, { recursive: true, mode: 0o700 });

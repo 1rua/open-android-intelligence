@@ -236,6 +236,7 @@ class PluginKernel(
         input: ByteArray,
         session: SessionConstraints,
         beforeInvocation: (() -> Unit)? = null,
+        backgroundAtStart: (() -> Boolean)? = null,
     ): PluginResult {
         val correlationId = session.correlationId
         // A tripped cut-off denies everything before any other term is even
@@ -302,24 +303,30 @@ class PluginKernel(
                     // RemoteScreenRuntime still acquires the real exclusive lease
                     // and checks request/session/expiry and expected screen revision.
                 }
-                if (beforeInvocation != null) {
+                val runtimeSession = if (beforeInvocation != null || backgroundAtStart != null) {
                     try {
                         // 拿到名额后落盘。落盘期间可能撤回临时批准、切换提供者或取消请求。
                         requireCurrentInvocation(registration, semaphore, pairingId, grantRevision, capability)
                         if (Thread.currentThread().isInterrupted) throw InterruptedException()
-                        beforeInvocation()
+                        beforeInvocation?.invoke()
                         authorizeInvocation(identity, capability, input, session)
                         if (providerSelector.select(capability, pairingId) != selected) throw ProviderRejected("NOT_PROVIDER:$capability")
+                        // 由可信宿主重新判定前后台，进入运行时前按新状态核对内核权限。
+                        val currentSession = backgroundAtStart?.let { session.copy(background = it()) } ?: session
+                        if (currentSession.background && !session.background) {
+                            requireInvocationCapabilities(registration, pairingId, capability, currentSession)
+                        }
                         requireCurrentInvocation(registration, semaphore, pairingId, grantRevision, capability)
                         if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                        currentSession
                     } catch (failure: Exception) {
                         if (failure is InterruptedException || Thread.currentThread().isInterrupted) {
                             throw PluginInvocationInterruptedBeforeStart(correlationId)
                         }
                         throw failure
                     }
-                }
-                currentCall.set(KernelCallContext(identity, accountId, pairingId, session, registration.budget,grantRevision))
+                } else session
+                currentCall.set(KernelCallContext(identity, accountId, pairingId, runtimeSession, registration.budget, grantRevision))
                 try {
                     when (registration.runtimeType) {
                         RUNTIME_PROTECTED_WASM -> runProtected(registration, registration.identity, input)

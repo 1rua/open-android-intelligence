@@ -346,9 +346,11 @@ Bridge 专属 bearer 通过 `0700` 目录、`0600` 权限的用户私有配置�
 固定本机操作为 `status`、`list_endpoints`、`start`、`request_status`、`cancel`、
 `read_artifact`，分别用于版本/可用性、已授权目标、受理有类型请求、查询原回执、请求取消、
 读取本任务产物。`start` 在发送前返回或持久保存调用者可查询的 request_id 与任务关联；
-RPC 等待中断后仍能用同一标识查状态。`request_status` 通过当前 control-bus 的
-`session/prompt` 发送 `request.status`，原 task ID 核对原回执归属。`android_request_result` 遇到已退出目录的任务时，
-也经同一手机的控制总线回查。回查未完成时，查询自身的状态记录在 `query` 中，原请求状态留空。
+RPC 等待中断后仍能用同一标识查状态。已受理的建会话回执会保留任务关联，即使随后换线阻止了业务请求。
+固定上游连接校验明确拦截的请求以 `denied/not_started` 返回。桥在当前进程和授权代次内保留这份裁决，
+同一 ID 再调用或按同一手机及任务回查时返回原裁决。手机已经受理的请求由手机账本裁决，发送结果未知时仅查询。
+查询手机回执时，`request_status` 通过当前 control-bus 的 `session/prompt` 发送 `request.status`，原 task ID 核对原回执归属。
+`android_request_result` 遇到已退出目录的任务时，也经同一手机的控制总线回查。回查未完成时，查询自身的状态记录在 `query` 中，原请求状态留空。
 长回执在内存中按任务范围读取并核验。显式 `read_artifact` 只下载相同任务的产物。
 接口只接受本契约的手机操作，不提供任意 namespace/method 代理，也不定义
 `remote_agent_delegate` 或其他后台 Agent 委派操作。非手机操作按未知/不支持操作拒绝，

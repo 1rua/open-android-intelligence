@@ -39,7 +39,9 @@ function register(name, title, description, schema, operation, map = value => va
       const code = error instanceof Error ? error.message : 'UNKNOWN';
       const hint = ['PHONE_TARGET_NOT_CONNECTED', 'PHONE_TARGET_CONNECTION_MISMATCH', 'PHONE_TARGET_CONNECTION_CHANGED'].includes(code)
         ? '请先在 DSH 的 Remote 面板连接目标手机。本次请求未发送。'
-        : '请查询原 request_id，勿自动重发副作用。';
+        : code === 'DSH_PHONE_CONNECTION_GUARD_UNAVAILABLE'
+          ? '当前 DSH 版本缺少手机连接校验支持。请核对部署版本。'
+          : '请查询原 request_id，勿自动重发副作用。';
       return {
         isError: true,
         ...(typeof error?.taskSessionId === 'string' ? { structuredContent: { taskSessionId: error.taskSessionId, state: 'outcome_unknown' } } : {}),
