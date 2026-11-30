@@ -329,8 +329,11 @@ class RemoteSessionDeliveryIntegrationTest {
         assertEquals(NativeExecutionStatus.COMPLETED, toolSteps().getValue("completed-tool").status)
         assertEquals(NativeExecutionStatus.RUNNING, toolSteps().getValue("missing-tool").status)
         assertEquals(historyTransfers, connection.rpc.calls.count { it.startsWith("codex.app.transfer.commit:") })
-        connection.rpc.frame("turn/completed", obj("turn" to obj("id" to turn, "status" to "completed", "items" to emptyList<JsonValue>())))
+        connection.rpc.frame("turn/completed", obj("turn" to obj("id" to turn, "status" to "completed", "items" to listOf(obj(
+            "id" to "snapshot-tool", "type" to "commandExecution", "command" to "printf sample", "status" to "inProgress",
+        )))))
         withTimeout(5_000) { controller.state.first { toolSteps()["missing-tool"]?.status == NativeExecutionStatus.UNKNOWN } }
+        assertEquals(NativeExecutionStatus.UNKNOWN, toolSteps().getValue("snapshot-tool").status)
         assertEquals("真实结果", toolSteps().getValue("completed-tool").output)
     }
 

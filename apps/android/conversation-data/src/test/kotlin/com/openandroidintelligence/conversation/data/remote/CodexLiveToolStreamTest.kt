@@ -136,7 +136,7 @@ class CodexLiveToolStreamTest {
             obj("id" to "result-item", "type" to "functionCallOutput", "message" to obj("content" to listOf(obj(
                 "type" to "tool-result", "toolCallId" to "call", "content" to listOf(obj("type" to "text", "text" to "终帧结果")),
             )))),
-            obj("id" to "tool-item", "type" to "functionCall", "callId" to "call", "name" to "read_file"),
+            obj("id" to "tool-item", "type" to "functionCall", "callId" to "call", "name" to "read_file", "status" to "inProgress"),
             obj("id" to "unpaired", "type" to "functionCall", "callId" to "unpaired", "name" to "read_file"),
         ))))
         val recovered = events.execution().single()
@@ -164,10 +164,12 @@ class CodexLiveToolStreamTest {
         val first = listOf(obj("path" to "first.kt", "kind" to obj("type" to "update")))
         val preview = projection.accept(frame("item/fileChange/patchUpdated", "itemId" to "patch", "changes" to first)).execution().single()
         assertEquals(NativeExecutionStatus.RUNNING, preview.status)
-        assertEquals("update first.kt", preview.output)
+        assertTrue(preview.arguments.contains("first.kt"))
+        assertEquals(null, preview.output)
         val second = listOf(obj("path" to "second.kt", "kind" to obj("type" to "add")))
         val replaced = projection.accept(frame("item/fileChange/patchUpdated", "itemId" to "patch", "changes" to second)).execution().single()
-        assertEquals("add second.kt", replaced.output)
+        assertTrue(replaced.arguments.contains("second.kt"))
+        assertTrue(!replaced.arguments.contains("first.kt"))
         val completed = projection.accept(frame("item/completed", "item" to obj(
             "id" to "patch", "type" to "fileChange", "status" to "completed", "changes" to first + second,
         ))).execution().single()
@@ -198,13 +200,38 @@ class CodexLiveToolStreamTest {
         projection.accept(frame("item/started", "item" to obj("id" to "patch", "type" to "fileChange", "status" to "inProgress")))
         val changes = listOf(obj("path" to "sample.kt", "kind" to obj("type" to "update")))
         val preview = projection.accept(frame("item/fileChange/patchUpdated", "itemId" to "patch", "changes" to changes)).execution().single()
-        assertEquals("update sample.kt", preview.output)
+        assertTrue(preview.arguments.contains("sample.kt"))
         val completed = projection.accept(frame("item/completed", "item" to obj(
             "id" to "patch", "callId" to "call", "type" to "fileChange", "status" to "completed", "changes" to changes,
         ))).execution().single()
         assertEquals("patch", completed.stepId)
         assertEquals(NativeExecutionStatus.COMPLETED, completed.status)
         assertEquals("实际输出", completed.output)
+    }
+
+    @Test fun `空补丁快照清除预览且完成项不重复显示旧文件`() {
+        val projection = projection()
+        projection.accept(frame("item/started", "item" to obj("id" to "patch", "type" to "fileChange", "status" to "inProgress")))
+        val changes = listOf(obj("path" to "sample.kt", "kind" to "update"))
+        projection.accept(frame("item/fileChange/patchUpdated", "itemId" to "patch", "changes" to changes))
+        val cleared = projection.accept(frame("item/fileChange/patchUpdated", "itemId" to "patch", "changes" to emptyList<JsonValue>())).execution().single()
+        assertEquals("[]", cleared.arguments)
+        val completed = projection.accept(frame("item/completed", "item" to obj(
+            "id" to "patch", "type" to "fileChange", "status" to "completed", "changes" to emptyList<JsonValue>(),
+        ))).execution().single()
+        assertEquals("[]", completed.arguments)
+        assertEquals(null, completed.output)
+    }
+
+    @Test fun `终帧独立结果内的条目标识能回写既有步骤`() {
+        val projection = projection()
+        projection.accept(frame("item/started", "item" to command("first", "inProgress")))
+        val updated = projection.accept(frame("turn/completed", "turn" to obj("id" to TURN, "status" to "completed", "items" to listOf(
+            obj("id" to "result-item", "itemId" to "first", "type" to "functionCallOutput", "output" to "终帧输出"),
+        )))).execution().single()
+        assertEquals("first", updated.stepId)
+        assertEquals(NativeExecutionStatus.COMPLETED, updated.status)
+        assertEquals("终帧输出", updated.output)
     }
 
     private fun projection() = RemoteTimelineProjection(RemoteLocalIds.encode(THREAD), backend = "codex").also {
