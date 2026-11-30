@@ -3,6 +3,7 @@ package com.openandroidintelligence.conversation.workbench
 import androidx.compose.ui.text.LinkAnnotation
 import com.openandroidintelligence.conversation.ports.AgentMessageErrorCode
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
+import com.openandroidintelligence.ui.resources.R as UiR
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -11,13 +12,13 @@ class MessageTimelineTest {
 
     @Test
     fun messageStatusTextDoesNotTreatGatewayAcceptanceAsAgentCompletion() {
-        assertEquals("等待 Agent 接收", messageStatusLabel(AgentMessageStatus.QUEUED, null))
-        assertEquals("Agent 已接收", messageStatusLabel(AgentMessageStatus.DELIVERED, null))
-        assertEquals("Agent 处理完成", messageStatusLabel(AgentMessageStatus.COMPLETED, null))
-        assertEquals(
-            "Agent 处理失败：Agent 无法处理此媒体",
-            messageStatusLabel(AgentMessageStatus.FAILED, AgentMessageErrorCode.AGENT_MEDIA_REJECTED),
-        )
+        assertEquals(UiR.string.conv_timeline_status_queued, messageStatusResource(AgentMessageStatus.QUEUED, null))
+        assertEquals(UiR.string.conv_timeline_status_delivered, messageStatusResource(AgentMessageStatus.DELIVERED, null))
+        assertEquals(UiR.string.conv_timeline_status_completed, messageStatusResource(AgentMessageStatus.COMPLETED, null))
+        assertEquals(UiR.string.conv_timeline_err_agent_media_rejected,
+            messageStatusResource(AgentMessageStatus.FAILED, AgentMessageErrorCode.AGENT_MEDIA_REJECTED))
+        assertEquals(UiR.string.conv_failure_no_detail,
+            messageStatusResource(AgentMessageStatus.FAILED, AgentMessageErrorCode.AGENT_REQUEST_FAILED))
     }
 
     @Test

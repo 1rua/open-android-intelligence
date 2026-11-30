@@ -90,12 +90,25 @@ class RemoteRpcSessionTest {
     @Test fun 明确拒绝与发送后超时分别返回拒绝和未知() = runTest {
         val wire = Wire(); val channel = RemoteRpcSession(identity, emptySet(), wire, backgroundScope)
         val rejected = async { runCatching { channel.invoke("unsupported", obj(), "reject", 1000) }.exceptionOrNull() }
-        runCurrent(); wire.respond("rpc.error", obj("requestId" to "reject", "code" to "METHOD_NOT_FOUND", "message" to "secret")); runCurrent()
+        runCurrent()
+        wire.respond("rpc.error", obj("requestId" to "reject", "code" to "METHOD_NOT_FOUND", "message" to "合成错误原文",
+            "details" to obj("upstream" to obj("code" to 429, "message" to "合成错误详情"))))
+        runCurrent()
         val failure = rejected.await() as RemoteRpcException
-        assertEquals("METHOD_NOT_FOUND", failure.code); assertEquals(RemoteDeliveryOutcome.REJECTED, failure.deliveryOutcome); assertFalse(failure.toString().contains("secret"))
+        assertEquals("METHOD_NOT_FOUND", failure.code)
+        assertEquals(RemoteDeliveryOutcome.REJECTED, failure.deliveryOutcome)
+        assertEquals(RemoteRpcFailureOrigin.REMOTE, failure.origin)
+        assertEquals("METHOD_NOT_FOUND", failure.diagnostic?.wireCode)
+        assertEquals(Json.canonical(obj("code" to "METHOD_NOT_FOUND", "message" to "合成错误原文",
+            "details" to obj("upstream" to obj("code" to 429, "message" to "合成错误详情")))),
+            failure.diagnostic?.fields?.let(Json::canonical))
+        assertFalse(failure.toString().contains("合成错误"))
         val timeout = async { runCatching { channel.invoke("session/prompt", obj(), "timeout", 1000) }.exceptionOrNull() }
         runCurrent(); advanceTimeBy(1001); runCurrent()
-        assertEquals(RemoteDeliveryOutcome.UNKNOWN, (timeout.await() as RemoteRpcException).deliveryOutcome)
+        val localTimeout = timeout.await() as RemoteRpcException
+        assertEquals(RemoteDeliveryOutcome.UNKNOWN, localTimeout.deliveryOutcome)
+        assertEquals(RemoteRpcFailureOrigin.LOCAL_TRANSPORT, localTimeout.origin)
+        assertNull(localTimeout.diagnostic)
         assertEquals(2, wire.writes.size); channel.close()
     }
     @Test fun 关闭结束旧事件且迟到帧不能投给新连接() = runTest {

@@ -1,5 +1,7 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
+import com.openandroidintelligence.conversation.model.ConversationFailure
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.remote.AgentEndpoint
@@ -62,7 +64,11 @@ data class RemoteModelSelection(val key: ModelKey, val effortId: String? = null)
 data class RemoteModelCatalog(val models: List<SessionModelOption>,
     val efforts: Map<ModelKey, List<ReasoningEffortOption>>, val selected: RemoteModelSelection? = null)
 
-class RemoteSessionException(val code: String) : IllegalStateException(code)
+class RemoteSessionException(
+    val code: String,
+    val failure: ConversationFailure? = null,
+    val deliveryOutcome: RemoteDeliveryOutcome? = null,
+) : IllegalStateException(code)
 
 internal fun obj(vararg pairs: Pair<String, Any?>): JsonValue.JObject = Json.of(linkedMapOf(*pairs)) as JsonValue.JObject
 internal fun JsonValue.objectValue(): JsonValue.JObject = this as? JsonValue.JObject
@@ -90,7 +96,10 @@ internal fun secondsMillis(value: JsonValue, key: String): Long = value.number(k
 internal fun JsonValue.unwrapResult(): JsonValue {
     return when (flag("ok")) {
         true -> at("value") ?: JsonValue.JNull
-        false -> throw RemoteSessionException(at("error")?.text("code") ?: "REMOTE_REQUEST_REJECTED")
+        false -> {
+            val errorCode = at("error")?.text("code") ?: "REMOTE_REQUEST_REJECTED"
+            throw RemoteSessionException(errorCode, remoteConversationFailure(this), RemoteDeliveryOutcome.REJECTED)
+        }
         null -> this
     }
 }

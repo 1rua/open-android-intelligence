@@ -231,7 +231,8 @@ class WorkbenchGenerationLifecycleTest {
                 else repository.cancelResult.complete(CancelGenerationResult(outcome,"STOP_UNCONFIRMED"))
                 runCurrent()
                 assertEquals(GenerationState.FAILED,controller.state.value.generation)
-                assertEquals("AGENT_MESSAGE_FAILED:AGENT_UNAVAILABLE",controller.state.value.notice)
+                assertNull(controller.state.value.notice)
+                assertEquals(1, rows(controller).count { it.failureDiagnostic })
                 assertFalse(rows(controller).any { it.isStreaming })
                 assertTrue(rows(controller).any { it.text=="保留部分输出" })
                 assertEquals(ComposerState.EDITING,controller.state.value.composer)
@@ -322,7 +323,8 @@ class WorkbenchGenerationLifecycleTest {
                 eventId = "real_failure", revision = 3,
             )); runCurrent()
             assertEquals(GenerationState.FAILED, controller.state.value.generation)
-            assertTrue(controller.state.value.notice.orEmpty().startsWith("AGENT_MESSAGE_FAILED:"))
+            assertNull(controller.state.value.notice)
+            assertEquals(1, rows(controller).count { it.failureDiagnostic })
             assertTrue(rows(controller).any { it.isUser && it.messageStatus == AgentMessageStatus.FAILED })
             controller.editDraft("继续发送")
             assertTrue(controller.state.value.canSend)
@@ -654,6 +656,30 @@ class WorkbenchGenerationLifecycleTest {
             assertFalse(rows(controller).any { it.isStreaming })
             controller.close()
         }
+    }
+
+    @Test fun failedSnapshotSettlesPartialReplyAndRejectsLateProgress() = runTest {
+        val repository = Repository().apply { useSnapshot = true }
+        val controller = controller(repository)
+        runCurrent()
+        repository.publishSnapshot("gen_a", GenerationState.RUNNING)
+        runCurrent()
+        repository.events.emit(stream("partial", "gen_a", "已收到的正文"))
+        runCurrent()
+        repository.publishSnapshot("gen_a", GenerationState.FAILED)
+        runCurrent()
+        assertEquals(GenerationState.FAILED, controller.state.value.generation)
+        assertFalse(rows(controller).any { it.isStreaming })
+        assertTrue(rows(controller).any { it.text == "已收到的正文" })
+
+        repository.publishSnapshot("gen_a", GenerationState.RUNNING)
+        runCurrent()
+        repository.events.emit(stream("late_with_turn", "gen_a", "同轮迟到分片"))
+        repository.events.emit(stream("late_without_turn", null, "无轮次迟到分片"))
+        runCurrent()
+        assertEquals(GenerationState.FAILED, controller.state.value.generation)
+        assertFalse(rows(controller).any { it.isStreaming || it.key.startsWith("late_") })
+        controller.close()
     }
 
     @Test fun legacyTerminalBlocksLateUnidentifiedProgressButAllowsTheNextLocalTurn() = runTest {

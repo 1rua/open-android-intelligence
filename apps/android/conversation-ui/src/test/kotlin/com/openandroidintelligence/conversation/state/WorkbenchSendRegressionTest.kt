@@ -267,7 +267,9 @@ class WorkbenchSendRegressionTest {
         row = (controller.state.value.timeline as Loadable.Ready).value.single { it.isUser }
         assertEquals("旧revision不得覆盖Agent失败状态", AgentMessageStatus.FAILED, row.messageStatus)
         assertEquals(AgentMessageErrorCode.AGENT_MEDIA_REJECTED, row.messageStatusErrorCode)
-        assertTrue(controller.state.value.notice.orEmpty().contains("AGENT_MEDIA_REJECTED"))
+        assertNull(controller.state.value.notice)
+        assertEquals(AgentMessageErrorCode.AGENT_MEDIA_REJECTED,
+            (controller.state.value.timeline as Loadable.Ready).value.single { it.failureDiagnostic }.messageStatusErrorCode)
         controller.cancel()
     }
 

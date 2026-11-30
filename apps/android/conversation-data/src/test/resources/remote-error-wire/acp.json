@@ -1,0 +1,46 @@
+{
+  "v": 1,
+  "id": "fixture-response",
+  "type": "event",
+  "timestamp": 1,
+  "payload": {
+    "event": "agent.acp.frame",
+    "data": {
+      "streamId": "session:owned",
+      "frame": {
+        "method": "session/update",
+        "params": {
+          "sessionId": "owned",
+          "update": {
+            "sessionUpdate": "prompt_failed",
+            "code": "CURSOR_UPSTREAM_ERROR",
+            "error": {
+              "code": "RATE_LIMITED",
+              "message": "Provider HTTP 429: rate limit exceeded\nRetry after 30 seconds.",
+              "detail": "模型请求额度已用完",
+              "details": {
+                "retryAfter": 30,
+                "reasons": [
+                  "rate_limit",
+                  {
+                    "message": "Tool queue is full",
+                    "promptTokens": 1200
+                  }
+                ]
+              },
+              "data": {
+                "status": 429,
+                "retryable": true,
+                "provider": {
+                  "name": "sample"
+                }
+              },
+              "reason": "rate_limit",
+              "rawText": "Provider returned a quota error.\nAuthorization: <redacted>\nWhen opening <host-path>"
+            }
+          }
+        }
+      }
+    }
+  }
+}

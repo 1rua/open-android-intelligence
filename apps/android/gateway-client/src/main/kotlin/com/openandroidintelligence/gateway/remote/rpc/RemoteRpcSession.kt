@@ -44,7 +44,7 @@ class RemoteRpcSession(
     private var closeSubscription: AutoCloseable? = null
     override val events: Flow<RemoteRpcEvent> = flow {
         val channel = Channel<RemoteRpcEvent>(128)
-        synchronized(lock) { closedCode?.let { throw RemoteRpcException(it) }; subscribers += channel }
+        synchronized(lock) { closedCode?.let { throw channelFailure(it) }; subscribers += channel }
         try { for (event in channel) emit(event) } finally { synchronized(lock) { subscribers -= channel }; channel.cancel() }
     }
     init {
@@ -71,14 +71,14 @@ class RemoteRpcSession(
         val result = CompletableDeferred<JsonValue>()
         val call = Pending(result)
         synchronized(lock) {
-            closedCode?.let { throw RemoteRpcException(it, RemoteDeliveryOutcome.NOT_SENT) }
+            closedCode?.let { throw channelFailure(it, RemoteDeliveryOutcome.NOT_SENT) }
             if (pending.size >= 128) throw RemoteRpcException("RATE_LIMITED", RemoteDeliveryOutcome.NOT_SENT)
             if (pending.putIfAbsent(requestId, call) != null) throw RemoteRpcException("RPC_REQUEST_CONFLICT")
         }
         val sending = worker.launch {
             try {
                 synchronized(lock) {
-                    closedCode?.let { throw RemoteRpcException(it, RemoteDeliveryOutcome.NOT_SENT) }
+                    closedCode?.let { throw channelFailure(it, RemoteDeliveryOutcome.NOT_SENT) }
                     if (pending[requestId] !== call) return@launch
                     // 进入传输写入后无法证明对端未接收，后续失败一律保留未知。
                     call.sent = true
@@ -89,7 +89,9 @@ class RemoteRpcSession(
         }
         return try {
             withTimeout(timeoutMs) { result.await() }
-        } catch (_: TimeoutCancellationException) { throw RemoteRpcException("RPC_TIMEOUT", if (call.sent) RemoteDeliveryOutcome.UNKNOWN else RemoteDeliveryOutcome.NOT_SENT) }
+        } catch (_: TimeoutCancellationException) {
+            throw channelFailure("RPC_TIMEOUT", if (call.sent) RemoteDeliveryOutcome.UNKNOWN else RemoteDeliveryOutcome.NOT_SENT)
+        }
         finally { synchronized(lock) { pending.remove(requestId, call) }; sending.cancel() }
     }
     private suspend fun handle(bytes: ByteArray) {
@@ -99,8 +101,16 @@ class RemoteRpcSession(
         when (message.requiredText("type")) {
             "rpc.response" -> synchronized(lock) { pending.remove(payload.requiredText("requestId")) }?.result?.complete(payload.value("result"))
             "rpc.error" -> {
-                val code = payload.requiredText("code").takeIf { Regex("[A-Z0-9_]{1,128}").matches(it) } ?: "RPC_FAILED"
-                synchronized(lock) { pending.remove(payload.requiredText("requestId")) }?.result?.completeExceptionally(RemoteRpcException(code, RemoteDeliveryOutcome.REJECTED))
+                val wireCode = payload.requiredText("code")
+                val code = wireCode.takeIf { Regex("[A-Z0-9_]{1,128}").matches(it) } ?: "RPC_FAILED"
+                val result = synchronized(lock) { pending.remove(payload.requiredText("requestId")) }?.result
+                if (result != null) {
+                    val fields = JsonValue.JObject(payload.fields.filter { it.first != "requestId" })
+                    result.completeExceptionally(RemoteRpcException(
+                        code, RemoteDeliveryOutcome.REJECTED, RemoteRpcFailureOrigin.REMOTE,
+                        RemoteRpcDiagnostic(wireCode, fields),
+                    ))
+                }
             }
             "event" -> {
                 val seq = (payload.fields.firstOrNull { it.first == "seq" }?.second as? JsonValue.JNumber)?.raw?.toLongOrNull()
@@ -137,7 +147,7 @@ class RemoteRpcSession(
         }
     }
     private suspend fun sendEnvelope(type: String, payload: JsonValue.JObject, id: String = UUID.randomUUID().toString()) {
-        synchronized(lock) { closedCode?.let { throw RemoteRpcException(it) } }
+        synchronized(lock) { closedCode?.let { throw channelFailure(it) } }
         transport.send(Json.canonical(obj("v" to 1, "id" to id, "type" to type,
             "timestamp" to System.currentTimeMillis(), "payload" to payload)).encodeToByteArray())
     }
@@ -149,8 +159,11 @@ class RemoteRpcSession(
             closedCode = code; pendingCopy = pending.values.toList(); pending.clear()
             subscriberCopy = subscribers.toList(); subscribers.clear(); requests.clear()
         }
-        val failure = RemoteRpcException(code)
-        pendingCopy.forEach { it.result.completeExceptionally(RemoteRpcException(code, if (it.sent) RemoteDeliveryOutcome.UNKNOWN else RemoteDeliveryOutcome.NOT_SENT)) }; subscriberCopy.forEach { it.close(failure) }
+        val failure = channelFailure(code, RemoteDeliveryOutcome.UNKNOWN)
+        pendingCopy.forEach {
+            it.result.completeExceptionally(channelFailure(code, if (it.sent) RemoteDeliveryOutcome.UNKNOWN else RemoteDeliveryOutcome.NOT_SENT))
+        }
+        subscriberCopy.forEach { it.close(failure) }
         closeRemoteConnectionResources(
             // 先撤销认证身份；观察取消、账本写入或某个订阅关闭失败仍须继续其余清理。
             { onClosed(code) }, { host?.connectionClosed(scope); Unit },
@@ -158,6 +171,15 @@ class RemoteRpcSession(
             { lifetime.cancel() }, { cleanupScope.launch(NonCancellable) { transport.close() }; Unit },
         )
     }
+    private fun channelFailure(code: String, delivery: RemoteDeliveryOutcome = RemoteDeliveryOutcome.NOT_SENT): RemoteRpcException {
+        val origin = when (code) {
+            "RPC_TIMEOUT", "TRANSPORT_CLOSED", "RTC_CLOSED", "WS_CLOSED", "NOISE_HANDSHAKE_FAILED" ->
+                RemoteRpcFailureOrigin.LOCAL_TRANSPORT
+            else -> RemoteRpcFailureOrigin.LOCAL
+        }
+        return RemoteRpcException(code, delivery, origin)
+    }
+
     override suspend fun close() {
         try { terminate("CLIENT_CLOSED") }
         finally { transport.close() }

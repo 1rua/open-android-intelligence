@@ -91,7 +91,8 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     }
 
     override suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?): JsonValue =
-        call("session/prompt", obj("sessionId" to sessionId, "backend" to backend, "prompt" to content),
+        call("session/prompt", obj("sessionId" to sessionId, "backend" to backend, "prompt" to content,
+            "_meta" to obj("openandroidintelligence/clientRequestId" to requestId)),
             transfer = content.any { it.text("type") == "image" })
 
     override suspend fun interrupt(sessionId: String, generationId: String): JsonValue =

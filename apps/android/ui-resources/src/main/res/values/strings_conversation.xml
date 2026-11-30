@@ -40,7 +40,6 @@
     <string name="conv_composer_generation_running">正在接收回复</string>
     <string name="conv_composer_generation_cancel_requested">正在请求停止，等待 Gateway 确认</string>
     <string name="conv_composer_generation_cancelled">本次生成已停止</string>
-    <string name="conv_composer_generation_failed">本次生成失败，请检查连接后重试</string>
     <string name="conv_composer_generation_stop_unsupported">当前 Gateway 不支持停止生成</string>
     <string name="conv_composer_queue_cd">排队等待当前任务完成</string>
     <string name="conv_composer_queue_label">排队</string>
@@ -50,7 +49,7 @@
     <string name="conv_composer_delivery_attachments">%1$d 个附件</string>
     <string name="conv_composer_delivery_queued">排队中，当前任务结束后发送</string>
     <string name="conv_composer_delivery_sending">正在发送</string>
-    <string name="conv_composer_delivery_failed">发送失败，等待重连后重试</string>
+    <string name="conv_composer_delivery_failed">发送失败</string>
     <string name="conv_composer_delivery_unknown">发送结果未知，不会自动重发</string>
     <string name="conv_composer_delivery_retry">重试</string>
     <string name="conv_composer_batch_empty_msg">（空消息）</string>
@@ -75,7 +74,6 @@
     <string name="conv_timeline_err_invalid_message">消息内容或附件参数无效</string>
     <string name="conv_timeline_err_unsupported_capability">当前 Agent 不支持此消息或附件功能</string>
     <string name="conv_timeline_err_protocol_error">会话协议响应无效，请更新 Core 与适配器</string>
-    <string name="conv_timeline_err_agent_request_failed">请求未能完成，请检查会话连接或服务日志</string>
     <string name="conv_timeline_err_attachment_read_failed">Agent 读取附件失败</string>
     <string name="conv_timeline_err_agent_media_rejected">Agent 无法处理此媒体</string>
     <string name="conv_timeline_err_model_request_rejected">模型请求格式不接受</string>
@@ -433,7 +431,7 @@
     <string name="conv_state_no_reply">Gateway 一直没有返回回复。已尝试重新同步会话，若仍无内容请检查 Gateway 与 Agent 是否在运行。</string>
     <string name="conv_state_sync_unconfirmed">会话同步进度尚未获 Gateway 确认，本机记录已保留。请检查连接后重新进入会话重试同步，避免重复发送原消息。</string>
     <string name="conv_state_sync_read_failed">读取会话同步数据失败，本机记录已保留。请重新进入会话重试；若持续失败，请检查 App、Core 与 Agent 的版本兼容性。</string>
-    <string name="conv_state_stream_disconnected">与 Gateway 的实时通道已断开，暂时收不到新回复。请检查网络或 Gateway 服务后重试。</string>
+    <string name="conv_state_stream_disconnected">与 Gateway 的实时通道已断开，暂时收不到新回复。</string>
     <string name="conv_state_timeout">连接超时，请检查网络后重试。</string>
     <string name="conv_state_network_error">暂时无法连接 Gateway，请检查网络和服务地址后重试。</string>
     <string name="conv_stream_health_idle">实时通道未建立</string>
@@ -647,4 +645,10 @@
     <string name="assistant_handoff_target_session_not_ready">主 App 的会话界面尚未就绪，草稿与附件仍保留在助手中</string>
     <string name="assistant_handoff_target_switching_agent">主 App 正在切换到同一个 Agent，请稍后再滑一次</string>
     <string name="assistant_handoff_target_attachment_busy">附件仍在上传或校验，交接未完成；草稿与附件仍保留在助手中，请稍后再滑一次</string>
+    <string name="conv_failure_no_detail">本次请求失败，未返回详细原因</string>
+    <string name="conv_failure_local_transport">客户端连接出现问题，请检查连接后重试。</string>
+    <string name="conv_failure_subscription">暂时收不到此会话的新事件。</string>
+    <string name="conv_failure_details">错误详情</string>
+    <string name="conv_failure_copy">复制错误</string>
+    <string name="conv_failure_close">关闭</string>
 </resources>

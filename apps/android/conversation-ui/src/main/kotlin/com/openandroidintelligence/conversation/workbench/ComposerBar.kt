@@ -46,6 +46,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -76,6 +77,7 @@ import com.openandroidintelligence.conversation.theme.LocalAppStateColors
 import com.openandroidintelligence.conversation.voice.ActiveVoiceRecording
 import com.openandroidintelligence.conversation.voice.VoiceRecordingRow
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
+import com.openandroidintelligence.ui.resources.R as UiR
 import com.openandroidintelligence.ui.design.isReduced
 import kotlinx.coroutines.flow.collect
 
@@ -557,12 +559,10 @@ private fun ComposerGenerationStatus(
         generation == GenerationState.CANCEL_REQUESTED ||
         generation == GenerationState.OUTCOME_UNKNOWN
     val color = when {
-        generation == GenerationState.FAILED -> MaterialTheme.colorScheme.error
         waiting -> LocalAppStateColors.current.warning
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
     val icon = when {
-        generation == GenerationState.FAILED -> Icons.Default.ErrorOutline
         waiting -> Icons.Default.HourglassTop
         else -> Icons.Default.Info
     }
@@ -793,12 +793,11 @@ private fun attachmentErrorLabel(code: String): String = when {
 }
 
 fun generationLabel(state: GenerationState): String? = when (state) {
-    GenerationState.IDLE, GenerationState.COMPLETED -> null
+    GenerationState.IDLE, GenerationState.COMPLETED, GenerationState.FAILED -> null
     GenerationState.QUEUED -> "消息已接收，等待回复"
     GenerationState.RUNNING -> "正在接收回复"
     GenerationState.CANCEL_REQUESTED -> "正在请求停止，等待 Gateway 确认"
     GenerationState.CANCELLED -> "本次生成已停止"
-    GenerationState.FAILED -> "本次生成失败，请检查连接后重试"
     GenerationState.UNSUPPORTED -> "当前 Gateway 不支持停止生成"
     GenerationState.OUTCOME_UNKNOWN -> null
 }
@@ -901,11 +900,16 @@ fun PendingDeliveryStrip(
                             text = when (delivery.state) {
                                 PendingDeliveryState.QUEUED -> "排队中，当前任务结束后发送"
                                 PendingDeliveryState.SENDING -> "正在发送"
-                                PendingDeliveryState.FAILED -> "发送失败，等待重连后重试"
+                                PendingDeliveryState.FAILED -> if (delivery.failure?.origin == com.openandroidintelligence.conversation.model.ConversationFailureOrigin.LOCAL_TRANSPORT) {
+                                    stringResource(UiR.string.conv_failure_local_transport)
+                                } else stringResource(UiR.string.conv_composer_delivery_failed)
                                 PendingDeliveryState.OUTCOME_UNKNOWN -> "发送结果未知，不会自动重发"
                             },
                             style = MaterialTheme.typography.labelSmall,
                         )
+                        if (delivery.state == PendingDeliveryState.OUTCOME_UNKNOWN) delivery.failure?.let { failure ->
+                            ConversationFailureRow(key = "pending:${delivery.clientMessageId.value}", failure = failure)
+                        }
                     }
                     if (delivery.state == PendingDeliveryState.FAILED) {
                         TextButton(onClick = onRetry) { Text("重试") }

@@ -288,20 +288,17 @@ fun WorkbenchScreen(
         ready = state.timeline is Loadable.Ready || state.timeline is Loadable.Empty,
     )
 
-    LaunchedEffect(state.notice) {
-        state.notice?.let { notice ->
-            // 显示完成后再消费，避免清空 effect 的 key 取消正在显示的说明。
-            snackbar.showSnackbar(noticeText(notice))
-            if (controller.state.value.notice == notice) controller.dismissNotice()
-        }
+    val subscriptionFailure = state.streamFailureDetail?.takeIf { it.conversationId == state.activeThreadId }
+    val visibleNotice = state.notice?.takeUnless { it.startsWith("EVENTS_FAILED:") && subscriptionFailure != null }
+    val noticeLabel = when (visibleNotice) {
+        "EVENTS_FAILED:EVENT_STREAM_FAILED" -> stringResource(UiR.string.conv_failure_subscription)
+        null -> null
+        else -> noticeText(visibleNotice)
     }
-    // A dead reply channel is the one cause of "sent but nothing came back"
-    // that the user cannot see from the timeline, so it says so out loud.
-    val streamDisconnectedMessage = stringResource(UiR.string.conv_state_stream_disconnected)
-    LaunchedEffect(state.streamHealth) {
-        if (state.streamHealth == StreamHealth.FAILED) {
-            snackbar.showSnackbar(state.notice?.let(::noticeText)
-                ?: streamDisconnectedMessage)
+    LaunchedEffect(visibleNotice, noticeLabel) {
+        if (visibleNotice != null && noticeLabel != null) {
+            snackbar.showSnackbar(noticeLabel)
+            if (controller.state.value.notice == visibleNotice) controller.dismissNotice()
         }
     }
 
@@ -774,6 +771,14 @@ fun WorkbenchScreen(
                                             }
                                         },
                                 ) {
+                                    subscriptionFailure?.let { failure ->
+                                        ConversationFailureRow(
+                                            key = "subscription:${failure.conversationId}",
+                                            failure = failure.failure,
+                                            modifier = Modifier.padding(horizontal = Dimensions.SpaceMedium),
+                                            subscription = true,
+                                        )
+                                    }
                                     PendingBatchStrip(state.pendingBatch)
                                     // Honest degradation: a Gateway that cannot take
                                     // a decision gets no card at all, and the user is

@@ -43,4 +43,19 @@
     <string name="conv_turn_process_collapse_label">Collapse process details</string>
     <string name="conv_turn_process_state_expanded">Expanded</string>
     <string name="conv_turn_process_state_collapsed">Collapsed</string>
+    <string name="conv_timeline_status_failed_prefix">Agent failed: %1$s</string>
+    <string name="conv_timeline_err_agent_unavailable">The agent is temporarily unavailable</string>
+    <string name="conv_timeline_err_invalid_message">Invalid message or attachment parameters</string>
+    <string name="conv_timeline_err_unsupported_capability">This agent does not support this message or attachment</string>
+    <string name="conv_timeline_err_protocol_error">Invalid session response. Update Core and its adapter</string>
+    <string name="conv_timeline_err_attachment_read_failed">The agent could not read the attachment</string>
+    <string name="conv_timeline_err_agent_media_rejected">The agent could not process this media</string>
+    <string name="conv_timeline_err_model_request_rejected">The model rejected this request format</string>
+    <string name="conv_timeline_err_approval_fallback">Approval card unavailable. Reply with /approve or /deny</string>
+    <string name="conv_failure_no_detail">The request failed without a detailed reason.</string>
+    <string name="conv_failure_local_transport">There is a problem with the client connection. Check the connection and try again.</string>
+    <string name="conv_failure_subscription">New events for this conversation are temporarily unavailable.</string>
+    <string name="conv_failure_details">Error details</string>
+    <string name="conv_failure_copy">Copy error</string>
+    <string name="conv_failure_close">Close</string>
 </resources>
