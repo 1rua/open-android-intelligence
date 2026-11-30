@@ -11,6 +11,7 @@ import com.openandroidintelligence.mobile.conversations.MirroredConversationRepo
 import com.openandroidintelligence.mobile.conversations.SqliteConversationRecords
 import com.openandroidintelligence.mobile.plugins.EncryptedDocuments
 import com.openandroidintelligence.gateway.schema.Json
+import java.io.IOException
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.emptyFlow
@@ -220,18 +221,70 @@ class MirrorSnapshotOrderingTest {
         store.wipe()
     }
 
+    @Test fun localSendsAndLiveEventsStayPartialUntilCompleteHistoryIsCommitted() = runBlocking {
+        val account = scope("timeline_completeness")
+        val conversation = ConversationId("history")
+        val id = conversation.value
+        val store = mirror(account)
+        val local = LocalSendAtom(conversation, ClientMessageId("client"), listOf(MessagePart.Text("本地发送")), 1,
+            bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION).accepted("user_message")
+        assertNull(store.loadTimeline(id))
+        store.saveSendAtoms(id, listOf(local))
+        val sendsOnly = requireNotNull(store.loadTimeline(id))
+        assertFalse(sendsOnly.hasCompleteHistory)
+        assertEquals("user_message", sendsOnly.messages.single().id)
+
+        val live = TimelineMessage("live_reply", "assistant", listOf(MessagePart.Text("实时回复")), 3,
+            conversationId = conversation, bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE)
+        store.apply(VerifiedConversationEvent.TimelineUpsert("evt_live", 3, 1, live))
+        store.closeStore()
+
+        val reopened = mirror(account)
+        val offlineHost = object : ConversationRepository by host({ error("测试不读取会话列表") }) {
+            override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage =
+                throw IOException("测试网络不可用")
+        }
+        val fallback = MirroredConversationRepository(offlineHost, reopened).timeline(id, PageRequest())
+        assertFalse(fallback.hasCompleteHistory)
+        assertEquals(listOf("user_message", live.id), fallback.messages.map { it.id })
+        assertFalse(reopened.commitTimeline(id, fallback.copy(messages = emptyList()), media = null).hasCompleteHistory)
+
+        val older = live.copy(id = "older_reply", timestamp = 2, parts = listOf(MessagePart.Text("历史回复")))
+        val complete = reopened.commitTimeline(id, TimelinePage(listOf(older, live), null, hasCompleteHistory = true), media = null)
+        assertTrue(complete.hasCompleteHistory)
+        val appended = live.copy(id = "new_reply", timestamp = 4)
+        reopened.apply(VerifiedConversationEvent.TimelineUpsert("evt_new", 4, 2, appended))
+        reopened.closeStore()
+
+        val persisted = mirror(account)
+        val page = requireNotNull(persisted.loadTimeline(id))
+        assertTrue(page.hasCompleteHistory)
+        assertEquals(listOf("user_message", older.id, live.id, appended.id), page.messages.map { it.id })
+        persisted.closeStore()
+    }
+
     @Test fun aLegacyStagedBaselineStillRecoversBeforeAnyFreshAuthoritativeList()=runBlocking {
         val account=scope("legacy_stage")
         val store=mirror(account)
         store.save(checkpoint(listOf(row("before")),null))
         store.saveTimeline("before",TimelinePage(emptyList(),null))
-        val staged=listOf(row("legacy_recovered"))
-        stageLegacyBaseline(account,staged,"evt_legacy")
+        val staged=listOf(row("legacy_recovered"),row("complete_recovered"))
+        val reply = mapOf("id" to "old_reply", "sender" to "assistant", "state" to "CONFIRMED", "timestamp" to 2,
+            "parts" to listOf(mapOf("type" to "text", "text" to "保留的旧消息")))
+        val timelines = listOf(
+            mapOf("id" to "legacy_recovered", "messages" to listOf(reply)),
+            mapOf("id" to "complete_recovered", "messages" to emptyList<Any>(), "hasCompleteHistory" to true),
+        )
+        stageLegacyBaseline(account,staged,"evt_legacy",timelines)
         store.closeStore()
         val reopened=mirror(account)
         reopened.finishBaselineRecovery()
         assertEquals(staged,reopened.threads())
         assertNull(reopened.timeline("before"))
+        val legacy = requireNotNull(reopened.timeline("legacy_recovered"))
+        assertFalse(legacy.hasCompleteHistory)
+        assertEquals(listOf(MessagePart.Text("保留的旧消息")), legacy.messages.single().parts)
+        assertTrue(requireNotNull(reopened.timeline("complete_recovered")).hasCompleteHistory)
         assertEquals("evt_legacy",reopened.loadCursor(account.accountId))
         reopened.wipe()
     }
@@ -272,7 +325,8 @@ class MirrorSnapshotOrderingTest {
         reopened.wipe()
     }
 
-    private fun stageLegacyBaseline(scope:ConversationScope,rows:List<ConversationSummary>,cursor:String) {
+    private fun stageLegacyBaseline(scope:ConversationScope,rows:List<ConversationSummary>,cursor:String,
+        timelines: List<Map<String, Any>> = emptyList()) {
         val documentScope="conversation-mirror-v1:"+Json.canonical(Json.of(listOf(scope.profileId,scope.gatewayId,scope.accountId,scope.installId)))
         val records=SqliteConversationRecords(context,SqliteConversationRecords.digest(documentScope),key,
             EncryptedDocuments(context,documentScope,key))
@@ -280,7 +334,7 @@ class MirrorSnapshotOrderingTest {
             records.transaction {
                 records.write("snapshot:legacy",Json.canonical(Json.of(mapOf("threads" to rows.map { thread ->
                     mapOf("id" to thread.id.value,"title" to thread.title,"updatedAt" to thread.updatedAt,"archived" to thread.archived)
-                },"timelines" to emptyList<Any>(),"cursor" to cursor))).toByteArray())
+                },"timelines" to timelines,"cursor" to cursor))).toByteArray())
                 records.write("baseline",Json.canonical(Json.of(mapOf("generation" to "snapshot:legacy"))).toByteArray())
             }
         } finally { records.close() }

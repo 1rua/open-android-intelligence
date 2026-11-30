@@ -99,6 +99,85 @@ class WorkbenchNativeExecutionEventsTest {
         } finally { controller.close() }
     }
 
+    @Test fun `本地只有部分记录时等待完整历史`() = runTest {
+        val remote = CompletableDeferred<TimelinePage>()
+        val host = Host().apply { readPage = { _, _ -> remote.await() } }
+        val persistence = MemoryPersistence(TimelinePage(listOf(historyAnswer("partial", 100)), null, hasCompleteHistory = false))
+        val controller = controller(host, persistence)
+        try {
+            runCurrent(); controller.openThread("a"); runCurrent()
+            assertEquals(Loadable.Loading, controller.state.value.timeline)
+            remote.complete(TimelinePage(listOf(historyAnswer("complete", 200)), null))
+            runCurrent()
+            assertEquals(listOf("partial", "complete"), rows(controller).map { it.key })
+        } finally { controller.close() }
+    }
+
+    @Test fun `前台重试失败发布错误且再次重试能提交历史`() = runTest {
+        val first = CompletableDeferred<TimelinePage>()
+        var reads = 0
+        val host = Host().apply {
+            readPage = { _, _ ->
+                when (++reads) {
+                    1 -> first.await()
+                    2 -> error("HISTORY_UNAVAILABLE")
+                    else -> TimelinePage(listOf(historyAnswer("complete", 200)), null)
+                }
+            }
+        }
+        val controller = controller(host)
+        try {
+            runCurrent(); controller.openThread("a"); runCurrent()
+            controller.onForegrounded(); runCurrent()
+            assertEquals(Loadable.Failed("HISTORY_UNAVAILABLE"), controller.state.value.timeline)
+            controller.retryTimeline(); runCurrent()
+            assertEquals(listOf("complete"), rows(controller).map { it.key })
+        } finally { controller.close() }
+    }
+
+    @Test fun `历史请求期间已观测的无正文轮次不能在就绪后补播`() = runTest {
+        val remote = CompletableDeferred<TimelinePage>()
+        val host = Host().apply {
+            readPage = { _, _ -> remote.await() }
+            ownedGeneration = MutableStateFlow(GenerationSnapshot(null, GenerationState.IDLE))
+        }
+        val controller = controller(host)
+        try {
+            runCurrent(); controller.openThread("a"); runCurrent()
+            host.ownedGeneration?.value = GenerationSnapshot("before-ready", GenerationState.RUNNING, "a")
+            runCurrent()
+            remote.complete(TimelinePage(emptyList(), null))
+            runCurrent()
+            assertEquals(Loadable.Empty, controller.state.value.timeline)
+            host.events.emit(VerifiedConversationEvent.TimelineUpsert(
+                "live-after-ready", 300, 1, historyAnswer("first", 300).copy(state = "STREAMING", generationId = "before-ready"),
+                StreamPresentationOrigin.LIVE,
+            ))
+            runCurrent()
+            assertEquals(StreamPresentationOrigin.SNAPSHOT, rows(controller).single().presentation?.origin)
+        } finally { controller.close() }
+    }
+
+    @Test fun `实时匿名工具由快照补名时仍按快照直接展示`() = runTest {
+        val host = Host()
+        val controller = controller(host)
+        try {
+            runCurrent(); controller.openThread("a"); runCurrent()
+            val step = step("named-later", 1, NativeExecutionStatus.RUNNING).copy(toolName = "")
+            val row = historyAnswer("active", 300).copy(state = "STREAMING", generationId = "new-generation",
+                executionSteps = listOf(step))
+            host.events.emit(VerifiedConversationEvent.TimelineUpsert("anonymous", 300, 1, row, StreamPresentationOrigin.LIVE))
+            runCurrent()
+            host.events.emit(VerifiedConversationEvent.TimelineUpsert("hydrated-name", 301, 2,
+                row.copy(executionSteps = listOf(step.copy(toolName = "read_file", revision = 2))),
+                StreamPresentationOrigin.SNAPSHOT))
+            runCurrent()
+            val revealed = rows(controller).single { it.key == "active" }
+            assertEquals("read_file", revealed.executionSteps.single().toolName)
+            assertEquals(StreamPresentationOrigin.SNAPSHOT, revealed.presentation?.toolOrigins?.get("named-later"))
+        } finally { controller.close() }
+    }
+
     private fun historyAnswer(id: String, timestamp: Long) = TimelineMessage(
         id, "assistant", listOf(MessagePart.Text("历史正文 $id")), timestamp,
         state = "CONFIRMED", conversationId = ConversationId("a"),
@@ -609,6 +688,8 @@ class WorkbenchNativeExecutionEventsTest {
         var history: List<TimelineMessage>? = null
         var readPage: (suspend (String, PageRequest) -> TimelinePage)? = null
         val events = MutableSharedFlow<VerifiedConversationEvent>(extraBufferCapacity = 32)
+        var ownedGeneration: MutableStateFlow<GenerationSnapshot>? = null
+        override val generationSnapshot get() = ownedGeneration
         override val generationId = MutableStateFlow<String?>("g")
         override val generationState = MutableStateFlow(GenerationState.RUNNING)
         override suspend fun listConversations(scope: ConversationScope, page: PageRequest) = ConversationPage(
@@ -625,7 +706,13 @@ class WorkbenchNativeExecutionEventsTest {
         override fun observeEvents(scope: ConversationScope) = events
     }
 
-    private class MemoryPersistence : WorkbenchPersistence {
+    private class MemoryPersistence(private val cached: TimelinePage? = null) : AwaitableWorkbenchPersistence {
+        override suspend fun loadTimeline(conversationId: String) = cached
+        override suspend fun loadKnownMediaMessages(): List<TimelineMessage> = emptyList()
+        override suspend fun saveCheckpoint(checkpoint: WorkbenchCheckpoint) = save(checkpoint)
+        override suspend fun saveSendAtomsDurably(conversationId: String, atoms: List<LocalSendAtom>) = saveSendAtoms(conversationId, atoms)
+        override suspend fun flush() = Unit
+        override suspend fun closeStore() = Unit
         var checkpoint: WorkbenchCheckpoint? = null
         private val atoms = mutableMapOf<String, List<LocalSendAtom>>()
         override fun load() = checkpoint

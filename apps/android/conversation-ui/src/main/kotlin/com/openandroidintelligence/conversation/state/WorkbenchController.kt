@@ -536,7 +536,7 @@ class WorkbenchController(
             if (arrivalKey !in executionStepArrivalOrder) {
                 executionStepArrivalOrder[arrivalKey] = ++nextArrivalOrder
             }
-            origins.putIfAbsent(cleanId, incomingOrigin)
+            if (incoming.toolName.isNotBlank()) origins.putIfAbsent(cleanId, incomingOrigin)
             val old = steps[cleanId]
             steps[cleanId] = old?.applyNewerSnapshot(incoming) ?: incoming
         }
@@ -828,6 +828,7 @@ class WorkbenchController(
     private val mirroredRevisions = LinkedHashMap<String, Long>()
     private val streamPresentations = mutableMapOf<String, StreamPresentationMetadata>()
     private var openingHistoryEpoch: Long? = null
+    private var incompleteHistoryEpoch: Long? = null
     private val openingPresentationIdentities = hashSetOf<String>()
 
     private fun presentationOf(message: TimelineMessage): StreamPresentationMetadata =
@@ -846,9 +847,13 @@ class WorkbenchController(
         val cachedMessage = previousMessage?.takeIf { previous == null && it.hasExecutionSteps }
         val toolOrigins = if (cachedMessage == null && !message.hasExecutionSteps) previousToolOrigins else buildMap {
             fun rememberTools(row: TimelineMessage, source: StreamPresentationOrigin) {
-                row.executionSteps.forEach { putIfAbsent(canonicalStepId(it.stepId), source) }
+                row.executionSteps.forEach { step ->
+                    if (step.toolName.isNotBlank()) putIfAbsent(canonicalStepId(step.stepId), source)
+                }
                 row.timelineSteps.forEach { step ->
-                    if (step is ExecutionTimelineStep.ToolCallStep) putIfAbsent(canonicalStepId(step.stepId), source)
+                    if (step is ExecutionTimelineStep.ToolCallStep && step.step.toolName.isNotBlank()) {
+                        putIfAbsent(canonicalStepId(step.stepId), source)
+                    }
                 }
             }
 
@@ -965,7 +970,9 @@ class WorkbenchController(
 
     private fun rememberActiveTimeline() {
         val id = activeThreadId ?: return
-        if (_state.value.timeline !is Loadable.Ready && _state.value.timeline !is Loadable.Empty) return
+        if (incompleteHistoryEpoch == threadEpoch ||
+            (_state.value.timeline !is Loadable.Ready && _state.value.timeline !is Loadable.Empty)
+        ) return
         val threadArrivals = mirroredArrivalOrder.entries
             .mapNotNull { (k, v) -> if (k.first == id) k.second to v else null }
             .toMap()
@@ -1986,6 +1993,9 @@ class WorkbenchController(
             finishStreaming(threadId, generationId, effectiveGeneration, belongsToCurrentTurn = true)
             currentClients
         } else emptySet()
+        if (openingHistoryEpoch == epoch && snapshot.conversationId == threadId && generationId != null) {
+            openingPresentationIdentities += "generation:$generationId"
+        }
         observeGenerationIdentity(generationId)
         update { state ->
             val pendingBatch = settledPendingBatch(threadId, state.pendingBatch, terminalClients = settledClients)
@@ -2309,7 +2319,9 @@ class WorkbenchController(
         if (pendingSubmission?.clientMessageId in waitingAttachmentSubmissions) pendingSubmission = null
         else cancelPendingSubmission()
         val openEpoch = ++threadEpoch
-        openingHistoryEpoch = openEpoch.takeIf { memory == null && restored?.messages.isNullOrEmpty() }
+        val hasLegacyCache = persistence !is AwaitableWorkbenchPersistence && !restored?.messages.isNullOrEmpty()
+        openingHistoryEpoch = openEpoch.takeIf { memory == null && !hasLegacyCache }
+        incompleteHistoryEpoch = openingHistoryEpoch
         openingPresentationIdentities.clear()
         activeThreadId = threadId
         val savedComposer = composerDrafts[threadId]
@@ -2446,6 +2458,7 @@ class WorkbenchController(
                     }
                     maybeArmCreationGraceFromTimeline(threadId)
                     if (openingHistoryEpoch == openEpoch) openingHistoryEpoch = null
+                    incompleteHistoryEpoch = openEpoch.takeUnless { page.hasCompleteHistory }
                     val hasStreaming = mirrored.values.any {
                         ContextInjectionFilter.classifySender(it.sender) == ContextInjectionFilter.SenderRole.ASSISTANT && it.state == "STREAMING"
                     }
@@ -2456,6 +2469,7 @@ class WorkbenchController(
                             val rendered = renderTimeline(reconciledPending)
                             state.copy(
                                 pendingBatch = reconciledPending,
+                                timelineDataSource = state.timelineDataSource ?: if (page.hasCompleteHistory) "remote" else "local",
                                 timeline = if (
                                     rendered.isEmpty() &&
                                     creationReceiptRow(threadId) == null &&
@@ -2472,11 +2486,7 @@ class WorkbenchController(
                 },
                 onFailure = { cause ->
                     if (!isActive || activeThreadId != threadId || threadEpoch != openEpoch) return@launch
-                    update { state ->
-                        if (!isActive || state.activeThreadId != threadId || threadEpoch != openEpoch) state
-                        else if (state.timeline is Loadable.Ready || state.timeline is Loadable.Empty) state.copy(notice="HISTORY_SYNC_FAILED:${errorCodeOf(cause)}")
-                        else state.copy(timeline = Loadable.Failed(errorCodeOf(cause)))
-                    }
+                    publishHistoryFailure(threadId, openEpoch, cause)
                 },
             )
         }
@@ -5668,6 +5678,16 @@ class WorkbenchController(
         commitHandledEvent(event.eventId)
     }
 
+    private fun publishHistoryFailure(threadId: String, epoch: Long, cause: Throwable) {
+        val code = errorCodeOf(cause)
+        update { state ->
+            if (state.activeThreadId != threadId || threadEpoch != epoch) state
+            else if (state.timeline is Loadable.Ready || state.timeline is Loadable.Empty) {
+                state.copy(notice = "HISTORY_SYNC_FAILED:$code")
+            } else state.copy(timeline = Loadable.Failed(code))
+        }
+    }
+
     private fun reloadTimeline(threadId: String) {
         if (closed) return
         val remoteEpoch = threadEpoch
@@ -5750,6 +5770,7 @@ class WorkbenchController(
                 }
                 maybeArmCreationGraceFromTimeline(threadId)
                 if (openingHistoryEpoch == remoteEpoch) openingHistoryEpoch = null
+                incompleteHistoryEpoch = remoteEpoch.takeUnless { page.hasCompleteHistory }
                 update { state ->
                     if (!isActive || state.activeThreadId != threadId || threadEpoch != remoteEpoch) state
                     else {
@@ -5761,6 +5782,7 @@ class WorkbenchController(
                         val rendered = renderTimeline(reconciledPending)
                         state.copy(
                             pendingBatch = reconciledPending,
+                            timelineDataSource = state.timelineDataSource ?: if (page.hasCompleteHistory) "remote" else "local",
                             timeline = if (
                                 rendered.isEmpty() &&
                                 creationReceiptRow(threadId) == null &&
@@ -5780,7 +5802,7 @@ class WorkbenchController(
                         )
                     }
                 }
-            }
+            }.onFailure { cause -> publishHistoryFailure(threadId, remoteEpoch, cause) }
         }
     }
 
@@ -5800,7 +5822,7 @@ class WorkbenchController(
         }
     }
 
-    /** 先发布本地双方消息，再等待服务器；网络同步不得遮住已有历史。 */
+    /** 本地完整历史可先显示。在线冷切换时，部分缓存先并入时间线，等待远端历史。 */
     private suspend fun restoreLocalTimeline(threadId: String):Boolean {
         val expectedEpoch = threadEpoch
         return try {
@@ -5827,15 +5849,17 @@ class WorkbenchController(
             }
             scheduleHistoricalMedia(threadId,rows)
         }
-        if (cached != null && openingHistoryEpoch == expectedEpoch) openingHistoryEpoch = null
+        val canShowCache = cached != null && (cached.hasCompleteHistory || !canReadConversations())
+        if (canShowCache && openingHistoryEpoch == expectedEpoch) openingHistoryEpoch = null
+        if (cached?.hasCompleteHistory == true && incompleteHistoryEpoch == expectedEpoch) incompleteHistoryEpoch = null
         val rows = renderTimeline()
         update { state ->
             if (state.activeThreadId != threadId || threadEpoch != expectedEpoch) state
             else state.copy(historyHydrated=true,
                 generation = generationAfterHistory(threadId, state.generation, rows.any { it.isStreaming }),
-                timelineDataSource=state.timelineDataSource ?: if (cached != null ||
+                timelineDataSource=state.timelineDataSource ?: if (canShowCache ||
                     (rows.isNotEmpty() && openingHistoryEpoch != expectedEpoch)) "local" else null,
-                timeline=if (cached!=null || rows.isNotEmpty()) {
+                timeline=if (canShowCache || (rows.isNotEmpty() && openingHistoryEpoch != expectedEpoch)) {
                     if (rows.isEmpty()) Loadable.Empty else Loadable.Ready(rows)
                 } else state.timeline,
                 notice=state.notice?.takeUnless { it.startsWith("LOCAL_HISTORY_LOADING:") })
@@ -7054,6 +7078,9 @@ class WorkbenchController(
     fun onMirrorRebuilt() {
         sendAtomsEpoch++
         timelineSnapshots.clear()
+        openingHistoryEpoch = threadEpoch.takeIf { activeThreadId != null }
+        incompleteHistoryEpoch = openingHistoryEpoch
+        openingPresentationIdentities.clear()
         handledEventIds.clear(); mirrored.clear(); mirroredArrivalOrder.clear(); streamPresentations.clear(); executionFacts.clear(); executionStepArrivalOrder.clear(); renderedEntryCache.clear(); mirroredRevisions.clear(); sendAtomsByThread.clear(); turnFailureRows.clear()
         update { it.copy(historyHydrated=activeThreadId==null,timeline=if(activeThreadId==null) it.timeline else Loadable.Loading) }
         refreshThreads(); activeThreadId?.let(::reloadTimeline)
@@ -7072,12 +7099,15 @@ class WorkbenchController(
             val transformed = if (openingHistoryEpoch == threadEpoch && candidate.activeThreadId == activeThreadId &&
                 (candidate.timeline is Loadable.Ready || candidate.timeline is Loadable.Empty)
             ) candidate.copy(timeline = current.timeline, timelineDataSource = current.timelineDataSource) else candidate
-            if (transformed.timeline is Loadable.Ready &&
+            if ((transformed.timeline is Loadable.Ready || transformed.timeline is Loadable.Empty) &&
                 (current.activeThreadId != transformed.activeThreadId ||
                     (current.timeline !is Loadable.Ready && current.timeline !is Loadable.Empty))
             ) {
+                val tracked = (repository as? GenerationTracker)?.generationSnapshot?.value
+                tracked?.takeIf { it.conversationId != null && it.conversationId == transformed.activeThreadId }
+                    ?.generationId?.let { openingPresentationIdentities += "generation:$it" }
                 // 首屏已有的回复和轮次直接呈现，后续补帧沿用这一展示边界。
-                transformed.timeline.value.forEach { entry ->
+                (transformed.timeline as? Loadable.Ready)?.value.orEmpty().forEach { entry ->
                     openingPresentationIdentities += "message:${entry.key}"
                     entry.generationId?.let { openingPresentationIdentities += "generation:$it" }
                     entry.clientMessageId?.value?.let { openingPresentationIdentities += "client:$it" }

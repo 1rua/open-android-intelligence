@@ -76,9 +76,13 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
                 checkpoint.messages.filter { isAssistantSender(it.sender) }.groupBy { it.conversationId?.value ?: checkpoint.threadId }
                     .forEach { (id,rows) ->
                         if (id != null) {
-                            val storedIds = timeline(id)?.messages.orEmpty().mapTo(hashSetOf()) { it.id }
+                            val stored = timeline(id)
+                            val storedIds = stored?.messages.orEmpty().mapTo(hashSetOf()) { it.id }
                             val missingRows = rows.filterNot { it.id in storedIds }
-                            if (missingRows.isNotEmpty()) saveTimeline(id,TimelinePage(missingRows,null))
+                            if (missingRows.isNotEmpty()) {
+                                // 检查点只能补回已见过的消息，沿用现有镜像的完整性标记。
+                                saveTimeline(id, TimelinePage(missingRows, null, hasCompleteHistory = stored?.hasCompleteHistory ?: false))
+                            }
                         }
                     }
             }
@@ -677,7 +681,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         }
         synchronized(this@EncryptedConversationMirror) {
             documents.transaction {
-                if (isConversationDeleted(id)) return@transaction TimelinePage(emptyList(),null)
+                if (isConversationDeleted(id)) return@transaction TimelinePage(emptyList(), null, hasCompleteHistory = page.hasCompleteHistory)
                 val baseline by lazy { timeline(id)?.messages.orEmpty().associateBy { it.id } }
                 page.copy(messages = page.messages.mapNotNull { row ->
                     if (row.conversationId?.value?.let { it != id } == true || isLateFailedStreaming(id,row)) return@mapNotNull null
@@ -1045,7 +1049,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
 
     /** 纯远端基线和本地发送事实只在读取时合并，空快照不删除发送事实。 */
     @Synchronized fun mergeTimeline(conversationId: String,page: TimelinePage): TimelinePage = documents.transaction {
-        if (isConversationDeleted(conversationId)) return@transaction TimelinePage(emptyList(),null)
+        if (isConversationDeleted(conversationId)) return@transaction TimelinePage(emptyList(), null, hasCompleteHistory = page.hasCompleteHistory)
         retractProjection(conversationId,page.projectionRetractions)
         val canonical=reconcileSnapshotContent(conversationId,page)
         rememberSnapshotDeletions(conversationId,canonical)
@@ -1170,7 +1174,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         val page = timeline(conversationId)
         if (page == null && loadSendAtoms(conversationId).isEmpty() && legacySent(conversationId).isEmpty() &&
             projectionRetractionIds(conversationId).isEmpty()) null
-        else mergeTimeline(conversationId,page ?: TimelinePage(emptyList(),null))
+        else mergeTimeline(conversationId, page ?: TimelinePage(emptyList(), null, hasCompleteHistory = false))
     }
     /** 已保存的附件引用就是可恢复的保存意图，不扫描尚未读过的服务器会话。 */
     override suspend fun loadKnownMediaMessages(): List<TimelineMessage> = withContext(ioDispatcher) {
@@ -1180,7 +1184,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
             key.startsWith("legacy-sent:") -> key.removePrefix("legacy-sent:")
             else -> null
         } }.distinct()
-        ids.flatMap { id -> mergeTimeline(id,timeline(id) ?: TimelinePage(emptyList(),null)).messages.mapNotNull { row ->
+        ids.flatMap { id -> mergeTimeline(id, timeline(id) ?: TimelinePage(emptyList(), null, hasCompleteHistory = false)).messages.mapNotNull { row ->
             check(row.conversationId?.value?.let { it == id } != false) { "MESSAGE_CONVERSATION_CONFLICT" }
             val attachments=row.parts.filterIsInstance<MessagePart.Attachment>()
             if (row.isDeleted || attachments.isEmpty()) null else row.copy(conversationId=ConversationId(id),parts=attachments)
@@ -1282,8 +1286,22 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         saveOrganization(organization.copy(customOrder=organization.customOrder.filterNot { it == id },assignments=organization.assignments-id))
         load()?.let(::save)
     }
-    private fun writeTimeline(id: String,page: TimelinePage) = documents.write("timeline:$id",encode(mapOf("revision" to page.snapshotRevision,
-        "deletedMessageIds" to page.deletedMessageIds.toList(),"messages" to page.messages.map(::message))))
+    private fun writeTimeline(id: String, page: TimelinePage) = documents.write("timeline:$id", encode(mapOf(
+        "revision" to page.snapshotRevision,
+        "deletedMessageIds" to page.deletedMessageIds.toList(),
+        "hasCompleteHistory" to page.hasCompleteHistory,
+        "messages" to page.messages.map(::message),
+    )))
+
+    private fun decodeTimeline(document: JsonValue.JObject) = TimelinePage(
+        messages = JsonFields.objects(document, "messages").map(::decodeMessage),
+        nextCursor = null,
+        snapshotRevision = JsonFields.long(document, "revision"),
+        deletedMessageIds = JsonFields.strings(document, "deletedMessageIds").toSet(),
+        // 旧镜像和旧快照缺少完整性记录，保留原消息供离线回退。
+        hasCompleteHistory = JsonFields.bool(document, "hasCompleteHistory") ?: false,
+    )
+
     @Synchronized fun saveTimeline(id: String,page: TimelinePage): Unit = documents.transaction {
         if (isConversationDeleted(id)) return@transaction
         retractProjection(id,page.projectionRetractions)
@@ -1300,10 +1318,11 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         writeTimeline(id,canonical.copy(messages=retained.map { settleFailedStreamingRow(id,it) }.sortedWith(timelineOrderComparator),
             deletedMessageIds=canonical.deletedMessageIds + previous?.deletedMessageIds.orEmpty() + canonical.messages.filter { it.isDeleted }.map { it.id }))
     }
-    @Synchronized fun timeline(id: String): TimelinePage? = if (isConversationDeleted(id)) null else read("timeline:$id")?.let { TimelinePage(JsonFields.objects(it,"messages").map {
-        settleFailedStreamingRow(id,decodeMessage(it))
-    },null,
-        JsonFields.long(it,"revision"),JsonFields.strings(it,"deletedMessageIds").toSet()) }
+    @Synchronized fun timeline(id: String): TimelinePage? =
+        if (isConversationDeleted(id)) null else read("timeline:$id")?.let { document ->
+            val page = decodeTimeline(document)
+            page.copy(messages = page.messages.map { settleFailedStreamingRow(id, it) })
+        }
     @Synchronized fun apply(event: VerifiedConversationEvent): Unit = documents.transaction {
         if (eventConversationId(event)?.let(::isConversationDeleted) == true && event !is VerifiedConversationEvent.ConversationsChanged) return@transaction
         when(event) {
@@ -1324,7 +1343,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
                 val revision=contentRevision(id,incoming.id)
                 if (revision.snapshotDeleted || event.revision <= projectionRetraction(id,incoming.id)) return@let
                 if (revision.tombstoned && incoming.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE) return@let
-                val old = timeline(id) ?: TimelinePage(emptyList(),null)
+                val old = timeline(id) ?: TimelinePage(emptyList(), null, hasCompleteHistory = false)
                 val previousRow = old.messages.firstOrNull { it.id == incoming.id }
                 if (incompleteBodyIsRetracted(id,incoming,previousRow)) return@let
                 val upsert = retainTimelineFailure(incoming.retainingVerifiedBody(previousRow),previousRow)
@@ -1499,8 +1518,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         val snap = read(key) ?: error("MIRROR_CORRUPTED")
         saveThreads(JsonFields.objects(snap,"threads").map(::decodeThread))
         val pages=JsonFields.objects(snap,"timelines")
-        pages.forEach { p -> saveTimeline(str(p,"id"),TimelinePage(JsonFields.objects(p,"messages").map(::decodeMessage),null,
-            JsonFields.long(p,"revision"),JsonFields.strings(p,"deletedMessageIds").toSet())) }
+        pages.forEach { p -> saveTimeline(str(p,"id"), decodeTimeline(p)) }
         val ids=pages.map { str(it,"id") }.toSet()
         documents.keys().filter { it.startsWith("timeline:") && it.removePrefix("timeline:") !in ids }.forEach(documents::delete)
         JsonFields.string(snap,"cursor")?.let { saveCursor(scope.accountId,it) }
