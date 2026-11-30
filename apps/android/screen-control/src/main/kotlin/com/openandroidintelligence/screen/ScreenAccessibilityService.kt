@@ -44,7 +44,8 @@ class ScreenAccessibilityService : AccessibilityService() {
         if (event == null || ScreenAccessibilityConnection.service !== this) return
         // 只保留窗口 ID、类型、状态和包名等失效判定所需信息，不保留事件源或界面文本。
         ScreenAccessibilityConnection.onWindowEvent(event.eventType, event.packageName?.toString(), event.windowId,
-            isStatusTextEvent = event::isNetworkSpeedTextEvent, isStatusSubtreeEvent = event::isStatusBarSubtreeEvent) {
+            isStatusTextEvent = event::isNetworkSpeedTextEvent, isStatusSubtreeEvent = event::isStatusBarSubtreeEvent,
+            isPassiveStatusEvent = event::isPassiveStatusPresentationEvent) {
             ScreenAccessibilityConnection.observeWindows(this)
         }
     }
@@ -124,12 +125,15 @@ object ScreenAccessibilityConnection {
     @Volatile private var reference = WeakReference<ScreenAccessibilityService>(null)
     private val sequence = AtomicLong()
     private val controlSequence = AtomicLong()
+    private val foregroundSequence = AtomicLong()
     private val layoutChanges = kotlinx.coroutines.flow.MutableStateFlow(0L)
     val layoutEvents: kotlinx.coroutines.flow.StateFlow<Long> get() = layoutChanges
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
     private val windowStateLock = Any()
     private var snapshotTargets: List<ScreenWindowState>? = null
     private var snapshotNetworkSpeedWindows = emptySet<Int>()
+    private data class StatusBarSnapshot(val targets: List<ScreenWindowState>, val ids: Set<Int>)
+    private var verifiedStatusBars: StatusBarSnapshot? = null
     private var observedAuxiliary: Set<ScreenWindowState>? = emptySet()
     private var detachedOverlayId: Int? = null
 
@@ -140,11 +144,13 @@ object ScreenAccessibilityConnection {
     }
     internal val generation: Long get() = sequence.get()
     internal val controlGeneration: Long get() = controlSequence.get()
+    internal val foregroundGeneration: Long get() = foregroundSequence.get()
     internal val service: ScreenAccessibilityService?
         get() = reference.get()?.takeIf { ScreenHostRegistry.accessibilityConnected.value }
-    internal fun changed(eventType: Int? = null, deferControlCheck: Boolean = false) {
+    internal fun changed(eventType: Int? = null, deferControlCheck: Boolean = false, deferForegroundCheck: Boolean = deferControlCheck) {
         sequence.incrementAndGet()
         if (!deferControlCheck) controlSequence.incrementAndGet()
+        if (!deferForegroundCheck) foregroundSequence.incrementAndGet()
         when (eventType) {
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
             AccessibilityEvent.TYPE_WINDOWS_CHANGED -> layoutChanges.value += 1
@@ -181,7 +187,8 @@ object ScreenAccessibilityConnection {
     }
 
     /** 快照成功后记录与业务树同次枚举的完整窗口指纹；缺失时不建立乐观基线。 */
-    internal fun noteSnapshotWindows(businessWindowCount: Int, observed: ObservedWindows?, networkSpeedWindows: Set<Int> = emptySet()) {
+    internal fun noteSnapshotWindows(businessWindowCount: Int, observed: ObservedWindows?,
+        networkSpeedWindows: Set<Int> = emptySet(), statusBarWindows: Set<Int> = emptySet()) {
         if (service == null) return
         if (Log.isLoggable(SCREEN_TRACE, Log.DEBUG)) {
             val rootlessOverlays = observed?.auxiliary?.count { it.packageName == null } ?: 0
@@ -192,6 +199,11 @@ object ScreenAccessibilityConnection {
             snapshotTargets = observed?.targets
             observedAuxiliary = observed?.auxiliary
             snapshotNetworkSpeedWindows = networkSpeedWindows
+            // 不完整的读树不参与状态栏身份判定。之后的事件仍须用实测窗口拓扑佐证。
+            if (observed != null) {
+                if (statusBarWindows.isNotEmpty()) verifiedStatusBars = StatusBarSnapshot(observed.targets, statusBarWindows)
+                else if (verifiedStatusBars?.targets != observed.targets) verifiedStatusBars = null
+            }
         }
     }
 
@@ -201,6 +213,7 @@ object ScreenAccessibilityConnection {
         windowId: Int,
         isStatusTextEvent: () -> Boolean = { false },
         isStatusSubtreeEvent: () -> Boolean = { false },
+        isPassiveStatusEvent: () -> Boolean = { false },
         observe: () -> ObservedWindows?,
     ) {
         // 外部应用的内容变化不满足本机浮层或系统状态栏例外，直接使旧快照失效。
@@ -210,23 +223,34 @@ object ScreenAccessibilityConnection {
         val shouldObserve = synchronized(windowStateLock) {
             // 曾卸载的另一个窗口可能已被第三方复用，有待核实的 ID 时仍检查归属。
             val otherDetachedWindow = detachedOverlayId?.let { it != windowId } == true
-            snapshotTargets != null && (!foreignContentChange || otherDetachedWindow)
+            val statusEventWithBaseline = eventPackage == SYSTEM_UI && verifiedStatusBars != null
+            (snapshotTargets != null || statusEventWithBaseline) && (!foreignContentChange || otherDetachedWindow)
         }
         val observed = if (shouldObserve) observe() else null
         val statusWindow = observed?.targets?.any { it.id == windowId && it.isStatusBar() } == true
         val statusText = statusWindow && isStatusTextEvent()
         if (requiresInvalidation(eventType, eventPackage, windowId, observed, statusText)) {
             // 系统可能同时上报网速文字和状态栏根变化。取帧仍须失效，操控执行前重新读全量快照比对。
-            val canDefer = statusWindow && synchronized(windowStateLock) {
-                windowId in snapshotNetworkSpeedWindows && snapshotTargets == observed?.targets
-            } && isStatusSubtreeEvent()
-            if (!canDefer) synchronized(windowStateLock) {
+            var canDefer = false
+            var canDeferForeground = false
+            if (statusWindow) {
+                val (knownSpeedBar, knownStatusBar) = synchronized(windowStateLock) {
+                    val knownSpeed = snapshotTargets == observed?.targets && windowId in snapshotNetworkSpeedWindows
+                    val knownBar = verifiedStatusBars?.let { it.targets == observed?.targets && windowId in it.ids } == true
+                    knownSpeed to knownBar
+                }
+                val knownSubtree = (knownSpeedBar || knownStatusBar) && isStatusSubtreeEvent()
+                canDefer = knownSpeedBar && knownSubtree
+                canDeferForeground = knownStatusBar && (statusText || knownSubtree || isPassiveStatusEvent())
+            }
+            if (!canDefer && !canDeferForeground) synchronized(windowStateLock) {
                 snapshotTargets = null
                 observedAuxiliary = null
                 snapshotNetworkSpeedWindows = emptySet()
+                verifiedStatusBars = null
                 if (foreignContentChange && detachedOverlayId == windowId) detachedOverlayId = null
             }
-            changed(eventType, deferControlCheck = canDefer)
+            changed(eventType, deferControlCheck = canDefer, deferForegroundCheck = canDefer || canDeferForeground)
         } else if (statusText) {
             // 已核实的状态栏叶文字只推进捕获代次，使旧帧和截断快照过期。
             changed(deferControlCheck = true)
@@ -330,6 +354,7 @@ object ScreenAccessibilityConnection {
         synchronized(windowStateLock) {
             snapshotTargets = null
             snapshotNetworkSpeedWindows = emptySet()
+            verifiedStatusBars = null
             observedAuxiliary = emptySet()
             detachedOverlayId = null
         }

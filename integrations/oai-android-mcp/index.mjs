@@ -3,6 +3,7 @@ import { mkdir, writeFile, rename, chmod } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PhoneMcpBridge, registerPhoneMcpRoute } from './src/bridge.mjs';
+import { installPhoneToolConnectionGuard, invalidatePhoneToolAuthority } from './src/phone-tool-connection.mjs';
 
 export const name = 'oai-android-mcp';
 export const inject = ['dshRemoteClient', 'connection', 'webServer'];
@@ -258,12 +259,17 @@ export async function apply(ctx, config) {
   // Cordis effect 返回可等待的释放函数，显式等待初始化才会报告真实启用状态。
   await ctx.effect(async () => {
     let registration;
+    let releasePhoneToolGuard;
+    let guardedRuntime;
     const authority = createRuntimeAuthority(() => {
+      if (guardedRuntime) invalidatePhoneToolAuthority(guardedRuntime);
       if (registration) void registration.revoke().catch(() => {});
     });
     const bridge = new PhoneMcpBridge(() => ctx.get('dshRemoteClient'), authority);
     try {
       await bridge.bind();
+      guardedRuntime = ctx.get('dshRemoteClient');
+      releasePhoneToolGuard = installPhoneToolConnectionGuard(guardedRuntime);
       registration = registerPhoneMcpRoute({ webServer, connection, bridge });
       const directory = dirname(config.privateConfigPath);
       await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -280,11 +286,13 @@ export async function apply(ctx, config) {
       await rename(temporary, config.privateConfigPath);
       await bridge.bind();
     } catch (error) {
+      releasePhoneToolGuard?.();
       authority.dispose();
       if (registration) await registration.close();
       throw error;
     }
     return async () => {
+      releasePhoneToolGuard();
       authority.dispose();
       await registration.close();
     };

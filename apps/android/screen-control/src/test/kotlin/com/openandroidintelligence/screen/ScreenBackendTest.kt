@@ -58,7 +58,7 @@ class ScreenBackendTest {
         }
         val reader = ScreenTreeReader()
         val windows = runtime.windows().windows
-        val snapshot = try { reader.capture(windows, runtime.display(), runtime.generation(), "fixture", 1) }
+        val snapshot = try { reader.observe(windows, runtime.display(), runtime.generation(), "fixture", 1).snapshot }
         finally { windows.forEach { it.root.close() } }
         assertFalse(snapshot.truncated)
         assertEquals(runtime.created, runtime.closed)
@@ -367,6 +367,31 @@ class ScreenBackendTest {
         } finally { com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry.current = null }
     }
 
+    @Test fun 前台列表与胶囊重叠时仍可通过已核对节点滚动() = runTest {
+        val localUi = object : com.openandroidintelligence.control.remote.PhoneLocalControlUi {
+            override val protectedBounds = ScreenBounds(570, 40, 1080, 310)
+            override suspend fun confirm(requestId: String, capability: String, localParameters: String?) = false
+            override suspend fun executing(requestId: String) {}
+            override suspend fun finish(requestId: String) {}
+            override fun emergencyStop() {}
+        }
+        val registry = com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry
+        registry.current = localUi
+        try {
+            val list = Spec(text = "应用列表", bounds = ScreenBounds(0, 277, 1080, 1920))
+            val runtime = FakeRuntime().apply { roots = listOf(list, list) }
+            val backend = AndroidScreenBackend(runtime)
+            val revision = backend.read().revision
+            fails("SCREEN_LOCAL_UI_PROTECTED") { backend.executeLeased(revision, ScreenAction.Scroll("w2:0", "forward")) }
+            fails("SCREEN_LOCAL_UI_PROTECTED") { backend.executeLeased(revision, ScreenAction.Click("w1:0")) }
+            assertTrue(backend.executeLeased(revision, ScreenAction.Scroll("w1:0", "forward")).performed)
+            assertEquals(listOf("node:SCROLL_FORWARD"), runtime.effects)
+            val verified = runtime.lastProtectedScrollWindow
+            assertEquals(1, verified?.id)
+            assertEquals("org.example.app", verified?.packageName)
+        } finally { registry.current = null }
+    }
+
     private suspend fun fails(code: String, action: suspend () -> Unit) {
         try { action(); fail("expected $code") }
         catch (failure: ScreenOperationException) { assertEquals(code, failure.code) }
@@ -391,6 +416,7 @@ private class FakeRuntime : ScreenRuntime {
     val effects = mutableListOf<String>()
     var gestureCompletion: CompletableDeferred<Boolean>? = null
     var beforeNative: () -> Unit = {}
+    var lastProtectedScrollWindow: ScreenWindowState? = null
     override fun availability() = denial
     override fun generation() = sequence
     override fun controlGeneration() = controlSequenceOverride ?: sequence
@@ -431,9 +457,11 @@ private class FakeRuntime : ScreenRuntime {
             override fun close() { closed++ }
         }
     }
-    override fun nodeAction(expected: ScreenNode, action: NativeNodeAction, text: String?, generation: Long, dispatch: ScreenDispatch): Boolean {
+    override fun nodeAction(expected: ScreenNode, action: NativeNodeAction, text: String?, generation: Long,
+        dispatch: ScreenDispatch, applicationWindow: ScreenWindowState?): Boolean {
         beforeNative()
         dispatch.before {}
+        lastProtectedScrollWindow = applicationWindow
         effects += "node:$action" + (text?.let { ":$it" } ?: "")
         return true
     }

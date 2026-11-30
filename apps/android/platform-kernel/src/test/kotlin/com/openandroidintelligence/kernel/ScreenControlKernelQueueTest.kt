@@ -229,6 +229,26 @@ class ScreenControlKernelQueueTest {
         first.success()
     }
 
+    @Test(timeout = 15_000)
+    fun 派发落盘时撤回临时批准会阻止插件入口() = Fixture(control = false).use { f ->
+        val worker = f.start("withdrawn-before-runtime", beforeInvocation = { f.authorization.revokeAll() })
+        assertDenied(worker, "LOCAL_CONFIRMATION_REQUIRED")
+        assertEquals(0, f.runtimeStarts.get())
+        f.start("fresh-approval").success()
+    }
+
+    @Test(timeout = 15_000)
+    fun 派发落盘时提供者来回切换会阻止旧请求进入插件() = Fixture(control = false).use { f ->
+        val other = PluginIdentity("org.example.other-provider", "B".repeat(43), "1.0.0")
+        val worker = f.start("provider-changed-before-runtime", beforeInvocation = {
+            f.selector.setOverride(f.capability, "pairing-a", other)
+            f.selector.setOverride(f.capability, "pairing-a", f.identity)
+        })
+        assertTrue(worker.failure() is ProviderRejected)
+        assertEquals(0, f.runtimeStarts.get())
+        f.start("fresh-provider").success()
+    }
+
     private fun assertDenied(worker: Worker, primitive: String) {
         val failure = worker.failure()
         assertTrue("Expected CapabilityDenied, got $failure", failure is CapabilityDenied)
@@ -354,7 +374,8 @@ class ScreenControlKernelQueueTest {
             if (primitive == "kernel.screen.control") DeviceOperation.CONTROL else DeviceOperation.READ,
             MessageDigest.getInstance("SHA-256").digest(input).joinToString("") { "%02x".format(it) })
 
-        fun start(id: String, pairingId: String = "pairing-a", hold: Boolean = false, approvalMillis: Long = 60_000): Worker {
+        fun start(id: String, pairingId: String = "pairing-a", hold: Boolean = false, approvalMillis: Long = 60_000,
+            beforeInvocation: (() -> Unit)? = null): Worker {
             val request = Request(id, pairingId, screenSession.get(), screenRevision.get(), hold)
             check(requests.putIfAbsent(id, request) == null)
             authorization.approve(id, consentScope(request.input), 0, 1L, approvalMillis)
@@ -362,7 +383,7 @@ class ScreenControlKernelQueueTest {
                 runCatching {
                     runInterruptible {
                         kernel.invoke(identity, "account-$pairingId", pairingId, capability, request.input,
-                            SessionConstraints(primitives, false, id))
+                            SessionConstraints(primitives, false, id), beforeInvocation)
                     }
                 }
             }

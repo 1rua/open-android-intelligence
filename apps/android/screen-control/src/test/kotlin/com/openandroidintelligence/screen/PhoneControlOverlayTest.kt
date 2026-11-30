@@ -102,6 +102,58 @@ class PhoneControlOverlayTest {
         dispatchTouch(button, MotionEvent.ACTION_UP)
         org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
     }
+    @Test fun 等待窗口所有权时已断连的请求不能迟到挂载() = runTest {
+        val service = Robolectric.buildService(ScreenAccessibilityService::class.java).create().get()
+        val manager = RecordingWindow(service.getSystemService(WindowManager::class.java))
+        val overlay = PhoneControlOverlay(service, manager)
+        var live = true
+        fun requireLive() { if (!live) throw ControlRequestException("REMOTE_CONNECTION_CLOSED") }
+        try {
+            overlay.executing("old-owner")
+            val confirmation = async { runCatching { overlay.confirm("late-confirm", "ui.dump_tree", null, ::requireLive) } }
+            val execution = async { runCatching { overlay.executing("late-execution", ::requireLive) } }
+            runCurrent()
+            assertFalse(confirmation.isCompleted)
+            assertFalse(execution.isCompleted)
+            live = false
+            overlay.finish("old-owner")
+            // 防止回归时测试等候五分钟虚拟审批时限后仍卡在胶囊队列。
+            advanceUntilIdle()
+            assertConfirmationFailure("REMOTE_CONNECTION_CLOSED", confirmation.await())
+            assertEquals("REMOTE_CONNECTION_CLOSED", (execution.await().exceptionOrNull() as? ControlRequestException)?.code)
+            assertEquals(1, manager.addCount)
+            assertEquals(1, manager.removeCount)
+            assertTrue(manager.registered.isEmpty())
+        } finally { overlay.close() }
+    }
+
+    @Test fun 本机允许前请求已取消时卸窗且不切换为执行胶囊() = runTest {
+        val service = Robolectric.buildService(ScreenAccessibilityService::class.java).create().get()
+        val manager = RecordingWindow(service.getSystemService(WindowManager::class.java))
+        val overlay = PhoneControlOverlay(service, manager)
+        var live = true
+        try {
+            val confirmation = async {
+                runCatching {
+                    overlay.confirm("cancel-before-allow", "ui.dump_tree", null) {
+                        if (!live) throw ControlRequestException("CONTROL_REQUEST_CANCELLED")
+                    }
+                }
+            }
+            runCurrent()
+            val window = manager.registered.single() as LinearLayout
+            val title = window.getChildAt(0) as TextView
+            assertEquals(service.getString(R.string.remote_phone_confirm, "ui.dump_tree"), title.text)
+            assertFalse(confirmation.isCompleted)
+            live = false
+            press(window.getChildAt(1) as Button)
+            assertConfirmationFailure("CONTROL_REQUEST_CANCELLED", confirmation.await())
+            assertEquals(service.getString(R.string.remote_phone_confirm, "ui.dump_tree"), title.text)
+            assertEquals(1, manager.removeCount)
+            assertTrue(manager.registered.isEmpty())
+        } finally { overlay.close() }
+    }
+
     @Test fun 首帧前取消会卸载已登记但未附着的确认窗口() = runTest {
         val service = Robolectric.buildService(ScreenAccessibilityService::class.java).create().get()
         val manager = RecordingWindow(service.getSystemService(WindowManager::class.java))

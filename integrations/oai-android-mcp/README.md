@@ -21,10 +21,9 @@ DSH 通用路由继续完全由 `Connection.requestRejection` 保护，不受本
 长期保留下载文件仅由显式 `android_read_artifact` 触发。
 面向智能体的调用工作流与参数约束见 [OAI Phone Control Skill](../skills/oai-phone-control/SKILL.md)。
 
-调用 `android_list_devices` 确定手机目标。在 DSH 的 Remote 面板连接该手机，并在本机审批、
-执行和取回结果期间保持这个连接。使用 DSH 原生 `remote_send_message` 调用需执行的手机能力时，
-也使用同一个持续连接。固定版本 DSH Remote 会在单次后台工具调用结束时关闭其临时连接。
-发现工作区和 `phone.capabilities` 可通过临时连接完成，待审批的请求会随断线安全取消。
+调用 `android_list_devices` 确认手机。先在 DSH Remote 面板选中手机，然后在创建任务、审批和取回结果期间保持同一条连接。启用本插件后，DSH 原生创建会话或提交手机请求时也会核对选中的目标和连接。目标未选中或连接换代时，未派发的操作会明确返回 `PHONE_TARGET_NOT_CONNECTED` 或 `PHONE_TARGET_CONNECTION_CHANGED`。DSH 原生工具可按原 `operationId` 回查。桥已确认任务 ID 时会保留 `denied/not_started`，同进程、同授权代次可按原 `request_id` 和任务查询。工作区发现、`control-bus` 上的能力预检和原请求状态查询仍支持临时连接。
+
+固定的 DSH 0.6.5 尚无公开的已选连接句柄和派发前校验入口，写入由该版本的兼容层校验。写入适配不可用时返回 `DSH_PHONE_CONNECTION_GUARD_UNAVAILABLE`，能力预检和回执查询继续通过各自入口。
 
 首次读树或截图可省略 taskSessionId 并返回新任务。后续必须传同一 taskSessionId，动作同时传
 snapshotId。等待手机批准时返回

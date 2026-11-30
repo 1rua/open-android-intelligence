@@ -55,9 +55,7 @@ description: Read, observe, and control Android phones under the DSH Remote arch
 
 ### 2.2 创建任务会话并执行操作
 
-先请用户在 DSH Remote 面板连接目标手机，并在本机确认及取回结果期间保持连接。
-原生工具在没有选中该手机时使用一次性连接，`remote_send_message` 返回受理后即关闭。
-仍在执行或等待确认的请求会随断开取消。工作区发现和即时 `phone.capabilities` 查询可以使用一次性连接。
+先请用户在 DSH Remote 面板连接目标手机。在创建、提交、审批和读取结果期间保持同一条连接。启用 OAI 手机桥后，DSH 原生工具也会在发送前检查 `phone-capabilities` 的连接，返回 `PHONE_TARGET_NOT_CONNECTED` 或 `PHONE_TARGET_CONNECTION_CHANGED` 时检查 `dispatched:false`。工作区发现、`control-bus` 上的能力预检和原请求状态查询可使用临时连接。已派发的请求发生真实断线时，用原请求标识回查结果。
 
 1. 多步任务先调用 `remote_create_session` 创建独立任务（`operationId` 必须与后续消息不同）：
    ```json

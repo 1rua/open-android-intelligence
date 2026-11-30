@@ -41,6 +41,8 @@ function fakeRuntime(deviceId, overrides = {}) {
     async devices() { return []; },
     async discoverToolWorkspaces() { return { workspaces: [{ backend: 'harness', workspaceId: 'phone-capabilities' }] }; },
     async runSessionTool() { return { status: 'idle', records: [] }; },
+    activeRemote() { return undefined; },
+    async withToolRemote() { throw new Error('测试未设置连接'); },
     async clearClientAuthorization() {
       logoutCount += 1;
       hasCredentials = false;
@@ -228,7 +230,7 @@ test('单次请求取消/超时、本机 Host 暂态错误与 host.account 懒�
   await assert.rejects(lazyBridge.call('status', {}), /BRIDGE_AUTHORITY_CHANGED/u);
 });
 
-test('apply 原子写入用户指定的 privateConfigPath（0700/0600），卸载后旧桥授权立即失效', async (t) => {
+test('apply 在写入适配缺失时仍启用诊断，原子签发配置，卸载后旧授权失效', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'oai-android-mcp-apply-'));
   const privateDir = join(dir, 'private');
   const privateConfigPath = join(privateDir, 'mcp.json');
@@ -240,6 +242,7 @@ test('apply 原子写入用户指定的 privateConfigPath（0700/0600），卸�
   let handler;
   let disposedRoute = false;
   const runtime = fakeRuntime('client-apply-1');
+  delete runtime.activeRemote;
   let cleanup;
   const ctx = {
     get(service) {

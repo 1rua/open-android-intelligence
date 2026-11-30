@@ -55,7 +55,11 @@ class AndroidAccessibilityRuntimeTest {
     @After fun disconnect() { ScreenAccessibilityConnection.disconnect(service) }
 
     private fun dispatch(before: () -> Unit = {}, confirm: () -> Unit = {}) = ScreenDispatch(
-        before = { checkSystemTarget -> before(); checkSystemTarget() },
+        prepare = { refreshTarget, checkSystemTarget ->
+            before()
+            refreshTarget?.invoke()
+            checkSystemTarget()
+        },
         confirm = confirm,
     )
 
@@ -89,7 +93,7 @@ class AndroidAccessibilityRuntimeTest {
         installWindow()
         val windows = runtime.windows().windows
         val snapshot = try {
-            ScreenTreeReader().capture(windows, ScreenDisplay(1080, 1920, 0), runtime.generation(), "org.example", 9)
+            ScreenTreeReader().observe(windows, ScreenDisplay(1080, 1920, 0), runtime.generation(), "org.example", 9).snapshot
         } finally { windows.forEach { it.root.close() } }
         val expected = snapshot.nodes.single()
         installWindow()
@@ -102,6 +106,48 @@ class AndroidAccessibilityRuntimeTest {
             AccessibilityNodeInfo.ACTION_SET_TEXT to "输入值",
             AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id to null), actions)
         root.recycle()
+    }
+
+    @Suppress("DEPRECATION")
+    @Config(sdk = [33], shadows = [ScrollCacheServiceShadow::class])
+    @Test fun 重叠滚动在系统派发前发现应用窗失去焦点时拒绝() {
+        val root = AccessibilityNodeInfo.obtain().apply {
+            packageName = "org.example.list"
+            isVisibleToUser = true
+            isEnabled = true
+            isScrollable = true
+            setBoundsInScreen(Rect(0, 277, 1080, 1920))
+        }
+        var dispatched = false
+        Shadow.extract<ShadowAccessibilityNodeInfo>(root).apply {
+            setRefreshReturnValue(true)
+            setOnPerformActionListener { _, _ -> dispatched = true; true }
+        }
+        val bounds = ScreenBounds(0, 0, 1080, 1920)
+        val verifiedWindow = ScreenWindowState(9, AccessibilityWindowInfo.TYPE_APPLICATION, 0, true, true,
+            bounds, "org.example.list")
+        fun installWindow(focused: Boolean) {
+            val window = AccessibilityWindowInfo.obtain()
+            Shadow.extract<ShadowAccessibilityWindowInfo>(window).apply {
+                setId(verifiedWindow.id); setType(verifiedWindow.type); setLayer(verifiedWindow.layer)
+                setActive(true); setFocused(focused); setBoundsInScreen(Rect(0, 0, 1080, 1920)); setRoot(root)
+            }
+            Shadow.extract<ShadowAccessibilityNodeInfo>(root).setAccessibilityWindowInfo(window)
+            shadowService.setWindows(listOf(window))
+        }
+        val node = ScreenTreeReader().describe(AndroidTreeNode(root), "w9:0", 9, null, 0)
+        try {
+            installWindow(true)
+            var reachedDispatch = false
+            val failure = runCatching {
+                runtime.nodeAction(node, NativeNodeAction.SCROLL_FORWARD, null, runtime.generation(),
+                    dispatch(before = { reachedDispatch = true; installWindow(false) }), verifiedWindow)
+            }.exceptionOrNull()
+            assertTrue(reachedDispatch)
+            assertEquals(1, Shadow.extract<ScrollCacheServiceShadow>(service).cacheClears)
+            assertEquals("SCREEN_STALE_REFERENCE", (failure as? ScreenOperationException)?.code)
+            assertFalse(dispatched)
+        } finally { root.recycle() }
     }
 
     @Test fun backAndHomeUsePlatformGlobalActionConstants() {
@@ -305,7 +351,9 @@ class AndroidAccessibilityRuntimeTest {
                 if (++fences == 2) Shadow.extract<ShadowKeyguardManager>(keyguard).setKeyguardLocked(true)
             }, effectConfirmation = confirmation) { lease ->
                 val dispatch = ScreenDispatch(
-                    before = { lease.beforeSystemEffect(finalSystemCheck = it) },
+                    prepare = { refreshTarget, checkTarget ->
+                        lease.beforeSystemEffect(refreshSystemTarget = refreshTarget, finalSystemCheck = checkTarget)
+                    },
                     confirm = lease::confirmSystemEffect,
                 )
                 runtime.gesture(listOf(10 to 20, 50 to 80), 800, runtime.generation(), dispatch, drag = true)
@@ -364,4 +412,37 @@ class RefreshRevokingNodeShadow : ShadowAccessibilityNodeInfo() {
     companion object { var afterRefresh: (() -> Unit)? = null }
     @Implementation
     protected override fun refresh(): Boolean = super.refresh().also { afterRefresh?.invoke() }
+}
+
+@Implements(AccessibilityService::class)
+class ScrollCacheServiceShadow : ShadowAccessibilityService() {
+    var cacheClears = 0
+        private set
+
+    @Implementation
+    protected fun clearCache(): Boolean {
+        cacheClears++
+        return true
+    }
+}
+
+/** 测试中每次读取返回独立窗口副本，与系统实际交付行为一致。 */
+@Implements(AccessibilityService::class)
+class SnapshotWindowServiceShadow : ShadowAccessibilityService() {
+    var failClear = false
+    var onCacheClear: ((Int) -> Unit)? = null
+    var cacheClears = 0
+        private set
+
+    @Implementation
+    protected override fun getWindows(): List<AccessibilityWindowInfo> =
+        super.getWindows().map { AccessibilityWindowInfo.obtain(it) }
+
+    @Implementation
+    protected fun clearCache(): Boolean {
+        if (failClear) throw IllegalStateException("模拟缓存刷新失败")
+        cacheClears++
+        onCacheClear?.invoke(cacheClears)
+        return true
+    }
 }

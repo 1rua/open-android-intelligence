@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
+import { runPhoneSessionTool, selectedPhoneToolConnection, wasBlockedBeforeSend } from './phone-tool-connection.mjs';
 
 export const BRIDGE_PREFIX = '/oai-android-mcp/v1';
 const MAX_RESULT_ARTIFACT_BYTES = 50 * 1024 * 1024;
@@ -105,6 +106,7 @@ function connectionSnapshot(runtime) {
     connected: status.connected,
     connectedTargetDeviceId: liveConnectedTarget(status),
     recoveryGeneration: status.recoveryGeneration,
+    selectedConnection: selectedPhoneToolConnection(runtime),
   };
 }
 
@@ -112,7 +114,8 @@ function sameConnection(before, after) {
   if (!before || !after) return before === after;
   return before.connected === after.connected
     && before.connectedTargetDeviceId === after.connectedTargetDeviceId
-    && before.recoveryGeneration === after.recoveryGeneration;
+    && before.recoveryGeneration === after.recoveryGeneration
+    && before.selectedConnection === after.selectedConnection;
 }
 
 /** 经固定上游公开 runSessionTool 与受限 scoped 文件载体访问手机，始终显式传手机 target，不选择或切换桌面工作区。 */
@@ -154,10 +157,20 @@ export class PhoneMcpBridge {
     }
     return runtime;
   }
-  async #tool(operation, args, signal, fence) {
-    const runtime = await this.#current(signal, fence);
-    const result = await runtime.runSessionTool(operation, args, signal);
-    await this.#current(signal, fence);
+  async #tool(operation, args, signal, fence, { guardedWrite = false, onSessionCreated } = {}) {
+    const runtime = await this.#current(signal);
+    const connectionChanged = fence !== undefined && !sameConnection(fence, connectionSnapshot(runtime));
+    if (connectionChanged && !guardedWrite) throw new Error('BRIDGE_CONNECTION_CHANGED');
+    const result = await runPhoneSessionTool(runtime, operation, args, signal, {
+      expectedConnection: fence?.selectedConnection,
+      connectionChanged,
+    });
+    const created = onSessionCreated && result?.status === 'accepted' && typeof result.sessionId === 'string' && result.sessionId;
+    // 先保存已受理的任务 ID。发 prompt 前仍须复核原连接，公开响应仍须复核授权。
+    if (created) onSessionCreated(result.sessionId);
+    const beforeSend = wasBlockedBeforeSend(result);
+    await this.#current(signal, created || beforeSend ? undefined : fence);
+    if (connectionChanged && !created && !beforeSend) throw new Error('BRIDGE_CONNECTION_CHANGED');
     return result;
   }
   async #target(args, signal, requireConnected = false, fence = undefined) {
@@ -202,9 +215,22 @@ export class PhoneMcpBridge {
       }
       return { devices: items };
     }
-    const requiresConnected = operation === 'start' || operation === 'cancel' || (operation === 'delivery' && args.resume !== true);
-    await this.#target(args, signal, requiresConnected, fence);
     const fixed = { hostId: args.hostId, backend: 'harness', workspaceId: 'phone-capabilities' };
+    if (operation === 'request_result' || operation === 'request_status') {
+      const receipt = this.#notDispatched(fixed, args.taskSessionId, args.targetRequestId);
+      if (receipt) {
+        if (operation === 'request_result') return receipt;
+        return { ...fixed, taskSessionId: 'control-bus', request_id: args.request_id, state: 'completed',
+          execution: { status: 'succeeded' }, result: receipt };
+      }
+    }
+    const replayId = operation === 'start' ? args.request.request_id
+      : operation === 'delivery' || operation === 'cancel' ? args.request_id : undefined;
+    const replay = this.#ledger.get(replayId)?.notDispatched;
+    if (replay?.hostId !== fixed.hostId) {
+      const requiresConnected = operation === 'start' || operation === 'cancel' || (operation === 'delivery' && args.resume !== true);
+      await this.#target(args, signal, requiresConnected, fence);
+    }
     if (operation === 'delivery') {
       const request = { request_id: args.request_id, op: args.acknowledge ? 'push.ack_delivery' : 'push.read_delivery', args: { deliveryId: args.deliveryId, eventId: args.eventId, payloadDigest: args.payloadDigest } };
       // 任务ID只确定归属；新request_id的ACK可以复用读取任务。恢复必须显式只查询。
@@ -227,7 +253,7 @@ export class PhoneMcpBridge {
     }
     if (operation === 'cancel') {
       const request = { request_id: args.request_id, op: 'request.cancel', args: { targetRequestId: args.targetRequestId } };
-      return this.#send(fixed, args.taskSessionId, request, signal, fence);
+      return this.#dispatch(fixed, args.taskSessionId, request, signal, false, fence);
     }
     if (!operations.has(args.request.op)) throw new Error('CONTROL_OPERATION_UNSUPPORTED');
     if (!args.taskSessionId && !['ui.dump_tree', 'ui.capture_som'].includes(args.request.op)) throw new Error('TASK_SESSION_REQUIRED');
@@ -240,6 +266,7 @@ export class PhoneMcpBridge {
     if (old) {
       if (old.fingerprint !== fingerprint || (taskSessionId !== undefined && old.taskSessionId !== taskSessionId)) throw new Error('REQUEST_ID_CONFLICT');
       if (old.pending) return old.pending;
+      if (old.notDispatched) return old.notDispatched;
       if (!old.taskSessionId) throw new Error('PHONE_TASK_CREATE_UNCERTAIN');
       return this.#observe(fixed, old, key, signal, fence);
     }
@@ -248,15 +275,27 @@ export class PhoneMcpBridge {
     this.#ledger.set(key, entry);
     entry.pending = (async () => {
       if (resume) return this.#readResult(fixed, entry.taskSessionId, key, signal, fence);
-      if (!entry.taskSessionId) {
-        const created = await this.#tool('remote_create_session', { ...fixed, operationId: randomUUID() }, signal, fence);
-        if (created.status !== 'accepted' || !created.sessionId) throw new Error('PHONE_TASK_CREATE_UNCERTAIN');
-        entry.taskSessionId = created.sessionId;
-      }
-      try { return await this.#send(fixed, entry.taskSessionId, request, signal, fence); }
-      catch (error) {
+      try {
+        if (!entry.taskSessionId) {
+          const created = await this.#tool('remote_create_session', { ...fixed, operationId: randomUUID() }, signal, fence, {
+            guardedWrite: true,
+            onSessionCreated: sessionId => { entry.taskSessionId = sessionId; },
+          });
+          if (wasBlockedBeforeSend(created)) {
+            this.#ledger.delete(key);
+            throw new Error(created.error.code);
+          }
+          if (!entry.taskSessionId) throw new Error('PHONE_TASK_CREATE_UNCERTAIN');
+        }
+        return await this.#send(fixed, entry.taskSessionId, request, signal, fence, {
+          saveNotDispatched: receipt => { entry.notDispatched = receipt; },
+        });
+      } catch (error) {
         // 连接代次变化或等待中断后保留原请求ID的未知含义；只允许原request_id查询，不自动换连接或重投。
-        throw Object.assign(error, { taskSessionId: entry.taskSessionId, state: 'outcome_unknown' });
+        if (entry.taskSessionId && error.message !== 'BRIDGE_AUTHORITY_CHANGED') {
+          throw Object.assign(error, { taskSessionId: entry.taskSessionId, state: 'outcome_unknown' });
+        }
+        throw error;
       }
     })();
     try { return await entry.pending; } finally { entry.pending = undefined; }
@@ -265,9 +304,20 @@ export class PhoneMcpBridge {
     entry.pending = this.#readResult(fixed, entry.taskSessionId, request_id, signal, fence);
     try { return await entry.pending; } finally { entry.pending = undefined; }
   }
-  async #send(fixed, taskSessionId, request, signal, fence, resolveArtifact = true) {
+  #notDispatched(fixed, taskSessionId, request_id) {
+    const receipt = this.#ledger.get(request_id)?.notDispatched;
+    return receipt?.taskSessionId === taskSessionId && receipt.hostId === fixed.hostId ? receipt : undefined;
+  }
+  async #send(fixed, taskSessionId, request, signal, fence, { resolveArtifact = true, saveNotDispatched } = {}) {
     const receipt = await this.#tool('remote_send_message', { ...fixed, sessionId: taskSessionId,
-      operationId: request.request_id, message: JSON.stringify(request) }, signal, fence);
+      operationId: request.request_id, message: JSON.stringify(request) }, signal, fence,
+    { guardedWrite: request.op !== 'phone.capabilities' && request.op !== 'request.status' });
+    if (wasBlockedBeforeSend(receipt)) {
+      const notDispatched = { ...fixed, taskSessionId, request_id: request.request_id, state: 'denied',
+        execution: { status: 'not_started' }, resultAvailable: false, error: receipt.error };
+      saveNotDispatched?.(notDispatched);
+      return notDispatched;
+    }
     if (receipt.status !== 'accepted') return { ...fixed, taskSessionId, request_id: request.request_id, state: 'outcome_unknown', receipt };
     // 手机在同步受理状态查询时写出回执，可以直接读，不等待同一总线的其他请求。
     const statusQuery = request.op === 'request.status';
@@ -392,6 +442,8 @@ export class PhoneMcpBridge {
     return { ...fixed, taskSessionId, ...full, resultArtifact: ref };
   }
   async #readResult(fixed, taskSessionId, request_id, signal, fence, { allowStatusLookup = true, resolveArtifact = true } = {}) {
+    const notDispatched = this.#notDispatched(fixed, taskSessionId, request_id);
+    if (notDispatched) return notDispatched;
     let cursor;
     let history;
     let initialStatus;
@@ -450,7 +502,7 @@ export class PhoneMcpBridge {
     }
     const fallbackId = `receipt-${randomUUID()}`;
     const receipt = await this.#send(fixed, 'control-bus', { request_id: fallbackId, op: 'request.status',
-      args: { targetRequestId: request_id, targetTaskSessionId: taskSessionId } }, signal, fence, resolveArtifact);
+      args: { targetRequestId: request_id, targetTaskSessionId: taskSessionId } }, signal, fence, { resolveArtifact });
     // 外层回执属于这次查询。查询没有完成时，原请求状态仍无依据。
     if (receipt.state !== 'completed') {
       return { ...fixed, taskSessionId, request_id, resultAvailable: false, query: {

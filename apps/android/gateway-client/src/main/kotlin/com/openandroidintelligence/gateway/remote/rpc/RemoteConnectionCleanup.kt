@@ -14,3 +14,8 @@ fun closeRemoteConnectionResources(vararg actions: () -> Unit) {
     cancelled?.let { throw it }
     if (failed) throw RemoteRpcException("CONNECTION_CLEANUP_FAILED")
 }
+
+/** 业务边界保留真实的协程取消及进程级故障。 */
+internal fun Throwable.rethrowRemoteFatalOrCancellation() {
+    if (this is CancellationException || this is VirtualMachineError || this is ThreadDeath) throw this
+}

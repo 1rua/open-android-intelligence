@@ -2,20 +2,28 @@ package com.openandroidintelligence.mobile.plugins
 
 import android.app.Application
 import android.app.job.JobScheduler
+import android.app.job.JobParameters
+import android.os.PersistableBundle
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.gateway.schema.CapabilitySchemaValidator
 import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
 import com.openandroidintelligence.kernel.*
 import com.openandroidintelligence.mobile.BuildConfig
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import com.openandroidintelligence.mobile.SharedPreferencesPairingGrantStore
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
@@ -520,6 +528,133 @@ class ClientCapabilityAuthorizationTest {
         host.setBackgroundEnabled(SMS_PLUGIN_ID,false)
         assertFalse(PluginJobScheduler.runStoredJob(host,grants,authority,docs,"job-recovery",1000L))
         assertEquals("authorization_expired",state()); assertEquals(1,calls())
+    }
+
+    @Test
+    fun 定时任务在执行前身份复核被中断时保留待执行记录() = withCapabilityHost { host, grants, calls, _ ->
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val docs = EncryptedDocuments(context, "remote-job-interrupted-admission", com.openandroidintelligence.mobile.TestDocumentKeys)
+        val entry = host.entries(SMS_PLUGIN_ID).single { it.id.endsWith(".query") }
+        host.setCapabilityPolicy(SMS_PLUGIN_ID, entry.key, CapabilityPolicy(mode = CapabilityAuthorizationMode.READ_ONLY))
+        host.setBackgroundEnabled(SMS_PLUGIN_ID, true)
+        val subject = testBackgroundSubject(grants.state.value!!.revision)
+        val job = "job-interrupted-admission"
+        val record = Json.canonical(Json.of(mapOf(
+            "state" to "scheduled", "pluginId" to entry.identity.pluginId, "author" to entry.identity.authorKeyFingerprint,
+            "version" to entry.identity.version, "accountId" to subject.principal.accountId,
+            "grantRevision" to subject.localGrantRevision, "remoteSubject" to subject.encode(),
+            "capabilityId" to entry.id, "capabilityVersion" to entry.version, "schemaSha256" to Json.sha256(entry.schema),
+            "query" to mapOf("limit" to 1), "expiresAt" to 2000L,
+        ))).toByteArray()
+        grants.unbind()
+        for ((interruptedAt, denyFirst) in listOf(1 to false, 2 to false, 3 to true, 3 to false, 4 to false)) {
+            docs.write(job, record)
+            var checks = 0
+            val authority = RemoteBackgroundAuthority {
+                checks++
+                if (checks == interruptedAt) {
+                    Thread.currentThread().interrupt()
+                    RemoteBackgroundAdmission.Denied("REMOTE_BACKGROUND_IDENTITY_UNAVAILABLE")
+                } else if (denyFirst && checks == 2) {
+                    RemoteBackgroundAdmission.Denied("REMOTE_BACKGROUND_IDENTITY_UNAVAILABLE")
+                } else RemoteBackgroundAdmission.Ready
+            }
+            try {
+                assertTrue("复核第 $interruptedAt 次被中断时应保留原任务", PluginJobScheduler.runStoredJob(host, grants, authority, docs, job, 1000L))
+                assertTrue(Thread.currentThread().isInterrupted)
+            } finally { Thread.interrupted() }
+            assertArrayEquals(record, docs.read(job))
+            assertEquals(0, calls())
+        }
+        var interruptedAfterFence = false
+        val lateAuthority = RemoteBackgroundAuthority {
+            val stored = JsonFields.obj(Json.parse(docs.read(job)!!.decodeToString()))
+            if (JsonFields.string(stored, "state") == "executing") {
+                interruptedAfterFence = true
+                Thread.currentThread().interrupt()
+                RemoteBackgroundAdmission.Denied("REMOTE_BACKGROUND_IDENTITY_UNAVAILABLE")
+            } else RemoteBackgroundAdmission.Ready
+        }
+        try {
+            assertTrue(PluginJobScheduler.runStoredJob(host, grants, lateAuthority, docs, job, 1000L))
+            assertTrue(interruptedAfterFence)
+            assertTrue(Thread.currentThread().isInterrupted)
+        } finally { Thread.interrupted() }
+        assertArrayEquals(record, docs.read(job))
+        assertEquals(0, calls())
+        val restoredAuthority = RemoteBackgroundAuthority { RemoteBackgroundAdmission.Ready }
+        assertFalse(PluginJobScheduler.runStoredJob(host, grants, restoredAuthority, docs, job, 1000L))
+        assertEquals(1, calls())
+        assertFalse(PluginJobScheduler.runStoredJob(host, grants, restoredAuthority, docs, job, 1000L))
+        assertEquals(1, calls())
+    }
+
+    @Test
+    @Config(sdk = [33])
+    fun 调度系统抢占会重排但用户和应用的取消仍然停用() {
+        val service = Robolectric.buildService(PluginTimerService::class.java).create()
+        fun stopped(reason: Int, ownsJob: Boolean = true): Boolean {
+            val bundle = PersistableBundle()
+            if (ownsJob) bundle.putString("jobId", "job-test-stop")
+            val params = ReflectionHelpers.newInstance(JobParameters::class.java)
+            ReflectionHelpers.setField(params, "extras", bundle)
+            ReflectionHelpers.setField(params, "mStopReason", reason)
+            return service.get().onStopJob(params)
+        }
+        try {
+            // 当完成回调与停止交错时，本进程可能已经没有该次运行的协程记录。
+            assertTrue(stopped(JobParameters.STOP_REASON_PREEMPT))
+            assertFalse(stopped(JobParameters.STOP_REASON_CANCELLED_BY_APP))
+            assertFalse(stopped(JobParameters.STOP_REASON_USER))
+            assertFalse(stopped(JobParameters.STOP_REASON_PREEMPT, ownsJob = false))
+        } finally { service.destroy() }
+    }
+
+    @Test
+    fun 短信插件并发名额被占时定时读取保留原任务并由系统重排() {
+        val foregroundEntered = CountDownLatch(1)
+        val releaseForeground = CountDownLatch(1)
+        withCapabilityHost(beforePrimitive = { _, call, primitive, _ ->
+            if (primitive == "kernel.sms.read" && call.session.correlationId == "foreground-occupies-sms") {
+                foregroundEntered.countDown()
+                check(releaseForeground.await(10, TimeUnit.SECONDS))
+            }
+        }) { host, grants, calls, _ ->
+            val entry = host.entries(SMS_PLUGIN_ID).first { it.id.endsWith(".query") }
+            host.setCapabilityPolicy(SMS_PLUGIN_ID, entry.key, CapabilityPolicy(mode = CapabilityAuthorizationMode.AUTOMATIC))
+            host.setBackgroundEnabled(SMS_PLUGIN_ID, true)
+            val subject = testBackgroundSubject(grants.state.value!!.revision)
+            val authority = RemoteBackgroundAuthority { RemoteBackgroundAdmission.Ready }
+            val context = ApplicationProvider.getApplicationContext<Application>()
+            val docs = EncryptedDocuments(context, "remote-scheduled-job-concurrency", com.openandroidintelligence.mobile.TestDocumentKeys)
+            val jobId = "job-while-sms-slot-busy"
+            val query = Json.of(mapOf("limit" to 1))
+            docs.write(jobId, Json.canonical(Json.of(mapOf("state" to "scheduled", "pluginId" to entry.identity.pluginId,
+                "author" to entry.identity.authorKeyFingerprint, "version" to entry.identity.version,
+                "accountId" to subject.principal.accountId, "grantRevision" to subject.localGrantRevision, "remoteSubject" to subject.encode(),
+                "capabilityId" to entry.id, "capabilityVersion" to entry.version, "schemaSha256" to Json.sha256(entry.schema),
+                "query" to query, "expiresAt" to 2_000L))).toByteArray())
+            fun stored() = com.openandroidintelligence.gateway.schema.JsonFields.obj(Json.parse(docs.read(jobId)!!.decodeToString()))
+            val foreground = FutureTask {
+                host.invoke(entry.identity, binding.accountId, entry.key, query, "foreground-occupies-sms")
+            }
+            Thread(foreground, "foreground-sms-test").start()
+            try {
+                assertTrue(foregroundEntered.await(5, TimeUnit.SECONDS))
+                assertTrue(PluginJobScheduler.runStoredJob(host, grants, authority, docs, jobId, 1_000L))
+                assertEquals("scheduled", com.openandroidintelligence.gateway.schema.JsonFields.string(stored(), "state"))
+                assertEquals(query, com.openandroidintelligence.gateway.schema.JsonFields.field(stored(), "query"))
+            } finally {
+                releaseForeground.countDown()
+                foreground.get(5, TimeUnit.SECONDS)
+            }
+            assertEquals(1, calls())
+            assertFalse(PluginJobScheduler.runStoredJob(host, grants, authority, docs, jobId, 1_000L))
+            assertEquals("succeeded", com.openandroidintelligence.gateway.schema.JsonFields.string(stored(), "state"))
+            assertEquals(2, calls())
+            assertFalse(PluginJobScheduler.runStoredJob(host, grants, authority, docs, jobId, 1_000L))
+            assertEquals(2, calls())
+        }
     }
 
     @Test

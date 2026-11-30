@@ -49,6 +49,42 @@ class NativePhoneControlKernelTest {
         assertEquals(CapabilityAuthorization.Denied("LOCAL_CAPABILITY_DISABLED"), kernel.evaluate(context, binding, ControlOperation.CaptureSom))
     }
 
+    @Test fun 免确认读树无需窗口即可执行并交付正文(): Unit = runBlocking {
+        val holder = PairingGrantStateHolder(InMemoryPairingGrantStore(), AndroidAuditStore())
+        val binding = RemoteCapabilityBinding(access()) { true }
+        val primitives = setOf("kernel.screen.read")
+        var mode = CapabilityAuthorizationMode.READ_ONLY
+        val kernel = NativePhoneControlKernel(holder, holder.authorization, { primitives }, { primitives },
+            { CapabilityPolicy(mode = mode) }, { false })
+        val oldScreen = NativePhoneScreenRegistry.current
+        val oldUi = PhoneLocalControlUiRegistry.current
+        val tree = ControlValue.Object(mapOf("snapshotId" to ControlValue.Text("native-tree")))
+        NativePhoneScreenRegistry.current = object : NativePhoneScreenPort {
+            override fun availability(): String? = null
+            override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation,
+                revalidate: () -> Unit, mayRead: () -> Boolean): PhoneControlResult {
+                assertTrue(operation is ControlOperation.DumpTree)
+                revalidate()
+                return PhoneControlResult(tree)
+            }
+            override fun stop() = Unit
+        }
+        PhoneLocalControlUiRegistry.current = null
+        try {
+            holder.attachRemoteConnection(binding).use {
+                for (readMode in listOf(CapabilityAuthorizationMode.READ_ONLY, CapabilityAuthorizationMode.AUTOMATIC)) {
+                    mode = readMode
+                    val result = kernel.execute(request(binding.access), binding, ControlOperation.DumpTree(ScreenReadQuery())) { binding }
+                    assertEquals(tree, result.result)
+                    requireNotNull(result.requireContentAccess).invoke(binding.access)
+                }
+            }
+        } finally {
+            NativePhoneScreenRegistry.current = oldScreen
+            PhoneLocalControlUiRegistry.current = oldUi
+        }
+    }
+
     @Test fun 屏幕正文回读复核当前连接锁屏和读取许可(): Unit = runBlocking {
         val holder = PairingGrantStateHolder(InMemoryPairingGrantStore(), AndroidAuditStore())
         val access = access()

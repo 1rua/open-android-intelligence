@@ -44,6 +44,9 @@ interface RemoteRpcHostHandler {
     suspend fun invoke(scope: RemoteRpcConnectionScope, method: String, params: JsonValue.JObject): JsonValue
     fun events(scope: RemoteRpcConnectionScope): Flow<RemoteRpcEvent>
 
+    /** 结束受事件采集故障影响的订阅，保留连接供后续重新订阅。 */
+    suspend fun failEventStreams(scope: RemoteRpcConnectionScope, emitFailure: suspend (RemoteRpcEvent) -> Unit) {}
+
     /** 真实连接终止通知；取消单个事件订阅不会触发，且只清理指定连接代际。 */
     fun connectionClosed(scope: RemoteRpcConnectionScope) {}
 }

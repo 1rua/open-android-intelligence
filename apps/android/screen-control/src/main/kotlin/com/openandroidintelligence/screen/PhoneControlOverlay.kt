@@ -105,7 +105,12 @@ class PhoneControlOverlay(
         historyBottom = maxOf(historyBottom, actual.bottom)
         changedProtection()
     }
-    override suspend fun confirm(requestId: String, capability: String, localParameters: String?): Boolean {
+    override suspend fun confirm(requestId: String, capability: String, localParameters: String?): Boolean =
+        confirm(requestId, capability, localParameters) {}
+
+    override suspend fun confirm(requestId: String, capability: String, localParameters: String?,
+        requirePresentationCurrent: () -> Unit): Boolean {
+        requirePresentationCurrent()
         val pending = CompletableDeferred<Boolean>()
         val request = Request(requestId, pending)
         queue.lock(request)
@@ -129,10 +134,12 @@ class PhoneControlOverlay(
                 } else null
                 val title = if (capability == "push.bind_recipient") service.getString(R.string.remote_phone_push_recipient_title)
                     else service.getString(R.string.remote_phone_confirm, capability)
+                requirePresentationCurrent()
                 owner = request
-                mount(title, detail) { pending.complete(it) }
+                mount(title, detail, requirePresentationCurrent) { pending.complete(it) }
                 val allowed = withTimeoutOrNull(5 * 60_000) { pending.await() }
                 requireActive()
+                requirePresentationCurrent()
                 if (owner !== request) throw ControlRequestException("LOCAL_CONFIRMATION_UI_UNAVAILABLE")
                 if (allowed == null) throw ControlRequestException("LOCAL_CONFIRMATION_TIMEOUT")
                 if (!allowed) return@withContext false
@@ -160,7 +167,10 @@ class PhoneControlOverlay(
         stopCode?.let { throw ControlRequestException(it) }
     }
 
-    override suspend fun executing(requestId: String) {
+    override suspend fun executing(requestId: String) = executing(requestId) {}
+
+    override suspend fun executing(requestId: String, requirePresentationCurrent: () -> Unit) {
+        requirePresentationCurrent()
         val owns = withContext(Dispatchers.Main.immediate) { requireActive(); owner?.id == requestId }
         if (owns) return
         val request = Request(requestId)
@@ -169,8 +179,9 @@ class PhoneControlOverlay(
         try {
             withContext(Dispatchers.Main.immediate) {
                 requireActive()
+                requirePresentationCurrent()
                 owner = request
-                mount(service.getString(R.string.remote_phone_executing))
+                mount(service.getString(R.string.remote_phone_executing), requirePresentationCurrent = requirePresentationCurrent)
             }
             retained = true
         } finally {
@@ -199,7 +210,8 @@ class PhoneControlOverlay(
 
     private fun stopNative() { com.openandroidintelligence.control.remote.NativePhoneScreenRegistry.current?.stop(); ScreenHostRegistry.current?.revoke() }
 
-    private fun mount(title: String, detail: String? = null, decide: ((Boolean) -> Unit)? = null) {
+    private fun mount(title: String, detail: String? = null, requirePresentationCurrent: () -> Unit,
+        decide: ((Boolean) -> Unit)? = null) {
         check(view == null)
         protecting = true
         changedProtection()
@@ -220,6 +232,7 @@ class PhoneControlOverlay(
             }
         }
         try {
+            requirePresentationCurrent()
             manager.addView(layout, params)
         } catch (_: WindowManager.BadTokenException) {
             layout.deactivate()
@@ -229,6 +242,14 @@ class PhoneControlOverlay(
             throw ControlRequestException("LOCAL_CONFIRMATION_UI_UNAVAILABLE")
         }
         view = layout
+        // addView 可能与断线并发。在当前主线程调用返回之前撤下失权的窗口。
+        try { requirePresentationCurrent() }
+        catch (failure: Exception) {
+            owner?.let { request ->
+                runCatching { release(request) }.onFailure(failure::addSuppressed)
+            }
+            throw failure
+        }
     }
 
     private fun release(request: Request) {

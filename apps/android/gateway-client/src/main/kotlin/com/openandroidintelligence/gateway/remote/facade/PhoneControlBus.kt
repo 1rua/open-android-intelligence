@@ -5,9 +5,12 @@ import com.openandroidintelligence.control.ScreenEffectNotStartedException
 import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.remote.rpc.closeRemoteConnectionResources
+import com.openandroidintelligence.gateway.remote.rpc.rethrowRemoteFatalOrCancellation
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.logging.Logger
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -18,6 +21,9 @@ import kotlinx.coroutines.sync.withLock
 private const val HISTORY_RECORD_BUDGET = 16_000
 /** 回执溢出产物保留前缀；普通执行器产物不得占用以免发生静默覆盖。 */
 private const val RESULT_ARTIFACT_PREFIX = "result-"
+
+private fun ControlOperation.isSmsSend(): Boolean = this is ControlOperation.PluginInvoke &&
+    pluginId == "org.openandroidintelligence.sms" && capabilityId == "org.openandroidintelligence.sms.send@1.0.0"
 
 /** 当前进程唯一手机执行总线。Session 门面与 MCP 最终进入同一账本和内核执行器。 */
 class PhoneControlBus(
@@ -34,6 +40,25 @@ class PhoneControlBus(
         val verifyUnavailable: ((ControlAccessBinding) -> Unit)? = null,
     )
 
+    private class RequestWork(
+        val access: ControlAccessBinding,
+        val supervisor: CompletableJob,
+        val screenEffectConfirmation: ScreenEffectConfirmation?,
+    ) {
+        lateinit var job: Job
+        private val presentation = AtomicBoolean(true)
+        var pendingFailure: Throwable? = null
+
+        fun retirePresentation() {
+            presentation.set(false)
+        }
+
+        fun requirePresentationCurrent() {
+            access.requirePresentationCurrent()
+            if (!presentation.get() || !job.isActive) throw ControlRequestException("CONTROL_REQUEST_CANCELLED")
+        }
+    }
+
     private class Task(val scope: ControlTaskScope, val createdAt: Long) {
         val queue = Mutex()
         var frozen = false
@@ -41,17 +66,20 @@ class PhoneControlBus(
         var activeRequestId: String? = null
         val records = mutableListOf<JsonValue>()
         val results = mutableMapOf<String, JsonValue>()
-        val jobs = mutableMapOf<String, Job>()
-        val access = mutableMapOf<String, ControlAccessBinding>()
-        val screenEffectConfirmations = mutableMapOf<String, ScreenEffectConfirmation>()
+        val requests = mutableMapOf<String, RequestWork>()
         val artifacts = mutableMapOf<String, Pair<String, ControlArtifact>>()
         // 正文撤权后也保留已分配的标识，避免旧回执的路径指向新请求。
         val publishedArtifactIds = mutableSetOf<String>()
         val contentChecks = mutableMapOf<String, ContentDelivery>()
         var revision = 0L
     }
+    private class Directory(val authorizationEpoch: Long, val sessions: List<JsonValue>, val projections: JsonValue)
+
     private val lock = Any()
     private val tasks = linkedMapOf<String, Task>()
+    private var projectionSnapshot: Map<String, ControlRequestMetadata>? = null
+    private var pendingByOwner: Map<String, Map<String, List<ControlRequestMetadata>>> = emptyMap()
+    private val directories = mutableMapOf<String, Directory>()
     private var stopped = false
     private var deliveryEpoch = 0L
     private val version = MutableStateFlow(0L)
@@ -59,7 +87,7 @@ class PhoneControlBus(
     val changes: StateFlow<Long> get() = version
 
     fun create(access: ControlAccessBinding, taskId: String = UUID.randomUUID().toString()): String = synchronized(lock) {
-        executor.requireCurrentAccess(access)
+        requireCurrentAccess(access)
         if (stopped) fail("LOCAL_EMERGENCY_STOP")
         require(taskId != "control-bus") { "CONTROL_TASK_INVALID" }
         val task = Task(ControlTaskScope(access.principal, taskId, access.authorizationEpoch, processEpoch), currentTimeMillis())
@@ -71,18 +99,12 @@ class PhoneControlBus(
             rows[tombstone.key] = tombstone
         }
         check(tasks.putIfAbsent(key(access, taskId), task) == null) { "CONTROL_TASK_CONFLICT" }
+        directories.remove(task.scope.principal.storageKey)
         changed(); taskId
     }
 
     fun sessions(access: ControlAccessBinding): List<JsonValue> = synchronized(lock) {
-        executor.requireCurrentAccess(access)
-        bus(access)
-        tasks.values.filter { it.scope.permits(access, processEpoch) }.map { task ->
-            val metadata = ledger.transaction { rows -> rows.values.filter { it.ownerKey == access.principal.storageKey && it.taskSessionId == task.scope.taskSessionId } }
-            Json.of(mapOf("sessionId" to task.scope.taskSessionId, "title" to if (task.scope.taskSessionId == "control-bus") strings.busTitle else strings.taskTitle,
-                "running" to metadata.any { !it.state.terminal }, "blank" to task.records.isEmpty(), "updatedAt" to task.createdAt,
-                "projections" to mapOf("values" to projections(metadata))))
-        }
+        directory(access).sessions
     }
 
     fun capabilities(access: ControlAccessBinding): JsonValue = synchronized(lock) {
@@ -92,24 +114,61 @@ class PhoneControlBus(
 
     /** 官方 SessionControl 的目录投影按会话标识索引，每项携带自身日志切点。 */
     fun controlProjections(access: ControlAccessBinding): JsonValue = synchronized(lock) {
-        executor.requireCurrentAccess(access)
+        directory(access).projections
+    }
+
+    private fun directory(access: ControlAccessBinding): Directory {
+        requireCurrentAccess(access)
         bus(access)
-        Json.of(tasks.values.filter { it.scope.permits(access, processEpoch) }.associate { task ->
-            val metadata = ledger.transaction { rows -> rows.values.filter { it.ownerKey == access.principal.storageKey && it.taskSessionId == task.scope.taskSessionId } }
-            task.scope.taskSessionId to mapOf("asOfSeq" to task.records.size - 1, "values" to projections(metadata))
-        })
+        val owner = access.principal.storageKey
+        val rowsByTask = pendingRowsByTask(owner)
+        directories[owner]?.takeIf { it.authorizationEpoch == access.authorizationEpoch }?.let { return it }
+        val sessions = mutableListOf<JsonValue>()
+        val projectionsByTask = linkedMapOf<String, Any>()
+        for (task in tasks.values) {
+            if (!task.scope.permits(access, processEpoch)) continue
+            val taskId = task.scope.taskSessionId
+            val pending = rowsByTask[taskId].orEmpty()
+            val values = Json.of(projections(pending))
+            sessions += Json.of(mapOf("sessionId" to taskId, "title" to if (taskId == "control-bus") strings.busTitle else strings.taskTitle,
+                "running" to pending.isNotEmpty(), "blank" to task.records.isEmpty(), "updatedAt" to task.createdAt,
+                "projections" to mapOf("values" to values)))
+            projectionsByTask[taskId] = mapOf("asOfSeq" to task.records.size - 1, "values" to values)
+        }
+        return Directory(access.authorizationEpoch, sessions.toList(), Json.of(projectionsByTask)).also { directories[owner] = it }
+    }
+
+    /** 两类目录和单任务投影共享同一份待执行记录，已结束的长历史无需反复分类。 */
+    private fun pendingRowsByTask(owner: String): Map<String, List<ControlRequestMetadata>> = ledger.read { rows ->
+        if (projectionSnapshot !== rows) {
+            val grouped = mutableMapOf<String, MutableMap<String, MutableList<ControlRequestMetadata>>>()
+            for (row in rows.values) {
+                if (row.state.terminal) continue
+                grouped.getOrPut(row.ownerKey) { mutableMapOf() }
+                    .getOrPut(row.taskSessionId) { mutableListOf() }.add(row)
+            }
+            projectionSnapshot = rows
+            directories.keys.removeAll { key -> grouped[key] != pendingByOwner[key] }
+            pendingByOwner = grouped
+        }
+        pendingByOwner[owner].orEmpty()
     }
 
     /** 排队的输出绑定本机交付代次；急停前已排队的数据不能转移到急停后的观察流。 */
-    fun outputEpoch(access: ControlAccessBinding): Long = synchronized(lock) { executor.requireCurrentAccess(access); deliveryEpoch }
+    fun outputEpoch(access: ControlAccessBinding): Long = synchronized(lock) { requireCurrentAccess(access); deliveryEpoch }
 
     fun requireOutput(access: ControlAccessBinding, expectedEpoch: Long, metadataOnly: Boolean = false) = synchronized(lock) {
-        executor.requireCurrentAccess(access)
+        requireCurrentAccess(access)
         if (deliveryEpoch != expectedEpoch || stopped && !metadataOnly) fail("LOCAL_EMERGENCY_STOP")
     }
 
-    fun submit(access: ControlAccessBinding, taskId: String, request: ParsedControlRequest): JsonValue = synchronized(lock) {
+    private fun requireCurrentAccess(access: ControlAccessBinding) {
+        access.requirePresentationCurrent()
         executor.requireCurrentAccess(access)
+    }
+
+    fun submit(access: ControlAccessBinding, taskId: String, request: ParsedControlRequest): JsonValue = synchronized(lock) {
+        requireCurrentAccess(access)
         val task = task(access, taskId)
         if (request.operation == ControlOperation.Capabilities) {
             val result = Json.of(mapOf("request_id" to request.requestId, "taskSessionId" to taskId, "state" to "completed",
@@ -130,154 +189,203 @@ class PhoneControlBus(
             if (old != null) { conflict(old, row); false } else { rows[row.key] = row; true }
         }
         if (!accepted) return@synchronized receipt(access, taskId, request.requestId)
-        val job = coroutineScope.launch(start = CoroutineStart.LAZY) {
-            task.queue.withLock { execute(access, task, request) }
+        val work = RequestWork(access, SupervisorJob(coroutineScope.coroutineContext[Job]),
+            if (request.operation is ControlOperation.Screen) ScreenEffectConfirmation() else null)
+        work.job = CoroutineScope(coroutineScope.coroutineContext + work.supervisor).async(start = CoroutineStart.LAZY) {
+            runWork(task, request, work)
         }
-        task.jobs[request.requestId] = job
-        task.access[request.requestId] = access
-        job.start()
+        task.requests[request.requestId] = work
+        work.job.invokeOnCompletion { cause -> completeWork(task, request, work, cause) }
+        work.job.start()
+        changed()
         receipt(access, taskId, request.requestId)
     }
 
-    private suspend fun execute(access: ControlAccessBinding, task: Task, request: ParsedControlRequest) {
+    private suspend fun runWork(task: Task, request: ParsedControlRequest, work: RequestWork) {
+        runCatching {
+            task.queue.withLock {
+                runCatching { execute(task, request, work) }.onFailure { failure ->
+                    work.pendingFailure = failure
+                    try { settleWorkFailure(task, request, work, failure) }
+                    finally { failure.rethrowRemoteFatalOrCancellation() }
+                }
+            }
+        }.onFailure { failure ->
+            failure.rethrowRemoteFatalOrCancellation()
+            settleWorkFailure(task, request, work, work.pendingFailure ?: failure)
+        }
+    }
+
+    private fun settleWorkFailure(task: Task, request: ParsedControlRequest, work: RequestWork, failure: Throwable): Boolean {
+        if (failure is VirtualMachineError || failure is ThreadDeath) throw failure
+        // 单次持久化异常只重试原裁决，不会再次执行请求。
+        repeat(2) {
+            runCatching { settleFailure(task, request, work, failure) }
+                .onSuccess { return true }
+                .onFailure(Throwable::rethrowRemoteFatalOrCancellation)
+        }
+        ledgerLogger.warning("CONTROL_REQUEST_SETTLEMENT_FAILED")
+        return false
+    }
+
+    private suspend fun execute(task: Task, request: ParsedControlRequest, work: RequestWork) {
+        val access = work.access
         val requestScope = ControlRequestScope(task.scope, request.requestId)
-        val screenEffectConfirmation = ScreenEffectConfirmation()
+        val screenEffectConfirmation = work.screenEffectConfirmation ?: ScreenEffectConfirmation()
+        synchronized(lock) {
+            requireOutput(access, deliveryEpoch)
+            work.requirePresentationCurrent()
+            val old = find(access, task.scope.taskSessionId, request.requestId)
+            if (old.state.terminal) return
+            task.activeRequestId = request.requestId
+            event(task, "turn/start", mapOf("turn" to ++task.turn, "request_id" to request.requestId))
+        }
+        val result = executor.execute(PhoneExecutionContext(requestScope, access, request.parameterDigest,
+            beforeDispatch = {
+                synchronized(lock) {
+                    requireOutput(access, deliveryEpoch)
+                    work.requirePresentationCurrent()
+                    if (task.frozen) fail("CONTROL_TASK_CANCELLED")
+                    ledger.transaction { rows ->
+                        val old = rows.getValue("${access.principal.storageKey}:${request.requestId}")
+                        if (old.state.terminal) fail("CONTROL_REQUEST_CANCELLED")
+                        if (old.screenEffectConfirmed || screenEffectConfirmation.isConfirmed) fail("SCREEN_EFFECT_ALREADY_CONFIRMED")
+                        rows[old.key] = old.copy(state = ControlRequestState.RUNNING, executionFence = true)
+                    }
+                    changed()
+                }
+            }, awaitingConfirmation = { waiting -> synchronized(lock) {
+                requireOutput(access, deliveryEpoch)
+                work.requirePresentationCurrent()
+                update(access, task.scope.taskSessionId, request.requestId) { old ->
+                    old.copy(state = if (waiting) ControlRequestState.AWAITING_CONFIRMATION else ControlRequestState.ACCEPTED)
+                }
+                publishApproval(task, request.requestId, waiting)
+            } }, consumeSmsSendEffect = {
+                synchronized(lock) {
+                    requireOutput(access, deliveryEpoch)
+                    work.requirePresentationCurrent()
+                    if (task.frozen) fail("CONTROL_TASK_CANCELLED")
+                    if (!request.operation.isSmsSend()) fail("SMS_EXECUTION_SCOPE_REQUIRED")
+                    ledger.transaction { rows ->
+                        val old = rows.getValue("${access.principal.storageKey}:${request.requestId}")
+                        if (old.state.terminal) fail("CONTROL_REQUEST_CANCELLED")
+                        // 栅栏本身就是持久消费事实；第二次回调不能把 RUNNING 再解释成新许可。
+                        if (old.executionFence) fail("SMS_EFFECT_ALREADY_CONSUMED")
+                        rows[old.key] = old.copy(state = ControlRequestState.RUNNING, executionFence = true)
+                    }
+                    changed()
+                }
+            }, confirmScreenEffect = { recordScreenEffect(access, task, request) },
+            screenEffectConfirmation = screenEffectConfirmation,
+            requirePresentationCurrent = work::requirePresentationCurrent), request.operation)
+        synchronized(lock) {
+            val old = find(access, task.scope.taskSessionId, request.requestId)
+            if (old.state.terminal) {
+                result.artifacts.forEach { it.bytes.fill(0) }
+                return
+            }
+            requireOutput(access, deliveryEpoch)
+            work.requirePresentationCurrent()
+            if (!old.executionFence) fail("CONTROL_EXECUTION_FENCE_REQUIRED")
+            if (result.completion == PhoneControlCompletion.SMS_SEND_OUTCOME_UNKNOWN) {
+                val operation = request.operation as? ControlOperation.PluginInvoke
+                if (operation?.pluginId != "org.openandroidintelligence.sms" ||
+                    operation.capabilityId.substringBefore('@') != "org.openandroidintelligence.sms.send") {
+                    fail("SMS_EXECUTION_SCOPE_REQUIRED")
+                }
+                // 仅保留已消费的执行事实，不发布正文、产物或成功终态，也不返还发送许可。
+                update(access, task.scope.taskSessionId, request.requestId) { it.copy(
+                    state = ControlRequestState.OUTCOME_UNKNOWN, execution = ControlExecutionStatus.UNKNOWN,
+                    errorCode = "SMS_SEND_OUTCOME_UNKNOWN") }
+                finish(access, task, request.requestId)
+                return
+            }
+            val delivery = contentDelivery(request.operation, result)
+            try {
+                delivery?.verify?.invoke(access)
+            } catch (failure: ControlRequestException) {
+                result.artifacts.forEach { it.bytes.fill(0) }
+                if (delivery?.unavailable == null) throw failure
+                requireOutput(access, deliveryEpoch)
+                // 首次交付失权也只保留降级路径，后续每次读取仍须复核元数据许可。
+                delivery.verify = null
+                task.contentChecks[request.requestId] = delivery
+                update(access, task.scope.taskSessionId, request.requestId) {
+                    it.copy(state = ControlRequestState.COMPLETED, execution = ControlExecutionStatus.SUCCEEDED)
+                }
+                finish(access, task, request.requestId)
+                return
+            }
+            val seenArtifactIds = mutableSetOf<String>()
+            // 整批通过校验后才写入，冲突时保留原产物及其请求归属。
+            result.artifacts.forEach { artifact ->
+                if (!Regex("[A-Za-z0-9_-]+").matches(artifact.id) || artifact.id.startsWith(RESULT_ARTIFACT_PREFIX)) {
+                    fail("CONTROL_ARTIFACT_INVALID")
+                }
+                if (!seenArtifactIds.add(artifact.id) || artifact.id in task.publishedArtifactIds) {
+                    fail("CONTROL_ARTIFACT_CONFLICT")
+                }
+            }
+            task.publishedArtifactIds.addAll(seenArtifactIds)
+            if (delivery != null) task.contentChecks[request.requestId] = delivery
+            val artifacts = result.artifacts.map { artifact ->
+                task.artifacts[artifact.id] = request.requestId to artifact.copy(bytes = artifact.bytes.copyOf())
+                mapOf("artifactId" to artifact.id, "path" to "artifacts/${artifact.id}", "mimeType" to artifact.mimeType,
+                    "bytes" to artifact.bytes.size, "version" to artifact.version)
+            }
+            update(access, task.scope.taskSessionId, request.requestId) { it.copy(state = ControlRequestState.COMPLETED, execution = ControlExecutionStatus.SUCCEEDED) }
+            task.results[request.requestId] = Json.of(mapOf("result" to controlJson(result.result), "artifacts" to artifacts) +
+                (result.ui?.let { mapOf("ui" to controlJson(it)) } ?: emptyMap()))
+            finish(access, task, request.requestId)
+        }
+    }
+
+    private fun settleFailure(task: Task, request: ParsedControlRequest, work: RequestWork, failure: Throwable) = synchronized(lock) {
+        val access = work.access
+        // 连接先撤销展示后再清理。此间延迟浮窗、执行或取消的异常交由断线结算。
+        if (runCatching { access.requirePresentationCurrent() }.isFailure) return@synchronized
+        val old = find(access, task.scope.taskSessionId, request.requestId)
+        if (old.state.terminal) return@synchronized
+        // 派发标记保留，仅接受与操作匹配的本机未开始证明。
+        val notStartedCode = when (val operation = request.operation) {
+            is ControlOperation.Screen -> (failure as? ScreenEffectNotStartedException)?.code
+            is ControlOperation.PluginInvoke -> when {
+                failure is PluginBackgroundPermissionDeniedBeforeStart -> "BACKGROUND_PERMISSION_REQUIRED"
+                failure is SmsSendBackgroundPermissionDeniedBeforeSystemEffect && operation.isSmsSend() -> "BACKGROUND_PERMISSION_REQUIRED"
+                else -> null
+            }
+            else -> null
+        }
+        val code = notStartedCode ?: (failure as? ControlRequestException)?.code ?: "CONTROL_EXECUTION_FAILED"
+        update(access, task.scope.taskSessionId, request.requestId) { saved ->
+            val row = task.withScreenEffectConfirmation(saved)
+            val interrupted = notStartedCode == null && (row.executionFence || failure is CancellationException)
+            if (row.screenEffectConfirmed || interrupted) row.settleInterrupted(code)
+            else row.copy(state = ControlRequestState.DENIED, execution = ControlExecutionStatus.NOT_STARTED, errorCode = code)
+        }
+        if (old.state == ControlRequestState.AWAITING_CONFIRMATION && code == "LOCAL_USER_REJECTED") {
+            publishApproval(task, request.requestId, waiting = false)
+        }
+        finish(access, task, request.requestId)
+    }
+
+    private fun completeWork(task: Task, request: ParsedControlRequest, work: RequestWork, cause: Throwable?) {
+        work.retirePresentation()
         try {
             synchronized(lock) {
-                requireOutput(access, deliveryEpoch)
-                val old = find(access, task.scope.taskSessionId, request.requestId)
-                if (old.state.terminal) return
-                if (request.operation is ControlOperation.Screen) {
-                    task.screenEffectConfirmations[request.requestId] = screenEffectConfirmation
-                }
-                task.activeRequestId = request.requestId
-                event(task, "turn/start", mapOf("turn" to ++task.turn, "request_id" to request.requestId))
+                val id = request.requestId
+                if (task.requests[id] !== work) return
+                // 排队或启动前取消时，执行体可能未进入。完成回调仍负责结算和清理。
+                val failure = work.pendingFailure ?: cause
+                if (failure is VirtualMachineError || failure is ThreadDeath) return
+                val settled = failure == null || settleWorkFailure(task, request, work, failure)
+                // 仅在已结算时清掉归属。断线时仍保留用于补齐历史的动作事实。
+                if (settled && runCatching { requireCurrentAccess(work.access) }.isSuccess) task.requests.remove(id)
             }
-            val result = executor.execute(PhoneExecutionContext(requestScope, access, request.parameterDigest,
-                beforeDispatch = {
-                    synchronized(lock) {
-                        requireOutput(access, deliveryEpoch)
-                        if (task.frozen) fail("CONTROL_TASK_CANCELLED")
-                        ledger.transaction { rows ->
-                            val old = rows.getValue("${access.principal.storageKey}:${request.requestId}")
-                            if (old.state.terminal) fail("CONTROL_REQUEST_CANCELLED")
-                            if (old.screenEffectConfirmed || screenEffectConfirmation.isConfirmed) fail("SCREEN_EFFECT_ALREADY_CONFIRMED")
-                            rows[old.key] = old.copy(state = ControlRequestState.RUNNING, executionFence = true)
-                        }
-                        changed()
-                    }
-                }, awaitingConfirmation = { waiting -> synchronized(lock) {
-                    update(access, task.scope.taskSessionId, request.requestId) { old ->
-                        old.copy(state = if (waiting) ControlRequestState.AWAITING_CONFIRMATION else ControlRequestState.ACCEPTED)
-                    }
-                    publishApproval(task, request.requestId, waiting)
-                } }, consumeSmsSendEffect = {
-                    synchronized(lock) {
-                        requireOutput(access, deliveryEpoch)
-                        if (task.frozen) fail("CONTROL_TASK_CANCELLED")
-                        val operation = request.operation as? ControlOperation.PluginInvoke
-                        if (operation?.pluginId != "org.openandroidintelligence.sms" ||
-                            operation.capabilityId != "org.openandroidintelligence.sms.send@1.0.0") {
-                            fail("SMS_EXECUTION_SCOPE_REQUIRED")
-                        }
-                        ledger.transaction { rows ->
-                            val old = rows.getValue("${access.principal.storageKey}:${request.requestId}")
-                            if (old.state.terminal) fail("CONTROL_REQUEST_CANCELLED")
-                            // 栅栏本身就是持久消费事实；第二次回调不能把 RUNNING 再解释成新许可。
-                            if (old.executionFence) fail("SMS_EFFECT_ALREADY_CONSUMED")
-                            rows[old.key] = old.copy(state = ControlRequestState.RUNNING, executionFence = true)
-                        }
-                        changed()
-                    }
-                }, confirmScreenEffect = { recordScreenEffect(access, task, request) },
-                screenEffectConfirmation = screenEffectConfirmation), request.operation)
-            synchronized(lock) {
-                val old = find(access, task.scope.taskSessionId, request.requestId)
-                if (old.state.terminal) {
-                    result.artifacts.forEach { it.bytes.fill(0) }
-                    return
-                }
-                requireOutput(access, deliveryEpoch)
-                if (!old.executionFence) fail("CONTROL_EXECUTION_FENCE_REQUIRED")
-                if (result.completion == PhoneControlCompletion.SMS_SEND_OUTCOME_UNKNOWN) {
-                    val operation = request.operation as? ControlOperation.PluginInvoke
-                    if (operation?.pluginId != "org.openandroidintelligence.sms" ||
-                        operation.capabilityId.substringBefore('@') != "org.openandroidintelligence.sms.send") {
-                        fail("SMS_EXECUTION_SCOPE_REQUIRED")
-                    }
-                    // 仅保留已消费的执行事实，不发布正文、产物或成功终态，也不返还发送许可。
-                    update(access, task.scope.taskSessionId, request.requestId) { it.copy(
-                        state = ControlRequestState.OUTCOME_UNKNOWN, execution = ControlExecutionStatus.UNKNOWN,
-                        errorCode = "SMS_SEND_OUTCOME_UNKNOWN") }
-                    finish(access, task, request.requestId)
-                    return
-                }
-                val delivery = contentDelivery(request.operation, result)
-                try {
-                    delivery?.verify?.invoke(access)
-                } catch (failure: ControlRequestException) {
-                    result.artifacts.forEach { it.bytes.fill(0) }
-                    if (delivery?.unavailable == null) throw failure
-                    requireOutput(access, deliveryEpoch)
-                    // 首次交付失权也只保留降级路径，后续每次读取仍须复核元数据许可。
-                    delivery.verify = null
-                    task.contentChecks[request.requestId] = delivery
-                    update(access, task.scope.taskSessionId, request.requestId) {
-                        it.copy(state = ControlRequestState.COMPLETED, execution = ControlExecutionStatus.SUCCEEDED)
-                    }
-                    finish(access, task, request.requestId)
-                    return
-                }
-                val seenArtifactIds = mutableSetOf<String>()
-                // 整批通过校验后才写入，冲突时保留原产物及其请求归属。
-                result.artifacts.forEach { artifact ->
-                    if (!Regex("[A-Za-z0-9_-]+").matches(artifact.id) || artifact.id.startsWith(RESULT_ARTIFACT_PREFIX)) {
-                        fail("CONTROL_ARTIFACT_INVALID")
-                    }
-                    if (!seenArtifactIds.add(artifact.id) || artifact.id in task.publishedArtifactIds) {
-                        fail("CONTROL_ARTIFACT_CONFLICT")
-                    }
-                }
-                task.publishedArtifactIds.addAll(seenArtifactIds)
-                if (delivery != null) task.contentChecks[request.requestId] = delivery
-                val artifacts = result.artifacts.map { artifact ->
-                    task.artifacts[artifact.id] = request.requestId to artifact.copy(bytes = artifact.bytes.copyOf())
-                    mapOf("artifactId" to artifact.id, "path" to "artifacts/${artifact.id}", "mimeType" to artifact.mimeType,
-                        "bytes" to artifact.bytes.size, "version" to artifact.version)
-                }
-                update(access, task.scope.taskSessionId, request.requestId) { it.copy(state = ControlRequestState.COMPLETED, execution = ControlExecutionStatus.SUCCEEDED) }
-                task.results[request.requestId] = Json.of(mapOf("result" to controlJson(result.result), "artifacts" to artifacts) +
-                    (result.ui?.let { mapOf("ui" to controlJson(it)) } ?: emptyMap()))
-                finish(access, task, request.requestId)
-            }
-        } catch (failure: Exception) {
-            synchronized(lock) {
-                val old = find(access, task.scope.taskSessionId, request.requestId)
-                if (!old.state.terminal) {
-                    // 派发标记保留。只有本进程可信屏幕端口能证明首个系统调用尚未发生。
-                    val notStarted = (failure as? ScreenEffectNotStartedException)?.takeIf { request.operation is ControlOperation.Screen }
-                    val code = notStarted?.code ?: (failure as? ControlRequestException)?.code ?: "CONTROL_EXECUTION_FAILED"
-                    update(access, task.scope.taskSessionId, request.requestId) { saved ->
-                        val row = task.withScreenEffectConfirmation(saved)
-                        val interrupted = notStarted == null && (row.executionFence || failure is CancellationException)
-                        if (row.screenEffectConfirmed || interrupted) row.settleInterrupted(code)
-                        else row.copy(state = ControlRequestState.DENIED,
-                            execution = ControlExecutionStatus.NOT_STARTED, errorCode = code)
-                    }
-                    if (old.state == ControlRequestState.AWAITING_CONFIRMATION && failure is ControlRequestException && code == "LOCAL_USER_REJECTED") {
-                        publishApproval(task, request.requestId, waiting = false)
-                    }
-                    finish(access, task, request.requestId)
-                }
-            }
-        } finally { synchronized(lock) {
-            task.jobs.remove(request.requestId)
-            task.screenEffectConfirmations.remove(request.requestId)
-            // 连接失权时保留最小归属，直到 connectionClosed 补齐历史闭合；正常、取消和急停仍即时释放。
-            if (stopped || task.frozen || runCatching { executor.requireCurrentAccess(access) }.isSuccess) {
-                task.access.remove(request.requestId)
-            }
-        } }
+        } finally {
+            work.supervisor.complete()
+        }
     }
 
     private fun recordScreenEffect(access: ControlAccessBinding, task: Task, request: ParsedControlRequest) = synchronized(lock) {
@@ -287,7 +395,7 @@ class PhoneControlBus(
             val old = rows["${access.principal.storageKey}:$id"] ?: fail("CONTROL_REQUEST_NOT_FOUND")
             if (old.taskSessionId != task.scope.taskSessionId) fail("CONTROL_REQUEST_NOT_FOUND")
             if (old.state.terminal) fail("CONTROL_REQUEST_CANCELLED")
-            if (!task.scope.permits(access, processEpoch) || task.access[id] != access || task.activeRequestId != id) {
+            if (!task.scope.permits(access, processEpoch) || task.requests[id]?.access != access || task.activeRequestId != id) {
                 fail("SCREEN_EXECUTION_SCOPE_REQUIRED")
             }
             if (!old.executionFence || old.state != ControlRequestState.RUNNING) fail("CONTROL_EXECUTION_FENCE_REQUIRED")
@@ -299,7 +407,7 @@ class PhoneControlBus(
     /** 在总线锁内结算中断时，合并同一任务的进程内确认。已有终态保持有效。 */
     private fun Task.withScreenEffectConfirmation(row: ControlRequestMetadata): ControlRequestMetadata {
         if (row.state.terminal || !row.executionFence || row.screenEffectConfirmed) return row
-        return if (screenEffectConfirmations[row.requestId]?.isConfirmed == true) row.copy(screenEffectConfirmed = true) else row
+        return if (requests[row.requestId]?.screenEffectConfirmation?.isConfirmed == true) row.copy(screenEffectConfirmed = true) else row
     }
 
     private fun publishApproval(task: Task, requestId: String, waiting: Boolean) {
@@ -323,9 +431,13 @@ class PhoneControlBus(
             next
         }
         if (cancelled) {
-            executor.cancel(ControlRequestScope(task.scope, op.targetRequestId))
-            task.jobs[op.targetRequestId]?.cancel()
-            finish(access, task, op.targetRequestId)
+            val work = task.requests[op.targetRequestId]
+            work?.retirePresentation()
+            closeRemoteConnectionResources(
+                { executor.cancel(ControlRequestScope(task.scope, op.targetRequestId)) },
+                { work?.job?.cancel(); Unit },
+                { finish(access, task, op.targetRequestId) },
+            )
         }
         task.results[request.requestId] = Json.of(mapOf("result" to minimal(target, resultAvailable(access, task, target.requestId))))
         finish(access, task, request.requestId)
@@ -347,14 +459,22 @@ class PhoneControlBus(
     }
 
     fun cancelTask(access: ControlAccessBinding, taskId: String): JsonValue = synchronized(lock) {
-        executor.requireCurrentAccess(access)
+        requireCurrentAccess(access)
         if (taskId == "control-bus") fail("CONTROL_BUS_CANNOT_CANCEL")
         val task = task(access, taskId)
         task.frozen = true
+        task.requests.values.forEach(RequestWork::retirePresentation)
         val pending = ledger.transaction { rows -> rows.values.filter { it.ownerKey == access.principal.storageKey && it.taskSessionId == taskId && !it.state.terminal }.map { old ->
             task.withScreenEffectConfirmation(old).settleInterrupted("CONTROL_TASK_CANCELLED").also { rows[it.key] = it }
         } }
-        pending.forEach { item -> executor.cancel(ControlRequestScope(task.scope, item.requestId)); task.jobs[item.requestId]?.cancel(); finish(access, task, item.requestId) }
+        closeRemoteConnectionResources(*pending.map { item ->
+            val work = task.requests[item.requestId]
+            { closeRemoteConnectionResources(
+                { executor.cancel(ControlRequestScope(task.scope, item.requestId)) },
+                { work?.job?.cancel(); Unit },
+                { finish(access, task, item.requestId) },
+            ) }
+        }.toTypedArray())
         Json.of(mapOf("accepted" to true))
     }
 
@@ -363,43 +483,64 @@ class PhoneControlBus(
         if (stopped) return@synchronized
         stopped = true
         deliveryEpoch++
-        val pending = ledger.transaction { rows -> rows.values.filter { !it.state.terminal }.map { old ->
-            val task = tasks["${old.ownerKey}:${old.taskSessionId}"]
-            (task?.withScreenEffectConfirmation(old) ?: old).settleInterrupted("LOCAL_EMERGENCY_STOP").also { rows[it.key] = it }
-        } }
-        tasks.values.forEach { task ->
+        val inFlight = tasks.values.flatMap { task ->
             task.frozen = true
-            task.artifacts.values.forEach { it.second.bytes.fill(0) }
-            task.artifacts.clear()
-            task.publishedArtifactIds.clear()
-            task.results.clear()
-            task.records.clear()
-            task.activeRequestId = null
-            task.revision++
-            pending.filter { it.ownerKey == task.scope.principal.storageKey && it.taskSessionId == task.scope.taskSessionId }.forEach { row ->
-                executor.cancel(ControlRequestScope(task.scope, row.requestId)); task.jobs[row.requestId]?.cancel()
-            }
+            task.requests.values.forEach(RequestWork::retirePresentation)
+            task.requests.map { (id, work) -> ControlRequestScope(task.scope, id) to work }
         }
-        changed()
+        closeRemoteConnectionResources(
+            { ledger.transaction { rows -> rows.values.filter { !it.state.terminal }.forEach { old ->
+                val task = tasks["${old.ownerKey}:${old.taskSessionId}"]
+                rows[old.key] = (task?.withScreenEffectConfirmation(old) ?: old).settleInterrupted("LOCAL_EMERGENCY_STOP")
+            } } },
+            { tasks.values.forEach { task ->
+                task.artifacts.values.forEach { it.second.bytes.fill(0) }
+                task.artifacts.clear()
+                task.publishedArtifactIds.clear()
+                task.results.clear()
+                task.records.clear()
+                task.contentChecks.clear()
+                task.activeRequestId = null
+                task.revision++
+            } },
+            *inFlight.map { (requestScope, work) ->
+                { closeRemoteConnectionResources({ executor.cancel(requestScope) }, { work.job.cancel() }) }
+            }.toTypedArray(),
+            { directories.clear(); changed() },
+        )
     }
 
     /** 断开只结束该连接代际自己的在途请求，并为后继同授权代次留下可读的完整轮次历史。 */
-    fun connectionClosed(access: ControlAccessBinding) = synchronized(lock) {
-        val cleanup = tasks.values.flatMap { task ->
-            val ids = task.access.filterValues { it == access }.keys.toList().sortedBy { it != task.activeRequestId }
-            ids.map { id ->
-                {
-                    var alreadySucceeded = false
-                    closeRemoteConnectionResources(
-                        { alreadySucceeded = closeRequestForConnection(access, task, id) },
-                        { if (!alreadySucceeded) executor.cancel(ControlRequestScope(task.scope, id)) },
-                        { task.jobs.remove(id)?.let { if (!alreadySucceeded) it.cancel() }; Unit },
-                        { task.access.remove(id); if (task.activeRequestId == id) task.activeRequestId = null },
-                    )
+    fun connectionClosed(access: ControlAccessBinding) {
+        access.retirePresentation()
+        synchronized(lock) {
+            val cleanup = tasks.values.flatMap { task ->
+                val pending = task.requests.entries.filter { it.value.access == access }
+                    .sortedBy { it.key != task.activeRequestId }.map { it.key to it.value }
+                pending.map { (id, work) ->
+                    work.retirePresentation()
+                    val settle: () -> Unit = {
+                        var alreadySucceeded = false
+                        var settled = false
+                        closeRemoteConnectionResources(
+                            {
+                                alreadySucceeded = try { closeRequestForConnection(access, task, id) }
+                                catch (_: IllegalStateException) { closeRequestForConnection(access, task, id) }
+                                settled = true
+                            },
+                            { if (!alreadySucceeded) executor.cancel(ControlRequestScope(task.scope, id)) },
+                            { if (!alreadySucceeded) work.job.cancel() },
+                            {
+                                if (settled) task.requests.remove(id, work)
+                                if (task.activeRequestId == id) task.activeRequestId = null
+                            },
+                        )
+                    }
+                    settle
                 }
             }
+            closeRemoteConnectionResources(*cleanup.toTypedArray(), { changed() })
         }
-        closeRemoteConnectionResources(*cleanup.toTypedArray(), { changed() })
     }
 
     /** 补齐断线请求的最小终态记录；已有正文和终态绝不因连接关闭被重写或重复发布。 */
@@ -452,7 +593,7 @@ class PhoneControlBus(
         JsonFields.int(JsonFields.obj(JsonFields.field(requestEvent(record), "data")), "turn")
 
     fun receipt(access: ControlAccessBinding, taskId: String, requestId: String): JsonValue = synchronized(lock) {
-        executor.requireCurrentAccess(access)
+        requireCurrentAccess(access)
         val row = find(access, taskId, requestId)
         val result = deliveryResult(access, tasks[key(access, taskId)], requestId) as? JsonValue.JObject
         val fields = minimal(row, result != null).toMutableMap()
@@ -475,7 +616,7 @@ class PhoneControlBus(
         Json.of(mapOf("type" to "snapshot", "header" to mapOf("version" to 3, "id" to taskId, "createdAt" to task.createdAt,
             "cwd" to "phone-capabilities", "isSeeded" to false), "cursor" to through, "nextTurn" to task.turn + 1, "records" to matching.takeLast(maxMessages).map { sanitizeRecord(access,task,it) },
             "hasMore" to (matching.size > maxMessages), "assistantStream" to mapOf("revision" to task.revision),
-            "projections" to mapOf("asOfSeq" to cursor, "values" to projections(ledger.transaction { rows -> rows.values.filter { it.ownerKey == access.principal.storageKey && it.taskSessionId == taskId } }))))
+            "projections" to mapOf("asOfSeq" to cursor, "values" to projections(pendingRowsByTask(access.principal.storageKey)[taskId].orEmpty()))))
     }
 
     fun artifact(access: ControlAccessBinding, taskId: String, artifactId: String): ControlArtifact = synchronized(lock) {
@@ -503,7 +644,7 @@ class PhoneControlBus(
         val fallback = delivery.unavailable ?: return null
         val verify = delivery.verifyUnavailable ?: return fallback
         val allowed = runCatching { verify(access) }.isSuccess
-        executor.requireCurrentAccess(access)
+        requireCurrentAccess(access)
         return fallback.takeIf { allowed }
     }
 
@@ -534,7 +675,7 @@ class PhoneControlBus(
         val verify = delivery.verify ?: return false
         if (runCatching { verify(access) }.isSuccess) return true
         // 旧连接在回读期间失效时，断开这次交付，同一拥有者重连后仍可重新复核本机许可。
-        executor.requireCurrentAccess(access)
+        requireCurrentAccess(access)
         delivery.verify = null
         task.results.remove(id)
         task.artifacts.entries.filter { it.value.first == id }.forEach { (artifactId,artifact) ->
@@ -567,9 +708,7 @@ class PhoneControlBus(
         if (id != null && !contentCurrent(access,task,id)) {
             // 流式块不再携带旧text；后续新的projection、ACK与能力结果照常可达。
             return@synchronized Json.of(mapOf("type" to "projection","key" to "execution",
-                "value" to executionProjection(ledger.transaction { rows -> rows.values.filter {
-                    it.ownerKey == access.principal.storageKey && it.taskSessionId == taskId
-                } })))
+                "value" to executionProjection(pendingRowsByTask(access.principal.storageKey)[taskId].orEmpty())))
         }
         sanitizeRecord(access,task,value)
     }
@@ -599,7 +738,7 @@ class PhoneControlBus(
     private fun conflict(old: ControlRequestMetadata, new: ControlRequestMetadata) {
         if (old.taskSessionId != new.taskSessionId || old.parameterDigest != new.parameterDigest || old.operation != new.operation) fail("REQUEST_ID_CONFLICT")
     }
-    private fun find(access: ControlAccessBinding, taskId: String, requestId: String): ControlRequestMetadata = ledger.transaction { rows ->
+    private fun find(access: ControlAccessBinding, taskId: String, requestId: String): ControlRequestMetadata = ledger.read { rows ->
         val old = rows["${access.principal.storageKey}:$requestId"] ?: fail("CONTROL_REQUEST_NOT_FOUND")
         if (old.taskSessionId != taskId) fail("CONTROL_REQUEST_NOT_FOUND")
         old
@@ -611,7 +750,7 @@ class PhoneControlBus(
         }; changed()
     }
     private fun finish(access: ControlAccessBinding, task: Task, id: String) {
-        if (stopped || runCatching { executor.requireCurrentAccess(access) }.isFailure) return
+        if (stopped || runCatching { requireCurrentAccess(access) }.isFailure) return
         val complete = receipt(access, task.scope.taskSessionId, id)
         val fullText = Json.canonical(complete)
         val seq = task.records.size
@@ -672,6 +811,7 @@ class PhoneControlBus(
     }
 
     private fun publish(task: Task, record: JsonValue.JObject) {
+        directories.remove(task.scope.principal.storageKey)
         task.records += record
         task.revision++
         changed()
@@ -688,6 +828,10 @@ class PhoneControlBus(
         "execution" to mapOf("status" to row.execution.wire), "resultAvailable" to available,
         "error" to row.errorCode?.let { mapOf("code" to it, "message" to strings.requestFailed) })
     private fun fail(code: String): Nothing = throw ControlRequestException(code)
+
+    private companion object {
+        val ledgerLogger: Logger = Logger.getLogger("PhoneControlBus")
+    }
 }
 
 internal fun controlJson(value: ControlValue): JsonValue = when (value) {

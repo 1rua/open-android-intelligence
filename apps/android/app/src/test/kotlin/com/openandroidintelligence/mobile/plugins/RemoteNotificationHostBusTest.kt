@@ -3,12 +3,23 @@ package com.openandroidintelligence.mobile.plugins
 import android.app.Application
 import android.app.KeyguardManager
 import androidx.activity.ComponentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.control.remote.ControlAccessBinding
+import com.openandroidintelligence.control.remote.ControlOperation
 import com.openandroidintelligence.control.remote.ControlOrigin
 import com.openandroidintelligence.control.remote.ControlRequestException
+import com.openandroidintelligence.control.remote.ControlRequestState
 import com.openandroidintelligence.control.remote.ParsedControlRequest
+import com.openandroidintelligence.control.remote.PhoneControlExecutor
+import com.openandroidintelligence.control.remote.PhoneExecutionContext
+import com.openandroidintelligence.control.remote.PluginBackgroundPermissionDeniedBeforeStart
 import com.openandroidintelligence.control.remote.RemoteControlPrincipal
+import com.openandroidintelligence.encrypted.store.AesGcmEncryptedBlobStore
+import com.openandroidintelligence.encrypted.store.ControlMetadataStore
+import com.openandroidintelligence.encrypted.store.FileEncryptedOutboxPersistence
 import com.openandroidintelligence.gateway.remote.facade.ControlRequestParser
 import com.openandroidintelligence.gateway.remote.facade.PhoneControlBus
 import com.openandroidintelligence.gateway.schema.Json
@@ -22,9 +33,16 @@ import com.openandroidintelligence.notification.control.NotificationPolicyPort
 import com.openandroidintelligence.notification.control.NotificationPolicySnapshot
 import com.openandroidintelligence.notification.control.NotificationPolicyUpdate
 import com.openandroidintelligence.notification.control.NotificationPolicyUpdateOutcome
+import com.openandroidintelligence.plugin.pkg.PluginIdentity
+import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.job
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.runBlocking
@@ -32,6 +50,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -108,6 +127,28 @@ class RemoteNotificationHostBusTest {
         providerUnavailable = null
         assertOnlyReceipt(second)
         assertEquals(0, confirmations)
+    }
+
+    @Test
+    fun 第三方只读能力在两档免确认模式下均能交付正文() = withPhoneHost(providerId = "org.example.review-notifications") { host, phone, _ ->
+        val providerId = "org.example.review-notifications"
+        val capability = host.entries(providerId).single().key
+        phone.register(access) { true }.use {
+            val bus = phone.bus
+            val task = bus.create(access)
+            listOf(CapabilityAuthorizationMode.READ_ONLY, CapabilityAuthorizationMode.AUTOMATIC).forEachIndexed { index, mode ->
+                host.setCapabilityPolicy(providerId, capability, CapabilityPolicy(mode = mode))
+                val request = dataRequest("third-party-read-tier-$index", providerId, capabilityId = capability)
+                val receipt = submitAndRead(bus, task, request)
+                assertEquals(mode.name, "completed", JsonFields.string(receipt, "state"))
+                assertTrue(Json.canonical(receipt).contains("仅由通知提供者返回的标记"))
+            }
+            assertFalse(bus.eventsSince(access, task, -1).any { event ->
+                Json.canonical(event).contains("approval/asked")
+            })
+            assertEquals(0, confirmations)
+            assertEquals(2, systemQueries.size)
+        }
     }
 
     @Test
@@ -302,6 +343,238 @@ class RemoteNotificationHostBusTest {
     }
 
     @Test
+    fun 通知自动允许不能借用其他插件的后台许可() = verifyBackgroundDenial(BundledPlugin.NOTIFICATIONS)
+
+    @Test
+    fun 通话自动允许不能借用其他插件的后台许可() = verifyBackgroundDenial(BundledPlugin.CALL_LOG)
+
+    @Test
+    fun 派发落盘后锁屏且无独立后台许可时通话提供者不执行() =
+        withPhoneHost(BundledPlugin.CALL_LOG, enableSmsBackground = true) { host, phone, _ ->
+            host.setCapabilityPolicy(CALL_LOG_PLUGIN_ID, "$CALL_LOG_PLUGIN_ID.query@1.0.0",
+                CapabilityPolicy(mode = CapabilityAuthorizationMode.AUTOMATIC))
+            val request = dataRequest("call-log-locked-during-dispatch", CALL_LOG_PLUGIN_ID)
+            val keyguard = testKeyguard()
+            val receipt = try {
+                readAfterDispatchTransition(phone, request) { keyguard.setKeyguardLocked(true) }
+            } finally { keyguard.setKeyguardLocked(false) }
+            assertBackgroundNotStarted(receipt)
+            assertEquals(0, confirmations)
+        }
+
+    @Test
+    fun 派发落盘后退到后台时临时批准不能替代后台许可() =
+        withPhoneHost(BundledPlugin.CALL_LOG, enableSmsBackground = true) { host, phone, _ ->
+            host.setCapabilityPolicy(CALL_LOG_PLUGIN_ID, "$CALL_LOG_PLUGIN_ID.query@1.0.0",
+                CapabilityPolicy(mode = CapabilityAuthorizationMode.MANUAL))
+            val request = dataRequest("call-log-background-during-dispatch", CALL_LOG_PLUGIN_ID)
+            val lifecycle = ProcessLifecycleOwner.get().lifecycle as LifecycleRegistry
+            val foreground = lifecycle.currentState
+            assertTrue(foreground.isAtLeast(Lifecycle.State.STARTED))
+            val receipt = try {
+                readAfterDispatchTransition(phone, request) {
+                    assertEquals(1, confirmations)
+                    // 模拟进程已收到退到后台事件，将切换固定在账本写入之后。
+                    lifecycle.currentState = Lifecycle.State.CREATED
+                }
+            } finally { lifecycle.currentState = foreground }
+            assertBackgroundNotStarted(receipt)
+            assertEquals(1, confirmations)
+        }
+
+    @Test
+    fun 派发落盘后锁屏且具备独立后台许可时仍可读取() = withPhoneHost(BundledPlugin.SMS) { host, phone, _ ->
+        host.setCapabilityPolicy(SMS_PLUGIN_ID, PairingGrantCapabilities.SMS,
+            CapabilityPolicy(mode = CapabilityAuthorizationMode.AUTOMATIC))
+        host.setBackgroundEnabled(SMS_PLUGIN_ID, true)
+        val request = dataRequest("sms-locked-during-dispatch", SMS_PLUGIN_ID)
+        val keyguard = testKeyguard()
+        val receipt = try {
+            readAfterDispatchTransition(phone, request) { keyguard.setKeyguardLocked(true) }
+        } finally { keyguard.setKeyguardLocked(false) }
+        assertEquals("completed", JsonFields.string(receipt, "state"))
+        assertEquals("succeeded", JsonFields.string(JsonFields.obj(JsonFields.field(receipt, "execution")), "status"))
+        assertEquals(true, JsonFields.bool(receipt, "resultAvailable"))
+        assertEquals(1, systemQueries.size)
+        assertEquals(0, confirmations)
+    }
+
+    @Test
+    fun 插件已启动才锁屏时禁止提供者读取并保留未知回执() {
+        val keyguard = testKeyguard()
+        withPhoneHost(BundledPlugin.CALL_LOG, enableSmsBackground = true, beforePrimitive = { primitive ->
+            if (primitive == "kernel.call-log.read") keyguard.setKeyguardLocked(true)
+        }) { host, phone, _ ->
+            host.setCapabilityPolicy(CALL_LOG_PLUGIN_ID, "$CALL_LOG_PLUGIN_ID.query@1.0.0",
+                CapabilityPolicy(mode = CapabilityAuthorizationMode.AUTOMATIC))
+            phone.register(access) { true }.use {
+                val receipt = try {
+                    submitAndRead(phone.bus, phone.bus.create(access), dataRequest("call-log-locked-after-start", CALL_LOG_PLUGIN_ID))
+                } finally { keyguard.setKeyguardLocked(false) }
+                assertTrue(systemQueries.isEmpty())
+                assertEquals("outcome_unknown", JsonFields.string(receipt, "state"))
+                assertEquals("unknown", JsonFields.string(JsonFields.obj(JsonFields.field(receipt, "execution")), "status"))
+                assertEquals("BACKGROUND_PERMISSION_REQUIRED", JsonFields.string(JsonFields.obj(JsonFields.field(receipt, "error")), "code"))
+            }
+        }
+    }
+
+    @Test
+    fun 已执行的插件即使抛出未开始异常也保留未知回执() = withDataHost(BundledPlugin.CALL_LOG) { host, bus ->
+        host.setCapabilityPolicy(CALL_LOG_PLUGIN_ID, "$CALL_LOG_PLUGIN_ID.query@1.0.0",
+            CapabilityPolicy(mode = CapabilityAuthorizationMode.AUTOMATIC))
+        val runtimeType = PluginKernel.RUNTIME_PROTECTED_WASM
+        val runtime = host.runtimes.getValue(runtimeType)
+        host.runtimes[runtimeType] = object : PluginRuntime {
+            override fun invoke(identity: PluginIdentity, budget: ResourceBudget, input: ByteArray): ByteArray {
+                runtime.invoke(identity, budget, input)
+                throw PluginBackgroundPermissionDeniedBeforeStart()
+            }
+        }
+        val request = dataRequest("call-log-forged-not-started", CALL_LOG_PLUGIN_ID)
+        val receipt = submitAndRead(bus, bus.create(access), request)
+        assertEquals(1, systemQueries.size)
+        assertEquals("outcome_unknown", JsonFields.string(receipt, "state"))
+        assertEquals("unknown", JsonFields.string(JsonFields.obj(JsonFields.field(receipt, "execution")), "status"))
+    }
+
+    private fun testKeyguard() = shadowOf(ApplicationProvider.getApplicationContext<Application>().getSystemService(KeyguardManager::class.java))
+
+    private fun assertBackgroundNotStarted(receipt: JsonValue.JObject) {
+        assertTrue(systemQueries.isEmpty())
+        assertEquals("denied", JsonFields.string(receipt, "state"))
+        assertEquals("not_started", JsonFields.string(JsonFields.obj(JsonFields.field(receipt, "execution")), "status"))
+        assertEquals("BACKGROUND_PERMISSION_REQUIRED", JsonFields.string(JsonFields.obj(JsonFields.field(receipt, "error")), "code"))
+        assertEquals(false, JsonFields.bool(receipt, "resultAvailable"))
+    }
+
+    private suspend fun CoroutineScope.readAfterDispatchTransition(phone: RemotePhoneControlComposition,
+        request: ParsedControlRequest, onDispatched: () -> Unit): JsonValue.JObject {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val blob = AesGcmEncryptedBlobStore(
+            FileEncryptedOutboxPersistence(File(app.noBackupFilesDir, "${request.requestId}-dispatch-test.enc")),
+            TestDocumentKeys.getOrCreate(),
+        )
+        val ledger = ControlMetadataStore(blob)
+        val rowKey = "${access.principal.storageKey}:${request.requestId}"
+        val dispatched = CompletableDeferred<Unit>()
+        val resumeExecution = CountDownLatch(1)
+        val executor = object : PhoneControlExecutor by phone {
+            override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation) =
+                phone.execute(context.copy(beforeDispatch = {
+                    context.beforeDispatch()
+                    dispatched.complete(Unit)
+                    check(resumeExecution.await(10, TimeUnit.SECONDS))
+                }), operation)
+        }
+        val bus = PhoneControlBus(this, ledger, executor, phone.bus.strings)
+        return phone.register(access) { true }.use {
+            val task = bus.create(access)
+            bus.submit(access, task, request)
+            try {
+                dispatched.await()
+                val running = ledger.read { it.getValue(rowKey) }
+                assertTrue(running.executionFence)
+                assertEquals(ControlRequestState.RUNNING, running.state)
+                onDispatched()
+            } finally { resumeExecution.countDown() }
+            coroutineContext.job.children.toList().joinAll()
+            val receipt = requireNotNull(JsonFields.obj(bus.receipt(access, task, request.requestId)))
+            val committed = ledger.read { it.getValue(rowKey) }
+            assertTrue(committed.executionFence)
+            assertTrue(committed.state.terminal)
+            assertEquals(committed, ControlMetadataStore(blob).read { it.getValue(rowKey) })
+            assertEquals(receipt, bus.submit(access, task, request))
+            receipt
+        }
+    }
+
+    private fun verifyBackgroundDenial(plugin: BundledPlugin) = withPhoneHost(plugin, enableSmsBackground = true) { host, phone, grants ->
+        val entry = host.entries(plugin.pluginId).single { it.id == "${plugin.pluginId}.query" }
+        host.setCapabilityPolicy(plugin.pluginId, entry.key, CapabilityPolicy(mode = CapabilityAuthorizationMode.AUTOMATIC))
+        assertTrue(host.isBackgroundEnabled(SMS_PLUGIN_ID))
+        assertTrue(grants.state.value?.asKernelGrant()?.backgroundSync == true)
+        assertFalse(host.isBackgroundEnabled(plugin.pluginId))
+        phone.register(access) { true }.use {
+            val task = phone.bus.create(access)
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val keyguard = shadowOf(app.getSystemService(KeyguardManager::class.java))
+            keyguard.setKeyguardLocked(true)
+            try {
+                val denied = submitAndRead(phone.bus, task, dataRequest("read-with-foreign-background-grant", plugin.pluginId))
+                assertEquals("denied", JsonFields.string(denied, "state"))
+                assertEquals("not_started", JsonFields.string(JsonFields.obj(JsonFields.field(denied, "execution")), "status"))
+                assertEquals("BACKGROUND_PERMISSION_REQUIRED", JsonFields.string(JsonFields.obj(JsonFields.field(denied, "error")), "code"))
+                assertTrue(systemQueries.isEmpty())
+                assertEquals(0, confirmations)
+            } finally { keyguard.setKeyguardLocked(false) }
+            val allowed = submitAndRead(phone.bus, task, dataRequest("read-on-return-to-foreground", plugin.pluginId))
+            assertEquals("completed", JsonFields.string(allowed, "state"))
+            assertEquals(1, systemQueries.size)
+            assertEquals(0, confirmations)
+        }
+    }
+
+    @Test
+    fun 前台通知的完成回执在锁屏后仍可复查但不交付正文() = withPhoneHost(enableSmsBackground = true) { host, phone, _ ->
+        val entry = host.entries(NOTIFICATION_PLUGIN_ID).single { it.id == "$NOTIFICATION_PLUGIN_ID.query" }
+        host.setCapabilityPolicy(NOTIFICATION_PLUGIN_ID, entry.key, CapabilityPolicy(mode = CapabilityAuthorizationMode.AUTOMATIC))
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val keyguard = shadowOf(app.getSystemService(KeyguardManager::class.java))
+        phone.register(access) { true }.use {
+            val task = phone.bus.create(access)
+            val request = notificationQuery("locked-after-completed-read")
+            val beforeLock = submitAndRead(phone.bus, task, request)
+            assertEquals(true, JsonFields.bool(beforeLock, "resultAvailable"))
+            keyguard.setKeyguardLocked(true)
+            try {
+                val receipt = JsonFields.obj(phone.bus.receipt(access, task, request.requestId))
+                assertEquals("completed", JsonFields.string(receipt, "state"))
+                assertEquals("succeeded", JsonFields.string(JsonFields.obj(JsonFields.field(receipt, "execution")), "status"))
+                assertEquals(false, JsonFields.bool(receipt, "resultAvailable"))
+                assertEquals(1, systemQueries.size)
+                assertEquals(0, confirmations)
+            } finally { keyguard.setKeyguardLocked(false) }
+        }
+    }
+
+    @Test
+    fun 插件并发名额已满时另一项读取的账本保持未派发() {
+        val providerEntered = CompletableDeferred<Unit>()
+        val releaseProvider = CompletableDeferred<Unit>()
+        withPhoneHost(beforeProviderRead = {
+            providerEntered.complete(Unit)
+            releaseProvider.await()
+        }) { host, phone, _ ->
+            val entry = host.entries(NOTIFICATION_PLUGIN_ID).single()
+            host.setCapabilityPolicy(NOTIFICATION_PLUGIN_ID, entry.key, CapabilityPolicy(mode = CapabilityAuthorizationMode.AUTOMATIC))
+            phone.register(access) { true }.use {
+                val first = phone.bus.create(access)
+                val second = phone.bus.create(access)
+                val running = notificationQuery("notification-slot-holder")
+                val busy = notificationQuery("notification-slot-busy")
+                phone.bus.submit(access, first, running)
+                try {
+                    withTimeout(3_000) { providerEntered.await() }
+                    val entered = JsonFields.obj(phone.bus.receipt(access, first, running.requestId))
+                    assertEquals("running", JsonFields.string(entered, "state"))
+                    phone.bus.submit(access, second, busy)
+                    val receipt = withTimeout(3_000) {
+                        phone.bus.changes.map { JsonFields.obj(phone.bus.receipt(access, second, busy.requestId)) }
+                            .first { JsonFields.string(it, "state") in setOf("denied", "outcome_unknown", "completed") }
+                    }
+                    assertEquals("PLUGIN_BUDGET_EXCEEDED", JsonFields.string(JsonFields.obj(JsonFields.field(receipt, "error")), "code"))
+                    assertEquals("not_started", JsonFields.string(JsonFields.obj(JsonFields.field(receipt, "execution")), "status"))
+                    assertEquals("denied", JsonFields.string(receipt, "state"))
+                } finally { releaseProvider.complete(Unit) }
+                coroutineContext.job.children.toList().joinAll()
+                assertEquals("completed", JsonFields.string(JsonFields.obj(phone.bus.receipt(access, first, running.requestId)), "state"))
+                assertEquals(1, systemQueries.size)
+            }
+        }
+    }
+
+    @Test
     fun automaticSmsReadKeepsScopeBackgroundAndWriteConfirmation() = withDataHost(BundledPlugin.SMS) { host, bus ->
         host.setBackgroundEnabled(SMS_PLUGIN_ID, false)
         assertFalse(host.isBackgroundEnabled(SMS_PLUGIN_ID))
@@ -346,6 +619,9 @@ class RemoteNotificationHostBusTest {
     private fun withPhoneHost(plugin: BundledPlugin = BundledPlugin.NOTIFICATIONS, providerId: String = plugin.pluginId,
         seedSmsJob: Boolean = false,
         allowNotificationSchedule: Boolean = false,
+        enableSmsBackground: Boolean = false,
+        beforePrimitive: (String) -> Unit = {},
+        beforeProviderRead: suspend () -> Unit = {},
         verify: suspend CoroutineScope.(ProductionPluginHost, RemotePhoneControlComposition, PairingGrantStateHolder) -> Unit) = runBlocking {
         assumeTrue(BuildConfig.ALLOW_RUNTIME_PLUGINS)
         val app = ApplicationProvider.getApplicationContext<Application>()
@@ -362,6 +638,7 @@ class RemoteNotificationHostBusTest {
                 override fun availability(): String? = providerUnavailable
                 override suspend fun invoke(context: LocalGrantContext, input: ByteArray): ByteArray {
                     providerFailure?.let { throw com.openandroidintelligence.kernel.CapabilityDenied(it) }
+                    beforeProviderRead()
                     systemQueries.add(context.accountId to Json.parse(input.decodeToString()))
                     return """{"records":[{"id":"notification-42","text":"仅由通知提供者返回的标记"}]}""".encodeToByteArray()
                 }
@@ -376,10 +653,12 @@ class RemoteNotificationHostBusTest {
                 val host = thirdPartyOnlyHost(app, grants, trust, NativePluginLoader(trust), "notification-bus-test")
                 host.installStore.install(if (providerId == plugin.pluginId) TestAlpPackages.compiledBundledPackage(plugin)
                     else TestAlpPackages.compiledNotificationsPackage(providerId, background = allowNotificationSchedule))
+                if (enableSmsBackground) host.installStore.install(TestAlpPackages.compiledBundledPackage(BundledPlugin.SMS))
                 val jobDocs = if (seedSmsJob) EncryptedDocuments(app, "remote-job-status-test", TestDocumentKeys) else null
                 host.attach(PluginKernel(HostEnvelope(host.hostCapabilities), PhoneLimits(host.phoneCapabilities),
                     host.runtimes, audit, trust, host.nativeLoader, host.selector, grants::currentKernelGrant,
                     mediate = { call, primitive, input ->
+                        beforePrimitive(primitive)
                         if (primitive == "kernel.scheduler.read" && jobDocs != null) {
                             val args = requireNotNull(JsonFields.obj(Json.parse(input.decodeToString())))
                             if (jobDocs.read(smsJobId) == null) seedCompletedSmsJob(host, call, jobDocs)
@@ -388,6 +667,11 @@ class RemoteNotificationHostBusTest {
                     }, authorizeInvocation = host::authorizeKernelInvocation))
                 host.enable(providerId, true)
                 host.grant(providerId, true)
+                if (enableSmsBackground) {
+                    host.enable(SMS_PLUGIN_ID, true)
+                    host.grant(SMS_PLUGIN_ID, true)
+                    host.setBackgroundEnabled(SMS_PLUGIN_ID, true)
+                }
 
                 withTimeout(15_000) {
                     RemotePhoneControlComposition(app, this, host, grants, metadataKeyProvider = TestDocumentKeys,
