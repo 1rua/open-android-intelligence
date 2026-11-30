@@ -3,6 +3,7 @@ package com.openandroidintelligence.conversation.data.remote
 import com.openandroidintelligence.conversation.remote.ModelKey
 import com.openandroidintelligence.conversation.remote.ReasoningEffortOption
 import com.openandroidintelligence.conversation.remote.SessionModelOption
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
@@ -32,10 +33,10 @@ class HarnessModelContractTest {
                 assertEquals(obj(), args)
                 catalog(listOf(
                     obj("id" to first.providerId, "name" to "提供商甲", "models" to listOf(
-                        obj("id" to first.modelId, "name" to "模型甲"),
+                        obj("id" to first.modelId, "name" to "同名模型"),
                     )),
                     obj("id" to second.providerId, "name" to "提供商乙", "models" to listOf(
-                        obj("id" to second.modelId, "name" to "模型乙", "reasoning" to obj(
+                        obj("id" to second.modelId, "name" to "同名模型", "reasoning" to obj(
                             "efforts" to listOf(obj("id" to "high", "name" to "高")),
                         )),
                     )),
@@ -50,7 +51,10 @@ class HarnessModelContractTest {
 
         val result = HarnessSessionCarrier(channel).models("会话一")
 
-        assertEquals(listOf(SessionModelOption(first, "模型甲"), SessionModelOption(second, "模型乙")), result.models)
+        assertEquals(listOf(
+            SessionModelOption(first, "同名模型 (provider-a/同一模型)"),
+            SessionModelOption(second, "同名模型 (provider-b/同一模型)"),
+        ), result.models)
         assertEquals(listOf(ReasoningEffortOption("high", "高")), result.efforts[second])
         assertEquals(RemoteModelSelection(second, "high"), result.selected)
         assertEquals(listOf("session/modelCatalog", "session/projections"), channel.calls)
@@ -136,7 +140,7 @@ class HarnessModelContractTest {
         carrier.prompt("会话二", "消息二", content)
         runCurrent()
         assertEquals(mapOf("会话二" to default), sent)
-        assertEquals(listOf("session/selectModel", "session/prompt"), channel.calls)
+        assertEquals(listOf("session/selectModel", "session/prompt", "session/modelCatalog"), channel.calls)
 
         confirm.complete(Unit)
         assertEquals(RemoteModelSelection(second, "high"), write.await())
@@ -145,16 +149,38 @@ class HarnessModelContractTest {
         assertEquals(next, sent["会话一"])
     }
 
-    @Test fun `宿主拒绝切换时保留拒绝事实`() = runTest {
-        val channel = Channel { endpoint, _ ->
-            assertEquals("session/selectModel", endpoint)
-            obj("ok" to false, "error" to obj("code" to "model-unavailable"))
+    @Test fun `宿主拒绝切换时等待中的消息没有发出且后续提交可使用当前模型`() = runTest {
+        val switching = CompletableDeferred<Unit>()
+        val reject = CompletableDeferred<Unit>()
+        val channel = Channel { endpoint, _ -> when (endpoint) {
+            "session/selectModel" -> {
+                switching.complete(Unit)
+                reject.await()
+                obj("ok" to false, "error" to obj("code" to "session/model-unavailable"))
+            }
+            "session/prompt" -> obj("accepted" to true)
+            else -> error("固定上游不接受 $endpoint")
+        } }
+        val carrier = HarnessSessionCarrier(channel)
+        val content = listOf(obj("type" to "text", "text" to "测试消息"))
+        val write = async {
+            assertFailsWith<RemoteSessionException> { carrier.selectModel("会话一", RemoteModelSelection(second)) }
         }
-        val failure = assertFailsWith<RemoteSessionException> {
-            HarnessSessionCarrier(channel).selectModel("会话一", RemoteModelSelection(second))
+        switching.await()
+        val waiting = async {
+            assertFailsWith<RemoteSessionException> { carrier.prompt("会话一", "未发送消息", content) }
         }
-        assertEquals("model-unavailable", failure.code)
+        runCurrent()
+        reject.complete(Unit)
+
+        assertEquals("session/model-unavailable", write.await().code)
+        val sendFailure = waiting.await()
+        assertEquals(RemoteDeliveryOutcome.NOT_SENT, sendFailure.deliveryOutcome)
+        assertEquals("session/model-unavailable", sendFailure.failure?.code)
         assertEquals(listOf("session/selectModel"), channel.calls)
+
+        carrier.prompt("会话一", "新消息", content)
+        assertEquals(listOf("session/selectModel", "session/prompt"), channel.calls)
     }
 
     @Test fun `切换要求提供商并拒绝不完整的宿主回执`() = runTest {

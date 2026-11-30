@@ -96,9 +96,7 @@ class RemoteHarnessCatalogTest {
         runtime.select(runtime.state.value.endpoints.single { it.endpoint.key.backendId.value == "harness" }).join()
         val controller = requireNotNull(runtime.controller.value)
         withTimeout(5_000) { controller.state.first { it.activeThreadId == RemoteLocalIds.encode("harness-session") && it.historyHydrated } }
-        runtime.refreshModels().join()
-
-        val catalog = requireNotNull(runtime.workspaceContext.value.models)
+        val catalog = withTimeout(5_000) { runtime.workspaceContext.first { it.models != null && !it.modelBusy } }.models!!
         assertEquals(setOf(ModelKey("shared", "first"), ModelKey("shared", "second")), catalog.models.map { it.key }.toSet())
         assertEquals(RemoteModelSelection(ModelKey("shared", "first")), catalog.selected)
         assertTrue(account.catalogReads > 0)
@@ -117,18 +115,66 @@ class RemoteHarnessCatalogTest {
         assertTrue("重连必须新建通道", account.connectionCount > connections)
         assertTrue("重连必须从宿主读回当前会话模型", account.projectionReads.drop(projectionReads).contains("harness-session"))
 
+        account.rejectedProjectionSession = "harness-session"
+        val readsBeforeFailure = account.projectionReads.size
+        runtime.reconnectInPlace().join()
+        withTimeout(5_000) { runtime.workspaceContext.first { it.models == null && !it.modelBusy } }
+        assertTrue(account.projectionReads.drop(readsBeforeFailure).contains("harness-session"))
+
+        val readingOther = CompletableDeferred<Unit>()
+        val releaseRead = CompletableDeferred<Unit>()
+        account.beforeProjection = { id ->
+            if (id == "harness-other") {
+                readingOther.complete(Unit)
+                releaseRead.await()
+            }
+        }
         controller.openThread(RemoteLocalIds.encode("harness-other"))
-        withTimeout(5_000) { controller.state.first { it.activeThreadId == RemoteLocalIds.encode("harness-other") && it.historyHydrated } }
-        runtime.refreshModels().join()
-        assertEquals(RemoteModelSelection(ModelKey("shared", "first")), runtime.workspaceContext.value.models?.selected)
+        withTimeout(5_000) { readingOther.await() }
+        try {
+            runtime.refreshModels(RemoteLocalIds.encode("harness-session")).join()
+        } finally {
+            releaseRead.complete(Unit)
+        }
+        val other = withTimeout(5_000) { runtime.workspaceContext.first { it.models != null && !it.modelBusy } }
+        assertEquals(RemoteModelSelection(ModelKey("shared", "first")), other.models?.selected)
         assertTrue(account.projectionReads.contains("harness-other"))
 
-        account.rejectedProjectionSession = "harness-session"
         controller.openThread(RemoteLocalIds.encode("harness-session"))
         withTimeout(5_000) { controller.state.first { it.activeThreadId == RemoteLocalIds.encode("harness-session") && it.historyHydrated } }
         runtime.refreshModels().join()
         assertNull("读取失败不能保留上一会话的模型", runtime.workspaceContext.value.models)
         assertFalse(runtime.workspaceContext.value.modelBusy)
+    }
+
+    @Test fun `离开后回到同一会话不显示过期的模型切换错误`() = runBlocking {
+        runtime.restoreSessionIfAvailable().join()
+        runtime.discover(account.listHosts().single()).join()
+        runtime.select(runtime.state.value.endpoints.single { it.endpoint.key.backendId.value == "harness" }).join()
+        val controller = requireNotNull(runtime.controller.value)
+        withTimeout(5_000) { runtime.workspaceContext.first { it.models != null && !it.modelBusy } }
+
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        account.beforeSelection = {
+            started.complete(Unit)
+            release.await()
+            throw RemoteRpcException("MODEL_REJECTED")
+        }
+        val selection = runtime.selectModel(RemoteModelSelection(ModelKey("shared", "second")))
+        try {
+            withTimeout(5_000) { started.await() }
+            for (sessionId in listOf("harness-other", "harness-session")) {
+                controller.openThread(RemoteLocalIds.encode(sessionId))
+                withTimeout(5_000) { controller.state.first { it.activeThreadId == RemoteLocalIds.encode(sessionId) } }
+            }
+        } finally {
+            release.complete(Unit)
+        }
+        selection.join()
+        val models = withTimeout(5_000) { runtime.workspaceContext.first { it.models != null && !it.modelBusy } }.models
+        assertEquals(RemoteModelSelection(ModelKey("shared", "first")), models?.selected)
+        assertNull(runtime.agentConnection.value.errorCode)
     }
 
     @Test fun `通过工作台获取当前远程会话的实际命令并在输入斜杠时刷新`() = runBlocking {
@@ -168,6 +214,8 @@ class RemoteHarnessCatalogTest {
         var catalogReads = 0
         val projectionReads = java.util.concurrent.CopyOnWriteArrayList<String>()
         @Volatile var rejectedProjectionSession: String? = null
+        @Volatile var beforeProjection: (suspend (String) -> Unit)? = null
+        @Volatile var beforeSelection: (suspend () -> Unit)? = null
         private val selections = java.util.concurrent.ConcurrentHashMap<String, Map<String, String>>()
         @Volatile var commandName = "live-first"
         private var generation = 0L
@@ -241,12 +289,14 @@ class RemoteHarnessCatalogTest {
                             val request = JsonFields.obj(JsonFields.field(args, "request"))
                             val sessionId = requireNotNull(JsonFields.string(request, "sessionId"))
                             projectionReads.add(sessionId)
+                            beforeProjection?.invoke(sessionId)
                             if (sessionId == rejectedProjectionSession) throw RemoteRpcException("PROJECTION_REJECTED")
                             val selected = selections[sessionId]
                             mapOf("kind" to "sequenced", "asOfSeq" to 1, "values" to
                                 if (selected == null) emptyMap<String, Any>() else mapOf("modelSelection" to mapOf("next" to selected, "lastUsed" to null)))
                         }
                         "session/selectModel" -> {
+                            beforeSelection?.invoke()
                             val payload = JsonFields.obj(JsonFields.field(params, "payload"))
                             val args = JsonFields.obj(JsonFields.field(payload, "args"))
                             val request = JsonFields.obj(JsonFields.field(args, "request"))

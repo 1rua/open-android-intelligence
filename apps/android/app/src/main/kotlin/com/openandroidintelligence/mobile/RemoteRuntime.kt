@@ -2597,58 +2597,81 @@ class RemoteRuntime(
     private fun modelThreadId(repo: RemoteConversationRepository): String? =
         if (repo.isNativeHarness) activeThreadRef?.get() else controller.value?.state?.value?.activeThreadId
 
-    fun refreshModels(id: String? = controller.value?.state?.value?.activeThreadId): Job {
-        val sequence = modelSequence.incrementAndGet()
+    private fun beginModelRequest(harness: RemoteConversationRepository?, id: String?): Long? = synchronized(stateLock) {
+        if (harness != null && (repository !== harness || modelThreadId(harness) != id)) null
+        else modelSequence.incrementAndGet()
+    }
+
+    private fun ownsModelRequest(repo: RemoteConversationRepository, id: String?, sequence: Long): Boolean =
+        repository === repo && modelSequence.get() == sequence && modelThreadId(repo) == id
+
+    private fun updateModelWorkspace(
+        repo: RemoteConversationRepository, id: String?, sequence: Long,
+        transform: (WorkspaceContextState) -> WorkspaceContextState,
+    ) = updateLayerStates(workspaceTransform = { if (ownsModelRequest(repo, id, sequence)) transform(it) else it })
+
+    fun refreshModels(id: String? = repository?.let(::modelThreadId)): Job {
+        val harness = repository?.takeIf { it.isNativeHarness }
+        val sequence = beginModelRequest(harness, id) ?: return CompletableDeferred(Unit)
         return scope.launch {
             val repo = repository ?: return@launch
-            if (repo.isNativeHarness && (modelSequence.get() != sequence || modelThreadId(repo) != id)) return@launch
+            if (repo.isNativeHarness || harness != null) {
+                if (repo !== harness || !ownsModelRequest(repo, id, sequence)) return@launch
+            }
             if (id == null) {
-                updateLayerStates(workspaceTransform = { it.copy(models = null, modelBusy = it.modelBusy && !repo.isNativeHarness) })
+                if (repo.isNativeHarness) updateModelWorkspace(repo, id, sequence) { it.copy(models = null, modelBusy = false) }
+                else updateLayerStates(workspaceTransform = { it.copy(models = null) })
                 return@launch
             }
-            updateLayerStates(workspaceTransform = { it.copy(modelBusy = true) })
+            if (repo.isNativeHarness) updateModelWorkspace(repo, id, sequence) { it.copy(modelBusy = true) }
+            else updateLayerStates(workspaceTransform = { it.copy(modelBusy = true) })
             try {
                 val models = repo.modelCatalog(id)
-                if (repository === repo && modelSequence.get() == sequence && modelThreadId(repo) == id) {
-                    updateLayerStates(workspaceTransform = { it.copy(models = models) })
-                }
+                updateModelWorkspace(repo, id, sequence) { it.copy(models = models) }
             } catch (failure: Exception) {
                 if (failure.isTrueCancellation()) throw failure
-                // 模型目录属于辅助元信息，冷启动、会话切换或新建会话读取失败时仅跳过更新，
-                // 严禁调用 fail(failure) 污染 agentConnection.errorCode 导致误弹连接失败横幅。
+                // 元信息失败单独处理。原生 DSH 未确认当前选择时清除旧值。
+                if (repo.isNativeHarness) updateModelWorkspace(repo, id, sequence) { it.copy(models = null) }
             } finally {
-                if (repository === repo && modelSequence.get() == sequence) {
-                    updateLayerStates(workspaceTransform = { it.copy(modelBusy = false) })
-                }
+                finishModelRequest(repo, id, sequence)
             }
         }
     }
 
     fun selectModel(selection: RemoteModelSelection): Job {
-        val harnessRepo = repository?.takeIf { it.isNativeHarness }
-        val harnessThreadId = harnessRepo?.let(::modelThreadId)
-        val sequence = modelSequence.incrementAndGet()
-        return scope.launch {
+        val harness = repository?.takeIf { it.isNativeHarness }
+        val harnessId = harness?.let(::modelThreadId)
+        val sequence = beginModelRequest(harness, harnessId) ?: return CompletableDeferred(Unit)
+        val start = if (harness != null) CoroutineStart.UNDISPATCHED else CoroutineStart.DEFAULT
+        return scope.launch(start = start) {
             val repo = repository ?: return@launch
             val id = modelThreadId(repo) ?: return@launch
-            if (harnessRepo != null || repo.isNativeHarness) {
-                if (repo !== harnessRepo || id != harnessThreadId) return@launch
+            if (harness != null || repo.isNativeHarness) {
+                if (repo !== harness || id != harnessId || !ownsModelRequest(repo, id, sequence)) return@launch
             }
-            updateLayerStates(workspaceTransform = { it.copy(modelBusy = true) })
+            if (repo.isNativeHarness) updateModelWorkspace(repo, id, sequence) { it.copy(modelBusy = true) }
+            else updateLayerStates(workspaceTransform = { it.copy(modelBusy = true) })
             try {
                 val confirmed = repo.selectModel(id, selection)
-                if (repository === repo && modelSequence.get() == sequence && modelThreadId(repo) == id) {
-                    updateLayerStates(workspaceTransform = { it.copy(models = it.models?.copy(selected = confirmed)) })
-                }
+                updateModelWorkspace(repo, id, sequence) { it.copy(models = it.models?.copy(selected = confirmed)) }
             } catch (failure: Exception) {
                 if (failure.isTrueCancellation()) throw failure
-                if (!repo.isNativeHarness || (repository === repo && modelThreadId(repo) == id)) fail(failure)
+                if (repo.isNativeHarness) {
+                    updateLayerStates(agentTransform = {
+                        if (ownsModelRequest(repo, id, sequence)) it.copy(errorCode = errorCodeOf(failure)) else it
+                    })
+                } else fail(failure)
             } finally {
-                if (repository === repo && modelSequence.get() == sequence) {
-                    updateLayerStates(workspaceTransform = { it.copy(modelBusy = false) })
-                }
+                finishModelRequest(repo, id, sequence)
             }
         }
+    }
+
+    private fun finishModelRequest(repo: RemoteConversationRepository, id: String, sequence: Long) {
+        updateLayerStates(workspaceTransform = {
+            val current = repository === repo && modelSequence.get() == sequence
+            if (current && (!repo.isNativeHarness || modelThreadId(repo) == id)) it.copy(modelBusy = false) else it
+        })
     }
 
     fun logout() = scope.launch {
