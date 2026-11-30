@@ -62,6 +62,26 @@ fun <T> LoadableRegion(state: Loadable<T>, emptyHint: String, onRetry: () -> Uni
     }
 }
 
+/** 上方保留历史加载反馈，同时在下面呈现本次发送。 */
+@Composable
+fun OpeningHistoryStatus(state: Loadable<*>, onRetry: () -> Unit, modifier: Modifier = Modifier) {
+    when (state) {
+        Loadable.Loading -> LinearProgressIndicator(modifier.fillMaxWidth())
+        is Loadable.Failed -> Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                readableFailure(state.code),
+                Modifier.weight(1f),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (state.retryable) TextButton(onClick = onRetry) {
+                Text(stringResource(UiR.string.common_action_retry))
+            }
+        }
+        else -> Unit
+    }
+}
+
 /**
  * 内容加载场景的兜底说明。
  *

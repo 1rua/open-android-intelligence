@@ -38,7 +38,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
     private var streaming = false
     private var lastFrameNanos: Long? = null
     private var drainDeadlineNanos: Long? = null
-    private var speed = 40.0
+    private var speed = BaseSpeed
     private var credit = 0.0
     private val boundaries = mutableListOf(0)
     private val sources = ArrayDeque<SourceRange>()
@@ -67,6 +67,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         }
         val oldText = receivedText
         val oldOffset = revealOffset
+        val newerRevision = revision > this.revision
         this.revision = revision
         // 已确认终态之后迟到的 STREAMING 只能补正文，不能复活光标和无限排空时钟。
         this.streaming = streaming && drainDeadlineNanos == null
@@ -86,8 +87,12 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         }
         val restart = boundaries.getOrElse((boundaries.size - 2).coerceAtLeast(0)) { 0 }
         rebuildBoundaries(restart)
-        if (!enrolled && origin == StreamPresentationOrigin.SNAPSHOT) {
+        if (origin == StreamPresentationOrigin.SNAPSHOT && (!enrolled || newerRevision)) {
+            // 历史补文和它前面尚未上屏的实时正文一起静默全显，后续实时字素从此处继续推进。
             revealOffset = text.length
+            sources.clear()
+            credit = 0.0
+            speed = BaseSpeed
             lastFrameNanos = nowNanos
             return StreamingRevealAdvance(oldOffset, revealOffset, corrected = true)
         }
@@ -133,7 +138,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
             return StreamingRevealAdvance(oldOffset, oldOffset)
         }
         val seconds = elapsed.coerceAtMost(100_000_000L) / 1_000_000_000.0
-        val desired = 40.0 + remaining / 0.35
+        val desired = BaseSpeed + remaining / 0.35
         speed += (desired - speed) * (1.0 - exp(-seconds / 0.12))
         val deadline = drainDeadlineNanos
         val effectiveSpeed = if (deadline == null) speed else max(speed,
@@ -197,6 +202,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
     }
 
     private companion object {
+        const val BaseSpeed = 40.0
         const val FrameNanos = 33_333_333L
         const val DrainNanos = 250_000_000L
     }

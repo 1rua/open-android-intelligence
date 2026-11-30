@@ -117,20 +117,29 @@ class StreamingPresentationRegistryTest {
         assertEquals(hidden.text + "新", registry.frameFor(next)?.text)
     }
 
-    @Test fun 活跃快照增量静默排空但不新登记历史消息() {
+    @Test fun 活跃回复历史补拉首帧全显且没有渐显范围或触觉() {
         val registry = StreamingPresentationRegistry(emptyList())
-        val first = reply(text = "首")
-        registry.accept(listOf(first), true, 0)
-        val snapshot = reply(text = "首同步内容", revision = 2, origin = SNAPSHOT)
-        registry.accept(listOf(snapshot), true, 1)
-        assertEquals("首", registry.frameFor(snapshot)?.text)
-        for (time in 1L..20L) {
-            registry.advance(time * 34_000_000)
-            assertFalse(registry.frame!!.hapticEligible)
-        }
-        assertEquals(snapshot.text, registry.frameFor(snapshot)?.text)
+        val live = reply(text = "字".repeat(150))
+        registry.accept(listOf(live), true, 0)
+        registry.advance(34_000_000)
+        val liveFrame = requireNotNull(registry.frameFor(live))
+        assertTrue(liveFrame.text.length in 2 until live.text.length)
+        assertTrue(liveFrame.hapticEligible)
+
+        val snapshot = live.copy(text = live.text + "历史补入的正文", presentation = StreamPresentationMetadata(SNAPSHOT, 2))
+        registry.accept(listOf(snapshot), true, 36_000_000)
+        val restored = requireNotNull(registry.frameFor(snapshot))
+        assertEquals(snapshot.text, restored.text)
+        assertEquals(snapshot.text.length, restored.start)
+        assertEquals(restored.start, restored.end)
+        assertTrue(restored.active)
+        assertTrue(restored.liveSourceRanges.isEmpty())
+        assertFalse(registry.consumeHaptic(restored.batchId))
+        assertFalse(registry.consumeHaptic(liveFrame.batchId))
+        assertFalse(registry.hasPending)
+
         val historical = reply(key = "history", text = "另一条恢复正文", revision = 3, origin = SNAPSHOT)
-        registry.accept(listOf(snapshot, historical), true, 1_000_000_000)
+        registry.accept(listOf(snapshot, historical), true, 37_000_000)
         assertNull(registry.frameFor(historical))
     }
 

@@ -81,7 +81,7 @@ private const val WORKSPACE_FILTER_ARCHIVED = "archived"
 private fun workspaceThreadRowKeyPrefix(workspaceKey: String): String =
     "ws-row:${workspaceKey.length}:$workspaceKey:"
 
-private fun workspaceThreadRowKey(workspaceKey: String, threadId: String): String =
+internal fun workspaceThreadRowKey(workspaceKey: String, threadId: String): String =
     workspaceThreadRowKeyPrefix(workspaceKey) + threadId
 
 private fun matchesWorkspaceFilter(

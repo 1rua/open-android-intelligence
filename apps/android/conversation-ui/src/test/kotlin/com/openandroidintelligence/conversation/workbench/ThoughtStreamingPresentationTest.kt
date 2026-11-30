@@ -136,6 +136,41 @@ class ThoughtStreamingPresentationTest {
     }
 
     @Test
+    fun 活跃思考收到历史补拉后立即静默全显且后续实时思考继续推进() {
+        val registry = StreamingPresentationRegistry(emptyList())
+        val received = "推".repeat(80)
+        val live = TimelineEntry("reply", "assistant", "", false, 1, false, null,
+            isStreaming = true, reasoning = listOf(MessageReasoning("r1", received, 0, false)),
+            presentation = StreamPresentationMetadata(StreamPresentationOrigin.LIVE, 1))
+        val key = "reply:thought:0"
+        registry.accept(listOf(live), true, 0)
+        registry.advance(34_000_000)
+        val before = requireNotNull(registry.thoughtFrameFor(key))
+        assertTrue(before.text.length in 2 until received.length)
+
+        val restored = received + "恢复的思考"
+        val snapshot = live.copy(reasoning = listOf(MessageReasoning("r1", restored, 0, false)),
+            presentation = StreamPresentationMetadata(StreamPresentationOrigin.SNAPSHOT, 2))
+        registry.accept(listOf(snapshot), true, 36_000_000)
+        val frame = requireNotNull(registry.thoughtFrameFor(key))
+        assertEquals(restored, frame.text)
+        assertEquals(restored.length, frame.start)
+        assertEquals(frame.start, frame.end)
+        assertTrue(frame.active)
+        assertFalse(registry.hasPending)
+
+        val next = restored + "推".repeat(80)
+        val continued = live.copy(reasoning = listOf(MessageReasoning("r1", next, 0, false)),
+            presentation = StreamPresentationMetadata(StreamPresentationOrigin.LIVE, 3))
+        registry.accept(listOf(continued), true, 37_000_000)
+        registry.advance(71_000_000)
+        val advanced = requireNotNull(registry.thoughtFrameFor(key))
+        assertEquals(restored.length, advanced.start)
+        assertTrue(advanced.text.length in (restored.length + 1) until next.length)
+        assertFalse(advanced.hapticEligible)
+    }
+
+    @Test
     fun t_Unit_03_registryThoughtChannelAdvancesWithoutPollutingReplyFrameOrBaseline() {
         val registry = StreamingPresentationRegistry(emptyList())
         val thinkingOnly = TimelineEntry(

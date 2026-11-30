@@ -26,6 +26,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.emptyFlow
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -495,6 +496,20 @@ class WorkspaceConversationBrowserTest {
     }
 
     @Test
+    fun `会话行键区分旧编码发生碰撞的两组标识`() {
+        // 直接测试原始字符串编码，用冒号构造旧键的分隔歧义。
+        val first = "agent" to "work:t1"
+        val second = "agent:work" to "t1"
+        fun legacyKey(ids: Pair<String, String>) = "ws-row:${ids.first}:${ids.second}"
+
+        assertEquals(legacyKey(first), legacyKey(second))
+        assertNotEquals(
+            workspaceThreadRowKey(first.first, first.second),
+            workspaceThreadRowKey(second.first, second.second),
+        )
+    }
+
+    @Test
     fun `含冒号的工作区与另一工作区各自打开同号会话`() {
         val threadId = ConversationId("t1")
         val first = sampleGroups().first().copy(
@@ -522,8 +537,11 @@ class WorkspaceConversationBrowserTest {
             }
         }
 
-        compose.onNodeWithTag("workspace-thread:agent:t1").assertIsDisplayed().performClick()
-        compose.onNodeWithTag("workspace-thread:agent:work:t1").assertIsDisplayed().performClick()
+        val browser = compose.onNodeWithTag("workspace-conversation-browser")
+        browser.performScrollToNode(hasText("同号会话一"))
+        compose.onNodeWithText("同号会话一").assertIsDisplayed().performClick()
+        browser.performScrollToNode(hasText("同号会话二"))
+        compose.onNodeWithText("同号会话二").assertIsDisplayed().performClick()
         compose.runOnIdle {
             assertEquals(listOf("agent" to "t1", "agent:work" to "t1"), opened)
         }

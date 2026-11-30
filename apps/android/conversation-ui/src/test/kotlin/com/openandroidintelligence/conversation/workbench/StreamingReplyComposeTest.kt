@@ -106,6 +106,26 @@ class StreamingReplyComposeTest {
         assertEquals(0, cursorPixelCount())
     }
 
+    @Test fun 正在播放的气泡收到历史补拉后直接布局完整正文() {
+        val entries = mutableStateOf(emptyList<TimelineEntry>())
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            MaterialTheme {
+                MessageTimeline(entries.value, modifier = Modifier.width(320.dp))
+            }
+        }
+        val live = reply("字".repeat(150))
+        compose.runOnIdle { entries.value = listOf(live) }
+        advanceUntilText { it.length in 2 until live.text.length }
+
+        val snapshot = live.copy(text = "字".repeat(240), presentation = StreamPresentationMetadata(SNAPSHOT, 2))
+        compose.runOnIdle { entries.value = listOf(snapshot) }
+        // 事实重组、帧驱动接收、正文布局分别使用一帧。
+        repeat(3) { compose.mainClock.advanceTimeByFrame() }
+        compose.waitForIdle()
+        assertEquals(snapshot.text, visibleReplyText())
+    }
+
     private fun advanceUntilText(predicate: (String) -> Boolean): String {
         var actual = ""
         compose.waitUntil(timeoutMillis = 5_000) {

@@ -55,6 +55,18 @@ class WorkbenchScrollToLatestTest {
         }
     }
 
+    @Test fun `历史加载失败时已受理消息和重试按钮同时可见`() {
+        val controller = openConversation(historyFailure = "HISTORY_INCOMPLETE")
+        compose.onNodeWithText("重试").assertIsDisplayed()
+        compose.runOnIdle {
+            controller.editDraft("新发送的正文")
+            controller.sendDraft()
+        }
+        compose.onNodeWithTag("message-bubble:message").assertIsDisplayed()
+        compose.onNodeWithText("新发送的正文").assertIsDisplayed()
+        compose.onNodeWithText("重试").assertIsDisplayed()
+    }
+
     @Test fun scrollingWithinALongLatestReplyKeepsTheButtonHidden() {
         openConversation()
         timeline().performTouchInput { swipeUp(durationMillis = 500) }
@@ -144,7 +156,10 @@ class WorkbenchScrollToLatestTest {
         timeline().performTouchInput { swipeUp(durationMillis = 500) }
     }
 
-    private fun openConversation(releaseLastPage: CompletableDeferred<Unit>? = null): WorkbenchController {
+    private fun openConversation(
+        releaseLastPage: CompletableDeferred<Unit>? = null,
+        historyFailure: String? = null,
+    ): WorkbenchController {
         val history = (1..HistoryCount).map { index ->
             TimelineMessage(
                 id = "history-$index",
@@ -165,6 +180,7 @@ class WorkbenchScrollToLatestTest {
             override suspend fun listConversations(scope: ConversationScope, page: PageRequest) =
                 ConversationPage(emptyList(), null)
             override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage {
+                historyFailure?.let { error(it) }
                 if (releaseLastPage == null) return TimelinePage(history + latest, null)
                 if (page.cursor == null) return TimelinePage(listOf(latest), "older")
                 releaseLastPage.await()
@@ -196,7 +212,7 @@ class WorkbenchScrollToLatestTest {
             }
         }
         compose.runOnIdle { controller.openThread("thread") }
-        if (releaseLastPage == null) compose.onNodeWithText("最新回复开头").assertIsDisplayed()
+        if (releaseLastPage == null && historyFailure == null) compose.onNodeWithText("最新回复开头").assertIsDisplayed()
         return controller
     }
 

@@ -241,6 +241,7 @@ class WorkbenchController(
         remoteConversationOnline = online
         update { it }
         onCommandCatalogConnectivityChanged(online)
+        if (!online) showLocalHistoryOnDisconnect()
     }
     fun updateRemoteCapabilities(online: Boolean, send: Boolean, delete: Boolean, archive: Boolean,
         rename: Boolean, approvals: Boolean, unarchive: Boolean = false) {
@@ -259,6 +260,7 @@ class WorkbenchController(
         supportsApprovalCards = approvals
         update { it }
         if (wasOnline != online) onCommandCatalogConnectivityChanged(online)
+        if (wasOnline && !online) showLocalHistoryOnDisconnect()
         if (!wasOnline && online) {
             onForegrounded()
             recoverKnownMedia()
@@ -827,9 +829,31 @@ class WorkbenchController(
     }
     private val mirroredRevisions = LinkedHashMap<String, Long>()
     private val streamPresentations = mutableMapOf<String, StreamPresentationMetadata>()
+    private var threadEpoch = 0L
     private var openingHistoryEpoch: Long? = null
     private var incompleteHistoryEpoch: Long? = null
     private val openingPresentationIdentities = hashSetOf<String>()
+    private val openingSubmissionClients = hashSetOf<String>()
+
+    private fun beginHistoryOpening(hasCompleteHistory: Boolean): Long {
+        val epoch = ++threadEpoch
+        openingHistoryEpoch = epoch.takeUnless { hasCompleteHistory }
+        incompleteHistoryEpoch = openingHistoryEpoch
+        openingPresentationIdentities.clear()
+        openingSubmissionClients.clear()
+        return epoch
+    }
+
+    private fun rememberOpeningSubmission(threadId: String?, clientId: String) {
+        if (threadId != null && threadId == activeThreadId && openingHistoryEpoch == threadEpoch) {
+            openingSubmissionClients += clientId
+        }
+    }
+
+    private fun beginLocalSubmission(clientId: String, threadId: String?) {
+        rememberOpeningSubmission(threadId, clientId)
+        activeWork.begin(clientId, threadId)
+    }
 
     private fun presentationOf(message: TimelineMessage): StreamPresentationMetadata =
         streamPresentations[message.id] ?: StreamPresentationMetadata(
@@ -1876,6 +1900,11 @@ class WorkbenchController(
             })
             saved.batches.forEach { b -> if (b.sealed) frozenBatches[b.batchId]=b else b.messages.forEach { collectingUnits[it.clientMessageId.value]=b.conversationId to it } }
             activeThreadId = saved.threadId.takeIf { restoreLastThread }
+            val openedSavedThread = activeThreadId != null
+            if (openedSavedThread) {
+                // 可读镜像负责证明完整性，检查点只先恢复已见记录和编辑状态。
+                beginHistoryOpening(persistence !is AwaitableWorkbenchPersistence)
+            }
             if (restoreLastThread) {
                 mirrored.putAll(
                     saved.messages
@@ -1901,6 +1930,8 @@ class WorkbenchController(
             _state.value = _state.value.copy(threads = if (cleanSavedThreads.isEmpty()) Loadable.Empty else Loadable.Ready(saved.organization.sort(cleanSavedThreads)),
                 organization=saved.organization, pendingFolderAssignments=pendingFolderAssignments.toMap(),
                 activeThreadId = activeThreadId, activeThreadTitle = if (restoreLastThread) ContextInjectionFilter.sanitizeTitleText(saved.title) else "",
+                timelineRequestEpoch = threadEpoch,
+                timelineOpenedAtNs = if (openedSavedThread) System.nanoTime() else 0,
                 draftVersion=saved.draftVersion,
                 draft = if (restoreComposer) {
                     if (saved.draftExplicit) saved.draft else saved.draft.ifBlank { displayedSubmission?.text.orEmpty() }
@@ -1923,7 +1954,12 @@ class WorkbenchController(
                         )
                     }
                 },
-                timeline = if (restoredRows.isEmpty()) Loadable.Empty else Loadable.Ready(restoredRows),
+                historyHydrated = !openedSavedThread || sendAtomPersistence == null || openingHistoryEpoch != threadEpoch,
+                timeline = when {
+                    openingHistoryEpoch == threadEpoch -> Loadable.Loading
+                    restoredRows.isEmpty() -> Loadable.Empty
+                    else -> Loadable.Ready(restoredRows)
+                },
                 composer = if (restoreComposer && displayedSubmission != null) ComposerState.FAILED else ComposerState.EDITING,
                 hasRecoverableSubmissions = recoveredAttachmentSubmissions.containsKey(activeThreadId) || frozenBatches.values.any { it.conversationId == activeThreadId } || collectingUnits.values.any { it.first == activeThreadId } ||
                     activeThreadId?.let { recoverableOrdinaryAtoms(it).isNotEmpty() } == true,
@@ -2318,11 +2354,8 @@ class WorkbenchController(
         attachmentTargetRevision++
         if (pendingSubmission?.clientMessageId in waitingAttachmentSubmissions) pendingSubmission = null
         else cancelPendingSubmission()
-        val openEpoch = ++threadEpoch
         val hasLegacyCache = persistence !is AwaitableWorkbenchPersistence && !restored?.messages.isNullOrEmpty()
-        openingHistoryEpoch = openEpoch.takeIf { memory == null && !hasLegacyCache }
-        incompleteHistoryEpoch = openingHistoryEpoch
-        openingPresentationIdentities.clear()
+        val openEpoch = beginHistoryOpening(memory != null || hasLegacyCache)
         activeThreadId = threadId
         val savedComposer = composerDrafts[threadId]
         failedSubmission = recoveredAttachmentSubmissions[threadId] ?: failedSubmission?.takeIf { it.conversationId == threadId }
@@ -2413,7 +2446,7 @@ class WorkbenchController(
             _state.value.attachments.forEach { observeAttachment(coordinator, it.id.value) }
         }
         timelineJob = workScope.launch {
-            if (!restoreLocalTimeline(threadId) || !canReadConversations() || threadEpoch != openEpoch) return@launch
+            if (!restoreLocalTimeline(threadId) || !canReadRemoteHistory() || threadEpoch != openEpoch) return@launch
             if ((_state.value.timeline is Loadable.Ready || _state.value.timeline is Loadable.Empty) &&
                 (repository as? com.openandroidintelligence.conversation.ports.EventSynchronizedHistory)?.observesHistory(threadId) == true)
                 return@launch
@@ -2428,7 +2461,7 @@ class WorkbenchController(
                 // The live event stream may still deliver the fallback. A failed
                 // read must not replace the conversation with an error page.
             }
-            if (!canReadConversations() || threadEpoch != openEpoch) return@launch
+            if (!canReadRemoteHistory() || threadEpoch != openEpoch) return@launch
             val remoteStarted = System.nanoTime()
             val result = Result.runCatching { readCompleteHistory(threadId) }
             GatewayLog.protocolEvidence("timeline.remote_synced", mapOf("conversationId" to threadId,
@@ -3306,7 +3339,7 @@ class WorkbenchController(
             generationFactRevision++
             pendingSubmission = submission
             attachmentTargetRevision++
-            activeWork.begin(submission.clientMessageId, submission.conversationId)
+            beginLocalSubmission(submission.clientMessageId, submission.conversationId)
             submitted = true
             sendJob = submitWhenAttachmentsVerified()
             sendJob?.join()
@@ -3664,7 +3697,7 @@ class WorkbenchController(
         if (frozen.attachmentIds.isNotEmpty()) waitingAttachmentSubmissions[frozen.clientMessageId] =
             FrozenAttachmentSubmission(requireNotNull(pendingSubmission), current.attachments.associateBy { it.id.value })
         recoveredAttachmentSubmissions.remove(frozen.conversationId)
-        activeWork.begin(frozen.clientMessageId, frozen.conversationId)
+        beginLocalSubmission(frozen.clientMessageId, frozen.conversationId)
         beginLegacyTurn(activeThreadId)
         generationFactRevision++
         // 点击这一次状态变更即显示冻结的发送单元；网络与可靠写盘随后异步执行。
@@ -3744,6 +3777,7 @@ class WorkbenchController(
                     createGatewayConversation().id.value.also { refreshThreads() }
                 }
                 sendTarget = target
+                rememberOpeningSubmission(target, submission.clientMessageId)
                 if (recoveredAttachmentSubmissions.values.any { it.clientMessageId == submission.clientMessageId }) {
                     recoveredAttachmentSubmissions.entries.removeAll { it.value.clientMessageId == submission.clientMessageId }
                     recoveredAttachmentSubmissions[target] = submission.copy(conversationId=target)
@@ -3776,6 +3810,8 @@ class WorkbenchController(
                     timestamp = System.currentTimeMillis(), pendingAcceptance = true,
                     batchGroupId = null,
                     attachments = submittedAttachments,
+                    clientMessageId = ClientMessageId(submission.clientMessageId),
+                    localPlaceholder = true,
                 )
                 var message = OutgoingMessage(
                     ClientMessageId(entry.key.removePrefix("local_")),
@@ -4264,9 +4300,9 @@ class WorkbenchController(
         if (recoveredAttachmentSubmissions[current]?.clientMessageId?.let { client ->
                 ordinary.none { it.clientMessageId.value == client } } == true) resumeFrozenUpload(current)
         (ready.flatMap { it.messages } + unsealed.values.flatten().map { it.second }).forEach {
-            activeWork.begin(it.clientMessageId.value, current); activeWork.started(it.clientMessageId.value)
+            beginLocalSubmission(it.clientMessageId.value, current); activeWork.started(it.clientMessageId.value)
         }
-        ordinary.forEach { activeWork.begin(it.clientMessageId.value, current); activeWork.started(it.clientMessageId.value) }
+        ordinary.forEach { beginLocalSubmission(it.clientMessageId.value, current); activeWork.started(it.clientMessageId.value) }
         workScope.launch {
             ready.forEach { b -> recoverBatch(b.conversationId, b.messages, b.batchId) }
             unsealed.forEach { (id,units) ->
@@ -4287,7 +4323,7 @@ class WorkbenchController(
         }
         waitingAttachmentSubmissions[frozen.clientMessageId] = FrozenAttachmentSubmission(frozen,drafts)
         frozen.attachmentIds.forEach { id -> attachmentCoordinator?.let { observeAttachment(it,id) } }
-        activeWork.begin(frozen.clientMessageId,threadId)
+        beginLocalSubmission(frozen.clientMessageId, threadId)
         submitWhenAttachmentsVerified()
         persistCheckpoint()
     }
@@ -4499,8 +4535,6 @@ class WorkbenchController(
         }
     }
 
-    private var threadEpoch = 0L
-
     private fun displayOrigin(
         threadId: String,
         origin: StreamPresentationOrigin,
@@ -4510,7 +4544,7 @@ class WorkbenchController(
     ): StreamPresentationOrigin {
         val timeline = _state.value.timeline
         if (origin == StreamPresentationOrigin.SNAPSHOT || threadId != activeThreadId ||
-            (timeline !is Loadable.Ready && timeline !is Loadable.Empty) ||
+            incompleteHistoryEpoch == threadEpoch || (timeline !is Loadable.Ready && timeline !is Loadable.Empty) ||
             messageId?.let { "message:$it" in openingPresentationIdentities } == true ||
             generationId?.let { "generation:$it" in openingPresentationIdentities } == true ||
             clientId?.let { "client:$it" in openingPresentationIdentities } == true
@@ -5678,10 +5712,16 @@ class WorkbenchController(
         commitHandledEvent(event.eventId)
     }
 
+    private fun canReadRemoteHistory(): Boolean = remoteConversationOnline && canReadConversations()
+
+    private fun showLocalHistoryOnDisconnect() {
+        if (openingHistoryEpoch == threadEpoch) activeThreadId?.let(::reloadTimeline)
+    }
+
     private suspend fun readCompleteHistory(threadId: String): TimelinePage =
         repository.completeTimeline(threadId).also { page ->
             // 网络读取失败时，镜像可能退回部分记录。在线首屏继续要求完整历史。
-            check(page.hasCompleteHistory || !canReadConversations()) { "HISTORY_INCOMPLETE" }
+            check(page.hasCompleteHistory || !canReadRemoteHistory()) { "HISTORY_INCOMPLETE" }
         }
 
     private fun publishHistoryFailure(threadId: String, epoch: Long, cause: Throwable) {
@@ -5699,7 +5739,7 @@ class WorkbenchController(
         val remoteEpoch = threadEpoch
         timelineJob?.cancel()
         timelineJob = workScope.launch {
-            if (!restoreLocalTimeline(threadId) || !canReadConversations() || threadEpoch != remoteEpoch) return@launch
+            if (!restoreLocalTimeline(threadId) || !canReadRemoteHistory() || threadEpoch != remoteEpoch) return@launch
             val remoteStarted = System.nanoTime()
             val result = Result.runCatching { readCompleteHistory(threadId) }
             GatewayLog.protocolEvidence("timeline.remote_synced", mapOf("conversationId" to threadId,
@@ -5855,10 +5895,11 @@ class WorkbenchController(
             }
             scheduleHistoricalMedia(threadId,rows)
         }
-        val canShowCache = cached != null && (cached.hasCompleteHistory || !canReadConversations())
-        if (canShowCache && openingHistoryEpoch == expectedEpoch) openingHistoryEpoch = null
-        if (cached?.hasCompleteHistory == true && incompleteHistoryEpoch == expectedEpoch) incompleteHistoryEpoch = null
         val rows = renderTimeline()
+        val cacheIsComplete = cached?.hasCompleteHistory == true
+        val canShowCache = cacheIsComplete || (!canReadRemoteHistory() && (cached != null || rows.isNotEmpty()))
+        if (canShowCache && openingHistoryEpoch == expectedEpoch) openingHistoryEpoch = null
+        if (cacheIsComplete && incompleteHistoryEpoch == expectedEpoch) incompleteHistoryEpoch = null
         update { state ->
             if (state.activeThreadId != threadId || threadEpoch != expectedEpoch) state
             else state.copy(historyHydrated=true,
@@ -7087,6 +7128,7 @@ class WorkbenchController(
         openingHistoryEpoch = threadEpoch.takeIf { activeThreadId != null }
         incompleteHistoryEpoch = openingHistoryEpoch
         openingPresentationIdentities.clear()
+        openingSubmissionClients.clear()
         handledEventIds.clear(); mirrored.clear(); mirroredArrivalOrder.clear(); streamPresentations.clear(); executionFacts.clear(); executionStepArrivalOrder.clear(); renderedEntryCache.clear(); mirroredRevisions.clear(); sendAtomsByThread.clear(); turnFailureRows.clear()
         update { it.copy(historyHydrated=activeThreadId==null,timeline=if(activeThreadId==null) it.timeline else Loadable.Loading) }
         refreshThreads(); activeThreadId?.let(::reloadTimeline)
@@ -7101,10 +7143,16 @@ class WorkbenchController(
             // which keeps the common path — one keystroke, one transform — free
             // of a second allocation.
             val candidate = transform(current)
-            // 冷打开等待完整历史。在途实时事实可以归并，首屏只由当前历史请求提交。
-            val transformed = if (openingHistoryEpoch == threadEpoch && candidate.activeThreadId == activeThreadId &&
-                (candidate.timeline is Loadable.Ready || candidate.timeline is Loadable.Empty)
-            ) candidate.copy(timeline = current.timeline, timelineDataSource = current.timelineDataSource) else candidate
+            val opening = openingHistoryEpoch == threadEpoch && candidate.activeThreadId == activeThreadId
+            val projected = candidate.timeline as? Loadable.Ready
+            // 冷打开只展示本次主动发送的回执。完整历史、恢复记录和实时事实仍由历史首屏管理。
+            val submissions = if (opening && openingSubmissionClients.isNotEmpty()) {
+                val rows = projected?.value ?: renderTimeline(candidate.pendingBatch, candidate.pendingDeliveries)
+                rows.filter { it.isUser && it.clientMessageId?.value in openingSubmissionClients }
+            } else emptyList()
+            val transformed = if (opening && (projected != null || candidate.timeline is Loadable.Empty)) {
+                candidate.copy(timeline = current.timeline, timelineDataSource = current.timelineDataSource)
+            } else candidate
             if ((transformed.timeline is Loadable.Ready || transformed.timeline is Loadable.Empty) &&
                 (current.activeThreadId != transformed.activeThreadId ||
                     (current.timeline !is Loadable.Ready && current.timeline !is Loadable.Empty))
@@ -7142,6 +7190,7 @@ class WorkbenchController(
                 managementBusyThreadIds(transformed) + externalBusyThreadIds(),
             )
             val next = transformed.copy(draftEpoch=nextDraftEpoch,draftVersion=nextDraftVersion,catalog=catalog,
+                openingSubmissionRows = reuseIfEqual(current.openingSubmissionRows, submissions),
                 timelineDataSource=transformed.timelineDataSource ?: if (transformed.timelineOpenedAtNs > 0 &&
                     (transformed.timeline is Loadable.Ready || transformed.timeline is Loadable.Empty)) "remote" else null,
                 isOnline=allowSending && remoteConversationOnline, sendSupported=remoteSendSupported,

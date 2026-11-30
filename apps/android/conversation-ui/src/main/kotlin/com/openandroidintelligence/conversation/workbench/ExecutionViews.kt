@@ -411,8 +411,8 @@ private fun ExecutionStepsList(
 ) {
     run.steps.forEachIndexed { index, step ->
         if (step is ExecutionStep.ToolCall && !step.hasVisibleCard) return@forEachIndexed
-        val stepKey = step.renderKey(run.segmentKey)
-        key(stepKey ?: "${step.entryKey}:$index") {
+        val presentationKey = step.renderKey(run.segmentKey)
+        key(presentationKey ?: "${step.entryKey}:$index") {
             when (step) {
                 is ExecutionStep.Thought -> MarkdownThoughtBlockView(
                     block = step.block,
@@ -426,7 +426,8 @@ private fun ExecutionStepsList(
                 is ExecutionStep.ToolCall -> MarkdownToolCallView(
                     block = step.block,
                     isStreaming = run.isStreaming && step.entryIsStreaming,
-                    timingKey = stepKey,
+                    timingKey = step.stepKey,
+                    revealKey = presentationKey,
                     animateEntrance = if (allowChildEntrance) null else false,
                     observeTiming = false,
                 )
@@ -553,7 +554,7 @@ private fun ExecutionStep.renderKey(segmentKey: String): String? = when (this) {
     else -> stepKey
 }
 
-/** 折叠只影响绘制；正在显示的过程段仍观察步骤耗时。 */
+/** 正在显示的过程段即使折叠也观察耗时，审批拆段后按原步骤身份继续累计。 */
 @Composable
 private fun ObserveRunStepTimings(run: AssistantExecutionRun) {
     run.steps.forEach { step ->
@@ -562,8 +563,8 @@ private fun ObserveRunStepTimings(run: AssistantExecutionRun) {
             is ExecutionStep.ToolCall -> step.hasVisibleCard && step.block.isRunningForDisplay(run.isStreaming && step.entryIsStreaming)
             else -> return@forEach
         }
-        val stepKey = step.renderKey(run.segmentKey)
-        key(stepKey) { ObserveExecutionTiming(stepKey, running) }
+        val timingKey = step.stepKey
+        key(timingKey) { ObserveExecutionTiming(timingKey, running) }
     }
 }
 

@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchController
+import com.openandroidintelligence.conversation.components.OpeningHistoryStatus
 import com.openandroidintelligence.conversation.components.noticeText
 import com.openandroidintelligence.conversation.components.readableFailure
 import com.openandroidintelligence.conversation.motion.MotionSpecs
@@ -222,7 +223,8 @@ private fun BubbleChat(
     modifier: Modifier,
 ) {
     val state by controller.state.collectAsState()
-    val entries = (state.timeline as? Loadable.Ready)?.value.orEmpty()
+    val displayedTimeline = state.displayedTimeline
+    val entries = (displayedTimeline as? Loadable.Ready)?.value.orEmpty()
     val displayItems = rememberTimelineDisplayItems(entries, state.activeThreadId, state.generation, state.generationId)
     val presentations = rememberStreamingPresentations(entries, controller to state.activeThreadId, generation = state.generation)
     val executionTiming = rememberExecutionTimingStore(state.activeThreadId)
@@ -257,7 +259,10 @@ private fun BubbleChat(
     }
     Column(modifier.fillMaxWidth()) {
         if (status != null) Text(status.label(), Modifier.padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceTiny), style = MaterialTheme.typography.labelMedium)
-        when (val timeline = state.timeline) {
+        if (state.openingSubmissionRows.isNotEmpty()) {
+            OpeningHistoryStatus(state.timeline, controller::retryTimeline, Modifier.padding(horizontal = Dimensions.SpaceCompact))
+        }
+        when (val timeline = displayedTimeline) {
             Loadable.Idle, Loadable.Loading -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
             is Loadable.Failed -> Column(Modifier.weight(1f).padding(Dimensions.SpaceCompact)) {
                 Text(readableFailure(timeline.code))

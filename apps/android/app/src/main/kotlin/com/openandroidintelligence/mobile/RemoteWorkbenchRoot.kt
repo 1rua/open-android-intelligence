@@ -486,7 +486,7 @@ internal fun RemoteNativePluginSurface(
         host, nativeUi.first, nativeUi.second,
         com.openandroidintelligence.plugin.ui.NativeUiContext(origin, workbench?.activeThreadId,
             workbench?.activeThreadTitle.orEmpty(), workbench?.draft.orEmpty(),
-            (workbench?.timeline as? com.openandroidintelligence.conversation.state.Loadable.Ready)?.value.orEmpty()
+            (workbench?.displayedTimeline as? com.openandroidintelligence.conversation.state.Loadable.Ready)?.value.orEmpty()
                 .map { com.openandroidintelligence.plugin.ui.NativeUiMessage(it.key, it.sender, it.text, it.isStreaming) },
             { controller?.editDraft(it) }, { controller?.sendDraft() }, { controller?.stopGeneration() }, openSettings),
     )

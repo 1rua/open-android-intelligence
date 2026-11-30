@@ -92,6 +92,124 @@ class WorkbenchLocalFirstTest {
         } finally { controller.close() }
     }
 
+    @Test fun `冷开历史失败时新消息和受理回执仍可见`() = runTest {
+        val historyRow = historyMessage("cached", "partial", "部分旧记录")
+        val store = MemoryStore(null).apply {
+            cachedTimelines["cached"] = TimelinePage(listOf(historyRow), null, hasCompleteHistory = false)
+        }
+        val host = Host().apply { historyFailure = "HISTORY_INCOMPLETE" }
+        val controller = WorkbenchController(backgroundScope, host, catalog, { account }, persistence = store,
+            restoreLastThread = false, persistenceDispatcher = StandardTestDispatcher(testScheduler),
+            replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false))
+        try {
+            runCurrent(); controller.openThread("cached"); runCurrent()
+            assertEquals(Loadable.Failed("HISTORY_INCOMPLETE"), controller.state.value.timeline)
+            controller.editDraft("本次发送"); controller.sendDraft()
+            val optimistic = (controller.state.value.displayedTimeline as Loadable.Ready).value.single()
+            assertTrue(optimistic.pendingAcceptance)
+            assertEquals("本次发送", optimistic.text)
+            runCurrent()
+            val acceptedState = controller.state.value
+            assertEquals(listOf("本次发送"), host.sent.map { it.text })
+            assertEquals("", acceptedState.draft)
+            assertEquals(Loadable.Failed("HISTORY_INCOMPLETE"), acceptedState.timeline)
+            val accepted = (acceptedState.displayedTimeline as Loadable.Ready).value.single()
+            assertEquals("本次发送", accepted.text)
+            assertEquals(optimistic.clientMessageId, accepted.clientMessageId)
+            assertFalse(accepted.pendingAcceptance)
+
+            host.historyFailure = null
+            host.messages["cached"] = listOf(historyRow, historyMessage("cached", "latest", "最新历史"))
+            controller.retryTimeline(); runCurrent()
+            val recovered = controller.state.value
+            assertTrue(recovered.openingSubmissionRows.isEmpty())
+            assertEquals(setOf("部分旧记录", "最新历史", "本次发送"),
+                (recovered.timeline as Loadable.Ready).value.map { it.text }.toSet())
+        } finally { controller.close() }
+    }
+
+    @Test fun `启动恢复不发布也不缓存尚未收齐的历史`() = runTest {
+        val partial = historyMessage("cached", "partial", "部分旧记录")
+        val full = historyMessage("cached", "full", "最新历史")
+        val store = MemoryStore(WorkbenchCheckpoint(listOf(savedThread), "cached", "缓存", listOf(partial),
+            emptyMap(), "保留的草稿", 1, emptyList(), null, emptySet(), emptySet(), draftExplicit = true)).apply {
+            cachedTimelines["cached"] = TimelinePage(listOf(partial), null, hasCompleteHistory = false)
+        }
+        val lastPage = CompletableDeferred<TimelinePage>()
+        val host = Host().apply {
+            readPage = { thread, page ->
+                when {
+                    thread != "cached" -> TimelinePage(emptyList(), null)
+                    page.cursor == null -> TimelinePage(listOf(full), "older")
+                    else -> lastPage.await()
+                }
+            }
+        }
+        val controller = WorkbenchController(backgroundScope, host, catalog, { account }, persistence = store,
+            persistenceDispatcher = StandardTestDispatcher(testScheduler))
+        try {
+            assertEquals("保留的草稿", controller.state.value.draft)
+            assertEquals(Loadable.Loading, controller.state.value.timeline)
+            runCurrent()
+            assertEquals(Loadable.Loading, controller.state.value.timeline)
+            controller.openThread("other"); runCurrent()
+            controller.openThread("cached")
+            assertEquals(Loadable.Loading, controller.state.value.timeline)
+            runCurrent()
+            lastPage.complete(TimelinePage(listOf(partial), null)); runCurrent()
+            assertEquals(listOf("部分旧记录", "最新历史"), (controller.state.value.timeline as Loadable.Ready).value.map { it.text })
+        } finally { controller.close() }
+    }
+
+    @Test fun `历史失败后转离线立即显示当前会话的部分本地记录`() = runTest {
+        val store = MemoryStore(null).apply {
+            cachedTimelines["cached"] = TimelinePage(listOf(historyMessage("cached", "local", "本地记录")), null,
+                hasCompleteHistory = false)
+        }
+        val host = Host().apply { historyFailure = "HISTORY_INCOMPLETE" }
+        val controller = WorkbenchController(backgroundScope, host, catalog, { account }, persistence = store,
+            restoreLastThread = false, persistenceDispatcher = StandardTestDispatcher(testScheduler))
+        try {
+            runCurrent(); controller.openThread("cached"); runCurrent()
+            assertEquals(Loadable.Failed("HISTORY_INCOMPLETE"), controller.state.value.timeline)
+            controller.setRemoteConversationOnline(false); runCurrent()
+            assertEquals(listOf("本地记录"), (controller.state.value.timeline as Loadable.Ready).value.map { it.text })
+            assertEquals(1, host.fullHistoryReads)
+        } finally { controller.close() }
+    }
+
+    @Test fun `转离线时取消在途历史且迟到结果不会盖掉新会话`() = runTest {
+        val pending = CompletableDeferred<TimelinePage>()
+        val local = historyMessage("cached", "local", "本地记录")
+        val other = historyMessage("other", "other", "另一个会话的记录")
+        val store = MemoryStore(null).apply {
+            cachedTimelines["cached"] = TimelinePage(listOf(local), null, hasCompleteHistory = false)
+            cachedTimelines["other"] = TimelinePage(listOf(other), null)
+        }
+        val host = Host().apply { readPage = { _, _ ->
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { pending.await() }
+        } }
+        val controller = WorkbenchController(backgroundScope, host, catalog, { account }, persistence = store,
+            restoreLastThread = false, persistenceDispatcher = StandardTestDispatcher(testScheduler))
+        try {
+            runCurrent(); controller.openThread("cached"); runCurrent()
+            assertEquals(Loadable.Loading, controller.state.value.timeline)
+            controller.updateRemoteCapabilities(online = false, send = true, delete = false, archive = false,
+                rename = false, approvals = false)
+            runCurrent()
+            assertEquals(listOf("本地记录"), (controller.state.value.timeline as Loadable.Ready).value.map { it.text })
+            controller.openThread("other"); runCurrent()
+            pending.complete(TimelinePage(listOf(historyMessage("cached", "late", "迟到历史")), null)); runCurrent()
+            assertEquals("other", controller.state.value.activeThreadId)
+            assertEquals(listOf("另一个会话的记录"), (controller.state.value.timeline as Loadable.Ready).value.map { it.text })
+        } finally { pending.complete(TimelinePage(emptyList(), null)); controller.close() }
+    }
+
+    private fun historyMessage(threadId: String, id: String, text: String) = TimelineMessage(
+        id, "assistant", listOf(MessagePart.Text(text)), if (id == "partial") 1 else 2,
+        conversationId = ConversationId(threadId),
+    )
+
     @Test fun restoringAnExplicitEmptyDraftDoesNotRefillAnOlderSubmission() = runTest {
         val saved = WorkbenchCheckpoint(listOf(savedThread), "cached", "已保存的会话", emptyList(), emptyMap(),
             "", 4, emptyList(), SavedSubmission("旧发送内容", emptyList(), 3, "cached", "client-old"),
@@ -209,15 +327,22 @@ class WorkbenchLocalFirstTest {
         var conversations = ConversationPage(emptyList(), null)
         val messages = mutableMapOf<String, List<TimelineMessage>>()
         var historyGate: CompletableDeferred<Unit>? = null
+        var historyFailure: String? = null
+        var readPage: (suspend (String, PageRequest) -> TimelinePage)? = null
         var fullHistoryReads = 0
+        val sent = mutableListOf<OutgoingMessage>()
         override suspend fun listConversations(scope: ConversationScope, page: PageRequest) = conversations
         override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage {
             fullHistoryReads++
             historyGate?.await()
-            return TimelinePage(messages[conversationId].orEmpty(), null)
+            historyFailure?.let { error(it) }
+            return readPage?.invoke(conversationId, page) ?: TimelinePage(messages[conversationId].orEmpty(), null)
         }
         override suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation = error("未创建会话")
-        override suspend fun submitMessage(message: OutgoingMessage): MessageAcceptance = error("未发送消息")
+        override suspend fun submitMessage(message: OutgoingMessage): MessageAcceptance {
+            sent += message
+            return MessageAcceptance("accepted_${sent.size}", message.clientMessageId.value)
+        }
         override suspend fun submitBatch(batch: MessageBatch): BatchAcceptance = error("未发送批次")
         override suspend fun cancelGeneration(generationId: String, requestId: String) = CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
         override fun observeEvents(scope: ConversationScope) = emptyFlow<VerifiedConversationEvent>()

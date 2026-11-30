@@ -138,7 +138,12 @@ data class WorkbenchUiState(
     val inFlightAttachmentIds: Set<String> = emptySet(),
     /** 最近一次已应用的同会话生成快照。 */
     val generationSnapshot: GenerationSnapshot? = null,
+    /** 历史尚未就绪时，仍可呈现本次打开后主动发起的本地发送。 */
+    val openingSubmissionRows: List<TimelineEntry> = emptyList(),
 ) {
+    val displayedTimeline: Loadable<List<TimelineEntry>> get() =
+        if (openingSubmissionRows.isEmpty()) timeline else Loadable.Ready(openingSubmissionRows)
+
     val generationId: String? get() = generationSnapshot
         ?.takeIf { it.conversationId != null && it.conversationId == activeThreadId && it.state == generation }
         ?.generationId

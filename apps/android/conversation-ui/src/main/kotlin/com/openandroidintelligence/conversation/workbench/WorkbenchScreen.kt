@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.offset
 import androidx.compose.ui.unit.sp
 import com.openandroidintelligence.conversation.components.LoadableRegion
+import com.openandroidintelligence.conversation.components.OpeningHistoryStatus
 import com.openandroidintelligence.conversation.components.M3ExpressiveCard
 import com.openandroidintelligence.conversation.components.M3MorphingButtonDefaults
 import com.openandroidintelligence.conversation.components.M3MorphingIconButton
@@ -191,7 +192,8 @@ fun WorkbenchScreen(
     }
     val listState = readingPosition.listState
     var followLatest by readingPosition.followLatest
-    val entries = (state.timeline as? Loadable.Ready)?.value.orEmpty()
+    val displayedTimeline = state.displayedTimeline
+    val entries = (displayedTimeline as? Loadable.Ready)?.value.orEmpty()
     // 时间线按“展示项”渲染：普通消息逐条呈现，执行段按真实发生时序平铺步骤并在底部呈现最终回答。
     val displayItems = rememberTimelineDisplayItems(entries, state.activeThreadId, state.generation, state.generationId)
     val presentations = rememberStreamingPresentations(
@@ -630,7 +632,7 @@ fun WorkbenchScreen(
                                         }
                                     } else {
                                         LoadableRegion(
-                                            state.timeline,
+                                            displayedTimeline,
                                             "发送消息开始对话",
                                             controller::retryTimeline,
                                             modifier = Modifier.fillMaxSize(),
@@ -661,7 +663,14 @@ fun WorkbenchScreen(
                                                         Box(Modifier.animateItem(
                                                             fadeInSpec = null,
                                                             placementSpec = MotionSpecs.morph(reduceMotion),
-                                                        )) { pluginCards() }
+                                                        )) {
+                                                            Column {
+                                                                if (state.openingSubmissionRows.isNotEmpty()) {
+                                                                    OpeningHistoryStatus(state.timeline, controller::retryTimeline)
+                                                                }
+                                                                pluginCards()
+                                                            }
+                                                        }
                                                     }
                                                     items(displayItems, key = { it.key }, contentType = { it.contentType }) { item ->
                                                         val fresh = item.key in freshEntryKeys && item.hasLiveEntrance()
