@@ -481,20 +481,21 @@ class AssistantBridgeService : Service() {
         val state = controller?.state?.value
         val connected = controller != null && runtime.connectedAccountId != null &&
             client.scope.accountId == runtime.connectedAccountId
-        val entries = if (shared) (state?.displayedTimeline as? Loadable.Ready)?.value.orEmpty() else emptyList()
+        val entries = if (shared) (state?.timeline as? Loadable.Ready)?.value.orEmpty() else emptyList()
+        val visibleEntries = state?.openingSubmissionRows.orEmpty().ifEmpty { entries }
         // 先按条数裁到预算上限再交给预算器：长会话不会为早已丢弃的旧条目反复序列化。
-        val trimmed = if (entries.size > AssistantWireBudget.MAX_ENTRIES) {
-            entries.takeLast(AssistantWireBudget.MAX_ENTRIES)
-        } else entries
+        val trimmed = if (visibleEntries.size > AssistantWireBudget.MAX_ENTRIES) {
+            visibleEntries.takeLast(AssistantWireBudget.MAX_ENTRIES)
+        } else visibleEntries
         if (client.protectedThreadId != state?.activeThreadId) {
             client.protectedThreadId = state?.activeThreadId
             client.protectedReplyId = null
         }
-        entries.lastOrNull { !it.isUser && !it.executionFact &&
+        visibleEntries.lastOrNull { !it.isUser && !it.executionFact &&
             (it.isStreaming || it.presentation?.origin == com.openandroidintelligence.conversation.model.StreamPresentationOrigin.LIVE)
         }?.let { client.protectedReplyId = it.key }
         val (budgeted, truncated) = AssistantWireBudget.applyBudget(trimmed, client.protectedReplyId)
-        val dropped = truncated || trimmed.size < entries.size
+        val dropped = truncated || trimmed.size < visibleEntries.size
         val appearance = (application as OpenAndroidIntelligenceApplication).appearancePreferences.settings.value
         val profileId = runtime.connectedProfileId
         val accountId = runtime.connectedAccountId
