@@ -124,7 +124,10 @@ class WorkbenchLocalFirstTest {
         val eventRepository=object:ConversationRepository by host, EventSynchronizedHistory {
             override fun observesHistory(conversationId:String)=true
         }
-        val controller=WorkbenchController(backgroundScope,eventRepository,catalog,{account},persistence=MemoryStore(checkpoint),
+        val storage = MemoryStore(checkpoint).apply {
+            cachedTimelines["cached"] = TimelinePage(listOf(message), null)
+        }
+        val controller=WorkbenchController(backgroundScope,eventRepository,catalog,{account},persistence=storage,
             restoreLastThread=false,persistenceDispatcher=StandardTestDispatcher(testScheduler))
         try {
             runCurrent(); controller.openThread("cached"); runCurrent()
@@ -188,8 +191,9 @@ class WorkbenchLocalFirstTest {
     }
     private class MemoryStore(var checkpoint: WorkbenchCheckpoint?) : AwaitableWorkbenchPersistence {
         var localConversations: ConversationPage? = null
+        val cachedTimelines = mutableMapOf<String, TimelinePage>()
         override suspend fun loadConversations() = localConversations
-        override suspend fun loadTimeline(conversationId: String): TimelinePage? = null
+        override suspend fun loadTimeline(conversationId: String): TimelinePage? = cachedTimelines[conversationId]
         override suspend fun loadKnownMediaMessages() = emptyList<TimelineMessage>()
         override suspend fun saveCheckpoint(checkpoint: WorkbenchCheckpoint) = save(checkpoint)
         override suspend fun saveSendAtomsDurably(conversationId: String, atoms: List<LocalSendAtom>) = saveSendAtoms(conversationId, atoms)
