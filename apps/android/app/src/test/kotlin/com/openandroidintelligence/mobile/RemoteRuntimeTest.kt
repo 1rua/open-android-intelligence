@@ -159,9 +159,11 @@ class RemoteRuntimeTest {
     @Test fun `切工作区先收尾助手发送再关闭主工作台的共享镜像`() = runBlocking {
         ready("one")
         val main = runtime.controller.value!!
-        val threadId = requireNotNull(main.state.value.activeThreadId)
         eventually { main.state.value.timeline is Loadable.Empty }
         val channel = connection.channels.single()
+        val assistantNative = "assistant-pending-before-workspace-switch"
+        channel.additionalSessionId = assistantNative
+        val threadId = RemoteLocalIds.encode(assistantNative)
         val followStarted = CompletableDeferred<Unit>()
         val followClosed = CompletableDeferred<Unit>()
         channel.beforeSessionFollow = {
@@ -247,6 +249,56 @@ class RemoteRuntimeTest {
         assertEquals(setOf("one", "two"), runtime.state.value.endpoints.map { it.endpoint.key.workspaceId }.toSet())
         assertNull(runtime.state.value.errorCode)
         assertFalse(connection.channels.last().closed)
+    }
+
+    @Test fun assistantSessionKeepsDraftAndThreadAcrossSameWorkspaceReconnect() = runBlocking {
+        ready("one")
+        val threadId = requireNotNull(runtime.controller.value!!.state.value.activeThreadId)
+        val assistant = requireNotNull(runtime.createAssistantSessionController("resume-assistant"))
+        assistant.openThread(threadId)
+        eventually { assistant.state.value.activeThreadId == threadId && assistant.state.value.timeline is Loadable.Empty }
+        assistant.editDraft("重连时保留助手草稿")
+        connection.channels.single().close()
+
+        runtime.discover(connection.listHosts().single()).join()
+
+        assertTrue(connection.channels.size > 1)
+        assertSame(assistant, runtime.reattachAssistantSession("resume-assistant"))
+        assertEquals(threadId, assistant.state.value.activeThreadId)
+        assertEquals("重连时保留助手草稿", assistant.state.value.draft)
+        assertTrue(assistant.state.value.isOnline)
+    }
+
+    @Test fun assistantAvailabilityFollowsAuthenticatedWorkspaceReadiness() = runBlocking {
+        runtime.restoreSessionIfAvailable().join()
+        assertFalse(runtime.assistantAccess().connected)
+        assertNull(runtime.createAssistantSessionController("early-assistant"))
+
+        ready("one")
+        val access = runtime.assistantAccess()
+        assertTrue(access.connected)
+        val held = requireNotNull(runtime.createAssistantSessionController("early-assistant", access.identity))
+        assertSame(held, runtime.createAssistantSessionController("early-assistant", access.identity))
+        ready("two")
+
+        assertTrue(runtime.assistantAccess().connected)
+        assertNull(runtime.createAssistantSessionController("early-assistant", access.identity))
+        assertNull(runtime.reattachAssistantSession("early-assistant"))
+    }
+
+    @Test fun expiredOrObsoleteHandoffLeavesBothDraftsInPlace() = runBlocking {
+        ready("one")
+        val main = requireNotNull(runtime.controller.value)
+        main.editDraft("主页面草稿")
+        val assistant = requireNotNull(runtime.createAssistantSessionController("handoff-deadline"))
+        assistant.editDraft("助手草稿")
+        val expired = android.os.SystemClock.elapsedRealtime() - 1L
+
+        assertTrue(runtime.prepareAssistantHandoff("handoff-deadline", expired) is AssistantHandoffResult.Rejected)
+        assertTrue(runtime.prepareAssistantHandoff("handoff-deadline", isRequestCurrent = { false }) is AssistantHandoffResult.Rejected)
+        assertTrue(!runtime.consumeAssistantHandoff("handoff-deadline"))
+        assertEquals("主页面草稿", main.state.value.draft)
+        assertEquals("助手草稿", assistant.state.value.draft)
     }
 
     @Test fun `发现其他宿主失败仍恢复原工作区并保留错误`() = runBlocking {
@@ -967,6 +1019,7 @@ class RemoteRuntimeTest {
         @Volatile var sessionPage: suspend () -> Map<String, Any?> = connection.defaultSessionPage
         @Volatile var onPrompt: () -> Unit = {}
         @Volatile var beforeSessionFollow: suspend () -> Unit = {}
+        @Volatile var additionalSessionId: String? = null
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
             if (closed) throw RemoteRpcException("TRANSPORT_CLOSED", RemoteDeliveryOutcome.NOT_SENT)
             if (method == "harness.remote.stream.open") {
@@ -979,7 +1032,9 @@ class RemoteRuntimeTest {
             }
             if (method == "harness.remote.stream.close") return Json.of(emptyMap<String, Any>())
             val value = when (JsonFields.string(params, "endpoint")) {
-                "session/list" -> Json.of(mapOf("items" to listOf(mapOf("sessionId" to "same:原生/session", "title" to "会话", "updatedAt" to 1))))
+                "session/list" -> Json.of(mapOf("items" to listOfNotNull("same:原生/session", additionalSessionId).map {
+                    mapOf("sessionId" to it, "title" to "会话", "updatedAt" to 1)
+                }))
                 "session/page" -> { pageReadCount.incrementAndGet(); Json.of(sessionPage()) }
                 "session/models" -> { modelReadCount.incrementAndGet(); models() }
                 "session/prompt" -> {

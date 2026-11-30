@@ -102,6 +102,13 @@ internal fun AssistantSessionContent(
 ) {
     val state by client.state.collectAsState()
     val context = LocalContext.current
+    LaunchedEffect(state.acceptedSendRequestId) {
+        state.acceptedSendRequestId?.let { requestId ->
+            controller.dispatch(AssistantUiEvent.SendRequested(accepted = true))
+            onExitFrozen()
+            client.consumeAcceptedSend(requestId)
+        }
+    }
     // 录音器跟随客户端实例创建：会话窗口收起、组合销毁时由 DisposableEffect 关闭，
     // 麦克风与临时音频都不会跨会话残留。
     val recorder = remember(client, context, controller) {
@@ -197,7 +204,8 @@ internal fun AssistantSessionContent(
                     isStopping = state.isStopping,
                     hasUnknownOutcome = state.hasUnknownOutcome,
                     // 主进程是否真正接收决定形态：accepted 才展开会话。
-                    onSend = client::send,
+                    onSend = { false },
+                    onSendDraft = { text -> client.send(text); false },
                     onStop = client::cancel,
                     onExit = onExit,
                     controller = controller,
@@ -261,7 +269,8 @@ internal fun AssistantSessionContent(
                     isGenerating = state.isGenerating,
                     isStopping = state.isStopping,
                     hasUnknownOutcome = state.hasUnknownOutcome,
-                    onSend = client::send,
+                    onSend = { false },
+                    onSendDraft = { text -> client.send(text); false },
                     onStop = client::cancel,
                     controller = controller,
                     notice = state.advisory ?: state.notice.takeIf { it.isNotBlank() },

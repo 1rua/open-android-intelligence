@@ -69,10 +69,19 @@ internal class AssistantBridgeClient(
 
     /** 最近一次已应用的帧序号；乱序或重复帧整帧丢弃。 */
     private var lastRevision = 0L
+    private var localDraft: String? = null
+    private var localDraftSessionId: String? = null
+    private var draftRevision = 0L
+    private data class PendingSend(val sessionId: String, val requestId: String, val draftRevision: Long)
+    private var pendingSend: PendingSend? = null
+    private var handoffAdvisory: String? = null
+    private var advisoryBeforeHandoff: String? = null
+    private var receiverGeneration = 0L
+    private var receiver = createReceiver(receiverGeneration)
 
-    private val receiver = Messenger(
+    private fun createReceiver(generation: Long) = Messenger(
         Handler(Looper.getMainLooper()) { message ->
-            if (disposed) return@Handler true
+            if (disposed || generation != receiverGeneration) return@Handler true
             // 协议版本不符的消息整条丢弃：宁可停在上一帧，也不误解一次未知格式。
             if (message.data.getInt("version") != ASSISTANT_BRIDGE_VERSION) return@Handler true
             val published = message.data.getString("state") ?: return@Handler true
@@ -83,10 +92,40 @@ internal class AssistantBridgeClient(
             // token 只随**合法帧**更新：坏帧不能把后续命令的凭据换成一个未知值。
             message.data.getString("token")?.let { token = it }
             lastRevision = parsed.revision
+            val previous = current.value
+            val sessionChanged = (previous.sessionId != null && parsed.sessionId != previous.sessionId) ||
+                (parsed.sessionId != null && localDraftSessionId != null && parsed.sessionId != localDraftSessionId)
+            if (sessionChanged) {
+                pendingSend = null
+                localDraft = null
+                localDraftSessionId = null
+            }
+            val pending = pendingSend
+            val receipt = parsed.sendReceipt
+            val matches = pending != null && parsed.sessionId == pending.sessionId && receipt?.requestId == pending.requestId
+            val accepted = matches && !receipt?.clientMessageId.isNullOrBlank()
+            if (matches) pendingSend = null
+            // 收到原样回显即交还草稿控制权。回执到来前的旧帧以及用户后来写的草稿都保留。
+            if (parsed.sessionReady && (localDraft == parsed.draft ||
+                    (accepted && pending?.draftRevision == draftRevision))
+            ) localDraft = null
+            val recovered = parsed.sessionReady && parsed.connected && (!previous.sessionReady || !previous.connected)
+            val resetHandoffAdvisory = sessionChanged || recovered
+            val acceptedRequestId = if (accepted) pending?.requestId else
+                previous.acceptedSendRequestId.takeUnless { sessionChanged }
             current.value = parsed.copy(
                 bridgeAvailable = true,
-                advisory = current.value.advisory,
+                draft = localDraft ?: parsed.draft,
+                acceptedSendRequestId = acceptedRequestId,
+                advisory = if (resetHandoffAdvisory && previous.advisory == handoffAdvisory) advisoryBeforeHandoff else previous.advisory,
             )
+            if (resetHandoffAdvisory) {
+                handoffAdvisory = null
+                advisoryBeforeHandoff = null
+            }
+            if (recovered && localDraft != null && !sessionChanged) {
+                command(COMMAND_DRAFT) { putString("text", localDraft) }
+            }
             // 首帧带回 token 后，把绑定前声明的可见性补发一次：主进程要等确认
             // 客户端仍在展示该会话后才抑制原生气泡。已经发过就不用重复。
             replayPresenceIfNeeded()
@@ -106,6 +145,8 @@ internal class AssistantBridgeClient(
             // 旧的序号门槛必须清掉，否则新会话的首帧会被当成"乱序"丢掉。
             // 新连接在主进程侧是从 `visible=false` 开始的，可见性也要重发。
             lastRevision = 0L
+            token = null
+            receiver = createReceiver(++receiverGeneration)
             sentPresence = null
             command(COMMAND_CONNECT)
         }
@@ -155,7 +196,15 @@ internal class AssistantBridgeClient(
      *
      * 返回命令是否已送达；真正的会话身份由随后下发的状态帧携带。
      */
-    fun sessionNew(): Boolean = command(COMMAND_SESSION_NEW)
+    fun sessionNew(): Boolean {
+        val delivered = command(COMMAND_SESSION_NEW)
+        if (delivered) {
+            pendingSend = null
+            localDraft = null
+            localDraftSessionId = null
+        }
+        return delivered
+    }
 
     /**
      * 声明界面是否正在展示当前会话（主进程据此抑制原生通知气泡）。
@@ -200,7 +249,23 @@ internal class AssistantBridgeClient(
      * 界面据此保持紧凑形态并保留草稿，而不是假装消息已经发出。
      * 真正的 Gateway 接收结果仍由主进程随状态通道下发的 notice/generation 表达。
      */
-    fun send(): Boolean = command(COMMAND_SEND)
+    fun send(): Boolean = send(current.value.draft)
+
+    fun send(text: String, requestId: String = java.util.UUID.randomUUID().toString()): Boolean {
+        val sessionId = current.value.sessionId ?: return false
+        if (requestId.isBlank() || pendingSend != null) return false
+        val bounded = text.take(MAX_ASSISTANT_DRAFT_CHARS)
+        localDraft = bounded
+        localDraftSessionId = sessionId
+        val pending = PendingSend(sessionId, requestId, draftRevision)
+        pendingSend = pending
+        val delivered = command(COMMAND_SEND) {
+            putString("sendRequestId", requestId)
+            putString("text", bounded)
+        }
+        if (!delivered) pendingSend = null
+        return delivered
+    }
 
     fun cancel() {
         command(COMMAND_CANCEL)
@@ -211,6 +276,10 @@ internal class AssistantBridgeClient(
         if (text.length > MAX_ASSISTANT_DRAFT_CHARS) {
             showAdvisory(context.getString(UiR.string.assistant_draft_exceed_limit, MAX_ASSISTANT_DRAFT_CHARS))
         }
+        draftRevision++
+        localDraft = text.take(MAX_ASSISTANT_DRAFT_CHARS)
+        localDraftSessionId = current.value.sessionId
+        current.value = current.value.copy(draft = localDraft.orEmpty())
         onDraftDispatched?.invoke(text)
         command(COMMAND_DRAFT) { putString("text", text.take(MAX_ASSISTANT_DRAFT_CHARS)) }
     }
@@ -242,9 +311,12 @@ internal class AssistantBridgeClient(
      * 结果随下一次状态帧的 `handoff` 字段下发（PENDING/ACCEPTED/REJECTED）并原样带回同
      * 一个代次；调用方必须等**本轮**回执，不能把「命令送达」或上一轮的终态当成成功。
      */
-    fun requestHandoff(handoffId: String): Boolean {
+    fun requestHandoff(handoffId: String, deadlineElapsedRealtimeMs: Long? = null): Boolean {
         if (handoffId.isBlank()) return false
-        return command(COMMAND_HANDOFF) { putString("handoffId", handoffId) }
+        return command(COMMAND_HANDOFF) {
+            putString("handoffId", handoffId)
+            deadlineElapsedRealtimeMs?.let { putLong("deadlineElapsedRealtimeMs", it) }
+        }
     }
 
     /**
@@ -270,13 +342,31 @@ internal class AssistantBridgeClient(
     /** 一次性提示（截图缺失、附件编码失败等）；由界面显式关闭。 */
     fun showAdvisory(message: String) {
         if (disposed) return
+        handoffAdvisory = null
+        advisoryBeforeHandoff = null
         current.value = current.value.copy(advisory = message)
+    }
+
+    fun showHandoffAdvisory(message: String) {
+        if (disposed) return
+        if (handoffAdvisory == null) advisoryBeforeHandoff = current.value.advisory
+        handoffAdvisory = message
+        current.value = current.value.copy(advisory = message)
+    }
+
+    fun consumeAcceptedSend(requestId: String) {
+        if (current.value.acceptedSendRequestId == requestId) {
+            current.value = current.value.copy(acceptedSendRequestId = null)
+        }
     }
 
     fun clearAdvisory() {
         if (disposed) return
         if (current.value.advisory == null) return
-        current.value = current.value.copy(advisory = null)
+        val restored = if (current.value.advisory == handoffAdvisory) advisoryBeforeHandoff else null
+        handoffAdvisory = null
+        advisoryBeforeHandoff = null
+        current.value = current.value.copy(advisory = restored)
     }
 
     /**
@@ -379,6 +469,8 @@ internal class AssistantBridgeClient(
     }
 
     private fun markDisconnected(message: String) {
+        receiverGeneration++
+        pendingSend = null
         bridge = null
         token = null
         lastRevision = 0L
@@ -388,11 +480,13 @@ internal class AssistantBridgeClient(
         current.value = current.value.copy(
             bridgeAvailable = false,
             connected = false,
+            sessionReady = false,
             account = null,
             sessionId = null,
             activeThread = null,
             timeline = emptyList(),
             timelineTruncated = false,
+            acceptedSendRequestId = null,
             notice = message,
         )
     }

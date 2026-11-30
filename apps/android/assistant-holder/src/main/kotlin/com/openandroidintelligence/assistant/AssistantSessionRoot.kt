@@ -140,6 +140,7 @@ internal fun AssistantSessionRoot(
     isStopping: Boolean,
     hasUnknownOutcome: Boolean,
     onSend: () -> Boolean,
+    onSendDraft: ((String) -> Boolean)? = null,
     onStop: () -> Unit,
     onExit: () -> Unit,
     modifier: Modifier = Modifier,
@@ -219,7 +220,7 @@ internal fun AssistantSessionRoot(
         onDraftChange(editor.text.toString())
     }
     val send: () -> Unit = {
-        controller.dispatch(AssistantUiEvent.SendRequested(accepted = onSend()))
+        controller.dispatch(AssistantUiEvent.SendRequested(accepted = onSendDraft?.invoke(editor.text.toString()) ?: onSend()))
     }
 
     val density = LocalDensity.current

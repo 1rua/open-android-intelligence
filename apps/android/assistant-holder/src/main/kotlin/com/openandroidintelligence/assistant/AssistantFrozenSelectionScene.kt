@@ -64,6 +64,7 @@ internal fun AssistantFrozenSelectionScene(
     isStopping: Boolean,
     hasUnknownOutcome: Boolean,
     onSend: () -> Boolean,
+    onSendDraft: ((String) -> Boolean)? = null,
     onStop: () -> Unit,
     controller: AssistantSessionUiController,
     modifier: Modifier = Modifier,
@@ -109,7 +110,7 @@ internal fun AssistantFrozenSelectionScene(
         onDraftChange(bounded)
     }
     val send: () -> Unit = {
-        val accepted = onSend()
+        val accepted = onSendDraft?.invoke(editor.text.toString()) ?: onSend()
         controller.dispatch(AssistantUiEvent.SendRequested(accepted = accepted))
         // 只有被真正接收的发送才会离开定格；失败保持定格，用户可以继续编辑/重试。
         if (accepted) onExitFrozen()

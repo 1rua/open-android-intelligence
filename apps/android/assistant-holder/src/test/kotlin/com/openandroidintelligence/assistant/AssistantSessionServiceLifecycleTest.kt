@@ -32,6 +32,7 @@ import org.robolectric.android.controller.ServiceController
 @LooperMode(LooperMode.Mode.PAUSED)
 class AssistantSessionServiceLifecycleTest {
     private val sent = mutableListOf<Bundle>()
+    private var handoffReply: android.os.Messenger? = null
     private var serviceController: ServiceController<AssistantSessionService>? = null
 
     private fun session(handoffFrame: HandoffFrame? = null): VoiceInteractionSession =
@@ -65,10 +66,13 @@ class AssistantSessionServiceLifecycleTest {
                     // 回执必须原样带回本次请求的代次：真实主进程就是这么做的。
                     // revision 也必须是递增的：客户端会丢弃乱序/重复帧，同一 revision 的
                     // 第二次回执会被当成重复帧丢掉，测不出代次语义。
-                    "handoff" -> handoffs.removeFirstOrNull()?.let { frame ->
-                        message.replyTo?.send(
-                            handoffStateMessage(++handoffRevisions, frame, message.data.getString("handoffId").orEmpty()),
-                        )
+                    "handoff" -> {
+                        handoffReply = message.replyTo
+                        handoffs.removeFirstOrNull()?.let { frame ->
+                            message.replyTo?.send(
+                                handoffStateMessage(++handoffRevisions, frame, message.data.getString("handoffId").orEmpty()),
+                            )
+                        }
                     }
                 }
                 true
@@ -541,6 +545,28 @@ class AssistantSessionServiceLifecycleTest {
         assertEquals("交接必须先请求主进程", listOf("handoff"), commands().drop(before.size))
         // 还没拿到回执：会话必须保持可见（严格交接，不先 hide）。
         assertTrue("没有回执前不得关闭浮层", commands().none { it == "disconnect" })
+    }
+
+    @Test fun expiredHandoffDoesNotOpenOnLateAcceptance() {
+        val session = session()
+        session.onShow(Bundle(), 0)
+        attachFakeBridge()
+        invokeRequestHandoff(session)
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        val command = sent.last { it.getString("command") == "handoff" }
+        assertTrue(command.getLong("deadlineElapsedRealtimeMs") > 0)
+        val requestId = command.getString("handoffId").orEmpty()
+
+        shadowOf(android.os.Looper.getMainLooper()).idleFor(6, java.util.concurrent.TimeUnit.SECONDS)
+        handoffReply?.send(handoffStateMessage(2, AssistantHandoffAcceptedFrame(
+            conversationId = "thread-9",
+            profileId = "profile-1",
+            accountId = "account-1",
+            agentId = "agent-1",
+        ), requestId))
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        assertNull(startedMainIntent(session))
+        assertTrue(commands().none { it == "disconnect" })
     }
 
     @Test fun aRejectedHandoffKeepsTheOverlayAndExplainsWhy() {

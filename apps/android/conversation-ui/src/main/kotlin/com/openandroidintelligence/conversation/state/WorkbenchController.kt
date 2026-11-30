@@ -2282,6 +2282,18 @@ class WorkbenchController(
         retiredDraftEditing = editDraft
     }
 
+    /** 助手已创建的会话可能还没出现在宿主目录中，交接时带上已有的创建凭据。 */
+    fun openThreadFromAssistant(sender: WorkbenchController, threadId: String): Boolean {
+        val scope = scopeFactory()
+        if (closed || sender.localConversationScope != scope || sender.state.value.activeThreadId != threadId ||
+            threadId in deletedThreads
+        ) return false
+        val target = scope to threadId
+        sender.creationsAwaitingCatalog[target]?.let { creationsAwaitingCatalog.putIfAbsent(target, it) }
+        if (activeThreadId == threadId) retryTimeline() else openThread(threadId)
+        return activeThreadId == threadId
+    }
+
     fun openThread(threadId: String) {
         val clickedAt = System.nanoTime()
         if (closed) { retiredThreadSelection?.invoke(threadId); return }
@@ -3563,23 +3575,29 @@ class WorkbenchController(
     }
 
     fun sendDraft(delivery: com.openandroidintelligence.conversation.ports.MessageDeliveryMode) {
+        enqueueDraft(delivery)
+    }
+
+    /** 返回已经进入本地时间线的消息身份，供助手确认这一次发送。 */
+    fun enqueueDraft(delivery: com.openandroidintelligence.conversation.ports.MessageDeliveryMode =
+        com.openandroidintelligence.conversation.ports.MessageDeliveryMode.NORMAL): String? {
         val clickedAt = System.nanoTime()
-        if (!allowSending) { update { it.copy(notice="OFFLINE_MIRROR:重新连接后可发送，草稿已保留") }; return }
+        if (!allowSending) { update { it.copy(notice="OFFLINE_MIRROR:重新连接后可发送，草稿已保留") }; return null }
         if (!remoteConversationOnline || !remoteSendSupported) {
             update { it.copy(notice="AGENT_OFFLINE") }
-            return
+            return null
         }
         val current = _state.value
         if (!current.historyHydrated) {
             update { it.copy(notice="LOCAL_HISTORY_LOADING:正在恢复本地会话，草稿已保留") }
-            return
+            return null
         }
-        if (!current.canSend) return
+        if (!current.canSend) return null
         if (creationBlocksActiveThread()) {
             // A send during the wait would land in the thread being left —
             // exactly the mismatch this flow exists to prevent.
             update { it.copy(notice = "CONVERSATION_CREATING:SEND_BLOCKED") }
-            return
+            return null
         }
         val busy = current.generation in setOf(
             GenerationState.QUEUED,
@@ -3652,6 +3670,7 @@ class WorkbenchController(
         GatewayLog.protocolEvidence("T0.local_bubble", mapOf("clientMessageId" to frozen.clientMessageId,
             "conversationId" to frozen.conversationId))
         submitWhenAttachmentsVerified()
+        return frozen.clientMessageId
     }
 
     private suspend fun submitMessageToRepository(

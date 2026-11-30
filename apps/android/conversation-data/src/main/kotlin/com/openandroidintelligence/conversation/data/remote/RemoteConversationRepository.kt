@@ -104,6 +104,7 @@ class RemoteConversationRepository(
     private val activeStreamFailure = MutableStateFlow<ConversationStreamFailure?>(null)
     override val streamFailureDetail: Flow<ConversationStreamFailure?> = activeStreamFailure
     private val generation = RemoteGenerationState()
+    private val surfaces = CopyOnWriteArrayList<Surface>()
     override val generationSnapshot: StateFlow<GenerationSnapshot> = generation.snapshot
     override val generationId: StateFlow<String?> = generation.generationId
     override val generationState: StateFlow<GenerationState> = generation.generationState
@@ -154,14 +155,79 @@ class RemoteConversationRepository(
             allocateRevision = allocateProjectionRevision,
         )
     }
-    fun activeConversationChanged() = generation.publish {
-        val id = activeConversationId()
-        activeStreamFailure.value = id?.let(streamFailures::get)
-        val projection = id?.let(projections::get)
-        projection?.let { synchronized(it) {
-            val turnId = it.generationId
-            GenerationSnapshot(turnId, it.generationState, id, turnId?.let(it::terminal)?.failure)
-        } } ?: GenerationSnapshot(null, GenerationState.IDLE, id)
+    private fun snapshotFor(id: String?): GenerationSnapshot {
+        val projection = id?.let(projections::get) ?: return GenerationSnapshot(null, GenerationState.IDLE, id)
+        return synchronized(projection) {
+            val turnId = projection.generationId
+            GenerationSnapshot(turnId, projection.generationState, id, turnId?.let(projection::terminal)?.failure)
+        }
+    }
+
+    fun activeConversationChanged() {
+        generation.publish {
+            val id = activeConversationId()
+            activeStreamFailure.value = id?.let(streamFailures::get)
+            snapshotFor(id)
+        }
+        surfaces.forEach(Surface::activeConversationChanged)
+    }
+
+    /** 每个界面保留自己的选中会话。同一会话的远端订阅、消息修订和待提交身份由仓储维护一次。 */
+    fun openSurface(activeThread: () -> String?): Surface {
+        current()
+        return Surface(this, activeThread).also { surface ->
+            surfaces += surface
+            if (!isCurrent()) {
+                surface.close()
+                current()
+            }
+            surface.activeConversationChanged()
+        }
+    }
+
+    class Surface internal constructor(
+        private val repository: RemoteConversationRepository,
+        private val activeThread: () -> String?,
+    ) : ConversationRepository by repository, StreamHealthSource by repository,
+        EventCommitBarrier by repository, MessageOutcomeQuery by repository, GenerationTracker, AutoCloseable {
+        private val generation = RemoteGenerationState()
+        private val activeStreamFailure = MutableStateFlow<ConversationStreamFailure?>(null)
+        override val streamFailureDetail: Flow<ConversationStreamFailure?> = activeStreamFailure.asStateFlow()
+        override val generationSnapshot = generation.snapshot
+        override val generationId = generation.generationId
+        override val generationState = generation.generationState
+        val capabilities get() = repository.carrier.capabilities
+
+        val commandCatalog: AgentCommandCatalogRepository = object : AgentCommandCatalogRepository by repository.commandCatalog {
+            override suspend fun get(gatewayId: String, languageCode: String): AgentCommandCatalog =
+                repository.commandCatalog.get(gatewayId, languageCode, activeThread())
+        }
+
+        fun activeConversationChanged() = generation.publish {
+            val id = activeThread()
+            activeStreamFailure.value = id?.let(repository.streamFailures::get)
+            repository.snapshotFor(id)
+        }
+
+        override suspend fun submitMessage(message: OutgoingMessage): MessageAcceptance =
+            repository.submitMessage(activeThread() ?: throw RemoteSessionException("CONVERSATION_REQUIRED"), message)
+
+        override suspend fun submitBatch(batch: MessageBatch): BatchAcceptance =
+            repository.submitBatch(batch.clientConversationId ?: activeThread() ?: throw RemoteSessionException("CONVERSATION_REQUIRED"), batch)
+
+        override suspend fun cancelGeneration(generationId: String, requestId: String): CancelGenerationResult {
+            val id = activeThread() ?: return CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
+            return repository.cancelGeneration(id, generationId, requestId)
+        }
+
+        override suspend fun submitApprovalDecision(approvalId: ApprovalId, choice: ApprovalChoice): ApprovalSubmissionResult =
+            repository.submitApprovalDecision(approvalId, choice, activeThread)
+
+        override fun close() {
+            repository.surfaces.remove(this)
+            generation.close()
+            activeStreamFailure.value = null
+        }
     }
     override suspend fun listConversations(scope: ConversationScope, page: PageRequest): ConversationPage {
         current()
@@ -714,12 +780,19 @@ class RemoteConversationRepository(
             projection(conversationId).rows.values.firstOrNull { it.clientMessageId == clientMessageId }
         } ?: throw java.io.IOException("REMOTE_MESSAGE_QUERY_UNAVAILABLE")
     }
-    override suspend fun submitApprovalDecision(approvalId: ApprovalId, choice: ApprovalChoice): ApprovalSubmissionResult {
+    override suspend fun submitApprovalDecision(approvalId: ApprovalId, choice: ApprovalChoice): ApprovalSubmissionResult =
+        submitApprovalDecision(approvalId, choice, activeConversationId)
+
+    private suspend fun submitApprovalDecision(
+        approvalId: ApprovalId,
+        choice: ApprovalChoice,
+        activeThread: () -> String?,
+    ): ApprovalSubmissionResult {
         if (SessionCapability.APPROVAL !in carrier.capabilities || choice !in setOf(ApprovalChoice.ONCE, ApprovalChoice.DENY)) {
             return ApprovalSubmissionResult(ApprovalSubmissionOutcome.UNSUPPORTED)
         }
         return approvals.submit(approvalId, choice) { id ->
-            lifetime.isActive && carrier.channel.scope == connectionScope && activeConversationId() == id
+            lifetime.isActive && carrier.channel.scope == connectionScope && activeThread() == id
         }
     }
     override suspend fun updateTitle(conversationId: String, title: String): Boolean { current(); carrier.rename(RemoteLocalIds.decode(conversationId), title); current(); return true }
@@ -732,10 +805,11 @@ class RemoteConversationRepository(
     suspend fun close() {
         generation.close()
         activeStreamFailure.value = null
-        streamFailures.clear()
+        surfaces.forEach(Surface::close)
         eventSubscribers.toList().forEach { it.cancel() }
         eventSubscribers.clear()
         lifetime.cancelAndJoin()
+        streamFailures.clear()
         synchronized(commandLock) {
             commandCreations.clear()
             announcedCommands.value = emptyMap()

@@ -47,7 +47,7 @@ val ASSISTANT_BRIDGE_ALLOWED_KEYS: Set<String> = setOf(
     "durationMs", "mediaType", "draftId", "approvalId", "choice", "target", "visible",
     "uris", "count",
     // 交接请求代次：回执必须能对应到「这一次」请求，否则上一轮的终态会被当成这一轮的结果。
-    "handoffId",
+    "handoffId", "deadlineElapsedRealtimeMs", "sendRequestId",
     // 屏幕/拍照附件的展示文件名：主进程原先硬编码「assist-screen.png」，
     // 拍照来源需要区分，否则相册里会同时出现多张同名不同内容的图。
     "filename",
@@ -274,6 +274,9 @@ data class AssistantHandoffDto(
  * [revision] 单调递增，供接收方丢弃乱序帧；[timelineTruncated] 表示
  * **时间线条目被整个丢弃过**（单条正文截断由每条自己的 `textTruncated` 标记）。
  */
+/** 主进程已接纳的本地消息身份，空值表示该次发送未进入提交队列。 */
+data class AssistantSendReceiptDto(val requestId: String, val clientMessageId: String? = null)
+
 data class AssistantStateDto(
     val version: Int = ASSISTANT_BRIDGE_VERSION,
     val revision: Long = 0L,
@@ -293,6 +296,8 @@ data class AssistantStateDto(
     /** 最近一次交接尝试的结果；从未请求过时为 null（旧帧同样为 null）。 */
     val handoff: AssistantHandoffDto? = null,
     val generationId: String? = null,
+    val sessionReady: Boolean = connected,
+    val sendReceipt: AssistantSendReceiptDto? = null,
 )
 
 // ---------------------------------------------------------------------------
@@ -304,6 +309,7 @@ fun encodeState(state: AssistantStateDto): String = JSONObject().apply {
     put("version", state.version)
     put("revision", state.revision)
     put("connected", state.connected)
+    put("sessionReady", state.sessionReady)
     state.account?.let { put("account", it.toJson()) }
     state.sessionId?.let { put("sessionId", it) }
     put("generation", state.generation)
@@ -318,6 +324,12 @@ fun encodeState(state: AssistantStateDto): String = JSONObject().apply {
     state.notice?.let { put("notice", it.toJson()) }
     put("appearance", state.appearance.toJson())
     state.handoff?.let { put("handoff", it.toJson()) }
+    state.sendReceipt?.let { receipt ->
+        put("sendReceipt", JSONObject().apply {
+            put("requestId", receipt.requestId)
+            receipt.clientMessageId?.let { put("clientMessageId", it) }
+        })
+    }
 }.toString()
 
 /**
@@ -350,6 +362,12 @@ private fun parseState(root: JSONObject): AssistantStateDto = AssistantStateDto(
     notice = root.optJSONObject("notice")?.toNoticeDto(),
     appearance = root.optJSONObject("appearance")?.toAppearanceDto() ?: AssistantAppearanceDto(),
     handoff = root.optJSONObject("handoff")?.toHandoffDto(),
+    sessionReady = root.optBoolean("sessionReady", root.optBoolean("connected", false)),
+    sendReceipt = root.optJSONObject("sendReceipt")?.let { receipt ->
+        receipt.stringOrNull("requestId")?.takeIf(String::isNotBlank)?.let { requestId ->
+            AssistantSendReceiptDto(requestId, receipt.stringOrNull("clientMessageId"))
+        }
+    },
 )
 
 /** 把状态里的时间线投影还原为界面使用的 [TimelineEntry]，并经过统一上下文过滤管线兜底。 */

@@ -24,13 +24,32 @@ class RemoteAttachmentCoordinator(
     private val workspaceId: String = "",
     private val authorityIdentity: String = "",
     private val isCurrent: () -> Boolean = { true },
+    draftState: DraftState = DraftState(scope.coroutineContext[Job]),
 ) : AttachmentDraftCoordinator {
-    private val drafts = ConcurrentHashMap<String, AttachmentDraft>()
-    private val content = ConcurrentHashMap<String, StagedAttachmentContent>()
-    private val states = ConcurrentHashMap<String, MutableStateFlow<AttachmentDraftState>>()
-    private val jobs = ConcurrentHashMap<String, Job>()
-    private val uploads = ConcurrentHashMap<String, RemoteAttachmentUpload>()
-    private val uploadLocks = ConcurrentHashMap<String, Mutex>()
+    /** 仅供同一认证工作区在进程内复用；不同工作区必须创建新对象。 */
+    class DraftState(private val parent: Job? = null) {
+        internal val drafts = ConcurrentHashMap<String, AttachmentDraft>()
+        internal val content = ConcurrentHashMap<String, StagedAttachmentContent>()
+        internal val states = ConcurrentHashMap<String, MutableStateFlow<AttachmentDraftState>>()
+        internal val jobs = ConcurrentHashMap<String, Job>()
+        internal val uploads = ConcurrentHashMap<String, RemoteAttachmentUpload>()
+        internal val uploadLocks = ConcurrentHashMap<String, Mutex>()
+        internal val ephemeral = ConcurrentHashMap.newKeySet<String>()
+        internal val localScope = CoroutineScope(SupervisorJob(parent) + Dispatchers.IO)
+        internal var initialized = false
+
+        /** 仅在认证工作区最终退役时调用，重连期间必须保留。 */
+        suspend fun close() {
+            localScope.coroutineContext[Job]?.cancelAndJoin()
+        }
+    }
+    private val shared = draftState
+    private val drafts = shared.drafts
+    private val content = shared.content
+    private val states = shared.states
+    private val jobs = shared.jobs
+    private val uploads = shared.uploads
+    private val uploadLocks = shared.uploadLocks
     private val connection = carrier.channel.scope
     // 当前实例是进程内的恢复凭据；进程重启后不能拿旧 peer 的临时 completed 表作为权威。
     private val recoverableUploads = ConcurrentHashMap.newKeySet<String>()
@@ -38,29 +57,35 @@ class RemoteAttachmentCoordinator(
         "host" to connection.hostDeviceId, "client" to connection.clientDeviceId, "backend" to carrier.backend,
         "workspace" to workspaceId, "identity" to authorityIdentity))
     private fun current() { check(isCurrent() && carrier.channel.scope == connection && scope.isActive) { "REMOTE_ATTACHMENT_SCOPE_CHANGED" } }
-    private val ephemeral = ConcurrentHashMap.newKeySet<String>()
+    private val ephemeral = shared.ephemeral
     init {
-        recovery.load().forEach { record ->
-            record.remoteUpload?.let { uploads[record.draft.id.value] = it }
-            val unknown = record.remoteUpload?.phase?.let { it != RemoteAttachmentUploadPhase.CONFIRMED } == true
-            val draft = record.draft.copy(state = if (unknown) AttachmentState.OUTCOME_UNKNOWN else AttachmentState.VERIFIED,
-                errorMessage = if (unknown) "REMOTE_ATTACHMENT_OUTCOME_UNKNOWN" else null)
-            drafts[draft.id.value] = draft
-            content[draft.id.value] = record.content
-            states[draft.id.value] = MutableStateFlow(AttachmentDraftState(draft.id, draft.state, errorMessage = draft.errorMessage))
+        synchronized(shared) {
+            if (!shared.initialized) {
+                recovery.load().forEach { record ->
+                    record.remoteUpload?.let { uploads[record.draft.id.value] = it }
+                    val unknown = record.remoteUpload?.phase?.let { it != RemoteAttachmentUploadPhase.CONFIRMED } == true
+                    val draft = record.draft.copy(state = if (unknown) AttachmentState.OUTCOME_UNKNOWN else AttachmentState.VERIFIED,
+                        errorMessage = if (unknown) "REMOTE_ATTACHMENT_OUTCOME_UNKNOWN" else null)
+                    drafts[draft.id.value] = draft
+                    content[draft.id.value] = record.content
+                    states[draft.id.value] = MutableStateFlow(AttachmentDraftState(draft.id, draft.state, errorMessage = draft.errorMessage))
+                }
+                shared.initialized = true
+            }
         }
     }
     override fun restoredDrafts() = drafts.values.toList()
-    @Synchronized private fun persist() = recovery.save(drafts.values.filter { it.id.value !in ephemeral || uploads.containsKey(it.id.value) }.mapNotNull { draft ->
+    private fun persist() = synchronized(shared) { recovery.save(drafts.values.filter { it.id.value !in ephemeral || uploads.containsKey(it.id.value) }.mapNotNull { draft ->
         content[draft.id.value]?.let { RecoveredAttachmentDraft(draft, it, null, remoteUpload = uploads[draft.id.value]) }
-    })
+    }) }
     override suspend fun prepare(selection: LocalAttachmentSelection): AttachmentDraft {
+        check(shared.localScope.isActive) { "REMOTE_ATTACHMENT_DRAFT_STATE_CLOSED" }
         val id = "attachment_${UUID.randomUUID()}"
         val draft = AttachmentDraft(AttachmentDraftId(id), selection.filename, selection.mediaType, 0, "", AttachmentState.LOCAL_PREPARING)
         drafts[id] = draft
         states[id] = MutableStateFlow(AttachmentDraftState(draft.id, draft.state))
         if (!selection.recoverAfterRestart) ephemeral += id
-        jobs[id] = scope.launch(Dispatchers.IO) {
+        jobs[id] = shared.localScope.launch {
             try {
                 val context = currentCoroutineContext()
                 val staged = staging.stage(selection, { bytes -> states[id]?.value = AttachmentDraftState(draft.id,
@@ -83,7 +108,7 @@ class RemoteAttachmentCoordinator(
     override fun retry(draftId: String) {
         if (uploads[draftId]?.phase?.let { it != RemoteAttachmentUploadPhase.CONFIRMED } == true) return
         val staged = content[draftId] ?: return
-        jobs[draftId] = scope.launch(Dispatchers.IO) {
+        jobs[draftId] = shared.localScope.launch {
             try {
                 staging.openStream(staged.id).use { stream -> val buffer = ByteArray(64 * 1024); while (stream.read(buffer) >= 0) currentCoroutineContext().ensureActive() }
                 states[draftId]?.value = AttachmentDraftState(AttachmentDraftId(draftId), AttachmentState.VERIFIED)
@@ -95,7 +120,9 @@ class RemoteAttachmentCoordinator(
     override suspend fun releaseAfterSubmit(draftId: String) {
         jobs.remove(draftId)?.cancelAndJoin()
         content.remove(draftId)?.let { staging.delete(it.id) }
-        drafts.remove(draftId); states.remove(draftId); ephemeral.remove(draftId); uploads.remove(draftId); recoverableUploads.remove(draftId); persist()
+        drafts.remove(draftId)
+        states.remove(draftId)?.value = AttachmentDraftState(AttachmentDraftId(draftId), AttachmentState.TERMINAL_FAILURE, errorMessage = "ATTACHMENT_NOT_FOUND")
+        ephemeral.remove(draftId); uploads.remove(draftId); recoverableUploads.remove(draftId); persist()
     }
     override suspend fun archiveSubmitted(conversationId: String, draftId: String, media: HistoricalMediaPort) {
         val draft = drafts[draftId] ?: throw RemoteSessionException("ATTACHMENT_NOT_FOUND")
