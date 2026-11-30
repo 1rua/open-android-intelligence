@@ -315,6 +315,17 @@ class RemoteTimelineProjectionTest {
         assertTrue(historical.eventId.startsWith("history:"))
     }
 
+    @Test fun `失败诊断保留当前事件的实时或历史来源`() {
+        val failed = event(1, "turn/end", obj("turn" to 1, "reason" to obj("kind" to "error", "message" to "远端失败")))
+        for (historical in listOf(false, true)) {
+            val diagnostic = RemoteTimelineProjection(local).accept(failed, history = historical)
+                .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single { it.message.failure != null }
+            assertEquals(if (historical) StreamPresentationOrigin.SNAPSHOT else StreamPresentationOrigin.LIVE,
+                diagnostic.presentationOrigin)
+            assertEquals("远端失败", diagnostic.message.failure?.message)
+        }
+    }
+
     @Test fun `取消或失败的思考保持未闭合而成功终态明确闭合`() {
         listOf("cancelled" to false, "failed" to false, "completed" to true).forEach { (status, complete) ->
             val projection = RemoteTimelineProjection(local)

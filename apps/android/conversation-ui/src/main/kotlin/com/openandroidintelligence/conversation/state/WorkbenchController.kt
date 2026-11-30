@@ -833,6 +833,8 @@ class WorkbenchController(
     private var incompleteHistoryEpoch: Long? = null
     private val openingPresentationIdentities = hashSetOf<String>()
     private val openingSubmissionClients = hashSetOf<String>()
+    private val openingLiveFailureMessageIds = hashSetOf<String>()
+    private val openingLiveFailureReceiptIds = hashSetOf<String>()
 
     private fun beginHistoryOpening(hasCompleteHistory: Boolean): Long {
         val epoch = ++threadEpoch
@@ -840,6 +842,8 @@ class WorkbenchController(
         incompleteHistoryEpoch = openingHistoryEpoch
         openingPresentationIdentities.clear()
         openingSubmissionClients.clear()
+        openingLiveFailureMessageIds.clear()
+        openingLiveFailureReceiptIds.clear()
         return epoch
     }
 
@@ -4771,7 +4775,7 @@ class WorkbenchController(
                         val clients = terminalClientIds(threadId, generationId, receipt?.clientMessageId?.value, true)
                         if (terminal == GenerationState.FAILED) recordTurnFailure(
                             threadId, generationId, clients.firstOrNull(), receipt?.failure ?: pending.trackerFailure,
-                            receipt?.errorCode, receipt?.occurredAt ?: 0L,
+                            receipt?.errorCode, receipt?.occurredAt ?: 0L, fromLiveEvent = receipt != null,
                         )
                         finishStreaming(threadId, generationId, terminal, receipt?.occurredAt ?: 0L,
                             receipt?.clientMessageId?.value, belongsToCurrentTurn = true)
@@ -5386,7 +5390,7 @@ class WorkbenchController(
                     val clients = terminalClientIds(currentActiveId, receiptGeneration, event.clientMessageId.value, settlesCurrent)
                     if (terminal == GenerationState.FAILED) recordTurnFailure(
                         currentActiveId, receiptGeneration, event.clientMessageId.value, receipt.failure,
-                        event.errorCode, event.occurredAt,
+                        event.errorCode, event.occurredAt, fromLiveEvent = true,
                     )
                     finishStreaming(currentActiveId, receiptGeneration, terminal, event.occurredAt, event.clientMessageId.value,
                         belongsToCurrentTurn = settlesCurrent)
@@ -5528,12 +5532,16 @@ class WorkbenchController(
                             }
                         }
                     }
-                    ingestMirroredMessage(
+                    val ingested = ingestMirroredMessage(
                         threadId = currentActiveId,
                         rawMessage = message,
                         revisionOverride = event.revision,
                         presentationOrigin = event.presentationOrigin,
                     )
+                    // 首屏展示动画会降级为快照，失败的来源以校验后的原事件为准。
+                    if (openingHistoryEpoch == eventEpoch && event.presentationOrigin == StreamPresentationOrigin.LIVE &&
+                        ingested != null && ingested.isFailureDiagnostic()
+                    ) openingLiveFailureMessageIds += ingested.id
                 }
                 val publicationRevision = generationFactRevision
                 if (isAssistantRole && !failureDiagnostic &&
@@ -5665,7 +5673,7 @@ class WorkbenchController(
                         rememberMessageGeneration(currentActiveId, delivery.clientMessageId.value, delivery.clientMessageId.value,
                             requireNotNull(delivery.generationId))
                         recordTurnFailure(currentActiveId, delivery.generationId, delivery.clientMessageId.value,
-                            delivery.failure, occurredAt = event.occurredAt)
+                            delivery.failure, occurredAt = event.occurredAt, fromLiveEvent = true)
                     }
                     update { state ->
                         val deliveries = state.pendingDeliveries.filterNot { it.clientMessageId == delivery.clientMessageId } +
@@ -5917,15 +5925,14 @@ class WorkbenchController(
         val canShowCache = cacheIsComplete || (offline && rows.isNotEmpty())
         if (canShowCache && openingHistoryEpoch == expectedEpoch) openingHistoryEpoch = null
         if (cacheIsComplete && incompleteHistoryEpoch == expectedEpoch) incompleteHistoryEpoch = null
+        val publishHistory = canShowCache || (rows.isNotEmpty() && openingHistoryEpoch != expectedEpoch)
         update { state ->
             if (state.activeThreadId != threadId || threadEpoch != expectedEpoch) state
             else state.copy(historyHydrated=true,
-                generation = generationAfterHistory(threadId, state.generation, rows.any { it.isStreaming }),
-                timelineDataSource=state.timelineDataSource ?: if (canShowCache ||
-                    (rows.isNotEmpty() && openingHistoryEpoch != expectedEpoch)) "local" else null,
+                generation = generationAfterHistory(threadId, state.generation, publishHistory && rows.any { it.isStreaming }),
+                timelineDataSource=state.timelineDataSource ?: "local".takeIf { publishHistory },
                 timeline = when {
-                    canShowCache || (rows.isNotEmpty() && openingHistoryEpoch != expectedEpoch) ->
-                        if (rows.isEmpty()) Loadable.Empty else Loadable.Ready(rows)
+                    publishHistory -> if (rows.isEmpty()) Loadable.Empty else Loadable.Ready(rows)
                     offline && openingHistoryEpoch == expectedEpoch -> Loadable.Failed("LOCAL_HISTORY_UNAVAILABLE")
                     else -> state.timeline
                 },
@@ -6294,6 +6301,7 @@ class WorkbenchController(
         failure: ConversationFailure?,
         errorCode: AgentMessageErrorCode? = null,
         occurredAt: Long = 0L,
+        fromLiveEvent: Boolean = false,
     ) {
         val row = TimelineEntry(
             key = "turn-failure:$threadEpoch:$generationFactRevision",
@@ -6311,6 +6319,9 @@ class WorkbenchController(
         )
         val key = threadId to failureRowIdentity(threadId, row)
         turnFailureRows[key] = turnFailureRows[key]?.let { mergeFailureRows(it, row) } ?: row
+        if (fromLiveEvent && threadId == activeThreadId && openingHistoryEpoch == threadEpoch) {
+            openingLiveFailureReceiptIds += key.second
+        }
     }
 
     private fun mergeFailureRows(earlier: TimelineEntry, later: TimelineEntry): TimelineEntry {
@@ -6367,9 +6378,10 @@ class WorkbenchController(
             row.copy(failure = row.failure ?: ConversationFailure(ConversationFailureOrigin.UNKNOWN))
         }
         turnFailureRows.forEach { (key, row) ->
-            if (key.first == threadId && (submissionClients == null || isSubmissionFailure(threadId, row, submissionClients))) {
-                include(row)
-            }
+            if (key.first != threadId) return@forEach
+            if (submissionClients == null || key.second in openingLiveFailureReceiptIds ||
+                isSubmissionFailure(threadId, row, submissionClients)
+            ) include(row)
         }
         if (failures.isEmpty()) return bodyRows
         val diagnosticRows = failures.map { (identity, row) ->
@@ -6407,7 +6419,8 @@ class WorkbenchController(
             mirrored.values.toList()
         } else {
             activeAtoms.mapNotNull { atom -> atom.messageId?.let(mirrored::get) }
-                .filter { it.sender == "user" && it.clientMessageId?.value in submissionClients }
+                .filter { it.sender == "user" && it.clientMessageId?.value in submissionClients } +
+                openingLiveFailureMessageIds.mapNotNull(mirrored::get).filter { it.isFailureDiagnostic() }
         }
         val mergedMessages = ContextInjectionFilter.projectTimeline(mergeLocalSendAtoms(messageFacts, activeAtoms))
         val queuedClientIds = pendingDeliveries.map { it.clientMessageId.value }.toSet()
@@ -7182,6 +7195,8 @@ class WorkbenchController(
         incompleteHistoryEpoch = openingHistoryEpoch
         openingPresentationIdentities.clear()
         openingSubmissionClients.clear()
+        openingLiveFailureMessageIds.clear()
+        openingLiveFailureReceiptIds.clear()
         handledEventIds.clear(); mirrored.clear(); mirroredArrivalOrder.clear(); streamPresentations.clear(); executionFacts.clear(); executionStepArrivalOrder.clear(); renderedEntryCache.clear(); mirroredRevisions.clear(); sendAtomsByThread.clear(); turnFailureRows.clear()
         update { it.copy(historyHydrated=activeThreadId==null,timeline=if(activeThreadId==null) it.timeline else Loadable.Loading) }
         refreshThreads(); activeThreadId?.let(::reloadTimeline)
@@ -7198,14 +7213,12 @@ class WorkbenchController(
             val candidate = transform(current)
             val opening = openingHistoryEpoch == threadEpoch && candidate.activeThreadId == activeThreadId
             val projected = candidate.timeline as? Loadable.Ready
-            // 历史尚未就绪时，只展示本次主动发送、其回执与关联的失败诊断。
-            val threadId = candidate.activeThreadId
-            val submissions = if (opening && threadId != null && openingSubmissionClients.isNotEmpty()) {
-                val rows = projected?.value ?: renderTimeline(candidate.pendingBatch, candidate.pendingDeliveries, openingSubmissionClients)
-                rows.filter { row ->
-                    (row.isUser && row.clientMessageId?.value in openingSubmissionClients) ||
-                        (row.failureDiagnostic && isSubmissionFailure(threadId, row, openingSubmissionClients))
-                }
+            // 首屏只提前发布本次发送和已校验的实时诊断，完整历史继续等待补齐。
+            val hasOpeningRows = openingSubmissionClients.isNotEmpty() ||
+                openingLiveFailureMessageIds.isNotEmpty() || openingLiveFailureReceiptIds.isNotEmpty()
+            val openingRows = if (opening && hasOpeningRows) {
+                renderTimeline(candidate.pendingBatch, candidate.pendingDeliveries, openingSubmissionClients)
+                    .filter { it.isUser || it.failureDiagnostic }
             } else emptyList()
             val transformed = if (opening && (projected != null || candidate.timeline is Loadable.Empty)) {
                 candidate.copy(timeline = current.timeline, timelineDataSource = current.timelineDataSource)
@@ -7242,7 +7255,7 @@ class WorkbenchController(
                 managementBusyThreadIds(transformed) + externalBusyThreadIds(),
             )
             val next = transformed.copy(draftEpoch=nextDraftEpoch,draftVersion=nextDraftVersion,catalog=catalog,
-                openingSubmissionRows = reuseIfEqual(current.openingSubmissionRows, submissions),
+                openingSubmissionRows = reuseIfEqual(current.openingSubmissionRows, openingRows),
                 timelineDataSource=transformed.timelineDataSource ?: if (transformed.timelineOpenedAtNs > 0 &&
                     (transformed.timeline is Loadable.Ready || transformed.timeline is Loadable.Empty)) "remote" else null,
                 isOnline=allowSending && remoteConversationOnline, sendSupported=remoteSendSupported,

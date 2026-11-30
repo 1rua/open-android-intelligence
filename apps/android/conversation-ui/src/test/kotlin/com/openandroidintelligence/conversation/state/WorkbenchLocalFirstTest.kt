@@ -3,7 +3,7 @@ package com.openandroidintelligence.conversation.state
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.test.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -126,6 +126,91 @@ class WorkbenchLocalFirstTest {
             assertEquals(setOf("部分旧记录", "最新历史", "本次发送"),
                 (recovered.timeline as Loadable.Ready).value.map { it.text }.toSet())
         } finally { controller.close() }
+    }
+
+    @Test fun `不可见的不完整历史不恢复流式轮次`() = runTest {
+        val partial = historyMessage("cached", "old-stream", "未收齐的旧回复")
+            .copy(state = "STREAMING", generationId = "old-turn")
+        val store = MemoryStore(null).apply {
+            cachedTimelines["cached"] = TimelinePage(listOf(partial), null, hasCompleteHistory = false)
+        }
+        val remoteReadGate = CompletableDeferred<Unit>()
+        val host = Host().apply {
+            historyGate = remoteReadGate
+            historyFailure = "HISTORY_INCOMPLETE"
+        }
+        val controller = WorkbenchController(backgroundScope, host, catalog, { account }, persistence = store,
+            restoreLastThread = false, persistenceDispatcher = StandardTestDispatcher(testScheduler))
+        try {
+            runCurrent(); controller.openThread("cached"); runCurrent()
+            assertEquals(Loadable.Loading, controller.state.value.timeline)
+            assertEquals(GenerationState.IDLE, controller.state.value.generation)
+            remoteReadGate.complete(Unit); runCurrent()
+            assertEquals(Loadable.Failed("HISTORY_INCOMPLETE"), controller.state.value.timeline)
+            assertEquals(GenerationState.IDLE, controller.state.value.generation)
+
+            controller.setRemoteConversationOnline(false); runCurrent()
+            assertTrue((controller.state.value.timeline as Loadable.Ready).value.single().isStreaming)
+            assertEquals(GenerationState.RUNNING, controller.state.value.generation)
+        } finally { remoteReadGate.complete(Unit); controller.close() }
+    }
+
+    @Test fun `历史重试失败保留当前会话实时诊断且不会提前显示旧诊断`() = runTest {
+        fun failureRow(conversation: String, id: String, detail: String) = TimelineMessage(
+            id, "assistant", emptyList(), 1, state = "FAILED", conversationId = ConversationId(conversation),
+            generationId = id, bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE,
+            failure = ConversationFailure(ConversationFailureOrigin.REMOTE, message = detail),
+        )
+        val old = failureRow("cached", "old", "镜像里的旧错误")
+        val replay = failureRow("cached", "replay", "历史补帧里的旧错误")
+        val other = failureRow("other", "other", "另一个会话的错误")
+        val live = failureRow("cached", "live", "同会话的实时错误")
+        val receipt = ConversationFailure(ConversationFailureOrigin.REMOTE, message = "另一轮的失败回执")
+        val store = MemoryStore(null).apply {
+            cachedTimelines["cached"] = TimelinePage(listOf(old), null, hasCompleteHistory = false)
+        }
+        val remoteReadGate = CompletableDeferred<Unit>()
+        val host = Host().apply {
+            historyGate = remoteReadGate
+            historyFailure = "HISTORY_INCOMPLETE"
+        }
+        val controller = WorkbenchController(backgroundScope, host, catalog, { account }, persistence = store,
+            restoreLastThread = false, persistenceDispatcher = StandardTestDispatcher(testScheduler))
+        fun assertOnlyLiveFailures() {
+            val entries = (controller.state.value.displayedTimeline as Loadable.Ready).value
+            assertEquals(2, entries.size)
+            assertTrue(entries.all { it.failureDiagnostic })
+            assertEquals(setOf(live.failure, receipt), entries.map { it.failure }.toSet())
+        }
+        try {
+            runCurrent(); controller.openThread("cached"); runCurrent()
+            host.events.emit(VerifiedConversationEvent.TimelineUpsert("replay", 1, 1, replay, StreamPresentationOrigin.SNAPSHOT))
+            host.events.emit(VerifiedConversationEvent.TimelineUpsert("other", 1, 1, other, StreamPresentationOrigin.LIVE))
+            runCurrent()
+            assertEquals(Loadable.Loading, controller.state.value.displayedTimeline)
+
+            host.events.emit(VerifiedConversationEvent.TimelineUpsert("live", 2, 2, live, StreamPresentationOrigin.LIVE))
+            host.events.emit(VerifiedConversationEvent.MessageStatus(
+                "receipt", 3, ConversationId("cached"), "user-with-receipt", ClientMessageId("receipt-client"),
+                AgentMessageStatus.FAILED, 2, AgentMessageErrorCode.AGENT_UNAVAILABLE, "receipt-turn", receipt,
+            ))
+            runCurrent()
+            assertEquals(Loadable.Loading, controller.state.value.timeline)
+            assertOnlyLiveFailures()
+            remoteReadGate.complete(Unit); runCurrent()
+            controller.retryTimeline(); runCurrent()
+            assertEquals(Loadable.Failed("HISTORY_INCOMPLETE"), controller.state.value.timeline)
+            assertEquals(2, host.fullHistoryReads)
+            assertOnlyLiveFailures()
+
+            host.historyFailure = null
+            host.messages["cached"] = listOf(old, replay, live)
+            controller.retryTimeline(); runCurrent()
+            val complete = (controller.state.value.timeline as Loadable.Ready).value
+            assertTrue(controller.state.value.openingSubmissionRows.isEmpty())
+            assertEquals(setOf(old.failure, replay.failure, live.failure, receipt), complete.map { it.failure }.toSet())
+            assertEquals(4, complete.count { it.failureDiagnostic })
+        } finally { remoteReadGate.complete(Unit); controller.close() }
     }
 
     @Test fun `启动恢复不发布也不缓存尚未收齐的历史`() = runTest {
@@ -362,6 +447,7 @@ class WorkbenchLocalFirstTest {
         var readPage: (suspend (String, PageRequest) -> TimelinePage)? = null
         var fullHistoryReads = 0
         val sent = mutableListOf<OutgoingMessage>()
+        val events = MutableSharedFlow<VerifiedConversationEvent>(extraBufferCapacity = 8)
         override suspend fun listConversations(scope: ConversationScope, page: PageRequest) = conversations
         override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage {
             fullHistoryReads++
@@ -376,6 +462,6 @@ class WorkbenchLocalFirstTest {
         }
         override suspend fun submitBatch(batch: MessageBatch): BatchAcceptance = error("未发送批次")
         override suspend fun cancelGeneration(generationId: String, requestId: String) = CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
-        override fun observeEvents(scope: ConversationScope) = emptyFlow<VerifiedConversationEvent>()
+        override fun observeEvents(scope: ConversationScope) = events
     }
 }

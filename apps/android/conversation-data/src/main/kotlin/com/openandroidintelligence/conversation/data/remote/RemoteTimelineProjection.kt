@@ -780,7 +780,9 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             orderSequence = previous?.orderSequence ?: allocateOrder(historical = source.historical),
         )
         rows[rowId] = row
-        return listOf(VerifiedConversationEvent.TimelineUpsert(source.id("$rowId:$revision"), source.time, revision, row))
+        return listOf(VerifiedConversationEvent.TimelineUpsert(
+            source.id("$rowId:$revision"), source.time, revision, row, presentationOrigin = source.presentationOrigin,
+        ))
     }
 
     fun finishSubmission(id: String, state: GenerationState, failure: ConversationFailure?, occurredAt: Long): List<VerifiedConversationEvent> {
