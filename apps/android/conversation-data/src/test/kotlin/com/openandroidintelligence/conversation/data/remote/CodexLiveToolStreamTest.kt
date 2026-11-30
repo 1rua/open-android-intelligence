@@ -192,6 +192,21 @@ class CodexLiveToolStreamTest {
         }
     }
 
+    @Test fun `文件工具完成帧绑定别名后保留此前缓冲的真实输出`() {
+        val projection = projection()
+        projection.accept(frame("item/fileChange/outputDelta", "callId" to "call", "delta" to "实际输出"))
+        projection.accept(frame("item/started", "item" to obj("id" to "patch", "type" to "fileChange", "status" to "inProgress")))
+        val changes = listOf(obj("path" to "sample.kt", "kind" to obj("type" to "update")))
+        val preview = projection.accept(frame("item/fileChange/patchUpdated", "itemId" to "patch", "changes" to changes)).execution().single()
+        assertEquals("update sample.kt", preview.output)
+        val completed = projection.accept(frame("item/completed", "item" to obj(
+            "id" to "patch", "callId" to "call", "type" to "fileChange", "status" to "completed", "changes" to changes,
+        ))).execution().single()
+        assertEquals("patch", completed.stepId)
+        assertEquals(NativeExecutionStatus.COMPLETED, completed.status)
+        assertEquals("实际输出", completed.output)
+    }
+
     private fun projection() = RemoteTimelineProjection(RemoteLocalIds.encode(THREAD), backend = "codex").also {
         it.accept(frame("turn/started", "turn" to obj("id" to TURN)))
     }

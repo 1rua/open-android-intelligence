@@ -298,6 +298,35 @@ class CodexModelSelectionTest {
         }
     }
 
+    @Test fun `旧点选先返回时较新目录仍会撤销下架模型`() = runTest {
+        val channel = Channel()
+        val repo = repository(channel)
+        val releaseSelection = CompletableDeferred<Unit>()
+        val releaseCatalog = CompletableDeferred<Unit>()
+        try {
+            val selection = RemoteModelSelection(key(MODEL_B), "high")
+            channel.beforeRead = { releaseSelection.await() }
+            val olderSelection = async { repo.selectModel(LOCAL_THREAD, selection) }
+            runCurrent()
+            channel.offersB = false
+            channel.beforeRead = { releaseCatalog.await() }
+            val newerCatalog = async { repo.modelCatalog(LOCAL_THREAD) }
+            runCurrent()
+            releaseSelection.complete(Unit)
+            assertEquals(selection, olderSelection.await())
+            releaseCatalog.complete(Unit)
+            assertEquals(key(MODEL_A), newerCatalog.await().selected?.key)
+
+            val params = send(repo, channel)
+            assertNull(params.at("model"))
+            assertNull(params.at("effort"))
+        } finally {
+            releaseSelection.complete(Unit)
+            releaseCatalog.complete(Unit)
+            repo.close()
+        }
+    }
+
     @Test fun `旧点选等待线程校验时不会覆盖后来确认的选择`() = runTest {
         val channel = Channel()
         val repo = repository(channel)

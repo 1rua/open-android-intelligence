@@ -1879,10 +1879,13 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             ) put("isError", JsonValue.JBool(true))
             if (type == "fileChange" && pairingId != null) {
                 val canonical = canonicalToolId(pairingId)
-                if (extractToolOutput(item, includeDataField = true) == null && !hasCodexFileOutput(canonical)) {
-                    val summary = if (completed) codexFileChangeSummary(item) ?: codexFilePatchPreviews[canonical]
-                        else codexFilePatchPreviews[canonical]
-                    summary?.let { put("output", JsonValue.JString(it)) }
+                if (extractToolOutput(item, includeDataField = true) == null) {
+                    val preview = codexFilePatchPreviews[canonical]
+                    // 完成帧才绑定别名时，另一标识下缓存的真实输出优先于已显示的预览。
+                    val buffered = pendingResults[canonical]?.output?.takeIf { preview != null && preview == knownTools[canonical]?.output }
+                    val fallback = if (hasCodexFileOutput(canonical)) null
+                        else if (completed) codexFileChangeSummary(item) ?: preview else preview
+                    (buffered ?: fallback)?.let { put("output", JsonValue.JString(it)) }
                 }
                 if (completed) codexFilePatchPreviews.remove(canonical)
             }

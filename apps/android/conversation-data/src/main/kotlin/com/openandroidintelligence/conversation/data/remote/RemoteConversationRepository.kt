@@ -816,10 +816,7 @@ class RemoteConversationRepository(
         val nativeId = RemoteLocalIds.decode(sessionId)
         if (carrier.backend != "codex") return carrier.models(nativeId).also { current() }
         val requests = codexModelRequests.computeIfAbsent(sessionId) { CodexModelRequests() }
-        val (request, selectionAtStart) = synchronized(requests) {
-            requests.latestCatalogRequest = ++requests.sequence
-            requests.latestCatalogRequest to requests.appliedSelection
-        }
+        val request = synchronized(requests) { (++requests.sequence).also { requests.latestCatalogRequest = it } }
         val catalog = carrier.models(nativeId)
         return synchronized(requests) {
             current()
@@ -827,8 +824,8 @@ class RemoteConversationRepository(
                 requests.latestCompletedCatalog = CodexCatalogSnapshot(request, catalog)
             }
             val selected = models[sessionId] ?: return@synchronized catalog
-            // 仅最新发起的刷新可以调整请求开始时已存在的选择。
-            val canUpdateSelection = request == requests.latestCatalogRequest && requests.appliedSelection == selectionAtStart
+            // 最新刷新可调整比它更早发起的点选，回执顺序不能改变该优先级。
+            val canUpdateSelection = request == requests.latestCatalogRequest && requests.appliedSelection < request
             if (catalog.models.none { it.key == selected.key }) {
                 if (canUpdateSelection) models.remove(sessionId)
                 return@synchronized catalog
