@@ -13,6 +13,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.compose.runtime.mutableStateOf
+import androidx.core.view.WindowCompat
 import android.os.Handler
 import android.os.Looper
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_HANDOFF_RESULT_TIMEOUT_MILLIS
@@ -35,9 +36,8 @@ class AssistantSessionService : VoiceInteractionSessionService() {
  *   跟着变高；界面变矮（回到紧凑输入）→ 窗口跟着变矮。界面永远是唯一的尺寸真相。
  * - **圈选态**：临时铺满屏幕（`MATCH_PARENT × MATCH_PARENT`、`TOP|START`），这样系统
  *   截图能按真实比例铺满；退出圈选立刻回到测量驱动的高度。
- * - **键盘**：`SOFT_INPUT_ADJUST_NOTHING` + `setDecorFitsSystemWindows(false)`，
- *   系统不替我们缩放窗口，键盘留白由 Compose 的 `imePadding()` 承担，避免两套 inset
- *   互相打架（窗口被系统缩一次、内容又让一次）。
+ * - **键盘**：创建和每次显示都应用 [configureWindowIme]，窗口边界不随键盘偏移，
+ *   键盘留白只由 Compose 按当前的 `WindowInsets.ime` 计算。
  *
  * 生命周期与数据：
  * - `onShow` 建 Compose 宿主并绑定主进程桥接。启动主工作台期间系统收起浮窗时，保留桥接等待接管；
@@ -166,9 +166,7 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
         composeHost.onContentHeightChanged = { height -> applyMeasuredHeight(height) }
         // 窗口本身不画背景：卡片与卡片外的透明区域都由 Compose 决定。
         window?.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-        // 键盘：窗口不缩放，留白交给 Compose 的 imePadding；系统栏由 Compose 的 inset 处理。
-        window?.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
-        window?.window?.setDecorFitsSystemWindows(false)
+        configureWindowIme()
         composeHost.setContent {
             AssistantSessionContent(
                 client = bridge,
@@ -236,6 +234,7 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
         }
         // 没有可用客户端（上一次 onHide 已释放）时，重建一套干净的宿主与桥接。
         if (client == null || host == null) setContentView(onCreateContentView())
+        configureWindowIme()
         presented = true
         // 卡片是上一次唤起的临时状态：新一次唤起必须从收起状态开始。
         attachmentSheetOpen.value = false
@@ -252,6 +251,8 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
             client?.showAdvisory(context.getString(UiR.string.assistant_screenshot_not_included_advisory))
         }
         applyWindowLayout()
+        // 平台可复用已附着的窗口，重新分发当前键盘和系统栏留白。
+        host?.requestApplyInsets()
         host?.resume()
         client?.let(AssistantSessionLifecycle::enter)
     }
@@ -596,6 +597,14 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
             // 附件来源卡片是模态层（带遮罩），内容比紧凑窗口高得多：
             // 不铺满的话卡片下半截会被窗口下沿裁掉，用户只能看到第一项。
             attachmentSheetOpen.value
+
+    private fun configureWindowIme() {
+        val dialogWindow = window?.window ?: return
+        WindowCompat.setDecorFitsSystemWindows(dialogWindow, false)
+        dialogWindow.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
+        // 窗口管理器可独立于 Decor 拟合窗口边界。窗口保持贴屏幕底边，Compose 才能只避让一次。
+        dialogWindow.attributes = dialogWindow.attributes.apply { fitInsetsTypes = 0 }
+    }
 
     private fun applyWindowLayout() {
         val dialogWindow = window?.window ?: return

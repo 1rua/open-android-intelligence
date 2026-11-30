@@ -2,7 +2,9 @@ package com.openandroidintelligence.assistant
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Insets
 import android.view.View
+import android.view.WindowInsets
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
@@ -11,6 +13,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -511,6 +514,64 @@ class AssistantSessionRootTest {
             "展开后高度应大于紧凑态，compact=$compactHeight expanded=$expandedHeight",
             expandedHeight > compactHeight,
         )
+    }
+
+    @Test
+    fun composerTracksEachImeHeightOnceAndReturnsToTheNavigationBar() {
+        lateinit var hostView: View
+        var measuredHeight = 0
+        val controller = AssistantSessionUiController()
+        compose.setContent {
+            hostView = LocalView.current
+            MaterialTheme {
+                Box(Modifier.size(360.dp, 640.dp)) {
+                    AssistantSessionRoot(
+                        draft = "",
+                        onDraftChange = {},
+                        enabled = true,
+                        isGenerating = false,
+                        isStopping = false,
+                        hasUnknownOutcome = false,
+                        onSend = { true },
+                        onStop = {},
+                        onExit = {},
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                        controller = controller,
+                        onContentHeightChanged = { measuredHeight = it },
+                    )
+                }
+            }
+        }
+        val navigationBarPx = 24
+        fun dispatchIme(imeBottomPx: Int) {
+            compose.runOnUiThread {
+                hostView.dispatchApplyWindowInsets(
+                    WindowInsets.Builder()
+                        .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, 0, 0, navigationBarPx))
+                        .setInsets(WindowInsets.Type.ime(), Insets.of(0, 0, 0, imeBottomPx))
+                        .setVisible(WindowInsets.Type.ime(), imeBottomPx > 0)
+                        .build(),
+                )
+            }
+            compose.waitForIdle()
+        }
+        fun inputBottomPx(): Float = with(compose.density) {
+            compose.onNodeWithTag(AssistantCompactBarTags.INPUT).getUnclippedBoundsInRoot().bottom.toPx()
+        }
+
+        // 较高键盘、换成较矮键盘、关闭后再次打开。紧凑态窗口高度与输入栏位移都只变化一次。
+        for (expanded in listOf(false, true)) {
+            if (expanded) compose.runOnIdle { controller.dispatch(AssistantUiEvent.SendRequested(accepted = true)) }
+            dispatchIme(0)
+            val bottomWithoutIme = inputBottomPx()
+            val heightWithoutIme = measuredHeight
+            for (imeBottomPx in listOf(540, 320, 0, 480, 0)) {
+                dispatchIme(imeBottomPx)
+                val expectedLiftPx = (imeBottomPx - navigationBarPx).coerceAtLeast(0)
+                assertEquals(expectedLiftPx.toFloat(), bottomWithoutIme - inputBottomPx(), 1f)
+                if (!expanded) assertEquals(heightWithoutIme + expectedLiftPx, measuredHeight)
+            }
+        }
     }
 
     @Test
