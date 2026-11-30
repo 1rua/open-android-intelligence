@@ -25,28 +25,43 @@ private fun JsonValue.withPiHistorySource(messagePrefix: String): JsonValue {
         throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
     }
 
-    val source = message.at("source") ?: return this
-    val allowedTypes = when {
-        message.text("role") != role -> return this
-        role == "user" && RemoteBodyVisibility.allowsUserBlock(message, inheritsHumanSource = false) -> setOf("text")
+    if (message.text("role") != role) return this
+    val source = message.at("source")
+    if (source == null || source == JsonValue.JNull) {
+        if (!RemoteBodyVisibility.isHidden(message) && message.requiredArray("content").any { block ->
+            block.isUnmarkedPiBody(role)
+        }) throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
+        return this
+    }
+    val sourceKind = when {
+        role == "user" && RemoteBodyVisibility.allowsUserBlock(message, inheritsHumanSource = false) -> "user"
         role == "assistant" && source.text("kind") == "model" && source.text("provider") == "pi" &&
-            RemoteBodyVisibility.allowsAssistantBody(message) -> setOf("text", "reasoning")
+            RemoteBodyVisibility.allowsAssistantBody(message) -> "model"
         else -> return this
     }
-    val blocks = message.requiredArray("content")
-    val bodySource = obj("kind" to source.requiredText("kind"))
+    val updatedMessage = message.withPiBodySource(role, sourceKind)
+    if (updatedMessage === message) return this
+    val updatedData = if (role == "user") updatedMessage else data.withField("message", updatedMessage)
+    return objectValue().withField("event", event.withField("data", updatedData))
+}
+
+private fun JsonValue.JObject.withPiBodySource(role: String, sourceKind: String): JsonValue.JObject {
+    val blocks = requiredArray("content")
+    val bodySource = obj("kind" to sourceKind)
     val updated = blocks.map { block ->
-        if (block !is JsonValue.JObject || block.text("type") !in allowedTypes || RemoteBodyVisibility.isHidden(block) ||
-            RemoteBodyVisibility.declaresBodySource(block) || block.at("source")?.let { it != JsonValue.JNull } == true) {
-            return@map block
-        }
+        if (block !is JsonValue.JObject || !block.isUnmarkedPiBody(role)) return@map block
         if (block.text("text") == null) throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
         block.withField("source", bodySource)
     }
-    if (updated == blocks) return this
-    val updatedMessage = message.withField("content", JsonValue.JArray(updated))
-    val updatedData = if (role == "user") updatedMessage else data.withField("message", updatedMessage)
-    return objectValue().withField("event", event.withField("data", updatedData))
+    return if (updated == blocks) this else withField("content", JsonValue.JArray(updated))
+}
+
+private fun JsonValue.isUnmarkedPiBody(role: String): Boolean {
+    val type = text("type")
+    val isBody = type == "text" || (role == "assistant" && type == "reasoning")
+    val source = at("source")
+    return isBody && !RemoteBodyVisibility.isHidden(this) && !RemoteBodyVisibility.declaresBodySource(this) &&
+        (source == null || source == JsonValue.JNull)
 }
 
 private fun JsonValue.JObject.withField(name: String, value: JsonValue) =

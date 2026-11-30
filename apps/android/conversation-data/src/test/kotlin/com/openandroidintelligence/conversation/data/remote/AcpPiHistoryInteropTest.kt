@@ -22,7 +22,8 @@ import org.junit.Test
 class AcpPiHistoryInteropTest {
     @Test fun `打开Pi历史直接显示多轮正文与工具结果`() = runTest {
         for (chunked in listOf(false, true)) {
-            val channel = PiChannel(historyFixture(), chunked)
+            val toolOutput = if (chunked) "$TOOL_OUTPUT\n${"样".repeat(INLINE_BYTES / 3 + 1)}\n分片结束" else TOOL_OUTPUT
+            val channel = PiChannel(historyFixture(toolOutput))
             val carrier = AcpSessionCarrier(channel, "pi")
             val repository = RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, { null })
             try {
@@ -39,8 +40,8 @@ class AcpPiHistoryInteropTest {
                     message.parts.filterIsInstance<MessagePart.Text>().map { message.sender to it.value }
                 })
                 val tool = page.messages.flatMap { it.executionSteps }.single { it.toolName == "read" }
-                assertEquals("文件中有一行样例。", tool.output)
-                assertEquals(if (chunked) 2 else 0, channel.historyChunksRead)
+                assertTrue("应保留完整工具结果", tool.output == toolOutput)
+                assertEquals(if (chunked) 5 else 0, channel.historyChunksRead)
             } finally {
                 repository.close()
             }
@@ -63,15 +64,16 @@ class AcpPiHistoryInteropTest {
                 text("矛盾角色", "role" to "user"),
             )),
             messageRecord(2, "assistant", listOf(text("其他后端回复")), provider = "other"),
+            messageRecord(3, "user", listOf(text("块内有来源", "source" to obj("kind" to "user"))), hasSource = false),
             obj("method" to "session/update", "params" to obj("sessionId" to SESSION,
                 "update" to obj("sessionUpdate" to "user_message_chunk", "content" to text("未授权的原始帧")))),
         ))
-        val carrier = AcpSessionCarrier(PiChannel(history, chunked = false), "pi")
+        val carrier = AcpSessionCarrier(PiChannel(history), "pi")
         val repository = RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, { null })
         try {
             val page = repository.timeline(RemoteLocalIds.encode(SESSION), PageRequest())
             val text = page.messages.flatMap { it.parts.filterIsInstance<MessagePart.Text>() }.map { it.value }
-            assertEquals(listOf("有效输入有明确来源", "正常回复"), text)
+            assertEquals(listOf("有效输入有明确来源", "正常回复", "块内有来源"), text)
             assertEquals(listOf("整理步骤"), page.messages.flatMap { it.reasoning }.map { it.text })
         } finally {
             repository.close()
@@ -82,19 +84,20 @@ class AcpPiHistoryInteropTest {
         for (result in listOf(
             obj("events" to null),
             obj("events" to listOf(messageRecord(0, "user", listOf(obj("type" to "text", "text" to 42))))),
+            obj("events" to listOf(messageRecord(0, "user", listOf(obj("type" to "text", "text" to "来源缺失")), hasSource = false))),
             obj("events" to listOf(messageRecord(0, "user", listOf(obj("type" to "text", "text" to "正文")), id = "pi-history:other:0"))),
             obj("events" to listOf(messageRecord(0, "assistant", listOf(obj("type" to "text", "text" to "回复")), id = "pi-history:$SESSION:1"))),
         )) {
-            val carrier = AcpSessionCarrier(PiChannel(result, chunked = false), "pi")
+            val carrier = AcpSessionCarrier(PiChannel(result), "pi")
             assertEquals("REMOTE_INVALID_RESPONSE", assertFailsWith<RemoteSessionException> {
                 carrier.history(SESSION, PageRequest())
             }.code)
         }
-        val channel = PiChannel(obj(), chunked = false, historyError = RemoteRpcException("ACP_WORKSPACE_UNAVAILABLE"))
+        val channel = PiChannel(obj(), historyError = RemoteRpcException("ACP_WORKSPACE_UNAVAILABLE"))
         assertEquals("ACP_WORKSPACE_UNAVAILABLE", assertFailsWith<RemoteRpcException> {
             AcpSessionCarrier(channel, "pi").history(SESSION, PageRequest())
         }.code)
-        assertTrue(AcpSessionCarrier(PiChannel(obj("events" to emptyList<JsonValue>()), chunked = false), "pi")
+        assertTrue(AcpSessionCarrier(PiChannel(obj("events" to emptyList<JsonValue>())), "pi")
             .history(SESSION, PageRequest()).records.isEmpty())
     }
 
@@ -104,21 +107,31 @@ class AcpPiHistoryInteropTest {
         blocks: List<JsonValue>,
         provider: String = "pi",
         id: String = "pi-history:$SESSION:$seq",
+        hasSource: Boolean = true,
     ): JsonValue {
         val user = role == "user"
         val message = obj("id" to id, "role" to role, "content" to blocks, "source" to
-            if (user) obj("kind" to "user") else obj("kind" to "model", "provider" to provider))
+            when {
+                !hasSource -> null
+                user -> obj("kind" to "user")
+                else -> obj("kind" to "model", "provider" to provider)
+            })
         return obj("type" to "event", "event" to obj("type" to "$role/message", "seq" to seq, "time" to 0,
             "data" to if (user) message else obj("message" to message)))
     }
 
     /** 固定 Host eef232d2c 和 pi-acp 0.0.34 对隔离样例会话的实际历史回包。 */
-    private fun historyFixture() = requireNotNull(javaClass.getResourceAsStream("/remote-acp-wire/pi-history.json"))
-        .bufferedReader().use { RemoteWireJson.parse(it.readText()) }
+    private fun historyFixture(toolOutput: String) =
+        requireNotNull(javaClass.classLoader?.getResourceAsStream("remote-acp-wire/pi-history.json"))
+            .bufferedReader().use {
+                val json = it.readText()
+                // 在分片用例中扩大真实回包的工具结果，达到 Host 的分片阈值。
+                RemoteWireJson.parse(json.replace(Json.canonical(JsonValue.JString(TOOL_OUTPUT)),
+                    Json.canonical(JsonValue.JString(toolOutput))))
+            }
 
     private class PiChannel(
-        history: JsonValue,
-        private val chunked: Boolean,
+        private val response: JsonValue,
         private val historyError: RemoteRpcException? = null,
     ) : RemoteRpcChannel {
         override val scope = RemoteRpcConnectionScope("https://remote.example", "account", "host", "client", "connection", 1)
@@ -126,8 +139,6 @@ class AcpPiHistoryInteropTest {
         override val events = MutableSharedFlow<RemoteRpcEvent>()
         var historyChunksRead = 0
             private set
-        private val response = if (chunked) obj("events" to history.at("events"),
-            "extension" to " ".repeat(CHUNK_BYTES)) else history
         private val bytes = Json.canonical(response).encodeToByteArray()
         private var transferRequest: JsonValue? = null
 
@@ -156,8 +167,8 @@ class AcpPiHistoryInteropTest {
                     assertEquals(SESSION, args.text("sessionId"))
                     assertEquals("pi", args.text("backend"))
                     historyError?.let { throw it }
-                    if (chunked) obj("kind" to "chunked", "transferId" to params.requiredText("transferId"),
-                        "totalBytes" to bytes.size, "totalChunks" to 2)
+                    if (bytes.size > INLINE_BYTES) obj("kind" to "chunked", "transferId" to params.requiredText("transferId"),
+                        "totalBytes" to bytes.size, "totalChunks" to (bytes.size + CHUNK_BYTES - 1) / CHUNK_BYTES)
                     else obj("kind" to "inline", "response" to response)
                 }
                 "agent.acp.transfer.read" -> {
@@ -177,6 +188,8 @@ class AcpPiHistoryInteropTest {
     companion object {
         private const val SESSION = "11111111-2222-4333-8444-555555555555"
         private const val WORKSPACE = "/fixture"
+        private const val TOOL_OUTPUT = "文件中有一行样例。"
+        private const val INLINE_BYTES = 2 * 1024 * 1024
         private const val CHUNK_BYTES = 512 * 1024
     }
 }
