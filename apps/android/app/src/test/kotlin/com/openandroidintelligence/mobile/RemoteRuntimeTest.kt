@@ -353,6 +353,25 @@ class RemoteRuntimeTest {
         assertEquals("助手草稿", main.state.value.draft)
     }
 
+    @Test fun retryHandoffAdoptsNewDraftAndReplaysUnchangedReceipt() = runBlocking {
+        ready("one")
+        val token = "retry-handoff"
+        val main = requireNotNull(runtime.controller.value)
+        val assistant = requireNotNull(runtime.createAssistantSessionController(token))
+        assistant.editDraft("第一次交接的草稿")
+        assertTrue(runtime.prepareAssistantHandoff(token) is AssistantHandoffResult.Accepted)
+        assertEquals("第一次交接的草稿", main.state.value.draft)
+
+        // 第一次打开失败，回执尚未被主页面消费；本次上滑必须接管继续编辑的内容。
+        assistant.editDraft("打开失败后继续编辑的草稿")
+        assertTrue(runtime.prepareAssistantHandoff(token) is AssistantHandoffResult.Accepted)
+        assertEquals("打开失败后继续编辑的草稿", main.state.value.draft)
+        main.editDraft("接管后主页面的新编辑")
+        assertTrue(runtime.prepareAssistantHandoff(token) is AssistantHandoffResult.Accepted)
+        assertEquals("接管后主页面的新编辑", main.state.value.draft)
+        assertTrue(runtime.consumeAssistantHandoff(token))
+    }
+
     @Test fun `已发送的助手原稿交接到已打开会话并保留主窗口草稿`() = runBlocking {
         ready("one")
         val main = runtime.controller.value!!

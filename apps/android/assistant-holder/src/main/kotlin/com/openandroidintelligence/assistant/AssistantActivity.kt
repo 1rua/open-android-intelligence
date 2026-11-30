@@ -111,10 +111,8 @@ class AssistantActivity : Activity() {
                 )
                 if (link != null && openAssistantMainApp(this, link)) {
                     finish()
-                    true
                 } else {
                     bridge.showHandoffAdvisory(getString(com.openandroidintelligence.ui.resources.R.string.assistant_handoff_open_failed))
-                    false
                 }
             },
         ).also { handoffCoordinator = it }

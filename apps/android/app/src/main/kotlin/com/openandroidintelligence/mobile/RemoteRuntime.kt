@@ -10,6 +10,7 @@ import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.conversation.state.Loadable
+import com.openandroidintelligence.conversation.state.AssistantDraftSnapshot
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.encrypted.store.*
@@ -165,7 +166,12 @@ class RemoteRuntime(
 
     private val assistantControllers = ConcurrentHashMap<String, WorkbenchController>()
     private val assistantPresence = ConcurrentHashMap<String, Pair<String?, Boolean>>()
-    private val handoffs = ConcurrentHashMap<String, AssistantHandoffTarget>()
+    private data class CommittedAssistantHandoff(
+        val target: AssistantHandoffTarget,
+        val draft: AssistantDraftSnapshot,
+        val receiverThread: String?,
+    )
+    private val handoffs = ConcurrentHashMap<String, CommittedAssistantHandoff>()
     private val assistantWrappers = ConcurrentHashMap<String, AssistantAttachmentDraftCoordinator>()
     private class AssistantSurface(
         val active: AtomicReference<String?>,
@@ -3259,18 +3265,19 @@ class RemoteRuntime(
                 draft.attachments.any { it.state != AttachmentState.VERIFIED }
             ) return@withLock AssistantHandoffResult.Rejected(AssistantHandoffReasons.attachmentsNotReady(context))
 
+            val target = AssistantHandoffTarget(profile, account, endpointId(identity.endpoint), conversation)
+            val transfer = CommittedAssistantHandoff(target, draft, conversation ?: receiver.state.value.activeThreadId)
+            // 打开失败后允许补发回执。用户修改过草稿或增加附件时仍须交接本次内容。
+            if (handoffs[token] == transfer) return@withLock AssistantHandoffResult.Accepted(target)
             if (conversation != null && !receiver.openThreadFromAssistant(sender, conversation)) return@withLock notReady()
             receiver.adoptAssistantDraft(draft.text, draft.attachments)
             assistantWrappers[token]?.let { wrapper -> draft.attachments.forEach { wrapper.disown(it.id.value) } }
-            val target = AssistantHandoffTarget(profile, account, endpointId(identity.endpoint), conversation)
-            handoffs[token] = target
+            handoffs[token] = transfer
             AssistantHandoffResult.Accepted(target)
         }
     }
 
-    internal fun hasAssistantHandoff(token: String, target: AssistantHandoffTarget): Boolean = handoffs[token] == target
-
-    internal fun consumeAssistantHandoff(token: String): Boolean = handoffs.remove(token)?.let { target ->
+    internal fun consumeAssistantHandoff(token: String): Boolean = handoffs.remove(token)?.target?.let { target ->
         if (!isBubbleTargetCurrent(ReplyNotificationTarget(target.profileId, target.accountId, target.conversationId ?: "", target.agentId))) {
             return false
         }

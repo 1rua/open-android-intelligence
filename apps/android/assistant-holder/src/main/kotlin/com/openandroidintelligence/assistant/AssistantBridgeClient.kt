@@ -69,8 +69,11 @@ internal class AssistantBridgeClient(
 
     /** 最近一次已应用的帧序号；乱序或重复帧整帧丢弃。 */
     private var lastRevision = 0L
+    /** 状态帧暂时没有会话身份时，仍用上一个已知身份隔离本地编辑。 */
+    private var lastKnownSessionId: String? = null
     private var localDraft: String? = null
-    private var localDraftSessionId: String? = null
+    private var lastEchoedDraft: String? = null
+    private var draftReplayPending = false
     private var draftRevision = 0L
     private data class PendingSend(val sessionId: String, val requestId: String, val draftRevision: Long)
     private var pendingSend: PendingSend? = null
@@ -92,46 +95,88 @@ internal class AssistantBridgeClient(
             // token 只随**合法帧**更新：坏帧不能把后续命令的凭据换成一个未知值。
             message.data.getString("token")?.let { token = it }
             lastRevision = parsed.revision
-            val previous = current.value
-            val sessionChanged = (previous.sessionId != null && parsed.sessionId != previous.sessionId) ||
-                (parsed.sessionId != null && localDraftSessionId != null && parsed.sessionId != localDraftSessionId)
-            if (sessionChanged) {
-                pendingSend = null
-                localDraft = null
-                localDraftSessionId = null
-            }
-            val pending = pendingSend
-            val receipt = parsed.sendReceipt
-            val matches = pending != null && parsed.sessionId == pending.sessionId && receipt?.requestId == pending.requestId
-            val accepted = matches && !receipt?.clientMessageId.isNullOrBlank()
-            if (matches) pendingSend = null
-            // 收到原样回显即交还草稿控制权。回执到来前的旧帧以及用户后来写的草稿都保留。
-            if (parsed.sessionReady && (localDraft == parsed.draft ||
-                    (accepted && pending?.draftRevision == draftRevision))
-            ) localDraft = null
-            val recovered = parsed.sessionReady && parsed.connected && (!previous.sessionReady || !previous.connected)
-            val resetHandoffAdvisory = sessionChanged || recovered
-            val acceptedRequestId = if (accepted) pending?.requestId else
-                previous.acceptedSendRequestId.takeUnless { sessionChanged }
-            current.value = parsed.copy(
-                bridgeAvailable = true,
-                draft = localDraft ?: parsed.draft,
-                acceptedSendRequestId = acceptedRequestId,
-                advisory = if (resetHandoffAdvisory && previous.advisory == handoffAdvisory) advisoryBeforeHandoff else previous.advisory,
-            )
-            if (resetHandoffAdvisory) {
-                handoffAdvisory = null
-                advisoryBeforeHandoff = null
-            }
-            if (recovered && localDraft != null && !sessionChanged) {
-                command(COMMAND_DRAFT) { putString("text", localDraft) }
-            }
+            applySessionState(parsed)
             // 首帧带回 token 后，把绑定前声明的可见性补发一次：主进程要等确认
             // 客户端仍在展示该会话后才抑制原生气泡。已经发过就不用重复。
             replayPresenceIfNeeded()
             true
         },
     )
+
+    private fun applySessionState(parsed: AssistantState) {
+        val previous = current.value
+        val sessionId = parsed.sessionId?.takeIf(String::isNotBlank)
+        val sessionUnavailable = sessionId == null && lastKnownSessionId != null
+        val sessionChanged = sessionId != null && lastKnownSessionId != null && sessionId != lastKnownSessionId
+        val sessionReady = sessionId != null && parsed.sessionReady
+        if (sessionChanged) {
+            clearSessionEdits()
+        } else if (!sessionReady && previous.sessionId != null && previous.sessionReady && localDraft == null) {
+            // 已回显的草稿也可能先于工作区被清空，仅在原令牌恢复且主进程草稿为空时补回。
+            lastEchoedDraft = previous.draft.takeIf(String::isNotEmpty)
+        }
+        if (sessionId != null) lastKnownSessionId = sessionId
+
+        val pending = pendingSend
+        val receipt = parsed.sendReceipt
+        val matches = pending != null && sessionId == pending.sessionId && receipt?.requestId == pending.requestId
+        val accepted = matches && !receipt?.clientMessageId.isNullOrBlank()
+        if (matches) pendingSend = null
+        val recovered = sessionReady && parsed.connected &&
+            (previous.sessionId != sessionId || !previous.canInteract)
+        if (recovered && !sessionChanged) {
+            if (localDraft == null && parsed.draft.isEmpty()) localDraft = lastEchoedDraft
+            lastEchoedDraft = null
+            draftReplayPending = localDraft != null
+        }
+        // 匹配的接纳回执只消费该次原稿。等待回执时保留本地编辑，避免回显帧先清掉它。
+        if (accepted && pending?.draftRevision == draftRevision) {
+            localDraft = null
+            lastEchoedDraft = null
+        } else if (sessionReady && pendingSend == null && localDraft == parsed.draft) {
+            localDraft = null
+        }
+        if (localDraft == null) draftReplayPending = false
+
+        // 身份未知时不发布会话数据。只允许显示用户在这段时间刚输入的文字。
+        val projection = if (sessionUnavailable) {
+            AssistantState(
+                connected = parsed.connected,
+                sessionReady = false,
+                revision = parsed.revision,
+                draft = previous.draft.takeIf { previous.bridgeAvailable && previous.sessionId == null }.orEmpty(),
+                notice = parsed.notice,
+                appearance = parsed.appearance,
+            )
+        } else {
+            parsed.copy(sessionId = sessionId, draft = localDraft ?: parsed.draft)
+        }
+        val resetHandoffAdvisory = sessionChanged || recovered
+        current.value = projection.copy(
+            bridgeAvailable = true,
+            acceptedSendRequestId = if (accepted) pending?.requestId else
+                previous.acceptedSendRequestId.takeUnless { sessionChanged || sessionUnavailable },
+            advisory = if (resetHandoffAdvisory && previous.advisory == handoffAdvisory) {
+                advisoryBeforeHandoff
+            } else previous.advisory,
+        )
+        if (resetHandoffAdvisory) {
+            handoffAdvisory = null
+            advisoryBeforeHandoff = null
+        }
+        // 连接可能先于发送回执恢复。等原请求有结果后再同步尚存的编辑，不重发发送命令。
+        if (sessionReady && parsed.connected && pendingSend == null && draftReplayPending) {
+            draftReplayPending = false
+            localDraft?.let { text -> command(COMMAND_DRAFT) { putString("text", text) } }
+        }
+    }
+
+    private fun clearSessionEdits() {
+        pendingSend = null
+        localDraft = null
+        lastEchoedDraft = null
+        draftReplayPending = false
+    }
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -180,6 +225,8 @@ internal class AssistantBridgeClient(
         if (disposed) return
         command(COMMAND_DISCONNECT)
         disposed = true
+        clearSessionEdits()
+        lastKnownSessionId = null
         bridge = null
         token = null
         lastRevision = 0L
@@ -198,11 +245,7 @@ internal class AssistantBridgeClient(
      */
     fun sessionNew(): Boolean {
         val delivered = command(COMMAND_SESSION_NEW)
-        if (delivered) {
-            pendingSend = null
-            localDraft = null
-            localDraftSessionId = null
-        }
+        if (delivered) clearSessionEdits()
         return delivered
     }
 
@@ -256,7 +299,6 @@ internal class AssistantBridgeClient(
         if (requestId.isBlank() || pendingSend != null) return false
         val bounded = text.take(MAX_ASSISTANT_DRAFT_CHARS)
         localDraft = bounded
-        localDraftSessionId = sessionId
         val pending = PendingSend(sessionId, requestId, draftRevision)
         pendingSend = pending
         val delivered = command(COMMAND_SEND) {
@@ -276,12 +318,15 @@ internal class AssistantBridgeClient(
         if (text.length > MAX_ASSISTANT_DRAFT_CHARS) {
             showAdvisory(context.getString(UiR.string.assistant_draft_exceed_limit, MAX_ASSISTANT_DRAFT_CHARS))
         }
+        val bounded = text.take(MAX_ASSISTANT_DRAFT_CHARS)
         draftRevision++
-        localDraft = text.take(MAX_ASSISTANT_DRAFT_CHARS)
-        localDraftSessionId = current.value.sessionId
-        current.value = current.value.copy(draft = localDraft.orEmpty())
+        localDraft = bounded
+        current.value = current.value.copy(draft = bounded)
         onDraftDispatched?.invoke(text)
-        command(COMMAND_DRAFT) { putString("text", text.take(MAX_ASSISTANT_DRAFT_CHARS)) }
+        if (current.value.sessionId != null && bridge != null && token != null) {
+            val delivered = command(COMMAND_DRAFT) { putString("text", bounded) }
+            if (delivered && current.value.canInteract) draftReplayPending = false
+        }
     }
 
     /** 从当前草稿移除一个附件（按附件草稿 ID）。 */

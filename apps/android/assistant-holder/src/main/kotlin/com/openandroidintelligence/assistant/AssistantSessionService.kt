@@ -703,7 +703,7 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
      * 打开失败（后台启动被系统拒绝等）时留在浮层并说明 —— 数据已经安全地在主进程里，
      * 但用户不该在什么都没看到的情况下被关掉界面。
      */
-    private fun proceedWithAcceptedHandoff(bridge: AssistantBridgeClient, handoff: AssistantHandoffDto, token: String): Boolean {
+    private fun proceedWithAcceptedHandoff(bridge: AssistantBridgeClient, handoff: AssistantHandoffDto, token: String) {
         // 交接成功即全部附件都已迁移：主进程会等未就绪附件完成，不会再有「跳过」。
         // 仍保留服务端计数作兜底展示（旧主进程可能给出非零值），但不伪造成功。
         val hasSkipped = handoff.skippedAttachments > 0
@@ -719,7 +719,6 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
                 bridge.showAdvisory(context.getString(UiR.string.assistant_handoff_opened_in_app_with_skipped, handoff.skippedAttachments))
             }
             hide()
-            return true
         } else {
             val msg = if (hasSkipped) {
                 context.getString(UiR.string.assistant_handoff_open_failed_with_skipped, handoff.skippedAttachments)
@@ -727,7 +726,6 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
                 context.getString(UiR.string.assistant_handoff_open_failed)
             }
             bridge.showHandoffAdvisory(msg)
-            return false
         }
     }
 

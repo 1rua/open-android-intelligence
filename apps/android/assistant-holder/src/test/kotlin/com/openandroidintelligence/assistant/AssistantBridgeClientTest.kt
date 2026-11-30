@@ -296,12 +296,117 @@ class AssistantBridgeClientTest {
         assertEquals("离线草稿", sent.last { it.getString("command") == "draft" }.getString("text"))
     }
 
+    @Test fun sessionIdentityGapHidesDraftAndOnlyReplaysItAfterTheSameSessionIsReady() {
+        val target = connect()
+        target.updateDraft("未同步的原稿")
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"sessionId":null,"connected":false}""")
+        assertTrue(target.state.value.bridgeAvailable)
+        assertEquals("", target.state.value.draft)
+        assertEquals(listOf("未同步的原稿"), draftEdits())
+
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":3,"sessionId":"session-a","connected":true,"sessionReady":false}""")
+        assertEquals(listOf("未同步的原稿"), draftEdits())
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":4,"sessionId":"session-a","connected":true}""")
+        assertEquals("未同步的原稿", target.state.value.draft)
+        assertEquals(listOf("未同步的原稿", "未同步的原稿"), draftEdits())
+    }
+
+    @Test fun changingSessionAfterAnIdentityGapDiscardsOldEditsAndReceipts() {
+        val target = connect()
+        target.updateDraft("旧会话的原稿")
+        assertTrue(target.send("旧会话的原稿", "request-a"))
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"sessionId":null,"connected":false}""")
+        assertEquals("", target.state.value.draft)
+
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":3,"sessionId":"session-b","connected":true,"draft":"新会话的草稿","sendReceipt":{"requestId":"request-a","clientMessageId":"m"}}""")
+        assertEquals("新会话的草稿", target.state.value.draft)
+        assertEquals(null, target.state.value.acceptedSendRequestId)
+        assertEquals(listOf("旧会话的原稿"), draftEdits())
+        assertTrue(target.send("新会话的草稿", "request-b"))
+    }
+
+    @Test fun sameSessionCanRecoverAnAlreadyEchoedDraft() {
+        val target = connect()
+        target.updateDraft("已回显的原稿")
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"sessionId":"session-a","connected":true,"draft":"已回显的原稿"}""")
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":3,"sessionId":null,"connected":false}""")
+        assertEquals("", target.state.value.draft)
+        assertEquals(listOf("已回显的原稿"), draftEdits())
+
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":4,"sessionId":"session-a","connected":true}""")
+        assertEquals("已回显的原稿", target.state.value.draft)
+        assertEquals(listOf("已回显的原稿", "已回显的原稿"), draftEdits())
+    }
+
+    @Test fun sameSessionWaitsForTheOriginalSendReceiptBeforeReplayingAnEdit() {
+        val target = connect()
+        target.updateDraft("已提交的原稿")
+        assertTrue(target.send("已提交的原稿", "request-a"))
+        target.updateDraft("发送后的编辑")
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"sessionId":null,"connected":false,"sendReceipt":{"requestId":"request-a","clientMessageId":"m"}}""")
+        assertEquals(null, target.state.value.acceptedSendRequestId)
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":3,"sessionId":"session-a","connected":true}""")
+        assertEquals("发送后的编辑", target.state.value.draft)
+        assertEquals(listOf("已提交的原稿", "发送后的编辑"), draftEdits())
+        assertFalse(target.send("发送后的编辑", "request-b"))
+
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":4,"sessionId":"session-a","connected":true,"sendReceipt":{"requestId":"request-a","clientMessageId":"m"}}""")
+        assertEquals("request-a", target.state.value.acceptedSendRequestId)
+        assertEquals("发送后的编辑", target.state.value.draft)
+        assertEquals(listOf("已提交的原稿", "发送后的编辑", "发送后的编辑"), draftEdits())
+        assertEquals("request-a", sent.single { it.getString("command") == "send" }.getString("sendRequestId"))
+    }
+
+    private fun draftEdits() = sent.filter { it.getString("command") == "draft" }.map { it.getString("text") }
+
     @Test fun restoringSessionRestoresUnrelatedScreenshotAdvisory() {
         val target = connect("""{"version":2,"revision":1,"sessionId":"session-a","connected":true,"sessionReady":false}""")
         target.showAdvisory("截图不可用")
         target.showHandoffAdvisory("会话尚未就绪")
         publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"sessionId":"session-a","connected":true,"sessionReady":true}""")
         assertEquals("截图不可用", target.state.value.advisory)
+    }
+
+    @Test fun editingAfterMainAppFailsToOpenRequiresAnotherHandoffReceipt() {
+        val target = connect()
+        val attempted = mutableListOf<Pair<String?, String>>()
+        fun open(conversationId: String?, sessionId: String): Boolean {
+            attempted += conversationId to sessionId
+            return attempted.size != 1
+        }
+        val coordinator = AssistantHandoffCoordinator(
+            client = target,
+            onFinished = {},
+            onAccepted = { result, sessionId -> open(result.conversationId, sessionId) },
+        )
+        fun publishAccepted(revision: Int, requestId: String, thread: String) {
+            publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":$revision,"sessionId":"session-a","connected":true,"handoff":{"handoffId":"$requestId","state":"ACCEPTED","conversationId":"$thread"}}""")
+        }
+
+        try {
+            coordinator.request()
+            shadowOf(Looper.getMainLooper()).idle()
+            val firstId = sent.single { it.getString("command") == "handoff" }.getString("handoffId").orEmpty()
+            publishAccepted(2, firstId, "thread-before")
+            assertEquals(listOf("thread-before" to "session-a"), attempted)
+
+            val afterFirstAttempt = sent.size
+            target.updateDraft("打开失败后继续编辑")
+            coordinator.request()
+            shadowOf(Looper.getMainLooper()).idle()
+            val commands = sent.drop(afterFirstAttempt)
+            assertEquals(listOf("draft", "handoff"), commands.map { it.getString("command") })
+            assertEquals("打开失败后继续编辑", commands.first().getString("text"))
+            val secondId = commands.last().getString("handoffId").orEmpty()
+            assertTrue(secondId.isNotBlank() && firstId != secondId)
+
+            publishAccepted(3, firstId, "thread-before")
+            assertEquals(listOf("thread-before" to "session-a"), attempted)
+            publishAccepted(4, secondId, "thread-after")
+            assertEquals(listOf("thread-before" to "session-a", "thread-after" to "session-a"), attempted)
+        } finally {
+            coordinator.reset()
+        }
     }
 
     @Test fun handoffCarriesAbsoluteDeadline() {

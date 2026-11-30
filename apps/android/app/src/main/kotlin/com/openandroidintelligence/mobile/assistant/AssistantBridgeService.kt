@@ -437,12 +437,6 @@ class AssistantBridgeService : Service() {
             settle(AssistantHandoffResult.Rejected(AssistantHandoffReasons.notConnected(this)))
             return
         }
-        val committed = client.handoff as? AssistantHandoffResult.Accepted
-        if (committed != null && runtime.hasAssistantHandoff(token, committed.target)) {
-            // 主进程可能已接管草稿，但回执晚于窗口期限。再次上滑只补发已提交结果。
-            settle(committed)
-            return
-        }
         if (activeHandoff != null) {
             settle(AssistantHandoffResult.Rejected(AssistantHandoffReasons.workbenchNotReady(this)))
             return

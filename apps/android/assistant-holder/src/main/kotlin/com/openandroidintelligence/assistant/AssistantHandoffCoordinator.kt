@@ -16,22 +16,14 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal class AssistantHandoffCoordinator(
     private val client: AssistantBridgeClient,
     private val onFinished: () -> Unit,
-    private val onAccepted: (AssistantHandoffDto, String) -> Boolean,
+    private val onAccepted: (AssistantHandoffDto, String) -> Unit,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var job: Job? = null
-    private var accepted: Pair<AssistantHandoffDto, String>? = null
 
     fun request() {
         if (job?.isActive == true) return
-        accepted?.let { (result, token) ->
-            if (client.state.value.sessionId == token) {
-                if (onAccepted(result, token)) accepted = null
-                onFinished()
-                return
-            }
-            accepted = null
-        }
+        // 每次上滑都由主进程按当前草稿、附件和会话确认交接，即使上一轮已经接纳。
         val token = client.state.value.sessionId
         if (token.isNullOrBlank()) {
             client.showHandoffAdvisory(AssistantHandoffMessages.notConnected(client.context))
@@ -58,10 +50,8 @@ internal class AssistantHandoffCoordinator(
             when {
                 state == null -> client.showHandoffAdvisory(AssistantHandoffMessages.timeout(client.context))
                 state.sessionId != token -> Unit
-                result != null && AssistantHandoffState.of(result.state) == AssistantHandoffState.ACCEPTED -> {
-                    accepted = result to token
-                    if (onAccepted(result, token)) accepted = null
-                }
+                result != null && AssistantHandoffState.of(result.state) == AssistantHandoffState.ACCEPTED ->
+                    onAccepted(result, token)
                 result != null && AssistantHandoffState.of(result.state) == AssistantHandoffState.REJECTED ->
                     client.showHandoffAdvisory(result.reason.ifBlank { AssistantHandoffMessages.rejected(client.context) })
             }
@@ -71,6 +61,5 @@ internal class AssistantHandoffCoordinator(
     fun reset() {
         job?.cancel()
         job = null
-        accepted = null
     }
 }
