@@ -141,11 +141,8 @@ class RemoteSessionDeliveryIntegrationTest {
         controller.editDraft(draft)
         controller.sendDraft()
         val prompt = withTimeout(5_000) { account.prompt.await() }
-        val (initial, compatible) = account.calls.filter { it.method == "session/prompt" }.map { it.params }.also {
-            assertEquals(2, it.size)
-        }
-        assertNotNull(JsonFields.field(initial, "_meta"))
-        assertNull(JsonFields.field(compatible, "_meta"))
+        assertEquals(1, account.calls.count { it.method == "session/prompt" })
+        assertNull(JsonFields.field(prompt.params, "_meta"))
         assertEquals("hermes", JsonFields.string(prompt.params, "backend"))
         assertEquals(HERMES_SESSION_ID, JsonFields.string(prompt.params, "sessionId"))
         assertEquals(Json.of(listOf(obj("type" to "text", "text" to draft))), JsonFields.field(prompt.params, "prompt"))

@@ -4,10 +4,8 @@ import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
-import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
-import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
 import com.openandroidintelligence.gateway.schema.JsonValue
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -103,23 +101,12 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     }
 
     override suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?): JsonValue {
-        val args = obj("sessionId" to sessionId, "backend" to backend, "prompt" to content)
-        val withRequestId = JsonValue.JObject(args.fields + ("_meta" to obj("openandroidintelligence/clientRequestId" to requestId)))
-        val transfer = content.any { it.text("type") == "image" }
-        return try {
-            call("session/prompt", withRequestId, transfer)
-        } catch (failure: RemoteRpcException) {
-            if (backend != "hermes" || !failure.isAcpParameterRejection()) throw failure
-            // 旧 Host 在派发前拒绝扩展字段。只在收到这一明确回执后改用标准参数。
-            call("session/prompt", args, transfer)
-        }
-    }
-
-    private fun RemoteRpcException.isAcpParameterRejection(): Boolean {
-        val remoteError = diagnostic ?: return false
-        return origin == RemoteRpcFailureOrigin.REMOTE && deliveryOutcome == RemoteDeliveryOutcome.REJECTED &&
-            code == "INVALID_MESSAGE" && remoteError.wireCode == "INVALID_MESSAGE" &&
-            remoteError.fields.text("message") == "The ACP parameters are invalid."
+        val params = obj("sessionId" to sessionId, "backend" to backend, "prompt" to content)
+        // 固定 Host 的 Hermes 请求只接受标准字段。首次发送即使用兼容参数，避免与停止请求竞争。
+        val request = if (backend == "hermes") params else JsonValue.JObject(
+            params.fields + ("_meta" to obj("openandroidintelligence/clientRequestId" to requestId)),
+        )
+        return call("session/prompt", request, transfer = content.any { it.text("type") == "image" })
     }
 
     override suspend fun interrupt(sessionId: String, generationId: String): JsonValue =

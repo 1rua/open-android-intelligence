@@ -6,7 +6,6 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
-import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcDiagnostic
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
 import com.openandroidintelligence.gateway.schema.JsonValue
@@ -178,38 +177,24 @@ class RemoteCarrierTest {
         assertEquals(listOf("dsh/workspaceList", "dsh/directoryList"), channel.calls.map { it.second.text("method") })
     }
 
-    @Test fun `赫尔墨斯仅在旧宿主的参数校验拒绝后去掉扩展再发送`() = runTest {
+    @Test fun `赫尔墨斯使用固定宿主接受的参数且只派发一次`() = runTest {
         val channel = Channel()
         val carrier = AcpSessionCarrier(channel, "hermes")
         val content = listOf(obj("type" to "text", "text" to "请求"))
-        fun hostError(message: String, outcome: RemoteDeliveryOutcome = RemoteDeliveryOutcome.REJECTED) =
-            RemoteRpcException("INVALID_MESSAGE", outcome, RemoteRpcFailureOrigin.REMOTE,
-                RemoteRpcDiagnostic("INVALID_MESSAGE", obj("message" to message)))
-        val rejectedBeforeDispatch = hostError("The ACP parameters are invalid.")
         channel.result = { method, request ->
             assertEquals("agent.acp.call", method)
-            val args = request.at("params")!!.objectValue()
-            val meta = args.at("_meta")
-            if (meta != null) {
-                assertEquals("request", meta.text("openandroidintelligence/clientRequestId"))
-                throw rejectedBeforeDispatch
-            }
-            assertEquals(obj("sessionId" to "native", "backend" to "hermes", "prompt" to content), args)
+            assertEquals("session/prompt", request.text("method"))
+            assertEquals(obj("sessionId" to "native", "backend" to "hermes", "prompt" to content), request.at("params"))
             obj("accepted" to true)
         }
         assertEquals(true, carrier.prompt("native", "request", content).flag("accepted"))
-        assertEquals(2, channel.calls.size)
+        assertEquals(1, channel.calls.size)
 
-        for (failure in listOf(
-            hostError("The ACP session backend does not match."),
-            hostError("The ACP parameters are invalid.", RemoteDeliveryOutcome.UNKNOWN),
-            RemoteRpcException("INVALID_MESSAGE"),
-        )) {
-            channel.calls.clear()
-            channel.result = { _, _ -> throw failure }
-            assertSame(failure, assertFailsWith<RemoteRpcException> { carrier.prompt("native", "request", content) })
-            assertEquals(1, channel.calls.size)
-        }
+        val unknown = RemoteRpcException("RPC_TIMEOUT", RemoteDeliveryOutcome.UNKNOWN, RemoteRpcFailureOrigin.LOCAL_TRANSPORT)
+        channel.calls.clear()
+        channel.result = { _, _ -> throw unknown }
+        assertSame(unknown, assertFailsWith<RemoteRpcException> { carrier.prompt("native", "request", content) })
+        assertEquals(1, channel.calls.size)
     }
 
     @Test fun `现有赫尔墨斯工作区优先且其他ACP空工作区语义不变`() = runTest {

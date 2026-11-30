@@ -65,6 +65,7 @@ class AcpPiHistoryInteropTest {
             )),
             messageRecord(2, "assistant", listOf(text("其他后端回复")), provider = "other"),
             messageRecord(3, "user", listOf(text("块内有来源", "source" to obj("kind" to "user"))), hasSource = false),
+            messageRecord(4, "assistant", listOf(text("整条事件隐藏")), hasSource = false, eventVisibility = "model_only"),
             obj("method" to "session/update", "params" to obj("sessionId" to SESSION,
                 "update" to obj("sessionUpdate" to "user_message_chunk", "content" to text("未授权的原始帧")))),
         ))
@@ -84,6 +85,9 @@ class AcpPiHistoryInteropTest {
         for (result in listOf(
             obj("events" to null),
             obj("events" to listOf(messageRecord(0, "user", listOf(obj("type" to "text", "text" to 42))))),
+            obj("events" to listOf(messageRecord(0, "user", listOf(JsonValue.JNumber("42"))))),
+            obj("events" to listOf(messageRecord(0, "assistant", listOf(obj("type" to "text", "text" to 42,
+                "source" to obj("kind" to "model")))))),
             obj("events" to listOf(messageRecord(0, "user", listOf(obj("type" to "text", "text" to "来源缺失")), hasSource = false))),
             obj("events" to listOf(messageRecord(0, "user", listOf(obj("type" to "text", "text" to "正文")), id = "pi-history:other:0"))),
             obj("events" to listOf(messageRecord(0, "assistant", listOf(obj("type" to "text", "text" to "回复")), id = "pi-history:$SESSION:1"))),
@@ -108,6 +112,7 @@ class AcpPiHistoryInteropTest {
         provider: String = "pi",
         id: String = "pi-history:$SESSION:$seq",
         hasSource: Boolean = true,
+        eventVisibility: String? = null,
     ): JsonValue {
         val user = role == "user"
         val message = obj("id" to id, "role" to role, "content" to blocks, "source" to
@@ -117,7 +122,7 @@ class AcpPiHistoryInteropTest {
                 else -> obj("kind" to "model", "provider" to provider)
             })
         return obj("type" to "event", "event" to obj("type" to "$role/message", "seq" to seq, "time" to 0,
-            "data" to if (user) message else obj("message" to message)))
+            "visibility" to eventVisibility, "data" to if (user) message else obj("message" to message)))
     }
 
     /** 固定 Host eef232d2c 和 pi-acp 0.0.34 对隔离样例会话的实际历史回包。 */
