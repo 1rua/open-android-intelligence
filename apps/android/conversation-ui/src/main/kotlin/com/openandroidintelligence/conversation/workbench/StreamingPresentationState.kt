@@ -56,6 +56,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         streaming: Boolean,
         nowNanos: Long,
         revealFromOffset: Int = 0,
+        snapshotTextLength: Int = 0,
     ): StreamingRevealAdvance {
         val unchanged = StreamingRevealAdvance(revealOffset, revealOffset)
         // 旧事件可能没有内容修订号（统一为 0）；同修订的合法前缀追加仍须接收，
@@ -87,13 +88,29 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         }
         val restart = boundaries.getOrElse((boundaries.size - 2).coerceAtLeast(0)) { 0 }
         rebuildBoundaries(restart)
-        if (origin == StreamPresentationOrigin.SNAPSHOT && (!enrolled || newerRevision)) {
-            // 历史补文和它前面尚未上屏的实时正文一起静默全显，后续实时字素从此处继续推进。
-            revealOffset = text.length
+        val restoredEnd = when {
+            origin == StreamPresentationOrigin.SNAPSHOT && (!enrolled || newerRevision) -> text.length
+            // 合并后的 LIVE 也能带来本帧首次收到的历史补文。同文回执及已收范围保留原有进度。
+            origin == StreamPresentationOrigin.LIVE && snapshotTextLength > oldText.length && snapshotTextLength <= text.length -> {
+                val offset = maxOf(snapshotTextLength, revealFromOffset.coerceAtMost(text.length))
+                val index = boundaryFloor(offset)
+                // 续接历史尾字的组合符或连接符随完整字素静默上屏。
+                if (boundaries[index] == offset) offset else boundaries[index + 1]
+            }
+            else -> 0
+        }
+        if (restoredEnd > 0) {
+            revealOffset = if (origin == StreamPresentationOrigin.SNAPSHOT) restoredEnd
+                else minOf(restoredEnd, safeEnd()).coerceAtLeast(oldOffset)
             sources.clear()
             credit = 0.0
             speed = BaseSpeed
             lastFrameNanos = nowNanos
+            if (restoredEnd < text.length) {
+                enrolled = true
+                appendSource(restoredEnd, text.length, live = true)
+                if (!this.streaming && drainDeadlineNanos == null) drainDeadlineNanos = nowNanos + DrainNanos
+            }
             return StreamingRevealAdvance(oldOffset, revealOffset, corrected = true)
         }
         val firstLive = !enrolled

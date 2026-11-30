@@ -87,13 +87,34 @@ class WorkbenchRenderReuseTest {
             message = live.message.copy(parts = listOf(MessagePart.Text("实时内容同步增加"))),
             presentationOrigin = StreamPresentationOrigin.SNAPSHOT))
         runCurrent()
-        assertEquals(StreamPresentationMetadata(StreamPresentationOrigin.SNAPSHOT, 8), rows(controller).single().presentation)
+        assertEquals(StreamPresentationMetadata(StreamPresentationOrigin.SNAPSHOT, 8,
+            snapshotTextLength = "实时内容同步增加".length), rows(controller).single().presentation)
         controller.openThread("conv_other")
         runCurrent()
         controller.openThread("conv_a")
         runCurrent()
         assertEquals(StreamPresentationOrigin.SNAPSHOT, rows(controller).single().presentation?.origin)
         controller.close()
+    }
+
+    @Test
+    fun `同帧快照补文和实时追加保留各自的普通正文边界`() = runTest {
+        val repository = Repository()
+        val controller = controller(repository)
+        try {
+            runCurrent()
+            val baseline = "已实时显示"
+            val history = baseline + "补入普通历史文字"
+            val live = history + "新实时字符"
+            repository.events.emit(stream("m", "gen_a", baseline).copy(revision = 1, presentationOrigin = StreamPresentationOrigin.LIVE))
+            runCurrent()
+            repository.events.emit(stream("m", "gen_a", history).copy(revision = 2, presentationOrigin = StreamPresentationOrigin.SNAPSHOT))
+            repository.events.emit(stream("m", "gen_a", live).copy(revision = 3, presentationOrigin = StreamPresentationOrigin.LIVE))
+            runCurrent()
+            val latest = rows(controller).single()
+            assertEquals(live, latest.text)
+            assertEquals(StreamPresentationMetadata(StreamPresentationOrigin.LIVE, 3, snapshotTextLength = history.length), latest.presentation)
+        } finally { controller.close() }
     }
 
     @Test

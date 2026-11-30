@@ -22,7 +22,6 @@ import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.conversation.workbench.OriginalImagePolicy
 import com.openandroidintelligence.conversation.workbench.ConversationTitleResolver
 import com.openandroidintelligence.conversation.workbench.compressOriginalImageForViewer
-import com.openandroidintelligence.conversation.workbench.mayContainExecutionMarkup
 import com.openandroidintelligence.conversation.workbench.readOriginalBytes
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
@@ -850,6 +849,15 @@ class WorkbenchController(
         }
     }
 
+    private fun rememberOpeningPresentationRows(entries: List<TimelineEntry>) {
+        // 首屏已有的回复和轮次直接呈现，后续补帧沿用这一展示边界。
+        entries.forEach { entry ->
+            openingPresentationIdentities += "message:${entry.key}"
+            entry.generationId?.let { openingPresentationIdentities += "generation:$it" }
+            entry.clientMessageId?.value?.let { openingPresentationIdentities += "client:$it" }
+        }
+    }
+
     private fun beginLocalSubmission(clientId: String, threadId: String?) {
         rememberOpeningSubmission(threadId, clientId)
         activeWork.begin(clientId, threadId)
@@ -886,13 +894,11 @@ class WorkbenchController(
             rememberTools(message, origin)
         }
         val snapshotTextLength = when {
-            textOrigin == StreamPresentationOrigin.SNAPSHOT -> messageTextOf(message)
-                .takeIf(::mayContainExecutionMarkup)?.length ?: 0
+            textOrigin == StreamPresentationOrigin.SNAPSHOT -> messageTextOf(message).length
             previous?.snapshotTextLength == 0 || previousMessage == null -> 0
             else -> {
                 val previousText = messageTextOf(previousMessage)
-                val prefixLength = previous?.snapshotTextLength
-                    ?: (previousText.takeIf(::mayContainExecutionMarkup)?.length ?: 0)
+                val prefixLength = previous?.snapshotTextLength ?: previousText.length
                 val newText = messageTextOf(message)
                 val limit = minOf(prefixLength, previousText.length, newText.length)
                 var end = 0
@@ -914,21 +920,24 @@ class WorkbenchController(
     private val activeEventApplyCount = MutableStateFlow(0)
 
     /** 统一收集已在镜像确认、已删除或已持有非占位远端身份的发送成员标识，消除时间线与 pendingBatch 判定分叉。 */
-    private fun settledClientIds(threadId: String?, acceptedCorrelationId: String? = null): Set<String> = buildSet {
+    private fun settledClientIds(
+        threadId: String?,
+        acceptedCorrelationId: String? = null,
+        messages: Collection<TimelineMessage> = mirrored.values,
+        atoms: Collection<LocalSendAtom> = threadId?.let { atomsFor(it).values }.orEmpty(),
+    ): Set<String> = buildSet {
         if (!acceptedCorrelationId.isNullOrBlank()) add(acceptedCorrelationId)
-        mirrored.values.forEach { message ->
+        messages.forEach { message ->
             if (!message.localPlaceholder && message.sender == "user") {
                 message.clientMessageId?.value?.let(::add)
             }
         }
-        if (threadId != null) {
-            atomsFor(threadId).values.forEach { atom ->
-                val settled = atom.isDeleted ||
-                    (atom.submissionState == LocalSubmissionState.ACCEPTED &&
-                        (atom.status?.terminalGenerationState() != null ||
-                            (!atom.messageId.isNullOrBlank() && atom.messageId != atom.clientMessageId.value)))
-                if (settled) add(atom.clientMessageId.value)
-            }
+        atoms.forEach { atom ->
+            val settled = atom.isDeleted ||
+                (atom.submissionState == LocalSubmissionState.ACCEPTED &&
+                    (atom.status?.terminalGenerationState() != null ||
+                        (!atom.messageId.isNullOrBlank() && atom.messageId != atom.clientMessageId.value)))
+            if (settled) add(atom.clientMessageId.value)
         }
     }
 
@@ -1903,7 +1912,7 @@ class WorkbenchController(
             val openedSavedThread = activeThreadId != null
             if (openedSavedThread) {
                 // 可读镜像负责证明完整性，检查点只先恢复已见记录和编辑状态。
-                beginHistoryOpening(persistence !is AwaitableWorkbenchPersistence)
+                beginHistoryOpening(saved.hasCompleteHistory || persistence !is AwaitableWorkbenchPersistence)
             }
             if (restoreLastThread) {
                 mirrored.putAll(
@@ -1926,12 +1935,19 @@ class WorkbenchController(
                     LocalSubmissionState.OUTCOME_UNKNOWN
             } == true
             val restoredRows = renderTimeline()
+            val showRestoredHistory = openingHistoryEpoch != threadEpoch ||
+                (!canReadRemoteHistory() && restoredRows.isNotEmpty())
+            if (openedSavedThread && showRestoredHistory) {
+                openingHistoryEpoch = null
+                rememberOpeningPresentationRows(restoredRows)
+            }
             val cleanSavedThreads = saved.threads.map { it.copy(title = ContextInjectionFilter.sanitizeTitleText(it.title)) }
             _state.value = _state.value.copy(threads = if (cleanSavedThreads.isEmpty()) Loadable.Empty else Loadable.Ready(saved.organization.sort(cleanSavedThreads)),
                 organization=saved.organization, pendingFolderAssignments=pendingFolderAssignments.toMap(),
                 activeThreadId = activeThreadId, activeThreadTitle = if (restoreLastThread) ContextInjectionFilter.sanitizeTitleText(saved.title) else "",
                 timelineRequestEpoch = threadEpoch,
                 timelineOpenedAtNs = if (openedSavedThread) System.nanoTime() else 0,
+                timelineDataSource = "local".takeIf { openedSavedThread && showRestoredHistory },
                 draftVersion=saved.draftVersion,
                 draft = if (restoreComposer) {
                     if (saved.draftExplicit) saved.draft else saved.draft.ifBlank { displayedSubmission?.text.orEmpty() }
@@ -1956,7 +1972,7 @@ class WorkbenchController(
                 },
                 historyHydrated = !openedSavedThread || sendAtomPersistence == null || openingHistoryEpoch != threadEpoch,
                 timeline = when {
-                    openingHistoryEpoch == threadEpoch -> Loadable.Loading
+                    !showRestoredHistory -> Loadable.Loading
                     restoredRows.isEmpty() -> Loadable.Empty
                     else -> Loadable.Ready(restoredRows)
                 },
@@ -5897,7 +5913,8 @@ class WorkbenchController(
         }
         val rows = renderTimeline()
         val cacheIsComplete = cached?.hasCompleteHistory == true
-        val canShowCache = cacheIsComplete || (!canReadRemoteHistory() && (cached != null || rows.isNotEmpty()))
+        val offline = !canReadRemoteHistory()
+        val canShowCache = cacheIsComplete || (offline && rows.isNotEmpty())
         if (canShowCache && openingHistoryEpoch == expectedEpoch) openingHistoryEpoch = null
         if (cacheIsComplete && incompleteHistoryEpoch == expectedEpoch) incompleteHistoryEpoch = null
         update { state ->
@@ -5906,9 +5923,12 @@ class WorkbenchController(
                 generation = generationAfterHistory(threadId, state.generation, rows.any { it.isStreaming }),
                 timelineDataSource=state.timelineDataSource ?: if (canShowCache ||
                     (rows.isNotEmpty() && openingHistoryEpoch != expectedEpoch)) "local" else null,
-                timeline=if (canShowCache || (rows.isNotEmpty() && openingHistoryEpoch != expectedEpoch)) {
-                    if (rows.isEmpty()) Loadable.Empty else Loadable.Ready(rows)
-                } else state.timeline,
+                timeline = when {
+                    canShowCache || (rows.isNotEmpty() && openingHistoryEpoch != expectedEpoch) ->
+                        if (rows.isEmpty()) Loadable.Empty else Loadable.Ready(rows)
+                    offline && openingHistoryEpoch == expectedEpoch -> Loadable.Failed("LOCAL_HISTORY_UNAVAILABLE")
+                    else -> state.timeline
+                },
                 notice=state.notice?.takeUnless { it.startsWith("LOCAL_HISTORY_LOADING:") })
         }
         true
@@ -6307,10 +6327,27 @@ class WorkbenchController(
                 rawText = incoming.rawText ?: previous.rawText,
             )
         }
-        return earlier.copy(failure = failure, messageStatusErrorCode = later.messageStatusErrorCode ?: earlier.messageStatusErrorCode)
+        return earlier.copy(
+            failure = failure,
+            messageStatusErrorCode = later.messageStatusErrorCode ?: earlier.messageStatusErrorCode,
+            clientMessageId = earlier.clientMessageId ?: later.clientMessageId,
+        )
     }
 
-    private fun withTurnFailures(threadId: String, entries: List<TimelineEntry>): List<TimelineEntry> {
+    private fun isSubmissionFailure(threadId: String, row: TimelineEntry, clients: Set<String>): Boolean {
+        if (row.clientMessageId?.value in clients) return true
+        val generationId = row.generationId ?: return false
+        return clients.any { client ->
+            atomsFor(threadId)[client]?.delivery != MessageDeliveryMode.STEER &&
+                messageGenerations[threadId to client]?.id == generationId
+        }
+    }
+
+    private fun withTurnFailures(
+        threadId: String,
+        entries: List<TimelineEntry>,
+        submissionClients: Set<String>?,
+    ): List<TimelineEntry> {
         val failures = linkedMapOf<String, TimelineEntry>()
         fun include(row: TimelineEntry) {
             if (row.generationId?.let { threadId to it in cancelledGenerations } == true) return
@@ -6329,14 +6366,18 @@ class WorkbenchController(
             // 使用独立行展示，正文及其发送、重试、复制入口保持原身份。
             row.copy(failure = row.failure ?: ConversationFailure(ConversationFailureOrigin.UNKNOWN))
         }
-        turnFailureRows.forEach { (key, row) -> if (key.first == threadId) include(row) }
+        turnFailureRows.forEach { (key, row) ->
+            if (key.first == threadId && (submissionClients == null || isSubmissionFailure(threadId, row, submissionClients))) {
+                include(row)
+            }
+        }
         if (failures.isEmpty()) return bodyRows
         val diagnosticRows = failures.map { (identity, row) ->
             TimelineEntry(
                 key = "failure:$identity", sender = "assistant", text = "", isUser = false,
                 timestamp = row.timestamp, pendingAcceptance = false, batchGroupId = null,
                 messageStatusErrorCode = row.messageStatusErrorCode, failure = row.failure,
-                generationId = row.generationId, failureDiagnostic = true,
+                clientMessageId = row.clientMessageId, generationId = row.generationId, failureDiagnostic = true,
                 orderSequence = row.orderSequence,
             )
         }
@@ -6357,10 +6398,18 @@ class WorkbenchController(
     private fun renderTimeline(
         pendingBatch: List<TimelineEntry> = _state.value.pendingBatch,
         pendingDeliveries: List<com.openandroidintelligence.conversation.ports.PendingDelivery> = _state.value.pendingDeliveries,
+        submissionClients: Set<String>? = null,
     ): List<TimelineEntry> {
-        val activeAtoms = activeThreadId?.let { atomsFor(it).values.toList() }.orEmpty()
-        streamPresentations.keys.retainAll(mirrored.keys)
-        val mergedMessages = ContextInjectionFilter.projectTimeline(mergeLocalSendAtoms(mirrored.values.toList(), activeAtoms))
+        val atoms = activeThreadId?.let(::atomsFor).orEmpty()
+        val activeAtoms = submissionClients?.mapNotNull(atoms::get) ?: atoms.values.toList()
+        val messageFacts = if (submissionClients == null) {
+            streamPresentations.keys.retainAll(mirrored.keys)
+            mirrored.values.toList()
+        } else {
+            activeAtoms.mapNotNull { atom -> atom.messageId?.let(mirrored::get) }
+                .filter { it.sender == "user" && it.clientMessageId?.value in submissionClients }
+        }
+        val mergedMessages = ContextInjectionFilter.projectTimeline(mergeLocalSendAtoms(messageFacts, activeAtoms))
         val queuedClientIds = pendingDeliveries.map { it.clientMessageId.value }.toSet()
         val mirroredEntries = mergedMessages.filterNot {
             it.isDeleted || (it.clientMessageId?.value in queuedClientIds && !it.isFailureDiagnostic())
@@ -6382,8 +6431,10 @@ class WorkbenchController(
 
         val mirroredKeys = mergedMessages.map { it.id }.toSet()
         val mirroredClientIds = mergedMessages.mapNotNull { it.clientMessageId?.value }.toSet()
-        val settledAndDeletedClientIds = settledClientIds(activeThreadId)
-        val recoveredRows = recoveredAttachmentSubmissions[activeThreadId]?.let { submission ->
+        val settledAndDeletedClientIds = settledClientIds(activeThreadId, messages = messageFacts, atoms = activeAtoms)
+        val recoveredRows = recoveredAttachmentSubmissions[activeThreadId]?.takeIf {
+            submissionClients == null || it.clientMessageId in submissionClients
+        }?.let { submission ->
             if (submission.clientMessageId in mirroredClientIds || submission.clientMessageId in settledAndDeletedClientIds) emptyList()
             else listOf(TimelineEntry("local_${submission.clientMessageId}","user",
                 submission.text,
@@ -6395,7 +6446,8 @@ class WorkbenchController(
                         draft?.mediaType.orEmpty(),previewBytes=attachmentPreviews[id])
                 }))
         }.orEmpty()
-        val unconfirmedPending = (pendingBatch + recoveredRows).distinctBy { it.key }.filterNot { entry ->
+        val pending = submissionClients?.let { clients -> pendingBatch.filter { it.clientMessageId?.value in clients } } ?: pendingBatch
+        val unconfirmedPending = (pending + recoveredRows).distinctBy { it.key }.filterNot { entry ->
             val rawClientId = entry.key.removePrefix("local_")
             mirroredKeys.contains(entry.key) ||
                 mirroredKeys.contains(rawClientId) ||
@@ -6414,8 +6466,9 @@ class WorkbenchController(
         // 诊断不参加正文去重或助手执行段合并。
         val bodyRows = deduplicateTimelineEntries(rawList.filterNot { it.failureDiagnostic })
         val rendered = activeThreadId?.let { threadId ->
-            withTurnFailures(threadId, bodyRows + rawList.filter { it.failureDiagnostic })
+            withTurnFailures(threadId, bodyRows + rawList.filter { it.failureDiagnostic }, submissionClients)
         } ?: bodyRows
+        if (submissionClients != null) return ensureUniqueKeys(rendered)
         // Inserted after the message rules: an approval is a request, not
         // content, so the folding and pruning above must never touch it. Each
         // card still takes the place its own timestamp earned, so it reads where
@@ -7145,10 +7198,14 @@ class WorkbenchController(
             val candidate = transform(current)
             val opening = openingHistoryEpoch == threadEpoch && candidate.activeThreadId == activeThreadId
             val projected = candidate.timeline as? Loadable.Ready
-            // 冷打开只展示本次主动发送的回执。完整历史、恢复记录和实时事实仍由历史首屏管理。
-            val submissions = if (opening && openingSubmissionClients.isNotEmpty()) {
-                val rows = projected?.value ?: renderTimeline(candidate.pendingBatch, candidate.pendingDeliveries)
-                rows.filter { it.isUser && it.clientMessageId?.value in openingSubmissionClients }
+            // 历史尚未就绪时，只展示本次主动发送、其回执与关联的失败诊断。
+            val threadId = candidate.activeThreadId
+            val submissions = if (opening && threadId != null && openingSubmissionClients.isNotEmpty()) {
+                val rows = projected?.value ?: renderTimeline(candidate.pendingBatch, candidate.pendingDeliveries, openingSubmissionClients)
+                rows.filter { row ->
+                    (row.isUser && row.clientMessageId?.value in openingSubmissionClients) ||
+                        (row.failureDiagnostic && isSubmissionFailure(threadId, row, openingSubmissionClients))
+                }
             } else emptyList()
             val transformed = if (opening && (projected != null || candidate.timeline is Loadable.Empty)) {
                 candidate.copy(timeline = current.timeline, timelineDataSource = current.timelineDataSource)
@@ -7160,12 +7217,7 @@ class WorkbenchController(
                 val tracked = (repository as? GenerationTracker)?.generationSnapshot?.value
                 tracked?.takeIf { it.conversationId != null && it.conversationId == transformed.activeThreadId }
                     ?.generationId?.let { openingPresentationIdentities += "generation:$it" }
-                // 首屏已有的回复和轮次直接呈现，后续补帧沿用这一展示边界。
-                (transformed.timeline as? Loadable.Ready)?.value.orEmpty().forEach { entry ->
-                    openingPresentationIdentities += "message:${entry.key}"
-                    entry.generationId?.let { openingPresentationIdentities += "generation:$it" }
-                    entry.clientMessageId?.value?.let { openingPresentationIdentities += "client:$it" }
-                }
+                rememberOpeningPresentationRows((transformed.timeline as? Loadable.Ready)?.value.orEmpty())
             }
             val nextDraftEpoch = if (!userDraftUpdate && transformed.draft != current.draft &&
                 transformed.draftEpoch == current.draftEpoch) current.draftEpoch + 1 else transformed.draftEpoch

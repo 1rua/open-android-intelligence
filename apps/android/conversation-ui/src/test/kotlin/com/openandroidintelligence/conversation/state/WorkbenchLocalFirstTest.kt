@@ -205,6 +205,37 @@ class WorkbenchLocalFirstTest {
         } finally { pending.complete(TimelinePage(emptyList(), null)); controller.close() }
     }
 
+    @Test fun `历史加载中断网且本地无记录时出现重试入口`() = runTest {
+        val pending = CompletableDeferred<TimelinePage>()
+        val host = Host().apply { readPage = { _, _ -> pending.await() } }
+        val controller = WorkbenchController(backgroundScope, host, catalog, { account }, persistence = MemoryStore(null),
+            restoreLastThread = false, persistenceDispatcher = StandardTestDispatcher(testScheduler))
+        try {
+            runCurrent(); controller.openThread("cached"); runCurrent()
+            assertEquals(Loadable.Loading, controller.state.value.timeline)
+            controller.setRemoteConversationOnline(false); runCurrent()
+            assertEquals(Loadable.Failed("LOCAL_HISTORY_UNAVAILABLE"), controller.state.value.timeline)
+            assertEquals(1, host.fullHistoryReads)
+            controller.updateRemoteCapabilities(online = true, send = true, delete = false, archive = false,
+                rename = false, approvals = false)
+            pending.complete(TimelinePage(listOf(historyMessage("cached", "remote", "重连后取得历史")), null))
+            runCurrent()
+            assertEquals(listOf("重连后取得历史"), (controller.state.value.timeline as Loadable.Ready).value.map { it.text })
+        } finally { controller.close() }
+    }
+
+    @Test fun `启动恢复有明确完整镜像时首帧可直接显示`() = runTest {
+        val history = historyMessage("cached", "verified", "已确认完整的本地记录")
+        val checkpoint = WorkbenchCheckpoint(listOf(savedThread), "cached", "缓存", listOf(history), emptyMap(),
+            "草稿", 1, emptyList(), null, emptySet(), emptySet(), hasCompleteHistory = true)
+        val controller = WorkbenchController(backgroundScope, Host(), catalog, { account }, persistence = MemoryStore(checkpoint),
+            persistenceDispatcher = StandardTestDispatcher(testScheduler))
+        try {
+            assertEquals(listOf("已确认完整的本地记录"), (controller.state.value.timeline as Loadable.Ready).value.map { it.text })
+            assertEquals("local", controller.state.value.timelineDataSource)
+        } finally { controller.close() }
+    }
+
     private fun historyMessage(threadId: String, id: String, text: String) = TimelineMessage(
         id, "assistant", listOf(MessagePart.Text(text)), if (id == "partial") 1 else 2,
         conversationId = ConversationId(threadId),

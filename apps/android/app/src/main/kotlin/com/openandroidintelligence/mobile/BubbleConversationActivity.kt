@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
@@ -216,7 +217,7 @@ private fun BubbleConversationContent(runtime: RemoteRuntime, target: ReplyNotif
 }
 
 @Composable
-private fun BubbleChat(
+internal fun BubbleChat(
     controller: WorkbenchController,
     status: NativeConversationStatus?,
     pickers: ConversationAttachmentPickers,
@@ -237,6 +238,16 @@ private fun BubbleChat(
     val downloadAction: ((String) -> Unit)? =
         if (controller.downloadsSupported) controller::downloadAttachment else null
     val list = rememberLazyListState()
+    var initialHistoryPositioned by rememberSaveable(state.activeThreadId) { mutableStateOf(false) }
+    val positionInitialHistory = !initialHistoryPositioned && state.openingSubmissionRows.isEmpty() &&
+        (state.timeline is Loadable.Ready || state.timeline is Loadable.Empty)
+    SideEffect {
+        if (positionInitialHistory) {
+            // 发送反馈可以先显示，完整历史到达时让列表的首次测量直接定位到最新行。
+            if (displayItems.isNotEmpty()) list.requestScrollToItem(displayItems.lastIndex)
+            initialHistoryPositioned = true
+        }
+    }
     val scope = rememberCoroutineScope()
     var followLatest by remember(state.activeThreadId) { mutableStateOf(true) }
     val nearLatest by remember { derivedStateOf {
@@ -253,7 +264,7 @@ private fun BubbleChat(
     var tailHeight by remember(state.activeThreadId) { mutableIntStateOf(0) }
     var tailKey by remember(state.activeThreadId) { mutableStateOf<String?>(null) }
     LaunchedEffect(displayItems.lastOrNull()?.key, entries.lastOrNull()?.text) {
-        if (displayItems.isNotEmpty() && followLatest && !list.isScrollInProgress) {
+        if (!positionInitialHistory && displayItems.isNotEmpty() && followLatest && !list.isScrollInProgress) {
             list.animateScrollToItem(displayItems.lastIndex)
         }
     }

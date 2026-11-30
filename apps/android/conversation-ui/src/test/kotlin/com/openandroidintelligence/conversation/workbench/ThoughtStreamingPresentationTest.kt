@@ -171,6 +171,51 @@ class ThoughtStreamingPresentationTest {
     }
 
     @Test
+    fun 同帧合并的原文思考只渐显历史前缀之后的新增字素() {
+        val registry = StreamingPresentationRegistry(emptyList())
+        val received = "推".repeat(80)
+        val live = TimelineEntry("reply", "assistant", "<think>$received", false, 1, false, null,
+            isStreaming = true, presentation = StreamPresentationMetadata(StreamPresentationOrigin.LIVE, 1))
+        val key = "reply:thought:0"
+        registry.accept(listOf(live), true, 0)
+        registry.advance(34_000_000)
+        assertTrue(requireNotNull(registry.thoughtFrameFor(key)).text.length in 2 until received.length)
+
+        val restored = received + "恢复的思考"
+        val merged = live.copy(text = "<think>$restored${"继续".repeat(40)}", presentation =
+            StreamPresentationMetadata(StreamPresentationOrigin.LIVE, 3, snapshotTextLength = "<think>$restored".length))
+        registry.accept(listOf(merged), true, 36_000_000)
+        val frame = requireNotNull(registry.thoughtFrameFor(key))
+        assertEquals(restored, frame.text)
+        assertEquals(restored.length, frame.start)
+        assertEquals(frame.start, frame.end)
+        assertTrue(frame.active)
+
+        registry.advance(70_000_000)
+        val advanced = requireNotNull(registry.thoughtFrameFor(key))
+        assertEquals(restored.length, advanced.start)
+        assertTrue(advanced.text.startsWith(restored + "继"))
+        assertFalse(advanced.hapticEligible)
+        assertTrue(advanced.liveSourceRanges.isEmpty())
+    }
+
+    @Test
+    fun 合并帧的正文历史边界不影响独立的结构化思考字素() {
+        val registry = StreamingPresentationRegistry(emptyList())
+        val restored = "恢复的正文".repeat(12)
+        val thought = "推".repeat(80)
+        val merged = TimelineEntry("reply", "assistant", restored + "回答", false, 1, false, null,
+            isStreaming = true, reasoning = listOf(MessageReasoning("r1", thought, 0, false)),
+            presentation = StreamPresentationMetadata(StreamPresentationOrigin.LIVE, 3, snapshotTextLength = restored.length))
+        registry.accept(listOf(merged), true, 0)
+        val frame = requireNotNull(registry.thoughtFrameFor("reply:thought:0"))
+        assertEquals("推", frame.text)
+        assertEquals(0, frame.start)
+        assertEquals(1, frame.end)
+        assertFalse(frame.hapticEligible)
+    }
+
+    @Test
     fun t_Unit_03_registryThoughtChannelAdvancesWithoutPollutingReplyFrameOrBaseline() {
         val registry = StreamingPresentationRegistry(emptyList())
         val thinkingOnly = TimelineEntry(

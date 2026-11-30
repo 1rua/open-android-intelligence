@@ -18,7 +18,7 @@ import com.openandroidintelligence.conversation.model.NativeExecutionStatus
  *   标题因此省略耗时，绝不编造。
  * - **会话级生命周期**：由宿主在会话级 `remember`，通过 [LocalExecutionTiming] 下发，
  *   同一过程卡及其子卡共享已经观察到的耗时。
- * - **不持久化**：换成正式 id 或重建会话后耗时归零，这是既有 key 语义。
+ * - **不持久化**：重建会话后重新观察。时间线会为同一原生调用的身份升级保留计时键。
  */
 class ExecutionTimingStore(
     private val clock: () -> Long = { SystemClock.elapsedRealtime() },

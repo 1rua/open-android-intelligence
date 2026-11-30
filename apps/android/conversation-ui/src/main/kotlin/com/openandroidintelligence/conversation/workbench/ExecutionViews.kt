@@ -426,7 +426,7 @@ private fun ExecutionStepsList(
                 is ExecutionStep.ToolCall -> MarkdownToolCallView(
                     block = step.block,
                     isStreaming = run.isStreaming && step.entryIsStreaming,
-                    timingKey = step.stepKey,
+                    timingKey = step.timingKey,
                     revealKey = presentationKey,
                     animateEntrance = if (allowChildEntrance) null else false,
                     observeTiming = false,
@@ -554,16 +554,16 @@ private fun ExecutionStep.renderKey(segmentKey: String): String? = when (this) {
     else -> stepKey
 }
 
-/** 正在显示的过程段即使折叠也观察耗时，审批拆段后按原步骤身份继续累计。 */
+/** 正在显示的过程段即使折叠也观察耗时，轮次升级和审批拆段沿用已确认的计时身份。 */
 @Composable
 private fun ObserveRunStepTimings(run: AssistantExecutionRun) {
     run.steps.forEach { step ->
-        val running = when (step) {
-            is ExecutionStep.Thought -> run.isStreaming && step.entryIsStreaming && !step.block.isComplete
-            is ExecutionStep.ToolCall -> step.hasVisibleCard && step.block.isRunningForDisplay(run.isStreaming && step.entryIsStreaming)
+        val (timingKey, running) = when (step) {
+            is ExecutionStep.Thought -> step.stepKey to (run.isStreaming && step.entryIsStreaming && !step.block.isComplete)
+            is ExecutionStep.ToolCall -> step.timingKey to
+                (step.hasVisibleCard && step.block.isRunningForDisplay(run.isStreaming && step.entryIsStreaming))
             else -> return@forEach
         }
-        val timingKey = step.stepKey
         key(timingKey) { ObserveExecutionTiming(timingKey, running) }
     }
 }

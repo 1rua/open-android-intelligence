@@ -85,8 +85,20 @@ class ExecutionProcessComposeTest {
     }
 
     @Test
-    fun `迟到的审批拆开过程段后工具仍显示累计耗时`() {
-        val generationId = "turn-with-approval"
+    fun `迟到的审批拆开过程段后工具仍显示累计耗时`() =
+        assertToolTimingAcrossTimelineChange(insertApproval = true, promoteTurn = false)
+
+    @Test
+    fun `临时轮次直接切换为正式终态后工具仍显示已观察耗时`() =
+        assertToolTimingAcrossTimelineChange(insertApproval = false, promoteTurn = true)
+
+    @Test
+    fun `审批拆段与轮次升级同时发生后工具仍显示累计耗时`() =
+        assertToolTimingAcrossTimelineChange(insertApproval = true, promoteTurn = true)
+
+    private fun assertToolTimingAcrossTimelineChange(insertApproval: Boolean, promoteTurn: Boolean) {
+        val generationId = "real-turn"
+        val initialGenerationId = if (promoteTurn) "request:turn" else generationId
         val firstTool = NativeExecutionStep(
             "call-first", "event-first", "read_file", "{}",
             status = NativeExecutionStatus.COMPLETED, sourceMessageId = "source-first",
@@ -95,10 +107,17 @@ class ExecutionProcessComposeTest {
             "call-second", "event-second", "bash", "{}",
             status = NativeExecutionStatus.RUNNING, sourceMessageId = "source-second",
         )
-        val first = assistantEntry("fact-first", "", generationId = generationId, executionSteps = listOf(firstTool))
+        val first = assistantEntry("fact-first", "", generationId = initialGenerationId, executionSteps = listOf(firstTool))
             .copy(executionFact = true)
-        val second = assistantEntry("fact-second", "", generationId = generationId, executionSteps = listOf(secondTool))
+        val second = assistantEntry("fact-second", "", generationId = initialGenerationId, executionSteps = listOf(secondTool))
             .copy(executionFact = true)
+        fun TimelineEntry.promote(): TimelineEntry = if (promoteTurn) copy(
+            key = "confirmed-$key",
+            generationId = generationId,
+            executionSteps = executionSteps.map { it.copy(sourceMessageId = "confirmed-${it.sourceMessageId}") },
+        ) else this
+        val confirmedFirst = first.promote()
+        val confirmedSecond = second.promote()
         val approval = TimelineEntry(
             "late-approval", "system", "", false, 0L, false, null,
             approval = ApprovalCardState.Waiting(ApprovalRequest(
@@ -123,29 +142,36 @@ class ExecutionProcessComposeTest {
             }
         }
 
-        val secondProcess = hasTestTag(processRevealKey("execution:$generationId:${secondTool.sourceMessageId}"))
         compose.onNodeWithText("2 次工具调用").assertIsDisplayed()
-        compose.onNode(secondProcess).assertDoesNotExist()
-
-        compose.runOnIdle {
-            now = 1_400L
-            entries = listOf(first, approval, second)
-        }
-        compose.onNodeWithTag(ApprovalCardTags.ROOT).assertExists()
-        compose.onAllNodesWithText("1 次工具调用").assertCountEquals(2)
-        compose.onNode(hasAnyAncestor(secondProcess) and hasText("1 次工具调用"))
-            .performScrollTo().performClick()
         val toolCard = compose.onNodeWithText("[bash]")
-        toolCard.performScrollTo().assertIsDisplayed()
+        if (insertApproval) {
+            val sourceId = confirmedSecond.executionSteps.single().sourceMessageId
+            val secondProcess = hasTestTag(processRevealKey("execution:$generationId:$sourceId"))
+            compose.onNode(secondProcess).assertDoesNotExist()
+            compose.runOnIdle {
+                now = 1_400L
+                entries = listOf(confirmedFirst, approval, confirmedSecond)
+            }
+            compose.onNodeWithTag(ApprovalCardTags.ROOT).assertExists()
+            compose.onAllNodesWithText("1 次工具调用").assertCountEquals(2)
+            compose.onNode(hasAnyAncestor(secondProcess) and hasText("1 次工具调用"))
+                .performScrollTo().performClick()
+            toolCard.performScrollTo().assertIsDisplayed()
+        }
 
         compose.runOnIdle {
             now = 3_500L
-            entries = listOf(first, approval, second.copy(executionSteps = listOf(
-                secondTool.copy(status = NativeExecutionStatus.COMPLETED, output = "执行结果"),
-            )))
+            val completed = confirmedSecond.copy(
+                executionSteps = listOf(confirmedSecond.executionSteps.single().copy(
+                    status = NativeExecutionStatus.COMPLETED,
+                    output = "执行结果",
+                )),
+            )
+            entries = if (insertApproval) listOf(confirmedFirst, approval, completed) else listOf(confirmedFirst, completed)
         }
+        if (!insertApproval) compose.onNodeWithText("2 次工具调用").performClick()
+        toolCard.performScrollTo()
         toolCard.assertTextContains("已完成 · 3.5 秒").assertIsDisplayed()
-        compose.runOnIdle { assertEquals(3_500L, timing.durationOf("execution:$generationId:${secondTool.stepId}")) }
     }
 
     // 单消息外层是不等圆角气泡，使用原生图形执行裁切区域内的真实点击。

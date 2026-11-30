@@ -419,7 +419,8 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         retainUnverifiedCheckpointRows(checkpoint)
         recoverSavedOriginals(checkpoint, seedMissing = version == 1)
         if (version == 1) save(checkpoint)
-        val latestRows = checkpoint.threadId?.let { timeline(it)?.messages }.orEmpty()
+        val latestPage = checkpoint.threadId?.let(::timeline)
+        val latestRows = latestPage?.messages.orEmpty()
         val rows = checkpoint.messages.associateByTo(linkedMapOf()) { it.id }
         latestRows.forEach { row -> rows[row.id] = row }
         val revisions = checkpoint.revisions.toMutableMap()
@@ -436,7 +437,8 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
             } == true
         },revisions=revisions,submission=checkpoint.submission?.takeUnless { submission -> submission.conversationId?.let { id ->
             loadSendAtoms(id).any { it.clientMessageId.value == submission.clientMessageId && it.isDeleted }
-        } == true },batches=checkpoint.batches.map { b -> b.copy(messages=b.messages.map { cleanOutgoing(b.conversationId,it) }) }))
+        } == true },batches=checkpoint.batches.map { b -> b.copy(messages=b.messages.map { cleanOutgoing(b.conversationId,it) }) },
+            hasCompleteHistory = latestPage?.hasCompleteHistory == true))
     }
 
     private fun cleanOutgoing(conversationId: String,message: OutgoingMessage): OutgoingMessage =
