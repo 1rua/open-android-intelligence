@@ -60,7 +60,15 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         }
     }
     fun terminal(id: String): TerminalReceipt? = terminals[id] ?: terminals[resolveGeneration(id)]
-    private data class Source(val historical: Boolean, val time: Long, val historyRead: Long? = null) {
+    private data class Source(
+        val historical: Boolean,
+        val time: Long,
+        val historyRead: Long? = null,
+        val catchUpReplay: Boolean = false,
+    ) {
+        val presentationOrigin: StreamPresentationOrigin =
+            if (historical || catchUpReplay) StreamPresentationOrigin.SNAPSHOT else StreamPresentationOrigin.LIVE
+
         fun id(value: String) = if (historical) "history:$value" else value
     }
     private sealed class ContentBlock {
@@ -789,9 +797,15 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         return accept(value, history, clock(), historyRead)
     }
 
-    private fun accept(value: JsonValue, history: Boolean, receivedAt: Long, historyRead: Long? = null): List<VerifiedConversationEvent> {
+    private fun accept(
+        value: JsonValue,
+        history: Boolean,
+        receivedAt: Long,
+        historyRead: Long? = null,
+        catchUpReplay: Boolean = false,
+    ): List<VerifiedConversationEvent> {
         if (!history) terminalGeneration = null
-        val source = Source(history, if (history) 0 else receivedAt, historyRead)
+        val source = Source(history, if (history) 0 else receivedAt, historyRead, catchUpReplay)
         if (value.text("type") == "snapshot") {
             val events = value.array("records").orEmpty().flatMap { accept(it, history = true, receivedAt, historyRead) }.toMutableList()
             val streamSnapshot = value.at("assistantStream")
@@ -874,7 +888,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 eventTime ?: source.time
             }
             val turn = event.at("data")?.let(::explicitTurn) ?: if (history) historicalTurnId else generationId
-            val durableSource = Source(history, effectiveTime, historyRead)
+            val durableSource = source.copy(time = effectiveTime)
             if (RemoteBodyVisibility.isHidden(value) || RemoteBodyVisibility.isHidden(event)) {
                 val data = event.at("data")
                 return (data?.at("message") ?: data)?.nonBlankText("id")
@@ -1502,6 +1516,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                         generationId = eventGeneration,
                         executionRevision = revision,
                         steps = listOf(updated),
+                        presentationOrigin = source.presentationOrigin,
                     ),
                 )
             }
@@ -1819,6 +1834,8 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         } }
         val recoverOtherContent = !acpTurnHadContent
         if (recoverOtherContent && frames.isNotEmpty()) resetAcpTurnContent()
+        // 补帧沿用原事件的事实投影，只把展示来源标为快照。
+        val catchUpSource = source.copy(catchUpReplay = true)
         return flushedHistory + frames.flatMap { frame ->
             val user = identifiedAcpUserChunk(frame)
             if (user != null) {
@@ -1830,11 +1847,11 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 snapshot.forEach { chunk -> if (included < known.size && chunk == known[included]) included++ }
                 if (included != known.size) return@flatMap emptyList()
                 acpUserContent[id] = snapshot
-                upsert(obj("id" to id, "content" to snapshot), "user", false, null, source,
+                upsert(obj("id" to id, "content" to snapshot), "user", false, null, catchUpSource,
                     messageTimestamp = rows[id]?.timestamp?.takeIf { it > 0L } ?: source.time)
             } else if (recoverOtherContent || isAcpToolCatchUpFrame(frame)) {
                 // 即使本轮已收到部分正文/工具开始帧，仍须回放补帧中的 tool_call_update 与终态工具结果，防止误判为未返回结果。
-                accept(frame, source.historical, source.time)
+                accept(frame, source.historical, source.time, catchUpReplay = true)
             } else emptyList()
         }
     }
@@ -1944,11 +1961,8 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         messageTimestamp: Long = source.time,
         explicitOrder: Long? = null,
         explicitGeneration: String? = null,
-        presentationOrigin: StreamPresentationOrigin = if (streaming && !source.historical) {
-            StreamPresentationOrigin.LIVE
-        } else {
-            StreamPresentationOrigin.SNAPSHOT
-        },
+        presentationOrigin: StreamPresentationOrigin =
+            if (streaming) source.presentationOrigin else StreamPresentationOrigin.SNAPSHOT,
     ): List<VerifiedConversationEvent> {
         if (streaming) liveContent[id] = content else liveContent.remove(id)
         val previous = rows[id]
@@ -2418,7 +2432,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             source.time,
             revision,
             row,
-            if (!source.historical && (streaming || hasSteps)) StreamPresentationOrigin.LIVE else StreamPresentationOrigin.SNAPSHOT,
+            presentationOrigin = if (streaming || hasSteps) source.presentationOrigin else StreamPresentationOrigin.SNAPSHOT,
         ) + replacedRows
     }
 
@@ -2835,6 +2849,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 generationId = eventGeneration,
                 executionRevision = nextRevision(),
                 steps = listOf(merged),
+                presentationOrigin = source.presentationOrigin,
             ),
         )
     }
@@ -2989,7 +3004,8 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val eventGeneration = toolGenerationByCallId[id] ?: mappedExplicitTurn ?: generationId ?: "remote-execution:$sessionId"
         events += VerifiedConversationEvent.ExecutionStepsUpdated(
             source.id(eventId), source.time, ConversationId(sessionId),
-            eventGeneration, nextRevision(), listOf(knownTools.getValue(id))
+            eventGeneration, nextRevision(), listOf(knownTools.getValue(id)),
+            presentationOrigin = source.presentationOrigin,
         )
         return events
     }

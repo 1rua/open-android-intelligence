@@ -8,6 +8,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.dp
@@ -318,7 +319,7 @@ class WorkspaceConversationBrowserTest {
     }
 
     @Test
-    fun `工作区折叠与展开具备平滑高度动画且收敛后不残留空隙`() {
+    fun `工作区折叠与展开时相邻标题平滑移动且收敛后不留空隙`() {
         val menu = WorkspaceMenuState(
             agentTitle = "主力电脑 · DSH",
             groups = sampleGroups(),
@@ -375,7 +376,7 @@ class WorkspaceConversationBrowserTest {
             wsTwoHeaderTopCollapsed - wsOneHeaderBoundsCollapsed.bottom <= maxExpectedGapPx,
         )
 
-        // 再次点击展开，验证同样经历平滑高度增长中段并精准恢复原位置
+        // 再次展开后，相邻标题依次经过中间位置并回到原位。
         compose.mainClock.autoAdvance = false
         compose.onNodeWithTag("workspace-group-header:ws-one").performClick()
         compose.waitForIdle()
@@ -396,6 +397,136 @@ class WorkspaceConversationBrowserTest {
         val wsTwoHeaderTopReexpanded = compose.onNodeWithTag("workspace-group-header:ws-two")
             .fetchSemanticsNode().boundsInRoot.top
         assertEquals(wsTwoHeaderTopExpanded, wsTwoHeaderTopReexpanded, 2f)
+    }
+
+    @Test
+    fun `展开一百六十条会话的工作区时首批帧仍只挂载可视区附近的正常高度行`() {
+        val largeGroup = sampleGroups().first().copy(
+            threads = Loadable.Ready(List(160) { index ->
+                ConversationSummary(ConversationId("bulk-$index"), "会话 $index", 160L - index)
+            }),
+        )
+        compose.setContent {
+            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = false)) {
+                MaterialTheme {
+                    WorkspaceConversationBrowser(
+                        workspaceMenu = WorkspaceMenuState(groups = listOf(largeGroup)),
+                        activeThreadId = null,
+                        onOpenThread = {},
+                        onCreateThread = {},
+                        onRefresh = {},
+                    )
+                }
+            }
+        }
+
+        val header = compose.onNodeWithTag("workspace-group-header:ws-one")
+        val rowMatcher = SemanticsMatcher("大工作区会话行") {
+            it.config.getOrNull(SemanticsProperties.TestTag)?.startsWith("workspace-thread:ws-one:bulk-") == true
+        }
+        // 语义查询对象会缓存节点标识，每帧重新查找，以计入折叠后重新挂载的会话行。
+        fun rowCount() = compose.onAllNodes(rowMatcher).fetchSemanticsNodes().size
+        fun firstRow() = compose.onNodeWithTag("workspace-thread:ws-one:bulk-0")
+        fun firstRowHeight() = firstRow().getUnclippedBoundsInRoot().let { it.bottom - it.top }
+        val stableCount = rowCount()
+        val stableHeight = firstRowHeight()
+        assertTrue("稳定展开时只挂载可视区附近的行，实际挂载 $stableCount 行", stableCount in 1..16)
+
+        header.performClick()
+        assertEquals(0, rowCount())
+        compose.mainClock.autoAdvance = false
+        header.performClick()
+        val earlyCounts = List(6) {
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
+            rowCount().also { count ->
+                if (count > 0) assertEquals(stableHeight, firstRowHeight())
+            }
+        }
+        // 为惰性预取留余量，同时拦截零高列表项导致的整组挂载。
+        assertTrue("展开前六帧的挂载数应接近稳定值 $stableCount，实际为 $earlyCounts", earlyCounts.all { it <= stableCount * 2 })
+        assertTrue("展开前六帧至少应有一帧出现会话行，实际为 $earlyCounts", earlyCounts.any { it > 0 })
+
+        compose.mainClock.autoAdvance = true
+        firstRow().assertIsDisplayed()
+    }
+
+    @Test
+    fun `重复工作区与组内重复会话各显示一次且当前组可重排`() {
+        val active = sampleGroups().first().copy(
+            threads = Loadable.Ready(listOf(
+                ConversationSummary(ConversationId("t1"), "旧标题", 1000L),
+                ConversationSummary(ConversationId("t1"), "最新标题", 3000L),
+                ConversationSummary(ConversationId("t2"), "第二条会话", 2000L),
+            )),
+        )
+        val duplicate = active.copy(title = "重复目录项", isActive = false, threads = Loadable.Loading)
+        val other = sampleGroups().last()
+        val otherThread = (other.threads as Loadable.Ready).value.single()
+        val reordered = mutableListOf<List<String>>()
+        compose.setContent {
+            MaterialTheme {
+                WorkspaceConversationBrowser(
+                    workspaceMenu = WorkspaceMenuState(groups = listOf(
+                        duplicate, active, other.copy(threads = Loadable.Ready(listOf(otherThread, otherThread))),
+                    )),
+                    activeThreadId = null,
+                    onOpenThread = {},
+                    onCreateThread = {},
+                    onRefresh = {},
+                    managementSupported = true,
+                    actions = ConversationBrowserActions(reorder = { reordered += it }),
+                )
+            }
+        }
+
+        compose.onAllNodesWithTag("workspace-group-header:ws-one").assertCountEquals(1)
+        compose.onNodeWithText("重复目录项").assertDoesNotExist()
+        compose.onAllNodesWithTag("workspace-thread:ws-one:t1").assertCountEquals(1)
+        compose.onAllNodesWithTag("workspace-thread:ws-two:t2").assertCountEquals(1)
+        compose.onNodeWithText("旧标题").assertDoesNotExist()
+        compose.onNodeWithText("最新标题").assertIsDisplayed()
+        val moveDown = compose.onNodeWithTag("workspace-thread:ws-one:t1")
+            .fetchSemanticsNode().config[SemanticsActions.CustomActions].single { it.label == "下移会话" }
+        compose.runOnIdle {
+            assertTrue(moveDown.action())
+            assertEquals(listOf(listOf("t2", "t1")), reordered)
+        }
+    }
+
+    @Test
+    fun `含冒号的工作区与另一工作区各自打开同号会话`() {
+        val threadId = ConversationId("t1")
+        val first = sampleGroups().first().copy(
+            workspaceKey = "agent",
+            isActive = false,
+            threads = Loadable.Ready(listOf(ConversationSummary(threadId, "同号会话一", 2000L))),
+        )
+        val second = sampleGroups().last().copy(
+            workspaceKey = "agent:work",
+            threads = Loadable.Ready(listOf(ConversationSummary(threadId, "同号会话二", 1000L))),
+        )
+        val opened = mutableListOf<Pair<String, String>>()
+        compose.setContent {
+            MaterialTheme {
+                WorkspaceConversationBrowser(
+                    workspaceMenu = WorkspaceMenuState(
+                        groups = listOf(first, second),
+                        onOpenWorkspaceThread = { workspace, thread -> opened += workspace to thread },
+                    ),
+                    activeThreadId = null,
+                    onOpenThread = {},
+                    onCreateThread = {},
+                    onRefresh = {},
+                )
+            }
+        }
+
+        compose.onNodeWithTag("workspace-thread:agent:t1").assertIsDisplayed().performClick()
+        compose.onNodeWithTag("workspace-thread:agent:work:t1").assertIsDisplayed().performClick()
+        compose.runOnIdle {
+            assertEquals(listOf("agent" to "t1", "agent:work" to "t1"), opened)
+        }
     }
 
     @Test
@@ -505,7 +636,7 @@ class WorkspaceConversationBrowserTest {
     }
 
     @Test
-    fun `工作区折叠中段禁用子行点击菜单与无障碍重排且取消在途拖拽`() {
+    fun `折叠立即撤去子行交互并取消在途拖拽且展开后可重排`() {
         val opened = mutableListOf<String>()
         val reordered = mutableListOf<List<String>>()
         val groups = listOf(
@@ -574,7 +705,7 @@ class WorkspaceConversationBrowserTest {
             firstBoundsMidDrag.top > firstBoundsBeforeDrag.top + 10f,
         )
 
-        // 在手势仍按下（未松手）时折叠该分组：应立即取消在途拖拽并进入 Reduce Motion 150ms 淡出中段
+        // 手指仍按下时折叠分组，子行和菜单应立即退出交互。
         compose.onNodeWithTag("workspace-group-header:ws-one")
             .performSemanticsAction(SemanticsActions.OnClick)
         repeat(3) {
@@ -582,19 +713,8 @@ class WorkspaceConversationBrowserTest {
             compose.waitForIdle()
         }
 
-        val midNode = compose.onNodeWithTag("workspace-thread:ws-one:t2").fetchSemanticsNode()
-        assertTrue(
-            "折叠中段子行必须禁用无障碍自定义重排动作",
-            SemanticsActions.CustomActions !in midNode.config,
-        )
-        assertTrue(
-            "折叠中段子行应处于禁用状态防误触",
-            SemanticsProperties.Disabled in midNode.config,
-        )
-        compose.onNodeWithContentDescription("管理会话 第一条会话").assertIsNotEnabled()
-        compose.onNodeWithTag("workspace-thread:ws-one:t2")
-            .performSemanticsAction(SemanticsActions.OnClick)
-        assertTrue("折叠中段点击不得打开会话", opened.isEmpty())
+        compose.onNodeWithTag("workspace-thread:ws-one:t2").assertDoesNotExist()
+        compose.onNodeWithContentDescription("管理会话 第一条会话").assertDoesNotExist()
 
         // 松开原先拖拽手指并等待折叠收敛：被折叠中断的拖拽不得提交任何排序，且子项安全卸载
         compose.onNodeWithTag("workspace-conversation-browser").performTouchInput {
@@ -602,7 +722,7 @@ class WorkspaceConversationBrowserTest {
         }
         compose.mainClock.autoAdvance = true
         compose.waitForIdle()
-        assertTrue("折叠中断在途拖拽后，松手时不得提交排序", reordered.isEmpty())
+        assertTrue("折叠中断在途拖拽后，松手时不得提交排序或打开会话", reordered.isEmpty() && opened.isEmpty())
         compose.onNodeWithTag("workspace-thread:ws-one:t2").assertDoesNotExist()
 
         // 重新展开后，普通点击与完整长按跨行拖拽排序均须恢复正常提交
@@ -630,7 +750,7 @@ class WorkspaceConversationBrowserTest {
     }
 
     @Test
-    fun `工作区快速连点折叠后中段立即展开能平滑收敛回原位`() {
+    fun `工作区多次快速反转折叠方向仍能收敛回原位`() {
         val menu = WorkspaceMenuState(
             agentTitle = "主力电脑 · DSH",
             groups = sampleGroups(),
@@ -652,20 +772,17 @@ class WorkspaceConversationBrowserTest {
         val wsTwoTopOriginal = compose.onNodeWithTag("workspace-group-header:ws-two")
             .fetchSemanticsNode().boundsInRoot.top
 
-        // 发起折叠并在动画中段立即反向点击展开
+        // 在前一次动画收敛前反转方向，覆盖折叠和展开两种起点。
         compose.mainClock.autoAdvance = false
-        compose.onNodeWithTag("workspace-group-header:ws-one").performClick()
-        repeat(3) {
-            compose.mainClock.advanceTimeByFrame()
-            compose.waitForIdle()
-        }
-        compose.onNodeWithTag("workspace-group-header:ws-one").performClick()
-        repeat(3) {
-            compose.mainClock.advanceTimeByFrame()
-            compose.waitForIdle()
+        repeat(4) {
+            compose.onNodeWithTag("workspace-group-header:ws-one").performClick()
+            repeat(3) {
+                compose.mainClock.advanceTimeByFrame()
+                compose.waitForIdle()
+            }
         }
 
-        // 收敛后子项完整显示且相邻工作区回到精确原位，无双重弹簧错位或重叠
+        // 收敛后子项完整显示，相邻标题回到原位且不与会话行重叠。
         compose.mainClock.autoAdvance = true
         compose.waitForIdle()
         compose.onNodeWithTag("workspace-thread:ws-one:t1").assertIsDisplayed()

@@ -50,6 +50,7 @@ import com.openandroidintelligence.conversation.components.connectionLabel
 import com.openandroidintelligence.conversation.components.noticeText
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.StreamHealth
+import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.motion.AppTransitions
 import com.openandroidintelligence.conversation.motion.EnsureSharedTransitionHost
 import com.openandroidintelligence.conversation.motion.FullscreenPredictiveSlideOverlay
@@ -90,6 +91,13 @@ private fun Modifier.dockBottomPadding(
 }
 
 private data class TimelineReadingAnchor(val key: String, val offset: Int)
+
+private fun TimelineDisplayItem.hasLiveEntrance(): Boolean = when (this) {
+    is TimelineDisplayItem.Single -> entry.presentation?.origin == StreamPresentationOrigin.LIVE ||
+        entry.pendingAcceptance || entry.approval != null || entry.systemThreadId != null
+    is TimelineDisplayItem.Execution -> run.processOrigin == StreamPresentationOrigin.LIVE ||
+        run.finalEntry.presentation?.origin == StreamPresentationOrigin.LIVE
+}
 
 private class TimelineReadingPosition {
     val listState = LazyListState()
@@ -280,7 +288,7 @@ fun WorkbenchScreen(
 
     val freshEntryKeys = rememberFreshTimelineKeys(
         threadId = state.activeThreadId,
-        keys = displayKeyList,
+        keys = displayKeyList.takeIf { timelineReady || state.timeline is Loadable.Empty },
     )
     val toolCardRevealTracker = rememberToolCardRevealTracker(
         threadId = state.activeThreadId,
@@ -317,17 +325,21 @@ fun WorkbenchScreen(
             }
     }
 
-    // 首次打开定位最新；回访与补同步按真实展示 key 恢复，不把旧索引当成消息身份。
-    LaunchedEffect(readingPosition, timelineReady) {
-        if (!timelineReady) return@LaunchedEffect
-        val savedAnchor = readingPosition.anchor
-        if (!readingPosition.opened || followLatest) {
-            latestScrollTarget()?.takeIf { it > 0 }?.let { target -> listState.scrollToItem(target) }
-        } else if (savedAnchor != null) {
-            val index = displayItems.indexOfFirst { it.key == savedAnchor.key }
-            if (index >= 0) listState.scrollToItem(index + 1, savedAnchor.offset)
+    // 完整历史的首轮测量直接采用最新消息索引，回访按稳定的阅读锚点恢复。
+    var readingPositionApplied by remember(readingPosition, state.timelineRequestEpoch, timelineReady) { mutableStateOf(false) }
+    SideEffect {
+        if (timelineReady && !readingPositionApplied) {
+            val savedAnchor = readingPosition.anchor
+            if (!readingPosition.opened || followLatest) {
+                val target = if (readingPosition.opened) lastItemIndex else displayItems.size
+                if (target > 0) listState.requestScrollToItem(target)
+            } else if (savedAnchor != null) {
+                val index = displayItems.indexOfFirst { it.key == savedAnchor.key }
+                if (index >= 0) listState.requestScrollToItem(index + 1, savedAnchor.offset)
+            }
+            readingPosition.opened = true
+            readingPositionApplied = true
         }
-        readingPosition.opened = true
     }
 
     // 尾部形状变化（新消息、思考点出现/消失、创建中）：平滑跟到最新，不整段硬跳。
@@ -338,15 +350,16 @@ fun WorkbenchScreen(
         creatingThreadInThisThread -> "creating_thread"
         else -> displayItems.lastOrNull()?.key ?: "protected_plugin_cards"
     }
-    val tailSignature = "$itemCount|$tailKey"
-    var previousTailSignature by remember(state.activeThreadId, timelineReady) { mutableStateOf<String?>(null) }
+    val tailSignature = itemCount to tailKey
+    var previousTailSignature by remember(state.activeThreadId, timelineReady) { mutableStateOf<Pair<Int, String>?>(null) }
     LaunchedEffect(state.activeThreadId, timelineReady, tailSignature) {
         val previous = previousTailSignature
         previousTailSignature = tailSignature
-        if (previous == null) return@LaunchedEffect
-        if (!followLatest) return@LaunchedEffect
-        val target = latestScrollTarget()?.takeIf { it > 0 } ?: return@LaunchedEffect
-        if (reduceMotion) listState.scrollToItem(target) else listState.animateScrollToItem(target)
+        if (!timelineReady || previous == null || !followLatest || lastItemIndex <= 0) return@LaunchedEffect
+        val liveTailChange = isThinking || creatingThreadInThisThread ||
+            (previous.second != tailKey && displayItems.lastOrNull()?.hasLiveEntrance() == true)
+        if (reduceMotion || !liveTailChange) listState.requestScrollToItem(lastItemIndex)
+        else listState.animateScrollToItem(lastItemIndex)
     }
 
     // M05/M12：文字在流式增长时不做逐 token 动画，只按「最后一条长高了多少」增量贴底。
@@ -651,7 +664,7 @@ fun WorkbenchScreen(
                                                         )) { pluginCards() }
                                                     }
                                                     items(displayItems, key = { it.key }, contentType = { it.contentType }) { item ->
-                                                        val fresh = item.key in freshEntryKeys
+                                                        val fresh = item.key in freshEntryKeys && item.hasLiveEntrance()
                                                         val isTail = item.key == displayItems.lastOrNull()?.key
                                                         val jumpTarget = (item as? TimelineDisplayItem.Single)?.entry?.systemThreadId
                                                         val rowModifier = Modifier

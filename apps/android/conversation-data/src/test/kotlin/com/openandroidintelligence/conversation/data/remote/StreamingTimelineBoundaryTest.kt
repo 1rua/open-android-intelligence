@@ -4,6 +4,7 @@ import com.openandroidintelligence.conversation.model.AttachmentDraftId
 import com.openandroidintelligence.conversation.model.ExecutionTimelineStep
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
+import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.gateway.schema.JsonValue
 import org.junit.Assert.assertEquals
@@ -212,6 +213,24 @@ class StreamingTimelineBoundaryTest {
     }
 
     @Test
+    fun `Harness实时独立工具调用与配对结果标记为实时而快照记录直接投影`() {
+        val call = durable(1, "tool/call", obj("callId" to "read-1", "name" to "read_file"))
+        val result = durable(2, "tool/result", obj("callId" to "read-1", "output" to "文件结果"))
+        val target = projection()
+        val started = target.accept(call).filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single()
+        val completed = target.accept(result).filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single()
+        assertEquals(started.steps.single().stepId, completed.steps.single().stepId)
+        assertEquals(NativeExecutionStatus.COMPLETED, completed.steps.single().status)
+
+        val snapshot = projection().accept(obj("type" to "snapshot", "records" to listOf(call, result)))
+        assertTrue(snapshot.filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().isEmpty())
+        val rows = snapshot.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>()
+        assertEquals("文件结果", rows.last().message.executionSteps.single().output)
+        assertTrue(rows.all { it.presentationOrigin == StreamPresentationOrigin.SNAPSHOT })
+        assertEquals(listOf(StreamPresentationOrigin.LIVE, StreamPresentationOrigin.LIVE), listOf(started.presentationOrigin, completed.presentationOrigin))
+    }
+
+    @Test
     fun `Codex同一工具的条目和调用标识可以交替更新`() {
         val target = RemoteTimelineProjection("s", nativeSessionId = "s", backend = "codex")
         fun frame(method: String, vararg fields: Pair<String, Any?>) = obj(
@@ -223,8 +242,9 @@ class StreamingTimelineBoundaryTest {
             "id" to "item", "callId" to "call", "command" to "pwd")))
             .filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
         assertEquals("先到", start.output)
-        val updated = target.accept(frame("item/commandExecution/outputDelta", "itemId" to "item", "delta" to "后到"))
-            .filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
+        val updatedEvent = target.accept(frame("item/commandExecution/outputDelta", "itemId" to "item", "delta" to "后到"))
+            .filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single()
+        val updated = updatedEvent.steps.single()
         assertEquals(start.stepId, updated.stepId)
         assertEquals("先到后到", updated.output)
 
@@ -236,6 +256,7 @@ class StreamingTimelineBoundaryTest {
             .filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
         assertEquals(firstByItem.stepId, completedByCall.stepId)
         assertEquals(NativeExecutionStatus.COMPLETED, completedByCall.status)
+        assertEquals(StreamPresentationOrigin.LIVE, updatedEvent.presentationOrigin)
     }
 
     @Test

@@ -1,10 +1,16 @@
 package com.openandroidintelligence.conversation.workbench
 
+import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -12,13 +18,19 @@ import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.MessageReasoning
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
+import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.model.TimelineAttachment
+import com.openandroidintelligence.conversation.state.StreamPresentationMetadata
 import com.openandroidintelligence.conversation.state.TimelineEntry
+import com.openandroidintelligence.ui.design.LocalMotionPolicy
+import com.openandroidintelligence.ui.design.MotionPolicy
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 /**
@@ -60,6 +72,93 @@ class ExecutionProcessComposeTest {
         val item = TimelineDisplayModel().build(entries.toList()).single()
         assertTrue(item is TimelineDisplayItem.Execution, "期望生成执行段，实际为 $item")
         return (item as TimelineDisplayItem.Execution).run
+    }
+
+    @Test
+    fun `聚合执行段中新增实时工具逐帧撑开布局并在身份交接时保留展开态`() {
+        assertLiveToolEntrance(aggregate = true)
+    }
+
+    // 单消息外层是不等圆角气泡，使用原生图形执行裁切区域内的真实点击。
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun `单消息直渲中新增实时工具逐帧撑开布局并在状态更新时保留展开态`() {
+        assertLiveToolEntrance(aggregate = false)
+    }
+
+    private fun assertLiveToolEntrance(aggregate: Boolean) {
+        val existing = NativeExecutionStep("existing", "event-existing", "read_file", "first")
+        val fresh = NativeExecutionStep(" fresh ", "event-fresh", "bash", "ls", status = NativeExecutionStatus.RUNNING)
+        val snapshot = StreamPresentationOrigin.SNAPSHOT
+        val live = StreamPresentationOrigin.LIVE
+        var entry by mutableStateOf(assistantEntry(
+            key = "tool-turn",
+            text = "",
+            generationId = "request:tool-turn",
+            executionSteps = listOf(existing),
+        ).copy(presentation = StreamPresentationMetadata(snapshot, 1, mapOf("existing" to snapshot))))
+        val tracker = ToolCardRevealTracker(clockMillis = { 0L })
+        val timing = ExecutionTimingStore { 0L }
+
+        compose.setContent {
+            val item = if (aggregate) {
+                rememberTimelineDisplayItems(listOf(entry)).single()
+            } else {
+                TimelineDisplayItem.Single(entry)
+            }
+            remember(item) { tracker.sync(listOf(item)) }
+            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = false)) {
+                MaterialTheme {
+                    Column {
+                        key(item.key) {
+                            TimelineDisplayRow(item, { _, _ -> }, timing, toolCardRevealTracker = tracker)
+                        }
+                        Text("下方内容", Modifier.testTag("after-process"))
+                    }
+                }
+            }
+        }
+        fun afterProcessTop() = compose.onNodeWithTag("after-process").fetchSemanticsNode().boundsInRoot.top
+
+        compose.onNodeWithText("[read_file]").assertDoesNotExist()
+        compose.onNodeWithText("1 次工具调用").performClick()
+        compose.mainClock.advanceTimeBy(600)
+        compose.onNodeWithText("[read_file]").assertIsDisplayed()
+        val oldTop = afterProcessTop()
+
+        compose.mainClock.autoAdvance = false
+        compose.runOnIdle {
+            entry = entry.copy(
+                executionSteps = listOf(existing, fresh),
+                presentation = StreamPresentationMetadata(live, 2, mapOf("existing" to snapshot, "fresh" to live)),
+            )
+        }
+        val tops = List(8) {
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
+            afterProcessTop()
+        }
+        compose.mainClock.autoAdvance = true
+        compose.onNodeWithText("[bash]").assertIsDisplayed()
+        val fullTop = afterProcessTop()
+        assertTrue(tops.filter { it > oldTop && it < fullTop }.distinct().size > 1,
+            "新工具应逐帧为下方内容让位，初始=$oldTop，逐帧=$tops，最终=$fullTop")
+
+        compose.onNodeWithText("[bash]").performClick()
+        compose.mainClock.advanceTimeBy(600)
+        compose.onNodeWithText("ls").assertIsDisplayed()
+        compose.runOnIdle {
+            entry = entry.copy(
+                key = if (aggregate) "authoritative-turn" else entry.key,
+                generationId = "turn-authoritative",
+                executionSteps = listOf(existing, fresh.copy(
+                    stepId = "fresh", status = NativeExecutionStatus.COMPLETED, output = "调用结果",
+                )),
+            )
+        }
+        compose.onNodeWithText("调用结果").assertIsDisplayed()
+        compose.onAllNodesWithText("[bash]").assertCountEquals(1)
+        assertEquals(emptySet(), tracker.snapshotPendingKeys())
     }
 
     @Test

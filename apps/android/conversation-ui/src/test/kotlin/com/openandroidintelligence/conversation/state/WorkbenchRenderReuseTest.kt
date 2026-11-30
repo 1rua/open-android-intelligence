@@ -143,12 +143,14 @@ class WorkbenchRenderReuseTest {
             ), entry.presentation?.toolOrigins)
             assertEquals(listOf(continued.arguments, fresh.arguments), entry.executionSteps.map { it.arguments })
             val items = display.build(entries, controller.state.value.generation)
-            val tools = (items.single() as TimelineDisplayItem.Execution).run.steps.filterIsInstance<ExecutionStep.ToolCall>()
+            val run = (items.single() as TimelineDisplayItem.Execution).run
+            val tools = run.steps.filterIsInstance<ExecutionStep.ToolCall>()
             assertEquals(listOf("restored", "fresh"), tools.map { it.nativeStepId })
+            val (restoredKey, freshKey) = tools.map { it.toolCallKey(run.segmentKey) }
             reveal.sync(items)
-            assertFalse("快照补回的工具不应获得入场资格", reveal.consumeEntranceAnimation(tools[0].stepKey))
-            assertTrue("实时新增的工具应获得入场资格", reveal.consumeEntranceAnimation(tools[1].stepKey))
-            assertFalse(reveal.consumeEntranceAnimation(tools[1].stepKey))
+            assertFalse("快照补回的工具不应获得入场资格", reveal.consumeEntranceAnimation(restoredKey))
+            assertTrue("实时新增的工具应获得入场资格", reveal.consumeEntranceAnimation(freshKey))
+            assertFalse(reveal.consumeEntranceAnimation(freshKey))
         } finally {
             controller.close()
         }

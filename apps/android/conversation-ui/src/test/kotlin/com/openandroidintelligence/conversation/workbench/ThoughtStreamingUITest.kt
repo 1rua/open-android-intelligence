@@ -446,12 +446,13 @@ class ThoughtStreamingUITest {
             presentation = StreamPresentationMetadata(StreamPresentationOrigin.LIVE, 1L),
         )
         compose.runOnIdle { entries.value = listOf(streamingThoughtEntry) }
+        val thoughtHeader = compose.onNodeWithText("思考过程")
         compose.waitUntil(5_000) {
             compose.mainClock.advanceTimeByFrame()
-            compose.onAllNodesWithText("思考过程").fetchSemanticsNodes().isNotEmpty()
+            thoughtHeader.isDisplayed()
         }
 
-        compose.onNodeWithText("思考过程").performClick()
+        thoughtHeader.performClick()
         compose.waitUntil(5_000) {
             compose.mainClock.advanceTimeByFrame()
             visibleCharText('推').isNotEmpty()

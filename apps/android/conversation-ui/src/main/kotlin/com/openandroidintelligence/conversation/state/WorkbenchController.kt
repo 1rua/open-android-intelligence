@@ -322,6 +322,7 @@ class WorkbenchController(
         val revision: Long,
         val occurredAt: Long,
         val steps: List<NativeExecutionStep>,
+        val presentationOrigins: Map<String, StreamPresentationOrigin>,
         val clientMessageId: String?,
         val userMessageId: String?,
     )
@@ -430,7 +431,9 @@ class WorkbenchController(
         val targetRevision = if (projected.bodyOrigin == MessageBodyOrigin.UNVERIFIED) 0L
             else revisionOverride ?: projected.contentRevision ?: 0L
         val previousRevision = if (replacesUnverifiedProjection(projected)) 0L else mirroredRevisions[projected.id] ?: 0L
-        rememberPresentation(projected, targetRevision, presentationOrigin)
+        val origin = displayOrigin(threadId, presentationOrigin, projected.id,
+            projected.generationId, projected.clientMessageId?.value)
+        rememberPresentation(projected, targetRevision, origin)
         recordMessageArrival(threadId, projected.id)
         mirrored[projected.id] = preserveOrderSequence(projected)
         mirroredRevisions[projected.id] = maxOf(previousRevision, targetRevision)
@@ -484,6 +487,7 @@ class WorkbenchController(
         }
         val targetPrevious = executionFacts[targetKey]
         val steps = linkedMapOf<String, NativeExecutionStep>()
+        val origins = targetPrevious?.presentationOrigins.orEmpty().toMutableMap()
         var mergedOccurredAt = targetPrevious?.occurredAt ?: event.occurredAt
         var mergedClientId = targetPrevious?.clientMessageId ?: clientId
         var mergedUserId = targetPrevious?.userMessageId ?: userId
@@ -495,6 +499,7 @@ class WorkbenchController(
                     val step = if (rawStep.stepId == cleanId) rawStep else rawStep.copy(stepId = cleanId)
                     if (cleanId in incomingStepIds) {
                         steps[cleanId] = steps[cleanId]?.applyNewerSnapshot(step) ?: step
+                        provFacts.presentationOrigins[cleanId]?.let { origins.putIfAbsent(cleanId, it) }
                         executionStepArrivalOrder.remove(Triple(event.conversationId.value, provKey.second, cleanId))?.let { order ->
                             executionStepArrivalOrder.putIfAbsent(Triple(event.conversationId.value, targetKey.second, cleanId), order)
                         }
@@ -510,7 +515,10 @@ class WorkbenchController(
                 if (remaining.isEmpty()) {
                     executionFacts.remove(provKey)
                 } else {
-                    executionFacts[provKey] = provFacts.copy(steps = remaining)
+                    executionFacts[provKey] = provFacts.copy(
+                        steps = remaining,
+                        presentationOrigins = provFacts.presentationOrigins.filterKeys { it !in incomingStepIds },
+                    )
                 }
             }
         }
@@ -519,6 +527,8 @@ class WorkbenchController(
             val prevStep = if (rawPrev.stepId == cleanId) rawPrev else rawPrev.copy(stepId = cleanId)
             steps[cleanId] = steps[cleanId]?.applyNewerSnapshot(prevStep) ?: prevStep
         }
+        val incomingOrigin = displayOrigin(event.conversationId.value, event.presentationOrigin,
+            generationId = event.generationId, clientId = clientId)
         event.steps.forEach { rawIncoming ->
             val cleanId = canonicalStepId(rawIncoming.stepId)
             val incoming = if (rawIncoming.stepId == cleanId) rawIncoming else rawIncoming.copy(stepId = cleanId)
@@ -526,12 +536,13 @@ class WorkbenchController(
             if (arrivalKey !in executionStepArrivalOrder) {
                 executionStepArrivalOrder[arrivalKey] = ++nextArrivalOrder
             }
+            origins.putIfAbsent(cleanId, incomingOrigin)
             val old = steps[cleanId]
             steps[cleanId] = old?.applyNewerSnapshot(incoming) ?: incoming
         }
         val nextRevision = maxOf(targetPrevious?.revision ?: 0L, event.executionRevision)
         executionFacts[targetKey] = NativeExecutionFacts(nextRevision, mergedOccurredAt,
-            steps.values.toList(), mergedClientId, mergedUserId)
+            steps.values.toList(), origins, mergedClientId, mergedUserId)
     }
 
     private fun rememberExecutionTerminal(threadId: String, generationId: String,
@@ -816,6 +827,8 @@ class WorkbenchController(
     }
     private val mirroredRevisions = LinkedHashMap<String, Long>()
     private val streamPresentations = mutableMapOf<String, StreamPresentationMetadata>()
+    private var openingHistoryEpoch: Long? = null
+    private val openingPresentationIdentities = hashSetOf<String>()
 
     private fun presentationOf(message: TimelineMessage): StreamPresentationMetadata =
         streamPresentations[message.id] ?: StreamPresentationMetadata(
@@ -2289,13 +2302,15 @@ class WorkbenchController(
         if (activeThreadId == threadId) return
         rememberActiveTimeline()
         rememberComposerDraft()
-        val memory = timelineSnapshots[scopeFactory() to threadId]
+        val memory = timelineSnapshots[scopeFactory() to threadId]?.takeIf { it.hydrated }
         val restored = deferredThreadCheckpoint?.takeIf { it.threadId == threadId }
         deferredThreadCheckpoint = null
         attachmentTargetRevision++
         if (pendingSubmission?.clientMessageId in waitingAttachmentSubmissions) pendingSubmission = null
         else cancelPendingSubmission()
-        threadEpoch++
+        val openEpoch = ++threadEpoch
+        openingHistoryEpoch = openEpoch.takeIf { memory == null && restored?.messages.isNullOrEmpty() }
+        openingPresentationIdentities.clear()
         activeThreadId = threadId
         val savedComposer = composerDrafts[threadId]
         failedSubmission = recoveredAttachmentSubmissions[threadId] ?: failedSubmission?.takeIf { it.conversationId == threadId }
@@ -2364,7 +2379,7 @@ class WorkbenchController(
                     }
                 } ?: savedComposer?.text.orEmpty(),
                 attachments = restored?.attachments ?: savedComposer?.attachments.orEmpty(),
-                historyHydrated = memory?.hydrated == true || sendAtomPersistence==null,
+                historyHydrated = memory != null || sendAtomPersistence==null,
                 timeline = if (memory != null) renderTimeline(waitingRows).let { rows ->
                     if (rows.isEmpty()) Loadable.Empty else Loadable.Ready(rows)
                 } else Loadable.Loading,
@@ -2385,16 +2400,15 @@ class WorkbenchController(
         attachmentCoordinator?.let { coordinator ->
             _state.value.attachments.forEach { observeAttachment(coordinator, it.id.value) }
         }
-        val timelineEpoch = threadEpoch
         timelineJob = workScope.launch {
-            if (!restoreLocalTimeline(threadId) || !canReadConversations()) return@launch
+            if (!restoreLocalTimeline(threadId) || !canReadConversations() || threadEpoch != openEpoch) return@launch
             if ((_state.value.timeline is Loadable.Ready || _state.value.timeline is Loadable.Empty) &&
                 (repository as? com.openandroidintelligence.conversation.ports.EventSynchronizedHistory)?.observesHistory(threadId) == true)
                 return@launch
             loadPendingDeliveries(threadId)
             try {
                 repository.pendingApprovalFallbacks(threadId).forEach { fallback ->
-                    if (activeThreadId == threadId) rememberApprovalFallback(fallback)
+                    if (isActive && activeThreadId == threadId && threadEpoch == openEpoch) rememberApprovalFallback(fallback)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -2402,17 +2416,16 @@ class WorkbenchController(
                 // The live event stream may still deliver the fallback. A failed
                 // read must not replace the conversation with an error page.
             }
-            if (!canReadConversations()) return@launch
+            if (!canReadConversations() || threadEpoch != openEpoch) return@launch
             val remoteStarted = System.nanoTime()
-            val remoteEpoch = threadEpoch
             val result = Result.runCatching { repository.completeTimeline(threadId) }
             GatewayLog.protocolEvidence("timeline.remote_synced", mapOf("conversationId" to threadId,
-                "epoch" to remoteEpoch,"messageCount" to result.getOrNull()?.messages?.size,
+                "epoch" to openEpoch,"messageCount" to result.getOrNull()?.messages?.size,
                 "source" to "remote", "elapsedNs" to System.nanoTime()-remoteStarted, "success" to result.isSuccess))
-            if (!isActive || activeThreadId != threadId || threadEpoch != timelineEpoch) return@launch
+            if (!isActive || activeThreadId != threadId || threadEpoch != openEpoch) return@launch
             result.fold(
                 onSuccess = { page ->
-                    if (!isActive || activeThreadId != threadId || threadEpoch != timelineEpoch) return@launch
+                    if (!isActive || activeThreadId != threadId || threadEpoch != openEpoch) return@launch
                     val rows = snapshotProjectionRows(threadId,page)
                     scheduleHistoricalMedia(threadId,rows)
                     rows.sortedWith(timelineMessageOrderComparator).forEach { rawMessage ->
@@ -2432,11 +2445,12 @@ class WorkbenchController(
                         }
                     }
                     maybeArmCreationGraceFromTimeline(threadId)
+                    if (openingHistoryEpoch == openEpoch) openingHistoryEpoch = null
                     val hasStreaming = mirrored.values.any {
                         ContextInjectionFilter.classifySender(it.sender) == ContextInjectionFilter.SenderRole.ASSISTANT && it.state == "STREAMING"
                     }
                     update { state ->
-                        if (!isActive || state.activeThreadId != threadId) state
+                        if (!isActive || state.activeThreadId != threadId || threadEpoch != openEpoch) state
                         else {
                             val reconciledPending = settledPendingBatch(threadId, state.pendingBatch)
                             val rendered = renderTimeline(reconciledPending)
@@ -2457,9 +2471,9 @@ class WorkbenchController(
                     }
                 },
                 onFailure = { cause ->
-                    if (!isActive || activeThreadId != threadId || threadEpoch != timelineEpoch) return@launch
+                    if (!isActive || activeThreadId != threadId || threadEpoch != openEpoch) return@launch
                     update { state ->
-                        if (!isActive || state.activeThreadId != threadId) state
+                        if (!isActive || state.activeThreadId != threadId || threadEpoch != openEpoch) state
                         else if (state.timeline is Loadable.Ready || state.timeline is Loadable.Empty) state.copy(notice="HISTORY_SYNC_FAILED:${errorCodeOf(cause)}")
                         else state.copy(timeline = Loadable.Failed(errorCodeOf(cause)))
                     }
@@ -4477,6 +4491,23 @@ class WorkbenchController(
 
     private var threadEpoch = 0L
 
+    private fun displayOrigin(
+        threadId: String,
+        origin: StreamPresentationOrigin,
+        messageId: String? = null,
+        generationId: String? = null,
+        clientId: String? = null,
+    ): StreamPresentationOrigin {
+        val timeline = _state.value.timeline
+        if (origin == StreamPresentationOrigin.SNAPSHOT || threadId != activeThreadId ||
+            (timeline !is Loadable.Ready && timeline !is Loadable.Empty) ||
+            messageId?.let { "message:$it" in openingPresentationIdentities } == true ||
+            generationId?.let { "generation:$it" in openingPresentationIdentities } == true ||
+            clientId?.let { "client:$it" in openingPresentationIdentities } == true
+        ) return StreamPresentationOrigin.SNAPSHOT
+        return origin
+    }
+
     private fun beginLegacyTurn(threadId: String?) { threadId?.let(legacyTerminalBarriers::remove) }
 
     private fun retireLegacyMessage(threadId: String, messageId: String) {
@@ -5222,7 +5253,7 @@ class WorkbenchController(
         when (event) {
             is VerifiedConversationEvent.ConversationsChanged -> Unit // handled before timeline routing
             is VerifiedConversationEvent.ExecutionStepsUpdated -> {
-                if (event.conversationId.value == currentActiveId) update { state ->
+                if (event.conversationId.value == currentActiveId && openingHistoryEpoch != threadEpoch) update { state ->
                     state.copy(timeline = Loadable.Ready(renderTimeline(state.pendingBatch)))
                 }
             }
@@ -5639,19 +5670,18 @@ class WorkbenchController(
 
     private fun reloadTimeline(threadId: String) {
         if (closed) return
+        val remoteEpoch = threadEpoch
         timelineJob?.cancel()
-        val timelineEpoch = threadEpoch
         timelineJob = workScope.launch {
-            if (!restoreLocalTimeline(threadId) || !canReadConversations()) return@launch
+            if (!restoreLocalTimeline(threadId) || !canReadConversations() || threadEpoch != remoteEpoch) return@launch
             val remoteStarted = System.nanoTime()
-            val remoteEpoch = threadEpoch
             val result = Result.runCatching { repository.completeTimeline(threadId) }
             GatewayLog.protocolEvidence("timeline.remote_synced", mapOf("conversationId" to threadId,
                 "epoch" to remoteEpoch,"messageCount" to result.getOrNull()?.messages?.size,
                 "source" to "remote", "elapsedNs" to System.nanoTime()-remoteStarted, "success" to result.isSuccess))
-            if (!isActive || activeThreadId != threadId || threadEpoch != timelineEpoch) return@launch
+            if (!isActive || activeThreadId != threadId || threadEpoch != remoteEpoch) return@launch
             result.onSuccess { page ->
-                if (!isActive || activeThreadId != threadId || threadEpoch != timelineEpoch) return@launch
+                if (!isActive || activeThreadId != threadId || threadEpoch != remoteEpoch) return@launch
                 val deletedIds=page.deletedMessageIds + page.messages.filter { it.isDeleted }.map { it.id }
                 deletedIds.forEach { cancelMessageMedia(threadId,it) }
                 snapshotDeletedIdsByThread.getOrPut(threadId) { linkedSetOf() }.addAll(deletedIds)
@@ -5719,8 +5749,9 @@ class WorkbenchController(
                     }
                 }
                 maybeArmCreationGraceFromTimeline(threadId)
+                if (openingHistoryEpoch == remoteEpoch) openingHistoryEpoch = null
                 update { state ->
-                    if (!isActive || state.activeThreadId != threadId) state
+                    if (!isActive || state.activeThreadId != threadId || threadEpoch != remoteEpoch) state
                     else {
                         val hasStreaming = mirrored.values.any {
                             ContextInjectionFilter.classifySender(it.sender) == ContextInjectionFilter.SenderRole.ASSISTANT &&
@@ -5796,12 +5827,14 @@ class WorkbenchController(
             }
             scheduleHistoricalMedia(threadId,rows)
         }
+        if (cached != null && openingHistoryEpoch == expectedEpoch) openingHistoryEpoch = null
         val rows = renderTimeline()
         update { state ->
             if (state.activeThreadId != threadId || threadEpoch != expectedEpoch) state
             else state.copy(historyHydrated=true,
                 generation = generationAfterHistory(threadId, state.generation, rows.any { it.isStreaming }),
-                timelineDataSource=state.timelineDataSource ?: if (cached != null || rows.isNotEmpty()) "local" else null,
+                timelineDataSource=state.timelineDataSource ?: if (cached != null ||
+                    (rows.isNotEmpty() && openingHistoryEpoch != expectedEpoch)) "local" else null,
                 timeline=if (cached!=null || rows.isNotEmpty()) {
                     if (rows.isEmpty()) Loadable.Empty else Loadable.Ready(rows)
                 } else state.timeline,
@@ -6457,6 +6490,7 @@ class WorkbenchController(
             key: String,
             generationId: String,
             steps: List<NativeExecutionStep>,
+            facts: NativeExecutionFacts,
             timestamp: Long,
             terminal: Boolean,
             clientId: ClientMessageId? = null,
@@ -6474,6 +6508,8 @@ class WorkbenchController(
                 clientMessageId = clientId,
                 executionSteps = visible,
                 executionFact = true,
+                presentation = StreamPresentationMetadata(StreamPresentationOrigin.SNAPSHOT, facts.revision,
+                    facts.presentationOrigins),
                 isStreaming = !terminal && visible.any { it.status == NativeExecutionStatus.RUNNING },
                 executionGenerationState = taskState(generationId),
                 timelineSteps = visible.mapIndexed { idx, step ->
@@ -6539,6 +6575,7 @@ class WorkbenchController(
                     index,
                     buildFactEntry(
                         key = "execution-fact:$generationId:$sourceId",
+                        facts = facts,
                         generationId = generationId,
                         steps = steps,
                         timestamp = occurredAt ?: result.getOrNull(sourceIndex)?.timestamp ?: facts.occurredAt,
@@ -6580,6 +6617,7 @@ class WorkbenchController(
                     index,
                     buildFactEntry(
                         key = "execution-fact:$generationId",
+                        facts = facts,
                         generationId = generationId,
                         steps = legacy,
                         timestamp = anchor?.value?.timestamp ?: result.getOrNull(messageIndex)?.timestamp ?: facts.occurredAt,
@@ -6644,6 +6682,7 @@ class WorkbenchController(
                     slot,
                     buildFactEntry(
                         key = factKey,
+                        facts = facts,
                         generationId = generationId,
                         steps = groupSteps,
                         timestamp = factTimestamp,
@@ -7028,7 +7067,22 @@ class WorkbenchController(
             // only happens when the transform did not already carry that value,
             // which keeps the common path — one keystroke, one transform — free
             // of a second allocation.
-            val transformed = transform(current)
+            val candidate = transform(current)
+            // 冷打开等待完整历史。在途实时事实可以归并，首屏只由当前历史请求提交。
+            val transformed = if (openingHistoryEpoch == threadEpoch && candidate.activeThreadId == activeThreadId &&
+                (candidate.timeline is Loadable.Ready || candidate.timeline is Loadable.Empty)
+            ) candidate.copy(timeline = current.timeline, timelineDataSource = current.timelineDataSource) else candidate
+            if (transformed.timeline is Loadable.Ready &&
+                (current.activeThreadId != transformed.activeThreadId ||
+                    (current.timeline !is Loadable.Ready && current.timeline !is Loadable.Empty))
+            ) {
+                // 首屏已有的回复和轮次直接呈现，后续补帧沿用这一展示边界。
+                transformed.timeline.value.forEach { entry ->
+                    openingPresentationIdentities += "message:${entry.key}"
+                    entry.generationId?.let { openingPresentationIdentities += "generation:$it" }
+                    entry.clientMessageId?.value?.let { openingPresentationIdentities += "client:$it" }
+                }
+            }
             val nextDraftEpoch = if (!userDraftUpdate && transformed.draft != current.draft &&
                 transformed.draftEpoch == current.draftEpoch) current.draftEpoch + 1 else transformed.draftEpoch
             val recoverable = recoveredAttachmentSubmissions.containsKey(transformed.activeThreadId) ||

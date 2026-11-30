@@ -1,7 +1,6 @@
 package com.openandroidintelligence.conversation.workbench
 
 import androidx.compose.animation.core.VisibilityThreshold
-import androidx.compose.animation.core.updateTransition
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.scrollBy
@@ -36,7 +35,6 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
-import com.openandroidintelligence.conversation.components.ExpandableRegion
 import com.openandroidintelligence.conversation.components.bouncyClickable
 import com.openandroidintelligence.conversation.components.rememberExpandChevronRotation
 import com.openandroidintelligence.conversation.motion.MotionSpecs
@@ -79,8 +77,12 @@ data class WorkspaceMenuState(
 private const val WORKSPACE_FILTER_ALL = "all"
 private const val WORKSPACE_FILTER_ARCHIVED = "archived"
 
+// 长度前缀让含冒号的工作区与会话标识仍能唯一编码，也供拖拽识别所属工作区。
+private fun workspaceThreadRowKeyPrefix(workspaceKey: String): String =
+    "ws-row:${workspaceKey.length}:$workspaceKey:"
+
 private fun workspaceThreadRowKey(workspaceKey: String, threadId: String): String =
-    "ws-row:$workspaceKey:$threadId"
+    workspaceThreadRowKeyPrefix(workspaceKey) + threadId
 
 private fun matchesWorkspaceFilter(
     thread: ConversationSummary,
@@ -133,28 +135,35 @@ fun WorkspaceConversationBrowser(
     val moveDownLabel = stringResource(UiR.string.conv_browser_action_move_down)
     val listState = rememberLazyListState()
 
-    val activeGroup = workspaceMenu.groups.firstOrNull { it.isActive }
+    val groups = remember(workspaceMenu.groups) {
+        workspaceMenu.groups.groupBy { it.workspaceKey }.values.map { copies ->
+            copies.firstOrNull { it.isActive } ?: copies.first()
+        }
+    }
+    val activeGroup = groups.firstOrNull { it.isActive }
     val activeWorkspaceKey = activeGroup?.workspaceKey
     val activeOrdered = remember(activeGroup?.threads, organization) {
         orderConversationRows((activeGroup?.threads as? Loadable.Ready)?.value.orEmpty(), organization)
+            .distinctBy { it.id }
     }
-    val activeFiltered = remember(activeOrdered, query, filter, defaultTitle) {
-        activeOrdered.filter { thread -> matchesWorkspaceFilter(thread, filter, query, defaultTitle) }
-    }
-    val visibleRowsByWorkspace = remember(workspaceMenu.groups, activeFiltered, query, filter, defaultTitle) {
-        workspaceMenu.groups.associate { group ->
+    val orderedRowsByWorkspace = remember(groups, activeOrdered) {
+        groups.associate { group ->
             val rows = if (group.isActive) {
-                activeFiltered
+                activeOrdered
             } else {
                 (group.threads as? Loadable.Ready)?.value.orEmpty()
-                    .asSequence()
-                    .filter { thread -> matchesWorkspaceFilter(thread, filter, query, defaultTitle) }
                     .sortedWith(compareByDescending<ConversationSummary> { it.updatedAt }.thenBy { it.id.value })
-                    .toList()
+                    .distinctBy { it.id }
             }
             group.workspaceKey to rows
         }
     }
+    val visibleRowsByWorkspace = remember(orderedRowsByWorkspace, query, filter, defaultTitle) {
+        orderedRowsByWorkspace.mapValues { (_, rows) ->
+            rows.filter { thread -> matchesWorkspaceFilter(thread, filter, query, defaultTitle) }
+        }
+    }
+    val activeFiltered = activeWorkspaceKey?.let(visibleRowsByWorkspace::get).orEmpty()
     val activeRowsById = remember(activeOrdered) { activeOrdered.associateBy { it.id.value } }
 
     var draggedId by remember { mutableStateOf<String?>(null) }
@@ -181,7 +190,7 @@ fun WorkspaceConversationBrowser(
         val id = draggedId ?: return
         val ids = previewIds ?: return
         val center = dragStartOffset + dragDistance + dragHeight / 2f
-        val prefix = "ws-row:$wsKey:"
+        val prefix = workspaceThreadRowKeyPrefix(wsKey)
         val target = listState.layoutInfo.visibleItemsInfo.firstOrNull { item ->
             val rawKey = item.key as? String ?: return@firstOrNull false
             if (!rawKey.startsWith(prefix)) return@firstOrNull false
@@ -228,23 +237,15 @@ fun WorkspaceConversationBrowser(
     }
 
     val reduceMotion = LocalMotionPolicy.current.isReduced
-    val groupTransitions = workspaceMenu.groups.associate { group ->
-        key(group.workspaceKey) {
-            group.workspaceKey to updateTransition(
-                targetState = group.workspaceKey !in collapsedKeys,
-                label = "workspace-disclosure:${group.workspaceKey}",
+    val fadeSpec = remember(reduceMotion) { MotionSpecs.disclosureFade<Float>(reduced = reduceMotion) }
+    val placementSpec = remember(reduceMotion) {
+        if (reduceMotion) null else {
+            MotionSpecs.disclosureSize(
+                reduced = false,
+                visibilityThreshold = IntOffset.VisibilityThreshold,
             )
         }
     }
-    // 任意工作区处于折叠/展开过渡中（含快速反转回弹）时，下方项由 ExpandableRegion 的高度弹簧自然连续推移，
-    // 暂停列表项 placement 弹簧避免双重弹簧滞后造成组间裂隙或展开重叠。
-    val isAnyGroupTransitioning = groupTransitions.values.any {
-        it.currentState != it.targetState || it.isRunning
-    }
-    val placementSpec = MotionSpecs.disclosureSize(
-        reduced = reduceMotion,
-        visibilityThreshold = IntOffset.VisibilityThreshold,
-    )
 
     LazyColumn(
         modifier = modifier.fillMaxSize().testTag("workspace-conversation-browser"),
@@ -383,13 +384,13 @@ fun WorkspaceConversationBrowser(
             }
         }
 
-        if (workspaceMenu.catalogLoading && workspaceMenu.groups.isEmpty()) {
+        if (workspaceMenu.catalogLoading && groups.isEmpty()) {
             item(key = "ws-catalog-loading") {
                 Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(modifier = Modifier.size(Dimensions.Icon))
                 }
             }
-        } else if (workspaceMenu.catalogError && workspaceMenu.groups.isEmpty()) {
+        } else if (workspaceMenu.catalogError && groups.isEmpty()) {
             item(key = "ws-catalog-failed") {
                 Column(Modifier.padding(vertical = 8.dp)) {
                     Text(stringResource(UiR.string.conv_workspace_catalog_failed), color = MaterialTheme.colorScheme.error)
@@ -398,7 +399,7 @@ fun WorkspaceConversationBrowser(
                     }
                 }
             }
-        } else if (workspaceMenu.groups.isEmpty()) {
+        } else if (groups.isEmpty()) {
             item(key = "ws-catalog-empty") {
                 Text(
                     text = stringResource(UiR.string.conv_workspace_catalog_empty),
@@ -409,18 +410,13 @@ fun WorkspaceConversationBrowser(
             }
         }
 
-        workspaceMenu.groups.forEach { group ->
-            val collapsed = group.workspaceKey in collapsedKeys
-            val groupTransition = groupTransitions.getValue(group.workspaceKey)
-            val keepChildrenMounted = groupTransition.currentState || groupTransition.targetState
-            val visibleRows = visibleRowsByWorkspace[group.workspaceKey].orEmpty()
-            val displayedRows = if (group.isActive) {
-                previewIds?.mapNotNull { id -> activeRowsById[id] } ?: visibleRows
-            } else {
-                visibleRows
-            }
+        groups.forEach { group ->
+            val workspaceKey = group.workspaceKey
+            fun isExpanded() = workspaceKey !in collapsedKeys
 
-            item(key = "ws-header:${group.workspaceKey}") {
+            val collapsed = !isExpanded()
+            val visibleRows = visibleRowsByWorkspace[workspaceKey].orEmpty()
+            item(key = "ws-header:$workspaceKey") {
                 WorkspaceGroupHeader(
                     group = group,
                     visibleCount = visibleRows.size,
@@ -428,198 +424,186 @@ fun WorkspaceConversationBrowser(
                     online = online,
                     reduceMotion = reduceMotion,
                     onToggleCollapse = {
-                        if (group.isActive && !collapsed && draggedId != null) cancelDrag()
-                        collapsedKeys = if (collapsed) collapsedKeys - group.workspaceKey else collapsedKeys + group.workspaceKey
+                        if (isExpanded()) {
+                            if (group.isActive && draggedId != null) cancelDrag()
+                            collapsedKeys = collapsedKeys + workspaceKey
+                        } else {
+                            collapsedKeys = collapsedKeys - workspaceKey
+                        }
                     },
-                    onCreateInWorkspace = { workspaceMenu.onCreateWorkspaceThread(group.workspaceKey) },
+                    onCreateInWorkspace = { workspaceMenu.onCreateWorkspaceThread(workspaceKey) },
+                    modifier = Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null, placementSpec = placementSpec),
                 )
             }
 
-            if (keepChildrenMounted) {
-                when (group.threads) {
-                    Loadable.Idle, Loadable.Loading -> item(key = "ws-loading:${group.workspaceKey}") {
-                        ExpandableRegion(
-                            transition = groupTransition,
-                            reduced = reduceMotion,
-                        ) {
-                            Box(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = Dimensions.SpaceTiny)
-                                    .padding(12.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(Dimensions.SmallIcon),
-                                    strokeWidth = Dimensions.StrokeStitch,
-                                )
+            // 子行以正常高度加入列表，只做淡入淡出与位置过渡，避免用零高条目填满视口。
+            if (collapsed) return@forEach
+            val displayedRows = if (group.isActive) {
+                previewIds?.mapNotNull { id -> activeRowsById[id] } ?: visibleRows
+            } else {
+                visibleRows
+            }
+            when (group.threads) {
+                Loadable.Idle, Loadable.Loading -> item(key = "ws-loading:$workspaceKey") {
+                    Box(
+                        Modifier
+                            .animateItem(fadeInSpec = fadeSpec, fadeOutSpec = fadeSpec, placementSpec = placementSpec)
+                            .fillMaxWidth()
+                            .padding(top = Dimensions.SpaceTiny)
+                            .padding(12.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(Dimensions.SmallIcon),
+                            strokeWidth = Dimensions.StrokeStitch,
+                        )
+                    }
+                }
+                is Loadable.Failed -> item(key = "ws-failed:$workspaceKey") {
+                    Row(
+                        modifier = Modifier
+                            .animateItem(fadeInSpec = fadeSpec, fadeOutSpec = fadeSpec, placementSpec = placementSpec)
+                            .fillMaxWidth()
+                            .padding(top = Dimensions.SpaceTiny)
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = stringResource(UiR.string.conv_browser_load_failed),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = {
+                            if (isExpanded()) {
+                                if (group.isActive) onRefresh() else workspaceMenu.onRefreshCatalog()
                             }
+                        }) {
+                            Text(stringResource(UiR.string.common_action_retry))
                         }
                     }
-                    is Loadable.Failed -> item(key = "ws-failed:${group.workspaceKey}") {
-                        ExpandableRegion(
-                            transition = groupTransition,
-                            reduced = reduceMotion,
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = Dimensions.SpaceTiny)
-                                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = stringResource(UiR.string.conv_browser_load_failed),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                TextButton(
-                                    onClick = {
-                                        if (!collapsed) {
-                                            if (group.isActive) onRefresh() else workspaceMenu.onRefreshCatalog()
+                }
+                else -> if (displayedRows.isEmpty()) {
+                    item(key = "ws-empty:$workspaceKey") {
+                        val emptyText = when {
+                            query.isNotBlank() -> stringResource(UiR.string.conv_browser_empty_search)
+                            filter == WORKSPACE_FILTER_ARCHIVED -> stringResource(UiR.string.conv_browser_empty_archived)
+                            else -> stringResource(UiR.string.conv_workspace_no_sessions)
+                        }
+                        Text(
+                            text = emptyText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .animateItem(fadeInSpec = fadeSpec, fadeOutSpec = fadeSpec, placementSpec = placementSpec)
+                                .padding(start = 28.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                        )
+                    }
+                } else {
+                    items(
+                        items = displayedRows,
+                        key = { thread -> workspaceThreadRowKey(workspaceKey, thread.id.value) },
+                    ) { thread ->
+                        val id = thread.id.value
+                        val itemKey = workspaceThreadRowKey(workspaceKey, id)
+                        val isActiveThread = group.isActive && id == activeThreadId
+                        val busy = group.isActive && id in busyThreadIds
+                        val isDragged = group.isActive && id == draggedId
+                        val itemModifier = Modifier.animateItem(
+                            fadeInSpec = fadeSpec,
+                            fadeOutSpec = fadeSpec,
+                            placementSpec = if (isDragged) null else placementSpec,
+                        )
+                        val rowModifier = Modifier
+                            .padding(top = Dimensions.SpaceTiny)
+                            .testTag("workspace-thread:$workspaceKey:$id")
+                            .let { base ->
+                                if (!group.isActive) base
+                                else base
+                                    .semantics {
+                                        if (canManage) {
+                                            customActions = listOf(-1 to moveUpLabel, 1 to moveDownLabel).map { (delta, label) ->
+                                                CustomAccessibilityAction(label) {
+                                                    if (!isExpanded()) return@CustomAccessibilityAction false
+                                                    val ids = currentFiltered.map { it.id.value }
+                                                    val from = ids.indexOf(id)
+                                                    val to = from + delta
+                                                    if (from >= 0 && to in ids.indices) {
+                                                        val moved = ids.toMutableList().apply { add(to, removeAt(from)) }
+                                                        currentReorder(reorderVisibleConversationIds(currentOrdered.map { it.id.value }, moved))
+                                                        true
+                                                    } else false
+                                                }
+                                            }
                                         }
-                                    },
-                                    enabled = !collapsed,
-                                ) {
-                                    Text(stringResource(UiR.string.common_action_retry))
-                                }
-                            }
-                        }
-                    }
-                    else -> if (displayedRows.isEmpty()) {
-                        item(key = "ws-empty:${group.workspaceKey}") {
-                            ExpandableRegion(
-                                transition = groupTransition,
-                                reduced = reduceMotion,
-                            ) {
-                                val emptyText = when {
-                                    query.isNotBlank() -> stringResource(UiR.string.conv_browser_empty_search)
-                                    filter == WORKSPACE_FILTER_ARCHIVED -> stringResource(UiR.string.conv_browser_empty_archived)
-                                    else -> stringResource(UiR.string.conv_workspace_no_sessions)
-                                }
-                                Text(
-                                    text = emptyText,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(start = 28.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
-                                )
-                            }
-                        }
-                    } else {
-                        items(
-                            items = displayedRows,
-                            key = { thread -> workspaceThreadRowKey(group.workspaceKey, thread.id.value) },
-                        ) { thread ->
-                            val id = thread.id.value
-                            val isActiveThread = group.isActive && id == activeThreadId
-                            val busy = group.isActive && id in busyThreadIds
-                            val isDragged = group.isActive && id == draggedId
-                            val dragOffset = if (isDragged) dragDistance else 0f
-                            val itemContainerModifier = if (!group.isActive) {
-                                Modifier
-                            } else {
-                                Modifier
-                                    .animateItem(
-                                        fadeInSpec = null,
-                                        fadeOutSpec = null,
-                                        placementSpec = if (isDragged || isAnyGroupTransitioning) null else placementSpec,
-                                    )
-                                    .zIndex(if (isDragged) 1f else 0f)
-                                    .offset { IntOffset(0, dragOffset.roundToInt()) }
-                            }
-                            val currentCollapsed by rememberUpdatedState(collapsed)
-                            val rowModifier = Modifier
-                                .padding(top = Dimensions.SpaceTiny)
-                                .testTag("workspace-thread:${group.workspaceKey}:$id")
-                                .let { base ->
-                                    if (!group.isActive) base
-                                    else base
-                                        .semantics {
-                                            if (canManage && !collapsed) {
-                                                customActions = listOf(-1 to moveUpLabel, 1 to moveDownLabel).map { (delta, label) ->
-                                                    CustomAccessibilityAction(label) {
-                                                        val ids = currentFiltered.map { it.id.value }
-                                                        val from = ids.indexOf(id)
-                                                        val to = from + delta
-                                                        if (from >= 0 && to in ids.indices) {
-                                                            val moved = ids.toMutableList().apply { add(to, removeAt(from)) }
+                                    }
+                                    .pointerInput(itemKey, canManage) {
+                                        if (canManage) {
+                                            try {
+                                                detectDragGesturesAfterLongPress(
+                                                    onDragStart = {
+                                                        if (!isExpanded()) return@detectDragGesturesAfterLongPress
+                                                        val item = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == itemKey }
+                                                        if (item != null && currentCanManage) {
+                                                            originalIds = currentFiltered.map { it.id.value }
+                                                            previewIds = originalIds
+                                                            draggedId = id
+                                                            dragStartOffset = item.offset.toFloat()
+                                                            dragHeight = item.size
+                                                            dragDistance = 0f
+                                                        }
+                                                    },
+                                                    onDragCancel = { cancelDrag() },
+                                                    onDragEnd = {
+                                                        val moved = previewIds
+                                                        if (isExpanded() && moved != null && moved != originalIds && currentCanManage) {
                                                             currentReorder(reorderVisibleConversationIds(currentOrdered.map { it.id.value }, moved))
-                                                            true
-                                                        } else false
-                                                    }
-                                                }
+                                                        }
+                                                        cancelDrag()
+                                                    },
+                                                    onDrag = { change, amount ->
+                                                        if (draggedId == id && isExpanded()) {
+                                                            change.consume()
+                                                            dragDistance += amount.y
+                                                            reorderUnderPointer()
+                                                        }
+                                                    },
+                                                )
+                                            } finally {
+                                                if (draggedId == id) cancelDrag()
                                             }
                                         }
-                                        .pointerInput(id, canManage, collapsed, group.workspaceKey) {
-                                            if (canManage && !collapsed) {
-                                                val itemKey = workspaceThreadRowKey(group.workspaceKey, id)
-                                                try {
-                                                    detectDragGesturesAfterLongPress(
-                                                        onDragStart = {
-                                                            if (currentCollapsed) return@detectDragGesturesAfterLongPress
-                                                            val item = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == itemKey }
-                                                            if (item != null && currentCanManage) {
-                                                                originalIds = currentFiltered.map { it.id.value }
-                                                                previewIds = originalIds
-                                                                draggedId = id
-                                                                dragStartOffset = item.offset.toFloat()
-                                                                dragHeight = item.size
-                                                                dragDistance = 0f
-                                                            }
-                                                        },
-                                                        onDragCancel = { cancelDrag() },
-                                                        onDragEnd = {
-                                                            val moved = previewIds
-                                                            if (!currentCollapsed && moved != null && moved != originalIds && currentCanManage) {
-                                                                currentReorder(reorderVisibleConversationIds(currentOrdered.map { it.id.value }, moved))
-                                                            }
-                                                            cancelDrag()
-                                                        },
-                                                        onDrag = { change, amount ->
-                                                            if (draggedId == id && !currentCollapsed) {
-                                                                change.consume()
-                                                                dragDistance += amount.y
-                                                                reorderUnderPointer()
-                                                            }
-                                                        },
-                                                    )
-                                                } finally {
-                                                    if (draggedId == id) cancelDrag()
-                                                }
-                                            }
-                                        }
-                                }
-                            ExpandableRegion(
-                                transition = groupTransition,
-                                reduced = reduceMotion,
-                                modifier = itemContainerModifier,
-                            ) {
-                                WorkspaceThreadRow(
-                                    thread = thread,
-                                    selected = isActiveThread,
-                                    busy = busy,
-                                    enabled = !collapsed,
-                                    showManageMenu = group.isActive,
-                                    canReorder = group.isActive && canManage,
-                                    canRename = group.isActive && canManage && renameSupported,
-                                    canArchive = group.isActive && canManage && archiveSupported && (!thread.archived || unarchiveSupported),
-                                    canDelete = group.isActive && canManage && deleteSupported,
-                                    deleteSupported = deleteSupported,
-                                    relativeTime = relativeThreadTime(thread.updatedAt, now),
-                                    onOpen = {
-                                        if (!collapsed) {
-                                            if (group.isActive) onOpenThread(id)
-                                            else workspaceMenu.onOpenWorkspaceThread(group.workspaceKey, id)
-                                        }
-                                    },
-                                    onRename = { if (!collapsed) renameTarget = thread },
-                                    onArchive = { if (!collapsed) actions.archive(id, !thread.archived) },
-                                    onDelete = { if (!collapsed) deleteTarget = thread },
-                                    modifier = rowModifier,
-                                )
+                                    }
                             }
+                        val dragModifier = if (group.isActive) {
+                            Modifier
+                                .zIndex(if (isDragged) 1f else 0f)
+                                .offset { IntOffset(0, if (isDragged) dragDistance.roundToInt() else 0) }
+                        } else {
+                            Modifier
                         }
+                        WorkspaceThreadRow(
+                            thread = thread,
+                            selected = isActiveThread,
+                            busy = busy,
+                            showManageMenu = group.isActive,
+                            canReorder = group.isActive && canManage,
+                            canRename = group.isActive && canManage && renameSupported,
+                            canArchive = group.isActive && canManage && archiveSupported && (!thread.archived || unarchiveSupported),
+                            canDelete = group.isActive && canManage && deleteSupported,
+                            deleteSupported = deleteSupported,
+                            relativeTime = relativeThreadTime(thread.updatedAt, now),
+                            onOpen = {
+                                if (isExpanded()) {
+                                    if (group.isActive) onOpenThread(id)
+                                    else workspaceMenu.onOpenWorkspaceThread(workspaceKey, id)
+                                }
+                            },
+                            onRename = { if (isExpanded()) renameTarget = thread },
+                            onArchive = { if (isExpanded()) actions.archive(id, !thread.archived) },
+                            onDelete = { if (isExpanded()) deleteTarget = thread },
+                            modifier = itemModifier.then(dragModifier).then(rowModifier),
+                        )
                     }
                 }
             }
@@ -792,7 +776,6 @@ private fun WorkspaceThreadRow(
     thread: ConversationSummary,
     selected: Boolean,
     busy: Boolean,
-    enabled: Boolean,
     showManageMenu: Boolean,
     canReorder: Boolean,
     canRename: Boolean,
@@ -807,9 +790,6 @@ private fun WorkspaceThreadRow(
     modifier: Modifier = Modifier,
 ) {
     var menu by remember { mutableStateOf(false) }
-    LaunchedEffect(enabled) {
-        if (!enabled) menu = false
-    }
     val indicatorColor = MaterialTheme.colorScheme.primary
     val title = resolveDisplayConversationTitle(thread.title)
     val details = listOfNotNull(
@@ -852,7 +832,7 @@ private fun WorkspaceThreadRow(
         trailingContent = if (showManageMenu) {
             {
                 Box {
-                    IconButton(onClick = { menu = true }, enabled = enabled) {
+                    IconButton(onClick = { menu = true }) {
                         Icon(
                             imageVector = Icons.Default.MoreVert,
                             contentDescription = stringResource(UiR.string.conv_browser_item_manage_cd, title),
@@ -927,7 +907,6 @@ private fun WorkspaceThreadRow(
                 }
             }
             .bouncyClickable(
-                enabled = enabled,
                 onClickLabel = stringResource(UiR.string.conv_browser_action_open_thread),
                 onClick = onOpen,
             ),

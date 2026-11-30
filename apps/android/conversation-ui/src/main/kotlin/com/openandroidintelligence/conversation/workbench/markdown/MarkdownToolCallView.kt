@@ -57,7 +57,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.openandroidintelligence.conversation.components.HorizontalDisclosureReveal
 import com.openandroidintelligence.conversation.components.M3ExpandableExpressiveCard
 import com.openandroidintelligence.conversation.components.rememberExpandChevronRotation
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
@@ -76,9 +75,8 @@ import kotlinx.coroutines.launch
  *
  * 摘要栏始终可见：状态图标 + 等宽 `[toolName]` + 状态文字 + 可选耗时 + chevron。
  * - 默认收起（含运行中态），点击后展开命令/参数与输出/错误输出，并记住用户展开选择；
- * - 实时新出现的工具卡片通过 [HorizontalDisclosureReveal] 播放一次从左到右的入场显现
- *   （复用统一折叠动效曲线；减少动态时降级为 150ms 无位移淡化），历史加载、滚动回收与
- *   回合折叠大卡片内部展开均不重播；
+ * - 新出现的实时工具卡片播放一次垂直展开和淡入，减少动态时只淡入；
+ *   历史加载、滚动回收及随父卡展开的工具卡首帧完整挂载；
  * - 当回合结束确实未收到工具结果（[NativeExecutionStatus.UNKNOWN]）时，显式标注「未返回结果」。
  *
  * @param isStreaming 所属消息是否仍在流式输出，用于区分「执行中」与「执行已中断」。
@@ -118,12 +116,10 @@ fun MarkdownToolCallView(
     var expanded by rememberSaveable(revealKey) { mutableStateOf(false) }
 
     val revealTracker = LocalToolCardRevealTracker.current
-    val shouldAnimateEntrance = animateEntrance ?: remember(revealTracker, revealKey) {
-        if (revealTracker != null && !revealKey.isNullOrBlank()) {
-            revealTracker.consumeEntranceAnimation(revealKey)
-        } else {
-            false
-        }
+    val shouldAnimateEntrance = remember(revealTracker, revealKey, animateEntrance) {
+        // 随父卡展开时也消费资格，避免父卡展开完成后补播子卡入场。
+        val pending = revealKey?.let { revealTracker?.consumeEntranceAnimation(it) } == true
+        animateEntrance ?: pending
     }
 
     if (observeTiming) ObserveExecutionTiming(timingKey, running)
@@ -199,11 +195,10 @@ fun MarkdownToolCallView(
         label = "tool-call-chevron",
     )
 
-    HorizontalDisclosureReveal(
+    ExecutionCardEntrance(
+        cardKey = revealKey,
         animateEntrance = shouldAnimateEntrance,
         modifier = modifier.fillMaxWidth(),
-        cornerRadius = AppRadius.Compact,
-        reduced = reduceMotion,
     ) {
         M3ExpandableExpressiveCard(
             expanded = expanded,

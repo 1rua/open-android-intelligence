@@ -109,9 +109,14 @@ sealed interface ExecutionStep {
         val blockIndex: Int,
         val entryIsStreaming: Boolean,
         val nativeStepId: String? = null,
-        val isSnapshot: Boolean = false,
+        val presentationOrigin: StreamPresentationOrigin? = null,
     ) : ExecutionStep {
         override val stepKey: String get() = nativeStepId?.let { "$entryKey:$it" } ?: "$entryKey#$blockIndex"
+        val isSnapshot: Boolean get() = presentationOrigin == StreamPresentationOrigin.SNAPSHOT
+
+        internal fun toolCallKey(segmentKey: String): String =
+            toolCallPresentationKey(segmentKey, entryKey, blockIndex, nativeStepId)
+
         /** 原生调用已知身份但没有名称时，只参与计数。 */
         val hasVisibleCard: Boolean get() = nativeStepId == null || block.toolName.isNotBlank()
     }
@@ -145,6 +150,9 @@ internal sealed interface OrderedTimelineBlock {
         val fromSnapshotText: Boolean = false,
     ) : OrderedTimelineBlock {
         val hasVisibleCard: Boolean get() = nativeStepId == null || block.toolName.isNotBlank()
+
+        fun toolCallKey(entryKey: String, blockIndex: Int): String =
+            toolCallPresentationKey(entryKey, entryKey, blockIndex, nativeStepId)
     }
 
     data class Other(
@@ -789,7 +797,7 @@ class TimelineDisplayModel(
                         blockIndex = nativeToolOrdinal++,
                         entryIsStreaming = streamActive && status == NativeExecutionStatus.RUNNING,
                         nativeStepId = step.stepId,
-                        isSnapshot = origin == StreamPresentationOrigin.SNAPSHOT,
+                        presentationOrigin = origin,
                     )
                     addExecutionStep(tool, origin)
                 }
@@ -818,13 +826,13 @@ class TimelineDisplayModel(
                             thoughtKey = "${entry.key}:thought:${thoughtOrdinal++}",
                             stepId = ordered.stepId,
                         )
-                        addExecutionStep(thought, entry.presentation?.origin)
+                        addExecutionStep(thought, entry.executionOrigin(ordered))
                     }
 
                     is OrderedTimelineBlock.ToolCall -> {
                         val isNative = ordered.nativeStepId != null
                         val toolRunning = ordered.block.isRunning
-                        val origin = if (ordered.fromSnapshotText) StreamPresentationOrigin.SNAPSHOT else entry.toolOrigin(ordered.nativeStepId)
+                        val origin = entry.executionOrigin(ordered)
                         val tool = ExecutionStep.ToolCall(
                             block = ordered.block,
                             entryKey = if (isNative) (taskKey ?: entry.key) else entry.key,
@@ -835,7 +843,7 @@ class TimelineDisplayModel(
                                 entry.isStreaming && streamActive
                             },
                             nativeStepId = ordered.nativeStepId,
-                            isSnapshot = origin == StreamPresentationOrigin.SNAPSHOT,
+                            presentationOrigin = origin,
                         )
                         addExecutionStep(tool, origin)
                     }
@@ -1009,9 +1017,36 @@ class TimelineDisplayModel(
 private fun normalizeNativeStepId(stepId: String): String =
     ToolCallPairing.normalizeCallId(stepId) ?: stepId
 
+/** 原生调用用稳定执行段限定作用域，旧格式沿用消息与块位置。 */
+private fun toolCallPresentationKey(
+    segmentKey: String,
+    entryKey: String,
+    blockIndex: Int,
+    nativeStepId: String?,
+): String = ToolCallPairing.normalizeCallId(nativeStepId)?.let { "tool:call:${segmentKey.length}:$segmentKey:$it" }
+    ?: "tool:block:${entryKey.length}:$entryKey:$blockIndex"
+
 private fun TimelineEntry.toolOrigin(nativeStepId: String?): StreamPresentationOrigin? {
-    val toolOrigin = nativeStepId?.let { presentation?.toolOrigins?.get(normalizeNativeStepId(it)) }
-    return toolOrigin ?: presentation?.origin
+    val metadata = presentation ?: return null
+    if (nativeStepId == null) return metadata.origin
+    // 正文是实时的，也不能据此推断同一行的原生工具来自实时流。
+    return ToolCallPairing.normalizeCallId(nativeStepId)?.let(metadata.toolOrigins::get)
+        ?: metadata.origin.takeIf { it == StreamPresentationOrigin.SNAPSHOT }
+}
+
+internal fun TimelineEntry.executionOrigin(block: OrderedTimelineBlock): StreamPresentationOrigin? = when (block) {
+    is OrderedTimelineBlock.Thought -> presentation?.origin
+    is OrderedTimelineBlock.ToolCall -> if (block.fromSnapshotText) StreamPresentationOrigin.SNAPSHOT else toolOrigin(block.nativeStepId)
+    is OrderedTimelineBlock.Other -> null
+}
+
+internal fun TimelineEntry.hasPotentialExecutionBlocks(): Boolean =
+    hasExecutionSteps || hasReasoningSteps || mayContainExecutionMarkup(text)
+
+internal fun TimelineEntry.orderedAssistantBlocks(): List<OrderedTimelineBlock> = runCatching {
+    buildOrderedEntryBlocks(entry = this, nativeSteps = allNativeSteps())
+}.getOrElse {
+    if (text.isBlank()) emptyList() else listOf(OrderedTimelineBlock.Other(TimelineBlock.Paragraph(text)))
 }
 
 /** 保留等待补名的空名称，避免领域快照合并为两份空名称补出通用标签。 */
@@ -1232,9 +1267,8 @@ private fun GenerationState?.isActiveExecution(): Boolean =
         this == GenerationState.CANCEL_REQUESTED
 
 /** 只有助手消息或明确的执行事实能进入执行段，审批与系统导航行始终独立。 */
-private fun isExecutionEligible(entry: TimelineEntry): Boolean =
-    !entry.failureDiagnostic &&
-    !entry.isUser && (entry.sender == "assistant" || entry.executionFact) &&
+internal fun isExecutionEligible(entry: TimelineEntry): Boolean =
+    !entry.failureDiagnostic && !entry.isUser && (entry.sender == "assistant" || entry.executionFact) &&
         entry.approval == null && entry.systemThreadId == null
 
 /**

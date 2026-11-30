@@ -112,6 +112,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     private var surfaceVisible = true
     private var prepared = false
     private var preparedKey: String? = null
+    private var preparedEntries = initial
     internal var frame by mutableStateOf<StreamingPresentationFrame?>(null)
         private set
     internal var hasPending by mutableStateOf(false)
@@ -127,6 +128,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     internal fun prepare(entries: List<TimelineEntry>, pageVisible: Boolean) {
         surfaceVisible = pageVisible
         prepared = true
+        preparedEntries = entries
         preparedKey = entries.lastOrNull(::canStart)?.key
     }
 
@@ -154,6 +156,9 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
         val slot = thoughtSlots[thoughtKey]
         if (slot != null) return slot.frame
         if (!live || thoughtKey in initialThoughtBaselines) return null
+        // 组合会先于帧驱动运行。快照中的在途思考直接显示已收到的内容。
+        val ownerKey = thoughtKey.substringBeforeLast(":thought:")
+        if (preparedEntries.lastOrNull { it.key == ownerKey }?.presentation?.origin == StreamPresentationOrigin.SNAPSHOT) return null
         return StreamingPresentationFrame("", active = true, batchId = 0L, start = 0, end = 0)
     }
 

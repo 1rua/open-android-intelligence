@@ -117,6 +117,25 @@ class ThoughtStreamingPresentationTest {
     }
 
     @Test
+    fun `快照中的在途思考在帧驱动提交前直接显示已收内容`() {
+        val registry = StreamingPresentationRegistry(emptyList())
+        val snapshot = TimelineEntry(
+            key = "history-turn",
+            sender = "assistant",
+            text = "",
+            isUser = false,
+            timestamp = 1L,
+            pendingAcceptance = false,
+            batchGroupId = null,
+            isStreaming = true,
+            reasoning = listOf(MessageReasoning("history-thought", "快照中已收到的思考", 0, false)),
+            presentation = StreamPresentationMetadata(StreamPresentationOrigin.SNAPSHOT, 1L),
+        )
+        registry.prepare(listOf(snapshot), pageVisible = true)
+        assertNull(registry.thoughtFrameFor("history-turn:thought:0"))
+    }
+
+    @Test
     fun t_Unit_03_registryThoughtChannelAdvancesWithoutPollutingReplyFrameOrBaseline() {
         val registry = StreamingPresentationRegistry(emptyList())
         val thinkingOnly = TimelineEntry(

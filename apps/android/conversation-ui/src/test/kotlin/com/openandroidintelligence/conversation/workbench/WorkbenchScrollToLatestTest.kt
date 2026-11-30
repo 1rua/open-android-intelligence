@@ -14,6 +14,7 @@ import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.state.WorkbenchController
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -38,6 +39,21 @@ class WorkbenchScrollToLatestTest {
     private val events = MutableSharedFlow<VerifiedConversationEvent>(extraBufferCapacity = 4)
 
     @After fun close() { scope.cancel() }
+
+    @Test fun `冷会话收齐分页后在首屏直接定位最新回复`() {
+        val releaseLastPage = CompletableDeferred<Unit>()
+        openConversation(releaseLastPage)
+        compose.onNodeWithTag("message-bubble:latest").assertDoesNotExist()
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.runOnIdle { releaseLastPage.complete(Unit) }
+            compose.mainClock.advanceTimeBy(32)
+            compose.onNodeWithText("最新回复开头").assertIsDisplayed()
+            compose.onNodeWithTag("message-bubble:history-1").assertDoesNotExist()
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+    }
 
     @Test fun scrollingWithinALongLatestReplyKeepsTheButtonHidden() {
         openConversation()
@@ -128,7 +144,7 @@ class WorkbenchScrollToLatestTest {
         timeline().performTouchInput { swipeUp(durationMillis = 500) }
     }
 
-    private fun openConversation(): WorkbenchController {
+    private fun openConversation(releaseLastPage: CompletableDeferred<Unit>? = null): WorkbenchController {
         val history = (1..HistoryCount).map { index ->
             TimelineMessage(
                 id = "history-$index",
@@ -148,8 +164,12 @@ class WorkbenchScrollToLatestTest {
         val gateway = object : ConversationRepository {
             override suspend fun listConversations(scope: ConversationScope, page: PageRequest) =
                 ConversationPage(emptyList(), null)
-            override suspend fun timeline(conversationId: String, page: PageRequest) =
-                TimelinePage(history + latest, null)
+            override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage {
+                if (releaseLastPage == null) return TimelinePage(history + latest, null)
+                if (page.cursor == null) return TimelinePage(listOf(latest), "older")
+                releaseLastPage.await()
+                return TimelinePage(history, null)
+            }
             override suspend fun createConversation(scope: ConversationScope, clientConversationId: String) =
                 Conversation(ConversationId("thread"), "会话", 0)
             override suspend fun submitMessage(message: OutgoingMessage) =
@@ -176,7 +196,7 @@ class WorkbenchScrollToLatestTest {
             }
         }
         compose.runOnIdle { controller.openThread("thread") }
-        compose.onNodeWithText("最新回复开头").assertIsDisplayed()
+        if (releaseLastPage == null) compose.onNodeWithText("最新回复开头").assertIsDisplayed()
         return controller
     }
 

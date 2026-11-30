@@ -477,6 +477,8 @@ sealed interface VerifiedConversationEvent {
         val steps: List<NativeExecutionStep>,
         val clientMessageId: String? = null,
         val userMessageId: String? = null,
+        /** 仅供临时呈现区分实时执行与快照同步，不影响执行步骤事实。 */
+        val presentationOrigin: StreamPresentationOrigin = StreamPresentationOrigin.SNAPSHOT,
     ) : VerifiedConversationEvent
 
     data class TimelineTombstoned(

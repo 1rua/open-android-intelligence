@@ -59,6 +59,39 @@ class RemoteTimelineProjectionTest {
         assertEquals("第一轮\n第二轮", text(projection))
     }
 
+    @Test fun `ACP完成补帧的每次更新均为展示快照且下一轮增量仍实时`() {
+        val projection = RemoteTimelineProjection(local, backend = "claude")
+        projection.beginTurn("request:catch-up")
+        val recovered = projection.accept(acp("prompt_completed", extra = listOf(
+            "stopReason" to "end_turn",
+            "catchUp" to listOf(
+                acp("agent_thought_chunk", "补回思考"),
+                acp("tool_call", extra = listOf("toolCallId" to "read-1", "title" to "read_file", "status" to "in_progress")),
+                acp("tool_call_update", extra = listOf("toolCallId" to "read-1", "status" to "completed", "rawOutput" to "文件结果")),
+                acp("agent_message_chunk", "补回答案"),
+            ),
+        ))).filterIsInstance<VerifiedConversationEvent.TimelineUpsert>()
+
+        val final = recovered.last().message
+        assertEquals(listOf("STREAMING", "STREAMING", "STREAMING", "STREAMING", "CONFIRMED"), recovered.map { it.message.state })
+        assertEquals("request:catch-up", final.generationId)
+        assertTrue(recovered.all { it.message.id == final.id && it.message.generationId == final.generationId && it.message.orderSequence == final.orderSequence })
+        assertTrue(recovered.zipWithNext().all { (first, next) -> first.revision < next.revision })
+        assertEquals("补回思考", final.reasoning.single().text)
+        assertEquals(listOf(MessagePart.Text("补回答案")), final.parts)
+        assertEquals("read-1", final.executionSteps.single().stepId)
+        assertEquals(NativeExecutionStatus.COMPLETED, final.executionSteps.single().status)
+        assertEquals("文件结果", final.executionSteps.single().output)
+
+        projection.beginTurn("request:next")
+        val live = projection.accept(acp("agent_message_chunk", "下一轮答案"))
+            .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single()
+        assertEquals("request:next", live.message.generationId)
+        assertNotEquals(final.id, live.message.id)
+        assertEquals(StreamPresentationOrigin.LIVE, live.presentationOrigin)
+        assertEquals(List(recovered.size) { StreamPresentationOrigin.SNAPSHOT }, recovered.map { it.presentationOrigin })
+    }
+
     @Test fun `ACP同轮已有实时正文时终态追赶副本不能重复追加`() {
         val projection = RemoteTimelineProjection(local)
         projection.beginTurn("request:first")
