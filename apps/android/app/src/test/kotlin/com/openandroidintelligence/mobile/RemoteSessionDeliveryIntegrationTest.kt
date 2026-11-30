@@ -116,6 +116,41 @@ class RemoteSessionDeliveryIntegrationTest {
         runtime.releaseAssistantSession("archived-assistant")
     }
 
+    @Test fun `助手订阅断流只向所属会话回传提示和详情`() = runBlocking {
+        val main = ready()
+        val token = "assistant-stream-failure"
+        val assistant = requireNotNull(runtime.createAssistantSessionController(token))
+        val thread = "other-thread"
+        val threadId = RemoteLocalIds.encode(thread)
+        try {
+            assistant.openThread(threadId)
+            withTimeout(5_000) { connection.rpc.historyReads.receive() }
+            connection.rpc.frame("item/completed", obj("turnId" to "assistant-turn", "item" to obj(
+                "id" to "assistant-reply", "type" to "agentMessage", "text" to "助手订阅已就绪",
+            )), thread)
+            awaitReply(assistant, "助手订阅已就绪")
+            assertEquals(StreamHealth.LIVE, assistant.state.value.streamHealth)
+            assertEquals(local, main.state.value.activeThreadId)
+
+            connection.rpc.failStream(thread, "Host 提前关闭了订阅")
+            val failed = withTimeout(5_000) { assistant.state.first {
+                it.notice == "EVENTS_FAILED:EVENT_STREAM_FAILED" && it.streamFailureDetail?.conversationId == threadId
+            } }
+            assertEquals(StreamHealth.FAILED, failed.streamHealth)
+            assertEquals("Host 提前关闭了订阅", failed.streamFailureDetail?.failure?.message)
+
+            connection.rpc.frame("item/completed", obj("turnId" to "main-turn", "item" to obj(
+                "id" to "main-reply", "type" to "agentMessage", "text" to "工作台仍可接收回答",
+            )))
+            awaitReply(main, "工作台仍可接收回答")
+            assertEquals(StreamHealth.LIVE, main.state.value.streamHealth)
+            assertNull(main.state.value.streamFailureDetail)
+            assertFalse(main.state.value.notice?.startsWith("EVENTS_FAILED:") == true)
+        } finally {
+            runtime.releaseAssistantSession(token)
+        }
+    }
+
     @Test fun assistantFirstSendAndHandoffShareTheStreamingConversation() = runBlocking {
         val main = ready()
         val token = "assistant-first"
@@ -459,6 +494,12 @@ class RemoteSessionDeliveryIntegrationTest {
         val sentFrames = java.util.concurrent.CopyOnWriteArrayList<String>()
         private val transfers = mutableMapOf<String, MutableList<ByteArray>>()
         fun followCount(thread: String): Int = streamIds.values.count { it == thread }
+        suspend fun failStream(thread: String, message: String) {
+            val stream = streamIds.entries.single { it.value == thread }.key
+            events.emit(RemoteRpcEvent("codex.app.stream.closed", obj(
+                "streamId" to stream, "reason" to "failed", "failure" to obj("message" to message),
+            )))
+        }
         suspend fun frame(method: String, params: JsonValue.JObject, thread: String = native) {
             sentFrames += method
             val fields = params.fields + ("threadId" to JsonValue.JString(thread))

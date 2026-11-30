@@ -98,11 +98,11 @@ class RemoteConversationRepository(
     private val eventSubscribers = CopyOnWriteArrayList<Channel<DispatchedEvent>>()
     // 统一计数：包含会话发布临界区及已派发待订阅方处理完毕的在途事件，避免跨调度器短暂全零穿透。
     private val inFlightEventBarriers = MutableStateFlow(0)
-    private val health = MutableStateFlow(StreamHealth.IDLE)
-    override val streamHealth: Flow<StreamHealth> = health
+    private val sharedStreamHealth = MutableStateFlow(StreamHealth.IDLE)
     private val streamFailures = ConcurrentHashMap<String, ConversationStreamFailure>()
     private val activeStreamFailure = MutableStateFlow<ConversationStreamFailure?>(null)
     override val streamFailureDetail: Flow<ConversationStreamFailure?> = activeStreamFailure
+    override val streamHealth: Flow<StreamHealth> = streamHealthFor(activeStreamFailure)
     private val generation = RemoteGenerationState()
     private val surfaces = CopyOnWriteArrayList<Surface>()
     override val generationSnapshot: StateFlow<GenerationSnapshot> = generation.snapshot
@@ -155,6 +155,12 @@ class RemoteConversationRepository(
             allocateRevision = allocateProjectionRevision,
         )
     }
+    /** 断流失败按当前会话发布，业务提示走原有诊断流。 */
+    private fun streamHealthFor(failure: Flow<ConversationStreamFailure?>): Flow<StreamHealth> =
+        combine(sharedStreamHealth, failure) { shared, detail ->
+            if (detail != null && !detail.sessionNotice) StreamHealth.FAILED else shared
+        }.distinctUntilChanged()
+
     private fun snapshotFor(id: String?): GenerationSnapshot {
         val projection = id?.let(projections::get) ?: return GenerationSnapshot(null, GenerationState.IDLE, id)
         return synchronized(projection) {
@@ -193,6 +199,7 @@ class RemoteConversationRepository(
         private val generation = RemoteGenerationState()
         private val activeStreamFailure = MutableStateFlow<ConversationStreamFailure?>(null)
         override val streamFailureDetail: Flow<ConversationStreamFailure?> = activeStreamFailure.asStateFlow()
+        override val streamHealth: Flow<StreamHealth> = repository.streamHealthFor(activeStreamFailure)
         override val generationSnapshot = generation.snapshot
         override val generationId = generation.generationId
         override val generationState = generation.generationState
@@ -370,7 +377,7 @@ class RemoteConversationRepository(
         val opened = ready.computeIfAbsent(id) { CompletableDeferred() }
         follows.computeIfAbsent(id) {
             scope.launch {
-                health.value = StreamHealth.CONNECTING
+                sharedStreamHealth.value = StreamHealth.CONNECTING
                 try {
                     val sessionId = RemoteLocalIds.decode(id)
                     carrier.followWithApprovalSource(sessionId).collect { frame ->
@@ -378,7 +385,7 @@ class RemoteConversationRepository(
                         if (frame.value.text("type") == "remote-stream-ready") {
                             streamFailures.remove(id)
                             activeConversationChanged()
-                            health.value = StreamHealth.LIVE
+                            sharedStreamHealth.value = StreamHealth.LIVE
                             opened.complete(Unit)
                             return@collect
                         }
@@ -451,7 +458,6 @@ class RemoteConversationRepository(
                     } else cause.conversationFailure() ?: ConversationFailure(ConversationFailureOrigin.UNKNOWN)
                     streamFailures[id] = ConversationStreamFailure(id, detail)
                     activeConversationChanged()
-                    if (id == activeConversationId()) health.value = StreamHealth.FAILED
                     if (!opened.isCompleted) opened.completeExceptionally(ConversationFailureException(detail))
                 }
             }
@@ -814,7 +820,7 @@ class RemoteConversationRepository(
             commandCreations.clear()
             announcedCommands.value = emptyMap()
         }
-        health.value = StreamHealth.IDLE
+        sharedStreamHealth.value = StreamHealth.IDLE
         approvals.clear()
         pending.clear()
         acceptedUserMessages.clear()
