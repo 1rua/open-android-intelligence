@@ -12,6 +12,7 @@ import kotlin.test.assertFailsWith
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.test.runCurrent
@@ -181,6 +182,80 @@ class HarnessModelContractTest {
 
         carrier.prompt("会话一", "新消息", content)
         assertEquals(listOf("session/selectModel", "session/prompt"), channel.calls)
+    }
+
+    @Test fun `连续切换后提交的消息等待最后一次确认`() = runTest {
+        val firstStarted = CompletableDeferred<Unit>()
+        val confirmFirst = CompletableDeferred<Unit>()
+        val secondStarted = CompletableDeferred<Unit>()
+        val confirmSecond = CompletableDeferred<Unit>()
+        var hostSelection = default
+        val channel = Channel { endpoint, args -> when (endpoint) {
+            "session/selectModel" -> {
+                when (args.at("request")?.text("provider")) {
+                    second.providerId -> {
+                        firstStarted.complete(Unit)
+                        confirmFirst.await()
+                        hostSelection = next
+                    }
+                    first.providerId -> {
+                        secondStarted.complete(Unit)
+                        confirmSecond.await()
+                        hostSelection = default
+                    }
+                    else -> error("未注册的提供商")
+                }
+                obj("selected" to hostSelection)
+            }
+            "session/prompt" -> {
+                assertEquals(default, hostSelection)
+                obj("accepted" to true)
+            }
+            else -> error("固定上游不接受 $endpoint")
+        } }
+        val carrier = HarnessSessionCarrier(channel)
+        val firstWrite = async { carrier.selectModel("会话一", RemoteModelSelection(second)) }
+        firstStarted.await()
+        val secondWrite = async { carrier.selectModel("会话一", RemoteModelSelection(first)) }
+        runCurrent()
+        val prompt = async { carrier.prompt("会话一", "消息一", listOf(obj("type" to "text", "text" to "测试消息"))) }
+        confirmFirst.complete(Unit)
+        secondStarted.await()
+        runCurrent()
+        assertEquals(listOf("session/selectModel", "session/selectModel"), channel.calls)
+        confirmSecond.complete(Unit)
+        firstWrite.await()
+        secondWrite.await()
+        assertTrue(prompt.await().flag("accepted") == true)
+    }
+
+    @Test fun `取消排队切换仍等待前一切换且不发送这条消息`() = runTest {
+        val firstStarted = CompletableDeferred<Unit>()
+        val confirmFirst = CompletableDeferred<Unit>()
+        val channel = Channel { endpoint, args ->
+            assertEquals("session/selectModel", endpoint)
+            assertEquals(second.providerId, args.at("request")?.text("provider"))
+            firstStarted.complete(Unit)
+            confirmFirst.await()
+            obj("selected" to next)
+        }
+        val carrier = HarnessSessionCarrier(channel)
+        val firstWrite = async { carrier.selectModel("会话一", RemoteModelSelection(second)) }
+        firstStarted.await()
+        val cancelled = async { carrier.selectModel("会话一", RemoteModelSelection(first)) }
+        runCurrent()
+        cancelled.cancelAndJoin()
+        val prompt = async {
+            assertFailsWith<RemoteSessionException> {
+                carrier.prompt("会话一", "消息一", listOf(obj("type" to "text", "text" to "测试消息")))
+            }
+        }
+        runCurrent()
+        assertTrue(!prompt.isCompleted)
+        confirmFirst.complete(Unit)
+        firstWrite.await()
+        assertEquals(RemoteDeliveryOutcome.NOT_SENT, prompt.await().deliveryOutcome)
+        assertEquals(listOf("session/selectModel"), channel.calls)
     }
 
     @Test fun `切换要求提供商并拒绝不完整的宿主回执`() = runTest {

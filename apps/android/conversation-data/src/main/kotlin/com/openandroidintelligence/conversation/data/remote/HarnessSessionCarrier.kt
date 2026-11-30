@@ -181,12 +181,10 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         val request = mutableListOf("sessionId" to sessionId, "provider" to provider, "model" to selection.key.modelId)
         selection.effortId?.let { request.add("reasoningEffort" to it) }
         val completion = CompletableDeferred<Exception?>()
-        while (true) {
-            val pending = modelWrites.putIfAbsent(sessionId, completion) ?: break
-            pending.join()
-        }
+        val previous = modelWrites.put(sessionId, completion)
         var failure: Exception? = null
         try {
+            previous?.join()
             val result = invoke("session/selectModel", obj("request" to obj(*request.toTypedArray())))
             return result.at("selected").harnessSelectionOrNull()
                 ?: throw RemoteSessionException("REMOTE_MODEL_NOT_CONFIRMED")
@@ -194,8 +192,12 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
             failure = cause
             throw cause
         } finally {
-            modelWrites.remove(sessionId, completion)
-            completion.complete(failure)
+            fun finish() {
+                completion.complete(failure)
+                modelWrites.remove(sessionId, completion)
+            }
+            // 排队中的切换取消后，也要等前一次切换结束，才可释放后续请求。
+            if (previous == null) finish() else previous.invokeOnCompletion { finish() }
         }
     }
 
