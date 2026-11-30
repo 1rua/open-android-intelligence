@@ -112,6 +112,16 @@ async function runSimHost(opts) {
     login.token,
   );
 
+  const defaultModel = { provider: 'sim', model: 'e2e-sim-model' };
+  const modelGroup = {
+    id: defaultModel.provider,
+    name: 'E2E Sim Provider',
+    models: [
+      { id: defaultModel.model, name: 'E2E Sim Model' },
+      { id: 'e2e-sim-model-alt', name: 'E2E Sim Model Alt' },
+    ],
+  };
+
   // 仿真内存状态：一个工作区 + 初始默认会话
   const state = {
     workspace: {
@@ -134,7 +144,6 @@ async function runSimHost(opts) {
         },
       ],
     ]),
-    selectedModel: { provider: 'sim', model: 'e2e-sim-model' },
     sessionCounter: 1,
   };
 
@@ -334,29 +343,35 @@ async function runSimHost(opts) {
           },
         };
       }
-      case 'session/models':
+      case 'session/modelCatalog':
+        return {
+          ok: true,
+          value: { default: defaultModel, routableProviders: [modelGroup.id], groups: [modelGroup], failures: [] },
+        };
+      case 'session/projections': {
+        const sess = state.sessions.get(req.sessionId);
+        if (!sess) return { ok: true, value: null };
         return {
           ok: true,
           value: {
-            current: state.selectedModel,
-            routable: true,
-            groups: [
-              {
-                id: 'sim',
-                name: 'E2E Sim Provider',
-                models: [{ id: 'e2e-sim-model', name: 'E2E Sim Model' }],
-              },
-            ],
-            failures: [],
+            kind: 'sequenced',
+            asOfSeq: sess.nextSeq,
+            values: { modelSelection: { next: sess.selectedModel ?? null, lastUsed: sess.lastUsedModel ?? null } },
           },
         };
+      }
       case 'session/selectModel': {
-        state.selectedModel = {
-          provider: req.provider || 'sim',
-          model: req.model || 'e2e-sim-model',
+        const sess = state.sessions.get(req.sessionId);
+        if (!sess || req.provider !== modelGroup.id || !modelGroup.models.some((model) => model.id === req.model)) {
+          return { ok: false, error: { code: 'model-unavailable', message: '会话或模型不可用' } };
+        }
+        const selected = {
+          provider: req.provider,
+          model: req.model,
           ...(req.reasoningEffort ? { reasoningEffort: req.reasoningEffort } : {}),
         };
-        return { ok: true, value: { selected: state.selectedModel } };
+        sess.selectedModel = selected;
+        return { ok: true, value: { selected } };
       }
       case 'commands/list':
         return { ok: true, value: { catalogVersion: '1', items: [] } };
@@ -382,6 +397,7 @@ async function runSimHost(opts) {
           .map((part) => part.text)
           .join('\n');
 
+        sess.lastUsedModel = sess.selectedModel ?? defaultModel;
         sess.turnCounter += 1;
         const turnNo = sess.turnCounter;
         const turnId = `turn-${turnNo}`;

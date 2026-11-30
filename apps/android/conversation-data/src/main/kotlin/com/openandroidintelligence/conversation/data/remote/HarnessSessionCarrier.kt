@@ -8,16 +8,20 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** Harness 只走官方 Session V3；不经过 Codex 或 ACP 的虚拟 Harness。 */
 class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessionCarrier {
     override val backend = "harness"
     private val wire = RemoteCarrierWire(channel, "harness.remote")
+    private val modelWrites = ConcurrentHashMap<String, Mutex>()
     override val capabilities: Set<SessionCapability> = if ("harness.remote.v3" in channel.capabilities) setOf(SessionCapability.LIST, SessionCapability.HISTORY,
         SessionCapability.CREATE, SessionCapability.SEND, SessionCapability.STREAM, SessionCapability.CANCEL,
         SessionCapability.STEER, SessionCapability.APPROVAL, SessionCapability.MODEL_SELECTION,
@@ -109,7 +113,8 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
     }
 
     override suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?): JsonValue {
-        if (model != null) selectModel(sessionId, model)
+        // 原生 DSH 的消息使用 Host 已安装的会话模型，发送不会改写会话选择。
+        awaitModelWrite(sessionId)
         val hasImage = content.any { it.text("type") == "image" }
         val envelope = obj("endpoint" to "session/prompt", "payload" to obj("args" to obj("request" to obj(
             "sessionId" to sessionId, "requestId" to requestId, "mode" to "queue", "content" to content))))
@@ -143,12 +148,39 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
     override suspend fun respond(sessionId: String, handle: String, allow: Boolean): JsonValue =
         throw RemoteSessionException("REMOTE_APPROVAL_SOURCE_REQUIRED")
 
-    override suspend fun models(sessionId: String): RemoteModelCatalog =
-        parseModelCatalog(invoke("session/models", obj("request" to obj("sessionId" to sessionId))))
+    override suspend fun models(sessionId: String): RemoteModelCatalog {
+        awaitModelWrite(sessionId)
+        val directory = invoke("session/modelCatalog")
+        val defaultSelection = directory.at("default").harnessSelectionOrNull()
+            ?: throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
+        val catalog = parseModelCatalog(directory)
+        val projection = invoke("session/projections", obj("request" to obj("sessionId" to sessionId)))
+        val selection = projection.takeUnless { it == JsonValue.JNull }?.let {
+            val values = it.at("values")?.objectValue() ?: throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
+            values.at("modelSelection")
+        }
+        val current = selection?.at("next").harnessSelectionOrNull()
+            ?: selection?.at("lastUsed").harnessSelectionOrNull()
+            ?: selection.harnessSelectionOrNull()
+            ?: defaultSelection
+        return catalog.copy(selected = current)
+    }
 
     override suspend fun selectModel(sessionId: String, selection: RemoteModelSelection): RemoteModelSelection {
-        val result = invoke("session/selectModel", obj("request" to modelArgs(sessionId, selection)))
-        return parseSelection(result.at("selected") ?: throw RemoteSessionException("REMOTE_MODEL_NOT_CONFIRMED"))
+        val provider = selection.key.providerId?.takeIf { it.isNotBlank() }
+            ?: throw RemoteSessionException("REMOTE_INVALID_MODEL_SELECTION")
+        val request = mutableListOf("sessionId" to sessionId, "provider" to provider, "model" to selection.key.modelId)
+        selection.effortId?.let { request.add("reasoningEffort" to it) }
+        return modelWrites.computeIfAbsent(sessionId) { Mutex() }.withLock {
+            val result = invoke("session/selectModel", obj("request" to obj(*request.toTypedArray())))
+            result.at("selected").harnessSelectionOrNull()
+                ?: throw RemoteSessionException("REMOTE_MODEL_NOT_CONFIRMED")
+        }
+    }
+
+    private suspend fun awaitModelWrite(sessionId: String) {
+        // 等待同会话已开始的模型切换，目录读取和消息本身仍可独立推进。
+        modelWrites[sessionId]?.withLock { Unit }
     }
 
     override suspend fun rename(sessionId: String, title: String) {
@@ -235,9 +267,11 @@ internal fun harnessHistoryPage(result: JsonValue): RemoteHistoryPage {
 internal fun parseSelection(value: JsonValue): RemoteModelSelection = RemoteModelSelection(
     ModelKey(value.requiredText("model"), value.text("provider")), value.text("reasoningEffort"))
 
-internal fun modelArgs(sessionId: String, selection: RemoteModelSelection): JsonValue.JObject = obj(
-    *(listOf("sessionId" to sessionId, "model" to selection.key.modelId) +
-        listOfNotNull(selection.key.providerId?.let { "provider" to it }, selection.effortId?.let { "reasoningEffort" to it })).toTypedArray())
+private fun JsonValue?.harnessSelectionOrNull(): RemoteModelSelection? {
+    val provider = this?.text("provider")?.takeIf { it.isNotBlank() } ?: return null
+    val model = text("model")?.takeIf { it.isNotBlank() } ?: return null
+    return RemoteModelSelection(ModelKey(model, provider), text("reasoningEffort"))
+}
 
 internal fun parseModelCatalog(value: JsonValue): RemoteModelCatalog {
     val efforts = linkedMapOf<ModelKey, List<ReasoningEffortOption>>()

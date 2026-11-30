@@ -806,7 +806,11 @@ class RemoteConversationRepository(
     suspend fun modelCatalog(sessionId: String): RemoteModelCatalog { current(); return carrier.models(RemoteLocalIds.decode(sessionId)).also { current() } }
     suspend fun selectModel(sessionId: String, selection: RemoteModelSelection): RemoteModelSelection {
         current()
-        return carrier.selectModel(RemoteLocalIds.decode(sessionId), selection).also { current(); models[sessionId] = it }
+        val confirmed = carrier.selectModel(RemoteLocalIds.decode(sessionId), selection)
+        current()
+        // 原生 DSH 由 Host 保存会话模型，其他后端继续使用各自的发送参数。
+        if (carrier.backend != "harness") models[sessionId] = confirmed
+        return confirmed
     }
     suspend fun close() {
         generation.close()
