@@ -10,12 +10,16 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.ComposeContentTestRule
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.SavedStateHandle
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
+import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.conversation.state.WorkbenchUiState
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
@@ -30,6 +34,7 @@ import com.openandroidintelligence.kernel.*
 import com.openandroidintelligence.mobile.plugins.thirdPartyOnlyHost
 import com.openandroidintelligence.ui.resources.R as UiR
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import org.junit.Assert.*
@@ -39,6 +44,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 /** 执行根页面实际使用的副作用、抽屉与设置页；网络边界使用可控回调，不接真实账号。 */
 @RunWith(RobolectricTestRunner::class)
@@ -46,6 +52,21 @@ import org.robolectric.annotation.Config
 class RemoteRootInteractionTest {
     @get:Rule val compose = createComposeRule()
     private val context get() = ApplicationProvider.getApplicationContext<Application>()
+
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test fun `气泡长会话的首批完整历史直接显示最新回复`() {
+        BubbleTimelineScenario(compose).use { it.assertColdOpenShowsLatest() }
+    }
+
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test fun `气泡加载时显示本次发送且完整历史到达后直接显示最新回复`() {
+        BubbleTimelineScenario(compose).use { it.assertProvisionalSendAndFullHistory() }
+    }
+
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test fun `气泡后续回复跟随最新但用户回看旧消息时保持位置`() {
+        BubbleTimelineScenario(compose).use { it.assertFollowLatestPreservesReadingPosition() }
+    }
 
     @Test fun 账号控制面上线无需工作区且忙碌和离线镜像不覆盖真实连接状态() {
         var workbench by mutableStateOf<WorkbenchUiState?>(null)
@@ -226,4 +247,140 @@ class RemoteRootInteractionTest {
         override fun authenticatedPeer(connectionId: String): AuthenticatedRemotePeer = error("不建立网络连接")
         override suspend fun logout() { logouts++; account.value = null; state.value = RemoteAccountConnectionState.SIGNED_OUT }
     }
+}
+
+private class BubbleTimelineScenario(private val compose: ComposeContentTestRule) : AutoCloseable {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val releaseOlderPage = CompletableDeferred<Unit>()
+    private val events = MutableSharedFlow<VerifiedConversationEvent>(extraBufferCapacity = 4)
+
+    override fun close() { scope.cancel() }
+
+    fun assertColdOpenShowsLatest() {
+        openBubble()
+        compose.onNodeWithText("最新历史回复").assertDoesNotExist()
+        assertOpeningHistoryStartsAtLatest()
+    }
+
+    fun assertProvisionalSendAndFullHistory() {
+        val controller = openBubble()
+        compose.runOnIdle {
+            controller.editDraft("打开期间发送的消息")
+            controller.sendDraft()
+        }
+        compose.onNodeWithText("打开期间发送的消息").assertIsDisplayed()
+        compose.onNodeWithText("最新历史回复").assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(Loadable.Loading, controller.state.value.timeline)
+            assertEquals(1, controller.state.value.openingSubmissionRows.size)
+        }
+
+        assertOpeningHistoryStartsAtLatest()
+        compose.runOnIdle { assertTrue(controller.state.value.openingSubmissionRows.isEmpty()) }
+        timeline().performScrollToNode(hasText("打开期间发送的消息"))
+        compose.onAllNodesWithText("打开期间发送的消息").assertCountEquals(1)
+        compose.onNodeWithText("打开期间发送的消息").assertIsDisplayed()
+    }
+
+    fun assertFollowLatestPreservesReadingPosition() {
+        openBubble()
+        compose.runOnIdle { releaseOlderPage.complete(Unit) }
+        compose.onNodeWithText("最新历史回复").assertIsDisplayed()
+        publishReply("live-one", "第一条实时回复", 310)
+        compose.onNodeWithText("第一条实时回复").assertIsDisplayed()
+
+        timeline().performTouchInput { swipeDown(durationMillis = 450) }
+        compose.onNodeWithText("第一条实时回复").assertIsNotDisplayed()
+        val readingPosition = verticalScrollPosition()
+        publishReply("live-two", "暂停期间的实时回复", 320)
+        compose.onNodeWithText("暂停期间的实时回复").assertIsNotDisplayed()
+        assertEquals(readingPosition, verticalScrollPosition(), 0.001f)
+
+        timeline().performScrollToNode(hasText("暂停期间的实时回复"))
+        compose.onNodeWithText("暂停期间的实时回复").assertIsDisplayed()
+        publishReply("live-three", "恢复跟随后收到的回复", 330)
+        compose.onNodeWithText("恢复跟随后收到的回复").assertIsDisplayed()
+    }
+
+    private fun assertOpeningHistoryStartsAtLatest() {
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.runOnIdle { releaseOlderPage.complete(Unit) }
+            compose.mainClock.advanceTimeByFrame()
+            compose.onNodeWithText("最新历史回复").assertIsDisplayed()
+            compose.onNodeWithText("最早的历史消息").assertIsNotDisplayed()
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+    }
+
+    private fun timeline() = compose.onNode(hasScrollToIndexAction())
+
+    private fun verticalScrollPosition() =
+        timeline().fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
+
+    private fun publishReply(id: String, text: String, timestamp: Long) {
+        compose.runOnIdle {
+            assertTrue(events.tryEmit(VerifiedConversationEvent.TimelineUpsert(
+                eventId = id, occurredAt = timestamp, revision = 1,
+                message = message(id, text, timestamp, "assistant"),
+            )))
+        }
+    }
+
+    private fun openBubble(): WorkbenchController {
+        val history = (1..30).map { index ->
+            val text = if (index == 1) "最早的历史消息" else "历史消息 $index"
+            message("history-$index", text, index * 6L, "user")
+        }
+        val latest = message("latest", "最新历史回复", 300, "assistant")
+        val repository = object : ConversationRepository {
+            override suspend fun listConversations(scope: ConversationScope, page: PageRequest) =
+                ConversationPage(emptyList(), null)
+            override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage {
+                if (page.cursor == null) return TimelinePage(listOf(latest), "older")
+                releaseOlderPage.await()
+                return TimelinePage(history, null)
+            }
+            override suspend fun createConversation(scope: ConversationScope, clientConversationId: String) =
+                error("此测试只打开现有会话")
+            override suspend fun submitMessage(message: OutgoingMessage) =
+                MessageAcceptance("submitted", message.clientMessageId.value)
+            override suspend fun submitBatch(batch: MessageBatch) = BatchAcceptance(batch.batchId)
+            override fun observeEvents(scope: ConversationScope) = events
+            override suspend fun cancelGeneration(generationId: String, requestId: String) =
+                CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
+        }
+        val controller = WorkbenchController(
+            scope, repository,
+            object : AgentCommandCatalogRepository {
+                override suspend fun get(gatewayId: String, languageCode: String) =
+                    AgentCommandCatalog(CatalogVersion("v1"), emptyList())
+            },
+            { ConversationScope("profile", "gateway", "account", "installation") },
+            clock = { 80L },
+            replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false),
+        )
+        compose.setContent {
+            MaterialTheme {
+                Box(Modifier.size(360.dp, 450.dp)) {
+                    BubbleChat(
+                        controller, status = null,
+                        pickers = ConversationAttachmentPickers({}, {}, {}, { false }, {}),
+                        modifier = Modifier,
+                    )
+                }
+            }
+        }
+        compose.runOnIdle { controller.openThread("thread") }
+        return controller
+    }
+
+    private fun message(id: String, text: String, timestamp: Long, sender: String) = TimelineMessage(
+        id = id,
+        sender = sender,
+        parts = listOf(MessagePart.Text(text)),
+        timestamp = timestamp,
+        conversationId = ConversationId("thread"),
+    )
 }

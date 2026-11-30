@@ -5,15 +5,16 @@ import android.graphics.Canvas
 import android.view.View
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -618,352 +619,201 @@ class ToolCallCardTest {
         compose.onNodeWithText("未收到工具结果").assertDoesNotExist()
     }
 
-    @Test
-    fun toolCardRevealTrackerAnimatesFreshCardOnceAndSkipsHistoryRecycleAndUpdates() {
-        val step1 = NativeExecutionStep("s-hist", "ev-1", "read_file", "{}", "ok1", NativeExecutionStatus.COMPLETED, 1L)
-        val step2Running = NativeExecutionStep("s-live", "ev-2", "bash", "ls", null, NativeExecutionStatus.RUNNING, 1L)
-        val step2Done = step2Running.copy(output = "ok2", status = NativeExecutionStatus.COMPLETED, revision = 2L)
+    private fun nativeToolEntry(
+        row: String,
+        vararg steps: NativeExecutionStep,
+        turn: String? = row,
+        toolOrigins: Map<String, StreamPresentationOrigin> = emptyMap(),
+    ) = TimelineEntry(
+        key = row,
+        sender = "assistant",
+        text = "",
+        isUser = false,
+        timestamp = 1L,
+        pendingAcceptance = false,
+        batchGroupId = null,
+        generationId = turn,
+        executionSteps = steps.toList(),
+        presentation = StreamPresentationMetadata(StreamPresentationOrigin.LIVE, 1L, toolOrigins),
+    )
 
-        val historyEntries = listOf(
-            TimelineEntry(
-                key = "e-hist",
-                sender = "assistant",
-                text = "",
-                isUser = false,
-                timestamp = 1L,
-                pendingAcceptance = false,
-                batchGroupId = null,
-                generationId = "g-hist",
-                executionSteps = listOf(step1),
-            ),
-        )
-        val liveEntries = historyEntries + TimelineEntry(
-            key = "e-live",
-            sender = "assistant",
-            text = "",
-            isUser = false,
-            timestamp = 2L,
-            pendingAcceptance = false,
-            batchGroupId = null,
-            generationId = "g-live",
-            executionGenerationState = GenerationState.RUNNING,
-            executionSteps = listOf(step2Running),
-        )
-        val settledLiveEntries = historyEntries + TimelineEntry(
-            key = "e-live",
-            sender = "assistant",
-            text = "",
-            isUser = false,
-            timestamp = 2L,
-            pendingAcceptance = false,
-            batchGroupId = null,
-            generationId = "g-live",
-            executionGenerationState = GenerationState.COMPLETED,
-            executionSteps = listOf(step2Done),
-        )
-
-        val model = TimelineDisplayModel()
-        val tracker = ToolCardRevealTracker()
-
-        // 未就绪时不建立基线
-        tracker.sync(emptyList(), ready = false)
-        // 首次 Ready 建立历史基线：已有工具卡不播入场显现
-        tracker.sync(model.build(historyEntries, GenerationState.COMPLETED), ready = true)
-        assertFalse(tracker.consumeEntranceAnimation("execution:g-hist:s-hist"))
-
-        // 实时流新增 s-live：首次消费返回 true，随后刷新或滚动回收均返回 false
-        tracker.sync(model.build(liveEntries, GenerationState.RUNNING), ready = true)
-        assertTrue(tracker.consumeEntranceAnimation("execution:g-live:s-live"))
-        assertFalse(tracker.consumeEntranceAnimation("execution:g-live:s-live"))
-
-        tracker.sync(model.build(settledLiveEntries, GenerationState.COMPLETED), ready = true)
-        assertFalse(tracker.consumeEntranceAnimation("execution:g-live:s-live"))
+    private fun TimelineDisplayItem.toolKeys(): List<String> {
+        val run = (this as TimelineDisplayItem.Execution).run
+        return run.steps.filterIsInstance<ExecutionStep.ToolCall>().map { it.toolCallKey(run.segmentKey) }
     }
 
     @Test
-    fun toolCardRevealTrackerSkipsLateSnapshotEntriesAndProvisionalGenerationUpgrade() {
-        val snapshotStep = NativeExecutionStep("s-snap", "ev-snap", "read_file", "{}", "snap-out", NativeExecutionStatus.COMPLETED, 1L)
-        val provisionalStep = NativeExecutionStep("s-upgrade", "ev-up-1", "bash", "pwd", null, NativeExecutionStatus.RUNNING, 1L)
-        val upgradedStep = provisionalStep.copy(output = "/tmp", status = NativeExecutionStatus.COMPLETED, revision = 2L)
-
+    fun toolCardRevealTrackerRequiresExplicitLiveCallAndEstablishedBaseline() {
+        val first = NativeExecutionStep("first", "event-1", "read_file", "{}", status = NativeExecutionStatus.RUNNING)
+        val absent = first.copy(stepId = "unknown", eventId = "event-2")
+        val history = first.copy(stepId = "history", eventId = "event-3")
+        val fresh = first.copy(stepId = " fresh ", eventId = "event-4")
+        val live = StreamPresentationOrigin.LIVE
+        val snapshot = StreamPresentationOrigin.SNAPSHOT
+        val firstReady = nativeToolEntry("baseline", first, toolOrigins = mapOf("first" to live))
         val model = TimelineDisplayModel()
-        val tracker = ToolCardRevealTracker()
+        val tracker = ToolCardRevealTracker(clockMillis = { 0L })
+        val baseline = model.build(listOf(firstReady))
+        tracker.sync(baseline, ready = false)
+        assertTrue(tracker.snapshotPendingKeys().isEmpty())
+        tracker.sync(baseline)
+        assertTrue(tracker.snapshotPendingKeys().isEmpty())
 
-        // 即使会话首次 Ready 时为空，后续补拉的 SNAPSHOT 历史条目也不得触发入场动画
-        tracker.sync(emptyList(), ready = true)
-        val snapshotEntries = listOf(
-            TimelineEntry(
-                key = "e-snap",
-                sender = "assistant",
-                text = "",
-                isUser = false,
-                timestamp = 1L,
-                pendingAcceptance = false,
-                batchGroupId = null,
-                generationId = "g-snap",
-                executionSteps = listOf(snapshotStep),
-                presentation = StreamPresentationMetadata(StreamPresentationOrigin.SNAPSHOT, 1L),
-            ),
-        )
-        tracker.sync(model.build(snapshotEntries, GenerationState.COMPLETED), ready = true)
-        assertFalse(tracker.consumeEntranceAnimation("execution:g-snap:s-snap"))
+        val later = nativeToolEntry("later", absent, history, fresh, toolOrigins = mapOf("history" to snapshot, "fresh" to live))
+        val items = model.build(listOf(firstReady, later))
+        tracker.sync(items)
+        val (unknownKey, historyKey, freshKey) = items.last().toolKeys()
+        assertEquals(setOf(freshKey), tracker.snapshotPendingKeys(), "来源未知的首步也不能让过程摘要播放入场")
+        assertFalse(tracker.consumeEntranceAnimation(unknownKey))
+        assertFalse(tracker.consumeEntranceAnimation(historyKey))
+        assertTrue(tracker.consumeEntranceAnimation(freshKey))
+        assertFalse(tracker.consumeEntranceAnimation(freshKey))
 
-        // 临时 generationId（request:*）下首次出现的实时工具卡播一次入场动画
-        val provisionalEntries = snapshotEntries + TimelineEntry(
-            key = "e-prov",
-            sender = "assistant",
-            text = "",
-            isUser = false,
-            timestamp = 2L,
-            pendingAcceptance = false,
-            batchGroupId = null,
-            generationId = "request:c-1",
-            executionGenerationState = GenerationState.RUNNING,
-            executionSteps = listOf(provisionalStep),
-        )
-        tracker.sync(model.build(provisionalEntries, GenerationState.RUNNING), ready = true)
-        assertTrue(tracker.consumeEntranceAnimation("execution:request:c-1:s-upgrade"))
-
-        // 同一工具调用随后升级为服务端权威 generationId 时，不得重播入场动画
-        val upgradedEntries = snapshotEntries + TimelineEntry(
-            key = "e-auth",
-            sender = "assistant",
-            text = "",
-            isUser = false,
-            timestamp = 2L,
-            pendingAcceptance = false,
-            batchGroupId = null,
-            generationId = "g-auth-1",
-            executionGenerationState = GenerationState.COMPLETED,
-            executionSteps = listOf(upgradedStep),
-        )
-        tracker.sync(model.build(upgradedEntries, GenerationState.COMPLETED), ready = true)
-        assertFalse(tracker.consumeEntranceAnimation("execution:g-auth-1:s-upgrade"))
+        val settled = later.copy(executionSteps = listOf(absent, history, fresh.copy(status = NativeExecutionStatus.COMPLETED)))
+        tracker.sync(model.build(listOf(firstReady, settled)))
+        assertTrue(tracker.snapshotPendingKeys().isEmpty())
     }
 
     @Test
-    fun toolCardRevealTrackerDeduplicatesNativeStepAcrossNullAndProvisionalUpgrades() {
-        val model = TimelineDisplayModel()
-        val tracker = ToolCardRevealTracker()
-        tracker.sync(emptyList(), ready = true)
+    fun toolCardKeySurvivesGenerationHandoffAndSeparatesCallsInOtherTurns() {
+        val live = StreamPresentationOrigin.LIVE
+        val started = NativeExecutionStep(" call ", "event-start", "bash", "pwd", status = NativeExecutionStatus.RUNNING)
+        val ended = started.copy(stepId = "call", eventId = "event-done", status = NativeExecutionStatus.COMPLETED)
+        listOf(null, "request:turn").forEach { provisionalTurn ->
+            val model = TimelineDisplayModel()
+            val tracker = ToolCardRevealTracker(clockMillis = { 0L })
+            tracker.sync(emptyList())
+            val sources = mapOf("call" to live)
+            val provisional = nativeToolEntry("first-row", started, turn = provisionalTurn, toolOrigins = sources)
+            val firstItems = model.build(listOf(provisional))
+            val callKey = firstItems.single().toolKeys().single()
+            tracker.sync(firstItems)
+            assertTrue(tracker.consumeEntranceAnimation(callKey))
 
-        // 1. generationId 初始为 null（仅 timelineSteps 携带 nativeStepId），首次出现播一次入场
-        val nullGenStep = NativeExecutionStep("call_null_1", "ev-1", "read_file", "{}", null, NativeExecutionStatus.RUNNING, 1L)
-        val nullGenEntry = TimelineEntry(
-            key = "e-null-gen",
-            sender = "assistant",
-            text = "",
-            isUser = false,
-            timestamp = 1L,
-            pendingAcceptance = false,
-            batchGroupId = null,
-            generationId = null,
-            executionSteps = listOf(nullGenStep),
-            timelineSteps = listOf(ExecutionTimelineStep.ToolCallStep(nullGenStep, bodyOffset = 0, orderIndex = 0)),
-        )
-        tracker.sync(model.build(listOf(nullGenEntry), GenerationState.RUNNING), ready = true)
-        assertTrue(tracker.consumeEntranceAnimation("e-null-gen:call_null_1"))
+            val authority = nativeToolEntry("real-row", ended, turn = "real-turn", toolOrigins = sources)
+            val upgradedItems = model.build(listOf(authority))
+            tracker.sync(upgradedItems)
+            assertEquals(callKey, upgradedItems.single().toolKeys().single())
+            assertFalse(tracker.consumeEntranceAnimation(callKey))
 
-        // 同一 nativeStepId 后续升级到权威 generationId，不得因 key 变更重播入场动画
-        val authGenEntry = nullGenEntry.copy(
-            key = "e-auth-gen",
-            generationId = "g-auth-9",
-            executionSteps = listOf(nullGenStep.copy(status = NativeExecutionStatus.COMPLETED, output = "ok", revision = 2L)),
-            timelineSteps = emptyList(),
-        )
-        tracker.sync(model.build(listOf(authGenEntry), GenerationState.COMPLETED), ready = true)
-        assertFalse(tracker.consumeEntranceAnimation("execution:g-auth-9:call_null_1"))
-
-        // 2. 临时 generationId（request:*）→ 另一临时 generationId（acp-turn:*）也不得重播
-        val provStep = NativeExecutionStep("  call_prov_2 ", "ev-2", "bash", "ls", null, NativeExecutionStatus.RUNNING, 1L)
-        val requestEntry = TimelineEntry(
-            key = "e-req",
-            sender = "assistant",
-            text = "",
-            isUser = false,
-            timestamp = 2L,
-            pendingAcceptance = false,
-            batchGroupId = null,
-            generationId = "request:r-1",
-            executionSteps = listOf(provStep),
-        )
-        tracker.sync(model.build(listOf(authGenEntry, requestEntry), GenerationState.RUNNING), ready = true)
-        assertTrue(tracker.consumeEntranceAnimation("execution:request:r-1:call_prov_2"))
-
-        val acpEntry = requestEntry.copy(
-            key = "e-acp",
-            generationId = "acp-turn:4",
-            executionSteps = listOf(provStep.copy(stepId = "call_prov_2", revision = 2L)),
-        )
-        tracker.sync(model.build(listOf(authGenEntry, acpEntry), GenerationState.RUNNING), ready = true)
-        assertFalse(tracker.consumeEntranceAnimation("execution:acp-turn:4:call_prov_2"))
+            val another = nativeToolEntry("another-row", ended, turn = "another-turn", toolOrigins = sources)
+            val nextItems = model.build(listOf(authority, another))
+            tracker.sync(nextItems)
+            val anotherKey = nextItems.last().toolKeys().single()
+            assertTrue(anotherKey != callKey)
+            assertTrue(tracker.consumeEntranceAnimation(anotherKey))
+        }
     }
 
     @Test
     fun toolCardRevealTrackerExpiresPendingKeysIndependentlyWithoutExtension() {
         var nowMillis = 1_000L
-        val model = TimelineDisplayModel()
         val tracker = ToolCardRevealTracker(clockMillis = { nowMillis })
-        tracker.sync(emptyList(), ready = true)
+        val model = TimelineDisplayModel()
+        val live = StreamPresentationOrigin.LIVE
+        val stepA = NativeExecutionStep("a", "event-a", "first", "one")
+        val stepB = NativeExecutionStep("b", "event-b", "second", "two")
+        tracker.sync(emptyList())
+        tracker.sync(model.build(listOf(nativeToolEntry("same-turn", stepA, toolOrigins = mapOf("a" to live)))))
 
-        val stepA = NativeExecutionStep("s-a", "ev-a", "read_file", "{}", null, NativeExecutionStatus.RUNNING, 1L)
-        val stepB = NativeExecutionStep("s-b", "ev-b", "bash", "ls", null, NativeExecutionStatus.RUNNING, 1L)
-        val entryA = TimelineEntry(
-            key = "e-a",
-            sender = "assistant",
-            text = "",
-            isUser = false,
-            timestamp = 1L,
-            pendingAcceptance = false,
-            batchGroupId = null,
-            generationId = "g-exp",
-            executionSteps = listOf(stepA),
-        )
-        // T = 1000ms：卡 A 入队（到期时刻 1600ms）
-        tracker.sync(model.build(listOf(entryA), GenerationState.RUNNING), ready = true)
-
-        // T = 1400ms：卡 B 入队（到期时刻 2000ms），不得延长卡 A 的有效期
         nowMillis = 1_400L
-        val entryAB = entryA.copy(executionSteps = listOf(stepA, stepB))
-        tracker.sync(model.build(listOf(entryAB), GenerationState.RUNNING), ready = true)
+        val items = model.build(listOf(nativeToolEntry("same-turn", stepA, stepB, toolOrigins = mapOf("a" to live, "b" to live))))
+        tracker.sync(items)
         assertEquals(200L, tracker.nextExpirationDelayMillis())
 
-        // T = 1650ms：卡 A 已过期返回 false，卡 B 仍有 350ms 有效期返回 true
         nowMillis = 1_650L
-        assertFalse(tracker.consumeEntranceAnimation("execution:g-exp:s-a"))
-        assertTrue(tracker.consumeEntranceAnimation("execution:g-exp:s-b"))
+        val (keyA, keyB) = items.single().toolKeys()
+        assertFalse(tracker.consumeEntranceAnimation(keyA))
+        assertTrue(tracker.consumeEntranceAnimation(keyB))
     }
 
     @Test
-    fun `仅实时首次挂载的过程卡水平显现`() {
-        val pending = NativeExecutionStep("call", "start", "", "{}", status = NativeExecutionStatus.RUNNING)
-        val history = TimelineEntry(
-            key = "history-process",
-            sender = "assistant",
-            text = "",
-            isUser = false,
-            timestamp = 1L,
-            pendingAcceptance = false,
-            batchGroupId = null,
-            generationId = "history-turn",
-            executionSteps = listOf(pending.copy(status = NativeExecutionStatus.COMPLETED)),
-            presentation = StreamPresentationMetadata(StreamPresentationOrigin.SNAPSHOT, 1),
-        )
-        val live = history.copy(
-            key = "live-process",
-            generationId = "live-turn",
-            executionSteps = listOf(pending),
-            presentation = StreamPresentationMetadata(StreamPresentationOrigin.LIVE, 1),
-        )
+    fun `仅首次出现的实时过程摘要逐帧撑开布局`() {
+        val step = NativeExecutionStep("call", "event", "read_file", "{}", status = NativeExecutionStatus.COMPLETED)
+        val snapshot = StreamPresentationOrigin.SNAPSHOT
+        val live = StreamPresentationOrigin.LIVE
+        val history = nativeToolEntry("history-process", step, toolOrigins = mapOf("call" to snapshot))
+        val realtime = nativeToolEntry("live-process", step, toolOrigins = mapOf("call" to live))
         var entries by mutableStateOf(listOf(history))
         var mounted by mutableStateOf(true)
+        val tracker = ToolCardRevealTracker(clockMillis = { 0L })
         val timing = ExecutionTimingStore { 0L }
-        lateinit var rootView: View
+
         compose.mainClock.autoAdvance = false
         compose.setContent {
             val items = rememberTimelineDisplayItems(entries)
-            val tracker = rememberToolCardRevealTracker("conversation", items)
+            remember(items) { tracker.sync(items) }
             CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = false)) {
-                MaterialTheme(colorScheme = lightColorScheme(surfaceContainerHigh = Color.Green)) {
-                    rootView = LocalView.current
-                    Box(Modifier.width(320.dp).background(Color.Red)) {
+                MaterialTheme {
+                    Column(Modifier.width(320.dp)) {
                         if (mounted) {
                             val item = items.last()
                             key(item.key) {
                                 TimelineDisplayRow(item, { _, _ -> }, timing, toolCardRevealTracker = tracker)
                             }
                         }
+                        Text("下方内容", Modifier.testTag("after-process"))
                     }
                 }
             }
         }
-        fun frame() {
+        fun afterFrame(): Float {
             compose.mainClock.advanceTimeByFrame()
             compose.waitForIdle()
+            return compose.onNodeWithTag("after-process").fetchSemanticsNode().boundsInRoot.top
         }
-        fun waitForMount(segmentKey: String, attached: Boolean = true) {
-            compose.waitUntil(5_000) {
-                frame()
-                val present = compose.onAllNodesWithTag("turn-process-summary:$segmentKey")
-                    .fetchSemanticsNodes().isNotEmpty()
-                present == attached
-            }
-        }
-        fun sampleEnds(segmentKey: String): Pair<Color, Color> {
-            val bounds = compose.onNodeWithTag("turn-process-summary:$segmentKey").fetchSemanticsNode().boundsInRoot
-            val pixels = compose.runOnIdle {
-                val bitmap = Bitmap.createBitmap(bounds.width.toInt(), bounds.height.toInt(), Bitmap.Config.ARGB_8888)
-                val canvas = Canvas(bitmap)
-                canvas.translate(-bounds.left, -bounds.top)
-                rootView.draw(canvas)
-                bitmap.asImageBitmap()
-            }.toPixelMap()
-            val y = (pixels.height * 0.15f).toInt()
-            return pixels[(pixels.width * 0.10f).toInt(), y] to pixels[(pixels.width * 0.90f).toInt(), y]
+        fun settledTop(): Float {
+            compose.mainClock.advanceTimeBy(600)
+            compose.waitForIdle()
+            return afterFrame()
         }
 
-        waitForMount(history.key)
-        assertTrue(sampleEnds(history.key).second.green > 0.9f, "快照首帧应显示整张过程卡")
+        val historyFirstTop = afterFrame()
+        assertTrue(historyFirstTop > 0)
+        assertEquals(historyFirstTop, settledTop(), "历史摘要首帧应有完整高度")
 
-        compose.runOnIdle { entries += live }
-        waitForMount(live.key)
-        val showsHorizontalReveal = (1..8).any {
-            val (left, right) = sampleEnds(live.key)
-            val revealed = left.green > 0.05f && right.red > 0.9f && right.green < 0.1f
-            if (!revealed) frame()
-            revealed
-        }
-        assertTrue(showsHorizontalReveal, "实时过程卡应有左侧显现而右侧仍被裁切的帧")
+        compose.runOnIdle { entries += realtime }
+        val frames = List(8) { afterFrame() }
+        val fullTop = settledTop()
+        assertTrue(frames.filter { it > 0f && it < fullTop }.distinct().size > 1,
+            "实时摘要应分多帧撑开布局，逐帧=$frames，最终=$fullTop")
+        compose.onNodeWithText("[read_file]").assertDoesNotExist()
 
         compose.runOnIdle { mounted = false }
-        waitForMount(live.key, attached = false)
+        repeat(2) { afterFrame() }
+        compose.onNodeWithTag("turn-process-summary:${realtime.key}").assertDoesNotExist()
         compose.runOnIdle { mounted = true }
-        waitForMount(live.key)
-        assertTrue(sampleEnds(live.key).second.green > 0.9f, "同一实时卡重新挂载应直接显示整张卡")
+        val reattached = List(3) { afterFrame() }
+        assertEquals(fullTop, reattached.last(), "同一摘要重新挂载后应立即占满最终高度")
+        assertTrue(reattached.drop(1).all { it == fullTop })
     }
 
     @Test
-    fun freshToolCardRevealsLeftToRightAndDegradesToNoDisplacementFadeInReduceMotion() {
-        val backdrop = Color(0xFFFF0000)
-        lateinit var rootView: View
+    fun freshToolCardExpandsVerticallyAndRemainsClickable() {
         val block = toolCall(toolName = "read_file", command = "a.kt", output = "ok")
 
-        // 1. 标准模式：animateEntrance=true 早段左露右裁
         compose.mainClock.autoAdvance = false
         compose.setContent {
             CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = false)) {
                 MaterialTheme {
-                    rootView = LocalView.current
-                    Box(Modifier.width(240.dp).heightIn(min = 56.dp).background(backdrop).testTag("tool-reveal-host")) {
-                        MarkdownToolCallView(
-                            block = block,
-                            revealKey = "fresh-tool-1",
-                            animateEntrance = true,
-                        )
+                    Column(Modifier.width(240.dp)) {
+                        MarkdownToolCallView(block = block, revealKey = "fresh-tool-1", animateEntrance = true)
+                        Text("下方内容", Modifier.testTag("after-tool"))
                     }
                 }
             }
         }
-        repeat(4) {
+        fun afterToolTop() = compose.onNodeWithTag("after-tool").fetchSemanticsNode().boundsInRoot.top
+        val frames = List(8) {
             compose.mainClock.advanceTimeByFrame()
             compose.waitForIdle()
+            afterToolTop()
         }
-        val bounds = compose.onNodeWithTag("tool-reveal-host").fetchSemanticsNode().boundsInRoot
-        val earlyMap = compose.runOnIdle {
-            val bitmap = Bitmap.createBitmap(bounds.width.toInt().coerceAtLeast(1), bounds.height.toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bitmap)
-            canvas.translate(-bounds.left, -bounds.top)
-            rootView.draw(canvas)
-            bitmap.asImageBitmap()
-        }.toPixelMap()
-        val leftPixel = earlyMap[(earlyMap.width * 0.1f).toInt(), earlyMap.height / 2]
-        val rightPixel = earlyMap[(earlyMap.width * 0.9f).toInt(), earlyMap.height / 2]
-        assertTrue(leftPixel.red < 0.95f || leftPixel.green > 0.05f || leftPixel.blue > 0.05f, "标准模式早段左侧应已显露出卡片而非纯红背景: left=$leftPixel")
-        assertTrue(rightPixel.red > 0.95f && rightPixel.blue < 0.05f, "标准模式早段右侧应仍被水平裁切保留红色底板: right=$rightPixel")
-
         compose.mainClock.autoAdvance = true
         compose.waitForIdle()
-        // 卡片默认折叠，点击后仍可正常展开
+        val fullTop = afterToolTop()
+        assertTrue(frames.filter { it > 0f && it < fullTop }.distinct().size > 1)
+
         compose.onNodeWithText("a.kt").assertDoesNotExist()
         compose.onNodeWithText("[read_file]").performClick()
         compose.onNodeWithText("a.kt").assertIsDisplayed()

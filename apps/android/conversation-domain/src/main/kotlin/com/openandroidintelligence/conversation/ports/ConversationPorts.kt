@@ -33,6 +33,8 @@ data class TimelinePage(
     val idleGenerationRevision: Long? = null,
     /** 已确认不应展示的行，保留原档和附件。 */
     val projectionRetractions: Map<String, Long> = emptyMap(),
+    /** 仅由本地镜像标记为 false，表示返回的缓存缺少一次完整的历史读取。 */
+    val hasCompleteHistory: Boolean = true,
 )
 
 /** 正文来源由 Android 的构造入口或加密镜像确定，与消息身份和修订号独立。 */
@@ -477,6 +479,8 @@ sealed interface VerifiedConversationEvent {
         val steps: List<NativeExecutionStep>,
         val clientMessageId: String? = null,
         val userMessageId: String? = null,
+        /** 仅供临时呈现区分实时执行与快照同步，不影响执行步骤事实。 */
+        val presentationOrigin: StreamPresentationOrigin = StreamPresentationOrigin.SNAPSHOT,
     ) : VerifiedConversationEvent
 
     data class TimelineTombstoned(
@@ -680,12 +684,14 @@ suspend fun ConversationRepository.completeTimeline(conversationId: String): Tim
         var cursor: String? = null
         var revision: Long? = null
         var idleGenerationRevision: Long? = null
+        var hasCompleteHistory = true
         try {
             do {
                 val page = timeline(conversationId, PageRequest(cursor, 100))
                 if (revision != null && page.snapshotRevision != revision) error("CURSOR_EXPIRED")
                 revision = page.snapshotRevision
                 idleGenerationRevision = page.idleGenerationRevision
+                hasCompleteHistory = hasCompleteHistory && page.hasCompleteHistory
                 page.messages.forEach { messages[it.id] = it }
                 deletedMessageIds.addAll(page.deletedMessageIds)
                 page.projectionRetractions.forEach { (id, hiddenRevision) ->
@@ -706,7 +712,7 @@ suspend fun ConversationRepository.completeTimeline(conversationId: String): Tim
                 projectionRetractions.filter { (id, hiddenRevision) ->
                     val row = messages[id]
                     id !in deletedMessageIds && (row?.bodyVisibilityRevision ?: -1L) <= hiddenRevision
-                })
+                }, hasCompleteHistory = hasCompleteHistory)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (cause: Exception) {

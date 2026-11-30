@@ -11,10 +11,12 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class StreamingPresentationStateTest {
-    @Test fun 同一帧的实时闭合语法不能让同步快照正文获得触觉() {
+    @Test fun 同版快照与实时闭合语法同帧仍不获得触觉() {
         val state = StreamingPresentationState("**旧文", 0)
         state.update("**旧文**", 1, LIVE, true, 0)
-        state.update("**旧文**恢复字", 2, SNAPSHOT, true, 1_000_000)
+        val before = state.displayedText
+        state.update("**旧文**恢复字", 1, SNAPSHOT, true, 1_000_000)
+        assertEquals(before, state.displayedText)
         val advance = state.advance(100_000_000)
         assertTrue(advance.liveSourceRanges.isNotEmpty())
         val color = androidx.compose.ui.graphics.Color.Black
@@ -70,26 +72,49 @@ class StreamingPresentationStateTest {
         assertTrue(live.hapticEligible)
     }
 
-    @Test fun 活跃回复追加同步快照仅静默增加缓冲() {
+    @Test fun 活跃回复收到更高修订快照立即静默全显且后续实时增量继续推进() {
         val state = StreamingPresentationState()
-        state.update("实", 1, LIVE, true, 0)
-        state.update("实时同步的额外内容", 2, SNAPSHOT, true, 10_000_000)
-        assertEquals("实", state.displayedText)
-        val changes = (1L..50L).map { state.advance(it * 34_000_000) }
-        assertTrue(changes.any { it.changed })
-        assertTrue(changes.none { it.hapticEligible })
-        assertEquals(state.receivedText, state.displayedText)
+        val live = "实时正文".repeat(35)
+        state.update(live, 1, LIVE, true, 0)
+        state.advance(34_000_000)
+        assertTrue(state.displayedText.length in 2 until live.length)
+
+        val snapshot = live + "历史补入的正文"
+        val restored = state.update(snapshot, 2, SNAPSHOT, true, 36_000_000)
+        assertEquals(snapshot, state.displayedText)
+        assertTrue(restored.corrected)
+        assertFalse(restored.hapticEligible)
+        assertTrue(restored.liveSourceRanges.isEmpty())
+        assertFalse(state.needsFrame)
+        assertTrue(state.isPresenting)
+        assertFalse(state.advance(70_000_000).changed)
+
+        val next = snapshot + "实时续写".repeat(30)
+        state.update(next, 3, LIVE, true, 71_000_000)
+        assertEquals(snapshot, state.displayedText)
+        assertTrue(state.needsFrame)
+        val advance = state.advance(105_000_000)
+        assertTrue(state.displayedText.length in (snapshot.length + 1) until next.length)
+        assertTrue(advance.hapticEligible)
+        assertEquals(listOf(snapshot.length until state.revealOffset), advance.liveSourceRanges)
     }
 
-    @Test fun 重复与旧修订不回放不覆盖新全文() {
+    @Test fun 同文回执与旧修订不覆盖实时正文或清空积压() {
         val state = StreamingPresentationState()
-        state.update("实时正文", 5, LIVE, true, 0)
+        val live = "实时正文".repeat(30)
+        state.update(live, 5, LIVE, true, 0)
         val offset = state.revealOffset
-        assertFalse(state.update("实时正文", 5, LIVE, true, 1).changed)
+        assertFalse(state.update(live, 5, SNAPSHOT, true, 1).changed)
         assertFalse(state.update("旧内容", 4, SNAPSHOT, false, 2).changed)
         assertFalse(state.update("相同修订的冲突正文", 5, SNAPSHOT, false, 3).changed)
-        assertEquals("实时正文", state.receivedText)
+        assertFalse(state.update(live, 6, SNAPSHOT, true, 4).changed)
+        assertEquals(live, state.receivedText)
         assertEquals(offset, state.revealOffset)
+        val advance = state.advance(34_000_000)
+        assertTrue(state.revealOffset in (offset + 1) until live.length)
+        assertTrue(state.isPresenting)
+        assertTrue(advance.hapticEligible)
+        assertEquals(listOf(offset until state.revealOffset), advance.liveSourceRanges)
     }
 
     @Test fun 权威非前缀改写直接校正且不产生新字触觉() {
@@ -158,10 +183,18 @@ class StreamingPresentationStateTest {
     @Test fun 相同修订确认结束之后迟到流式状态不复活光标() {
         val state = StreamingPresentationState()
         state.update("正文".repeat(40), 1, LIVE, true, 0)
-        state.update(state.receivedText, 1, LIVE, false, 1_000_000)
+        state.update(state.receivedText, 1, SNAPSHOT, false, 1_000_000)
         state.update(state.receivedText, 1, LIVE, true, 2_000_000)
+        assertTrue(state.needsFrame)
         state.advance(300_000_000)
         assertEquals(state.receivedText, state.displayedText)
+        assertFalse(state.isPresenting)
+        assertFalse(state.needsFrame)
+
+        val restored = state.receivedText + "迟到的历史补文"
+        val change = state.update(restored, 2, SNAPSHOT, true, 301_000_000)
+        assertEquals(restored, state.displayedText)
+        assertFalse(change.hapticEligible)
         assertFalse(state.isPresenting)
         assertFalse(state.needsFrame)
     }

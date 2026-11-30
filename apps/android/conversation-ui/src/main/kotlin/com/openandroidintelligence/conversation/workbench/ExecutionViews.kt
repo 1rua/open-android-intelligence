@@ -1,5 +1,8 @@
 package com.openandroidintelligence.conversation.workbench
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -30,13 +33,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
-import com.openandroidintelligence.conversation.components.HorizontalDisclosureReveal
 import com.openandroidintelligence.conversation.components.M3ExpandableExpressiveCard
 import com.openandroidintelligence.conversation.components.rememberExpandChevronRotation
+import com.openandroidintelligence.conversation.motion.AppTransitions
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.AppTextStyles
@@ -61,8 +66,7 @@ fun AssistantMessageContent(
     presentations: StreamingPresentationRegistry? = null,
 ) {
     val text = entry.text
-    val hasStructuredSteps = entry.hasExecutionSteps || entry.hasReasoningSteps
-    if (text.isBlank() && !hasStructuredSteps) {
+    if (text.isBlank() && !entry.hasExecutionSteps && !entry.hasReasoningSteps) {
         if (entry.isStreaming && (presentations == null || presentations.frameFor(entry)?.active == true)) {
             StreamingCursor(
                 modifier = modifier.padding(vertical = Dimensions.SpaceTiny),
@@ -71,27 +75,15 @@ fun AssistantMessageContent(
         return
     }
 
-    if (!hasStructuredSteps && !mayContainExecutionMarkup(text)) {
+    if (!entry.hasPotentialExecutionBlocks()) {
         StreamingReplyBody(entry, presentations, modifier = modifier) { shownBlocks, presenting ->
             MarkdownDocumentView(blocks = shownBlocks, isStreaming = presenting)
         }
         return
     }
 
-    val terminalGeneration = entry.executionGenerationState?.isTerminal() == true
-    val entryStreaming = entry.isStreaming && !terminalGeneration
-    val orderedBlocks = remember(entry) {
-        runCatching {
-            buildOrderedEntryBlocks(
-                entry = entry,
-                nativeSteps = entry.allNativeSteps(),
-                terminalGeneration = terminalGeneration,
-                streamActive = entryStreaming,
-            )
-        }.getOrElse {
-            if (text.isBlank()) emptyList() else listOf(OrderedTimelineBlock.Other(TimelineBlock.Paragraph(text)))
-        }
-    }
+    val entryStreaming = entry.isStreaming && entry.executionGenerationState?.isTerminal() != true
+    val orderedBlocks = remember(entry) { entry.orderedAssistantBlocks() }
 
     val lastExecutionIndex = orderedBlocks.indexOfLast { isExecutionBlock(it.block) }
     if (lastExecutionIndex < 0) {
@@ -146,11 +138,12 @@ fun AssistantMessageContent(
             hasFailure = hasFailure,
             streamingWithoutFinalAnswer = entryStreaming && finalBlocks.isEmpty(),
             lastShowsLiveIndicator = lastShowsLiveIndicator,
-        ) {
+        ) { allowChildEntrance ->
             OrderedRealtimeGroupsContent(
                 entryKey = entry.key,
                 groups = groups,
                 entryStreaming = entryStreaming,
+                allowChildEntrance = allowChildEntrance,
                 presentations = presentations,
             )
         }
@@ -205,10 +198,11 @@ fun AssistantExecutionTurnBody(
                 hasFailure = run.failedStepCount > 0 || run.interrupted,
                 streamingWithoutFinalAnswer = run.isStreaming && !run.hasFinalAnswer,
                 lastShowsLiveIndicator = lastShowsLiveIndicator,
-            ) {
+            ) { allowChildEntrance ->
                 ExecutionStepsList(
                     run = run,
                     presentations = presentations,
+                    allowChildEntrance = allowChildEntrance,
                     processAttachmentsSlot = processAttachmentsSlot,
                 )
             }
@@ -216,6 +210,7 @@ fun AssistantExecutionTurnBody(
             ExecutionStepsList(
                 run = run,
                 presentations = presentations,
+                allowChildEntrance = true,
                 processAttachmentsSlot = processAttachmentsSlot,
             )
             if (run.isStreaming && !run.hasFinalAnswer && run.steps.isNotEmpty()) {
@@ -244,11 +239,12 @@ private fun TurnProcessCollapseCard(
     hasFailure: Boolean,
     streamingWithoutFinalAnswer: Boolean,
     lastShowsLiveIndicator: Boolean,
-    content: @Composable ColumnScope.() -> Unit,
+    content: @Composable ColumnScope.(allowChildEntrance: Boolean) -> Unit,
 ) {
     val reduceMotion = LocalMotionPolicy.current.isReduced
     val stateColors = LocalAppStateColors.current
     var expanded by rememberSaveable(segmentKey) { mutableStateOf(false) }
+    val bodyEntranceGate = remember(segmentKey) { ProcessBodyEntranceGate() }
     val tracker = LocalToolCardRevealTracker.current
     val animateEntrance = remember(tracker, segmentKey) {
         tracker?.consumeProcessEntranceAnimation(segmentKey) == true
@@ -271,18 +267,21 @@ private fun TurnProcessCollapseCard(
         label = "turn-process-chevron",
     )
 
-    HorizontalDisclosureReveal(
+    ExecutionCardEntrance(
+        cardKey = segmentKey,
         animateEntrance = animateEntrance,
         modifier = Modifier.fillMaxWidth(),
-        cornerRadius = AppRadius.Compact,
-        reduced = reduceMotion,
     ) {
         M3ExpandableExpressiveCard(
             expanded = expanded,
-            onExpandedChange = { expanded = it },
+            onExpandedChange = {
+                bodyEntranceGate.reset()
+                expanded = it
+            },
             modifier = Modifier
                 .fillMaxWidth()
-                .testTag("turn-process-summary:$segmentKey"),
+                .onGloballyPositioned { bodyEntranceGate.cardCoordinates = it }
+                .testTag(processRevealKey(segmentKey)),
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             contentColor = MaterialTheme.colorScheme.onSurface,
             border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
@@ -329,7 +328,9 @@ private fun TurnProcessCollapseCard(
             },
             expandedContent = {
                 Column(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().onGloballyPositioned {
+                        if (expanded) bodyEntranceGate.onBodyPositioned(it)
+                    },
                     verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
                 ) {
                     Box(
@@ -347,8 +348,9 @@ private fun TurnProcessCollapseCard(
                                 bottom = Dimensions.SpaceCompact,
                             ),
                         verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-                        content = content,
-                    )
+                    ) {
+                        content(expanded && bodyEntranceGate.fullyOpen)
+                    }
                 }
             },
         )
@@ -359,15 +361,58 @@ private fun TurnProcessCollapseCard(
     }
 }
 
+/** 过程卡正文达到完整高度后，才让后续加入的工具独立展开。 */
+private class ProcessBodyEntranceGate {
+    var cardCoordinates: LayoutCoordinates? = null
+    var fullyOpen by mutableStateOf(false)
+        private set
+
+    fun reset() { fullyOpen = false }
+
+    fun onBodyPositioned(body: LayoutCoordinates) {
+        if (fullyOpen) return
+        val card = cardCoordinates?.takeIf { it.isAttached } ?: return
+        // 只计算卡片内部的裁切，列表视口和贴底滚动不参与判断。
+        val fullHeight = card.localBoundingBoxOf(body, clipBounds = false).height
+        val visibleHeight = card.localBoundingBoxOf(body, clipBounds = true).height
+        if (fullHeight > 0f && visibleHeight >= fullHeight - 0.5f) fullyOpen = true
+    }
+}
+
+/** 历史与已消费的卡片直接布置，实时卡让下方内容随实测高度移动。 */
+@Composable
+internal fun ExecutionCardEntrance(
+    cardKey: String?,
+    animateEntrance: Boolean,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    if (!animateEntrance) {
+        Box(modifier) { content() }
+        return
+    }
+    val visibility = remember(cardKey) { MutableTransitionState(false).apply { targetState = true } }
+    AnimatedVisibility(
+        visibleState = visibility,
+        modifier = modifier,
+        enter = AppTransitions.disclosureExpandVertical(LocalMotionPolicy.current.isReduced),
+        exit = ExitTransition.None,
+    ) {
+        content()
+    }
+}
+
 @Composable
 private fun ExecutionStepsList(
     run: AssistantExecutionRun,
     presentations: StreamingPresentationRegistry?,
+    allowChildEntrance: Boolean,
     processAttachmentsSlot: @Composable (TimelineEntry) -> Unit,
 ) {
     run.steps.forEachIndexed { index, step ->
         if (step is ExecutionStep.ToolCall && !step.hasVisibleCard) return@forEachIndexed
-        key(step.stepKey ?: "${step.entryKey}:$index") {
+        val presentationKey = step.renderKey(run.segmentKey)
+        key(presentationKey ?: "${step.entryKey}:$index") {
             when (step) {
                 is ExecutionStep.Thought -> MarkdownThoughtBlockView(
                     block = step.block,
@@ -381,8 +426,9 @@ private fun ExecutionStepsList(
                 is ExecutionStep.ToolCall -> MarkdownToolCallView(
                     block = step.block,
                     isStreaming = run.isStreaming && step.entryIsStreaming,
-                    timingKey = step.stepKey,
-                    animateEntrance = false,
+                    timingKey = step.timingKey,
+                    revealKey = presentationKey,
+                    animateEntrance = if (allowChildEntrance) null else false,
                     observeTiming = false,
                 )
 
@@ -406,6 +452,7 @@ private fun OrderedRealtimeGroupsContent(
     entryKey: String,
     groups: List<RealtimeGroup>,
     entryStreaming: Boolean,
+    allowChildEntrance: Boolean,
     presentations: StreamingPresentationRegistry?,
 ) {
     var thoughtOrdinal = 0
@@ -433,8 +480,7 @@ private fun OrderedRealtimeGroupsContent(
                             block = item.block,
                             isStreaming = item.entryStreamingOverride ?: entryStreaming,
                             timingKey = timingKey,
-                            revealKey = timingKey,
-                            animateEntrance = false,
+                            animateEntrance = if (allowChildEntrance) null else false,
                             observeTiming = false,
                         )
 
@@ -497,22 +543,28 @@ private fun groupRealtimeOrderedBlocks(blocks: List<OrderedTimelineBlock>): List
 }
 
 private fun RealtimeGroup.Card.timingKey(entryKey: String): String = when (val block = item) {
-    is OrderedTimelineBlock.ToolCall -> orderedToolCallRevealKey(entryKey, block, blockIndex)
+    is OrderedTimelineBlock.ToolCall -> block.toolCallKey(entryKey, blockIndex)
     is OrderedTimelineBlock.Thought -> block.stepId?.takeIf { it.isNotBlank() }?.let { "$entryKey:thought:$it" }
         ?: "$entryKey#$blockIndex"
     is OrderedTimelineBlock.Other -> "$entryKey#$blockIndex"
 }
 
-/** 折叠只影响绘制；正在显示的过程段仍观察步骤耗时。 */
+private fun ExecutionStep.renderKey(segmentKey: String): String? = when (this) {
+    is ExecutionStep.ToolCall -> toolCallKey(segmentKey)
+    else -> stepKey
+}
+
+/** 正在显示的过程段即使折叠也观察耗时，轮次升级和审批拆段沿用已确认的计时身份。 */
 @Composable
 private fun ObserveRunStepTimings(run: AssistantExecutionRun) {
     run.steps.forEach { step ->
-        val running = when (step) {
-            is ExecutionStep.Thought -> run.isStreaming && step.entryIsStreaming && !step.block.isComplete
-            is ExecutionStep.ToolCall -> step.hasVisibleCard && step.block.isRunningForDisplay(run.isStreaming && step.entryIsStreaming)
+        val (timingKey, running) = when (step) {
+            is ExecutionStep.Thought -> step.stepKey to (run.isStreaming && step.entryIsStreaming && !step.block.isComplete)
+            is ExecutionStep.ToolCall -> step.timingKey to
+                (step.hasVisibleCard && step.block.isRunningForDisplay(run.isStreaming && step.entryIsStreaming))
             else -> return@forEach
         }
-        key(step.stepKey) { ObserveExecutionTiming(step.stepKey, running) }
+        key(timingKey) { ObserveExecutionTiming(timingKey, running) }
     }
 }
 

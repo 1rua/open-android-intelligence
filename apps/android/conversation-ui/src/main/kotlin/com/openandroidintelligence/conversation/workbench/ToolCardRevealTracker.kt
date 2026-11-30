@@ -6,7 +6,6 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
-import com.openandroidintelligence.conversation.model.ToolCallPairing
 import kotlinx.coroutines.delay
 
 /** 未挂载到视口的卡片入场资格保留时长，超过后过期以免用户后续滚回时闪烁。 */
@@ -24,14 +23,11 @@ class ToolCardRevealTracker(
 ) {
     private data class ObservedReveal(
         val key: String,
-        val animateEligible: Boolean,
-        val nativeStepId: String? = null,
-        val explicitLive: Boolean = false,
+        val origin: StreamPresentationOrigin?,
     )
 
     private var baselineEstablished = false
     private val knownKeys = hashSetOf<String>()
-    private val knownNativeStepIds = hashSetOf<String>()
     private val pendingExpireAtMillis = linkedMapOf<String, Long>()
 
     /** 仅在待播队列从空转为非空时递增，驱动单条过期清理协程而不取消在途计时。 */
@@ -48,7 +44,11 @@ class ToolCardRevealTracker(
         displayItems: List<TimelineDisplayItem>,
         ready: Boolean = true,
     ) {
-        if (!ready) return
+        if (!ready) {
+            baselineEstablished = false
+            pendingExpireAtMillis.clear()
+            return
+        }
 
         val now = clockMillis()
         pruneExpiredAt(now)
@@ -58,13 +58,10 @@ class ToolCardRevealTracker(
 
         collectRevealKeys(displayItems).forEach { item ->
             val isNewKey = knownKeys.add(item.key)
-            val isNewNativeStep = item.nativeStepId == null || knownNativeStepIds.add(item.nativeStepId)
-            val isFreshCard = isNewKey && isNewNativeStep
-
-            if (isFreshCard && item.animateEligible && (!establishingBaseline || item.explicitLive)) {
-                pendingExpireAtMillis.putIfAbsent(item.key, now + PendingToolRevealExpireMillis)
-            } else if (!item.animateEligible) {
+            if (establishingBaseline || item.origin != StreamPresentationOrigin.LIVE) {
                 pendingExpireAtMillis.remove(item.key)
+            } else if (isNewKey) {
+                pendingExpireAtMillis[item.key] = now + PendingToolRevealExpireMillis
             }
         }
         if (wasEmpty && pendingExpireAtMillis.isNotEmpty()) {
@@ -113,47 +110,40 @@ class ToolCardRevealTracker(
         }
     }
 
-    private fun collectRevealKeys(displayItems: List<TimelineDisplayItem>): List<ObservedReveal> {
-        val result = mutableListOf<ObservedReveal>()
+    private fun collectRevealKeys(displayItems: List<TimelineDisplayItem>): List<ObservedReveal> = buildList {
         displayItems.forEach { item ->
-            if (item is TimelineDisplayItem.Execution) {
-                val run = item.run
-                if (run.stepCount > 0) {
-                    val origin = run.processOrigin
-                    result += ObservedReveal(
-                        key = processRevealKey(run.segmentKey),
-                        animateEligible = when (origin) {
-                            StreamPresentationOrigin.LIVE -> true
-                            StreamPresentationOrigin.SNAPSHOT -> false
-                            null -> run.isStreaming
-                        },
-                        explicitLive = origin == StreamPresentationOrigin.LIVE,
-                    )
+            when (item) {
+                is TimelineDisplayItem.Execution -> {
+                    val run = item.run
+                    if (run.stepCount > 0) {
+                        add(ObservedReveal(processRevealKey(run.segmentKey), run.processOrigin))
+                    }
+                    run.steps.forEach { step ->
+                        if (step is ExecutionStep.ToolCall && step.hasVisibleCard) {
+                            add(ObservedReveal(step.toolCallKey(run.segmentKey), step.presentationOrigin))
+                        }
+                    }
                 }
-                // 独立工具入口仍可查询工具级资格。过程卡展开时不消费子卡的资格。
-                run.steps.forEach { step ->
-                    if (step is ExecutionStep.ToolCall && step.hasVisibleCard) {
-                        result += ObservedReveal(
-                            key = step.stepKey,
-                            animateEligible = !run.hasCompletedFinalAnswer && !step.isSnapshot,
-                            nativeStepId = ToolCallPairing.normalizeCallId(step.nativeStepId),
-                        )
+
+                is TimelineDisplayItem.Single -> {
+                    val entry = item.entry
+                    if (!isExecutionEligible(entry) || !entry.hasPotentialExecutionBlocks()) return@forEach
+                    val blocks = entry.orderedAssistantBlocks()
+                    blocks.firstOrNull { isExecutionBlock(it.block) }?.let {
+                        add(ObservedReveal(processRevealKey(entry.key), entry.executionOrigin(it)))
+                    }
+                    blocks.forEachIndexed { index, block ->
+                        if (block is OrderedTimelineBlock.ToolCall && block.hasVisibleCard) {
+                            add(ObservedReveal(block.toolCallKey(entry.key, index), entry.executionOrigin(block)))
+                        }
                     }
                 }
             }
         }
-        return result
     }
 }
 
-private fun processRevealKey(segmentKey: String): String = "turn-process-summary:$segmentKey"
-
-/** 统一计算直渲有序块内工具调用卡片的稳定入场追踪 key。 */
-internal fun orderedToolCallRevealKey(
-    entryKey: String,
-    item: OrderedTimelineBlock.ToolCall,
-    blockIndex: Int,
-): String = item.nativeStepId?.let { "$entryKey:$it" } ?: "$entryKey#$blockIndex"
+internal fun processRevealKey(segmentKey: String): String = "turn-process-summary:$segmentKey"
 
 /** 当前时间线宿主注入的入场追踪器。 */
 val LocalToolCardRevealTracker = staticCompositionLocalOf<ToolCardRevealTracker?> { null }

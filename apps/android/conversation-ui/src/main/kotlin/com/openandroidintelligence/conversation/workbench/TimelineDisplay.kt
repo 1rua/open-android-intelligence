@@ -84,8 +84,7 @@ data class AssistantExecutionRun(
 /**
  * 助手执行段中的一个步骤，按真实发生时间顺序展平。
  *
- * [stepKey] 只对思考 / 工具卡有值（`<entryKey>#<blockIndex>` 或 `execution:<gen>:<stepId>`），
- * 用作 [ExecutionTimingStore] 的观察 key；叙述与附件不参与耗时统计。
+ * [stepKey] 保留既有步骤标识。原生工具用 [ToolCall.timingKey] 独立记录耗时，叙述与附件不参与计时。
  */
 sealed interface ExecutionStep {
     val stepKey: String?
@@ -109,9 +108,15 @@ sealed interface ExecutionStep {
         val blockIndex: Int,
         val entryIsStreaming: Boolean,
         val nativeStepId: String? = null,
-        val isSnapshot: Boolean = false,
+        val presentationOrigin: StreamPresentationOrigin? = null,
+        internal val timingKey: String = toolTimingKey(entryKey, blockIndex, nativeStepId),
     ) : ExecutionStep {
         override val stepKey: String get() = nativeStepId?.let { "$entryKey:$it" } ?: "$entryKey#$blockIndex"
+        val isSnapshot: Boolean get() = presentationOrigin == StreamPresentationOrigin.SNAPSHOT
+
+        internal fun toolCallKey(segmentKey: String): String =
+            toolCallPresentationKey(segmentKey, entryKey, blockIndex, nativeStepId)
+
         /** 原生调用已知身份但没有名称时，只参与计数。 */
         val hasVisibleCard: Boolean get() = nativeStepId == null || block.toolName.isNotBlank()
     }
@@ -145,6 +150,9 @@ internal sealed interface OrderedTimelineBlock {
         val fromSnapshotText: Boolean = false,
     ) : OrderedTimelineBlock {
         val hasVisibleCard: Boolean get() = nativeStepId == null || block.toolName.isNotBlank()
+
+        fun toolCallKey(entryKey: String, blockIndex: Int): String =
+            toolCallPresentationKey(entryKey, entryKey, blockIndex, nativeStepId)
     }
 
     data class Other(
@@ -187,6 +195,9 @@ class TimelineDisplayModel(
     private var processKeysByAnchor = emptyMap<String, List<ProcessKey>>()
     private data class ThoughtHandoff(val generationId: String, val boundaryKey: String?)
     private var thoughtHandoffKeys = emptyMap<ThoughtHandoff, String>()
+    private data class ToolTimingAnchor(val userKey: String?, val callId: String)
+    private data class ToolTimingAlias(val anchor: ToolTimingAnchor, val provisional: Boolean, val key: String)
+    private var toolTimingAliases = emptyMap<String, ToolTimingAlias>()
 
     /** 当前缓存条数（测试用于验证上限）。 */
     internal val cachedEntryCount: Int get() = parsedCache.size
@@ -212,6 +223,7 @@ class TimelineDisplayModel(
             userItemKeys.clear()
             processKeysByAnchor = emptyMap()
             thoughtHandoffKeys = emptyMap()
+            toolTimingAliases = emptyMap()
             return emptyList()
         }
 
@@ -493,7 +505,7 @@ class TimelineDisplayModel(
             items,
             activeTurnKeys = if (generation.isActiveExecution()) currentTurnKeys else emptySet(),
         )
-        return retainUserItemKeys(retainProcessKeys(withCompletionFlags))
+        return retainToolTimingKeys(retainUserItemKeys(retainProcessKeys(withCompletionFlags)))
     }
 
     /** 旧消息没有任务标识时，仅在已经划定的执行段内合并同一个调用。 */
@@ -593,6 +605,47 @@ class TimelineDisplayModel(
         processKeysByAnchor = nextKeysByAnchor
         thoughtHandoffKeys = nextThoughtHandoffKeys
         return resolvedItems
+    }
+
+    /** 与过程键一样按相邻快照保留原生调用别名，计时以整轮为范围，允许步骤移到另一展示段。 */
+    private fun retainToolTimingKeys(items: List<TimelineDisplayItem>): List<TimelineDisplayItem> {
+        val current = mutableMapOf<String, ToolTimingAlias>()
+        var userKey: String? = null
+        for (item in items) {
+            if (item is TimelineDisplayItem.Single && item.entry.isUser) userKey = item.key
+            if (item !is TimelineDisplayItem.Execution) continue
+            val turn = item.run.generationId
+            val provisional = turn == null || ToolCallPairing.isProvisionalGenerationId(turn)
+            for (step in item.run.steps) {
+                if (step !is ExecutionStep.ToolCall) continue
+                val callId = ToolCallPairing.normalizeCallId(step.nativeStepId) ?: continue
+                current[step.timingKey] = ToolTimingAlias(ToolTimingAnchor(userKey, callId), provisional, step.timingKey)
+            }
+        }
+
+        val previous = toolTimingAliases
+        // 先保留还在当前快照里的身份。只在同一用户轮次内匹配一对一的临时键到正式键，审批行不改变该边界。
+        val replaced = previous.filter { (key, alias) -> alias.provisional && key !in current }
+            .values.groupBy { it.anchor }
+        val confirmed = current.filter { (key, alias) -> !alias.provisional && key !in previous }
+            .values.groupingBy { it.anchor }.eachCount()
+        toolTimingAliases = current.mapValues { (key, alias) ->
+            val retainedKey = previous[key]?.key ?: if (!alias.provisional && confirmed[alias.anchor] == 1) {
+                replaced[alias.anchor]?.singleOrNull()?.key
+            } else null
+            if (retainedKey == null) alias else alias.copy(key = retainedKey)
+        }
+
+        val changedKeys = toolTimingAliases.filter { (key, alias) -> key != alias.key }
+        if (changedKeys.isEmpty()) return items
+        return items.map { item ->
+            if (item !is TimelineDisplayItem.Execution) return@map item
+            val steps = item.run.steps.map { step ->
+                val alias = (step as? ExecutionStep.ToolCall)?.let { changedKeys[it.timingKey] }
+                if (step is ExecutionStep.ToolCall && alias != null) step.copy(timingKey = alias.key) else step
+            }
+            if (steps == item.run.steps) item else item.copy(run = item.run.copy(steps = steps))
+        }
     }
 
     /**
@@ -783,13 +836,15 @@ class TimelineDisplayModel(
                         step.status
                     }
                     val origin = entry.toolOrigin(step.stepId)
+                    val blockIndex = nativeToolOrdinal++
                     val tool = ExecutionStep.ToolCall(
                         block = nativeStepToToolCallBlock(step, status),
                         entryKey = taskKey ?: entry.key,
-                        blockIndex = nativeToolOrdinal++,
+                        blockIndex = blockIndex,
                         entryIsStreaming = streamActive && status == NativeExecutionStatus.RUNNING,
                         nativeStepId = step.stepId,
-                        isSnapshot = origin == StreamPresentationOrigin.SNAPSHOT,
+                        presentationOrigin = origin,
+                        timingKey = toolTimingKey(entry.key, blockIndex, step.stepId, generationId),
                     )
                     addExecutionStep(tool, origin)
                 }
@@ -818,24 +873,26 @@ class TimelineDisplayModel(
                             thoughtKey = "${entry.key}:thought:${thoughtOrdinal++}",
                             stepId = ordered.stepId,
                         )
-                        addExecutionStep(thought, entry.presentation?.origin)
+                        addExecutionStep(thought, entry.executionOrigin(ordered))
                     }
 
                     is OrderedTimelineBlock.ToolCall -> {
                         val isNative = ordered.nativeStepId != null
                         val toolRunning = ordered.block.isRunning
-                        val origin = if (ordered.fromSnapshotText) StreamPresentationOrigin.SNAPSHOT else entry.toolOrigin(ordered.nativeStepId)
+                        val origin = entry.executionOrigin(ordered)
+                        val blockIndex = if (isNative) nativeToolOrdinal++ else index
                         val tool = ExecutionStep.ToolCall(
                             block = ordered.block,
                             entryKey = if (isNative) (taskKey ?: entry.key) else entry.key,
-                            blockIndex = if (isNative) nativeToolOrdinal++ else index,
+                            blockIndex = blockIndex,
                             entryIsStreaming = if (isNative) {
                                 streamActive && toolRunning
                             } else {
                                 entry.isStreaming && streamActive
                             },
                             nativeStepId = ordered.nativeStepId,
-                            isSnapshot = origin == StreamPresentationOrigin.SNAPSHOT,
+                            presentationOrigin = origin,
+                            timingKey = toolTimingKey(entry.key, blockIndex, ordered.nativeStepId, generationId),
                         )
                         addExecutionStep(tool, origin)
                     }
@@ -1009,9 +1066,43 @@ class TimelineDisplayModel(
 private fun normalizeNativeStepId(stepId: String): String =
     ToolCallPairing.normalizeCallId(stepId) ?: stepId
 
+/** 原生调用用稳定执行段限定作用域，旧格式沿用消息与块位置。 */
+private fun toolCallPresentationKey(
+    segmentKey: String,
+    entryKey: String,
+    blockIndex: Int,
+    nativeStepId: String?,
+): String = ToolCallPairing.normalizeCallId(nativeStepId)?.let { "tool:call:${segmentKey.length}:$segmentKey:$it" }
+    ?: "tool:block:${entryKey.length}:$entryKey:$blockIndex"
+
+/** 长度前缀固定轮次与调用 ID 的字符边界，旧格式继续使用消息与块位置。 */
+private fun toolTimingKey(entryKey: String, blockIndex: Int, nativeStepId: String?, turn: String? = null): String =
+    ToolCallPairing.normalizeCallId(nativeStepId)?.let { callId ->
+        val scope = if (turn == null) "entry:$entryKey" else "turn:$turn"
+        "tool:timing:${scope.length}:$scope:$callId"
+    } ?: "$entryKey#$blockIndex"
+
 private fun TimelineEntry.toolOrigin(nativeStepId: String?): StreamPresentationOrigin? {
-    val toolOrigin = nativeStepId?.let { presentation?.toolOrigins?.get(normalizeNativeStepId(it)) }
-    return toolOrigin ?: presentation?.origin
+    val metadata = presentation ?: return null
+    if (nativeStepId == null) return metadata.origin
+    // 正文是实时的，也不能据此推断同一行的原生工具来自实时流。
+    return ToolCallPairing.normalizeCallId(nativeStepId)?.let(metadata.toolOrigins::get)
+        ?: metadata.origin.takeIf { it == StreamPresentationOrigin.SNAPSHOT }
+}
+
+internal fun TimelineEntry.executionOrigin(block: OrderedTimelineBlock): StreamPresentationOrigin? = when (block) {
+    is OrderedTimelineBlock.Thought -> presentation?.origin
+    is OrderedTimelineBlock.ToolCall -> if (block.fromSnapshotText) StreamPresentationOrigin.SNAPSHOT else toolOrigin(block.nativeStepId)
+    is OrderedTimelineBlock.Other -> null
+}
+
+internal fun TimelineEntry.hasPotentialExecutionBlocks(): Boolean =
+    hasExecutionSteps || hasReasoningSteps || mayContainExecutionMarkup(text)
+
+internal fun TimelineEntry.orderedAssistantBlocks(): List<OrderedTimelineBlock> = runCatching {
+    buildOrderedEntryBlocks(entry = this, nativeSteps = allNativeSteps())
+}.getOrElse {
+    if (text.isBlank()) emptyList() else listOf(OrderedTimelineBlock.Other(TimelineBlock.Paragraph(text)))
 }
 
 /** 保留等待补名的空名称，避免领域快照合并为两份空名称补出通用标签。 */
@@ -1232,9 +1323,8 @@ private fun GenerationState?.isActiveExecution(): Boolean =
         this == GenerationState.CANCEL_REQUESTED
 
 /** 只有助手消息或明确的执行事实能进入执行段，审批与系统导航行始终独立。 */
-private fun isExecutionEligible(entry: TimelineEntry): Boolean =
-    !entry.failureDiagnostic &&
-    !entry.isUser && (entry.sender == "assistant" || entry.executionFact) &&
+internal fun isExecutionEligible(entry: TimelineEntry): Boolean =
+    !entry.failureDiagnostic && !entry.isUser && (entry.sender == "assistant" || entry.executionFact) &&
         entry.approval == null && entry.systemThreadId == null
 
 /**

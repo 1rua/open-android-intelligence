@@ -6,6 +6,8 @@ import android.view.View
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -25,6 +27,7 @@ import com.openandroidintelligence.conversation.model.StreamPresentationOrigin.L
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin.SNAPSHOT
 import com.openandroidintelligence.conversation.state.StreamPresentationMetadata
 import com.openandroidintelligence.conversation.state.TimelineEntry
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.math.ceil
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -104,6 +107,59 @@ class StreamingReplyComposeTest {
         compose.waitForIdle()
         assertEquals(received, visibleReplyText())
         assertEquals(0, cursorPixelCount())
+    }
+
+    @Test fun 正在播放的气泡收到历史补拉后直接布局完整正文() {
+        val entries = mutableStateOf(emptyList<TimelineEntry>())
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            MaterialTheme {
+                MessageTimeline(entries.value, modifier = Modifier.width(320.dp))
+            }
+        }
+        val live = reply("字".repeat(150))
+        compose.runOnIdle { entries.value = listOf(live) }
+        advanceUntilText { it.length in 2 until live.text.length }
+
+        val snapshot = live.copy(text = "字".repeat(240), presentation = StreamPresentationMetadata(SNAPSHOT, 2))
+        compose.runOnIdle { entries.value = listOf(snapshot) }
+        // 事实重组、帧驱动接收、正文布局分别使用一帧。
+        repeat(3) { compose.mainClock.advanceTimeByFrame() }
+        compose.waitForIdle()
+        assertEquals(snapshot.text, visibleReplyText())
+    }
+
+    @Test fun 同一帧内发布快照再发布实时更新时历史前缀直接布局() {
+        val entries = MutableStateFlow(emptyList<TimelineEntry>())
+        val composedRevisions = mutableListOf<Long>()
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            val current = entries.collectAsState().value
+            SideEffect { current.singleOrNull()?.presentation?.revision?.let(composedRevisions::add) }
+            MaterialTheme {
+                MessageTimeline(current, modifier = Modifier.width(320.dp))
+            }
+        }
+        val firstLive = reply("字".repeat(80))
+        compose.runOnIdle { entries.value = listOf(firstLive) }
+        advanceUntilText { it.length in 2 until firstLive.text.length }
+
+        val restored = "字".repeat(160)
+        val snapshot = firstLive.copy(text = restored, presentation =
+            StreamPresentationMetadata(SNAPSHOT, 2, snapshotTextLength = restored.length))
+        val next = snapshot.copy(text = restored + "字".repeat(80), presentation =
+            StreamPresentationMetadata(LIVE, 3, snapshotTextLength = restored.length))
+        compose.runOnIdle {
+            entries.value = listOf(snapshot)
+            entries.value = listOf(next)
+        }
+        repeat(3) { compose.mainClock.advanceTimeByFrame() }
+        compose.waitForIdle()
+        compose.runOnIdle { assertEquals(setOf(1L, 3L), composedRevisions.toSet()) }
+        val first = visibleReplyText()
+        assertEquals(restored, first)
+        val progressed = advanceUntilText { it.length in (first.length + 1) until next.text.length }
+        assertTrue(progressed.startsWith(restored))
     }
 
     private fun advanceUntilText(predicate: (String) -> Boolean): String {

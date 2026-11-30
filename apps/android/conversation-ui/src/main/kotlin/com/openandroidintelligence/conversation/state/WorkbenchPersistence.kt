@@ -56,6 +56,8 @@ data class WorkbenchCheckpoint(
     val composerDrafts: List<SavedComposerDraft> = emptyList(),
     val pendingSubmissions: List<SavedSubmission> = emptyList(),
     val draftVersion: Long = draftRevision,
+    /** 读取时由当前会话的完整镜像确定，草稿检查点本身不能证明历史完整。 */
+    val hasCompleteHistory: Boolean = false,
 )
 
 interface WorkbenchPersistence {

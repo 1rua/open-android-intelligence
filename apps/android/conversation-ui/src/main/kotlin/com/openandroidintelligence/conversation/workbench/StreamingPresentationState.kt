@@ -38,7 +38,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
     private var streaming = false
     private var lastFrameNanos: Long? = null
     private var drainDeadlineNanos: Long? = null
-    private var speed = 40.0
+    private var speed = BaseSpeed
     private var credit = 0.0
     private val boundaries = mutableListOf(0)
     private val sources = ArrayDeque<SourceRange>()
@@ -56,6 +56,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         streaming: Boolean,
         nowNanos: Long,
         revealFromOffset: Int = 0,
+        snapshotTextLength: Int = 0,
     ): StreamingRevealAdvance {
         val unchanged = StreamingRevealAdvance(revealOffset, revealOffset)
         // 旧事件可能没有内容修订号（统一为 0）；同修订的合法前缀追加仍须接收，
@@ -67,6 +68,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         }
         val oldText = receivedText
         val oldOffset = revealOffset
+        val newerRevision = revision > this.revision
         this.revision = revision
         // 已确认终态之后迟到的 STREAMING 只能补正文，不能复活光标和无限排空时钟。
         this.streaming = streaming && drainDeadlineNanos == null
@@ -86,9 +88,29 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
         }
         val restart = boundaries.getOrElse((boundaries.size - 2).coerceAtLeast(0)) { 0 }
         rebuildBoundaries(restart)
-        if (!enrolled && origin == StreamPresentationOrigin.SNAPSHOT) {
-            revealOffset = text.length
+        val restoredEnd = when {
+            origin == StreamPresentationOrigin.SNAPSHOT && (!enrolled || newerRevision) -> text.length
+            // 合并后的 LIVE 也能带来本帧首次收到的历史补文。同文回执及已收范围保留原有进度。
+            origin == StreamPresentationOrigin.LIVE && snapshotTextLength > oldText.length && snapshotTextLength <= text.length -> {
+                val offset = maxOf(snapshotTextLength, revealFromOffset.coerceAtMost(text.length))
+                val index = boundaryFloor(offset)
+                // 续接历史尾字的组合符或连接符随完整字素静默上屏。
+                if (boundaries[index] == offset) offset else boundaries[index + 1]
+            }
+            else -> 0
+        }
+        if (restoredEnd > 0) {
+            revealOffset = if (origin == StreamPresentationOrigin.SNAPSHOT) restoredEnd
+                else minOf(restoredEnd, safeEnd()).coerceAtLeast(oldOffset)
+            sources.clear()
+            credit = 0.0
+            speed = BaseSpeed
             lastFrameNanos = nowNanos
+            if (restoredEnd < text.length) {
+                enrolled = true
+                appendSource(restoredEnd, text.length, live = true)
+                if (!this.streaming && drainDeadlineNanos == null) drainDeadlineNanos = nowNanos + DrainNanos
+            }
             return StreamingRevealAdvance(oldOffset, revealOffset, corrected = true)
         }
         val firstLive = !enrolled
@@ -133,7 +155,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
             return StreamingRevealAdvance(oldOffset, oldOffset)
         }
         val seconds = elapsed.coerceAtMost(100_000_000L) / 1_000_000_000.0
-        val desired = 40.0 + remaining / 0.35
+        val desired = BaseSpeed + remaining / 0.35
         speed += (desired - speed) * (1.0 - exp(-seconds / 0.12))
         val deadline = drainDeadlineNanos
         val effectiveSpeed = if (deadline == null) speed else max(speed,
@@ -197,6 +219,7 @@ class StreamingPresentationState(initialText: String = "", initialRevision: Long
     }
 
     private companion object {
+        const val BaseSpeed = 40.0
         const val FrameNanos = 33_333_333L
         const val DrainNanos = 250_000_000L
     }

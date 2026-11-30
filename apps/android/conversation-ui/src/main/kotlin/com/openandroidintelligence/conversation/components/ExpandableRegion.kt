@@ -1,9 +1,7 @@
 package com.openandroidintelligence.conversation.components
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.ExperimentalAnimationApi
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.Transition
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -45,28 +43,6 @@ fun ExpandableRegion(
 ) {
     AnimatedVisibility(
         visible = expanded,
-        modifier = modifier,
-        enter = AppTransitions.disclosureExpandVertical(reduced),
-        exit = AppTransitions.disclosureCollapseVertical(reduced),
-    ) {
-        Column(content = content)
-    }
-}
-
-/**
- * 共享父级 [Transition] 的展开/折叠容器重载，适用于工作区等多行同频折叠/展开场景：
- * 所有子项挂载在同一 [Transition] 上同步推进并在动画收敛后安全卸载，且与独立 [ExpandableRegion] 共享同一套动效令牌。
- */
-@OptIn(ExperimentalAnimationApi::class)
-@Composable
-fun ExpandableRegion(
-    transition: Transition<Boolean>,
-    modifier: Modifier = Modifier,
-    reduced: Boolean = LocalMotionPolicy.current.isReduced,
-    content: @Composable ColumnScope.() -> Unit,
-) {
-    transition.AnimatedVisibility(
-        visible = { it },
         modifier = modifier,
         enter = AppTransitions.disclosureExpandVertical(reduced),
         exit = AppTransitions.disclosureCollapseVertical(reduced),

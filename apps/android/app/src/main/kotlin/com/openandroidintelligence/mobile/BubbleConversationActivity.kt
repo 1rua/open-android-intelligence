@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
@@ -26,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchController
+import com.openandroidintelligence.conversation.components.OpeningHistoryStatus
 import com.openandroidintelligence.conversation.components.noticeText
 import com.openandroidintelligence.conversation.components.readableFailure
 import com.openandroidintelligence.conversation.motion.MotionSpecs
@@ -215,14 +217,15 @@ private fun BubbleConversationContent(runtime: RemoteRuntime, target: ReplyNotif
 }
 
 @Composable
-private fun BubbleChat(
+internal fun BubbleChat(
     controller: WorkbenchController,
     status: NativeConversationStatus?,
     pickers: ConversationAttachmentPickers,
     modifier: Modifier,
 ) {
     val state by controller.state.collectAsState()
-    val entries = (state.timeline as? Loadable.Ready)?.value.orEmpty()
+    val displayedTimeline = state.displayedTimeline
+    val entries = (displayedTimeline as? Loadable.Ready)?.value.orEmpty()
     val displayItems = rememberTimelineDisplayItems(entries, state.activeThreadId, state.generation, state.generationId)
     val presentations = rememberStreamingPresentations(entries, controller to state.activeThreadId, generation = state.generation)
     val executionTiming = rememberExecutionTimingStore(state.activeThreadId)
@@ -235,6 +238,16 @@ private fun BubbleChat(
     val downloadAction: ((String) -> Unit)? =
         if (controller.downloadsSupported) controller::downloadAttachment else null
     val list = rememberLazyListState()
+    var initialHistoryPositioned by rememberSaveable(state.activeThreadId) { mutableStateOf(false) }
+    val positionInitialHistory = !initialHistoryPositioned && state.openingSubmissionRows.isEmpty() &&
+        (state.timeline is Loadable.Ready || state.timeline is Loadable.Empty)
+    SideEffect {
+        if (positionInitialHistory) {
+            // 发送反馈可以先显示，完整历史到达时让列表的首次测量直接定位到最新行。
+            if (displayItems.isNotEmpty()) list.requestScrollToItem(displayItems.lastIndex)
+            initialHistoryPositioned = true
+        }
+    }
     val scope = rememberCoroutineScope()
     var followLatest by remember(state.activeThreadId) { mutableStateOf(true) }
     val nearLatest by remember { derivedStateOf {
@@ -251,13 +264,16 @@ private fun BubbleChat(
     var tailHeight by remember(state.activeThreadId) { mutableIntStateOf(0) }
     var tailKey by remember(state.activeThreadId) { mutableStateOf<String?>(null) }
     LaunchedEffect(displayItems.lastOrNull()?.key, entries.lastOrNull()?.text) {
-        if (displayItems.isNotEmpty() && followLatest && !list.isScrollInProgress) {
+        if (!positionInitialHistory && displayItems.isNotEmpty() && followLatest && !list.isScrollInProgress) {
             list.animateScrollToItem(displayItems.lastIndex)
         }
     }
     Column(modifier.fillMaxWidth()) {
         if (status != null) Text(status.label(), Modifier.padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceTiny), style = MaterialTheme.typography.labelMedium)
-        when (val timeline = state.timeline) {
+        if (state.openingSubmissionRows.isNotEmpty()) {
+            OpeningHistoryStatus(state.timeline, controller::retryTimeline, Modifier.padding(horizontal = Dimensions.SpaceCompact))
+        }
+        when (val timeline = displayedTimeline) {
             Loadable.Idle, Loadable.Loading -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
             is Loadable.Failed -> Column(Modifier.weight(1f).padding(Dimensions.SpaceCompact)) {
                 Text(readableFailure(timeline.code))

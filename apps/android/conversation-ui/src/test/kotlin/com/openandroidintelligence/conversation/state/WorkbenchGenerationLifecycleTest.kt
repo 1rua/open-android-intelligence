@@ -70,13 +70,33 @@ class WorkbenchGenerationLifecycleTest {
             runCurrent()
             val newClient = repository.sent.single().clientMessageId
             assertNull(repository.generationId.value)
+            val failure = if (status == AgentMessageStatus.FAILED) ConversationFailure(
+                origin = ConversationFailureOrigin.REMOTE,
+                code = "HERMES_REJECTED",
+                message = "远端拒绝本次请求",
+                details = "远端返回的原始详情",
+            ) else null
             repository.events.emit(terminal("gen_new", status).copy(
-                messageId = "new_user", clientMessageId = newClient,
+                messageId = "new_user", clientMessageId = newClient, failure = failure,
             ))
             runCurrent()
             assertEquals(if (status == AgentMessageStatus.COMPLETED) GenerationState.COMPLETED else GenerationState.FAILED,
                 controller.state.value.generation)
-            assertEquals(status, rows(controller).single { it.clientMessageId == newClient }.messageStatus)
+            val timeline = rows(controller)
+            val userRow = timeline.single { it.isUser }
+            assertEquals(newClient, userRow.clientMessageId)
+            assertEquals(status, userRow.messageStatus)
+            assertEquals("新问题", userRow.text)
+            val diagnostics = timeline.filter { it.failureDiagnostic }
+            if (failure == null) {
+                assertTrue("完成回执不应产生失败诊断", diagnostics.isEmpty())
+            } else {
+                val diagnostic = diagnostics.single()
+                assertNotEquals(userRow.key, diagnostic.key)
+                assertEquals(newClient, diagnostic.clientMessageId)
+                assertEquals("gen_new", diagnostic.generationId)
+                assertEquals(failure, diagnostic.failure)
+            }
             controller.close()
         }
     }

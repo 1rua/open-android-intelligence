@@ -112,6 +112,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     private var surfaceVisible = true
     private var prepared = false
     private var preparedKey: String? = null
+    private var preparedEntries = initial
     internal var frame by mutableStateOf<StreamingPresentationFrame?>(null)
         private set
     internal var hasPending by mutableStateOf(false)
@@ -127,6 +128,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
     internal fun prepare(entries: List<TimelineEntry>, pageVisible: Boolean) {
         surfaceVisible = pageVisible
         prepared = true
+        preparedEntries = entries
         preparedKey = entries.lastOrNull(::canStart)?.key
     }
 
@@ -154,6 +156,9 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
         val slot = thoughtSlots[thoughtKey]
         if (slot != null) return slot.frame
         if (!live || thoughtKey in initialThoughtBaselines) return null
+        // 组合会先于帧驱动运行。快照中的在途思考直接显示已收到的内容。
+        val ownerKey = thoughtKey.substringBeforeLast(":thought:")
+        if (preparedEntries.lastOrNull { it.key == ownerKey }?.presentation?.origin == StreamPresentationOrigin.SNAPSHOT) return null
         return StreamingPresentationFrame("", active = true, batchId = 0L, start = 0, end = 0)
     }
 
@@ -201,7 +206,8 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
         } == true
         sourceStart = source.start(incoming)
         val advance = state.update(incoming.text, metadata.revision, metadata.origin,
-            incoming.isStreaming && !scopedTerminal && !ownedTerminal, now, revealFromOffset = sourceStart)
+            incoming.isStreaming && !scopedTerminal && !ownedTerminal, now,
+            revealFromOffset = sourceStart, snapshotTextLength = metadata.snapshotTextLength)
         publish(state, advance)
         refreshHasPending()
         rememberAll(entries)
@@ -337,11 +343,25 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
             val entryStreaming = entry.isStreaming && !scopedTerminal && !ownedTerminal
             val origin = entry.presentation?.origin ?: StreamPresentationOrigin.LIVE
 
+            val nativeSteps = if (entry.timelineSteps.isNotEmpty()) entry.executionSteps else emptyList()
+            val snapshotEnd = entry.presentation?.snapshotTextLength ?: 0
+            val previousLength = observationFor(entry)?.length ?: 0
+            val restoredThoughts = if (origin == StreamPresentationOrigin.LIVE &&
+                snapshotEnd in (previousLength + 1)..entry.text.length && entry.text.contains("<think", ignoreCase = true)) {
+                // 按同一正文解析规则投影恢复前缀。原生思考的独立文本不使用正文偏移。
+                buildOrderedEntryBlocks(entry.copy(text = entry.text.take(snapshotEnd)), nativeSteps)
+                    .mapNotNull { (it as? OrderedTimelineBlock.Thought)?.takeIf { it.stepId == null }?.block?.thought }
+            } else emptyList()
             var ordinal = 0
-            structuredTimelineBlocks(entry).forEach { block ->
-                if (block !is TimelineBlock.ThoughtBlock) return@forEach
+            var inlineOrdinal = 0
+            for (thought in buildOrderedEntryBlocks(entry, nativeSteps)) {
+                if (thought !is OrderedTimelineBlock.Thought) continue
+                val block = thought.block
                 val key = "${entry.key}:thought:${ordinal++}"
                 val live = entryStreaming && !block.isComplete
+                val restoredLength = if (thought.stepId == null) {
+                    restoredThoughts.getOrNull(inlineOrdinal++)?.takeIf { block.thought.startsWith(it) }?.length ?: 0
+                } else 0
                 activeKeys += key
 
                 val existing = thoughtSlots[key]
@@ -355,7 +375,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
                         block.thought.startsWith(baseline)
                     if (!canStartNew && !canContinueFromBaseline) {
                         initialThoughtBaselines[key] = block.thought
-                        return@forEach
+                        continue
                     }
                     val slot = ThoughtSlot(
                         StreamingPresentationState(
@@ -365,9 +385,9 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
                     )
                     thoughtSlots[key] = slot
                     structureChanged = true
-                    updateThoughtSlot(slot, block.thought, origin, live, now)
+                    updateThoughtSlot(slot, block.thought, origin, live, now, restoredLength)
                 } else {
-                    updateThoughtSlot(existing, block.thought, origin, live, now)
+                    updateThoughtSlot(existing, block.thought, origin, live, now, restoredLength)
                 }
             }
         }
@@ -385,6 +405,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
         origin: StreamPresentationOrigin,
         live: Boolean,
         now: Long,
+        snapshotTextLength: Int,
     ) {
         if (text == slot.lastText && live == slot.lastLive && !slot.state.needsFrame) {
             if (!live && !slot.state.isPresenting && slot.frame?.active == true) {
@@ -401,6 +422,7 @@ class StreamingPresentationRegistry internal constructor(initial: List<TimelineE
             origin = origin,
             streaming = live,
             nowNanos = now,
+            snapshotTextLength = snapshotTextLength,
         )
         publishThought(slot, advance)
     }
