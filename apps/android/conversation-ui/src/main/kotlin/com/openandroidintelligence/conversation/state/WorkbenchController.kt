@@ -3194,6 +3194,7 @@ class WorkbenchController(
     fun adoptAssistantDraft(
         draftText: String,
         attachments: List<com.openandroidintelligence.conversation.model.AttachmentDraft>,
+        superseded: AssistantDraftSnapshot? = null,
     ): Int {
         if (closed) return attachments.size
         val verified = attachments.filter { it.state == AttachmentState.VERIFIED }
@@ -3205,10 +3206,17 @@ class WorkbenchController(
             }
         val keptIds = kept.map { it.id.value }.toSet()
         val coordinator = attachmentCoordinator
+        val previousIds = superseded?.attachments.orEmpty().mapTo(mutableSetOf()) { it.id.value }
+        val withdrawn = _state.value.attachments.map { it.id.value }.filter { it in previousIds && it !in keptIds }
+        withdrawn.forEach(::removeAttachment)
         update { state ->
             state.copy(
-                // 助手草稿为空 = 没有要交接的文字：保留用户在主 App 里已经写下的内容。
-                draft = if (draftText.isBlank()) state.draft else draftText,
+                // 重试时只撤回上次接管且主页面尚未修改的文字。
+                draft = when {
+                    draftText.isNotBlank() -> draftText
+                    superseded?.text?.isNotBlank() == true && state.draft == superseded.text -> ""
+                    else -> state.draft
+                },
                 // 助手侧没有附件 = 没有要交接的附件：保留主 App 现有附件列表。
                 attachments = if (kept.isEmpty()) state.attachments else kept,
             )

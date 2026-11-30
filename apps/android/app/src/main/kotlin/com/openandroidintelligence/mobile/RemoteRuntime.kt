@@ -170,6 +170,7 @@ class RemoteRuntime(
         val target: AssistantHandoffTarget,
         val draft: AssistantDraftSnapshot,
         val receiverThread: String?,
+        val receiverDraftVersion: Long,
     )
     private val handoffs = ConcurrentHashMap<String, CommittedAssistantHandoff>()
     private val assistantWrappers = ConcurrentHashMap<String, AssistantAttachmentDraftCoordinator>()
@@ -3266,13 +3267,17 @@ class RemoteRuntime(
             ) return@withLock AssistantHandoffResult.Rejected(AssistantHandoffReasons.attachmentsNotReady(context))
 
             val target = AssistantHandoffTarget(profile, account, endpointId(identity.endpoint), conversation)
-            val transfer = CommittedAssistantHandoff(target, draft, conversation ?: receiver.state.value.activeThreadId)
-            // 打开失败后允许补发回执。用户修改过草稿或增加附件时仍须交接本次内容。
-            if (handoffs[token] == transfer) return@withLock AssistantHandoffResult.Accepted(target)
+            val receiverThread = conversation ?: receiver.state.value.activeThreadId
+            val previous = handoffs[token]?.takeIf { it.target == target && it.receiverThread == receiverThread }
+            // 打开失败后允许补发回执。用户修改过草稿或附件时仍须交接本次内容。
+            if (previous?.draft == draft) return@withLock AssistantHandoffResult.Accepted(target)
             if (conversation != null && !receiver.openThreadFromAssistant(sender, conversation)) return@withLock notReady()
-            receiver.adoptAssistantDraft(draft.text, draft.attachments)
+            val superseded = previous?.let {
+                if (receiver.state.value.draftVersion == it.receiverDraftVersion) it.draft else it.draft.copy(text = "")
+            }
+            receiver.adoptAssistantDraft(draft.text, draft.attachments, superseded)
             assistantWrappers[token]?.let { wrapper -> draft.attachments.forEach { wrapper.disown(it.id.value) } }
-            handoffs[token] = transfer
+            handoffs[token] = CommittedAssistantHandoff(target, draft, receiverThread, receiver.state.value.draftVersion)
             AssistantHandoffResult.Accepted(target)
         }
     }

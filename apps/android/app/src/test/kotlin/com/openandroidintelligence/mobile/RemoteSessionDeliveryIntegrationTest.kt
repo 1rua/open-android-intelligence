@@ -451,8 +451,9 @@ class RemoteSessionDeliveryIntegrationTest {
         val historyReads = Channel<Unit>(Channel.UNLIMITED)
         var historyRecords: List<JsonValue> = emptyList()
         private val streamIds = java.util.concurrent.ConcurrentHashMap<String, String>()
-        val calls = mutableListOf<String>()
-        val sentFrames = mutableListOf<String>()
+        // RPC 回调和失败诊断同时读写，诊断必须读取稳定快照。
+        val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val sentFrames = java.util.concurrent.CopyOnWriteArrayList<String>()
         private val transfers = mutableMapOf<String, MutableList<ByteArray>>()
         fun followCount(thread: String): Int = streamIds.values.count { it == thread }
         suspend fun frame(method: String, params: JsonValue.JObject, thread: String = native) {
