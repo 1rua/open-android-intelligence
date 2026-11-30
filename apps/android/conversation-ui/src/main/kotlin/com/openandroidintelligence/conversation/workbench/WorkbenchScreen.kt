@@ -290,9 +290,14 @@ fun WorkbenchScreen(
 
     val subscriptionFailure = state.streamFailureDetail?.takeIf { it.conversationId == state.activeThreadId }
     val visibleNotice = state.notice?.takeUnless { it.startsWith("EVENTS_FAILED:") && subscriptionFailure != null }
-    LaunchedEffect(visibleNotice) {
-        if (visibleNotice != null) {
-            snackbar.showSnackbar(noticeText(visibleNotice))
+    val noticeLabel = when (visibleNotice) {
+        "EVENTS_FAILED:EVENT_STREAM_FAILED" -> stringResource(UiR.string.conv_failure_subscription)
+        null -> null
+        else -> noticeText(visibleNotice)
+    }
+    LaunchedEffect(visibleNotice, noticeLabel) {
+        if (visibleNotice != null && noticeLabel != null) {
+            snackbar.showSnackbar(noticeLabel)
             if (controller.state.value.notice == visibleNotice) controller.dismissNotice()
         }
     }

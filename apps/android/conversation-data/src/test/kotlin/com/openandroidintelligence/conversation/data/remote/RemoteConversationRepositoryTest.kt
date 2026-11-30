@@ -141,9 +141,11 @@ class RemoteConversationRepositoryTest {
         runCurrent()
         carrier.frames.emit(obj("method" to "session/update", "params" to obj("sessionId" to RemoteLocalIds.decode(local),
             "update" to obj("sessionUpdate" to "prompt_failed", "code" to "CLAUDE_UPSTREAM_ERROR",
+                "turnId" to "host-early", "clientRequestId" to "early",
                 "error" to obj("code" to -32603, "message" to "Provider HTTP 401", "data" to obj("provider" to "合成模型"))))))
         runCurrent()
-        response.complete(obj("accepted" to true, "stopReason" to "in_progress"))
+        assertEquals(GenerationState.FAILED, repo.generationState.value)
+        response.complete(obj("accepted" to true, "stopReason" to "in_progress", "generationId" to "host-early"))
         runCurrent()
 
         assertEquals(GenerationState.FAILED, repo.generationState.value)
@@ -178,6 +180,42 @@ class RemoteConversationRepositoryTest {
         assertEquals(1, diagnostics.map { it.id }.distinct().size)
         assertEquals("超过合成模型限制", diagnostics.last().failure?.details)
         assertEquals(1, repoEvents.filterIsInstance<VerifiedConversationEvent.MessageStatus>().count { it.status == AgentMessageStatus.FAILED })
+        repo.close()
+    }
+
+    @Test fun `Codex 线程错误凭轮次归属结算且旧开始帧不能重开旧轮`() {
+        val projection = RemoteTimelineProjection(local, backend = "codex")
+        val thread = RemoteLocalIds.decode(local)
+        fun record(method: String, params: JsonValue.JObject) = projection.accept(obj("method" to method, "params" to params))
+        record("turn/started", obj("threadId" to thread, "turnId" to "old"))
+        record("thread/status/changed", obj("threadId" to thread, "turnId" to "old", "status" to obj("type" to "systemError")))
+        assertEquals(GenerationState.FAILED, projection.generationState)
+        record("turn/started", obj("threadId" to thread, "turnId" to "new"))
+        record("turn/started", obj("threadId" to thread, "turnId" to "old"))
+        assertEquals("new", projection.generationId)
+        assertEquals(GenerationState.RUNNING, projection.generationState)
+    }
+
+    @Test fun `Harness 会话提示与同轮失败内容相同时只保留时间线错误`() = runTest {
+        val workspace = RemoteWorkspace(AgentEndpoint(key("first", "harness"), "一"), "/first")
+        val carrier = Carrier(workspace).apply { promptResult = { obj("generationId" to "T") } }
+        val repo = RemoteConversationRepository(carrier, workspace, backgroundScope, { local })
+        val message = "Provider HTTP 429"
+        val notice = obj("type" to "emit", "event" to "api-session/error", "args" to listOf(RemoteLocalIds.decode(local), message))
+        repo.submitMessage(local, OutgoingMessage(ClientMessageId("request"), "一"))
+        runCurrent()
+        carrier.frames.emit(notice)
+        runCurrent()
+        assertEquals(message, repo.streamFailureDetail.first()?.failure?.rawText)
+        carrier.frames.emit(obj("type" to "event", "event" to obj("seq" to 1, "type" to "turn/end", "data" to obj(
+            "turnId" to "T", "reason" to obj("kind" to "error", "error" to obj("message" to message)),
+        ))))
+        runCurrent()
+        assertEquals(message, repo.generationSnapshot.value.failure?.message)
+        assertNull(repo.streamFailureDetail.first())
+        carrier.frames.emit(notice)
+        runCurrent()
+        assertNull(repo.streamFailureDetail.first())
         repo.close()
     }
 

@@ -5,6 +5,7 @@ import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
+import kotlinx.coroutines.CancellationException
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.io.ByteArrayOutputStream
@@ -39,8 +40,16 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
             }
             val result = rpc.invoke("$prefix.transfer.commit", obj("transferId" to id), timeoutMs = timeoutMs)
             if (result.text("kind") == "inline") return result.at("response")?.unwrapJsonRpc() ?: JsonValue.JNull
-            if (result.text("transferId") != id) throw RemoteSessionException("REMOTE_INVALID_TRANSFER")
-            return readTransfer(result).unwrapJsonRpc()
+            val response = try {
+                if (result.text("transferId") != id) throw RemoteSessionException("REMOTE_INVALID_TRANSFER")
+                readTransfer(result)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                // commit 已到 Host，读回执失败不能证明 prompt 没有运行。
+                throw RemoteSessionException("REMOTE_RESPONSE_UNAVAILABLE", failure.conversationFailure(), RemoteDeliveryOutcome.UNKNOWN)
+            }
+            return response.unwrapJsonRpc()
         } finally {
             bytes.fill(0)
             if (dispatched) withContext(NonCancellable) {

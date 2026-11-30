@@ -923,7 +923,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
             val sameIdentity = matches(event.clientMessageId, event.generationId)
             val upgradesRequestId = clientMessageId == event.clientMessageId &&
                 generationId == "request:${event.clientMessageId.value}" && !event.generationId.isNullOrBlank()
-            if (!sameIdentity && !upgradesRequestId) return false
+            if (event.failure != null && !sameIdentity && !upgradesRequestId) return false
             if (event.revision == revision && (!sameIdentity || event.status != status)) return false
             val lateProgress = event.status == AgentMessageStatus.QUEUED || event.status == AgentMessageStatus.DELIVERED
             return !(sameIdentity && status == AgentMessageStatus.FAILED && lateProgress)
@@ -1402,7 +1402,8 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
             is VerifiedConversationEvent.MessageStatus -> {
                 val id=event.conversationId.value
                 val knownStatus = statusRevision(id,event.messageId)
-                if (knownStatus?.accepts(event) == false || isTombstoned(id,event.messageId)) return@transaction
+                if (knownStatus?.accepts(event) == false) return@transaction
+                val deleted = isTombstoned(id,event.messageId)
                 val atoms=loadSendAtoms(id)
                 val existing=atoms.firstOrNull { it.clientMessageId == event.clientMessageId || it.messageId == event.messageId }
                 // 身份映射分叉时丢弃这条事件：它不属于本地这个原子，带正确 clientMessageId 的
@@ -1413,15 +1414,15 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
                 val knownRow=baseline?.messages?.firstOrNull { it.id == event.messageId && isUserSender(it.sender) }
                 if (knownRow?.clientMessageId?.let { it != event.clientMessageId } == true) return@transaction
                 val rowGeneration = knownRow?.generationId
-                if (rowGeneration != null && event.generationId != null && rowGeneration != event.generationId &&
+                if (event.failure != null && rowGeneration != null && event.generationId != null && rowGeneration != event.generationId &&
                     !(rowGeneration == "request:${event.clientMessageId.value}" && knownRow?.clientMessageId == event.clientMessageId)
                 ) return@transaction
                 event.generationId?.let { generation -> saveGenerationFacts(associations=listOf(event.messageId,event.clientMessageId.value).map {
                     SavedMessageGeneration(id,it,generation,event.revision)
                 }) }
                 val generationId = event.generationId ?: knownStatus?.generationId ?: rowGeneration
-                val failure = if (event.status == AgentMessageStatus.FAILED) {
-                    if (existing?.delivery != MessageDeliveryMode.STEER) rememberFailedGeneration(id,event.generationId)
+                val failure = if (event.status == AgentMessageStatus.FAILED && !deleted) {
+                    if (event.failure != null && existing?.delivery != MessageDeliveryMode.STEER) rememberFailedGeneration(id,event.generationId)
                     preserveFailure(event.failure,knownStatus?.failure?.takeIf { knownStatus.matches(event.clientMessageId,event.generationId) })
                 } else null
                 val status = StatusRevision(event.status,event.revision,event.errorCode,failure,generationId,event.clientMessageId)

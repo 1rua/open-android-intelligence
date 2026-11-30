@@ -17,4 +17,8 @@ data class ConversationFailure(
 
 class ConversationFailureException(val failure: ConversationFailure) : IllegalStateException("CONVERSATION_FAILED")
 
-data class ConversationStreamFailure(val conversationId: String, val failure: ConversationFailure)
+data class ConversationStreamFailure(
+    val conversationId: String,
+    val failure: ConversationFailure,
+    val sessionNotice: Boolean = false,
+)

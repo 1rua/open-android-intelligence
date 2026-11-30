@@ -100,7 +100,7 @@ class RemoteConversationRepository(
     private val inFlightEventBarriers = MutableStateFlow(0)
     private val health = MutableStateFlow(StreamHealth.IDLE)
     override val streamHealth: Flow<StreamHealth> = health
-    private val streamFailures = ConcurrentHashMap<String, ConversationFailure>()
+    private val streamFailures = ConcurrentHashMap<String, ConversationStreamFailure>()
     private val activeStreamFailure = MutableStateFlow<ConversationStreamFailure?>(null)
     override val streamFailureDetail: Flow<ConversationStreamFailure?> = activeStreamFailure
     private val generation = RemoteGenerationState()
@@ -156,7 +156,7 @@ class RemoteConversationRepository(
     }
     fun activeConversationChanged() = generation.publish {
         val id = activeConversationId()
-        activeStreamFailure.value = id?.let { streamFailures[it]?.let { detail -> ConversationStreamFailure(id, detail) } }
+        activeStreamFailure.value = id?.let(streamFailures::get)
         val projection = id?.let(projections::get)
         projection?.let { synchronized(it) {
             val turnId = it.generationId
@@ -322,8 +322,12 @@ class RemoteConversationRepository(
                         if (sessionNotice?.getOrNull(0)?.stringValue() == sessionId) {
                             val detail = sessionNotice.getOrNull(1)?.let { remoteConversationFailure(it) }
                             if (detail != null) {
-                                streamFailures[id] = detail
-                                activeConversationChanged()
+                                val target = projection(id)
+                                val terminal = synchronized(target) { target.generationId?.let(target::terminal) }
+                                if (terminal?.failure?.containsNotice(detail) != true) {
+                                    streamFailures[id] = ConversationStreamFailure(id, detail, sessionNotice = true)
+                                    activeConversationChanged()
+                                }
                             }
                             return@collect
                         }
@@ -340,6 +344,13 @@ class RemoteConversationRepository(
                                 val ended = target.terminalGeneration?.takeIf { it.first == target.generationId }
                                     ?.let { it.first to target.submittedGenerationId }
                                 decoded to ended
+                            }
+                            if (ended != null) {
+                                val notice = streamFailures[id]
+                                val terminal = synchronized(target) { target.terminal(ended.first) }
+                                if (notice?.sessionNotice == true && terminal?.failure?.containsNotice(notice.failure) == true) {
+                                    streamFailures.remove(id, notice)
+                                }
                             }
                             if (ended != null) pending[id]?.let { turns -> synchronized(turns) {
                                 turns.values.filter { turn -> turn.generation == ended.first ||
@@ -369,8 +380,10 @@ class RemoteConversationRepository(
                     if (!opened.isCompleted) opened.completeExceptionally(cancelled)
                     throw cancelled
                 } catch (cause: Exception) {
-                    val detail = cause.conversationFailure() ?: ConversationFailure(ConversationFailureOrigin.UNKNOWN)
-                    streamFailures[id] = detail
+                    val detail = if (cause is RemoteRpcException && cause.origin == RemoteRpcFailureOrigin.LOCAL_TRANSPORT && cause.code == "RPC_TIMEOUT") {
+                        ConversationFailure(ConversationFailureOrigin.UNKNOWN, cause.code)
+                    } else cause.conversationFailure() ?: ConversationFailure(ConversationFailureOrigin.UNKNOWN)
+                    streamFailures[id] = ConversationStreamFailure(id, detail)
                     activeConversationChanged()
                     if (id == activeConversationId()) health.value = StreamHealth.FAILED
                     if (!opened.isCompleted) opened.completeExceptionally(ConversationFailureException(detail))
@@ -734,4 +747,10 @@ class RemoteConversationRepository(
         sessionLocks.clear()
         deliveryLocks.clear()
     }
+}
+
+/** 只合并显示内容，从会话提示文本绝不推导轮次归属或执行结果。 */
+private fun ConversationFailure.containsNotice(notice: ConversationFailure): Boolean {
+    val text = notice.message ?: notice.rawText ?: return false
+    return text == message || text == rawText || text == details
 }

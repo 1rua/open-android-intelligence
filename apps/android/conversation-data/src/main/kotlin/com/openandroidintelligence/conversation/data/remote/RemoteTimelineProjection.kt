@@ -729,9 +729,14 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     private fun recordTerminal(
         id: String, state: GenerationState, source: Source, failure: ConversationFailure? = null,
     ): List<VerifiedConversationEvent> {
-        val receipt = if (source.historical) terminals[resolveGeneration(id)]
-            ?: TerminalReceipt(id, state, source.time, failure)
-        else rememberTerminal(resolveGeneration(id), state, source.time, failure)
+        val identity = resolveGeneration(id)
+        val receipt = if (source.historical) {
+            val existing = terminals[identity]
+            if (existing?.state == GenerationState.FAILED && state == GenerationState.FAILED && failure != null) {
+                existing.copy(failure = existing.failure?.let { mergeConversationFailures(failure, it) } ?: failure)
+                    .also { terminals[identity] = it }
+            } else existing ?: TerminalReceipt(identity, state, source.time, failure)
+        } else rememberTerminal(identity, state, source.time, failure)
         return if (receipt.state == GenerationState.FAILED) failureRow(receipt.generationId, receipt.failure, source) else emptyList()
     }
 
@@ -1397,8 +1402,15 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 if (source.historical) {
                     if (startedTurnId != null) historicalTurnId = startedTurnId
                 } else {
-                    startedTurnId?.let(::confirmGeneration)
+                    startedTurnId?.takeUnless { terminal(it) != null }?.let(::confirmGeneration)
                 }
+            }
+            "thread/status/changed" -> {
+                if (backend != "codex" || params.text("threadId") != nativeSessionId || params.at("status")?.text("type") !in setOf("systemError", "failed")) return emptyList()
+                val turnId = params.nonBlankText("turnId") ?: return emptyList()
+                val failure = remoteConversationFailure(if (params.at("error") != null) params else params.at("status") ?: params)
+                val diagnostic = recordTerminal(turnId, GenerationState.FAILED, source, failure)
+                return if (!source.historical && generationId == turnId) finalizeStreaming("turn-system-error:$turnId", source) + diagnostic else diagnostic
             }
             "error" -> {
                 if (backend != "codex" || params.flag("willRetry") != false || params.text("threadId") != nativeSessionId) return emptyList()
@@ -1733,6 +1745,10 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                                 (ended?.let { recordTerminal(it, state, source, failure) } ?: emptyList())
                         }
                         val previousGeneration = generationId
+                        val request = update.nonBlankText("clientRequestId")?.let { "request:$it" }
+                        if (explicitId != null && request != null && request == submittedGenerationId && request == previousGeneration) {
+                            bindSubmittedGeneration(request, explicitId)
+                        }
                         val terminalId = explicitId ?: generationId ?: acpMessageId ?: nextAcpId("acp-turn")
                         if (generationId == null) generationId = terminalId
                         val diagnostic = recordTerminal(terminalId, state, source, failure)

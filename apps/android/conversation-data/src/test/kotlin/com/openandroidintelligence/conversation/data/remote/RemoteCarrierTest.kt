@@ -40,6 +40,22 @@ class RemoteCarrierTest {
     private suspend fun TestScope.repository(carrier: RemoteSessionCarrier) =
         RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, { null })
 
+    @Test fun `分片提交已确认收到但读回执被拒绝时送达结果未知`() = runTest {
+        val channel = Channel()
+        channel.result = { method, request -> when {
+            method.endsWith(".commit") -> obj("kind" to "chunked", "transferId" to request.requiredText("transferId"),
+                "totalBytes" to 42, "totalChunks" to 1)
+            method.endsWith(".read") -> throw com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException("METHOD_NOT_ALLOWED",
+                origin = com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin.REMOTE)
+            else -> obj()
+        } }
+        val failure = assertFailsWith<RemoteSessionException> {
+            RemoteCarrierWire(channel, "codex.app").call(obj("method" to "turn/start"), transfer = true)
+        }
+        assertEquals(com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome.UNKNOWN, failure.deliveryOutcome)
+        assertEquals("METHOD_NOT_ALLOWED", failure.failure?.code)
+    }
+
     @Test fun `Typert 双包装拒绝保留错误内容及结构化详情`() = runTest {
         val channel = Channel()
         channel.result = { method, _ ->
