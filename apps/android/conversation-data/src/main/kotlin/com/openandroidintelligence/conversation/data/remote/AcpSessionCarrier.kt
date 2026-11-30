@@ -26,13 +26,22 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         wire.call(obj("method" to method, "params" to params), transfer,
             if (method == "session/prompt") 10 * 60_000 else 30_000)
 
-    override suspend fun workspaces(): List<RemoteWorkspace> =
-        call("dsh/workspaceList", obj("backend" to backend)).listValue().map { row ->
-            val path = row.requiredText("path")
-            val key = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(channel.scope.origin), channel.scope.accountId,
-                channel.scope.hostDeviceId, BackendId(backend), path)
-            RemoteWorkspace(AgentEndpoint(key, row.text("title") ?: path, EndpointAvailability.AVAILABLE), path)
+    override suspend fun workspaces(): List<RemoteWorkspace> {
+        val entries = call("dsh/workspaceList", obj("backend" to backend)).listValue()
+        if (backend == "hermes" && entries.isEmpty()) {
+            // 首次使用时没有会话目录，请 Host 解析并确认默认工作目录。
+            val directory = call("dsh/directoryList", obj("path" to "."))
+            return listOf(workspaceFrom(directory))
         }
+        return entries.map(::workspaceFrom)
+    }
+
+    private fun workspaceFrom(row: JsonValue): RemoteWorkspace {
+        val path = row.requiredText("path")
+        val key = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(channel.scope.origin), channel.scope.accountId,
+            channel.scope.hostDeviceId, BackendId(backend), path)
+        return RemoteWorkspace(AgentEndpoint(key, row.text("title") ?: path, EndpointAvailability.AVAILABLE), path)
+    }
 
     override suspend fun sessions(workspace: RemoteWorkspace, page: PageRequest): RemoteSessionPage {
         if (page.cursor != null) throw RemoteSessionException("CURSOR_EXPIRED")
@@ -59,7 +68,8 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     override suspend fun history(sessionId: String, page: PageRequest): RemoteHistoryPage {
         if (page.cursor != null) throw RemoteSessionException("CURSOR_EXPIRED")
         val result = call("dsh/sessionHistory", obj("sessionId" to sessionId, "backend" to backend), transfer = true)
-        return RemoteHistoryPage(result.requiredArray("events"), activityKnown = false)
+        val records = result.requiredArray("events")
+        return RemoteHistoryPage(if (backend == "pi") records.withPiHistorySources(sessionId) else records, activityKnown = false)
     }
 
     override fun follow(sessionId: String): Flow<JsonValue> = wire.stream(

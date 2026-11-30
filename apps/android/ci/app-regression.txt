@@ -22,6 +22,7 @@ RemoteConnectionLifecycleTest
 RemoteNotificationHostBusTest
 RemoteWorkspaceUiDecouplingTest
 RemoteHarnessCatalogTest
+RemoteAcpHermesSwitchTest
 RemoteNewSessionNavigationTest
 RemoteSessionDeliveryIntegrationTest
 AccountAvatarTest
