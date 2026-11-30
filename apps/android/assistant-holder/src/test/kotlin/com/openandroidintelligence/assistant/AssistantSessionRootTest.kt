@@ -50,6 +50,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.RuntimeEnvironment
+import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
  * 助理根组合的行为回归。
@@ -167,6 +169,63 @@ class AssistantSessionRootTest {
             AssistantSurfaceState.EXPANDED_CONVERSATION,
             (controller.state as AssistantUiState.Visible).surface,
         )
+    }
+
+    @Test
+    fun `定格发送接纳后重新挂载仍显示原稿和流式回答`() {
+        val client = AssistantBridgeClient(RuntimeEnvironment.getApplication())
+        @Suppress("UNCHECKED_CAST")
+        val bridgeState = client.javaClass.getDeclaredField("current").apply { isAccessible = true }
+            .get(client) as MutableStateFlow<AssistantState>
+        val controller = AssistantSessionUiController()
+        controller.dispatch(AssistantUiEvent.SessionShown)
+        controller.dispatch(AssistantUiEvent.ScreenshotAvailable)
+        val screenshot = mutableStateOf<Bitmap?>(Bitmap.createBitmap(40, 40, Bitmap.Config.ARGB_8888))
+        var mounted by mutableStateOf(true)
+        val previews = AssistantLocalPreviews()
+        compose.setContent {
+            if (mounted) {
+                AssistantSessionContent(
+                    client = client,
+                    controller = controller,
+                    previews = previews,
+                    frozenScreenshot = screenshot,
+                    onExitFrozen = { screenshot.value = null },
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.runOnIdle {
+            bridgeState.value = AssistantState(
+                connected = true,
+                sessionId = "session-a",
+                activeThread = "thread-a",
+                acceptedSendRequestId = "request-a",
+                generation = AssistantGeneration.RUNNING,
+                timeline = listOf(
+                    userEntry("user-a", "本地原稿"),
+                    userEntry("assistant-a", "流式回答").copy(
+                        sender = "assistant", isUser = false, isStreaming = true,
+                    ),
+                ),
+            )
+        }
+        compose.waitForIdle()
+        assertEquals(AssistantOverlay.NONE, (controller.state as AssistantUiState.Visible).overlay)
+        compose.onNodeWithTag(ASSISTANT_EXPANDED_PANEL_TAG).assertIsDisplayed()
+        compose.onNodeWithText("本地原稿").assertIsDisplayed()
+        compose.onNodeWithText("流式回答", substring = true).assertIsDisplayed()
+
+        compose.runOnIdle { mounted = false }
+        compose.waitForIdle()
+        compose.runOnIdle { mounted = true }
+        compose.waitForIdle()
+        assertEquals(AssistantSurfaceState.EXPANDED_CONVERSATION, (controller.state as AssistantUiState.Visible).surface)
+        compose.onNodeWithTag(ASSISTANT_EXPANDED_PANEL_TAG).assertIsDisplayed()
+        compose.onNodeWithText("本地原稿").assertIsDisplayed()
+        compose.onNodeWithText("流式回答", substring = true).assertIsDisplayed()
+        client.dispose()
+        previews.close()
     }
 
     @Test

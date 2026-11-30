@@ -88,9 +88,7 @@ internal class AssistantAttachmentDraftCoordinator(
 /**
  * 为一个助手会话创建附件包装器，并**同时**登记到 [wrappers]。
  *
- * 创建与登记必须是同一个不可拆分的动作：原生与旧版 Gateway 两条分支都走这里，任何一条
- * 忘了登记，`prepareAssistantHandoff` 的 `disown` 就永远不会执行——浮层关闭时工作区退役，
- * 包装器会把刚迁给主 App 的草稿连同暂存文件一起 `discard`。旧版分支正是漏了这一步。
+ * 主工作台确认接管时，通过已登记的包装器移交附件归属。浮层关闭时，包装器只清理它仍持有的附件。
  *
  * @return 新建的包装器；[owning] 为 null（没有附件能力）时不创建也不登记。
  */

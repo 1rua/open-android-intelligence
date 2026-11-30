@@ -13,6 +13,8 @@ import android.os.Messenger
 import android.os.ParcelFileDescriptor
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_ALLOWED_KEYS
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSION
+import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
+import com.openandroidintelligence.conversation.assistant.AssistantHandoffState
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
 import org.junit.After
@@ -57,7 +59,7 @@ class AssistantBridgeClientTest {
     }
 
     private fun connect(
-        replyState: String? = """{"version":2,"revision":1,"connected":true}""",
+        replyState: String? = """{"version":2,"revision":1,"sessionId":"session-a","connected":true}""",
     ): AssistantBridgeClient {
         val context = BridgeContext()
         val target = AssistantBridgeClient(context).also { client = it }
@@ -77,16 +79,16 @@ class AssistantBridgeClientTest {
         return target
     }
 
-    private fun frame(version: Int, state: String): Message = Message.obtain().apply {
+    private fun frame(version: Int, state: String, bridgeToken: String = "test-session"): Message = Message.obtain().apply {
         data = Bundle().apply {
             putInt("version", version)
-            putString("token", "test-session")
+            putString("token", bridgeToken)
             putString("state", state)
         }
     }
 
-    private fun publish(version: Int, state: String) {
-        reply?.send(frame(version, state))
+    private fun publish(version: Int, state: String, bridgeToken: String = "test-session") {
+        reply?.send(frame(version, state, bridgeToken))
         shadowOf(Looper.getMainLooper()).idle()
     }
 
@@ -240,6 +242,197 @@ class AssistantBridgeClientTest {
     }
 
     // ---- 交接与文件附件 ----
+
+    @Test fun sendCarriesCurrentEditorTextAndRequestIdentity() {
+        val target = connect("""{"version":2,"revision":1,"sessionId":"session-a","connected":true}""")
+        assertTrue(target.send("本地原稿", "request-a"))
+        shadowOf(Looper.getMainLooper()).idle()
+        val command = sent.single { it.getString("command") == "send" }
+        assertEquals("本地原稿", command.getString("text"))
+        assertEquals("request-a", command.getString("sendRequestId"))
+    }
+
+    @Test fun oldFramesCannotOverwriteLocalEditsAndOnlyMatchingReceiptIsAccepted() {
+        val target = connect("""{"version":2,"revision":1,"sessionId":"session-a","connected":true}""")
+        target.updateDraft("原稿")
+        assertTrue(target.send("原稿", "request-a"))
+        target.updateDraft("新编辑")
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"sessionId":"session-a","connected":true,"draft":"原稿","sendReceipt":{"requestId":"other","clientMessageId":"m"}}""")
+        assertEquals("新编辑", target.state.value.draft)
+        assertEquals(null, target.state.value.acceptedSendRequestId)
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":3,"sessionId":"session-a","connected":true,"sendReceipt":{"requestId":"request-a","clientMessageId":"m"}}""")
+        assertEquals("新编辑", target.state.value.draft)
+        assertEquals("request-a", target.state.value.acceptedSendRequestId)
+    }
+
+    @Test fun acceptedReceiptIsConsumedOnlyOnce() {
+        val target = connect("""{"version":2,"revision":1,"sessionId":"session-a","connected":true}""")
+        target.updateDraft("原稿")
+        assertTrue(target.send("原稿", "request-a"))
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"sessionId":"session-a","connected":true,"sendReceipt":{"requestId":"request-a","clientMessageId":"m"}}""")
+        assertEquals("request-a", target.state.value.acceptedSendRequestId)
+        target.consumeAcceptedSend("request-a")
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":3,"sessionId":"session-a","connected":true,"sendReceipt":{"requestId":"request-a","clientMessageId":"m"}}""")
+        assertEquals(null, target.state.value.acceptedSendRequestId)
+        assertEquals("", target.state.value.draft)
+    }
+
+    @Test fun wrongSessionAndRejectedReceiptNeverAcceptSend() {
+        val target = connect("""{"version":2,"revision":1,"sessionId":"session-a","connected":true}""")
+        target.updateDraft("原稿")
+        assertTrue(target.send("原稿", "request-a"))
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"sessionId":"session-a","connected":true,"sendReceipt":{"requestId":"request-a"},"notice":{"message":"发送被拒绝"}}""")
+        assertEquals(null, target.state.value.acceptedSendRequestId)
+        assertEquals("原稿", target.state.value.draft)
+        assertTrue(target.send("原稿", "request-b"))
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":3,"sessionId":"session-b","connected":true,"sendReceipt":{"requestId":"request-b","clientMessageId":"m"}}""")
+        assertEquals(null, target.state.value.acceptedSendRequestId)
+    }
+
+    @Test fun reconnectingSessionReplaysPendingLocalDraft() {
+        val target = connect("""{"version":2,"revision":1,"sessionId":"session-a","connected":false,"sessionReady":false}""")
+        target.updateDraft("离线草稿")
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"sessionId":"session-a","connected":true,"sessionReady":true,"draft":""}""")
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("离线草稿", target.state.value.draft)
+        assertEquals("离线草稿", sent.last { it.getString("command") == "draft" }.getString("text"))
+    }
+
+    @Test fun sessionIdentityGapHidesDraftAndOnlyReplaysItAfterTheSameSessionIsReady() {
+        val target = connect()
+        target.updateDraft("未同步的原稿")
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"sessionId":null,"connected":false}""")
+        assertTrue(target.state.value.bridgeAvailable)
+        assertEquals("", target.state.value.draft)
+        assertEquals(listOf("未同步的原稿"), draftEdits())
+
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":3,"sessionId":"session-a","connected":true,"sessionReady":false}""")
+        assertEquals(listOf("未同步的原稿"), draftEdits())
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":4,"sessionId":"session-a","connected":true}""")
+        assertEquals("未同步的原稿", target.state.value.draft)
+        assertEquals(listOf("未同步的原稿", "未同步的原稿"), draftEdits())
+    }
+
+    @Test fun changingSessionAfterAnIdentityGapDiscardsOldEditsAndReceipts() {
+        val target = connect()
+        target.updateDraft("旧会话的原稿")
+        assertTrue(target.send("旧会话的原稿", "request-a"))
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"sessionId":null,"connected":false}""")
+        assertEquals("", target.state.value.draft)
+
+        publish(
+            ASSISTANT_BRIDGE_VERSION,
+            """{"version":2,"revision":3,"sessionId":"session-b","connected":true,"draft":"新会话的草稿","sendReceipt":{"requestId":"request-a","clientMessageId":"m"}}""",
+            bridgeToken = "bridge-token-b",
+        )
+        assertEquals("新会话的草稿", target.state.value.draft)
+        assertEquals(null, target.state.value.acceptedSendRequestId)
+        assertEquals(listOf("旧会话的原稿"), draftEdits())
+        assertTrue(target.send("新会话的草稿", "request-b"))
+        shadowOf(Looper.getMainLooper()).idle()
+        val send = sent.last { it.getString("command") == "send" }
+        assertEquals("bridge-token-b", send.getString("token"))
+        assertEquals("新会话的草稿", send.getString("text"))
+    }
+
+    @Test fun sameSessionCanRecoverAnAlreadyEchoedDraft() {
+        val target = connect()
+        target.updateDraft("已回显的原稿")
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"sessionId":"session-a","connected":true,"draft":"已回显的原稿"}""")
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":3,"sessionId":null,"connected":false}""")
+        assertEquals("", target.state.value.draft)
+        assertEquals(listOf("已回显的原稿"), draftEdits())
+
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":4,"sessionId":"session-a","connected":true}""")
+        assertEquals("已回显的原稿", target.state.value.draft)
+        assertEquals(listOf("已回显的原稿", "已回显的原稿"), draftEdits())
+    }
+
+    @Test fun sameSessionWaitsForTheOriginalSendReceiptBeforeReplayingAnEdit() {
+        val target = connect()
+        target.updateDraft("已提交的原稿")
+        assertTrue(target.send("已提交的原稿", "request-a"))
+        target.updateDraft("发送后的编辑")
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"sessionId":null,"connected":false,"sendReceipt":{"requestId":"request-a","clientMessageId":"m"}}""")
+        assertEquals(null, target.state.value.acceptedSendRequestId)
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":3,"sessionId":"session-a","connected":true}""")
+        assertEquals("发送后的编辑", target.state.value.draft)
+        assertEquals(listOf("已提交的原稿", "发送后的编辑"), draftEdits())
+        assertFalse(target.send("发送后的编辑", "request-b"))
+
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":4,"sessionId":"session-a","connected":true,"sendReceipt":{"requestId":"request-a","clientMessageId":"m"}}""")
+        assertEquals("request-a", target.state.value.acceptedSendRequestId)
+        assertEquals("发送后的编辑", target.state.value.draft)
+        assertEquals(listOf("已提交的原稿", "发送后的编辑", "发送后的编辑"), draftEdits())
+        assertEquals("request-a", sent.single { it.getString("command") == "send" }.getString("sendRequestId"))
+    }
+
+    private fun draftEdits() = sent.filter { it.getString("command") == "draft" }.map { it.getString("text") }
+
+    @Test fun restoringSessionRestoresUnrelatedScreenshotAdvisory() {
+        val target = connect("""{"version":2,"revision":1,"sessionId":"session-a","connected":true,"sessionReady":false}""")
+        target.showAdvisory("截图不可用")
+        target.showHandoffAdvisory("会话尚未就绪")
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"sessionId":"session-a","connected":true,"sessionReady":true}""")
+        assertEquals("截图不可用", target.state.value.advisory)
+    }
+
+    @Test fun editingAfterMainAppFailsToOpenRequiresAnotherHandoffReceipt() {
+        val target = connect()
+        val attempted = mutableListOf<Pair<String?, AssistantHandoffKey>>()
+        var committed = 0
+        val coordinator = AssistantHandoffCoordinator(
+            client = target,
+            onFinished = {},
+            onPrepared = { result, key ->
+                attempted += result.conversationId to key
+                attempted.size != 1
+            },
+            onCommitted = { committed++ },
+        )
+        fun publishHandoff(revision: Int, requestId: String, thread: String, phase: AssistantHandoffState) {
+            publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":$revision,"sessionId":"session-a","connected":true,"handoff":{"handoffId":"$requestId","state":"${phase.name}","conversationId":"$thread"}}""")
+        }
+
+        try {
+            coordinator.request()
+            shadowOf(Looper.getMainLooper()).idle()
+            val firstId = sent.single { it.getString("command") == "handoff" }.getString("handoffId").orEmpty()
+            publishHandoff(2, firstId, "thread-before", AssistantHandoffState.PREPARED)
+            val first = "thread-before" to AssistantHandoffKey("session-a", firstId)
+            assertEquals(listOf(first), attempted)
+            assertEquals(firstId, sent.single { it.getString("command") == "handoff.cancel" }.getString("handoffId"))
+            assertEquals(0, committed)
+
+            val afterFirstAttempt = sent.size
+            target.updateDraft("打开失败后继续编辑")
+            coordinator.request()
+            shadowOf(Looper.getMainLooper()).idle()
+            val commands = sent.drop(afterFirstAttempt)
+            assertEquals(listOf("draft", "handoff"), commands.map { it.getString("command") })
+            assertEquals("打开失败后继续编辑", commands.first().getString("text"))
+            val secondId = commands.last().getString("handoffId").orEmpty()
+            assertTrue(secondId.isNotBlank() && firstId != secondId)
+
+            publishHandoff(3, firstId, "thread-before", AssistantHandoffState.PREPARED)
+            assertEquals(listOf(first), attempted)
+            publishHandoff(4, secondId, "thread-after", AssistantHandoffState.PREPARED)
+            assertEquals(listOf(first, "thread-after" to AssistantHandoffKey("session-a", secondId)), attempted)
+            publishHandoff(5, firstId, "thread-before", AssistantHandoffState.ACCEPTED)
+            assertEquals(0, committed)
+            publishHandoff(6, secondId, "thread-after", AssistantHandoffState.ACCEPTED)
+            assertEquals(1, committed)
+        } finally {
+            coordinator.reset()
+        }
+    }
+
+    @Test fun handoffCarriesAbsoluteDeadline() {
+        val target = connect()
+        assertTrue(target.requestHandoff("handoff-1", 12345L))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(12345L, sent.single { it.getString("command") == "handoff" }.getLong("deadlineElapsedRealtimeMs"))
+    }
 
     /**
      * 交接命令**只**多带一个请求代次。

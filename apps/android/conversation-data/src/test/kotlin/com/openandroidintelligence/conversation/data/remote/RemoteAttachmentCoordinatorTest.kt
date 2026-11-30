@@ -7,7 +7,14 @@ import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.io.ByteArrayInputStream
 import java.util.Base64
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
@@ -19,6 +26,52 @@ import org.junit.Test
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class RemoteAttachmentCoordinatorTest {
+    @Test
+    fun `同一工作区重连保留临时附件和进行中的本地校验`() = runTest {
+        val started = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val staging = object : LocalAttachmentStagingStore {
+            val deleted = mutableListOf<String>()
+            override fun stage(selection: LocalAttachmentSelection, onBytesStaged: (Long) -> Unit, isCancelled: () -> Boolean): StagedAttachmentContent {
+                onBytesStaged(2)
+                started.countDown()
+                check(finish.await(10, TimeUnit.SECONDS))
+                check(!isCancelled())
+                return StagedAttachmentContent("local", 3, "hash")
+            }
+            override fun openStream(stagedId: String) = ByteArrayInputStream(byteArrayOf(1, 2, 3))
+            override fun delete(stagedId: String) { deleted += stagedId }
+            override fun cleanupExpired(nowMillis: Long, maxAgeMillis: Long) = Unit
+            override fun cleanup() = Unit
+        }
+        val recovery = Recovery()
+        val state = RemoteAttachmentCoordinator.DraftState()
+        val oldScope = CoroutineScope(Job() + Dispatchers.IO)
+        val old = RemoteAttachmentCoordinator(TestCarrier("dsh"), oldScope, staging, recovery, draftState = state)
+        val draft = old.prepare(LocalAttachmentSelection("image.png", "image/png", AttachmentContentSource { ByteArrayInputStream(byteArrayOf()) }, recoverAfterRestart = false))
+        try {
+            assertTrue(withContext(Dispatchers.IO) { started.await(5, TimeUnit.SECONDS) })
+            oldScope.cancel()
+            val next = RemoteAttachmentCoordinator(TestCarrier("dsh"), backgroundScope, staging, recovery, draftState = state)
+            assertEquals(2L, next.observe(draft.id.value).first().transferredBytes)
+            finish.countDown()
+            next.observe(draft.id.value).first { it.state == AttachmentState.VERIFIED }
+            assertEquals(draft.id, next.restoredDrafts().single().id)
+            assertTrue(recovery.records.isEmpty())
+            assertTrue(RemoteAttachmentCoordinator(TestCarrier("dsh"), backgroundScope, staging, recovery).restoredDrafts().isEmpty())
+            assertEquals("image", next.promptContent(RemoteLocalIds.encode("session"), draft.id.value).single().text("type"))
+            val observer = next.observe(draft.id.value)
+            next.discard(draft.id.value)
+            assertEquals(listOf("local"), staging.deleted)
+            assertEquals(AttachmentState.TERMINAL_FAILURE, next.observe(draft.id.value).first().state)
+            assertEquals(AttachmentState.TERMINAL_FAILURE, observer.first().state)
+        } finally {
+            finish.countDown()
+            oldScope.cancel()
+            state.close()
+        }
+    }
+
     private class Recovery(var records: List<RecoveredAttachmentDraft> = emptyList()) : AttachmentDraftRecoveryStore {
         override fun load() = records
         override fun save(records: List<RecoveredAttachmentDraft>) { this.records = records }

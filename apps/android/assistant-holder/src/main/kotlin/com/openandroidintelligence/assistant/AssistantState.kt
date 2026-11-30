@@ -6,6 +6,7 @@ import androidx.annotation.StringRes
 import com.openandroidintelligence.conversation.assistant.AssistantAttachmentDto
 import com.openandroidintelligence.ui.resources.R as UiR
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffDto
+import com.openandroidintelligence.conversation.assistant.AssistantSendReceiptDto
 import com.openandroidintelligence.conversation.assistant.decodeState
 import com.openandroidintelligence.conversation.assistant.decodeTimeline
 import com.openandroidintelligence.conversation.model.GenerationState
@@ -29,6 +30,9 @@ import com.openandroidintelligence.conversation.state.TimelineEntry
 internal data class AssistantState(
     val bridgeAvailable: Boolean = true,
     val connected: Boolean = false,
+    val sessionReady: Boolean = connected,
+    val acceptedSendRequestId: String? = null,
+    val sendReceipt: AssistantSendReceiptDto? = null,
     /** 当前账号投影；未连接或账号不匹配时为 null。不含凭据。 */
     val account: AssistantAccount? = null,
     /** 当前会话身份；服务端在每次 `session.new` 时更换。 */
@@ -68,7 +72,7 @@ internal data class AssistantState(
         get() = GenerationState.entries.firstOrNull { it.name == generation }
 
     /** 主进程只在「桥接可用且已连接当前账号」时才允许读写对话内容。 */
-    val canInteract: Boolean get() = bridgeAvailable && connected
+    val canInteract: Boolean get() = bridgeAvailable && connected && sessionReady
 
     val isGenerating: Boolean
         get() = generation == AssistantGeneration.QUEUED ||
@@ -118,6 +122,8 @@ internal fun parseAssistantState(payload: String): AssistantState? {
         }
     return AssistantState(
         connected = dto.connected,
+        sessionReady = dto.sessionReady,
+        sendReceipt = dto.sendReceipt,
         account = account,
         sessionId = dto.sessionId,
         revision = dto.revision,
@@ -150,6 +156,7 @@ internal fun parseAssistantState(payload: String): AssistantState? {
 internal fun AssistantState.gatewayStatusResId(): Int = when {
     !bridgeAvailable -> UiR.string.assistant_gateway_status_disconnected_service
     !connected -> UiR.string.assistant_gateway_status_disconnected_gateway
+    !sessionReady -> UiR.string.assistant_handoff_target_session_not_ready
     isStopping -> UiR.string.assistant_gateway_status_stopping
     isGenerating -> UiR.string.assistant_gateway_status_generating
     else -> UiR.string.assistant_gateway_status_connected
@@ -163,6 +170,7 @@ internal fun AssistantState.gatewayStatusLabel(context: Context): String =
 internal fun AssistantState.composerBlockReasonResId(): Int? = when {
     !bridgeAvailable -> UiR.string.assistant_composer_block_service_unavailable
     !connected -> UiR.string.assistant_composer_block_gateway_disconnected
+    !sessionReady -> UiR.string.assistant_handoff_target_session_not_ready
     hasUnknownOutcome -> UiR.string.assistant_composer_block_outcome_unknown
     else -> null
 }

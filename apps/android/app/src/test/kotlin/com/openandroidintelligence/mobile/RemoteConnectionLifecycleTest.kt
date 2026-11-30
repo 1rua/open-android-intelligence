@@ -1422,6 +1422,34 @@ class RemoteConnectionLifecycleTest {
     }
 
     @Test
+    fun `附件断线期间仍可观察本地校验并丢弃`() = runBlocking {
+        val hot = HotSwappableAttachmentCoordinator()
+        val local = MutableStateFlow(AttachmentDraftState(AttachmentDraftId("draft-1"), AttachmentState.LOCAL_PREPARING))
+        val discarded = mutableListOf<String>()
+        val coordinator = object : AttachmentDraftCoordinator {
+            override fun restoredDrafts(): List<AttachmentDraft> = emptyList()
+            override suspend fun prepare(selection: LocalAttachmentSelection) = error("unused")
+            override suspend fun armSubmission(draftId: String, revision: Long) = error("unused")
+            override suspend fun cancelSubmission(intentId: String) = CancelSubmissionResult(false)
+            override fun observe(draftId: String): Flow<AttachmentDraftState> = local
+            override fun retry(draftId: String) = Unit
+            override suspend fun discard(draftId: String) { discarded += draftId }
+            override suspend fun releaseAfterSubmit(draftId: String) = Unit
+            override suspend fun archiveSubmitted(conversationId: String, draftId: String, media: HistoricalMediaPort) = Unit
+            override suspend fun ensureSubmittedSource(conversationId: String, draftId: String, media: HistoricalMediaPort) = Unit
+            override suspend fun retrySubmittedSource(conversationId: String, draftId: String, media: HistoricalMediaPort): AttachmentDraft = error("unused")
+            override fun remoteAttachmentId(draftId: String): String? = null
+        }
+        hot.attach(coordinator)
+        hot.detach()
+        local.value = AttachmentDraftState(AttachmentDraftId("draft-1"), AttachmentState.VERIFIED)
+        assertEquals(AttachmentState.VERIFIED, hot.observe("draft-1").first().state)
+        hot.discard("draft-1")
+        assertEquals(listOf("draft-1"), discarded)
+        assertFalse(hot.isAttached)
+    }
+
+    @Test
     fun `冷启动CONNECTING宽限期内收到onNetworkAvailable不得打断宽限期重试或提前暴露errorCode`() = runBlocking {
         seedSavedWorkspaceWithCachedTimeline(cachedText = "冷启动本地缓存回复")
         val firstConnectGate = CompletableDeferred<Unit>()

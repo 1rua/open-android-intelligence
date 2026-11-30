@@ -30,8 +30,8 @@ class RemoteAttachmentCoordinatorCancellationTest {
         override fun cleanupExpired(nowMillis: Long, maxAgeMillis: Long) = Unit
         override fun cleanup() = Unit
     }
-    private class Channel(private val waitChunk: Boolean, var loseCommit: Boolean = false, val waitCommit: Boolean = false) : RemoteRpcChannel {
-        override val scope = RemoteRpcConnectionScope("https://remote.example", "account", "host", "client", "connection", 1)
+    private class Channel(private val waitChunk: Boolean, var loseCommit: Boolean = false, val waitCommit: Boolean = false, connectionId: String = "connection") : RemoteRpcChannel {
+        override val scope = RemoteRpcConnectionScope("https://remote.example", "account", "host", "client", connectionId, 1)
         override val capabilities = setOf("workspace.upload.v1", "harness.remote.v3")
         override val events = emptyFlow<RemoteRpcEvent>()
         val chunkStarted = CompletableDeferred<Unit>()
@@ -147,6 +147,22 @@ class RemoteAttachmentCoordinatorCancellationTest {
         assertEquals(1, channel.calls.count { it == "workspace.upload.open" })
         assertEquals(1, channel.calls.count { it == "workspace.upload.commit" })
         assertEquals(1, channel.publications)
+    }
+
+    @Test fun `重连共享本地草稿但不能在新连接重放结果未知的上传`() = runTest {
+        val oldChannel = Channel(false, loseCommit = true)
+        val nextChannel = Channel(false, connectionId = "new-connection")
+        val shared = RemoteAttachmentCoordinator.DraftState()
+        val recovery = Recovery()
+        val staging = Staging()
+        val old = RemoteAttachmentCoordinator(HarnessSessionCarrier(oldChannel), backgroundScope, staging, recovery, draftState = shared)
+        val session = RemoteLocalIds.encode("same")
+        try { old.promptContent(session, "draft"); fail("丢失回执必须报告未知") } catch (_: java.io.IOException) { }
+        val next = RemoteAttachmentCoordinator(HarnessSessionCarrier(nextChannel), backgroundScope, staging, recovery, draftState = shared)
+        assertEquals(AttachmentState.OUTCOME_UNKNOWN, next.restoredDrafts().single().state)
+        try { next.promptContent(session, "draft"); fail("新连接不能重放旧上传") } catch (_: java.io.IOException) { }
+        assertTrue(nextChannel.calls.isEmpty())
+        assertEquals(1, oldChannel.publications)
     }
 
 }

@@ -237,10 +237,10 @@ class HotSwappableAttachmentCoordinator : AttachmentDraftCoordinator {
 
     fun detach() {
         delegate = null
-        delegateFlow.value = null
+        // 本地草稿仍可完成校验或清理；远端操作继续由 delegate 判定离线。
     }
 
-    override fun restoredDrafts(): List<AttachmentDraft> = delegate?.restoredDrafts().orEmpty()
+    override fun restoredDrafts(): List<AttachmentDraft> = delegateFlow.value?.restoredDrafts().orEmpty()
 
     override suspend fun prepare(selection: LocalAttachmentSelection): AttachmentDraft =
         (delegate ?: error("REMOTE_ATTACHMENT_OFFLINE")).prepare(selection)
@@ -270,15 +270,15 @@ class HotSwappableAttachmentCoordinator : AttachmentDraftCoordinator {
         }
 
     override fun retry(draftId: String) {
-        delegate?.retry(draftId)
+        delegateFlow.value?.retry(draftId)
     }
 
     override suspend fun discard(draftId: String) {
-        delegate?.discard(draftId)
+        delegateFlow.value?.discard(draftId)
     }
 
     override suspend fun releaseAfterSubmit(draftId: String) {
-        delegate?.releaseAfterSubmit(draftId)
+        delegateFlow.value?.releaseAfterSubmit(draftId)
     }
 
     override suspend fun archiveSubmitted(conversationId: String, draftId: String, media: HistoricalMediaPort) {
@@ -292,7 +292,7 @@ class HotSwappableAttachmentCoordinator : AttachmentDraftCoordinator {
     override suspend fun retrySubmittedSource(conversationId: String, draftId: String, media: HistoricalMediaPort): AttachmentDraft =
         (delegate ?: error("REMOTE_ATTACHMENT_OFFLINE")).retrySubmittedSource(conversationId, draftId, media)
 
-    override fun remoteAttachmentId(draftId: String): String? = delegate?.remoteAttachmentId(draftId)
+    override fun remoteAttachmentId(draftId: String): String? = delegateFlow.value?.remoteAttachmentId(draftId)
 }
 
 /** 支持冷启动后在线补拉的命令目录仓储（完整透传会话维度的查询与公告流）。 */

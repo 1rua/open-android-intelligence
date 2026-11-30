@@ -111,4 +111,15 @@ class AssistantBridgeServiceTest {
         assertEquals("hello", dto.text)
         assertNull(dto.approval)
     }
+
+    @Test fun 已准备交接回执携带目标和请求身份() {
+        val target = AssistantHandoffTarget("配置甲", "账号甲", "助手甲", "对话甲")
+        val dto = AssistantHandoffResult.Prepared(target).toDto("账号乙", "配置乙", "请求甲")
+        assertEquals("请求甲", dto.handoffId)
+        assertEquals("PREPARED", dto.state)
+        assertEquals("对话甲", dto.conversationId)
+        assertEquals("账号甲", dto.accountId)
+        assertEquals("配置甲", dto.profileId)
+    }
+
 }

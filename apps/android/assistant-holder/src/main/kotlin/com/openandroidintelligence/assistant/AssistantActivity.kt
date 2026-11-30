@@ -20,6 +20,7 @@ class AssistantActivity : Activity() {
     private var client: AssistantBridgeClient? = null
     private var previews: AssistantLocalPreviews? = null
     private var controller: AssistantSessionUiController? = null
+    private var handoffCoordinator: AssistantHandoffCoordinator? = null
 
     /** 初值文本：只用于首帧种子，用户改过之后不再回写。 */
     private var initialText: String? = null
@@ -97,6 +98,22 @@ class AssistantActivity : Activity() {
     private fun showFor(intent: Intent?, savedInstanceState: Bundle? = null) {
         releaseUi()
         val bridge = AssistantBridgeClient(this).also { client = it }
+        val coordinator = AssistantHandoffCoordinator(
+            client = bridge,
+            onFinished = {},
+            onPrepared = { result, key ->
+                val link = AssistantHandoffLink.from(
+                    profileId = result.profileId,
+                    accountId = result.accountId,
+                    conversationId = result.conversationId,
+                    agentId = result.agentId,
+                    sessionToken = key.sessionToken,
+                    handoffId = key.handoffId,
+                )
+                link != null && openAssistantMainApp(this, link)
+            },
+            onCommitted = ::finish,
+        ).also { handoffCoordinator = it }
         val composeHost = AssistantComposeHost(this).also { host = it }
         val localPreviews = AssistantLocalPreviews().also { previews = it }
         val seed = intent
@@ -123,6 +140,7 @@ class AssistantActivity : Activity() {
                 onOpenApp = {
                     if (openAssistantMainApp(this)) finish()
                 },
+                onRequestHandoff = { coordinator.request() },
                 // 返回键语义与系统会话一致：结束这个入口。
                 onExit = { finish() },
                 // 兜底页不是系统唤起：保持传入的"展开会话"初值。
@@ -143,6 +161,8 @@ class AssistantActivity : Activity() {
     }
 
     private fun releaseUi() {
+        handoffCoordinator?.reset()
+        handoffCoordinator = null
         previews?.close()
         previews = null
         client?.dispose()

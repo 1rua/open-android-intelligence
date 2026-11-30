@@ -2,6 +2,7 @@ package com.openandroidintelligence.mobile
 
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
 import com.openandroidintelligence.conversation.batch.DebouncePolicy
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.state.Loadable
@@ -31,6 +32,7 @@ import com.openandroidintelligence.gateway.remote.runtime.RemoteHostConnectionSt
 import com.openandroidintelligence.gateway.schema.*
 import com.openandroidintelligence.kernel.*
 import com.openandroidintelligence.mobile.plugins.thirdPartyOnlyHost
+import com.openandroidintelligence.mobile.assistant.AssistantHandoffResult
 import java.util.Base64
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.*
@@ -56,6 +58,7 @@ class RemoteSessionDeliveryIntegrationTest {
     private val connection = Account()
     private lateinit var runtime: RemoteRuntime
     private val native = "opaque-thread-identity"
+    private val assistantNative = "first-assistant-thread"
     private val local get() = RemoteLocalIds.encode(native)
     private val key = object : AesGcmKeyProvider {
         override fun getOrCreate() = SecretKeySpec(ByteArray(32) { 61 }, "AES")
@@ -111,6 +114,81 @@ class RemoteSessionDeliveryIntegrationTest {
         }
         assertEquals("此前确认的完整回答", rows(assistant).singleOrNull { it.key == "archived-reply" }?.text)
         runtime.releaseAssistantSession("archived-assistant")
+    }
+
+    @Test fun `助手订阅断流只向所属会话回传提示和详情`() = runBlocking {
+        val main = ready()
+        val token = "assistant-stream-failure"
+        val assistant = requireNotNull(runtime.createAssistantSessionController(token))
+        val thread = "other-thread"
+        val threadId = RemoteLocalIds.encode(thread)
+        try {
+            assistant.openThread(threadId)
+            withTimeout(5_000) { connection.rpc.historyReads.receive() }
+            connection.rpc.frame("item/completed", obj("turnId" to "assistant-turn", "item" to obj(
+                "id" to "assistant-reply", "type" to "agentMessage", "text" to "助手订阅已就绪",
+            )), thread)
+            awaitReply(assistant, "助手订阅已就绪")
+            assertEquals(StreamHealth.LIVE, assistant.state.value.streamHealth)
+            assertEquals(local, main.state.value.activeThreadId)
+
+            connection.rpc.failStream(thread, "Host 提前关闭了订阅")
+            val failed = withTimeout(5_000) { assistant.state.first {
+                it.notice == "EVENTS_FAILED:EVENT_STREAM_FAILED" && it.streamFailureDetail?.conversationId == threadId
+            } }
+            assertEquals(StreamHealth.FAILED, failed.streamHealth)
+            assertEquals("Host 提前关闭了订阅", failed.streamFailureDetail?.failure?.message)
+
+            connection.rpc.frame("item/completed", obj("turnId" to "main-turn", "item" to obj(
+                "id" to "main-reply", "type" to "agentMessage", "text" to "工作台仍可接收回答",
+            )))
+            awaitReply(main, "工作台仍可接收回答")
+            assertEquals(StreamHealth.LIVE, main.state.value.streamHealth)
+            assertNull(main.state.value.streamFailureDetail)
+            assertFalse(main.state.value.notice?.startsWith("EVENTS_FAILED:") == true)
+        } finally {
+            runtime.releaseAssistantSession(token)
+        }
+    }
+
+    @Test fun assistantFirstSendAndHandoffShareTheStreamingConversation() = runBlocking {
+        val main = ready()
+        val token = "assistant-first"
+        val assistant = requireNotNull(runtime.createAssistantSessionController(token))
+        withTimeout(5_000) { assistant.state.first { it.historyHydrated } }
+        val original = "  助手第一条消息\n保留原稿  "
+        assistant.editDraft(original)
+        val localMessageId = requireNotNull(assistant.enqueueDraft())
+        assertEquals(original, rows(assistant).single { it.clientMessageId?.value == localMessageId }.text)
+        val prompt = withTimeout(5_000) { connection.rpc.prompts.receive() }
+        val threadId = RemoteLocalIds.encode(assistantNative)
+        assertEquals(threadId, assistant.state.value.activeThreadId)
+
+        connection.rpc.frame("turn/started", obj("turn" to obj("id" to "assistant-turn")), assistantNative)
+        connection.rpc.frame("item/reasoning/textDelta", obj("turnId" to "assistant-turn", "itemId" to "reasoning", "delta" to "正在思考"), assistantNative)
+        connection.rpc.frame("item/started", obj("turnId" to "assistant-turn", "item" to obj(
+            "id" to "assistant-tool", "type" to "commandExecution", "command" to "echo regression-fixture",
+        )), assistantNative)
+        connection.rpc.frame("item/agentMessage/delta", obj("turnId" to "assistant-turn", "itemId" to "assistant-reply", "delta" to "流式"), assistantNative)
+        awaitReply(assistant, "流式")
+        assertTrue(rows(assistant).any { it.hasReasoningSteps })
+        assertTrue(rows(assistant).any { it.hasExecutionSteps })
+        val handoff = AssistantHandoffKey(token, "live-turn")
+        assertTrue(runtime.prepareAssistantHandoff(handoff) is AssistantHandoffResult.Prepared)
+        assertTrue(runtime.consumeAssistantHandoff(handoff) is AssistantHandoffResult.Accepted)
+        assertEquals(threadId, main.state.value.activeThreadId)
+        withTimeout(5_000) { connection.rpc.historyReads.receive() }
+        awaitReply(main, "流式")
+        assertEquals("两个界面应消费同一条远端订阅", 1, connection.rpc.followCount(assistantNative))
+        prompt.complete(turnReceipt("assistant-turn", "assistant-user"))
+        connection.rpc.frame("item/completed", obj("turnId" to "assistant-turn", "item" to obj(
+            "id" to "assistant-reply", "type" to "agentMessage", "text" to "流式最终回答",
+        )), assistantNative)
+        awaitReply(assistant, "流式最终回答")
+        awaitReply(main, "流式最终回答")
+        assertFalse(rows(assistant).single { it.text == "流式最终回答" }.isStreaming)
+        assertFalse(rows(main).single { it.text == "流式最终回答" }.isStreaming)
+        assertFalse("交接不能重复发送", connection.rpc.prompts.tryReceive().isSuccess)
     }
 
     private fun assertSettledUserBeforeReply(controller: WorkbenchController, userId: String, replyId: String) {
@@ -410,22 +488,35 @@ class RemoteSessionDeliveryIntegrationTest {
         val steers = Channel<CompletableDeferred<JsonValue>>(Channel.UNLIMITED)
         val historyReads = Channel<Unit>(Channel.UNLIMITED)
         var historyRecords: List<JsonValue> = emptyList()
-        private val streamIds = mutableMapOf<String, String>()
-        val calls = mutableListOf<String>()
-        val sentFrames = mutableListOf<String>()
+        private val streamIds = java.util.concurrent.ConcurrentHashMap<String, String>()
+        // RPC 回调和失败诊断同时读写，诊断必须读取稳定快照。
+        val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val sentFrames = java.util.concurrent.CopyOnWriteArrayList<String>()
         private val transfers = mutableMapOf<String, MutableList<ByteArray>>()
-        suspend fun frame(method: String, params: JsonValue.JObject) {
+        fun followCount(thread: String): Int = streamIds.values.count { it == thread }
+        suspend fun failStream(thread: String, message: String) {
+            val stream = streamIds.entries.single { it.value == thread }.key
+            events.emit(RemoteRpcEvent("codex.app.stream.closed", obj(
+                "streamId" to stream, "reason" to "failed", "failure" to obj("message" to message),
+            )))
+        }
+        suspend fun frame(method: String, params: JsonValue.JObject, thread: String = native) {
             sentFrames += method
-            val fields = params.fields + ("threadId" to JsonValue.JString(native))
-            events.emit(RemoteRpcEvent("codex.app.frame", obj("streamId" to requireNotNull(streamIds[native]),
-                "frame" to obj("method" to method, "params" to JsonValue.JObject(fields)))))
+            val fields = params.fields + ("threadId" to JsonValue.JString(thread))
+            val subscribed = streamIds.entries.filter { it.value == thread }.map { it.key }
+            check(subscribed.isNotEmpty()) { "没有订阅目标会话" }
+            subscribed.forEach { stream ->
+                events.emit(RemoteRpcEvent("codex.app.frame", obj("streamId" to stream,
+                    "frame" to obj("method" to method, "params" to JsonValue.JObject(fields)))))
+            }
         }
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
             calls += method + ":" + JsonFields.string(params, "method").orEmpty()
             fun text(value: JsonValue.JObject, name: String) = JsonFields.string(value, name) ?: error("缺少$name")
             when (method) {
-                "codex.app.stream.open" -> { streamIds[text(params, "threadId")] = text(params, "streamId"); return obj() }
-                "codex.app.stream.close", "codex.app.transfer.close" -> return obj()
+                "codex.app.stream.open" -> { streamIds[text(params, "streamId")] = text(params, "threadId"); return obj() }
+                "codex.app.stream.close" -> { streamIds.remove(text(params, "streamId")); return obj() }
+                "codex.app.transfer.close" -> return obj()
                 "codex.app.transfer.open" -> { transfers[text(params, "transferId")] = mutableListOf(); return obj() }
                 "codex.app.transfer.chunk" -> { transfers.getValue(text(params, "transferId")) += Base64.getDecoder().decode(text(params, "data")); return obj() }
                 "codex.app.transfer.commit" -> {
@@ -441,7 +532,8 @@ class RemoteSessionDeliveryIntegrationTest {
             "project/list" -> obj("data" to listOf(obj("id" to "workspace", "name" to "工作区", "roots" to listOf(obj("path" to "/workspace")))))
             "thread/list" -> obj("data" to listOf(obj("id" to native, "name" to "已有会话标题", "cwd" to "/workspace"),
                 obj("id" to "other-thread", "name" to "另一个会话", "cwd" to "/workspace")))
-            "thread/read", "thread/resume" -> obj("thread" to obj("id" to native))
+            "thread/start" -> obj("thread" to obj("id" to assistantNative))
+            "thread/read", "thread/resume" -> obj("thread" to obj("id" to (JsonFields.string(JsonFields.obj(JsonFields.field(envelope, "params")), "threadId") ?: native)))
             "dsh/sessionHistory" -> {
                 historyReads.trySend(Unit)
                 obj("cursor" to historyRecords.size, "records" to historyRecords, "hasMore" to false)

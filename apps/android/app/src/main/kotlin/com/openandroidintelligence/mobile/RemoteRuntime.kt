@@ -1,12 +1,17 @@
 package com.openandroidintelligence.mobile
 
 import android.content.Context
+import android.os.SystemClock
+import com.openandroidintelligence.conversation.assistant.ASSISTANT_HANDOFF_ATTACHMENT_WAIT_MILLIS
+import com.openandroidintelligence.conversation.assistant.ASSISTANT_HANDOFF_RESULT_TIMEOUT_MILLIS
+import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
 import com.openandroidintelligence.conversation.data.remote.*
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.conversation.state.Loadable
+import com.openandroidintelligence.conversation.state.AssistantDraftSnapshot
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.encrypted.store.*
@@ -37,6 +42,7 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import com.openandroidintelligence.ui.resources.R as UiR
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.random.Random
@@ -153,7 +159,7 @@ class RemoteRuntime(
     private var hotCatalog: HotSwappableCommandCatalogRepository? = null
     private var activeThreadRef: AtomicReference<String?>? = null
     private var workspaceOwnerJob: Job? = null
-    private var ownerAttachments: RemoteAttachmentCoordinator? = null
+    private var ownerAttachmentDraftState: RemoteAttachmentCoordinator.DraftState? = null
     private var ownerMirror: EncryptedConversationMirror? = null
     private var ownerMedia: EncryptedHistoryMediaCache? = null
     private var ownerMediaSource: RemoteAuthenticatedMediaSource? = null
@@ -161,11 +167,56 @@ class RemoteRuntime(
 
     private val assistantControllers = ConcurrentHashMap<String, WorkbenchController>()
     private val assistantPresence = ConcurrentHashMap<String, Pair<String?, Boolean>>()
-    private val handoffs = ConcurrentHashMap<String, AssistantHandoffTarget>()
+    private data class HandoffReceiver(
+        val controller: WorkbenchController,
+        val threadId: String?,
+        val editor: WorkbenchController.AssistantHandoffEditorSnapshot,
+    )
+
+    private class PreparedAssistantHandoff(
+        val key: AssistantHandoffKey,
+        val target: AssistantHandoffTarget,
+        val identity: AssistantWorkspaceIdentity,
+        val workspace: AssistantConversationWorkspace,
+        val sender: WorkbenchController,
+        val senderEditor: WorkbenchController.AssistantHandoffEditorSnapshot,
+        val receiver: HandoffReceiver,
+        val draft: AssistantDraftSnapshot,
+        val deadline: Long,
+    ) {
+        var expiryJob: Job? = null
+        var detached = false
+    }
+
+    private val assistantHandoffLock = Any()
+    private val preparedHandoffs = mutableMapOf<String, PreparedAssistantHandoff>()
+    private val handoffReceivers = mutableMapOf<String, HandoffReceiver>()
+    private val mutableAssistantHandoffCompletions = MutableSharedFlow<Pair<AssistantHandoffKey, AssistantHandoffResult>>(
+        extraBufferCapacity = 16,
+    )
+    internal val assistantHandoffCompletions = mutableAssistantHandoffCompletions.asSharedFlow()
     private val assistantWrappers = ConcurrentHashMap<String, AssistantAttachmentDraftCoordinator>()
-    private val assistantRepositories = ConcurrentHashMap<String, RemoteConversationRepository>()
-    private var assistantWorkspace: AssistantConversationWorkspace? = null
-    private var surfaceRepository: ((AtomicReference<String?>) -> RemoteConversationRepository)? = null
+    private class AssistantSurface(
+        val active: AtomicReference<String?>,
+        val repo: HotSwappableConversationRepository,
+        val catalog: HotSwappableCommandCatalogRepository,
+        var online: RemoteConversationRepository.Surface?,
+    )
+
+    internal data class AssistantWorkspaceIdentity(
+        val account: RemoteActiveAccount,
+        val endpoint: EndpointKey,
+        val clientFingerprint: String,
+        val hostFingerprint: String,
+    )
+
+    internal data class AssistantAccess(val identity: AssistantWorkspaceIdentity?, val connected: Boolean)
+
+    private val assistantSurfaceLock = Any()
+    private val assistantSurfaces = LinkedHashMap<String, AssistantSurface>()
+    @Volatile private var assistantIdentity: AssistantWorkspaceIdentity? = null
+    @Volatile private var assistantWorkspace: AssistantConversationWorkspace? = null
+    @Volatile private var surfaceRepository: RemoteConversationRepository? = null
 
     private val modelSequence = AtomicLong()
     private val mutableAssistantVersion = MutableStateFlow(0L)
@@ -2059,7 +2110,7 @@ class RemoteRuntime(
         val mediaSource: RemoteAuthenticatedMediaSource,
         val attachments: RemoteAttachmentCoordinator,
         val repo: RemoteConversationRepository,
-        val surfaceRepo: (AtomicReference<String?>) -> RemoteConversationRepository,
+        val attachmentDraftState: RemoteAttachmentCoordinator.DraftState,
     )
 
     private fun buildOnlineWorkspaceBinding(
@@ -2073,6 +2124,7 @@ class RemoteRuntime(
         local: ConversationScope,
         mirror: EncryptedConversationMirror,
         activeRef: AtomicReference<String?>,
+        attachmentDraftState: RemoteAttachmentCoordinator.DraftState = RemoteAttachmentCoordinator.DraftState(),
     ): OnlineWorkspaceBinding {
         val isAuthorized: () -> Boolean = {
             ownerJob.isActive &&
@@ -2097,33 +2149,32 @@ class RemoteRuntime(
             confirmed.endpoint.key.workspaceId,
             Json.canonical(Json.of(listOf(account.epoch, peer.localFingerprint, peer.peerFingerprint, peer.role.name))),
             isAuthorized,
+            draftState = attachmentDraftState,
         )
         val allocateProjectionRevision = mirror.openRemoteProjectionSource()
-        val createRepo: (AtomicReference<String?>) -> RemoteConversationRepository = { ref ->
-            RemoteConversationRepository(
-                carrier,
-                confirmed,
-                ownedScope,
-                ref::get,
-                realAttachments::promptContent,
-                mediaSource = mediaSource,
-                onEvent = { key, event ->
-                    mirror.commitNativeEvents(listOf(event))
-                    nativeNotificationInput(local.profileId, local.accountId, endpointId(key), event)?.let {
-                        nativeConversationNotifications.accept(it)
-                    }
-                },
-                prepareTimelineSnapshot = { key, conversationId ->
-                    prepareTimelineSnapshotReconciliation(local, key, conversationId)
-                },
-                allocateProjectionRevision = allocateProjectionRevision,
-            )
-        }
+        val repo = RemoteConversationRepository(
+            carrier,
+            confirmed,
+            ownedScope,
+            activeRef::get,
+            realAttachments::promptContent,
+            mediaSource = mediaSource,
+            onEvent = { key, event ->
+                mirror.commitNativeEvents(listOf(event))
+                nativeNotificationInput(local.profileId, local.accountId, endpointId(key), event)?.let {
+                    nativeConversationNotifications.accept(it)
+                }
+            },
+            prepareTimelineSnapshot = { key, conversationId ->
+                prepareTimelineSnapshotReconciliation(local, key, conversationId)
+            },
+            allocateProjectionRevision = allocateProjectionRevision,
+        )
         return OnlineWorkspaceBinding(
             mediaSource = mediaSource,
             attachments = realAttachments,
-            repo = createRepo(activeRef),
-            surfaceRepo = createRepo,
+            repo = repo,
+            attachmentDraftState = attachmentDraftState,
         )
     }
 
@@ -2139,8 +2190,12 @@ class RemoteRuntime(
         create = ::createAssistantOwned,
         onSessionReleased = { token ->
             assistantControllers.remove(token)
+            synchronized(assistantHandoffLock) { handoffReceivers.remove(token) }
             assistantWrappers.remove(token)?.close(scope)
-            assistantRepositories.remove(token)?.let { old -> scope.launch { old.close() } }
+            val old = synchronized(assistantSurfaceLock) {
+                assistantSurfaces.remove(token)?.also { it.repo.detachOnline(); it.catalog.detach() }?.online
+            }
+            old?.close()
         },
     )
     /** 原地热升级当前控制器为在线状态，不销毁不重建 WorkbenchController，保持滚动位置和草稿。 */
@@ -2155,6 +2210,8 @@ class RemoteRuntime(
         val confirmed = carrier.workspaces().firstOrNull { it.endpoint.key == targetWorkspace.endpoint.key }
             ?: throw RemoteSessionException("REMOTE_WORKSPACE_NOT_FOUND")
         val formattedConfirmed = confirmed.copy(endpoint = targetWorkspace.endpoint)
+        val peer = accountRuntime.authenticatedPeer(nextChannel.scope.connectionId)
+        val identity = AssistantWorkspaceIdentity(account, formattedConfirmed.endpoint.key, peer.localFingerprint, peer.peerFingerprint)
 
         val currentController = mutableController.value
         val currentHotRepo = hotRepository
@@ -2228,7 +2285,8 @@ class RemoteRuntime(
             currentMirror == null ||
             currentMedia == null ||
             currentScope == null ||
-            currentActiveRef == null
+            currentActiveRef == null ||
+            assistantIdentity?.let { it != identity } == true
         ) {
             switchWorkspaceControllerLocked(account, nextChannel, carrier, formattedConfirmed, null)
             publishConnectedLayerState()
@@ -2237,7 +2295,6 @@ class RemoteRuntime(
             // 先释放旧在线子句柄，保留控制器与本地镜像及媒体缓存
             retireOnlineHandlesOnly()
             val ownedScope = CoroutineScope(scope.coroutineContext + currentOwnerJob)
-            val peer = accountRuntime.authenticatedPeer(nextChannel.scope.connectionId)
             val binding = buildOnlineWorkspaceBinding(
                 account = account,
                 targetChannel = nextChannel,
@@ -2249,22 +2306,24 @@ class RemoteRuntime(
                 local = currentScope,
                 mirror = currentMirror,
                 activeRef = currentActiveRef,
+                attachmentDraftState = ownerAttachmentDraftState ?: RemoteAttachmentCoordinator.DraftState(),
             )
             currentHotMedia.attach(binding.mediaSource)
             ownerMediaSource = binding.mediaSource
-            ownerAttachments = binding.attachments
+            ownerAttachmentDraftState = binding.attachmentDraftState
             currentHotAttach.attach(binding.attachments)
             repository = binding.repo
-            surfaceRepository = binding.surfaceRepo
             currentHotCat.attach(binding.repo.commandCatalog)
 
             if (!hasPendingNetworkLoss()) networkConnected = true
             val mirroredOnline = MirroredConversationRepository(binding.repo, currentMirror, currentMedia)
             currentHotRepo.attachOnline(mirroredOnline)
 
-            assistantWorkspace?.closeAndAwait()
-            assistantWorkspace = buildAssistantWorkspace(currentScope, formattedConfirmed, ownedScope)
-            mutableAssistantVersion.value++
+            if (assistantWorkspace == null) {
+                assistantWorkspace = buildAssistantWorkspace(currentScope, formattedConfirmed, ownedScope)
+            }
+            assistantIdentity = identity
+            attachAssistantSurfaces(binding.repo, currentMirror, currentMedia)
 
             saveSelection(formattedConfirmed)
             val supported = carrier.capabilities
@@ -2360,12 +2419,12 @@ class RemoteRuntime(
             if (!hasPendingNetworkLoss()) networkConnected = true
             workspaceOwnerJob = owner
             ownerMediaSource = binding.mediaSource
-            ownerAttachments = binding.attachments
+            ownerAttachmentDraftState = binding.attachmentDraftState
             ownerMirror = mirror
             ownerMedia = media
             ownerConversationScope = local
             repository = binding.repo
-            surfaceRepository = binding.surfaceRepo
+            surfaceRepository = binding.repo
             hotRepository = hotRepo
             hotAttachments = hotAttach
             hotMediaSource = hotMedia
@@ -2374,6 +2433,8 @@ class RemoteRuntime(
             nativeConversationNotifications.bind(local.profileId, local.accountId)
             mutableController.value = newController
             assistantWorkspace = buildAssistantWorkspace(local, confirmed, ownedScope)
+            assistantIdentity = AssistantWorkspaceIdentity(account, confirmed.endpoint.key, peer.localFingerprint, peer.peerFingerprint)
+            mutableAssistantVersion.update { it + 1 }
             initialThreadId?.let(newController::openThread)
             newController.state.value.activeThreadId?.let {
                 binding.repo.activeConversationChanged()
@@ -2457,6 +2518,7 @@ class RemoteRuntime(
         initialOnline: Boolean = true,
         canReadConversations: () -> Boolean = { true },
         capabilitiesOverride: Set<SessionCapability>? = null,
+        onSurfaceThreadChanged: (String?) -> Unit = {},
     ): WorkbenchController {
         val supported = capabilitiesOverride ?: repository?.carrier?.capabilities.orEmpty()
         val organization = EncryptedNativeConversationOrganizationStore(context, local, localDocumentKeyProvider)
@@ -2466,7 +2528,7 @@ class RemoteRuntime(
         }
         val history = object : ConversationRepository by repo, GenerationTracker by tracker, EventCommitBarrier, MessageOutcomeQuery {
             override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage =
-                if (primarySurface) repo.timeline(conversationId, page)
+                if (primarySurface || repo is HotSwappableConversationRepository) repo.timeline(conversationId, page)
                 else mirror.readRemoteTimeline(repo, conversationId, page, media)
 
             override suspend fun awaitPendingEventCommits() {
@@ -2488,6 +2550,7 @@ class RemoteRuntime(
             supportsApprovalCards = SessionCapability.APPROVAL in supported,
             onActiveThreadChanged = { id ->
                 active.set(id)
+                onSurfaceThreadChanged(id)
                 if (activeThreadRef === active) {
                     if (agentConnection.value.errorCode != null &&
                         (agentConnection.value.phase == AgentConnectionPhase.CONNECTED ||
@@ -2684,14 +2747,51 @@ class RemoteRuntime(
         reconcileObserver?.cancelAndJoin(); reconcileObserver = null
         hotCatalog?.detach()
         ownerMediaSource?.close(); ownerMediaSource = null
-        assistantWorkspace?.closeAndAwait(); assistantWorkspace = null
-        assistantControllers.values.forEach { it.closeAndAwait() }; assistantControllers.clear()
-        assistantRepositories.values.forEach { it.close() }; assistantRepositories.clear()
-        assistantWrappers.values.forEach { it.close(scope).join() }; assistantWrappers.clear()
-        repository?.close(); repository = null
-        ownerAttachments = null
-        surfaceRepository = null
-        mutableAssistantVersion.value++
+        val oldSurfaces = synchronized(assistantSurfaceLock) {
+            surfaceRepository = null
+            assistantControllers.values.forEach { it.setRemoteConversationOnline(false) }
+            assistantSurfaces.values.mapNotNull { surface ->
+                surface.repo.detachOnline()
+                surface.catalog.detach()
+                surface.online.also { surface.online = null }
+            }
+        }
+        val oldRepository = repository
+        repository = null
+        mutableAssistantVersion.update { it + 1 }
+        oldSurfaces.forEach { it.close() }
+        oldRepository?.close()
+    }
+
+    private fun attachAssistantSurfaces(
+        repository: RemoteConversationRepository,
+        mirror: EncryptedConversationMirror,
+        media: EncryptedHistoryMediaCache,
+    ) {
+        val attached = synchronized(assistantSurfaceLock) {
+            surfaceRepository = repository
+            assistantSurfaces.mapNotNull { (token, surface) ->
+                val controller = assistantControllers[token] ?: return@mapNotNull null
+                val repo = repository.openSurface(surface.active::get)
+                surface.online = repo
+                surface.catalog.attach(repo.commandCatalog)
+                surface.repo.attachOnline(MirroredConversationRepository(repo, mirror, media))
+                val supported = repo.capabilities
+                controller.updateRemoteCapabilities(
+                    online = true,
+                    send = SessionCapability.SEND in supported,
+                    delete = false,
+                    archive = SessionCapability.ARCHIVE in supported,
+                    rename = SessionCapability.RENAME in supported,
+                    approvals = SessionCapability.APPROVAL in supported,
+                    unarchive = SessionCapability.UNARCHIVE in supported,
+                )
+                controller
+            }
+        }
+        // 先换掉底层通道再按原对话重开 follow，原稿与已显示的消息仍由同一个控制器持有。
+        attached.forEach(WorkbenchController::retryTimeline)
+        mutableAssistantVersion.update { it + 1 }
     }
 
     /** 关闭当前工作区控制器与镜像上下文，但保留底层 Host 通道以供同 Agent/同 Host 复用。 */
@@ -2710,9 +2810,14 @@ class RemoteRuntime(
 
             modelSequence.incrementAndGet()
             val main = controller.value
-            val retiringAssistantWorkspace = assistantWorkspace
-            assistantWorkspace = null
-            surfaceRepository = null
+            val retiringAssistantWorkspace = synchronized(assistantSurfaceLock) {
+                assistantWorkspace.also {
+                    assistantWorkspace = null
+                    assistantIdentity = null
+                    surfaceRepository = null
+                }
+            }
+            mutableAssistantVersion.update { it + 1 }
             main?.setRemoteConversationOnline(false)
             assistantControllers.values.forEach { it.setRemoteConversationOnline(false) }
             hotRepository?.detachOnline(StreamHealth.IDLE)
@@ -2732,8 +2837,14 @@ class RemoteRuntime(
             closeResource { retiringAssistantWorkspace?.closeAndAwait() }
             assistantControllers.values.forEach { assistant -> closeResource { assistant.closeAndAwait() } }
             assistantControllers.clear()
-            assistantRepositories.values.forEach { repo -> closeResource { repo.close() } }
-            assistantRepositories.clear()
+            val retiringSurfaces = synchronized(assistantSurfaceLock) {
+                assistantSurfaces.values.toList().also { assistantSurfaces.clear() }
+            }
+            retiringSurfaces.forEach { surface ->
+                surface.repo.detachOnline(StreamHealth.IDLE)
+                surface.catalog.detach()
+                closeResource { surface.online?.close() }
+            }
             assistantWrappers.values.forEach { wrapper -> closeResource { wrapper.close(scope).join() } }
             assistantWrappers.clear()
             closeResource { main?.closeAndAwait() }
@@ -2745,11 +2856,17 @@ class RemoteRuntime(
             hotMediaSource = null
             hotCatalog = null
             activeThreadRef = null
-            ownerAttachments = null
+            closeResource { ownerAttachmentDraftState?.close() }
+            ownerAttachmentDraftState = null
+            synchronized(assistantHandoffLock) {
+                preparedHandoffs.values.forEach { it.expiryJob?.cancel() }
+                preparedHandoffs.clear()
+                handoffReceivers.clear()
+            }
             ownerMirror = null
             ownerMedia = null
             ownerConversationScope = null
-            mutableAssistantVersion.value++
+            mutableAssistantVersion.update { it + 1 }
             cleanupFailure?.let { throw it }
         }
         currentCoroutineContext().ensureActive()
@@ -3057,30 +3174,48 @@ class RemoteRuntime(
     private fun digest(value: String) =
         MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
 
-    internal fun ensureAssistantWorkspace(): Boolean = repository != null && controller.value != null
+    internal fun assistantAccess(): AssistantAccess {
+        val identity = assistantIdentity ?: return AssistantAccess(null, false)
+        val agent = agentConnection.value
+        if (accountRuntime.account.value != identity.account || agent.account != identity.account ||
+            agent.phase == AgentConnectionPhase.AUTH_REVOKED || currentWorkspaceClientFailure() != null ||
+            workspaceContext.value.activeWorkspace != identity.endpoint
+        ) return AssistantAccess(null, false)
+        val activeChannel = channel
+        val peer = if (activeChannel == null || repository?.carrier?.channel !== activeChannel) null
+        else runCatching { accountRuntime.authenticatedPeer(activeChannel.scope.connectionId) }.getOrNull()
+        val connected = agent.phase == AgentConnectionPhase.CONNECTED && networkConnected && surfaceRepository != null &&
+            peer != null && peer.localFingerprint == identity.clientFingerprint && peer.peerFingerprint == identity.hostFingerprint
+        return AssistantAccess(identity, connected)
+    }
 
-    internal fun createAssistantSessionController(token: String): WorkbenchController? =
-        assistantWorkspace?.let { runCatching { it.open(token) }.getOrNull() }
-
-    private fun createAssistantOwned(token: String): WorkbenchController? {
-        assistantControllers[token]?.let { return it }
-        val owner = workspaceOwnerJob ?: return null
-        val mirror = ownerMirror ?: return null
-        val media = ownerMedia ?: return null
-        val local = ownerConversationScope ?: return null
-        val active = AtomicReference<String?>(null)
-        val repo = surfaceRepository?.invoke(active) ?: return null
-        assistantRepositories[token] = repo
-        val wrapper = assistantAttachmentWrapperFor(assistantWrappers, ownerAttachments, token)
-        val hotCat = HotSwappableCommandCatalogRepository {
-            RemoteSessionException("COMMANDS_UNAVAILABLE_OFFLINE")
-        }.apply {
-            attach(repo.commandCatalog)
+    internal fun createAssistantSessionController(token: String, expected: AssistantWorkspaceIdentity? = null): WorkbenchController? {
+        val workspace = synchronized(assistantSurfaceLock) {
+            assistantWorkspace?.takeIf { expected == null || assistantIdentity == expected }
         }
-        return createController(
-            CoroutineScope(scope.coroutineContext + owner),
+        return workspace?.let { runCatching { it.open(token) }.getOrNull() }
+    }
+
+    private fun createAssistantOwned(token: String): WorkbenchController? = synchronized(assistantSurfaceLock) {
+        assistantControllers[token]?.let { return@synchronized it }
+        val owner = workspaceOwnerJob ?: return@synchronized null
+        val mirror = ownerMirror ?: return@synchronized null
+        val media = ownerMedia ?: return@synchronized null
+        val local = ownerConversationScope ?: return@synchronized null
+        val attachments = hotAttachments ?: return@synchronized null
+        val active = AtomicReference<String?>(null)
+        val online = surfaceRepository?.openSurface(active::get) ?: return@synchronized null
+        val ownedScope = CoroutineScope(scope.coroutineContext + owner)
+        val repo = HotSwappableConversationRepository(OfflineMirrorRepository(mirror), ownedScope, StreamHealth.LIVE)
+            .apply { attachOnline(MirroredConversationRepository(online, mirror, media)) }
+        val catalog = HotSwappableCommandCatalogRepository { RemoteSessionException("COMMANDS_UNAVAILABLE_OFFLINE") }
+            .apply { attach(online.commandCatalog) }
+        val surface = AssistantSurface(active, repo, catalog, online)
+        val wrapper = assistantAttachmentWrapperFor(assistantWrappers, attachments, token)
+        createController(
+            ownedScope,
             repo,
-            hotCat,
+            catalog,
             mirror,
             media,
             wrapper,
@@ -3088,16 +3223,23 @@ class RemoteRuntime(
             active,
             primarySurface = false,
             initialOnline = true,
-            capabilitiesOverride = repo.carrier.capabilities,
+            canReadConversations = { repo.isOnline },
+            capabilitiesOverride = online.capabilities,
+            onSurfaceThreadChanged = { synchronized(assistantSurfaceLock) { surface.online?.activeConversationChanged() } },
         ).also { controller ->
-            assistantControllers.putIfAbsent(token, controller)?.let { controller.close() }
-        }.let { assistantControllers[token] ?: it }
+            assistantSurfaces[token] = surface
+            assistantControllers[token] = controller
+        }
     }
 
     internal fun reattachAssistantSession(token: String) = assistantControllers[token]
 
     internal fun releaseAssistantSession(token: String) {
-        assistantWorkspace?.release(token)
+        val retained = synchronized(assistantHandoffLock) {
+            preparedHandoffs[token]?.let { it.detached = true } != null
+        }
+        // 系统启动主页面时可能先收起浮窗。已准备的请求在确认或到期之前继续持有助手草稿。
+        if (!retained) assistantWorkspace?.release(token)
     }
 
     internal fun setAssistantPresence(clientToken: String, sessionToken: String?, visible: Boolean) {
@@ -3108,43 +3250,161 @@ class RemoteRuntime(
         assistantPresence.remove(token)
     }
 
-    internal suspend fun prepareAssistantHandoff(token: String): AssistantHandoffResult {
-        val sender = assistantControllers[token]
-            ?: return AssistantHandoffResult.Rejected(AssistantHandoffReasons.notConnected(context))
-        val receiver = controller.value
-            ?: return AssistantHandoffResult.Rejected(AssistantHandoffReasons.workbenchNotReady(context))
-        val profile = connectedProfileId
-            ?: return AssistantHandoffResult.Rejected(AssistantHandoffReasons.notConnected(context))
-        val account = connectedAccountId
-            ?: return AssistantHandoffResult.Rejected(AssistantHandoffReasons.accountMismatch(context))
-        if (!sender.awaitHandoffAttachments(30_000)) {
-            return AssistantHandoffResult.Rejected(AssistantHandoffReasons.attachmentsNotReady(context))
+    internal suspend fun prepareAssistantHandoff(
+        key: AssistantHandoffKey,
+        deadlineElapsedRealtimeMs: Long = SystemClock.elapsedRealtime() + ASSISTANT_HANDOFF_RESULT_TIMEOUT_MILLIS,
+        isRequestCurrent: () -> Boolean = { true },
+    ): AssistantHandoffResult {
+        val token = key.sessionToken
+        if (!key.isValid() || !isRequestCurrent()) return handoffNotReady()
+        val previous = synchronized(assistantHandoffLock) { preparedHandoffs[token] }
+        if (previous?.key == key) {
+            return if (SystemClock.elapsedRealtime() < previous.deadline) AssistantHandoffResult.Prepared(previous.target)
+            else handoffTimedOut()
         }
-        val draft = sender.assistantDraftForHandoff()
-        val conversation = sender.state.value.activeThreadId
-        conversation?.let { threadId ->
-            if (receiver.state.value.activeThreadId == threadId) receiver.retryTimeline()
-            else receiver.openThread(threadId)
+        previous?.let { cancelAssistantHandoff(it.key) }
+        fun remaining() = deadlineElapsedRealtimeMs - SystemClock.elapsedRealtime()
+        val sender = assistantControllers[token] ?: return handoffNotReady()
+        val receiver = controller.value ?: return handoffNotReady()
+        val workspace = assistantWorkspace ?: return handoffNotReady()
+        val access = assistantAccess()
+        if (!access.connected) return AssistantHandoffResult.Rejected(AssistantHandoffReasons.notConnected(context))
+        val identity = access.identity ?: return handoffNotReady()
+        val profile = connectedProfileId ?: return handoffNotReady()
+        fun stillCurrent() = isRequestCurrent() && assistantControllers[token] === sender &&
+            controller.value === receiver && assistantWorkspace === workspace && assistantAccess() == access
+        if (!stillCurrent()) return handoffNotReady()
+        if (remaining() <= 0L) return handoffTimedOut()
+        val initial = sender.state.value
+        val initialReceiverThread = initial.activeThreadId ?: receiver.state.value.activeThreadId
+        // 附件或首发可能在准备阶段超时。记录第一次请求时的草稿，重试才能识别期间的独立编辑。
+        val initialReceiverEditor = receiver.assistantHandoffEditorSnapshot(initialReceiverThread) ?: return handoffNotReady()
+        synchronized(assistantHandoffLock) {
+            if (!stillCurrent()) return handoffNotReady()
+            pinHandoffReceiver(token, receiver, initialReceiverThread, initialReceiverEditor)
         }
-        val skipped = receiver.adoptAssistantDraft(draft.text, draft.attachments)
-        assistantWrappers[token]?.let { wrapper -> draft.attachments.forEach { wrapper.disown(it.id.value) } }
-        val target = AssistantHandoffTarget(
-            profile,
-            account,
-            workspaceContext.value.activeWorkspace?.let(::endpointId),
-            conversation,
-        )
-        handoffs[token] = target
-        return AssistantHandoffResult.Accepted(target, skipped)
+
+        // 首发已经排队时等待实际远端会话，避免导航到主工作台原来的对话。
+        val conversation = if (initial.activeThreadId == null &&
+            (initial.pendingBatch.isNotEmpty() || initial.creatingThread)
+        ) {
+            withTimeoutOrNull(remaining()) { sender.state.first { state ->
+                state.activeThreadId != null || !stillCurrent() ||
+                    (state.pendingBatch.isEmpty() && !state.creatingThread)
+            }.activeThreadId } ?: return if (remaining() <= 0L) handoffTimedOut() else handoffNotReady()
+        } else initial.activeThreadId
+        val attachmentWait = minOf(remaining(), ASSISTANT_HANDOFF_ATTACHMENT_WAIT_MILLIS)
+        if (attachmentWait <= 0L) return handoffTimedOut()
+        if (!sender.awaitHandoffAttachments(attachmentWait)) return handoffAttachmentsNotReady()
+
+        return selection.withLock {
+            if (remaining() <= 0L) return@withLock handoffTimedOut()
+            val current = sender.state.value
+            if (!stillCurrent() || current.activeThreadId != conversation ||
+                (conversation == null && (current.creatingThread || current.pendingBatch.isNotEmpty()))
+            ) return@withLock handoffNotReady()
+            val draft = sender.assistantDraftForHandoff()
+            if (!sender.isAssistantHandoffReady() || draft.attachments.size > MAX_COMPOSER_ATTACHMENTS ||
+                draft.attachments.any { it.state != AttachmentState.VERIFIED }
+            ) return@withLock handoffAttachmentsNotReady()
+            val senderEditor = sender.assistantHandoffEditorSnapshot(conversation) ?: return@withLock handoffNotReady()
+            val receiverThread = conversation ?: receiver.state.value.activeThreadId
+            val receiverEditor = receiver.assistantHandoffEditorSnapshot(receiverThread) ?: return@withLock handoffNotReady()
+            val target = AssistantHandoffTarget(profile, identity.account.accountId, endpointId(identity.endpoint), conversation)
+            synchronized(assistantHandoffLock) {
+                if (!stillCurrent()) return@synchronized handoffNotReady()
+                if (remaining() <= 0L) return@synchronized handoffTimedOut()
+                val pin = pinHandoffReceiver(token, receiver, receiverThread, receiverEditor)
+                if (handoffConflicts(pin.editor, receiverEditor, draft)) return@synchronized handoffConflict()
+                val prepared = PreparedAssistantHandoff(key, target, identity, workspace, sender, senderEditor, pin,
+                    draft, deadlineElapsedRealtimeMs)
+                preparedHandoffs[token] = prepared
+                prepared.expiryJob = scope.launch {
+                    delay(remaining().coerceAtLeast(1L))
+                    finishPreparedHandoff(key, handoffTimedOut())
+                }
+                AssistantHandoffResult.Prepared(target)
+            }
+        }
     }
 
-    internal fun consumeAssistantHandoff(token: String): Boolean = handoffs.remove(token)?.let { target ->
-        if (!isBubbleTargetCurrent(ReplyNotificationTarget(target.profileId, target.accountId, target.conversationId ?: "", target.agentId))) {
-            return false
+    private fun pinHandoffReceiver(
+        token: String,
+        controller: WorkbenchController,
+        threadId: String?,
+        editor: WorkbenchController.AssistantHandoffEditorSnapshot,
+    ): HandoffReceiver = handoffReceivers[token]?.takeIf { it.controller === controller && it.threadId == threadId }
+        ?: HandoffReceiver(controller, threadId, editor).also { handoffReceivers[token] = it }
+
+    internal fun cancelAssistantHandoff(key: AssistantHandoffKey) {
+        finishPreparedHandoff(key, handoffConflict())
+    }
+
+    private fun finishPreparedHandoff(key: AssistantHandoffKey, result: AssistantHandoffResult) {
+        val prepared = synchronized(assistantHandoffLock) {
+            preparedHandoffs[key.sessionToken]?.takeIf { it.key == key }
+                ?.also { preparedHandoffs.remove(key.sessionToken) }
+        } ?: return
+        publishHandoffCompletion(prepared, result)
+    }
+
+    private fun publishHandoffCompletion(prepared: PreparedAssistantHandoff, result: AssistantHandoffResult) {
+        prepared.expiryJob?.cancel()
+        mutableAssistantHandoffCompletions.tryEmit(prepared.key to result)
+        if (prepared.detached) prepared.workspace.release(prepared.key.sessionToken)
+    }
+
+    /** 只有目标主工作台消费同一次有效请求时才写入草稿与划转附件。 */
+    internal suspend fun consumeAssistantHandoff(key: AssistantHandoffKey): AssistantHandoffResult = selection.withLock {
+        val (prepared, result) = synchronized(assistantHandoffLock) {
+            val stage = preparedHandoffs[key.sessionToken]?.takeIf { it.key == key }
+                ?: return@withLock handoffNotReady()
+            preparedHandoffs.remove(key.sessionToken)
+            stage to commitAssistantHandoff(stage)
         }
-        target.conversationId?.let { controller.value?.openThread(it) }
-        true
-    } ?: false
+        publishHandoffCompletion(prepared, result)
+        result
+    }
+
+    private fun commitAssistantHandoff(prepared: PreparedAssistantHandoff): AssistantHandoffResult {
+        val (receiver, receiverThread, receiverEditor) = prepared.receiver
+        val token = prepared.key.sessionToken
+        val conversation = prepared.target.conversationId
+        if (SystemClock.elapsedRealtime() >= prepared.deadline) return handoffTimedOut()
+        if (assistantAccess() != AssistantAccess(prepared.identity, true) || controller.value !== receiver ||
+            assistantWorkspace !== prepared.workspace || assistantControllers[token] !== prepared.sender ||
+            prepared.sender.state.value.activeThreadId != conversation ||
+            (conversation == null && receiver.state.value.activeThreadId != receiverThread)
+        ) return handoffNotReady()
+        if (!prepared.sender.isAssistantHandoffReady() ||
+            prepared.sender.assistantHandoffEditorSnapshot(conversation) != prepared.senderEditor ||
+            prepared.sender.assistantDraftForHandoff() != prepared.draft
+        ) return handoffConflict()
+        val current = receiver.assistantHandoffEditorSnapshot(receiverThread) ?: return handoffNotReady()
+        if (!receiver.isAssistantHandoffReady() || handoffConflicts(receiverEditor, current, prepared.draft)) return handoffConflict()
+        if (conversation != null && !receiver.openThreadFromAssistant(prepared.sender, conversation)) return handoffNotReady()
+        receiver.adoptAssistantDraft(prepared.draft.text, prepared.draft.attachments)
+        assistantWrappers[token]?.let { wrapper -> prepared.draft.attachments.forEach { wrapper.disown(it.id.value) } }
+        handoffReceivers.remove(token)
+        return AssistantHandoffResult.Accepted(prepared.target)
+    }
+
+    private fun handoffConflicts(
+        previous: WorkbenchController.AssistantHandoffEditorSnapshot,
+        current: WorkbenchController.AssistantHandoffEditorSnapshot,
+        draft: AssistantDraftSnapshot,
+    ): Boolean {
+        val hasTextConflict = draft.text.isNotBlank() && current.text.isNotBlank() &&
+            (previous.revision != current.revision || previous.text != current.text)
+        val hasAttachmentConflict = draft.attachments.isNotEmpty() && current.attachmentIds.isNotEmpty() &&
+            previous.attachmentIds != current.attachmentIds
+        return hasTextConflict || hasAttachmentConflict
+    }
+
+    private fun handoffNotReady() = AssistantHandoffResult.Rejected(AssistantHandoffReasons.workbenchNotReady(context))
+    private fun handoffTimedOut() = AssistantHandoffResult.Rejected(context.getString(UiR.string.assistant_handoff_timeout))
+    private fun handoffAttachmentsNotReady() = AssistantHandoffResult.Rejected(AssistantHandoffReasons.attachmentsNotReady(context))
+    private fun handoffConflict() = AssistantHandoffResult.Rejected(context.getString(UiR.string.assistant_handoff_rejected))
 
     internal fun isBubbleTargetCurrent(target: ReplyNotificationTarget): Boolean =
         target.profileId == connectedProfileId &&

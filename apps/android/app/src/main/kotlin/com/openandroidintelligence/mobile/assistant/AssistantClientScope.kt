@@ -35,3 +35,19 @@ internal class AssistantClientScope(initialAccountId: String?) {
     fun accountChanged(connectedAccountId: String?): Boolean =
         attached && accountId != connectedAccountId
 }
+
+
+/** 空身份表示暂不可用，只有已确认的不同身份才需要隔离并换发令牌。 */
+internal enum class AssistantIdentityAction { WAIT, KEEP, ROTATE }
+
+internal fun <T> assistantIdentityAction(previous: T?, current: T?): AssistantIdentityAction = when {
+    current == null -> AssistantIdentityAction.WAIT
+    previous != null && previous != current -> AssistantIdentityAction.ROTATE
+    else -> AssistantIdentityAction.KEEP
+}
+
+internal fun assistantCommandAllowed(supplied: String?, current: String): Boolean = supplied == current
+
+internal fun assistantHandoffMatches(
+    currentSession: String?, currentHandoff: String?, resultSession: String, resultHandoff: String,
+): Boolean = currentSession == resultSession && currentHandoff == resultHandoff

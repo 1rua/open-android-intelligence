@@ -1,15 +1,18 @@
 package com.openandroidintelligence.mobile.assistant
 
 import android.content.Context
+import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
 import com.openandroidintelligence.ui.resources.R as UiR
 
 /**
  * 一次交接尝试的主进程侧结果。
  *
- * [Accepted] 才允许浮层打开主 App 并关闭自己；[Rejected] 必须把原因带回浮层，
- * 浮层保持可见、草稿与附件原样保留（严格交接）。
+ * [Prepared] 允许浮层打开目标工作台，[Accepted] 表示工作台已确认接管。
+ * [Rejected] 把拒绝原因带回浮层。
  */
 internal sealed interface AssistantHandoffResult {
+    data class Prepared(val target: AssistantHandoffTarget) : AssistantHandoffResult
+
     data class Accepted(
         val target: AssistantHandoffTarget,
         /** 未能随草稿迁移的附件数（仍在上传/校验或超出上限）；浮层据此如实提示。 */
@@ -44,18 +47,25 @@ internal object AssistantHandoffReasons {
     fun attachmentsNotReady(context: Context): String = context.getString(UiR.string.assistant_handoff_target_attachment_busy)
 }
 
-/**
- * 助手交接深链里的会话身份。
- *
- * 只读 `EXTRA_SESSION_TOKEN`，并要求 action 与深链形状都符合既有回复通知约定：
- * 外部应用可以伪造任意 Intent，但主进程侧只认「刚刚接受过的那一次」token
- * （见 `RemoteRuntime.consumeAssistantHandoff`），所以这里不做额外信任。
- */
-internal fun android.content.Intent.handoffSessionToken(): String? {
-    if (action != HANDOFF_REPLY_ACTION) return null
-    return getStringExtra(HANDOFF_EXTRA_SESSION_TOKEN)?.takeIf { it.isNotBlank() }
+/** 交接意图用一次性请求代次命中主进程准备的原会话。 */
+internal fun android.content.Intent.handoffKey(): AssistantHandoffKey? {
+    if (!isAssistantHandoffIntent()) return null
+    val token = getStringExtra(AssistantHandoffKey.EXTRA_SESSION_TOKEN) ?: return null
+    val id = getStringExtra(AssistantHandoffKey.EXTRA_HANDOFF_ID) ?: return null
+    return AssistantHandoffKey(token, id).takeIf(AssistantHandoffKey::isValid)
+}
+
+/** 缺字段的交接意图也不能降级成权限语义不同的回复导航。 */
+internal fun android.content.Intent.isAssistantHandoffIntent(): Boolean =
+    action == HANDOFF_REPLY_ACTION &&
+        (hasExtra(AssistantHandoffKey.EXTRA_SESSION_TOKEN) || hasExtra(AssistantHandoffKey.EXTRA_HANDOFF_ID))
+
+/** 请求结束后移除已消费的启动数据，重建页面时不把它重放为回复通知。 */
+internal fun android.content.Intent.clearAssistantHandoff(key: AssistantHandoffKey) {
+    if (handoffKey() != key) return
+    data = null
+    removeExtra(AssistantHandoffKey.EXTRA_SESSION_TOKEN)
+    removeExtra(AssistantHandoffKey.EXTRA_HANDOFF_ID)
 }
 
 private const val HANDOFF_REPLY_ACTION = "com.openandroidintelligence.mobile.OPEN_AGENT_REPLY"
-internal const val HANDOFF_EXTRA_SESSION_TOKEN =
-    "com.openandroidintelligence.assistant.SESSION_TOKEN"
