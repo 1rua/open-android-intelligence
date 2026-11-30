@@ -420,6 +420,7 @@ class UnifiedExecutionTimelineOrderTest {
             }
         }
 
+        compose.onNodeWithText("思考过程").performClick()
         compose.onNodeWithText("正在思考", substring = true).assertIsDisplayed()
 
         // 推进到：思考1闭合 -> 工具A完成 -> 思考2流式 -> 最终回答
@@ -440,7 +441,7 @@ class UnifiedExecutionTimelineOrderTest {
         generation = GenerationState.COMPLETED
         compose.waitForIdle()
 
-        compose.onNodeWithText("1 次工具调用").assertIsDisplayed().performClick()
+        compose.onNodeWithText("1 次工具调用").assertIsDisplayed()
         val thoughts = compose.onAllNodesWithText("已思考", substring = true).fetchSemanticsNodes()
         assertEquals(2, thoughts.size)
         val t1Top = thoughts[0].positionInRoot.y

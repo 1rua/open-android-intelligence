@@ -9,8 +9,10 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -830,6 +832,94 @@ class ToolCallCardTest {
         nowMillis = 1_650L
         assertFalse(tracker.consumeEntranceAnimation("execution:g-exp:s-a"))
         assertTrue(tracker.consumeEntranceAnimation("execution:g-exp:s-b"))
+    }
+
+    @Test
+    fun `仅实时首次挂载的过程卡水平显现`() {
+        val pending = NativeExecutionStep("call", "start", "", "{}", status = NativeExecutionStatus.RUNNING)
+        val history = TimelineEntry(
+            key = "history-process",
+            sender = "assistant",
+            text = "",
+            isUser = false,
+            timestamp = 1L,
+            pendingAcceptance = false,
+            batchGroupId = null,
+            generationId = "history-turn",
+            executionSteps = listOf(pending.copy(status = NativeExecutionStatus.COMPLETED)),
+            presentation = StreamPresentationMetadata(StreamPresentationOrigin.SNAPSHOT, 1),
+        )
+        val live = history.copy(
+            key = "live-process",
+            generationId = "live-turn",
+            executionSteps = listOf(pending),
+            presentation = StreamPresentationMetadata(StreamPresentationOrigin.LIVE, 1),
+        )
+        var entries by mutableStateOf(listOf(history))
+        var mounted by mutableStateOf(true)
+        val timing = ExecutionTimingStore { 0L }
+        lateinit var rootView: View
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            val items = rememberTimelineDisplayItems(entries)
+            val tracker = rememberToolCardRevealTracker("conversation", items)
+            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = false)) {
+                MaterialTheme(colorScheme = lightColorScheme(surfaceContainerHigh = Color.Green)) {
+                    rootView = LocalView.current
+                    Box(Modifier.width(320.dp).background(Color.Red)) {
+                        if (mounted) {
+                            val item = items.last()
+                            key(item.key) {
+                                TimelineDisplayRow(item, { _, _ -> }, timing, toolCardRevealTracker = tracker)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        fun frame() {
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
+        }
+        fun waitForMount(segmentKey: String, attached: Boolean = true) {
+            compose.waitUntil(5_000) {
+                frame()
+                val present = compose.onAllNodesWithTag("turn-process-summary:$segmentKey")
+                    .fetchSemanticsNodes().isNotEmpty()
+                present == attached
+            }
+        }
+        fun sampleEnds(segmentKey: String): Pair<Color, Color> {
+            val bounds = compose.onNodeWithTag("turn-process-summary:$segmentKey").fetchSemanticsNode().boundsInRoot
+            val pixels = compose.runOnIdle {
+                val bitmap = Bitmap.createBitmap(bounds.width.toInt(), bounds.height.toInt(), Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(bitmap)
+                canvas.translate(-bounds.left, -bounds.top)
+                rootView.draw(canvas)
+                bitmap.asImageBitmap()
+            }.toPixelMap()
+            val y = (pixels.height * 0.15f).toInt()
+            return pixels[(pixels.width * 0.10f).toInt(), y] to pixels[(pixels.width * 0.90f).toInt(), y]
+        }
+
+        waitForMount(history.key)
+        assertTrue(sampleEnds(history.key).second.green > 0.9f, "快照首帧应显示整张过程卡")
+
+        compose.runOnIdle { entries += live }
+        waitForMount(live.key)
+        val showsHorizontalReveal = (1..8).any {
+            val (left, right) = sampleEnds(live.key)
+            val revealed = left.green > 0.05f && right.red > 0.9f && right.green < 0.1f
+            if (!revealed) frame()
+            revealed
+        }
+        assertTrue(showsHorizontalReveal, "实时过程卡应有左侧显现而右侧仍被裁切的帧")
+
+        compose.runOnIdle { mounted = false }
+        waitForMount(live.key, attached = false)
+        compose.runOnIdle { mounted = true }
+        waitForMount(live.key)
+        assertTrue(sampleEnds(live.key).second.green > 0.9f, "同一实时卡重新挂载应直接显示整张卡")
     }
 
     @Test

@@ -51,7 +51,9 @@ class CrossBackendExecutionOrderTest {
                 "sessionId" to native,
                 "update" to obj(
                     *(listOf("sessionUpdate" to kind) +
-                        listOfNotNull(content?.let { "content" to obj("type" to "text", "text" to it) }) +
+                        listOfNotNull(content?.let { "content" to if (kind == "user_message_chunk") {
+                        obj("type" to "text", "text" to it, "source" to obj("kind" to "user"))
+                    } else obj("type" to "text", "text" to it) }) +
                         extra).toTypedArray(),
                 ),
             ),
@@ -348,7 +350,7 @@ class CrossBackendExecutionOrderTest {
             durable(
                 2,
                 "user/message",
-                obj("message" to obj("id" to "u-1", "content" to listOf(obj("type" to "text", "text" to "查一下日志")))),
+                obj("message" to obj("id" to "u-1", "source" to obj("kind" to "user"), "content" to listOf(obj("type" to "text", "text" to "查一下日志")))),
                 time = 1_000L,
             ),
             durable(
@@ -401,7 +403,7 @@ class CrossBackendExecutionOrderTest {
     fun `Harness历史独立事件即使时间戳相同也按seq顺序完整恢复思考与工具交错`() = runTest {
         val historyRecords = listOf(
             durable(1, "turn/start", obj("turn" to 1), time = 2_000L),
-            durable(2, "user/message", obj("message" to obj("id" to "u-1", "content" to listOf(obj("type" to "text", "text" to "排查问题")))), time = 2_000L),
+            durable(2, "user/message", obj("message" to obj("id" to "u-1", "source" to obj("kind" to "user"), "content" to listOf(obj("type" to "text", "text" to "排查问题")))), time = 2_000L),
             durable(3, "assistant/message", obj("message" to obj("id" to "a-t1", "content" to listOf(obj("type" to "thinking", "thinking" to "思考一")))), time = 2_000L),
             durable(4, "tool/call", obj("id" to "h-1", "name" to "read_file", "input" to obj("path" to "a.kt")), time = 2_000L),
             durable(5, "tool/result", obj("callId" to "h-1", "output" to "content-a"), time = 2_000L),
@@ -678,7 +680,7 @@ class CrossBackendExecutionOrderTest {
                 "frame" to obj(
                     "type" to "chunk",
                     "attemptId" to "att-collision",
-                    "chunk" to obj("type" to "block-start", "blockType" to "tool_use", "id" to "c-first", "name" to "read_file", "input" to obj()),
+                    "chunk" to obj("type" to "block-start", "blockType" to "tool_use", "index" to 0, "id" to "c-first", "name" to "read_file", "input" to obj()),
                 ),
             ),
         )
@@ -688,7 +690,7 @@ class CrossBackendExecutionOrderTest {
                 "frame" to obj(
                     "type" to "chunk",
                     "attemptId" to "att-collision",
-                    "chunk" to obj("type" to "tool-call-delta", "delta" to "{\"path\":\""),
+                    "chunk" to obj("type" to "tool-call-delta", "index" to 0, "delta" to "{\"path\":\""),
                 ),
             ),
         )
@@ -698,11 +700,11 @@ class CrossBackendExecutionOrderTest {
                 "frame" to obj(
                     "type" to "chunk",
                     "attemptId" to "att-collision",
-                    "chunk" to obj("type" to "tool-call-delta", "delta" to "a.kt\"}"),
+                    "chunk" to obj("type" to "tool-call-delta", "index" to 0, "delta" to "a.kt\"}"),
                 ),
             ),
         )
-        // 第二个不同 callId 的工具同样未携带 index（回退为 "0"），不得覆盖第一个工具
+        // 第二个调用仅携带明确 callId，与前一个索引或正文无关。
         projection.accept(
             obj(
                 "type" to "assistant-stream",
@@ -1548,7 +1550,7 @@ class CrossBackendExecutionOrderTest {
                 "type" to "snapshot",
                 "cursor" to 1,
                 "records" to listOf(
-                    durable(1, "user/message", obj("id" to "before-reconnect", "text" to "读取文件")),
+                    durable(1, "user/message", obj("id" to "before-reconnect", "source" to obj("kind" to "user"), "text" to "读取文件")),
                 ),
             ),
         )
@@ -1730,8 +1732,8 @@ class CrossBackendExecutionOrderTest {
         val nativeTurn = "turn_native_current"
         val records = listOf(
             durable(4, "turn/start", obj("turn" to 2)),
-            durable(5, "user/message", obj("turn" to 2, "message" to obj("id" to "current-user", "content" to listOf(obj("type" to "text", "text" to "排查问题"))))),
-            durable(6, "assistant/message", obj("turn" to 2, "message" to obj("id" to "current-process", "content" to listOf(obj("type" to "text", "text" to "正在检查"))))),
+            durable(5, "user/message", obj("turn" to 2, "message" to obj("id" to "current-user", "content" to listOf(obj("type" to "text", "source" to obj("kind" to "user"), "text" to "排查问题"))))),
+            durable(6, "assistant/message", obj("turn" to 2, "message" to obj("id" to "current-process", "content" to listOf(obj("type" to "text", "source" to obj("kind" to "model"), "text" to "正在检查"))))),
             durable(7, "tool/call", obj("turn" to 2, "callId" to "current-call", "name" to "commandExecution")),
         )
         // 最新页可能截在轮中，首条记录并不是 turn/start。
@@ -1960,6 +1962,38 @@ class CrossBackendExecutionOrderTest {
         ).filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
         assertEquals(NativeExecutionStatus.COMPLETED, regCompleted.status)
         assertEquals("第一行\n第二行", regCompleted.output)
+    }
+
+    @Test
+    fun `分页返回历史隐藏事实但不将其当成删除或正文`() = runTest {
+        val visible = durable(1, "assistant/message", obj("id" to "reply", "text" to "暂存回答"))
+        val hidden = durable(2, "assistant/message", obj("id" to "reply", "isMeta" to true, "text" to "宿主内部正文"))
+        val repo = historyRepository("harness", listOf(visible, hidden))
+        try {
+            val page = repo.timeline(local, PageRequest())
+            assertEquals(setOf("reply"), page.projectionRetractions.keys)
+            assertTrue(page.messages.isEmpty())
+            assertTrue(page.deletedMessageIds.isEmpty())
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test
+    fun `同页图片不能重新显示已撤下的助手正文`() = runTest {
+        val hidden = durable(1, "assistant/message", obj("id" to "reply", "isMeta" to true, "text" to "宿主内部正文"))
+        val incomplete = durable(2, "assistant/message", obj("id" to "reply", "content" to listOf(
+            obj("type" to "text", "text" to "无来源正文"), obj("type" to "image", "id" to "image-1"),
+        )))
+        val repo = historyRepository("codex", listOf(hidden, incomplete))
+        try {
+            val page = repo.timeline(local, PageRequest())
+            assertEquals(setOf("reply"), page.projectionRetractions.keys)
+            assertTrue(page.messages.isEmpty())
+            assertTrue(page.deletedMessageIds.isEmpty())
+        } finally {
+            repo.close()
+        }
     }
 
     private fun kotlinx.coroutines.test.TestScope.historyRepository(

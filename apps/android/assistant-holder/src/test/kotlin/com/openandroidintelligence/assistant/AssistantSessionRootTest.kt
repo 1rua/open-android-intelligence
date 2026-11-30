@@ -34,6 +34,8 @@ import com.openandroidintelligence.conversation.model.ApprovalOptionStyle
 import com.openandroidintelligence.conversation.model.ApprovalRequest
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
+import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
+import com.openandroidintelligence.conversation.state.StreamPresentationMetadata
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.state.ApprovalCardState
 import com.openandroidintelligence.conversation.state.TimelineEntry
@@ -490,7 +492,7 @@ class AssistantSessionRootTest {
     }
 
     @Test
-    fun expandedConversationProvidesToolCardRevealTrackerForFreshToolsAndSkipsHistory() {
+    fun `浮窗展开后历史过程卡静态呈现且新实时过程卡使用现有显现动画`() {
         val historyStep = NativeExecutionStep("s-hist-root", "ev-h", "grep_code", "foo", "hit", NativeExecutionStatus.COMPLETED, 1L)
         val liveStep = NativeExecutionStep("s-live-root", "ev-l", "read_file", "bar.kt", null, NativeExecutionStatus.RUNNING, 1L)
         var timeline by mutableStateOf(
@@ -550,37 +552,31 @@ class AssistantSessionRootTest {
             controller.dispatch(AssistantUiEvent.SendRequested(accepted = true))
         }
         compose.waitForIdle()
-        compose.onNodeWithText("[grep_code]").assertIsDisplayed()
+        val historyCard = compose.onNodeWithTag("turn-process-summary:a-turn")
+        historyCard.assertIsDisplayed()
+        compose.onNodeWithText("[grep_code]").assertDoesNotExist()
 
-        // 关闭自动时钟后在同一执行段追加实时工具卡（保持 index=0 稳定在视口内），
-        // 验证 ExpandedConversation 接入追踪器：历史卡不重播，新增实时卡触发早段左露右裁入场显现
+        // 在历史回合后开始一个新的实时回合，历史卡保持原位。
         compose.mainClock.autoAdvance = false
         compose.runOnIdle {
-            timeline = listOf(
-                TimelineEntry(
-                    key = "a-turn",
-                    sender = "assistant",
-                    text = "",
-                    isUser = false,
-                    timestamp = 2L,
-                    pendingAcceptance = false,
-                    batchGroupId = null,
-                    isStreaming = true,
-                    generationId = "g-turn",
-                    executionGenerationState = GenerationState.RUNNING,
-                    executionSteps = listOf(historyStep, liveStep),
-                ),
+            timeline += timeline.single().copy(
+                key = "live-turn",
+                timestamp = 3L,
+                isStreaming = true,
+                generationId = "g-live",
+                executionGenerationState = GenerationState.RUNNING,
+                executionSteps = listOf(liveStep),
+                presentation = StreamPresentationMetadata(StreamPresentationOrigin.LIVE, 1L),
             )
             generation = GenerationState.RUNNING
         }
-        repeat(5) {
+        val liveCard = compose.onNodeWithTag("turn-process-summary:live-turn")
+        compose.waitUntil(5_000) {
             compose.mainClock.advanceTimeByFrame()
             compose.waitForIdle()
+            runCatching { liveCard.fetchSemanticsNode() }.isSuccess
         }
-
-        // clickable header 会合并子节点语义，onNodeWithText("[read_file]") 即对应整张工具卡摘要栏边界
-        val histBounds = compose.onNodeWithText("[grep_code]").fetchSemanticsNode().boundsInRoot
-        val liveBounds = compose.onNodeWithText("[read_file]").fetchSemanticsNode().boundsInRoot
+        val histBounds = historyCard.fetchSemanticsNode().boundsInRoot
         fun capturePixelMap(bounds: androidx.compose.ui.geometry.Rect) = compose.runOnIdle {
             val bitmap = Bitmap.createBitmap(
                 bounds.width.toInt().coerceAtLeast(1),
@@ -600,21 +596,20 @@ class AssistantSessionRootTest {
             histRightSample.green > 0.45f,
         )
 
-        val earlyMap = capturePixelMap(liveBounds)
-        val leftSample = earlyMap[(earlyMap.width * 0.08f).toInt(), (earlyMap.height * 0.15f).toInt()]
-        val rightSample = earlyMap[(earlyMap.width * 0.92f).toInt(), (earlyMap.height * 0.15f).toInt()]
-        assertTrue(
-            "浮窗展开态新增实时工具卡早段左侧应已显露出绿色卡片: left=$leftSample",
-            leftSample.green > 0.15f,
-        )
-        assertTrue(
-            "浮窗展开态新增实时工具卡早段右侧应仍被水平裁切保留红色底板: right=$rightSample",
-            rightSample.red > 0.90f && rightSample.green < 0.10f,
-        )
+        val animated = (1..8).any {
+            val pixels = capturePixelMap(liveCard.fetchSemanticsNode().boundsInRoot)
+            val left = pixels[(pixels.width * 0.08f).toInt(), (pixels.height * 0.15f).toInt()]
+            val right = pixels[(pixels.width * 0.92f).toInt(), (pixels.height * 0.15f).toInt()]
+            val revealed = left.green > 0.05f && right.red > 0.90f && right.green < 0.10f
+            if (!revealed) compose.mainClock.advanceTimeByFrame()
+            revealed
+        }
+        assertTrue("新增过程卡应逐步向右显现", animated)
 
-        // 收敛后卡片默认折叠，点击展开正常显示参数
         compose.mainClock.autoAdvance = true
         compose.waitForIdle()
+        compose.onNodeWithText("[read_file]").assertDoesNotExist()
+        liveCard.performClick()
         compose.onNodeWithText("bar.kt").assertDoesNotExist()
         compose.onNodeWithText("[read_file]").performClick()
         compose.onNodeWithText("bar.kt").assertIsDisplayed()

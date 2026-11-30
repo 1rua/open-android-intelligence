@@ -46,6 +46,8 @@ import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.model.toOutcome
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
+import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
+import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.conversation.ports.ConversationRepository
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.ConversationSummary
@@ -157,6 +159,8 @@ class WorkbenchController(
     private val canReadConversations: () -> Boolean = { true },
     /** Cache-First 冷启动阶段以离线只读态构造，后台建链成功后原地升级为在线态。 */
     private val initialOnline: Boolean = allowSending,
+    /** 发送记录可借用宿主镜像，工作台 checkpoint 及镜像关闭仍由持有者管理。 */
+    private val sendAtomPersistence: WorkbenchPersistence? = persistence,
 ) : AutoCloseable {
     private val controllerJob=SupervisorJob(scope.coroutineContext[Job])
     // 控制器协程里的未捕获异常只应结束这一条订阅，而不是带走整个进程：
@@ -350,6 +354,49 @@ class WorkbenchController(
         return ContextInjectionFilter.projectMessage(withStatus)
     }
 
+    private fun retractMirroredProjection(messageId: String, revision: Long): Boolean {
+        val current = mirrored[messageId]
+        if (current?.bodyOrigin == MessageBodyOrigin.LOCAL_SUBMISSION) return false
+        val visibleRevision = if (current?.hasUnverifiedBody == true || current?.bodyOrigin == MessageBodyOrigin.UNVERIFIED) {
+            current.bodyVisibilityRevision
+        } else mirroredRevisions[messageId] ?: -1L
+        if (revision < visibleRevision) return false
+        mirrored.remove(messageId)
+        mirroredRevisions[messageId] = revision
+        streamPresentations.remove(messageId)
+        return true
+    }
+
+    private fun snapshotProjectionRows(threadId: String, page: TimelinePage): List<TimelineMessage> {
+        page.projectionRetractions.forEach { (id, revision) ->
+            if (id !in page.deletedMessageIds && snapshotDeletedIdsByThread[threadId]?.contains(id) != true) {
+                retractMirroredProjection(id, revision)
+            }
+        }
+        return page.messages.filter { row ->
+            if (isRemoteBodyDeleted(threadId,row)) return@filter false
+            if (row.bodyOrigin == MessageBodyOrigin.UNVERIFIED && mirrored[row.id]?.let { it.bodyOrigin != MessageBodyOrigin.UNVERIFIED } == true) {
+                return@filter false
+            }
+            val revision = row.bodyVisibilityRevision
+            val hiddenRevision = maxOf(page.projectionRetractions[row.id] ?: -1L,
+                mirroredRevisions[row.id]?.takeUnless { row.id in mirrored } ?: -1L)
+            row.isDeleted || row.bodyOrigin == MessageBodyOrigin.LOCAL_SUBMISSION || revision > hiddenRevision
+        }
+    }
+
+    private fun isRemoteBodyDeleted(threadId: String, row: TimelineMessage): Boolean =
+        !row.isDeleted && row.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE &&
+            MediaMessageKey(scopeFactory(),threadId,row.id) in mediaDeletions
+
+    private fun replacesUnverifiedProjection(message: TimelineMessage): Boolean =
+        mirrored[message.id]?.bodyOrigin == MessageBodyOrigin.UNVERIFIED && message.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE
+
+    private fun restoreMirroredRevisions(messages: List<TimelineMessage>, revisions: Map<String, Long>) {
+        val unverifiedIds = messages.filter { it.bodyOrigin == MessageBodyOrigin.UNVERIFIED }.mapTo(hashSetOf()) { it.id }
+        mirroredRevisions.putAll(revisions.filterKeys { it !in unverifiedIds })
+    }
+
     private fun ingestMirroredMessage(
         threadId: String,
         rawMessage: TimelineMessage,
@@ -365,11 +412,13 @@ class WorkbenchController(
             }
             return null
         }
-        val targetRevision = revisionOverride ?: projected.contentRevision ?: 0L
+        val targetRevision = if (projected.bodyOrigin == MessageBodyOrigin.UNVERIFIED) 0L
+            else revisionOverride ?: projected.contentRevision ?: 0L
+        val previousRevision = if (replacesUnverifiedProjection(projected)) 0L else mirroredRevisions[projected.id] ?: 0L
         rememberPresentation(projected, targetRevision, presentationOrigin)
         recordMessageArrival(threadId, projected.id)
         mirrored[projected.id] = preserveOrderSequence(projected)
-        mirroredRevisions[projected.id] = maxOf(mirroredRevisions[projected.id] ?: 0L, targetRevision)
+        mirroredRevisions[projected.id] = maxOf(previousRevision, targetRevision)
         return projected
     }
 
@@ -381,7 +430,7 @@ class WorkbenchController(
 
     private fun recordExecutionFacts(event: VerifiedConversationEvent.ExecutionStepsUpdated) {
         if (event.generationId.isBlank() || event.executionRevision < 0 || event.steps.any {
-                it.stepId.isBlank() || it.eventId.isBlank() || it.toolName.isBlank() || it.revision < 0
+                it.stepId.isBlank() || it.eventId.isBlank() || it.revision < 0
             }) return
         val key = event.conversationId.value to event.generationId
         val previous = executionFacts[key]
@@ -484,10 +533,10 @@ class WorkbenchController(
     /** 构造器由宿主在 IO 调用；仅装载选中线程和明确保留的待恢复批次。 */
     private fun hydrateInitialSendAtoms(threadIds: Set<String>) {
         threadIds.forEach { threadId ->
-            val saved=persistence?.loadSendAtoms(threadId).orEmpty()
+            val saved=sendAtomPersistence?.loadSendAtoms(threadId).orEmpty()
             val recovered=recoveredAtoms(saved)
-            if (recovered!=saved) persistence?.saveSendAtoms(threadId,recovered)
-            val latest=if (recovered!=saved && persistence!=null) persistence.loadSendAtoms(threadId) else recovered
+            if (recovered!=saved) sendAtomPersistence?.saveSendAtoms(threadId,recovered)
+            val latest=if (recovered!=saved && sendAtomPersistence!=null) sendAtomPersistence.loadSendAtoms(threadId) else recovered
             sendAtomsByThread[threadId]=latest.associateByTo(linkedMapOf()) { it.clientMessageId.value }
         }
     }
@@ -498,9 +547,10 @@ class WorkbenchController(
             val epoch=sendAtomsEpoch
             val saved=loadSendAtomsOnIo(threadId)
             if (epoch!=sendAtomsEpoch) continue
-            val recovered=if (threadId in sendAtomsByThread) saved else recoveredAtoms(saved)
+            // 借用宿主镜像的界面可能读到另一界面正在提交的发送记录。
+            val recovered=if (persistence != null && threadId !in sendAtomsByThread) recoveredAtoms(saved) else saved
             if (recovered!=saved) saveAtoms(threadId,recovered)
-            val latest=if (recovered!=saved && persistence!=null) loadSendAtomsOnIo(threadId) else recovered
+            val latest=if (recovered!=saved) loadSendAtomsOnIo(threadId) else recovered
             if (epoch!=sendAtomsEpoch) continue
             currentCoroutineContext().ensureActive()
             check(!closed) { "WORKBENCH_CLOSED" }
@@ -511,7 +561,7 @@ class WorkbenchController(
     }
 
     private suspend fun saveAtoms(threadId: String, atoms: List<LocalSendAtom>) {
-        val store=persistence ?: return
+        val store=sendAtomPersistence ?: return
         withContext(persistenceDispatcher) {
             val durable=store as? AwaitableWorkbenchPersistence
             if (durable!=null) durable.saveSendAtomsDurably(threadId,atoms) else store.saveSendAtoms(threadId,atoms)
@@ -520,7 +570,7 @@ class WorkbenchController(
 
     /** 媒体与发送恢复统一等待磁盘读取，不能依赖 SQLite 明文缓存永远命中。 */
     private suspend fun loadSendAtomsOnIo(threadId: String): List<LocalSendAtom> {
-        val store=persistence ?: return atomsFor(threadId).values.toList()
+        val store=sendAtomPersistence ?: return atomsFor(threadId).values.toList()
         return withContext(persistenceDispatcher) { store.loadSendAtoms(threadId) }
     }
 
@@ -532,7 +582,7 @@ class WorkbenchController(
         existing[clientId] = updated
         saveAtoms(threadId, existing.values.toList())
         var epoch=sendAtomsEpoch
-        var latest=if (persistence!=null) loadSendAtomsOnIo(threadId) else existing.values.toList()
+        var latest=if (sendAtomPersistence!=null) loadSendAtomsOnIo(threadId) else existing.values.toList()
         while (epoch!=sendAtomsEpoch) { epoch=sendAtomsEpoch; latest=loadSendAtomsOnIo(threadId) }
         currentCoroutineContext().ensureActive()
         check(!closed) { "WORKBENCH_CLOSED" }
@@ -569,7 +619,7 @@ class WorkbenchController(
                     else atom
                 }
                 if (updated != latest) saveAtoms(threadId,updated)
-                val durable = if (persistence != null) loadSendAtomsOnIo(threadId) else updated
+                val durable = if (sendAtomPersistence != null) loadSendAtomsOnIo(threadId) else updated
                 sendAtomsByThread[threadId] = durable.associateByTo(linkedMapOf()) { it.clientMessageId.value }
                 durable.forEach(activeWork::atomChanged)
             }
@@ -689,24 +739,13 @@ class WorkbenchController(
             }
             is VerifiedConversationEvent.TimelineUpsert -> event.message.conversationId?.value?.let { threadId ->
                 if (event.message.isDeleted) snapshotDeletedIdsByThread.getOrPut(threadId) { linkedSetOf() }.add(event.message.id)
-                val versionedMessage = if (event.message.contentRevision == null) {
-                    event.message.copy(contentRevision = event.revision)
-                } else event.message
-                val projectedForAtom = if (versionedMessage.isDeleted) versionedMessage else ContextInjectionFilter.projectMessage(versionedMessage)
-                val atom = loadSendAtomsOnIo(threadId).firstOrNull {
-                    it.messageId == event.message.id || (event.message.clientMessageId != null && it.clientMessageId == event.message.clientMessageId)
-                }
+                val atom = loadSendAtomsOnIo(threadId).singleOrNull { it.matchesTimelineIdentity(event.message) }
                 atom?.let { known -> changeSendAtom(threadId, known.clientMessageId.value) { old ->
-                    old?.let {
-                        if (event.message.isDeleted) it.identified(event.message.id).copy(parts=emptyList(),snapshotDeleted=true)
-                        else if (it.snapshotDeleted || event.revision <= it.contentRevision || it.tombstoneRevision?.let { revision -> event.revision <= revision } == true) it
-                        else if (projectedForAtom == null) it
-                        else it.identified(event.message.id).copy(parts = projectedForAtom.parts,
-                            contentRevision = event.revision, tombstoneRevision = null)
-                    }
+                    old?.reconcileTimelineBody(event.message, event.revision)
                 } }
             }
             is VerifiedConversationEvent.TimelineTombstoned -> event.conversationId?.value?.let { threadId ->
+                if (event.projectionOnly) return@let
                 val atom = loadSendAtomsOnIo(threadId).firstOrNull { it.messageId == event.messageId }
                 atom?.let { known -> changeSendAtom(threadId, known.clientMessageId.value) { old ->
                     old?.let {
@@ -1023,6 +1062,14 @@ class WorkbenchController(
             is VerifiedConversationEvent.TimelineUpsert -> event.message.conversationId?.value?.let { threadId ->
                 if (event.message.isDeleted) cancelMessageMedia(threadId,event.message.id)
                 else {
+                    if (ContextInjectionFilter.projectMessage(event.message) == null) return@let
+                    val localEcho = event.message.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE && atomsFor(threadId).values.any {
+                        it.bodyOrigin == MessageBodyOrigin.LOCAL_SUBMISSION && it.matchesTimelineIdentity(event.message)
+                    }
+                    if (localEcho) {
+                        event.message.clientMessageId?.let { identifyHistoricalAttachments(threadId, it, event.message.id) }
+                        return@let
+                    }
                     val ids=event.message.parts.filterIsInstance<com.openandroidintelligence.conversation.model.MessagePart.Attachment>().map { it.draftId.value }
                     if (ids.isNotEmpty() && media != null) withContext(mediaDispatcher) {
                         media.applyTransition(com.openandroidintelligence.conversation.ports.HistoricalMediaTransition(threadId,event.message.id,event.revision,ids,false))
@@ -1042,6 +1089,7 @@ class WorkbenchController(
                 }
             }
             is VerifiedConversationEvent.TimelineTombstoned -> event.conversationId?.value?.let { threadId ->
+                if (event.projectionOnly) return@let
                 val ids=mediaOwners.filter { it.key.threadId == threadId && it.value == event.messageId }.keys.map { it.attachmentId }
                 cancelMessageMedia(threadId,event.messageId,event.revision)
                 if (ids.isNotEmpty() && media != null) withContext(mediaDispatcher) {
@@ -1796,7 +1844,7 @@ class WorkbenchController(
                         .mapNotNull(::projectForMirror)
                         .associateBy { it.id }
                 )
-                mirroredRevisions.putAll(saved.revisions)
+                restoreMirroredRevisions(saved.messages,saved.revisions)
             }
             handledEventIds.addAll(saved.eventIds)
             userRenamedThreads.addAll(saved.renamedThreads)
@@ -1829,7 +1877,7 @@ class WorkbenchController(
                         TimelineEntry(
                             "local_"+m.clientMessageId.value,
                             "user",
-                            ContextInjectionFilter.sanitizeText(m.text, ContextInjectionFilter.SenderRole.USER, streaming = false),
+                            m.command?.rawText ?: m.text,
                             true,
                             atomsFor(b.conversationId)[m.clientMessageId.value]?.timestamp ?: 0L,
                             true,
@@ -2212,7 +2260,7 @@ class WorkbenchController(
         failedSubmission = recoveredAttachmentSubmissions[threadId] ?: failedSubmission?.takeIf { it.conversationId == threadId }
         draftRevision = savedComposer?.revision ?: restored?.draftRevision ?: 0L
         onActiveThreadChanged(threadId)
-        if (persistence==null) sendAtomsByThread.putIfAbsent(threadId,linkedMapOf())
+        if (sendAtomPersistence==null) sendAtomsByThread.putIfAbsent(threadId,linkedMapOf())
         mirrored.clear(); streamPresentations.clear()
         renderedEntryCache.clear()
         mirroredRevisions.clear()
@@ -2238,7 +2286,7 @@ class WorkbenchController(
                     .onEach { recordMessageArrival(threadId, it.id) }
                     .associateBy { it.id }
             )
-            mirroredRevisions.putAll(saved.revisions)
+            restoreMirroredRevisions(saved.messages,saved.revisions)
         }
         restored?.let { saved ->
             draftRevision = saved.draftRevision
@@ -2248,7 +2296,7 @@ class WorkbenchController(
                     .onEach { recordMessageArrival(threadId, it.id) }
                     .associateBy { it.id }
             )
-            mirroredRevisions.putAll(saved.revisions)
+            restoreMirroredRevisions(saved.messages,saved.revisions)
         }
         timelineJob?.cancel()
         disarmReplyWatchdog()
@@ -2269,7 +2317,7 @@ class WorkbenchController(
                     }
                 } ?: savedComposer?.text.orEmpty(),
                 attachments = restored?.attachments ?: savedComposer?.attachments.orEmpty(),
-                historyHydrated = memory?.hydrated == true || persistence==null,
+                historyHydrated = memory?.hydrated == true || sendAtomPersistence==null,
                 timeline = if (memory != null) renderTimeline(waitingRows).let { rows ->
                     if (rows.isEmpty()) Loadable.Empty else Loadable.Ready(rows)
                 } else Loadable.Loading,
@@ -2317,8 +2365,9 @@ class WorkbenchController(
             result.fold(
                 onSuccess = { page ->
                     if (!isActive || activeThreadId != threadId) return@launch
-                    scheduleHistoricalMedia(threadId,page.messages)
-                    page.messages.sortedWith(timelineMessageOrderComparator).forEach { rawMessage ->
+                    val rows = snapshotProjectionRows(threadId,page)
+                    scheduleHistoricalMedia(threadId,rows)
+                    rows.sortedWith(timelineMessageOrderComparator).forEach { rawMessage ->
                         if (rawMessage.isDeleted || snapshotDeletedIdsByThread[threadId]?.contains(rawMessage.id) == true) return@forEach
                         val message = projectForMirror(rawMessage) ?: run {
                             mirrored.remove(rawMessage.id)
@@ -2326,7 +2375,8 @@ class WorkbenchController(
                             return@forEach
                         }
                         val currentRevision = mirroredRevisions[message.id] ?: 0L
-                        if (!mirrored.containsKey(message.id) || (message.contentRevision?.let { it > currentRevision } == true) || (message.state == "CONFIRMED" && currentRevision == 0L)) {
+                        if (!mirrored.containsKey(message.id) || replacesUnverifiedProjection(message) ||
+                            (message.contentRevision?.let { it > currentRevision } == true) || (message.state == "CONFIRMED" && currentRevision == 0L)) {
                             if (ContextInjectionFilter.classifySender(message.sender) == ContextInjectionFilter.SenderRole.ASSISTANT && message.state == "CONFIRMED") {
                                 pruneConfirmedAssistantDuplicates(message)
                             }
@@ -3528,13 +3578,8 @@ class WorkbenchController(
             activeThreadId != null) localTurnClientsByThread[requireNotNull(activeThreadId)] = setOf(frozen.clientMessageId)
         GatewayLog.protocolEvidence("send.clicked", mapOf("clientMessageId" to frozen.clientMessageId,
             "conversationId" to frozen.conversationId, "clickedAtNs" to clickedAt))
-        val localDisplayText = ContextInjectionFilter.sanitizeText(
-            frozen.text,
-            role = ContextInjectionFilter.SenderRole.USER,
-            streaming = false,
-        )
         val localEntry = TimelineEntry(
-            key = "local_${frozen.clientMessageId}", sender = "user", text = localDisplayText,
+            key = "local_${frozen.clientMessageId}", sender = "user", text = frozen.text,
             isUser = true, timestamp = activeThreadId?.let { atomsFor(it)[frozen.clientMessageId]?.timestamp }
                 ?: System.currentTimeMillis(), pendingAcceptance = true, batchGroupId = null,
             attachments = current.attachments.filter { it.id.value in frozen.attachmentIds }.map {
@@ -3654,14 +3699,9 @@ class WorkbenchController(
                 submittedAttachments.zip(remoteIds).forEach { (attachment, remoteId) ->
                     rememberHistoricalAttachment(target, attachment.copy(draftId = remoteId), ClientMessageId(submission.clientMessageId))
                 }
-                val fallbackDisplayText = ContextInjectionFilter.sanitizeText(
-                    submission.text,
-                    role = ContextInjectionFilter.SenderRole.USER,
-                    streaming = false,
-                )
                 val entry = submission.optimisticEntry ?: TimelineEntry(
                     key = "local_" + submission.clientMessageId, sender = "user",
-                    text = fallbackDisplayText.ifBlank { if (submittedAttachments.isNotEmpty()) "" else "[附件]" }, isUser = true,
+                    text = submission.text.ifBlank { if (submittedAttachments.isNotEmpty()) "" else "[附件]" }, isUser = true,
                     timestamp = System.currentTimeMillis(), pendingAcceptance = true,
                     batchGroupId = null,
                     attachments = submittedAttachments,
@@ -3680,6 +3720,7 @@ class WorkbenchController(
                         if (message.text.isNotEmpty()) add(com.openandroidintelligence.conversation.model.MessagePart.Text(message.text))
                         submittedAttachments.zip(remoteIds).forEach { (att, id) -> add(verifiedAttachmentPart(id,att.filename,att.mediaType,drafts[att.draftId])) }
                     }, timestamp = entry.timestamp, delivery = submission.delivery,
+                    bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION,
                 ) }
                 flushPendingPersistence()
                 recoveredAttachmentSubmissions.entries.removeAll { it.value.clientMessageId == submission.clientMessageId }
@@ -3897,6 +3938,7 @@ class WorkbenchController(
                                     state = statusReceipt?.status?.wireValue ?: "queued",
                                     errorCode = statusReceipt?.errorCode?.wireValue,
                                     clientMessageId = message.clientMessageId,
+                                    bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION,
                                 ),
                                 revisionOverride = 0L,
                                 presentationOrigin = StreamPresentationOrigin.SNAPSHOT,
@@ -4066,6 +4108,7 @@ class WorkbenchController(
                         errorCode = atomsFor(conversationId)[localId]?.errorCode?.wireValue,
                         batchId = acceptance.batchId,
                         clientMessageId = msg.clientMessageId,
+                        bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION,
                     ),
                     revisionOverride = 0L,
                     presentationOrigin = StreamPresentationOrigin.SNAPSHOT,
@@ -4129,7 +4172,7 @@ class WorkbenchController(
         val batchMembers = collectingUnits.filterValues { it.first == threadId }.keys +
             frozenBatches.values.filter { it.conversationId == threadId }.flatMap { batch -> batch.messages.map { it.clientMessageId.value } }
         return atomsFor(threadId).values.filter {
-            !it.isDeleted && it.batchId == null && it.clientMessageId.value !in batchMembers &&
+            !it.isDeleted && it.bodyOrigin != MessageBodyOrigin.UNVERIFIED && it.batchId == null && it.clientMessageId.value !in batchMembers &&
                 it.submissionState in setOf(LocalSubmissionState.OUTCOME_UNKNOWN, LocalSubmissionState.FAILED)
         }
     }
@@ -5042,6 +5085,8 @@ class WorkbenchController(
         // 未携带线程身份的正文或删除事件不能借用当前屏幕的线程身份。
         if ((event is VerifiedConversationEvent.TimelineUpsert && event.message.conversationId == null) ||
             (event is VerifiedConversationEvent.TimelineTombstoned && event.conversationId == null)) return
+        if (event is VerifiedConversationEvent.TimelineUpsert && eventThreadId != null &&
+            isRemoteBodyDeleted(eventThreadId,event.message)) return
         // 在事件推进 source/client 关联之前核对，不能用本帧自己改写的身份为本帧背书。
         val settlesCurrentTurn = when (event) {
             is VerifiedConversationEvent.MessageStatus -> terminalBelongsToCurrentTurn(
@@ -5178,10 +5223,15 @@ class WorkbenchController(
                     commitHandledEvent(event.eventId)
                     return
                 }
+                val previousRevision = mirroredRevisions[rawMessage.id]
+                if (previousRevision != null && !replacesUnverifiedProjection(rawMessage) &&
+                    (event.revision < previousRevision || (rawMessage.id !in mirrored &&
+                        (event.revision == previousRevision ||
+                            (rawMessage.hasUnverifiedBody && rawMessage.bodyVisibilityRevision <= previousRevision))))) return
                 val message = projectForMirror(rawMessage)
                 if (message == null) {
                     val removed = mirrored.remove(rawMessage.id) != null
-                    mirroredRevisions.remove(rawMessage.id)
+                    mirroredRevisions[rawMessage.id] = event.revision
                     if (removed) {
                         update { state ->
                             if (!eventContext.isActive) state
@@ -5202,13 +5252,9 @@ class WorkbenchController(
                     retireLegacyMessage(currentActiveId,message.id)
                     return
                 }
-                val previousRevision = mirroredRevisions[message.id]
                 // A reply newer than the thread's pre-command state is
                 // the Agent's turn ending.
                 maybeArmCreationGrace(eventConvId, message)
-                if (previousRevision != null && event.revision < previousRevision) {
-                    return
-                }
                 if (isUserRole && currentActiveId in legacyTerminalBarriers &&
                     message.timestamp > legacyTerminalBarriers.getValue(currentActiveId) &&
                     message.id !in mirrored && message.clientMessageId?.value?.let { it in atomsFor(currentActiveId) } != true) {
@@ -5303,11 +5349,21 @@ class WorkbenchController(
 
             is com.openandroidintelligence.conversation.ports.VerifiedConversationEvent.TimelineTombstoned -> {
                 val eventConvId = event.conversationId?.value
-                if (eventConvId == currentActiveId && event.revision >= (mirroredRevisions[event.messageId] ?: 0L)) {
-                    mirrored.remove(event.messageId)
-                    mirroredRevisions.remove(event.messageId)
-                    messageStatusRevisions.remove(event.messageId)
-                    messageStatusesById.remove(event.messageId)
+                val previousRevision = mirroredRevisions[event.messageId] ?: 0L
+                val removeCurrentProjection = event.revision >= previousRevision
+                val changed = when {
+                    eventConvId != currentActiveId -> false
+                    event.projectionOnly -> retractMirroredProjection(event.messageId,event.revision)
+                    removeCurrentProjection || event.messageId !in mirrored -> {
+                        mirrored.remove(event.messageId)
+                        mirroredRevisions[event.messageId] = maxOf(previousRevision, event.revision)
+                        messageStatusRevisions.remove(event.messageId)
+                        messageStatusesById.remove(event.messageId)
+                        true
+                    }
+                    else -> false
+                }
+                if (changed) {
                     update { state ->
                         state.copy(timeline = Loadable.Ready(renderTimeline(state.pendingBatch)))
                     }
@@ -5446,7 +5502,6 @@ class WorkbenchController(
                 if (!isActive || activeThreadId != threadId) return@launch
                 val deletedIds=page.deletedMessageIds + page.messages.filter { it.isDeleted }.map { it.id }
                 deletedIds.forEach { cancelMessageMedia(threadId,it) }
-                scheduleHistoricalMedia(threadId,page.messages)
                 snapshotDeletedIdsByThread.getOrPut(threadId) { linkedSetOf() }.addAll(deletedIds)
                 sendAtomsMutex.withLock {
                     val latestAtoms=loadSendAtomsOnIo(threadId)
@@ -5455,20 +5510,23 @@ class WorkbenchController(
                     }
                     if (reconciled!=latestAtoms) saveAtoms(threadId,reconciled)
                     var epoch=sendAtomsEpoch
-                    var latest=if (persistence!=null) loadSendAtomsOnIo(threadId) else reconciled
+                    var latest=if (sendAtomPersistence!=null) loadSendAtomsOnIo(threadId) else reconciled
                     while (epoch!=sendAtomsEpoch) { epoch=sendAtomsEpoch; latest=loadSendAtomsOnIo(threadId) }
                     currentCoroutineContext().ensureActive()
                     if (!closed) sendAtomsByThread[threadId]=latest.associateByTo(linkedMapOf()) { it.clientMessageId.value }
                     latest.forEach(activeWork::atomChanged)
                 }
+                if (!isActive || activeThreadId != threadId || threadEpoch != remoteEpoch) return@launch
                 reconcileDeletedRecoveryUnits(threadId)
                 deletedIds.forEach { id -> mirrored.remove(id); mirroredRevisions.remove(id); messageStatusesById.remove(id) }
+                val rows = snapshotProjectionRows(threadId,page)
+                scheduleHistoricalMedia(threadId,rows)
                 historicalAttachments.snapshot().forEach { (key,value) ->
                     if (key.scope == scopeFactory() && key.threadId == threadId && (value.messageId in deletedIds ||
                         value.clientMessageId?.value?.let { atomsFor(threadId)[it]?.isDeleted } == true)) historicalAttachments.remove(key)
                 }
                 var receivedConfirmedAssistantForCurrentTurn = false
-                page.messages.sortedWith(timelineMessageOrderComparator).forEach { rawMessage ->
+                rows.sortedWith(timelineMessageOrderComparator).forEach { rawMessage ->
                     if (rawMessage.isDeleted || snapshotDeletedIdsByThread[threadId]?.contains(rawMessage.id) == true) return@forEach
                     val message = projectForMirror(rawMessage) ?: run {
                         mirrored.remove(rawMessage.id)
@@ -5482,7 +5540,8 @@ class WorkbenchController(
                         message.clientMessageId?.value?.let { activeWork.settledClient(threadId, it) }
                     }
                     val currentRevision = mirroredRevisions[message.id] ?: 0L
-                    if (!mirrored.containsKey(message.id) || (message.contentRevision?.let { it > currentRevision } == true) || (message.state == "CONFIRMED" && currentRevision == 0L)) {
+                    if (!mirrored.containsKey(message.id) || replacesUnverifiedProjection(message) ||
+                        (message.contentRevision?.let { it > currentRevision } == true) || (message.state == "CONFIRMED" && currentRevision == 0L)) {
                         if (isAssistantRole && message.state == "CONFIRMED") {
                             val matched = pruneConfirmedAssistantDuplicates(message)
                             if (matched) {
@@ -5559,14 +5618,15 @@ class WorkbenchController(
             val deleted = page.deletedMessageIds + page.messages.filter { it.isDeleted }.map { it.id }
             snapshotDeletedIdsByThread.getOrPut(threadId) { linkedSetOf() }.addAll(deleted)
             deleted.forEach { mirrored.remove(it); mirroredRevisions.remove(it) }
-            page.messages.filterNot { it.isDeleted || it.id in deleted }.forEach { rawMessage ->
+            val rows = snapshotProjectionRows(threadId,page)
+            rows.filterNot { it.isDeleted || snapshotDeletedIdsByThread[threadId]?.contains(it.id) == true }.forEach { rawMessage ->
                 val message = projectForMirror(rawMessage) ?: return@forEach
                 val revision = message.contentRevision ?: 0L
-                if (message.id !in mirrored || revision > (mirroredRevisions[message.id] ?: 0L)) {
+                if (message.id !in mirrored || replacesUnverifiedProjection(message) || revision > (mirroredRevisions[message.id] ?: 0L)) {
                     ingestMirroredMessage(threadId, message, revisionOverride = revision, presentationOrigin = StreamPresentationOrigin.SNAPSHOT)
                 }
             }
-            scheduleHistoricalMedia(threadId,page.messages)
+            scheduleHistoricalMedia(threadId,rows)
         }
         val rows = renderTimeline()
         update { state ->
@@ -5812,15 +5872,9 @@ class WorkbenchController(
                 ?.takeIf { it.message === message && it.cancelled == cancelled && it.entry.presentation == presentationOf(message) }
                 ?.let { return it.entry }
         }
-        val sourceParts = message.rawParts ?: message.parts
         val senderRole = ContextInjectionFilter.classifySender(message.sender)
         val isUserRole = senderRole == ContextInjectionFilter.SenderRole.USER
-        val sanitizedParts = ContextInjectionFilter.sanitizeParts(
-            parts = sourceParts,
-            role = ContextInjectionFilter.contentSanitizationRole(message.sender),
-            streaming = message.state == "STREAMING",
-        )
-        val messageAttachments = sanitizedParts.parts.filterIsInstance<com.openandroidintelligence.conversation.model.MessagePart.Attachment>()
+        val messageAttachments = message.parts.filterIsInstance<com.openandroidintelligence.conversation.model.MessagePart.Attachment>()
             .map { att ->
                 val id = att.draftId.value
                 val visible = activeThreadId?.let { historicalAttachments[historicalAttachmentKey(it, id)]?.attachment }?.let { cached ->
@@ -5854,35 +5908,18 @@ class WorkbenchController(
                     localState=presentation.localState,localError=presentation.localError,
                     downloadState=presentation.downloadState,downloadError=presentation.downloadError)
             }
-        val sanitizedText = sanitizedParts.parts.joinToString("") { part ->
+        val displayText = message.parts.joinToString("") { part ->
             when (part) {
                 is com.openandroidintelligence.conversation.model.MessagePart.Text -> part.value
                 is com.openandroidintelligence.conversation.model.MessagePart.Command -> part.rawText
                 is com.openandroidintelligence.conversation.model.MessagePart.Attachment -> ""
             }
         }
-        val displayText = if (sanitizedText.isBlank() && messageAttachments.isEmpty()) {
-            if (sanitizedParts.parts.any { it is com.openandroidintelligence.conversation.model.MessagePart.Attachment }) "[附件]" else ""
-        } else {
-            sanitizedText
-        }
         val isInternalOrHidden = ContextInjectionFilter.isNonConversationalMessage(
             sender = message.sender,
             isMeta = message.isMeta,
             visibility = message.visibility,
             messageType = message.messageType,
-        )
-        val rebasedReasoning = ContextInjectionFilter.rebaseReasoningOnProjection(
-            message = message,
-            targetParts = sanitizedParts.parts,
-            role = ContextInjectionFilter.contentSanitizationRole(message.sender),
-            streaming = message.state == "STREAMING",
-        )
-        val rebasedTimelineSteps = ContextInjectionFilter.rebaseTimelineStepsOnProjection(
-            message = message,
-            targetParts = sanitizedParts.parts,
-            role = ContextInjectionFilter.contentSanitizationRole(message.sender),
-            streaming = message.state == "STREAMING",
         )
         val entry = TimelineEntry(
             key = message.id,
@@ -5910,8 +5947,8 @@ class WorkbenchController(
             executionSteps = message.executionSteps,
             localPlaceholder = message.localPlaceholder,
             presentation = presentationOf(message),
-            reasoning = rebasedReasoning,
-            timelineSteps = rebasedTimelineSteps,
+            reasoning = message.reasoning,
+            timelineSteps = message.timelineSteps,
             orderSequence = message.orderSequence,
             isMeta = isInternalOrHidden,
         )
@@ -5930,7 +5967,7 @@ class WorkbenchController(
     ): List<TimelineEntry> {
         val activeAtoms = activeThreadId?.let { atomsFor(it).values.toList() }.orEmpty()
         streamPresentations.keys.retainAll(mirrored.keys)
-        val mergedMessages = mergeLocalSendAtoms(mirrored.values.toList(), activeAtoms)
+        val mergedMessages = ContextInjectionFilter.projectTimeline(mergeLocalSendAtoms(mirrored.values.toList(), activeAtoms))
         val queuedClientIds = pendingDeliveries.map { it.clientMessageId.value }.toSet()
         val mirroredEntries = mergedMessages.filterNot {
             it.isDeleted || it.clientMessageId?.value in queuedClientIds
@@ -5955,7 +5992,7 @@ class WorkbenchController(
         val recoveredRows = recoveredAttachmentSubmissions[activeThreadId]?.let { submission ->
             if (submission.clientMessageId in mirroredClientIds || submission.clientMessageId in settledAndDeletedClientIds) emptyList()
             else listOf(TimelineEntry("local_${submission.clientMessageId}","user",
-                ContextInjectionFilter.sanitizeText(submission.text, ContextInjectionFilter.SenderRole.USER, streaming = false),
+                submission.text,
                 true,0L,true,null,
                 clientMessageId=ClientMessageId(submission.clientMessageId),localPlaceholder=true,
                 attachments=submission.attachmentIds.map { id ->
@@ -6225,7 +6262,13 @@ class WorkbenchController(
             if (refreshedAnchors.size > 1) return@forEach
             val anchor = refreshedAnchors.singleOrNull()
             val messageIndex = result.indexOfFirst { !it.executionFact && !it.isUser && it.generationId == generationId }
-            val minIndex = anchor?.index?.plus(1) ?: messageIndex.takeIf { it >= 0 } ?: return@forEach
+            val hasExplicitOrdering = legacy.any { it.orderSequence != null || (it.occurredAt ?: 0L) > 0L }
+            // 无消息锚点的活动轮也可展示已排序的调用。旧轮必须有自己的消息锚点。
+            val activeTail = tracker?.generationId?.value == generationId &&
+                taskState(generationId) in setOf(GenerationState.RUNNING, GenerationState.QUEUED, GenerationState.CANCEL_REQUESTED)
+            val minIndex = anchor?.index?.plus(1) ?: messageIndex.takeIf { it >= 0 }
+                ?: (result.indexOfLast { it.generationId != generationId } + 1).takeIf { activeTail && hasExplicitOrdering }
+                ?: return@forEach
             val maxIndex = ((minIndex until result.size).firstOrNull { idx ->
                 result[idx].isUser && result[idx].generationId != generationId
             }) ?: result.size
@@ -6233,7 +6276,6 @@ class WorkbenchController(
                 val e = result[idx]
                 !e.isUser && entryHasThought(e)
             }
-            val hasExplicitOrdering = legacy.any { it.orderSequence != null || (it.occurredAt ?: 0L) > 0L }
             val clientId = facts.clientMessageId?.let { runCatching { ClientMessageId(it) }.getOrNull() }
 
             if (!hasExplicitOrdering && !hasThoughtsInWindow) {

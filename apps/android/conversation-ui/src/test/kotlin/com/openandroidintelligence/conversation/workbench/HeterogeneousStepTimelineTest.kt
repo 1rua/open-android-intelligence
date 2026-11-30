@@ -21,7 +21,7 @@ import kotlin.test.assertTrue
  * 验证 R3 / F3：真实时间线宿主下的异构步骤时序排列与消除大段空白空行。
  * 所有 UI 用例均通过真实宿主 [MessageTimeline]（经过 [TimelineDisplayModel] -> [TimelineDisplayRow]
  * -> [ExecutionTurnRow] -> [AssistantExecutionTurnBody]）驱动，绝不绕过宿主直调子组件；
- * 严格断言全局集中折叠面板（“执行过程” / “已执行”）不存在，且步骤 Y 轴坐标单调递增。
+ * 检查展开过程卡后各步骤的纵坐标按发生顺序递增，并保留最终回答的位置。
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -63,7 +63,7 @@ class HeterogeneousStepTimelineTest {
     @Test
     fun t1_F3_01_Step_Sequence_Order() {
         // 验证异构时序：通过真实 MessageTimeline 渲染 思考 -> 工具1 -> 中间叙述 -> 工具2 -> 最终回答，
-        // 验证不存在集中折叠框，且屏幕 Y 轴位置严格按真实发生先后顺序单调递增。
+        // 展开段内过程卡，验证屏幕纵坐标严格按真实发生顺序递增。
         val text = """
             <tool_call name="check_wifi">
               <command>get_wifi_status</command>
@@ -178,6 +178,7 @@ class HeterogeneousStepTimelineTest {
 
         compose.onNodeWithText("执行过程", substring = true).assertDoesNotExist()
         compose.onNodeWithText("已执行", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("1 次工具调用").performClick()
         compose.onNodeWithText("已思考", substring = true).assertIsDisplayed()
         compose.onNodeWithText("[query_data]").assertIsDisplayed()
     }
@@ -204,6 +205,7 @@ class HeterogeneousStepTimelineTest {
         }
 
         compose.onNodeWithText("执行过程", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("2 次工具调用").performClick()
         val card1 = compose.onNodeWithText("res1")
         val card2 = compose.onNodeWithText("res2")
         card1.assertIsDisplayed()
@@ -280,6 +282,7 @@ class HeterogeneousStepTimelineTest {
         compose.onNodeWithText("已执行", substring = true).assertDoesNotExist()
         compose.onNodeWithText("此消息没有可显示的文本").assertDoesNotExist()
 
+        compose.onNodeWithText("1 次工具调用").performClick()
         val thoughtTop = compose.onNodeWithText("已思考", substring = true).assertIsDisplayed()
             .fetchSemanticsNode().boundsInRoot.top
         val toolTop = compose.onNodeWithText("[grep_code]").assertIsDisplayed()
@@ -384,6 +387,7 @@ class HeterogeneousStepTimelineTest {
                 MessageTimeline(entries = listOf(entry), generation = GenerationState.COMPLETED)
             }
         }
+        compose.onNodeWithText("1 次工具调用").performClick()
         compose.onNodeWithText("[clean_tool]").assertIsDisplayed()
         compose.onNodeWithText("已思考", substring = true).assertIsDisplayed()
     }
@@ -394,7 +398,7 @@ class HeterogeneousStepTimelineTest {
         val text = "最终回答内容"
         val reasoning = listOf(
             MessageReasoning("r1", "思考第一阶段", 0, true),
-            MessageReasoning("r2", "思考第二阶段", 10, true),
+            MessageReasoning("r2", "思考第二阶段", 0, true),
         )
         val entry = assistantEntry(text = text, reasoning = reasoning)
 
@@ -407,6 +411,7 @@ class HeterogeneousStepTimelineTest {
         compose.onNodeWithText("执行过程", substring = true).assertDoesNotExist()
         compose.onNodeWithText("0 次工具调用").assertDoesNotExist()
         compose.onNodeWithText("最终回答内容").assertIsDisplayed()
+        compose.onNodeWithText("思考过程").performClick()
         compose.onAllNodesWithText("已思考", substring = true).assertCountEquals(2)
     }
 
@@ -452,6 +457,7 @@ class HeterogeneousStepTimelineTest {
         }
 
         compose.onNodeWithText("执行过程", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("1 次工具调用").performClick()
         compose.onNodeWithText("[instant_tool]").assertIsDisplayed()
         compose.onNodeWithText("done").assertIsDisplayed()
     }

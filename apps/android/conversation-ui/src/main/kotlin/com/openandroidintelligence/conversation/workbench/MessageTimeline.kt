@@ -108,16 +108,18 @@ fun MessageTimeline(
             verticalArrangement = Arrangement.spacedBy(Dimensions.TimelineSpacing),
         ) {
             displayItems.forEach { item ->
-                TimelineDisplayRow(
-                    item = item,
-                    onDecide = onDecide,
-                    timing = timing,
-                    presentations = presentations,
-                    toolCardRevealTracker = toolCardRevealTracker,
-                    onDownloadAttachment = onDownloadAttachment,
-                    onRequestOriginalAttachment = onRequestOriginalAttachment,
-                    onOpenAttachmentPreview = openPreview,
-                )
+                key(item.key) {
+                    TimelineDisplayRow(
+                        item = item,
+                        onDecide = onDecide,
+                        timing = timing,
+                        presentations = presentations,
+                        toolCardRevealTracker = toolCardRevealTracker,
+                        onDownloadAttachment = onDownloadAttachment,
+                        onRequestOriginalAttachment = onRequestOriginalAttachment,
+                        onOpenAttachmentPreview = openPreview,
+                    )
+                }
             }
         }
     }

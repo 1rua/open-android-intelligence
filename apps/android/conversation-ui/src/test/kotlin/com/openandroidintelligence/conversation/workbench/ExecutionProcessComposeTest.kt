@@ -22,7 +22,7 @@ import org.robolectric.annotation.Config
 import kotlin.test.assertTrue
 
 /**
- * 真实时间线宿主下的执行步骤与交互测试（R3：无外层集中折叠框，单步自洽展开/收起）。
+ * 真实时间线宿主下的过程卡、执行步骤与独立终答。
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -74,6 +74,7 @@ class ExecutionProcessComposeTest {
 
         compose.onNodeWithText("执行过程", substring = true).assertDoesNotExist()
         compose.onNodeWithText("已执行", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("1 次工具调用").performClick()
         compose.onNodeWithText("[read_file]").assertIsDisplayed()
         compose.onNodeWithText("执行已中断", substring = true).assertIsDisplayed()
         compose.onNodeWithText("正在输出", substring = true).assertDoesNotExist()
@@ -95,7 +96,7 @@ class ExecutionProcessComposeTest {
     }
 
     @Test
-    fun realtimeExecutionEntryKeepsLiveThoughtVisibleDirectly() {
+    fun `实时思考在展开过程卡后显示`() {
         val entry = assistantEntry("a1", "<think>正在分析设备状态", streaming = true)
 
         compose.setContent {
@@ -106,6 +107,7 @@ class ExecutionProcessComposeTest {
 
         compose.onNodeWithText("执行过程", substring = true).assertDoesNotExist()
         compose.onNodeWithText("已执行", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("思考过程").performClick()
         compose.onNodeWithText("正在思考", substring = true).assertIsDisplayed()
         compose.onNodeWithText("正在分析设备状态", substring = true).assertIsDisplayed()
         compose.onNodeWithText("已完成", substring = true).assertDoesNotExist()
@@ -126,6 +128,7 @@ class ExecutionProcessComposeTest {
         }
 
         compose.onNodeWithText("执行过程", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("1 次工具调用").performClick()
         compose.onNodeWithText("执行成功", substring = true).assertIsDisplayed()
         compose.onNodeWithText("正在读取电池信息", substring = true).assertIsDisplayed()
     }
@@ -159,7 +162,7 @@ class ExecutionProcessComposeTest {
     }
 
     @Test
-    fun completedTurnShowsCollapsedThoughtCardDirectlyThenExpandsOnClick() {
+    fun `历史思考默认收起并可逐层展开`() {
         val entries = listOf(
             assistantEntry("a1", "<think>先检查设备连接</think>"),
             assistantEntry("a2", "最终回答：已完成。"),
@@ -173,6 +176,7 @@ class ExecutionProcessComposeTest {
 
         compose.onNodeWithText("已执行", substring = true).assertDoesNotExist()
         compose.onNodeWithText("执行过程", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("思考过程").performClick()
         compose.onNodeWithText("已思考", substring = true).assertIsDisplayed()
         compose.onNodeWithText("最终回答：已完成。", substring = true).assertIsDisplayed()
         compose.onNodeWithText("先检查设备连接", substring = true).assertDoesNotExist()
@@ -182,7 +186,7 @@ class ExecutionProcessComposeTest {
     }
 
     @Test
-    fun executionWithoutFinalAnswerShowsOnlyStepCards() {
+    fun `没有终答时仍可查看过程步骤`() {
         val entry = assistantEntry(
             "a1",
             "<tool_call name=\"adb_shell\"><command>pm list packages</command></tool_call>",
@@ -197,6 +201,7 @@ class ExecutionProcessComposeTest {
         compose.onNodeWithText("已执行", substring = true).assertDoesNotExist()
         compose.onNodeWithText("执行过程", substring = true).assertDoesNotExist()
         compose.onNodeWithText("此消息没有可显示的文本").assertDoesNotExist()
+        compose.onNodeWithText("1 次工具调用").performClick()
         compose.onNodeWithText("[adb_shell]").assertIsDisplayed()
         compose.onNodeWithText("执行成功", substring = true).assertIsDisplayed()
 
@@ -215,6 +220,7 @@ class ExecutionProcessComposeTest {
         }
 
         compose.onNodeWithText("执行过程", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("思考过程").performClick()
         compose.onNodeWithText("思考已中断", substring = true).assertIsDisplayed()
         compose.onNodeWithContentDescription("思考已中断").assertIsDisplayed()
         compose.onNodeWithText("断流思考", substring = true).assertDoesNotExist()
@@ -238,6 +244,7 @@ class ExecutionProcessComposeTest {
         }
 
         compose.onNodeWithText("执行过程", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("1 次工具调用").performClick()
         compose.onNodeWithText("[adb_shell]").assertIsDisplayed()
         compose.onNodeWithText("boom", substring = true).assertIsDisplayed()
         compose.onNodeWithText("bad", substring = true).assertDoesNotExist()
@@ -262,6 +269,7 @@ class ExecutionProcessComposeTest {
         }
 
         compose.onNodeWithText("执行过程", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("思考过程").performClick()
         compose.onNodeWithText("已思考", substring = true).performClick()
         compose.onNodeWithText("先检查设备连接", substring = true).assertIsDisplayed()
 
@@ -306,13 +314,15 @@ class ExecutionProcessComposeTest {
 
         compose.onNodeWithText("执行过程", substring = true).assertDoesNotExist()
         compose.onNodeWithText("已执行", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("思考过程").performClick()
         compose.onNodeWithText("正在思考", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("1 次工具调用").performClick()
         compose.onNodeWithText("[read_file]").assertIsDisplayed()
         compose.onNodeWithText("已完成", substring = true).assertIsDisplayed()
     }
 
     @Test
-    fun liveExecutionDefaultsExpandedThenCollapsesOnCompletion() {
+    fun `先展开过程卡后思考子卡仍按自身终态自动收起`() {
         var entries by mutableStateOf(
             listOf(assistantEntry("automatic", "<think>自动收起前的思考详情", streaming = true)),
         )
@@ -325,6 +335,7 @@ class ExecutionProcessComposeTest {
         }
 
         compose.onNodeWithText("执行过程", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("思考过程").performClick()
         compose.onNodeWithText("正在思考", substring = true).assertIsDisplayed()
         compose.onNodeWithText("自动收起前的思考详情", substring = true).assertIsDisplayed()
 
@@ -353,6 +364,7 @@ class ExecutionProcessComposeTest {
             }
         }
 
+        compose.onNodeWithText("思考过程").performClick()
         // 手动收起单张思考卡后，后续流式增量不能重新展开。
         compose.onNodeWithText("正在思考", substring = true).assertIsDisplayed().performClick()
         compose.onNodeWithText("手动选择保留的思考详情", substring = true).assertDoesNotExist()
@@ -386,7 +398,7 @@ class ExecutionProcessComposeTest {
     }
 
     @Test
-    fun processAttachmentsRenderDirectlyWithoutGlobalCollapsePanel() {
+    fun `展开过程卡后可查看过程附件`() {
         val attachment = TimelineAttachment(draftId = "att-1", filename = "log.txt", mediaType = "text/plain")
         val run = runOf(
             assistantEntry("a1", "<think>思考</think>"),
@@ -403,6 +415,7 @@ class ExecutionProcessComposeTest {
         }
 
         compose.onNodeWithText("执行过程", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("思考过程").performClick()
         compose.onNodeWithText("已思考", substring = true).assertIsDisplayed()
         compose.onNodeWithText("过程附件:a2", substring = true).assertIsDisplayed()
     }
@@ -425,7 +438,7 @@ class ExecutionProcessComposeTest {
             SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已收起"),
         ).assertIsDisplayed()
 
-        compose.onNodeWithText("已思考", substring = true).performClick()
+        compose.onNodeWithText("思考过程").performClick()
 
         compose.onNode(
             SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已展开"),
@@ -446,7 +459,7 @@ class ExecutionProcessComposeTest {
     }
 
     @Test
-    fun streamingTurnTilesStepsThenCollapsesIntoToolCountCardAfterFinalAnswer() {
+    fun `流式到终答持续使用同一张默认收起的过程卡`() {
         val toolOneRunning = NativeExecutionStep("s1", "ev1", "read_file", """{"path":"a.kt"}""", null, NativeExecutionStatus.RUNNING, 1L)
         val toolOneDone = toolOneRunning.copy(output = "ok-a", status = NativeExecutionStatus.COMPLETED, revision = 2L)
         val toolTwoDone = NativeExecutionStep("s2", "ev2", "bash", "ls", "ok-b", NativeExecutionStatus.COMPLETED, 1L)
@@ -472,13 +485,12 @@ class ExecutionProcessComposeTest {
             }
         }
 
-        // 流式执行中保持平铺，不提前折叠为回合大卡；工具卡默认折叠
-        compose.onNodeWithText("次工具调用", substring = true).assertDoesNotExist()
-        compose.onNodeWithText("正在思考", substring = true).assertIsDisplayed()
-        compose.onNodeWithText("[read_file]").assertIsDisplayed()
+        compose.onNodeWithText("1 次工具调用").assertIsDisplayed()
+        compose.onNodeWithText("正在思考", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("[read_file]").assertDoesNotExist()
         compose.onNodeWithText("""{"path":"a.kt"}""").assertDoesNotExist()
 
-        // 回合结束并输出最终回答：收拢进默认折叠的「2 次工具调用」大卡
+        // 终答更新工具次数，外层卡沿用原来的收起状态。
         compose.runOnIdle {
             entries = listOf(
                 assistantEntry(

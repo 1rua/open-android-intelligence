@@ -394,7 +394,7 @@ class FullTurnInteractionE2ETest {
     @Test
     fun t3_Combo_03_Streaming_Thought_With_Tool_Call() {
         // Combo 3 (F3 + F5): 思维链流式输出进行中，模型同时产生工具调用事件
-        // 通过真实 MessageTimeline 宿主验证思考卡流式状态与工具卡就绪展示，两卡片按序平铺且不合并。
+        // 在回复结束前打开过程卡，验证流式思考与工具的时序。
         val toolXml = """
             <tool_call name="search_db">
               <command>SELECT * FROM users</command>
@@ -412,6 +412,8 @@ class FullTurnInteractionE2ETest {
 
         compose.onNodeWithText("执行过程", substring = true).assertDoesNotExist()
         compose.onNodeWithText("已执行", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("[search_db]").assertDoesNotExist()
+        compose.onNodeWithText("1 次工具调用").assertIsDisplayed().performClick()
         val thoughtTop = compose.onNodeWithText("正在思考", substring = true).assertIsDisplayed()
             .fetchSemanticsNode().boundsInRoot.top
         val toolTop = compose.onNodeWithText("[search_db]").assertIsDisplayed()
@@ -520,6 +522,7 @@ class FullTurnInteractionE2ETest {
             }
         }
         compose.onNodeWithText("执行过程", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("思考过程").assertIsDisplayed().performClick()
         compose.onNodeWithText("思考已中断", substring = true).assertIsDisplayed()
 
         // 3. 用户打断状态机跃迁：CANCEL_REQUESTED -> CANCELLED
@@ -864,7 +867,7 @@ class FullTurnInteractionE2ETest {
     @Test
     fun t4_Scenario_03_Multi_Step_Tool_Calls_Without_Narrative() {
         // Scenario 3: 思考中连续调用两次工具，中间无任何正文输出
-        // 通过真实 MessageTimeline 宿主验证仅顺序渲染两张卡片，无集中折叠框与空气泡
+        // 未生成最终正文也要保留过程卡，展开后仍按原顺序显示两张工具卡。
         val doubleToolText = """
             <tool_call name="search_file">
               <command>find . -name "*.kt"</command>
@@ -887,6 +890,8 @@ class FullTurnInteractionE2ETest {
         compose.onNodeWithText("已执行", substring = true).assertDoesNotExist()
         compose.onNodeWithText("此消息没有可显示的文本").assertDoesNotExist()
 
+        compose.onNodeWithText("[search_file]").assertDoesNotExist()
+        compose.onNodeWithText("2 次工具调用").assertIsDisplayed().performClick()
         val firstTop = compose.onNodeWithText("[search_file]").assertIsDisplayed()
             .fetchSemanticsNode().boundsInRoot.top
         val secondTop = compose.onNodeWithText("[grep_code]").assertIsDisplayed()

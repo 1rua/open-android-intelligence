@@ -31,8 +31,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -87,6 +85,7 @@ import kotlinx.coroutines.launch
  * @param timingKey 宿主提供的耗时观察 key；为 null 时不显示耗时。
  * @param revealKey 工具卡片入场追踪与展开态记忆 key，默认沿用 [timingKey]。
  * @param animateEntrance 显式指定是否播放本次入场显现；为 null 时自动交由 [LocalToolCardRevealTracker] 决策。
+ * @param observeTiming 过程卡已在外层观察步骤耗时时传入 false。
  */
 @Composable
 fun MarkdownToolCallView(
@@ -96,6 +95,7 @@ fun MarkdownToolCallView(
     timingKey: String? = null,
     revealKey: String? = timingKey,
     animateEntrance: Boolean? = null,
+    observeTiming: Boolean = true,
 ) {
     val reduceMotion = LocalMotionPolicy.current.isReduced
     val stateColors = LocalAppStateColors.current
@@ -103,8 +103,7 @@ fun MarkdownToolCallView(
     // 只有消息仍在流式时，未闭合的 tool_call 才代表「真的在执行」；
     // 流已经结束却仍未闭合，就是中断，未返回结果。
     val nativeStatus = block.executionStatus
-    val running = nativeStatus == NativeExecutionStatus.RUNNING ||
-        nativeStatus == null && block.isRunning && isStreaming
+    val running = block.isRunningForDisplay(isStreaming)
     val interrupted = nativeStatus == null && block.isRunning && !isStreaming
     val failed = nativeStatus == NativeExecutionStatus.FAILED ||
         nativeStatus == null && !block.isSuccess && !running
@@ -127,17 +126,8 @@ fun MarkdownToolCallView(
         }
     }
 
-    val timingStore = LocalExecutionTiming.current
-    LaunchedEffect(timingKey, running) {
-        if (timingKey != null) timingStore?.observe(timingKey, running)
-    }
-    // 运行中的卡片被移出组合（滚动/折叠）时在此结账，避免把离开期间也算进耗时。
-    DisposableEffect(timingKey, timingStore) {
-        onDispose {
-            if (timingKey != null) timingStore?.settleOnDispose(timingKey)
-        }
-    }
-    val durationMillis = timingKey?.let { timingStore?.durationOf(it) }
+    if (observeTiming) ObserveExecutionTiming(timingKey, running)
+    val durationMillis = timingKey?.let { LocalExecutionTiming.current?.durationOf(it) }
 
     val runningLabel = stringResource(UiR.string.conv_tool_status_running)
     val interruptedLabel = stringResource(UiR.string.conv_tool_status_interrupted)

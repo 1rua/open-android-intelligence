@@ -36,6 +36,7 @@ class RemoteConversationRepository(
     private val onEvent: suspend (EndpointKey, VerifiedConversationEvent) -> Unit = { _, _ -> },
     private val onTimelineSnapshot: (EndpointKey, String, RemoteReconciliationSnapshot) -> Unit = { _, _, _ -> },
     private val prepareTimelineSnapshot: ((EndpointKey, String) -> ((RemoteReconciliationSnapshot) -> Unit)?)? = null,
+    private val allocateProjectionRevision: (() -> Long)? = null,
 ) : ConversationRepository, GenerationTracker, EventCommitBarrier, StreamHealthSource, MessageOutcomeQuery {
     private val connectionScope = carrier.channel.scope
     private val lifetime = SupervisorJob(parentScope.coroutineContext[Job])
@@ -137,7 +138,17 @@ class RemoteConversationRepository(
     private fun current() {
         check(isCurrent()) { "REMOTE_CONNECTION_REPLACED" }
     }
-    private fun projection(id: String) = projections.computeIfAbsent(id) { RemoteTimelineProjection(it, clock = clock, mediaReference = mediaSource?.let { source -> source::accept }, persistentMessageSequence = carrier.backend == "harness", matchStartedGenerationToSubmission = carrier.backend != "codex") }
+    private fun projection(id: String) = projections.computeIfAbsent(id) {
+        RemoteTimelineProjection(
+            it,
+            clock = clock,
+            mediaReference = mediaSource?.let { source -> source::accept },
+            persistentMessageSequence = carrier.backend == "harness",
+            matchStartedGenerationToSubmission = carrier.backend != "codex",
+            backend = carrier.backend,
+            allocateRevision = allocateProjectionRevision,
+        )
+    }
     fun activeConversationChanged() = generation.publish {
         val id = activeConversationId()
         val projection = id?.let(projections::get)
@@ -217,12 +228,19 @@ class RemoteConversationRepository(
         current()
         val target = projection(conversationId)
         val acceptedPageIds = linkedSetOf<String>()
-        withSessionLock(conversationId) {
-            synchronized(target) {
+        val projectionRetractions = linkedMapOf<String, Long>()
+        val (snapshotRows, snapshotMessages) = withSessionLock(conversationId) {
+            val rows = synchronized(target) {
                 result.records.forEach { record ->
-                    target.accept(record, history = true, historyRead = mediaRead)
-                        .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>()
-                        .forEach { acceptedPageIds += it.message.id }
+                    target.accept(record, history = true, historyRead = mediaRead).forEach { event ->
+                        when (event) {
+                            is VerifiedConversationEvent.TimelineUpsert -> acceptedPageIds += event.message.id
+                            is VerifiedConversationEvent.TimelineTombstoned -> if (event.projectionOnly) {
+                                projectionRetractions[event.messageId] = event.revision
+                            }
+                            else -> Unit
+                        }
+                    }
                 }
                 val activeTurnId = result.activeGenerationId
                     ?: target.generationId?.takeIf {
@@ -237,23 +255,27 @@ class RemoteConversationRepository(
                 )
                     .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>()
                     .forEach { acceptedPageIds += it.message.id }
+                val pageIds = acceptedPageIds + result.records.flatMap { record ->
+                    val event = record.at("event") ?: record
+                    val eventType = event.text("type")
+                    val data = event.at("data") ?: return@flatMap emptyList()
+                    if (eventType == "tool/call" || eventType == "tool/result") {
+                        val turn = data.nonBlankText("turnId") ?: data.number("turn")?.toString()
+                        extractToolCallIdsForDurableEvent(eventType, data).mapNotNull { callId ->
+                            target.ownerMessageIdForTool(callId, turn)
+                        }
+                    } else {
+                        listOfNotNull((data.at("message") ?: data).nonBlankText("id"))
+                    }
+                }
+                projectionRetractions.entries.removeAll { (id, hiddenRevision) ->
+                    target.rows[id]?.let { it.bodyVisibilityRevision > hiddenRevision } == true
+                }
+                val visibleRows = target.rows.values.filterNot { it.id in projectionRetractions }
+                visibleRows.filter { it.id in pageIds } to visibleRows
             }
             activeConversationChanged()
-        }
-        val pageIds = acceptedPageIds + result.records.flatMap { record ->
-            val event = record.at("event") ?: record
-            val eventType = event.text("type")
-            val data = event.at("data") ?: return@flatMap emptyList()
-            if (eventType == "tool/call" || eventType == "tool/result") {
-                extractToolCallIdsForDurableEvent(eventType, data).map { callId ->
-                    synchronized(target) { target.ownerMessageIdForTool(callId) } ?: "history-tool:$callId"
-                }
-            } else {
-                listOfNotNull((data.at("message") ?: data).nonBlankText("id"))
-            }
-        }.toSet()
-        val (snapshotRows, snapshotMessages) = synchronized(target) {
-            target.rows.values.filter { it.id in pageIds } to target.rows.values.toList()
+            rows
         }
         val snapshot = RemoteReconciliationSnapshot(result.activeGenerationId, result.activityKnown, snapshotMessages)
         if (shouldNotifySnapshot) {
@@ -268,7 +290,7 @@ class RemoteConversationRepository(
                 }
             }
         }
-        return TimelinePage(snapshotRows, result.nextCursor, result.revision) to snapshot
+        return TimelinePage(snapshotRows, result.nextCursor, result.revision, projectionRetractions = projectionRetractions) to snapshot
     }
     private suspend fun ensureFollow(id: String) {
         val opened = ready.computeIfAbsent(id) { CompletableDeferred() }
@@ -337,14 +359,15 @@ class RemoteConversationRepository(
     }
     private suspend fun publish(id: String, event: VerifiedConversationEvent) {
         current()
+        if (event is VerifiedConversationEvent.MessageAccepted) {
+            if (acceptedUserMessages.putIfAbsent(id to event.correlationId, event.messageId) != null) return
+        }
         if (event is VerifiedConversationEvent.TimelineUpsert &&
             ContextInjectionFilter.classifySender(event.message.sender) == ContextInjectionFilter.SenderRole.USER
         ) {
             event.message.clientMessageId?.let { clientId ->
-                if (acceptedUserMessages.putIfAbsent(id to clientId.value, event.message.id) == null) {
-                    publish(id, VerifiedConversationEvent.MessageAccepted("user-accepted:${clientId.value}", event.occurredAt,
-                        event.message.id, clientId.value, ConversationId(id)))
-                }
+                publish(id, VerifiedConversationEvent.MessageAccepted("user-accepted:${clientId.value}", event.occurredAt,
+                    event.message.id, clientId.value, ConversationId(id)))
             }
         }
         onEvent(workspace.endpoint.key, event)
@@ -444,8 +467,12 @@ class RemoteConversationRepository(
                     turn.generation = nativeGeneration
                     val identified = synchronized(target) {
                         target.bindSubmittedGeneration(localGeneration, nativeGeneration)
-                        if (carrier.backend == "codex" && result.at("turn")?.text("id") != null)
-                            target.bindUserRequest(nativeGeneration, message.clientMessageId) else emptyList()
+                        val userItem = if (carrier.backend == "codex" && result.at("turn")?.text("id") != null) {
+                            result.at("turn")?.array("items").orEmpty().filter {
+                                it.text("type") == "userMessage" && !RemoteBodyVisibility.isHidden(it)
+                            }.singleOrNull()?.nonBlankText("id")
+                        } else null
+                        if (userItem != null) target.bindUserRequest(userItem, message.clientMessageId) else emptyList()
                     }
                     identified.forEach { publish(conversationId, it) }
                     turn.identityReady.complete(IdentityResolution.PROMPT_FINISHED)

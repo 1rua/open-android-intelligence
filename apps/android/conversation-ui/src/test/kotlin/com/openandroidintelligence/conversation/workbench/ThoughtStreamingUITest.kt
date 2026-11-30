@@ -446,13 +446,20 @@ class ThoughtStreamingUITest {
             presentation = StreamPresentationMetadata(StreamPresentationOrigin.LIVE, 1L),
         )
         compose.runOnIdle { entries.value = listOf(streamingThoughtEntry) }
-        compose.mainClock.advanceTimeByFrame()
-        compose.waitForIdle()
+        compose.waitUntil(5_000) {
+            compose.mainClock.advanceTimeByFrame()
+            compose.onAllNodesWithText("思考过程").fetchSemanticsNodes().isNotEmpty()
+        }
 
+        compose.onNodeWithText("思考过程").performClick()
+        compose.waitUntil(5_000) {
+            compose.mainClock.advanceTimeByFrame()
+            visibleCharText('推').isNotEmpty()
+        }
         val firstThoughtVisible = visibleCharText('推')
         assertTrue(
-            firstThoughtVisible.length < thoughtText.length,
-            "MessageTimeline 首帧思考必须是真前缀（实际长度: ${firstThoughtVisible.length}）",
+            firstThoughtVisible.isNotEmpty() && firstThoughtVisible.length < thoughtText.length,
+            "展开过程卡后首次看见的思考必须是真前缀（实际长度 ${firstThoughtVisible.length}）",
         )
         assertTrue(thoughtText.startsWith(firstThoughtVisible))
 

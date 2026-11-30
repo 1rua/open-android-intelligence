@@ -3,6 +3,7 @@ package com.openandroidintelligence.conversation.sanitizer
 import com.openandroidintelligence.conversation.model.ExecutionTimelineStep
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.MessageReasoning
+import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 
 /**
@@ -1447,8 +1448,25 @@ object ContextInjectionFilter {
         }
 
         val canonicalSenderValue = canonicalSender(message.sender)
-        val sourceParts = message.rawParts ?: message.parts
         val role = classifySender(message.sender)
+        when (message.bodyOrigin) {
+            MessageBodyOrigin.LOCAL_SUBMISSION, MessageBodyOrigin.REMOTE_VISIBLE -> {
+                if (message.bodyOrigin == MessageBodyOrigin.LOCAL_SUBMISSION && role != SenderRole.USER) return null
+                return if (canonicalSenderValue == message.sender && message.rawParts == null) message
+                else message.copy(sender = canonicalSenderValue, rawParts = null)
+            }
+            MessageBodyOrigin.UNVERIFIED -> {
+                val attachments = message.parts.filterIsInstance<MessagePart.Attachment>()
+                if (attachments.isEmpty() && !message.hasExecutionSteps && !message.hasReasoningSteps) return null
+                return message.copy(
+                    sender = canonicalSenderValue, parts = attachments, rawParts = null,
+                    reasoning = message.reasoning.map { it.copy(bodyOffset = 0) },
+                    timelineSteps = message.timelineSteps.map { it.withBodyOffset(0) },
+                )
+            }
+            MessageBodyOrigin.LEGACY_COMPAT -> Unit
+        }
+        val sourceParts = message.rawParts ?: message.parts
         val sanitizationRole = contentSanitizationRole(message.sender)
         val sanitized = sanitizeParts(
             parts = sourceParts,

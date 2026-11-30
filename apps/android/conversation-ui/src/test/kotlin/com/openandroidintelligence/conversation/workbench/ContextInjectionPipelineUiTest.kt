@@ -205,7 +205,7 @@ class ContextInjectionPipelineUiTest {
         assertEquals(1, httpEntries[1].attachments.size)
         assertEquals("排查完毕，问题已修复。", httpEntries[2].text)
 
-        // 2. 路径 1（本地发送回显：后端未应答前即时回显已剥离注入信封，同时发往远端保留原文）
+        // 2. 本机输入来源明确，故即使包含与宿主注入相似的格式，也保留用户亲自输入的原文。
         val wrappedDraft = "[System Context]\nenv=prod\n[/System Context]\n请运行回归测试 `[2026-11-20]`"
         compose.runOnIdle {
             onlineController.editDraft(wrappedDraft)
@@ -215,7 +215,7 @@ class ContextInjectionPipelineUiTest {
         val afterLocalSend = (onlineController.state.value.timeline as com.openandroidintelligence.conversation.state.Loadable.Ready).value
         val optimisticBubble = afterLocalSend.firstOrNull { it.key.startsWith("local_") }
             ?: error("Missing local optimistic bubble in ${afterLocalSend.map { it.key to it.text }}")
-        assertEquals("请运行回归测试 `[2026-11-20]`", optimisticBubble.text)
+        assertEquals(wrappedDraft, optimisticBubble.text)
         sendGate.complete(MessageAcceptance("srv-1", optimisticBubble.clientMessageId!!.value))
         compose.waitForIdle()
 
@@ -335,7 +335,7 @@ class ContextInjectionPipelineUiTest {
             httpEntries.map { it.key to it.text },
             restoredEntries.take(3).map { it.key to it.text },
         )
-        assertEquals("请运行回归测试 `[2026-11-20]`", restoredEntries[3].text)
+        assertEquals(wrappedDraft, restoredEntries[3].text)
         assertEquals("一致性排查会话", restoredController.state.value.activeThreadTitle)
     }
 

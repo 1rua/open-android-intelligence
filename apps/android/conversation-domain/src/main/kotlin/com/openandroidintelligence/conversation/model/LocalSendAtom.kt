@@ -2,6 +2,7 @@ package com.openandroidintelligence.conversation.model
 
 import com.openandroidintelligence.conversation.ports.AgentMessageErrorCode
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
+import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
@@ -28,6 +29,7 @@ data class LocalSendAtom(
     val snapshotDeleted: Boolean = false,
     /** Keep steering and queued corrections distinguishable after recovery. */
     val delivery: MessageDeliveryMode = MessageDeliveryMode.NORMAL,
+    val bodyOrigin: MessageBodyOrigin = MessageBodyOrigin.LEGACY_COMPAT,
 ) {
     val isDeleted: Boolean get() = snapshotDeleted || tombstoneRevision != null
 
@@ -48,16 +50,49 @@ data class LocalSendAtom(
      */
     fun identified(serverId: String, serverBatchId: String? = batchId): LocalSendAtom {
         if (serverId.isBlank()) return this
-        val provisional = messageId == null ||
-            messageId == clientMessageId.value ||
-            (delivery == MessageDeliveryMode.STEER && isLegacySyntheticSteerId(messageId, clientMessageId))
-        val adopt = provisional || messageId == serverId
+        val adopt = hasProvisionalIdentity() || messageId == serverId
         return copy(
             messageId = if (adopt) serverId else messageId,
             batchId = serverBatchId ?: batchId,
             submissionState = LocalSubmissionState.ACCEPTED,
             status = status ?: AgentMessageStatus.QUEUED,
             submissionErrorCode = null,
+        )
+    }
+
+    private fun hasProvisionalIdentity(): Boolean = messageId == null || messageId == clientMessageId.value ||
+        (delivery == MessageDeliveryMode.STEER && isLegacySyntheticSteerId(messageId, clientMessageId))
+
+    fun matchesTimelineIdentity(row: TimelineMessage): Boolean = row.isInAtomScope(this) &&
+        (row.clientMessageId == null || row.clientMessageId == clientMessageId) &&
+        (row.id == messageId || (hasProvisionalIdentity() && !row.localPlaceholder && row.clientMessageId == clientMessageId))
+
+    /** 明确关联的 Remote 回声只传递身份。非 Remote 的单条修订仍支持显式编辑。 */
+    fun reconcileTimelineBody(row: TimelineMessage, revision: Long? = row.contentRevision): LocalSendAtom {
+        if (!matchesTimelineIdentity(row) || snapshotDeleted) return this
+        if (row.isDeleted) return identified(row.id, row.batchId ?: batchId).copy(parts = emptyList(), snapshotDeleted = true)
+        if (row.localPlaceholder) return this
+        if (tombstoneRevision != null && (revision == null || revision <= tombstoneRevision)) return this
+        val updated = identified(row.id, row.batchId ?: batchId)
+        if (row.bodyOrigin == MessageBodyOrigin.UNVERIFIED ||
+            (bodyOrigin == MessageBodyOrigin.LOCAL_SUBMISSION && row.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE)
+        ) {
+            // 已修订删除后的重新出现可以恢复展示，正文取自新验证的行。
+            if (tombstoneRevision == null || row.bodyOrigin != MessageBodyOrigin.REMOTE_VISIBLE) return updated
+        }
+        if (bodyOrigin != MessageBodyOrigin.UNVERIFIED && contentRevision >= (revision ?: 0L)) return updated
+        val versioned = if (row.contentRevision == null && revision != null) row.copy(contentRevision = revision) else row
+        val projected = ContextInjectionFilter.projectMessage(versioned) ?: return updated
+        if (revision == null && projected.parts.isEmpty()) return updated
+        val unchangedLegacyBody = bodyOrigin != MessageBodyOrigin.UNVERIFIED && row.bodyOrigin == MessageBodyOrigin.LEGACY_COMPAT &&
+            (parts == (row.rawParts ?: row.parts) || projected.parts == ContextInjectionFilter.sanitizeParts(
+                parts, ContextInjectionFilter.SenderRole.USER,
+            ).parts)
+        return updated.copy(
+            parts = if (unchangedLegacyBody) parts else projected.parts,
+            bodyOrigin = if (unchangedLegacyBody) bodyOrigin else projected.bodyOrigin,
+            contentRevision = revision ?: contentRevision,
+            tombstoneRevision = null,
         )
     }
 
@@ -77,21 +112,13 @@ fun reconcileSnapshotDeletions(remote: List<TimelineMessage>, atoms: List<LocalS
 
 private fun TimelineMessage.isInAtomScope(atom: LocalSendAtom): Boolean {
     return ContextInjectionFilter.classifySender(sender) == ContextInjectionFilter.SenderRole.USER &&
-        (conversationId == null || conversationId == atom.conversationId)
+        (conversationId == null || conversationId == atom.conversationId) &&
+        (isDeleted || !ContextInjectionFilter.isNonConversationalMessage(sender, isMeta, visibility, messageType))
 }
 
 private fun findMatchingRemoteRow(rows: Collection<TimelineMessage>, atom: LocalSendAtom): TimelineMessage? {
-    val scopedRows = rows.filter { it.isInAtomScope(atom) }
-    atom.messageId?.let { id -> scopedRows.firstOrNull { it.id == id }?.let { return it } }
-
-    val hasProvisionalIdentity = atom.messageId == null ||
-        atom.messageId == atom.clientMessageId.value ||
-        (atom.delivery == MessageDeliveryMode.STEER && LocalSendAtom.isLegacySyntheticSteerId(atom.messageId, atom.clientMessageId))
-    if (!hasProvisionalIdentity) return null
-
-    return scopedRows.filter { row ->
-        !row.localPlaceholder && row.clientMessageId == atom.clientMessageId
-    }.singleOrNull()
+    val matched = rows.filter(atom::matchesTimelineIdentity)
+    return matched.firstOrNull { it.id == atom.messageId } ?: matched.singleOrNull()
 }
 
 private fun localPlaceholderId(rows: Map<String, TimelineMessage>, atom: LocalSendAtom): String {
@@ -123,11 +150,16 @@ fun mergeLocalSendAtoms(remote: List<TimelineMessage>, atoms: List<LocalSendAtom
             ?.takeUnless { it.localPlaceholder }
             ?.state
             ?.takeIf(String::isNotBlank)
+        val matchingBody = matching?.takeIf {
+            it.bodyOrigin != MessageBodyOrigin.UNVERIFIED && atom.bodyOrigin != MessageBodyOrigin.LOCAL_SUBMISSION &&
+                (atom.bodyOrigin == MessageBodyOrigin.UNVERIFIED || atom.contentRevision < 0L && it.parts.isNotEmpty())
+        }?.let { ContextInjectionFilter.projectMessage(it) }
         rows[id] = TimelineMessage(
             id = id,
             sender = "user",
-            parts = if (atom.contentRevision >= 0L) atom.parts
-                else matching?.parts?.takeIf { it.isNotEmpty() } ?: atom.parts,
+            parts = matchingBody?.parts ?: atom.parts,
+            bodyOrigin = matchingBody?.bodyOrigin ?: atom.bodyOrigin,
+            rawParts = matchingBody?.rawParts,
             timestamp = atom.timestamp.takeIf { it > 0L } ?: matching?.timestamp ?: 0L,
             state = atom.status?.wireValue ?: authoritativeRemoteState ?: when (atom.submissionState) {
                 LocalSubmissionState.ACCEPTED -> "queued"

@@ -1,8 +1,10 @@
 package com.openandroidintelligence.conversation.model
 
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
+import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.ports.TimelineMessage
+import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.fail
@@ -29,6 +31,34 @@ class LocalSendAtomIdentityTest {
         messageId = messageId,
         delivery = delivery,
     )
+
+    @Test
+    fun matchedEchoSuppliesIdentityAndLocalSubmissionSuppliesUnmodifiedBody() {
+        val original = atom().copy(bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION,
+            parts = listOf(MessagePart.Text("  <system-reminder>本机文字</system-reminder>  ")))
+        val echo = TimelineMessage("server_1", "user", listOf(MessagePart.Text("回声改写")), 1_000L,
+            conversationId = original.conversationId, clientMessageId = original.clientMessageId,
+            bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE, contentRevision = 7)
+
+        val row = ContextInjectionFilter.projectTimeline(mergeLocalSendAtoms(listOf(echo), listOf(original))).single()
+
+        assertEquals("server_1", row.id)
+        assertEquals(original.parts, row.parts)
+        assertEquals(MessageBodyOrigin.LOCAL_SUBMISSION, row.bodyOrigin)
+    }
+
+    @Test
+    fun unverifiedBodyCannotBePromotedByMatchingCachedIdsOrRevisions() {
+        val cached = atom("server_1").copy(bodyOrigin = MessageBodyOrigin.UNVERIFIED, contentRevision = 20)
+        val echo = TimelineMessage("server_1", "user", listOf(MessagePart.Text("未验证历史")), 1_000,
+            conversationId = cached.conversationId, clientMessageId = cached.clientMessageId,
+            bodyOrigin = MessageBodyOrigin.UNVERIFIED, contentRevision = 20)
+        assertEquals(emptyList<TimelineMessage>(), ContextInjectionFilter.projectTimeline(mergeLocalSendAtoms(listOf(echo), listOf(cached))))
+
+        val verified = echo.copy(parts = listOf(MessagePart.Text("重新取得的可见正文")),
+            bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE, contentRevision = 1)
+        assertEquals(verified.parts, ContextInjectionFilter.projectTimeline(mergeLocalSendAtoms(listOf(verified), listOf(cached))).single().parts)
+    }
 
     @Test
     fun provisionalClientIdIsPromotedToTheServerId() {

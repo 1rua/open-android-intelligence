@@ -106,7 +106,7 @@ class AttachmentImageCardTest {
 
     @Test
     fun previewSurvivesTheTimelineFoldingIntoAnExecutionPanel() {
-        val assistantText = androidx.compose.runtime.mutableStateOf("<think>先看一眼</think>")
+        val assistantText = androidx.compose.runtime.mutableStateOf("")
         val imageEntry = TimelineEntry(
             key = "message_image_fold",
             sender = "assistant",
@@ -142,8 +142,7 @@ class AttachmentImageCardTest {
         compose.onNodeWithContentDescription("查看大图", substring = true).performClick()
         compose.onNodeWithContentDescription("关闭大图预览").assertIsDisplayed()
 
-        // 最终正文出现后该行会从 Single 折叠成 Execution，展示项 key 改变；
-        // Dialog 挂在宿主预览槽上，不能被这次重组销毁。
+        // 首个过程步骤出现后时间线切换呈现结构，宿主持有的预览必须保留。
         compose.runOnIdle { assistantText.value = "<think>先看一眼</think>最终答案" }
 
         compose.onNodeWithContentDescription("关闭大图预览").assertIsDisplayed()

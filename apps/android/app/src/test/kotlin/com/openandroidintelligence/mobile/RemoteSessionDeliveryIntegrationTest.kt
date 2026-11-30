@@ -89,6 +89,30 @@ class RemoteSessionDeliveryIntegrationTest {
         return controller
     }
     private fun rows(controller: WorkbenchController) = (controller.state.value.timeline as? Loadable.Ready)?.value.orEmpty()
+
+    @Test fun `打开助手历史时从镜像恢复远端历史缺少来源的已验证回答`() = runBlocking {
+        val main = ready()
+        connection.rpc.frame("item/completed", obj("turnId" to "archived-turn", "item" to obj(
+            "id" to "archived-reply", "type" to "agentMessage", "text" to "此前确认的完整回答",
+        )))
+        awaitReply(main, "此前确认的完整回答")
+        connection.rpc.historyRecords = listOf(obj("type" to "event", "event" to obj(
+            "seq" to 1, "type" to "assistant/message", "time" to 1L, "data" to obj(
+                "turnId" to "archived-turn", "message" to obj("id" to "archived-reply", "role" to "assistant",
+                    "source" to obj("kind" to "model"),
+                    "content" to listOf(obj("type" to "text", "text" to "缺少来源的远端文字")),
+                ),
+            ),
+        )))
+        val assistant = requireNotNull(runtime.createAssistantSessionController("archived-assistant"))
+        assistant.openThread(local)
+        withTimeout(5_000) {
+            assistant.state.first { it.activeThreadId == local && (it.timeline is Loadable.Ready || it.timeline is Loadable.Empty) }
+        }
+        assertEquals("此前确认的完整回答", rows(assistant).singleOrNull { it.key == "archived-reply" }?.text)
+        runtime.releaseAssistantSession("archived-assistant")
+    }
+
     private fun assertSettledUserBeforeReply(controller: WorkbenchController, userId: String, replyId: String) {
         val currentRows = rows(controller)
         val user = currentRows.single { it.key == userId && it.isUser }
@@ -100,6 +124,10 @@ class RemoteSessionDeliveryIntegrationTest {
             it.key.removePrefix("local_") == clientId.value
         })
     }
+    private fun turnReceipt(turnId: String, userItemId: String) = obj(
+        "turn" to obj("id" to turnId, "items" to listOf(obj("id" to userItemId, "type" to "userMessage"))),
+    )
+
     private suspend fun awaitReply(controller: WorkbenchController, text: String) {
         val observed = withTimeoutOrNull(5_000) { controller.state.first { state ->
             assertFalse("正文消费者不能因身份异常中止：${state.notice}", state.notice?.startsWith("EVENT_APPLY_FAILED:") == true)
@@ -118,7 +146,7 @@ class RemoteSessionDeliveryIntegrationTest {
         val prompt = withTimeout(5_000) { connection.rpc.prompts.receive() }
         connection.rpc.frame("turn/started", obj("turn" to obj("id" to "turn-a")))
         connection.rpc.frame("item/started", obj("turnId" to "turn-a", "item" to obj("id" to "user-a", "type" to "userMessage",
-            "content" to listOf(obj("type" to "text", "text" to "在吗")))))
+            "content" to listOf(obj("type" to "text", "text" to "<system-reminder>内部提示尚未闭合")))))
         connection.rpc.frame("item/agentMessage/delta", obj("turnId" to "turn-a", "itemId" to "reply-a", "delta" to "实时回答"))
         awaitReply(controller, "实时回答")
         connection.rpc.frame("item/agentMessage/delta", obj("turnId" to "turn-a", "itemId" to "reply-a", "delta" to "继续"))
@@ -126,10 +154,11 @@ class RemoteSessionDeliveryIntegrationTest {
         val notification = withTimeout(5_000) { runtime.nativeConversationNotifications.sessions.first { it.any { row -> row.latestReply == "实时回答继续" } } }.single()
         assertEquals(local, notification.target.conversationId)
         assertEquals("已有会话标题", notification.title)
-        prompt.complete(obj("turn" to obj("id" to "turn-a")))
+        prompt.complete(turnReceipt("turn-a", "user-a"))
         connection.rpc.frame("turn/completed", obj("turn" to obj("id" to "turn-a", "status" to "completed")))
         withTimeout(5_000) { controller.state.first { it.generation == com.openandroidintelligence.conversation.model.GenerationState.COMPLETED } }
         assertEquals("实时回答继续", rows(controller).single { !it.isUser }.text)
+        assertEquals("在吗", rows(controller).single { it.isUser }.text)
         assertSettledUserBeforeReply(controller, "user-a", "reply-a")
         assertFalse(controller.state.value.notice?.contains("SNAPSHOT_BASELINE_INVALID") == true)
     }
@@ -143,7 +172,7 @@ class RemoteSessionDeliveryIntegrationTest {
             connection.rpc.frame("turn/started", obj("turn" to obj("id" to turn)))
             connection.rpc.frame("item/started", obj("turnId" to turn, "item" to obj("id" to "user-$index", "type" to "userMessage",
                 "content" to listOf(obj("type" to "text", "text" to "在吗")))))
-            prompt.complete(obj("turn" to obj("id" to turn)))
+            prompt.complete(turnReceipt(turn, "user-$index"))
             connection.rpc.frame("item/agentMessage/delta", obj("turnId" to turn, "itemId" to "reply-$index", "delta" to "回答$index"))
             awaitReply(controller, "回答$index")
             connection.rpc.frame("turn/completed", obj("turn" to obj("id" to turn, "status" to "completed")))
@@ -160,7 +189,7 @@ class RemoteSessionDeliveryIntegrationTest {
         controller.editDraft("重复历史验证")
         controller.sendDraft()
         val prompt = withTimeout(5_000) { connection.rpc.prompts.receive() }
-        prompt.complete(obj("turn" to obj("id" to "ack-turn")))
+        prompt.complete(turnReceipt("ack-turn", "ack-user"))
         withTimeout(5_000) { controller.state.first { state ->
             (state.timeline as? Loadable.Ready)?.value.orEmpty().any { it.isUser && it.generationId == "ack-turn" }
         } }
@@ -178,7 +207,7 @@ class RemoteSessionDeliveryIntegrationTest {
             "type" to "user/message", "data" to obj("id" to "ack-user", "source" to obj("kind" to "user"),
                 "content" to listOf(obj("type" to "text", "text" to "重复历史验证"))))),
             obj("type" to "event", "event" to obj("seq" to 2, "time" to System.currentTimeMillis(), "type" to "assistant/message",
-                "data" to obj("message" to obj("id" to "history-watermark", "content" to listOf(obj("type" to "text", "text" to "历史水位")))))))
+                "data" to obj("message" to obj("id" to "history-watermark", "content" to listOf(obj("type" to "text", "source" to obj("kind" to "model"), "text" to "历史水位")))))))
         controller.retryTimeline()
         withTimeout(5_000) { connection.rpc.historyReads.receive() }
         awaitReply(controller, "历史水位")
@@ -192,8 +221,6 @@ class RemoteSessionDeliveryIntegrationTest {
             assertEquals(1, reopened.mergeTimeline(local, reopened.timeline(local)!!).messages.count { it.sender == "user" })
         } finally { reopened.closeStore() }
     }
-    // 已知验收缺口：同轮 STEER 仍有远端回声与本地原子两行；唯一性实测为期望 2、实际 3。
-    // 此测试只锁定保守身份边界，不能作为 STEER 唯一性已修复的证据；详见本轮验收文档。
     @Test fun `Codex同轮引导缺少请求关联时保留独立发送且不能冒认普通用户身份`() = runBlocking {
         val controller = ready()
         controller.editDraft("初始问题")
@@ -202,7 +229,7 @@ class RemoteSessionDeliveryIntegrationTest {
         connection.rpc.frame("turn/started", obj("turn" to obj("id" to "steer-turn")))
         connection.rpc.frame("item/started", obj("turnId" to "steer-turn", "item" to obj("id" to "normal-user", "type" to "userMessage",
             "content" to listOf(obj("type" to "text", "text" to "初始问题")))))
-        prompt.complete(obj("turn" to obj("id" to "steer-turn")))
+        prompt.complete(turnReceipt("steer-turn", "normal-user"))
         connection.rpc.frame("item/agentMessage/delta", obj("turnId" to "steer-turn", "itemId" to "normal-reply", "delta" to "继续执行"))
         awaitReply(controller, "继续执行")
         val normalClientId = requireNotNull(rows(controller).single { it.key == "normal-user" }.clientMessageId)
@@ -219,7 +246,7 @@ class RemoteSessionDeliveryIntegrationTest {
         val currentRows = rows(controller)
         assertEquals("后到的同轮引导不能改绑普通发送的原生用户身份", normalClientId,
             currentRows.single { it.key == "normal-user" }.clientMessageId)
-        assertNull("只有同轮 turnId 的回声不能冒认任一客户端发送", currentRows.single { it.key == "steer-user" }.clientMessageId)
+        assertFalse("无独立正文来源的同轮回声不得成为单独气泡", currentRows.any { it.key == "steer-user" })
         assertTrue("尚无权威回并身份时必须保留用户自己的独立发送原子", currentRows.any {
             it.isUser && it.localPlaceholder && it.clientMessageId == steerClientId
         })
@@ -242,7 +269,7 @@ class RemoteSessionDeliveryIntegrationTest {
         val other = RemoteLocalIds.encode("other-thread")
         controller.openThread(other)
         withTimeout(5_000) { controller.state.first { it.activeThreadId == other && (it.timeline is Loadable.Empty || it.timeline is Loadable.Ready) } }
-        prompt.complete(obj("turn" to obj("id" to "late-turn")))
+        prompt.complete(turnReceipt("late-turn", "late-user"))
         connection.rpc.frame("item/agentMessage/delta", obj("turnId" to "late-turn", "itemId" to "late-reply", "delta" to "原会话迟到回答"))
         withTimeout(5_000) { runtime.nativeConversationNotifications.sessions.first { sessions -> sessions.any { it.latestReply == "原会话迟到回答" } } }
         assertEquals(other, controller.state.value.activeThreadId)
@@ -342,7 +369,7 @@ class RemoteSessionDeliveryIntegrationTest {
                 frames.emit(obj("method" to "item/agentMessage/delta", "params" to obj("threadId" to native, "turnId" to turnId,
                     "itemId" to replyId, "delta" to "回答$round")))
                 // 完成 prompt 并确认回执已进入镜像与 IO 管道后立即触发 turn/completed，验证跨调度器零间隙屏障。
-                prompt.complete(obj("turn" to obj("id" to turnId)))
+                prompt.complete(turnReceipt(turnId, userId))
                 withTimeout(5_000) {
                     while (acceptedEmitted.receive() != clientIdValue) Unit
                 }

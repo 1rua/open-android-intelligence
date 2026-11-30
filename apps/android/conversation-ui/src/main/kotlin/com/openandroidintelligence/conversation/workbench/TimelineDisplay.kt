@@ -67,7 +67,7 @@ data class AssistantExecutionRun(
     val finalEntryIsStreaming: Boolean,
     val hasFinalAnswer: Boolean,
     /**
-     * 本回合是否已结束且输出了最终回答（用于决定是否收拢中间过程大卡片）：
+     * 本回合是否已结束且输出了最终回答，与过程卡是否挂载无关：
      * 当 `!isStreaming` 且满足以下任一条件时为 `true`：
      * 1. 本执行段内部已包含最终回答（`hasFinalAnswer == true`）；
      * 2. 纯原生工具执行段紧随同回合已完成的独立最终助手回答（兼容 `[Execution, Single(final)]` 拆分契约）。
@@ -75,7 +75,11 @@ data class AssistantExecutionRun(
     val hasCompletedFinalAnswer: Boolean = !isStreaming && hasFinalAnswer,
     /** 宿主明确提供的任务身份，与连续展示段的身份分开保存。 */
     val generationId: String? = null,
-)
+    /** 首个执行步骤的来源，后续新增步骤不改变入场资格。 */
+    val processOrigin: StreamPresentationOrigin? = null,
+) {
+    val toolCallCount: Int = steps.count { it is ExecutionStep.ToolCall }
+}
 
 /**
  * 助手执行段中的一个步骤，按真实发生时间顺序展平。
@@ -108,6 +112,8 @@ sealed interface ExecutionStep {
         val isSnapshot: Boolean = false,
     ) : ExecutionStep {
         override val stepKey: String get() = nativeStepId?.let { "$entryKey:$it" } ?: "$entryKey#$blockIndex"
+        /** 原生调用已知身份但没有名称时，只参与计数。 */
+        val hasVisibleCard: Boolean get() = nativeStepId == null || block.toolName.isNotBlank()
     }
 
     data class Narrative(
@@ -137,7 +143,9 @@ internal sealed interface OrderedTimelineBlock {
         val nativeStepId: String? = null,
         val entryStreamingOverride: Boolean? = null,
         val fromSnapshotText: Boolean = false,
-    ) : OrderedTimelineBlock
+    ) : OrderedTimelineBlock {
+        val hasVisibleCard: Boolean get() = nativeStepId == null || block.toolName.isNotBlank()
+    }
 
     data class Other(
         override val block: TimelineBlock,
@@ -175,6 +183,10 @@ class TimelineDisplayModel(
 
     /** 当前会话中无身份冲突的用户行，沿用首次出现的展示键。 */
     private val userItemKeys = mutableMapOf<String, String>()
+    private data class ProcessKey(val generationId: String?, val key: String)
+    private var processKeysByAnchor = emptyMap<String, List<ProcessKey>>()
+    private data class ThoughtHandoff(val generationId: String, val boundaryKey: String?)
+    private var thoughtHandoffKeys = emptyMap<ThoughtHandoff, String>()
 
     /** 当前缓存条数（测试用于验证上限）。 */
     internal val cachedEntryCount: Int get() = parsedCache.size
@@ -198,6 +210,8 @@ class TimelineDisplayModel(
     ): List<TimelineDisplayItem> {
         if (entries.isEmpty()) {
             userItemKeys.clear()
+            processKeysByAnchor = emptyMap()
+            thoughtHandoffKeys = emptyMap()
             return emptyList()
         }
 
@@ -255,7 +269,7 @@ class TimelineDisplayModel(
                     latestNativeSteps[canonical] = step
                     canonicalKeysByStepId.getOrPut(cleanStepId) { mutableListOf() }.add(canonical)
                 } else {
-                    latestNativeSteps[canonical] = previous.applyNewerSnapshot(step)
+                    latestNativeSteps[canonical] = previous.mergeDisplaySnapshot(step)
                 }
             }
         }
@@ -298,7 +312,8 @@ class TimelineDisplayModel(
 
         fun flushTurnSegment() {
             if (turnSegment.isEmpty()) return
-            items += buildTurnSegment(turnSegment.toList(), turnGenerationFor(turnSegment.last().entry))
+            val segment = mergeUnboundToolUpdates(turnSegment)
+            items += buildTurnSegment(segment, turnGenerationFor(turnSegment.last().entry))
             turnSegment.clear()
         }
 
@@ -340,7 +355,9 @@ class TimelineDisplayModel(
                 flushTurnSegment()
             }
 
-            val allEntryNative = if (rawGenerationId != null) rawEntry.allNativeSteps() else emptyList()
+            val allEntryNative = if (rawGenerationId != null || entry.executionFact ||
+                entry.timelineSteps.isNotEmpty() || entry.text.isBlank()
+            ) rawEntry.allNativeSteps() else emptyList()
             val sourceSteps = if (rawGenerationId != null && allEntryNative.isNotEmpty()) {
                 allEntryNative
                     .distinctBy { normalizeNativeStepId(it.stepId) }
@@ -350,7 +367,7 @@ class TimelineDisplayModel(
                         if (nativeStepSources[canonical] == index) latestNativeSteps[canonical] else null
                     }
             } else {
-                emptyList()
+                allEntryNative
             }
             val sourceStepById = sourceSteps.associateBy { normalizeNativeStepId(it.stepId) }
             val hasOwnThinking = entry.hasReasoningSteps
@@ -387,7 +404,11 @@ class TimelineDisplayModel(
                     ) {
                         // 纯原生工具段后的独立正文保持单条气泡（兼容既有一体化源消息与原生步骤契约）。
                         flushTurnSegment()
-                        items += TimelineDisplayItem.Single(stripped)
+                        // 同一个来源可同时提供过程与终答。终答沿用事实 ID，但使用独立列表键。
+                        items += TimelineDisplayItem.Single(
+                            entry = stripped,
+                            key = if (sourceSteps.isNotEmpty()) "final-answer:${stripped.key}" else stripped.key,
+                        )
                     } else {
                         val analysis = analyse(stripped, emptyList(), turnGeneration)
                         turnSegment += TurnSegmentItem(
@@ -472,7 +493,106 @@ class TimelineDisplayModel(
             items,
             activeTurnKeys = if (generation.isActiveExecution()) currentTurnKeys else emptySet(),
         )
-        return retainUserItemKeys(withCompletionFlags)
+        return retainUserItemKeys(retainProcessKeys(withCompletionFlags))
+    }
+
+    /** 旧消息没有任务标识时，仅在已经划定的执行段内合并同一个调用。 */
+    private fun mergeUnboundToolUpdates(segment: List<TurnSegmentItem>): List<TurnSegmentItem> {
+        if (segment.size < 2 || !segment.first().entry.generationId.isNullOrBlank()) return segment
+
+        val latest = mutableMapOf<String, NativeExecutionStep>()
+        var hasUpdates = false
+        segment.forEach { item ->
+            item.sourceSteps.forEach { step ->
+                if (step.stepId.isNotBlank()) {
+                    val previous = latest[step.stepId]
+                    if (previous != null) hasUpdates = true
+                    latest[step.stepId] = previous?.mergeDisplaySnapshot(step) ?: step
+                }
+            }
+        }
+        if (!hasUpdates) return segment
+
+        return segment.mapNotNull { item ->
+            // 首次出现的位置接纳最新内容，后续重复位置只保留其它合法内容。
+            val steps = item.sourceSteps.mapNotNull { step ->
+                if (step.stepId.isBlank()) step else latest.remove(step.stepId)
+            }
+            if (steps == item.sourceSteps) return@mapNotNull item
+            val ids = steps.mapTo(hashSetOf()) { it.stepId }
+            val entry = item.entry.copy(
+                executionSteps = steps,
+                timelineSteps = item.entry.timelineSteps.filter {
+                    it !is ExecutionTimelineStep.ToolCallStep || normalizeNativeStepId(it.stepId) in ids
+                },
+            )
+            if (steps.isEmpty() && !entry.hasReasoningSteps && entry.text.isBlank() && entry.attachments.isEmpty()) {
+                null
+            } else {
+                item.copy(entry = entry, sourceSteps = steps, analysis = null)
+            }
+        }
+    }
+
+    /** 优先按共享消息或步骤衔接相邻快照，纯思考缺少共同锚点时只允许确证回合一对一交接。 */
+    private fun retainProcessKeys(items: List<TimelineDisplayItem>): List<TimelineDisplayItem> {
+        val usedKeys = items.filterIsInstance<TimelineDisplayItem.Single>().mapTo(hashSetOf()) { it.key }
+        val segmentCounts = items.asSequence().filterIsInstance<TimelineDisplayItem.Execution>()
+            .mapNotNull { it.run.generationId }.groupingBy { it }.eachCount()
+        val keysFromPreviousFrame = processKeysByAnchor
+        val nextKeysByAnchor = mutableMapOf<String, MutableList<ProcessKey>>()
+        val nextThoughtHandoffKeys = mutableMapOf<ThoughtHandoff, String>()
+        var boundaryKey: String? = null
+        val resolvedItems = items.map { item ->
+            if (item is TimelineDisplayItem.Single) {
+                if (!isExecutionEligible(item.entry)) boundaryKey = item.key
+                return@map item
+            }
+            check(item is TimelineDisplayItem.Execution)
+            val run = item.run
+            val anchors = buildSet {
+                add("row:${item.key}")
+                run.steps.forEach { step ->
+                    when (step) {
+                        is ExecutionStep.Thought -> step.stepId?.takeIf { it.isNotBlank() }?.let { add("thought:$it") }
+                        is ExecutionStep.ToolCall -> ToolCallPairing.normalizeCallId(step.nativeStepId)?.let { add("tool:$it") }
+                        else -> Unit
+                    }
+                }
+            }
+            val previousKey = anchors.firstNotNullOfOrNull { anchor ->
+                val candidates = keysFromPreviousFrame[anchor].orEmpty()
+                val sameGeneration = candidates.filter { it.generationId == run.generationId }
+                val matches = sameGeneration.ifEmpty {
+                    candidates.filter {
+                        it.generationId == null || run.generationId == null ||
+                            ToolCallPairing.isProvisionalGenerationId(it.generationId) ||
+                            ToolCallPairing.isProvisionalGenerationId(run.generationId)
+                    }
+                }
+                matches.singleOrNull()?.key?.takeUnless { it in usedKeys }
+            }
+            val handoff = run.generationId?.takeIf { id ->
+                segmentCounts[id] == 1 && id.isNotBlank() && !ToolCallPairing.isProvisionalGenerationId(id) &&
+                    run.stepCount > 0 && run.toolCallCount == 0
+            }?.let { ThoughtHandoff(it, boundaryKey) }
+            val handoffKey = if (handoff != null && !NativeExecutionStep.isTemporarySourceMessageId(item.key) &&
+                !run.finalEntry.localPlaceholder && !run.finalEntry.pendingAcceptance
+            ) thoughtHandoffKeys[handoff]?.takeUnless { it in usedKeys } else null
+            var key = previousKey ?: handoffKey ?: item.key
+            if (!usedKeys.add(key)) {
+                val base = "$key:${run.steps.firstNotNullOfOrNull { it.stepKey } ?: run.finalEntry.key}"
+                key = base
+                var suffix = 1
+                while (!usedKeys.add(key)) key = "$base:${suffix++}"
+            }
+            anchors.forEach { nextKeysByAnchor.getOrPut(it) { mutableListOf() }.add(ProcessKey(run.generationId, key)) }
+            if (handoff != null && item.key.startsWith("remote-stream:")) nextThoughtHandoffKeys[handoff] = key
+            if (key == item.key) item else item.copy(run = run.copy(segmentKey = key))
+        }
+        processKeysByAnchor = nextKeysByAnchor
+        thoughtHandoffKeys = nextThoughtHandoffKeys
+        return resolvedItems
     }
 
     /**
@@ -644,6 +764,14 @@ class TimelineDisplayModel(
 
         val steps = mutableListOf<ExecutionStep>()
         var nativeToolOrdinal = 0
+        var stepCount = 0
+        var processOrigin: StreamPresentationOrigin? = null
+
+        fun addExecutionStep(step: ExecutionStep, origin: StreamPresentationOrigin?) {
+            if (stepCount == 0) processOrigin = origin
+            stepCount++
+            steps += step
+        }
 
         resolved.forEach { item ->
             val entry = item.entry
@@ -654,14 +782,16 @@ class TimelineDisplayModel(
                     } else {
                         step.status
                     }
-                    steps += ExecutionStep.ToolCall(
+                    val origin = entry.toolOrigin(step.stepId)
+                    val tool = ExecutionStep.ToolCall(
                         block = nativeStepToToolCallBlock(step, status),
                         entryKey = taskKey ?: entry.key,
                         blockIndex = nativeToolOrdinal++,
                         entryIsStreaming = streamActive && status == NativeExecutionStatus.RUNNING,
                         nativeStepId = step.stepId,
-                        isSnapshot = entry.isSnapshotTool(step.stepId),
+                        isSnapshot = origin == StreamPresentationOrigin.SNAPSHOT,
                     )
+                    addExecutionStep(tool, origin)
                 }
                 return@forEach
             }
@@ -678,20 +808,24 @@ class TimelineDisplayModel(
                 if (index >= endExclusive) return@forEachIndexed
                 val block = ordered.block
                 if (block is TimelineBlock.Paragraph && block.text.isBlank()) return@forEachIndexed
-                steps += when (ordered) {
-                    is OrderedTimelineBlock.Thought -> ExecutionStep.Thought(
-                        block = ordered.block,
-                        entryKey = entry.key,
-                        blockIndex = index,
-                        entryIsStreaming = entry.isStreaming && streamActive,
-                        thoughtKey = "${entry.key}:thought:${thoughtOrdinal++}",
-                        stepId = ordered.stepId,
-                    )
+                when (ordered) {
+                    is OrderedTimelineBlock.Thought -> {
+                        val thought = ExecutionStep.Thought(
+                            block = ordered.block,
+                            entryKey = entry.key,
+                            blockIndex = index,
+                            entryIsStreaming = entry.isStreaming && streamActive,
+                            thoughtKey = "${entry.key}:thought:${thoughtOrdinal++}",
+                            stepId = ordered.stepId,
+                        )
+                        addExecutionStep(thought, entry.presentation?.origin)
+                    }
 
                     is OrderedTimelineBlock.ToolCall -> {
                         val isNative = ordered.nativeStepId != null
                         val toolRunning = ordered.block.isRunning
-                        ExecutionStep.ToolCall(
+                        val origin = if (ordered.fromSnapshotText) StreamPresentationOrigin.SNAPSHOT else entry.toolOrigin(ordered.nativeStepId)
+                        val tool = ExecutionStep.ToolCall(
                             block = ordered.block,
                             entryKey = if (isNative) (taskKey ?: entry.key) else entry.key,
                             blockIndex = if (isNative) nativeToolOrdinal++ else index,
@@ -701,11 +835,12 @@ class TimelineDisplayModel(
                                 entry.isStreaming && streamActive
                             },
                             nativeStepId = ordered.nativeStepId,
-                            isSnapshot = ordered.fromSnapshotText || entry.isSnapshotTool(ordered.nativeStepId),
+                            isSnapshot = origin == StreamPresentationOrigin.SNAPSHOT,
                         )
+                        addExecutionStep(tool, origin)
                     }
 
-                    is OrderedTimelineBlock.Other -> ExecutionStep.Narrative(
+                    is OrderedTimelineBlock.Other -> steps += ExecutionStep.Narrative(
                         block = block,
                         entryKey = entry.key,
                     )
@@ -713,7 +848,6 @@ class TimelineDisplayModel(
             }
         }
 
-        val stepCount = steps.count { it is ExecutionStep.Thought || it is ExecutionStep.ToolCall }
         val failedStepCount = if (allNativeOnly) {
             allNativeSteps.count { it.status == NativeExecutionStatus.FAILED }
         } else {
@@ -747,6 +881,7 @@ class TimelineDisplayModel(
             finalEntryIsStreaming = !allNativeOnly && finalEntry.isStreaming && streamActive,
             hasFinalAnswer = hasFinalAnswer,
             generationId = generationId,
+            processOrigin = processOrigin,
         )
     }
 
@@ -874,37 +1009,29 @@ class TimelineDisplayModel(
 private fun normalizeNativeStepId(stepId: String): String =
     ToolCallPairing.normalizeCallId(stepId) ?: stepId
 
-private fun TimelineEntry.isSnapshotTool(nativeStepId: String?): Boolean {
+private fun TimelineEntry.toolOrigin(nativeStepId: String?): StreamPresentationOrigin? {
     val toolOrigin = nativeStepId?.let { presentation?.toolOrigins?.get(normalizeNativeStepId(it)) }
-    return (toolOrigin ?: presentation?.origin) == StreamPresentationOrigin.SNAPSHOT
+    return toolOrigin ?: presentation?.origin
 }
 
-private fun TimelineEntry.allNativeSteps(): List<NativeExecutionStep> {
-    if (timelineSteps.isEmpty()) {
-        val combined = linkedMapOf<String, NativeExecutionStep>()
-        executionSteps.forEach { rawStep ->
-            val cleanId = normalizeNativeStepId(rawStep.stepId)
-            val step = if (rawStep.stepId == cleanId) rawStep else rawStep.copy(stepId = cleanId)
-            val existing = combined[cleanId]
-            combined[cleanId] = existing?.applyNewerSnapshot(step) ?: step
-        }
-        return combined.values.toList()
-    }
+/** 保留等待补名的空名称，避免领域快照合并为两份空名称补出通用标签。 */
+private fun NativeExecutionStep.mergeDisplaySnapshot(incoming: NativeExecutionStep): NativeExecutionStep {
+    val merged = applyNewerSnapshot(incoming)
+    return if (toolName.isBlank() && incoming.toolName.isBlank()) merged.copy(toolName = "") else merged
+}
+
+internal fun TimelineEntry.allNativeSteps(): List<NativeExecutionStep> {
     val combined = linkedMapOf<String, NativeExecutionStep>()
-    timelineSteps.forEach { step ->
-        if (step is ExecutionTimelineStep.ToolCallStep) {
-            val cleanId = normalizeNativeStepId(step.step.stepId)
-            val normalized = if (step.step.stepId == cleanId) step.step else step.step.copy(stepId = cleanId)
-            val existing = combined[cleanId]
-            combined[cleanId] = existing?.applyNewerSnapshot(normalized) ?: normalized
-        }
-    }
-    executionSteps.forEach { rawStep ->
+    fun addNativeStep(rawStep: NativeExecutionStep) {
         val cleanId = normalizeNativeStepId(rawStep.stepId)
+        if (cleanId.isBlank() && rawStep.toolName.isBlank()) return
         val step = if (rawStep.stepId == cleanId) rawStep else rawStep.copy(stepId = cleanId)
-        val existing = combined[cleanId]
-        combined[cleanId] = existing?.applyNewerSnapshot(step) ?: step
+        combined[cleanId] = combined[cleanId]?.mergeDisplaySnapshot(step) ?: step
     }
+    timelineSteps.forEach { step ->
+        if (step is ExecutionTimelineStep.ToolCallStep) addNativeStep(step.step)
+    }
+    executionSteps.forEach(::addNativeStep)
     return combined.values.toList()
 }
 
@@ -1021,8 +1148,14 @@ internal fun buildOrderedEntryBlocks(
         compareBy<ExecutionTimelineStep>({ it.bodyOffset }, { it.orderIndex }),
     )
     val result = mutableListOf<OrderedTimelineBlock>()
+    val emittedToolIds = hashSetOf<String>()
     var offset = 0
     sortedSteps.forEach { step ->
+        if (step is ExecutionTimelineStep.ToolCallStep) {
+            val id = ToolCallPairing.normalizeCallId(step.stepId)
+            if (id == null && step.step.toolName.isBlank()) return@forEach
+            if (id != null && !emittedToolIds.add(id)) return@forEach
+        }
         val next = step.bodyOffset.coerceIn(offset, entry.text.length)
         if (next > offset && (offset until next).any { !entry.text[it].isWhitespace() }) {
             result += parseBodyRange(offset, next)
@@ -1037,7 +1170,7 @@ internal fun buildOrderedEntryBlocks(
 
             is ExecutionTimelineStep.ToolCallStep -> {
                 val resolvedStep = nativeById[normalizeNativeStepId(step.stepId)]?.let { latest ->
-                    step.step.applyNewerSnapshot(latest)
+                    step.step.mergeDisplaySnapshot(latest)
                 } ?: step.step
                 val effectiveStatus = if (terminalGeneration && resolvedStep.status == NativeExecutionStatus.RUNNING) {
                     NativeExecutionStatus.UNKNOWN

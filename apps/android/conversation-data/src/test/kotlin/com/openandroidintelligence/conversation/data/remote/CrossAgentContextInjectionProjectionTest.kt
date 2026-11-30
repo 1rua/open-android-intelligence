@@ -19,7 +19,7 @@ import com.openandroidintelligence.gateway.schema.JsonValue
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -68,6 +68,7 @@ class CrossAgentContextInjectionProjectionTest {
                         obj(
                             "message" to obj(
                                 "id" to "real-user-1",
+                                "source" to obj("kind" to "user"),
                                 "role" to "user",
                                 "content" to listOf(obj("type" to "text", "text" to "请帮我看下构建日志")),
                             ),
@@ -97,7 +98,7 @@ class CrossAgentContextInjectionProjectionTest {
     }
 
     @Test
-    fun `剥离多Agent动态注入信封时在TimelineMessage中无损保留rawParts且不误杀附件`() {
+    fun `剥离多Agent动态注入信封时生成纯净可见正文且不误杀附件`() {
         val projection = RemoteTimelineProjection(local)
 
         val openClawAndHermesInput = """
@@ -126,6 +127,7 @@ class CrossAgentContextInjectionProjectionTest {
                 data = obj(
                     "message" to obj(
                         "id" to "user-wrapped",
+                                "source" to obj("kind" to "user"),
                         "role" to "user",
                         "content" to listOf(obj("type" to "text", "text" to openClawAndHermesInput)),
                     ),
@@ -134,8 +136,7 @@ class CrossAgentContextInjectionProjectionTest {
         ).filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single()
 
         assertEquals("请总结今天测试结果", textOf(upsertUser.message.parts))
-        assertNotNull("原始分段应保留在 rawParts 中供将来规则升级重算", upsertUser.message.rawParts)
-        assertTrue(textOf(upsertUser.message.rawParts!!).contains("Conversation info (untrusted metadata)"))
+        assertNull("远端注入原件不能进入新时间线事件", upsertUser.message.rawParts)
 
         // 含附件但正文全部为注入上下文的消息：仅剥离注入正文并完整保留附件
         val attachmentMsg = projection.accept(
@@ -145,6 +146,7 @@ class CrossAgentContextInjectionProjectionTest {
                 data = obj(
                     "message" to obj(
                         "id" to "user-att-only",
+                                "source" to obj("kind" to "user"),
                         "role" to "user",
                         "content" to listOf(
                             obj("type" to "text", "text" to "<environment_context><cwd>/app</cwd></environment_context>"),
@@ -263,7 +265,6 @@ class CrossAgentContextInjectionProjectionTest {
         val gen = "gen-alias"
         projection.beginTurn(gen)
         val clientId = ClientMessageId("cli-alias-1")
-        projection.bindUserRequest(gen, clientId)
 
         // 1. 后端回传 sender = "human" 的用户回声，必须归一为 user 并成功关联 clientMessageId，mergeLocalSendAtoms 不产生重复行
         projection.accept(
@@ -274,6 +275,7 @@ class CrossAgentContextInjectionProjectionTest {
                     "turnId" to gen,
                     "message" to obj(
                         "id" to "u-human",
+                        "source" to obj("kind" to "user", "rpcId" to clientId.value),
                         "sender" to "human",
                         "text" to "<environment_context><cwd>/repo</cwd></environment_context>\n真实用户请求",
                     ),
@@ -349,7 +351,7 @@ class CrossAgentContextInjectionProjectionTest {
                 seq = 302,
                 kind = "user/message",
                 data = obj(
-                    "source" to obj("kind" to "rpc", "rpcId" to "cli-blk-1"),
+                    "source" to obj("kind" to "user", "rpcId" to "cli-blk-1"),
                     "message" to obj(
                         "id" to "u-block-meta",
                         "role" to "user",
@@ -365,7 +367,7 @@ class CrossAgentContextInjectionProjectionTest {
         )
         assertEquals("保留的真实用户内容", textOf(projection.rows.getValue("u-block-meta").parts))
 
-        // 3. Codex userMessage 的 input 数组（input_text）中携带多词 <permissions instructions> 注入
+        // 3. Codex 没有独立来源的旧输入块应保持隐藏。
         projection.accept(
             obj(
                 "method" to "item/completed",
@@ -385,6 +387,6 @@ class CrossAgentContextInjectionProjectionTest {
                 ),
             ),
         )
-        assertEquals("帮我跑单测", textOf(projection.rows.getValue("u-codex-input").parts))
+        assertTrue("u-codex-input" !in projection.rows)
     }
 }

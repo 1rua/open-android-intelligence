@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.workbench
 
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.ExecutionTimelineStep
 import com.openandroidintelligence.conversation.model.MessageReasoning
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
@@ -361,6 +362,123 @@ class StructuredExecutionDisplayTest {
         assertFalse(historyRun.hasFinalAnswer)
     }
 
+    private fun thoughtEntry(key: String, generation: String?, streaming: Boolean = false) =
+        entry(key, generation).copy(
+            reasoning = listOf(MessageReasoning("thought:$key", "检查状态", 0, !streaming)),
+            isStreaming = streaming,
+        )
+
+    @Test
+    fun `同轮唯一纯思考段在历史行接替临时行时保留首键`() {
+        val live = thoughtEntry("remote-stream:a", "turn", streaming = true)
+        val confirmed = thoughtEntry("confirmed", "turn").copy(text = "检查完成")
+
+        for (overlap in listOf(false, true)) {
+            val model = TimelineDisplayModel()
+            assertEquals(live.key, model.build(listOf(live)).single().key)
+            if (overlap) assertEquals(live.key, model.build(listOf(live, confirmed)).single().key)
+
+            val history = (model.build(listOf(confirmed)).single() as TimelineDisplayItem.Execution).run
+            assertEquals(live.key, history.segmentKey)
+            assertEquals(confirmed.key, history.finalEntry.key)
+            assertEquals(0, history.toolCallCount)
+            assertEquals(live.key, model.build(listOf(confirmed.copy(text = "检查完成。"))).single().key)
+        }
+    }
+
+    @Test
+    fun `纯思考回退要求前后回合同一确证标识且各有唯一段`() {
+        val live = thoughtEntry("remote-stream:a", "turn", streaming = true)
+        val confirmed = thoughtEntry("confirmed", "turn")
+        val user = TimelineEntry("user", "user", "继续", true, 1L, false, null)
+        val another = thoughtEntry("another", "turn")
+        val cases = listOf(
+            listOf(live, user, another) to listOf(confirmed),
+            listOf(live) to listOf(confirmed, user, another),
+            listOf(live, user) to listOf(user, confirmed),
+            listOf(live) to listOf(confirmed.copy(generationId = "other-turn")),
+            listOf(live.copy(generationId = "request:a")) to listOf(confirmed.copy(generationId = "request:a")),
+            listOf(live.copy(generationId = null)) to listOf(confirmed.copy(generationId = null)),
+            listOf(live) to listOf(thoughtEntry("remote-stream:b", "turn", streaming = true)),
+            listOf(confirmed) to listOf(another),
+        )
+        for ((before, after) in cases) {
+            val model = TimelineDisplayModel()
+            model.build(before)
+            assertEquals(after.map { it.key }, model.build(after).map { it.key })
+        }
+    }
+
+    @Test
+    fun `已知调用标识的空名称在多次快照中只计一次`() {
+        val pending = step(" call ", status = NativeExecutionStatus.RUNNING).copy(toolName = "", output = null)
+        val update = pending.copy(stepId = "call", status = NativeExecutionStatus.COMPLETED, output = "先到达的结果", revision = 2)
+        val live = entry("live", "request:turn", steps = listOf(pending)).copy(
+            timelineSteps = listOf(ExecutionTimelineStep.ToolCallStep(pending, bodyOffset = 0, orderIndex = 0)),
+        )
+        val duplicate = entry("duplicate", "request:turn", steps = listOf(update))
+        val model = TimelineDisplayModel()
+        val first = (model.build(listOf(live, duplicate)).single() as TimelineDisplayItem.Execution).run
+
+        assertEquals(1, first.toolCallCount)
+        val unnamed = first.steps.single() as ExecutionStep.ToolCall
+        assertFalse(unnamed.hasVisibleCard)
+        assertEquals("call", unnamed.nativeStepId)
+
+        val named = pending.copy(stepId = "call", toolName = "read_file", arguments = "a.kt", sourceMessageId = "source")
+        val history = entry("source", "turn", steps = listOf(update, named)).copy(
+            timelineSteps = listOf(ExecutionTimelineStep.ToolCallStep(named, bodyOffset = 0, orderIndex = 0)),
+        )
+        val settled = (model.build(listOf(history)).single() as TimelineDisplayItem.Execution).run
+        assertEquals(first.segmentKey, settled.segmentKey)
+        assertEquals(1, settled.toolCallCount)
+        val tool = settled.steps.single() as ExecutionStep.ToolCall
+        assertTrue(tool.hasVisibleCard)
+        assertEquals("read_file", tool.block.toolName)
+        assertEquals("a.kt", tool.block.command)
+        assertEquals("先到达的结果", tool.block.output)
+        assertEquals(NativeExecutionStatus.COMPLETED, tool.block.executionStatus)
+    }
+
+    @Test
+    fun `无任务标识时只在当前段内合并同一调用`() {
+        val pending = step("call", status = NativeExecutionStatus.RUNNING).copy(toolName = "", output = null)
+        val live = entry("live", null, steps = listOf(pending))
+        val result = entry("result", null, steps = listOf(pending.copy(output = "先收到结果", revision = 2)))
+        val named = entry("named", null, steps = listOf(pending.copy(toolName = "read_file", arguments = "a.kt", revision = 3)))
+        val model = TimelineDisplayModel()
+        val first = (model.build(listOf(live, result)).single() as TimelineDisplayItem.Execution).run
+        assertEquals(1, first.toolCallCount)
+        assertFalse((first.steps.single() as ExecutionStep.ToolCall).hasVisibleCard)
+
+        val updated = (model.build(listOf(live, result, named)).single() as TimelineDisplayItem.Execution).run
+        assertEquals(first.segmentKey, updated.segmentKey)
+        val tool = updated.steps.single() as ExecutionStep.ToolCall
+        assertEquals("read_file", tool.block.toolName)
+        assertEquals("先收到结果", tool.block.output)
+
+        val user = TimelineEntry("user", "user", "继续", true, 1L, false, null)
+        val separated = model.build(listOf(live, user, named))
+        val runs = separated.filterIsInstance<TimelineDisplayItem.Execution>().map { it.run }
+        assertEquals(listOf(live.key, user.key, named.key), separated.map { it.key })
+        assertEquals(listOf(false, true), runs.map { (it.steps.single() as ExecutionStep.ToolCall).hasVisibleCard })
+    }
+
+    @Test
+    fun `同一源消息补上终答正文后过程卡与答案各有独立展示键`() {
+        val live = entry("assistant", "turn", steps = listOf(step("call")))
+        val model = TimelineDisplayModel()
+        val liveProcess = model.build(listOf(live)).single()
+
+        val items = model.build(listOf(live.copy(text = "终答")))
+        assertEquals(2, items.size)
+        assertEquals(liveProcess.key, items[0].key)
+        assertEquals(2, items.map { it.key }.toSet().size)
+        val answer = (items[1] as TimelineDisplayItem.Single).entry
+        assertEquals(live.key, answer.key)
+        assertEquals("终答", answer.text)
+    }
+
     @Test
     fun unboundMetadataStaysOrdinaryAndNeverGuessesGeneration() {
         val items = TimelineDisplayModel().build(listOf(entry("unbound", null, "ordinary", listOf(step("call")))))
@@ -587,7 +705,6 @@ class StructuredExecutionDisplayTest {
         assertTrue(run.hasFinalAnswer)
         assertTrue(run.hasCompletedFinalAnswer)
         assertTrue(run.finalBlocks.isEmpty())
-        assertTrue(shouldCollapseTurnProcessCard(run), "回合结束且存在纯附件最终回答时应进入默认折叠")
         assertTrue(
             run.steps.filterIsInstance<ExecutionStep.Attachments>().isEmpty(),
             "最终附件不得进入 ExecutionStep.Attachments 被过程折叠卡隐藏",
@@ -624,14 +741,13 @@ class StructuredExecutionDisplayTest {
         assertTrue(run.hasFinalAnswer)
         assertTrue(run.hasCompletedFinalAnswer)
         assertTrue(run.finalBlocks.isEmpty())
-        assertTrue(shouldCollapseTurnProcessCard(run), "无中间正文时，思考+工具+纯附件终答也必须正常折叠过程卡")
         assertTrue(run.steps.filterIsInstance<ExecutionStep.Attachments>().isEmpty())
         assertEquals(listOf("tool-1"), run.steps.filterIsInstance<ExecutionStep.ToolCall>().map { it.nativeStepId })
         assertTrue(run.steps.any { it is ExecutionStep.Thought })
     }
 
     @Test
-    fun streamingAttachmentOnlyTrailingEntryDoesNotPrematurelyFoldTurn() {
+    fun `流式过程附件保持在执行步骤里`() {
         val attachment = TimelineAttachment(draftId = "att-live", filename = "draft.png", mediaType = "image/png")
         val items = TimelineDisplayModel().build(
             listOf(
@@ -650,7 +766,6 @@ class StructuredExecutionDisplayTest {
         val run = (items.single() as TimelineDisplayItem.Execution).run
         assertFalse(run.hasFinalAnswer)
         assertFalse(run.hasCompletedFinalAnswer)
-        assertFalse(shouldCollapseTurnProcessCard(run))
         assertEquals(listOf("live-att"), run.steps.filterIsInstance<ExecutionStep.Attachments>().map { it.entry.key })
     }
 
