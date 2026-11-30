@@ -71,20 +71,17 @@ class CodexLiveToolStreamTest {
         val events = projection.accept(frame("turn/completed", "turn" to obj("id" to TURN, "status" to "completed", "items" to listOf(
             command("first", "completed", "终帧输出"), command("missing", "inProgress"),
         ))))
-        val updated = events.execution().associateBy { it.stepId }
-        assertEquals(setOf("first", "missing"), updated.keys)
-        assertEquals(NativeExecutionStatus.COMPLETED, updated.getValue("first").status)
-        assertEquals("终帧输出", updated.getValue("first").output)
-        assertEquals(NativeExecutionStatus.UNKNOWN, updated.getValue("missing").status)
+        val updated = events.execution().single()
+        assertEquals("first", updated.stepId)
+        assertEquals(NativeExecutionStatus.COMPLETED, updated.status)
+        assertEquals("终帧输出", updated.output)
         assertEquals(GenerationState.COMPLETED, projection.generationState)
 
         val empty = projection()
         empty.accept(frame("item/started", "item" to command("missing", "inProgress")))
-        val missing = empty.accept(frame("turn/completed", "turn" to obj(
+        assertTrue(empty.accept(frame("turn/completed", "turn" to obj(
             "id" to TURN, "status" to "completed", "items" to emptyList<JsonValue>(),
-        ))).execution().single()
-        assertEquals(NativeExecutionStatus.UNKNOWN, missing.status)
-        assertEquals(null, missing.output)
+        ))).execution().isEmpty())
     }
 
     @Test fun `动态工具失败和文件变更完成读取原生结果字段`() {

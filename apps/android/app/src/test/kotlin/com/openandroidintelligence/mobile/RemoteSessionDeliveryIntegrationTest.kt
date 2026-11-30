@@ -313,6 +313,8 @@ class RemoteSessionDeliveryIntegrationTest {
         val historyTransfers = connection.rpc.calls.count { it.startsWith("codex.app.transfer.commit:") }
         fun toolSteps() = rows(controller).flatMap { it.executionSteps }.associateBy { it.stepId }
         connection.rpc.frame("turn/started", obj("turn" to obj("id" to turn)))
+        connection.rpc.frame("item/agentMessage/delta", obj("turnId" to turn, "itemId" to "tool-answer", "delta" to "正在检查"))
+        awaitReply(controller, "正在检查")
         for (id in listOf("completed-tool", "missing-tool")) {
             connection.rpc.frame("item/started", obj("turnId" to turn, "item" to obj(
                 "id" to id, "type" to "commandExecution", "command" to "printf sample", "status" to "inProgress",

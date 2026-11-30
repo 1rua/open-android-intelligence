@@ -430,7 +430,6 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         fun remove(id: String): T? = byCall[id]?.let { it.remove(key(it)) }
         fun removeValues(value: T) { byCall.values.forEach { it.values.removeAll { stored -> stored == value } } }
         fun replaceValues(transform: (T) -> T) { byCall.values.forEach { it.replaceAll { _, value -> transform(value) } } }
-        fun valuesForCurrentTurn(): Sequence<T> = byCall.values.asSequence().mapNotNull { it[key(it)] }
     }
 
     /** 查询工具调用当前绑定的宿主消息行 ID，供历史分页收集归属行。 */
@@ -1468,10 +1467,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 val settled = if (terminalId != null && terminalId in historicalTurnAliases.values) {
                     settleHistoricalRunningTools(terminalId, source)
                 } else emptyList()
-                val liveSettled = if (backend == "codex" && terminalId != null && !RemoteBodyVisibility.isHidden(params)) {
-                    inToolTurn(resolveGeneration(terminalId)) { settleCodexLiveTools(resolveGeneration(terminalId), source) }
-                } else emptyList()
-                val updates = toolUpdates + settled + liveSettled
+                val updates = toolUpdates + settled
                 if (terminalId == null || resolveGeneration(terminalId) != generationId) return updates + diagnostic
                 return updates + finalizeStreaming("turn-end:${++liveSequence}", source) + diagnostic
             }
@@ -1838,28 +1834,6 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 (type == "dynamicToolCall" && item.flag("success") != null)
             ) codexToolItem(item, completed = true, source = source, turnId = turnId) else emptyList()
         }
-    }
-
-    private fun settleCodexLiveTools(turnId: String, source: Source): List<VerifiedConversationEvent> {
-        // 无消息行的实时工具也要发送独立收尾通知，外部发起的回合没有本地消息回执。
-        val unsettled = knownTools.valuesForCurrentTurn().filter { step ->
-            step.status == NativeExecutionStatus.RUNNING && step.stepId !in hiddenToolCallIds &&
-                step.stepId !in toolOwnerMessageId && matchesTurnIdentity(toolGenerationByCallId[step.stepId], turnId)
-        }.toList()
-        if (unsettled.isEmpty()) return emptyList()
-        val steps = unsettled.map { step ->
-            step.copy(status = NativeExecutionStatus.UNKNOWN, revision = nextRevision())
-                .also { knownTools[step.stepId] = it }
-        }
-        return listOf(VerifiedConversationEvent.ExecutionStepsUpdated(
-            eventId = codexToolEventId(turnId, "turn", "settled", revision),
-            occurredAt = source.time,
-            conversationId = ConversationId(sessionId),
-            generationId = turnId,
-            executionRevision = revision,
-            steps = steps,
-            presentationOrigin = source.presentationOrigin,
-        ))
     }
 
     private fun isHiddenCodexToolItem(item: JsonValue): Boolean =
