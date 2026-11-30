@@ -2430,7 +2430,7 @@ class WorkbenchController(
             }
             if (!canReadConversations() || threadEpoch != openEpoch) return@launch
             val remoteStarted = System.nanoTime()
-            val result = Result.runCatching { repository.completeTimeline(threadId) }
+            val result = Result.runCatching { readCompleteHistory(threadId) }
             GatewayLog.protocolEvidence("timeline.remote_synced", mapOf("conversationId" to threadId,
                 "epoch" to openEpoch,"messageCount" to result.getOrNull()?.messages?.size,
                 "source" to "remote", "elapsedNs" to System.nanoTime()-remoteStarted, "success" to result.isSuccess))
@@ -5678,6 +5678,12 @@ class WorkbenchController(
         commitHandledEvent(event.eventId)
     }
 
+    private suspend fun readCompleteHistory(threadId: String): TimelinePage =
+        repository.completeTimeline(threadId).also { page ->
+            // 网络读取失败时，镜像可能退回部分记录。在线首屏继续要求完整历史。
+            check(page.hasCompleteHistory || !canReadConversations()) { "HISTORY_INCOMPLETE" }
+        }
+
     private fun publishHistoryFailure(threadId: String, epoch: Long, cause: Throwable) {
         val code = errorCodeOf(cause)
         update { state ->
@@ -5695,7 +5701,7 @@ class WorkbenchController(
         timelineJob = workScope.launch {
             if (!restoreLocalTimeline(threadId) || !canReadConversations() || threadEpoch != remoteEpoch) return@launch
             val remoteStarted = System.nanoTime()
-            val result = Result.runCatching { repository.completeTimeline(threadId) }
+            val result = Result.runCatching { readCompleteHistory(threadId) }
             GatewayLog.protocolEvidence("timeline.remote_synced", mapOf("conversationId" to threadId,
                 "epoch" to remoteEpoch,"messageCount" to result.getOrNull()?.messages?.size,
                 "source" to "remote", "elapsedNs" to System.nanoTime()-remoteStarted, "success" to result.isSuccess))

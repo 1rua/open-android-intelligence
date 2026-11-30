@@ -113,6 +113,22 @@ class WorkbenchNativeExecutionEventsTest {
         } finally { controller.close() }
     }
 
+    @Test fun `在线从远端读到部分缓存时保留重试入口直至历史收齐`() = runTest {
+        val partial = TimelinePage(listOf(historyAnswer("partial", 100)), null, hasCompleteHistory = false)
+        val complete = TimelinePage(listOf(historyAnswer("complete", 200)), null)
+        var reads = 0
+        val host = Host().apply { readPage = { _, _ -> if (++reads < 3) partial else complete } }
+        val controller = controller(host, MemoryPersistence(partial))
+        try {
+            runCurrent(); controller.openThread("a"); runCurrent()
+            assertEquals(Loadable.Failed("HISTORY_INCOMPLETE"), controller.state.value.timeline)
+            controller.retryTimeline(); runCurrent()
+            assertEquals(Loadable.Failed("HISTORY_INCOMPLETE"), controller.state.value.timeline)
+            controller.retryTimeline(); runCurrent()
+            assertEquals(listOf("partial", "complete"), rows(controller).map { it.key })
+        } finally { controller.close() }
+    }
+
     @Test fun `前台重试失败发布错误且再次重试能提交历史`() = runTest {
         val first = CompletableDeferred<TimelinePage>()
         var reads = 0
