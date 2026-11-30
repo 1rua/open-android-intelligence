@@ -53,10 +53,12 @@ class RemoteConversationRepository(
     private val pending = ConcurrentHashMap<String, LinkedHashMap<String, PendingTurn>>()
     private val batchMembers = ConcurrentHashMap<String, List<ClientMessageId>>()
     private val models = ConcurrentHashMap<String, RemoteModelSelection>()
+    private class CodexCatalogSnapshot(val request: Long, val catalog: RemoteModelCatalog)
     private class CodexModelRequests {
         var sequence = 0L
         var appliedSelection = 0L
         var latestCatalogRequest = 0L
+        var latestCompletedCatalog: CodexCatalogSnapshot? = null
     }
     private val codexModelRequests = ConcurrentHashMap<String, CodexModelRequests>()
     private val rows = ConcurrentHashMap<String, RemoteSessionRow>()
@@ -821,11 +823,23 @@ class RemoteConversationRepository(
         val catalog = carrier.models(nativeId)
         return synchronized(requests) {
             current()
+            if (request > (requests.latestCompletedCatalog?.request ?: 0L)) {
+                requests.latestCompletedCatalog = CodexCatalogSnapshot(request, catalog)
+            }
             val selected = models[sessionId] ?: return@synchronized catalog
-            if (catalog.models.any { it.key == selected.key }) return@synchronized catalog.copy(selected = selected)
-            // 仅最新发起的刷新可以清除请求开始时已存在的选择。
-            if (request == requests.latestCatalogRequest && requests.appliedSelection == selectionAtStart) models.remove(sessionId)
-            catalog
+            // 仅最新发起的刷新可以调整请求开始时已存在的选择。
+            val canUpdateSelection = request == requests.latestCatalogRequest && requests.appliedSelection == selectionAtStart
+            if (catalog.models.none { it.key == selected.key }) {
+                if (canUpdateSelection) models.remove(sessionId)
+                return@synchronized catalog
+            }
+            val effort = selected.effortId
+            if (canUpdateSelection && effort != null && catalog.efforts[selected.key].orEmpty().none { it.id == effort }) {
+                val updated = selected.copy(effortId = null)
+                models[sessionId] = updated
+                return@synchronized catalog.copy(selected = updated)
+            }
+            catalog.copy(selected = selected)
         }
     }
 
@@ -845,6 +859,11 @@ class RemoteConversationRepository(
         return synchronized(requests) {
             current()
             if (request > requests.appliedSelection) {
+                // 点选的线程校验可能比更新的目录回执更晚返回。
+                val completed = requests.latestCompletedCatalog
+                if (completed != null && completed.request > request) {
+                    completed.catalog.requireCodexModelSelection(validated)
+                }
                 models[sessionId] = validated
                 requests.appliedSelection = request
             }

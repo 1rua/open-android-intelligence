@@ -82,6 +82,24 @@ class CodexModelSelectionTest {
         }
     }
 
+    @Test fun `刷新确认强度下架后保留模型并在下一回合省略强度`() = runTest {
+        val channel = Channel()
+        val repo = repository(channel)
+        try {
+            repo.selectModel(LOCAL_THREAD, RemoteModelSelection(key(MODEL_B), "high"))
+            channel.effortsForB = listOf("medium")
+
+            val catalog = repo.modelCatalog(LOCAL_THREAD)
+            assertEquals(listOf("medium"), catalog.efforts[key(MODEL_B)]?.map { it.id })
+            assertEquals(RemoteModelSelection(key(MODEL_B)), catalog.selected)
+            val params = send(repo, channel)
+            assertEquals(MODEL_B, params.text("model"))
+            assertNull(params.at("effort"))
+        } finally {
+            repo.close()
+        }
+    }
+
     @Test fun `同一连接的其他会话和新连接不继承选择`() = runTest {
         val channel = Channel()
         val repo = repository(channel)
@@ -189,6 +207,97 @@ class CodexModelSelectionTest {
         }
     }
 
+    @Test fun `旧强度目录不能撤下后来点选且已确认的强度`() = runTest {
+        val channel = Channel()
+        val repo = repository(channel)
+        val release = CompletableDeferred<Unit>()
+        try {
+            repo.selectModel(LOCAL_THREAD, RemoteModelSelection(key(MODEL_B), "medium"))
+            channel.effortsForB = listOf("medium")
+            channel.beforeRead = { release.await() }
+            val refresh = async { repo.modelCatalog(LOCAL_THREAD) }
+            runCurrent()
+
+            channel.effortsForB = listOf("medium", "high")
+            channel.beforeRead = {}
+            val replacement = RemoteModelSelection(key(MODEL_B), "high")
+            assertEquals(replacement, repo.selectModel(LOCAL_THREAD, replacement))
+            release.complete(Unit)
+            assertEquals(replacement, refresh.await().selected)
+
+            val params = send(repo, channel)
+            assertEquals(MODEL_B, params.text("model"))
+            assertEquals("high", params.text("effort"))
+        } finally {
+            release.complete(Unit)
+            repo.close()
+        }
+    }
+
+    @Test fun `旧强度目录先返回时由较新刷新决定是否保留强度`() = runTest {
+        val channel = Channel()
+        val repo = repository(channel)
+        val releaseOlder = CompletableDeferred<Unit>()
+        val releaseNewer = CompletableDeferred<Unit>()
+        try {
+            val selection = RemoteModelSelection(key(MODEL_B), "high")
+            repo.selectModel(LOCAL_THREAD, selection)
+            channel.effortsForB = listOf("medium")
+            channel.beforeRead = { releaseOlder.await() }
+            val olderRefresh = async { repo.modelCatalog(LOCAL_THREAD) }
+            runCurrent()
+
+            channel.effortsForB = listOf("medium", "high")
+            channel.beforeRead = { releaseNewer.await() }
+            val newerRefresh = async { repo.modelCatalog(LOCAL_THREAD) }
+            runCurrent()
+            releaseOlder.complete(Unit)
+            assertEquals(selection, olderRefresh.await().selected)
+            releaseNewer.complete(Unit)
+            assertEquals(selection, newerRefresh.await().selected)
+
+            val params = send(repo, channel)
+            assertEquals(MODEL_B, params.text("model"))
+            assertEquals("high", params.text("effort"))
+        } finally {
+            releaseOlder.complete(Unit)
+            releaseNewer.complete(Unit)
+            repo.close()
+        }
+    }
+
+    @Test fun `较新目录确认模型下架后旧点选不能写入待发送选择`() = runTest {
+        val channel = Channel()
+        val repo = repository(channel)
+        val release = CompletableDeferred<Unit>()
+        try {
+            val initial = RemoteModelSelection(key(MODEL_A), "medium")
+            repo.selectModel(LOCAL_THREAD, initial)
+            channel.beforeRead = { release.await() }
+            val pendingSelection = async {
+                runCatching { repo.selectModel(LOCAL_THREAD, RemoteModelSelection(key(MODEL_B), "high")) }
+                    .exceptionOrNull() as? RemoteSessionException
+            }
+            runCurrent()
+
+            channel.offersB = false
+            channel.beforeRead = {}
+            val catalog = repo.modelCatalog(LOCAL_THREAD)
+            assertEquals(listOf(key(MODEL_A)), catalog.models.map { it.key })
+            assertEquals(initial, catalog.selected)
+            release.complete(Unit)
+            val rejected = pendingSelection.await()
+
+            val params = send(repo, channel)
+            assertEquals(MODEL_A, params.text("model"))
+            assertEquals("medium", params.text("effort"))
+            assertEquals("REMOTE_MODEL_UNAVAILABLE", rejected?.code)
+        } finally {
+            release.complete(Unit)
+            repo.close()
+        }
+    }
+
     @Test fun `旧点选等待线程校验时不会覆盖后来确认的选择`() = runTest {
         val channel = Channel()
         val repo = repository(channel)
@@ -236,6 +345,7 @@ class CodexModelSelectionTest {
         override val events = MutableSharedFlow<RemoteRpcEvent>()
         private val calls = mutableListOf<Pair<String, JsonValue>>()
         var offersB = true
+        var effortsForB = listOf("medium", "high")
         var beforeRead: suspend () -> Unit = {}
 
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
@@ -247,7 +357,7 @@ class CodexModelSelectionTest {
             val result = when (nativeMethod) {
                 "model/list" -> obj("data" to buildList {
                     add(model(MODEL_A))
-                    if (offersB) add(model("目录选项-b", MODEL_B))
+                    if (offersB) add(model("目录选项-b", MODEL_B, effortsForB))
                 })
                 "thread/read" -> {
                     beforeRead()
@@ -264,11 +374,11 @@ class CodexModelSelectionTest {
         fun paramsFor(method: String): List<JsonValue> = calls.filter { it.first == method }.map { it.second }
         override suspend fun close() = Unit
 
-        private fun model(id: String, nativeModel: String? = null) = obj(*buildList {
+        private fun model(id: String, nativeModel: String? = null, efforts: List<String> = listOf("medium", "high")) = obj(*buildList {
             add("id" to id)
             if (nativeModel != null) add("model" to nativeModel)
             add("displayName" to "展示名称")
-            add("supportedReasoningEfforts" to listOf(obj("reasoningEffort" to "medium"), obj("reasoningEffort" to "high")))
+            add("supportedReasoningEfforts" to efforts.map { obj("reasoningEffort" to it) })
         }.toTypedArray())
     }
 

@@ -118,9 +118,7 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
     }
 
     override suspend fun selectModel(sessionId: String, selection: RemoteModelSelection): RemoteModelSelection {
-        val directory = models(sessionId)
-        if (directory.models.none { it.key == selection.key } || selection.effortId?.let { effort ->
-                directory.efforts[selection.key].orEmpty().none { it.id == effort } } == true) throw RemoteSessionException("REMOTE_MODEL_UNAVAILABLE")
+        models(sessionId).requireCodexModelSelection(selection)
         // 点选只校验目录和线程。下一次 turn/start 才应用 model 与 effort。
         return selection
     }
@@ -128,6 +126,15 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
     override suspend fun rename(sessionId: String, title: String) { call("thread/name/set", obj("threadId" to sessionId, "name" to title)) }
     override suspend fun archive(sessionId: String, archived: Boolean) {
         call(if (archived) "thread/archive" else "thread/unarchive", obj("threadId" to sessionId))
+    }
+}
+
+internal fun RemoteModelCatalog.requireCodexModelSelection(selection: RemoteModelSelection) {
+    val effort = selection.effortId
+    if (models.none { it.key == selection.key } ||
+        (effort != null && efforts[selection.key].orEmpty().none { it.id == effort })
+    ) {
+        throw RemoteSessionException("REMOTE_MODEL_UNAVAILABLE")
     }
 }
 

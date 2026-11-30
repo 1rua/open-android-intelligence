@@ -71,15 +71,20 @@ class CodexLiveToolStreamTest {
         val events = projection.accept(frame("turn/completed", "turn" to obj("id" to TURN, "status" to "completed", "items" to listOf(
             command("first", "completed", "终帧输出"), command("missing", "inProgress"),
         ))))
-        val updated = events.execution().single()
-        assertEquals("first", updated.stepId)
-        assertEquals(NativeExecutionStatus.COMPLETED, updated.status)
-        assertEquals("终帧输出", updated.output)
+        val updated = events.execution().associateBy { it.stepId }
+        assertEquals(setOf("first", "missing"), updated.keys)
+        assertEquals(NativeExecutionStatus.COMPLETED, updated.getValue("first").status)
+        assertEquals("终帧输出", updated.getValue("first").output)
+        assertEquals(NativeExecutionStatus.UNKNOWN, updated.getValue("missing").status)
         assertEquals(GenerationState.COMPLETED, projection.generationState)
 
         val empty = projection()
         empty.accept(frame("item/started", "item" to command("missing", "inProgress")))
-        assertTrue(empty.accept(frame("turn/completed", "turn" to obj("id" to TURN, "status" to "completed", "items" to emptyList<JsonValue>()))).execution().isEmpty())
+        val missing = empty.accept(frame("turn/completed", "turn" to obj(
+            "id" to TURN, "status" to "completed", "items" to emptyList<JsonValue>(),
+        ))).execution().single()
+        assertEquals(NativeExecutionStatus.UNKNOWN, missing.status)
+        assertEquals(null, missing.output)
     }
 
     @Test fun `动态工具失败和文件变更完成读取原生结果字段`() {
@@ -112,17 +117,82 @@ class CodexLiveToolStreamTest {
         assertEquals("完整输出", done.output)
     }
 
-    @Test fun `先到的独立结果等到同轮调用后完成原步骤`() {
+    @Test fun `先到的独立结果不受调用开始前的迟到增量污染`() {
+        for (deltaId in listOf("callId" to "call", "itemId" to "tool-item")) {
+            val projection = projection()
+            assertTrue(projection.accept(frame("item/completed", "item" to obj(
+                "type" to "functionCallOutput", "id" to "result-item", "call_id" to "call", "output" to "结果先到",
+            ))).execution().isEmpty())
+            assertTrue(projection.accept(frame("item/commandExecution/outputDelta", deltaId, "delta" to "迟到片段")).execution().isEmpty())
+            val step = projection.accept(frame("item/started", "item" to obj(
+                "type" to "functionCall", "id" to "tool-item", "callId" to "call", "name" to "exec_command",
+            ))).execution().single()
+            assertEquals("call", step.stepId)
+            assertEquals(NativeExecutionStatus.COMPLETED, step.status)
+            assertEquals("结果先到", step.output)
+        }
+    }
+
+    @Test fun `终帧中成对的独立调用与嵌套结果可以恢复原工具步骤`() {
         val projection = projection()
-        assertTrue(projection.accept(frame("item/completed", "item" to obj(
-            "type" to "functionCallOutput", "id" to "result-item", "call_id" to "call", "output" to "结果先到",
-        ))).execution().isEmpty())
-        val step = projection.accept(frame("item/started", "item" to obj(
-            "type" to "functionCall", "id" to "tool-item", "callId" to "call", "name" to "read_file",
+        val events = projection.accept(frame("turn/completed", "turn" to obj("id" to TURN, "status" to "completed", "items" to listOf(
+            obj("id" to "result-item", "type" to "functionCallOutput", "message" to obj("content" to listOf(obj(
+                "type" to "tool-result", "toolCallId" to "call", "content" to listOf(obj("type" to "text", "text" to "终帧结果")),
+            )))),
+            obj("id" to "tool-item", "type" to "functionCall", "callId" to "call", "name" to "read_file"),
+            obj("id" to "unpaired", "type" to "functionCall", "callId" to "unpaired", "name" to "read_file"),
+        ))))
+        val recovered = events.execution().single()
+        assertEquals("call", recovered.stepId)
+        assertEquals(NativeExecutionStatus.COMPLETED, recovered.status)
+        assertEquals("终帧结果", recovered.output)
+    }
+
+    @Test fun `独立完成项保留原生消息中的调用引用`() {
+        val projection = projection()
+        projection.accept(frame("item/started", "item" to obj(
+            "id" to "tool-item", "type" to "functionCall", "callId" to "call", "name" to "read_file",
+        )))
+        val completed = projection.accept(frame("item/completed", "item" to obj(
+            "id" to "result-item", "type" to "functionCallOutput", "message" to obj("callId" to "call", "output" to "工具输出"),
         ))).execution().single()
-        assertEquals("call", step.stepId)
-        assertEquals(NativeExecutionStatus.COMPLETED, step.status)
-        assertEquals("结果先到", step.output)
+        assertEquals("call", completed.stepId)
+        assertEquals(NativeExecutionStatus.COMPLETED, completed.status)
+        assertEquals("工具输出", completed.output)
+    }
+
+    @Test fun `文件补丁预览可实时替换且最终采用完成项的文件列表`() {
+        val projection = projection()
+        projection.accept(frame("item/started", "item" to obj("id" to "patch", "type" to "fileChange", "status" to "inProgress")))
+        val first = listOf(obj("path" to "first.kt", "kind" to obj("type" to "update")))
+        val preview = projection.accept(frame("item/fileChange/patchUpdated", "itemId" to "patch", "changes" to first)).execution().single()
+        assertEquals(NativeExecutionStatus.RUNNING, preview.status)
+        assertEquals("update first.kt", preview.output)
+        val second = listOf(obj("path" to "second.kt", "kind" to obj("type" to "add")))
+        val replaced = projection.accept(frame("item/fileChange/patchUpdated", "itemId" to "patch", "changes" to second)).execution().single()
+        assertEquals("add second.kt", replaced.output)
+        val completed = projection.accept(frame("item/completed", "item" to obj(
+            "id" to "patch", "type" to "fileChange", "status" to "completed", "changes" to first + second,
+        ))).execution().single()
+        assertEquals("patch", completed.stepId)
+        assertEquals(NativeExecutionStatus.COMPLETED, completed.status)
+        assertEquals("update first.kt\nadd second.kt", completed.output)
+    }
+
+    @Test fun `文件工具的真实输出先到时完成摘要不覆盖输出`() {
+        for (started in listOf(false, true)) {
+            val projection = projection()
+            if (started) projection.accept(frame("item/started", "item" to obj("id" to "patch", "type" to "fileChange", "status" to "inProgress")))
+            projection.accept(frame("item/fileChange/outputDelta", "itemId" to "patch", "delta" to "实际输出"))
+            val changes = listOf(obj("path" to "sample.kt", "kind" to obj("type" to "update")))
+            projection.accept(frame("item/fileChange/patchUpdated", "itemId" to "patch", "changes" to changes))
+            val completed = projection.accept(frame("item/completed", "item" to obj(
+                "id" to "patch", "type" to "fileChange", "status" to "completed", "changes" to changes,
+            ))).execution().single()
+            assertEquals(NativeExecutionStatus.COMPLETED, completed.status)
+            assertEquals("实际输出", completed.output)
+            assertTrue(completed.arguments.contains("sample.kt"))
+        }
     }
 
     private fun projection() = RemoteTimelineProjection(RemoteLocalIds.encode(THREAD), backend = "codex").also {
