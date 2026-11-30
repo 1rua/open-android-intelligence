@@ -80,6 +80,7 @@ data class TimelineMessage(
     val hasUnverifiedBody: Boolean = false,
     /** 继承正文时记录它实际通过校验的修订。 */
     val verifiedBodyRevision: Long? = null,
+    val failure: ConversationFailure? = null,
 ) {
     val bodyVisibilityRevision: Long get() = when {
         bodyOrigin == MessageBodyOrigin.UNVERIFIED -> 0L
@@ -191,6 +192,7 @@ data class PendingDelivery(
     val state: PendingDeliveryState,
     val errorCode: String? = null,
     val generationId: String? = null,
+    val failure: ConversationFailure? = null,
 )
 
 /**
@@ -413,6 +415,7 @@ sealed interface VerifiedConversationEvent {
         val revision: Long,
         val errorCode: AgentMessageErrorCode?,
         val generationId: String? = null,
+        val failure: ConversationFailure? = null,
     ) : VerifiedConversationEvent
 
     data class GenerationCancelled(
@@ -783,7 +786,12 @@ interface ConversationMirrorStore {
  * UI must say so rather than invent an id or pretend the stop succeeded.
  */
 /** 同一次来源更新中的轮次身份和状态，界面不得从两个独立流拼接终态。 */
-data class GenerationSnapshot(val generationId: String?, val state: GenerationState, val conversationId: String? = null)
+data class GenerationSnapshot(
+    val generationId: String?,
+    val state: GenerationState,
+    val conversationId: String? = null,
+    val failure: ConversationFailure? = null,
+)
 
 interface GenerationTracker {
     val generationId: kotlinx.coroutines.flow.StateFlow<String?>

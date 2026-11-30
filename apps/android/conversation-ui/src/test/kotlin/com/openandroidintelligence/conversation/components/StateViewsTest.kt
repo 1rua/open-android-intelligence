@@ -186,7 +186,7 @@ class StateViewsTest {
         assertEquals("正在接收回复", generationLabel(GenerationState.RUNNING))
         assertEquals("正在请求停止，等待 Gateway 确认", generationLabel(GenerationState.CANCEL_REQUESTED))
         assertEquals("本次生成已停止", generationLabel(GenerationState.CANCELLED))
-        assertEquals("本次生成失败，请检查连接后重试", generationLabel(GenerationState.FAILED))
+        assertNull(generationLabel(GenerationState.FAILED))
         assertEquals("当前 Gateway 不支持停止生成", generationLabel(GenerationState.UNSUPPORTED))
         assertNull(generationLabel(GenerationState.OUTCOME_UNKNOWN))
     }

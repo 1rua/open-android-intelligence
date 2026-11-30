@@ -420,6 +420,50 @@ class WorkbenchLayoutRegressionTest {
         assertEquals("已创建新对话", noticeText("已创建新对话"))
     }
 
+    @Test fun remote401ShowsOneCopyableErrorAndRetiresThinking() {
+        val eventFlow = MutableSharedFlow<VerifiedConversationEvent>(extraBufferCapacity = 16)
+        var clientId: ClientMessageId? = null
+        val thread = ConversationId("conv_failure")
+        val gateway = object : ConversationRepository by EmptyGateway() {
+            override suspend fun createConversation(scope: ConversationScope, clientConversationId: String) =
+                Conversation(thread, "", 0)
+            override suspend fun submitMessage(message: OutgoingMessage): MessageAcceptance {
+                clientId = message.clientMessageId
+                return MessageAcceptance("user", message.clientMessageId.value, "gen_failure")
+            }
+            override suspend fun submitMessage(conversationId: String, message: OutgoingMessage) = submitMessage(message)
+            override fun observeEvents(scope: ConversationScope) = eventFlow
+        }
+        val controller = WorkbenchController(scope, gateway, object : AgentCommandCatalogRepository {
+            override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(CatalogVersion("v1"), emptyList())
+        }, { ConversationScope("p", "g", "a", "i") })
+        compose.setContent { MaterialTheme { WorkbenchScreen(controller, "gateway", {}, {}, {}, {}, {}, onLogout = {}) } }
+        compose.runOnIdle { controller.editDraft("请求"); controller.sendDraft() }
+        compose.onNodeWithText("正在思考").assertIsDisplayed()
+
+        val failure = ConversationFailure(ConversationFailureOrigin.REMOTE, "401", "Provider HTTP 401", details = "第一行\n第二行 timeout")
+        compose.runOnIdle {
+            assertTrue(eventFlow.tryEmit(VerifiedConversationEvent.MessageStatus("failed", 1, thread, "user", requireNotNull(clientId),
+                AgentMessageStatus.FAILED, 2, AgentMessageErrorCode.AGENT_REQUEST_FAILED, "gen_failure", failure)))
+        }
+        compose.onNodeWithText("正在思考").assertDoesNotExist()
+        compose.onAllNodesWithText("Provider HTTP 401").assertCountEquals(1)
+        compose.onNodeWithText("AGENT_MESSAGE_FAILED", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("检查连接", substring = true).assertDoesNotExist()
+        val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
+        val copy = context.getString(com.openandroidintelligence.ui.resources.R.string.conv_failure_copy)
+        val details = context.getString(com.openandroidintelligence.ui.resources.R.string.conv_failure_details)
+        val full = "Provider HTTP 401\n\n第一行\n第二行 timeout\n\n401"
+        compose.onNodeWithText(copy).performClick()
+        compose.runOnIdle {
+            val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+            assertEquals(full, clipboard.primaryClip?.getItemAt(0)?.text?.toString())
+        }
+        compose.onNodeWithText(details).performClick()
+        compose.onNodeWithTag("conversation-failure-full-text").assertTextEquals(full)
+        controller.close()
+    }
+
     @Test
     fun thinkingIndicatorRendersWhenThinkingAndDisappearsWhenStreamingDeltaArrives() {
         val eventFlow = MutableSharedFlow<VerifiedConversationEvent>(extraBufferCapacity = 16)

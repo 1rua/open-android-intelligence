@@ -59,6 +59,7 @@ LocalConversationFirstFrameTest
 LoginGatewayPrefillTest
 MaterialTokenGuardTest
 MirrorSnapshotOrderingTest
+ConversationFailureMirrorTest
 MirrorStreamingPersistenceTest
 NativeConversationNotificationsTest
 NativeNotificationNavigationTest

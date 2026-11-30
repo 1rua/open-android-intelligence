@@ -11,6 +11,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -34,6 +36,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -47,6 +50,8 @@ import androidx.compose.ui.unit.sp
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.AttachmentDownloadState
 import com.openandroidintelligence.conversation.model.AttachmentLocalState
+import com.openandroidintelligence.conversation.model.ConversationFailure
+import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.model.TimelineAttachment
@@ -62,6 +67,7 @@ import com.openandroidintelligence.conversation.voice.formatVoiceDuration
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import com.openandroidintelligence.ui.resources.R as UiR
 import kotlinx.coroutines.delay
 import java.time.Instant
 import java.time.ZoneId
@@ -141,6 +147,10 @@ fun TimelineRow(
     onRequestOriginalAttachment: ((String) -> Unit)? = null,
     onOpenAttachmentPreview: ((String) -> Unit)? = null,
 ) {
+    if (entry.failureDiagnostic) {
+        ConversationFailureRow(entry.key, entry.failure, modifier, entry.messageStatusErrorCode)
+        return
+    }
     val approval = entry.approval
     if (approval != null) {
         // A request the Gateway made, not something anyone said: it owns
@@ -262,22 +272,92 @@ private fun MessageBubble(isUser: Boolean, messageKey: String, content: @Composa
     }
 }
 
-fun messageStatusLabel(status: AgentMessageStatus, errorCode: AgentMessageErrorCode?): String = when (status) {
-    AgentMessageStatus.QUEUED -> "等待 Agent 接收"
-    AgentMessageStatus.DELIVERED -> "Agent 已接收"
-    AgentMessageStatus.COMPLETED -> "Agent 处理完成"
-    AgentMessageStatus.FAILED -> "Agent 处理失败：" + when (errorCode) {
-        AgentMessageErrorCode.AGENT_UNAVAILABLE -> "Agent 暂不可用"
-        AgentMessageErrorCode.INVALID_MESSAGE -> "消息内容或附件参数无效"
-        AgentMessageErrorCode.UNSUPPORTED_CAPABILITY -> "当前 Agent 不支持此消息或附件功能"
-        AgentMessageErrorCode.PROTOCOL_ERROR -> "会话协议响应无效，请更新 Core 与适配器"
-        AgentMessageErrorCode.AGENT_REQUEST_FAILED -> "请求未能完成，请检查会话连接或服务日志"
-        AgentMessageErrorCode.ATTACHMENT_READ_FAILED -> "Agent 读取附件失败"
-        AgentMessageErrorCode.AGENT_MEDIA_REJECTED -> "Agent 无法处理此媒体"
-        AgentMessageErrorCode.MODEL_REQUEST_REJECTED -> "模型请求格式不接受"
-        AgentMessageErrorCode.APPROVAL_UNSUPPORTED ->
-            "审批卡不可用，命令尚未执行；请回复 /approve 或 /deny"
-        null -> "请重试或重新选择附件"
+internal fun messageStatusResource(status: AgentMessageStatus, errorCode: AgentMessageErrorCode?): Int = when (status) {
+    AgentMessageStatus.QUEUED -> UiR.string.conv_timeline_status_queued
+    AgentMessageStatus.DELIVERED -> UiR.string.conv_timeline_status_delivered
+    AgentMessageStatus.COMPLETED -> UiR.string.conv_timeline_status_completed
+    AgentMessageStatus.FAILED -> when (errorCode) {
+        AgentMessageErrorCode.AGENT_UNAVAILABLE -> UiR.string.conv_timeline_err_agent_unavailable
+        AgentMessageErrorCode.INVALID_MESSAGE -> UiR.string.conv_timeline_err_invalid_message
+        AgentMessageErrorCode.UNSUPPORTED_CAPABILITY -> UiR.string.conv_timeline_err_unsupported_capability
+        AgentMessageErrorCode.PROTOCOL_ERROR -> UiR.string.conv_timeline_err_protocol_error
+        AgentMessageErrorCode.ATTACHMENT_READ_FAILED -> UiR.string.conv_timeline_err_attachment_read_failed
+        AgentMessageErrorCode.AGENT_MEDIA_REJECTED -> UiR.string.conv_timeline_err_agent_media_rejected
+        AgentMessageErrorCode.MODEL_REQUEST_REJECTED -> UiR.string.conv_timeline_err_model_request_rejected
+        AgentMessageErrorCode.APPROVAL_UNSUPPORTED -> UiR.string.conv_timeline_err_approval_fallback
+        AgentMessageErrorCode.AGENT_REQUEST_FAILED, null -> UiR.string.conv_failure_no_detail
+    }
+}
+
+@Composable
+private fun messageStatusLabel(status: AgentMessageStatus, errorCode: AgentMessageErrorCode?): String {
+    val resource = messageStatusResource(status, errorCode)
+    val text = stringResource(resource)
+    return if (status == AgentMessageStatus.FAILED && resource != UiR.string.conv_failure_no_detail) {
+        stringResource(UiR.string.conv_timeline_status_failed_prefix, text)
+    } else text
+}
+
+@Composable
+internal fun ConversationFailureRow(
+    key: String,
+    failure: ConversationFailure?,
+    modifier: Modifier = Modifier,
+    legacyCode: AgentMessageErrorCode? = null,
+    subscription: Boolean = false,
+) {
+    val fields = remember(failure) {
+        listOfNotNull(failure?.message, failure?.reason, failure?.details, failure?.rawText)
+            .filter { it.isNotBlank() }.distinct()
+    }
+    val code = failure?.code?.takeIf { it.isNotBlank() && it !in fields }
+    val fullText = remember(fields, code) { (fields + listOfNotNull(code)).joinToString("\n\n") }
+    val fallback = when {
+        failure?.origin == ConversationFailureOrigin.LOCAL_TRANSPORT -> stringResource(UiR.string.conv_failure_local_transport)
+        subscription -> stringResource(UiR.string.conv_failure_subscription)
+        legacyCode != null && legacyCode != AgentMessageErrorCode.AGENT_REQUEST_FAILED ->
+            messageStatusLabel(AgentMessageStatus.FAILED, legacyCode)
+        else -> stringResource(UiR.string.conv_failure_no_detail)
+    }
+    val preview = fields.firstOrNull() ?: fallback
+    val clipboard = LocalClipboardManager.current
+    var detailsOpen by rememberSaveable(key) { mutableStateOf(false) }
+    val copyLabel = stringResource(UiR.string.conv_failure_copy)
+    val copyText = fullText.ifBlank { fallback }
+    MessageRowLayout(isUser = false, modifier = modifier.testTag("conversation-failure:$key")) {
+        Text(
+            text = preview,
+            color = MaterialTheme.colorScheme.error,
+            style = MaterialTheme.typography.bodySmall,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (failure?.origin == ConversationFailureOrigin.LOCAL_TRANSPORT && fields.isNotEmpty()) {
+            Text(fallback, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
+        }
+        if (fullText.isNotBlank()) {
+            Row {
+                TextButton(onClick = { detailsOpen = true }) { Text(stringResource(UiR.string.conv_failure_details)) }
+                TextButton(onClick = { clipboard.setText(AnnotatedString(copyText)) }) { Text(copyLabel) }
+            }
+        }
+    }
+    if (detailsOpen) {
+        AlertDialog(
+            onDismissRequest = { detailsOpen = false },
+            title = { Text(stringResource(UiR.string.conv_failure_details)) },
+            text = {
+                SelectionContainer(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+                    Text(copyText, modifier = Modifier.testTag("conversation-failure-full-text"))
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { clipboard.setText(AnnotatedString(copyText)) }) { Text(copyLabel) }
+            },
+            dismissButton = {
+                TextButton(onClick = { detailsOpen = false }) { Text(stringResource(UiR.string.conv_failure_close)) }
+            },
+        )
     }
 }
 
@@ -1008,6 +1088,7 @@ private fun MessageMetadata(
 ) {
     val stateColors = LocalAppStateColors.current
     val meta: Pair<String, Color>? = when {
+        entry.failure != null -> null // 已在独立错误行展示。
         entry.submissionFailureCode != null ->
             "发送失败 · ${entry.submissionFailureCode}" to MaterialTheme.colorScheme.error
         entry.messageStatus != null ->

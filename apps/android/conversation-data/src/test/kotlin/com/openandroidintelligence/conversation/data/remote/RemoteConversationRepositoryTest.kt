@@ -85,6 +85,102 @@ class RemoteConversationRepositoryTest {
         assertFalse(observed.any { it is VerifiedConversationEvent.MessageStatus && it.status == AgentMessageStatus.FAILED })
         repo.close()
     }
+    @Test fun `明确拒绝保留原始详情并立即收尾轮次`() = runTest {
+        val workspace = RemoteWorkspace(AgentEndpoint(key("first", "harness"), "一"), "/first")
+        val carrier = Carrier(workspace).apply {
+            promptResult = { obj("accepted" to false, "error" to obj("code" to 429,
+                "message" to "Provider HTTP 429", "detail" to "模型配额已用尽\n请稍后重试")) }
+        }
+        val observed = mutableListOf<VerifiedConversationEvent>()
+        val repo = RemoteConversationRepository(carrier, workspace, backgroundScope, { local }, onEvent = { _, event -> observed += event })
+        repo.submitMessage(local, OutgoingMessage(ClientMessageId("reject"), "一"))
+        runCurrent()
+
+        assertEquals(GenerationState.FAILED, repo.generationState.value)
+        val detail = observed.filterIsInstance<VerifiedConversationEvent.MessageStatus>().single().failure!!
+        assertEquals(ConversationFailureOrigin.REMOTE, detail.origin)
+        assertEquals("429", detail.code)
+        assertEquals("Provider HTTP 429", detail.message)
+        assertEquals("模型配额已用尽\n请稍后重试", detail.details)
+        assertEquals(detail, repo.generationSnapshot.value.failure)
+        val row = observed.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message
+        assertEquals(detail, row.failure)
+        assertEquals("request:reject", row.generationId)
+        repo.close()
+    }
+
+    @Test fun `Host 超时与客户端等待超时来源不同但送达均未知`() = runTest {
+        val context = listOf(
+            RemoteRpcException("RPC_TIMEOUT", RemoteDeliveryOutcome.UNKNOWN, RemoteRpcFailureOrigin.LOCAL_TRANSPORT) to ConversationFailureOrigin.LOCAL_TRANSPORT,
+            RemoteRpcException("CODEX_REQUEST_TIMEOUT", RemoteDeliveryOutcome.REJECTED, RemoteRpcFailureOrigin.REMOTE,
+                RemoteRpcDiagnostic("CODEX_REQUEST_TIMEOUT", obj("message" to "Host 等待 Agent 超时"))) to ConversationFailureOrigin.REMOTE,
+        )
+        for ((error, origin) in context) {
+            val workspace = RemoteWorkspace(AgentEndpoint(key("first", "codex"), "一"), "/first")
+            val carrier = Carrier(workspace).apply { promptResult = { throw error } }
+            val observed = mutableListOf<VerifiedConversationEvent>()
+            val repo = RemoteConversationRepository(carrier, workspace, backgroundScope, { local }, onEvent = { _, event -> observed += event })
+            repo.submitMessage(local, OutgoingMessage(ClientMessageId("timeout"), "一"))
+            runCurrent()
+            assertEquals(GenerationState.OUTCOME_UNKNOWN, repo.generationState.value)
+            val pending = observed.filterIsInstance<VerifiedConversationEvent.PendingDeliveryUpdated>().single().delivery
+            assertEquals(PendingDeliveryState.OUTCOME_UNKNOWN, pending.state)
+            assertEquals(origin, pending.failure?.origin)
+            assertTrue(observed.none { it is VerifiedConversationEvent.MessageStatus && it.status == AgentMessageStatus.FAILED })
+            repo.close()
+        }
+    }
+
+    @Test fun `ACP 错误终态先于受理仍保留上游诊断与本机请求身份`() = runTest {
+        val workspace = RemoteWorkspace(AgentEndpoint(key("first"), "一"), "/first")
+        val response = CompletableDeferred<JsonValue>()
+        val carrier = Carrier(workspace).apply { promptResult = { response.await() } }
+        val observed = mutableListOf<VerifiedConversationEvent>()
+        val repo = RemoteConversationRepository(carrier, workspace, backgroundScope, { local }, onEvent = { _, event -> observed += event })
+        repo.submitMessage(local, OutgoingMessage(ClientMessageId("early"), "一"))
+        runCurrent()
+        carrier.frames.emit(obj("method" to "session/update", "params" to obj("sessionId" to RemoteLocalIds.decode(local),
+            "update" to obj("sessionUpdate" to "prompt_failed", "code" to "CLAUDE_UPSTREAM_ERROR",
+                "error" to obj("code" to -32603, "message" to "Provider HTTP 401", "data" to obj("provider" to "合成模型"))))))
+        runCurrent()
+        response.complete(obj("accepted" to true, "stopReason" to "in_progress"))
+        runCurrent()
+
+        assertEquals(GenerationState.FAILED, repo.generationState.value)
+        val failed = observed.filterIsInstance<VerifiedConversationEvent.MessageStatus>().single()
+        assertEquals(ClientMessageId("early"), failed.clientMessageId)
+        assertEquals("Provider HTTP 401", failed.failure?.message)
+        assertEquals("-32603", failed.failure?.code)
+        assertTrue(failed.failure?.details.orEmpty().contains("合成模型"))
+        repo.close()
+    }
+
+    @Test fun `Codex 重试不结束轮次且同一轮的两个失败帧只更新一条错误`() = runTest {
+        val workspace = RemoteWorkspace(AgentEndpoint(key("first", "codex"), "一"), "/first")
+        val carrier = Carrier(workspace).apply { promptResult = { obj("turn" to obj("id" to "T")) } }
+        val repoEvents = mutableListOf<VerifiedConversationEvent>()
+        val repo = RemoteConversationRepository(carrier, workspace, backgroundScope, { local }, onEvent = { _, event -> repoEvents += event })
+        val thread = RemoteLocalIds.decode(local)
+        repo.submitMessage(local, OutgoingMessage(ClientMessageId("codex"), "一"))
+        runCurrent()
+        carrier.frames.emit(obj("method" to "error", "params" to obj("threadId" to thread, "turnId" to "T", "willRetry" to true,
+            "error" to obj("message" to "Provider HTTP 429"))))
+        runCurrent()
+        assertEquals(GenerationState.RUNNING, repo.generationState.value)
+        carrier.frames.emit(obj("method" to "error", "params" to obj("threadId" to thread, "turnId" to "T", "willRetry" to false,
+            "error" to obj("message" to "上下文已用尽"))))
+        runCurrent()
+        assertEquals(GenerationState.FAILED, repo.generationState.value)
+        carrier.frames.emit(obj("method" to "turn/completed", "params" to obj("threadId" to thread, "turn" to obj("id" to "T",
+            "status" to "failed", "error" to obj("message" to "上下文已用尽", "additionalDetails" to "超过合成模型限制")))))
+        runCurrent()
+        val diagnostics = repoEvents.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().map { it.message }.filter { it.failure != null }
+        assertEquals(1, diagnostics.map { it.id }.distinct().size)
+        assertEquals("超过合成模型限制", diagnostics.last().failure?.details)
+        assertEquals(1, repoEvents.filterIsInstance<VerifiedConversationEvent.MessageStatus>().count { it.status == AgentMessageStatus.FAILED })
+        repo.close()
+    }
+
     @Test fun `晚到历史不能覆盖已应用的更高序号正文`() {
         val projection = RemoteTimelineProjection(local)
         fun row(seq: Int, text: String) = obj("type" to "event", "event" to obj("seq" to seq, "type" to "assistant/message",

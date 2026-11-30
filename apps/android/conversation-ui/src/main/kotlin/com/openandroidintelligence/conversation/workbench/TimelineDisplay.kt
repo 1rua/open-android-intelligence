@@ -1233,6 +1233,7 @@ private fun GenerationState?.isActiveExecution(): Boolean =
 
 /** 只有助手消息或明确的执行事实能进入执行段，审批与系统导航行始终独立。 */
 private fun isExecutionEligible(entry: TimelineEntry): Boolean =
+    !entry.failureDiagnostic &&
     !entry.isUser && (entry.sender == "assistant" || entry.executionFact) &&
         entry.approval == null && entry.systemThreadId == null
 

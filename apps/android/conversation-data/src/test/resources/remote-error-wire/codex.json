@@ -1,0 +1,38 @@
+{
+  "v": 1,
+  "id": "fixture-response",
+  "type": "rpc.error",
+  "timestamp": 1,
+  "payload": {
+    "requestId": "fixture-request",
+    "code": "CODEX_UPSTREAM_ERROR",
+    "message": "Codex App Server rejected the request.",
+    "details": {
+      "upstream": {
+        "code": -32042,
+        "message": "Provider HTTP 429: rate limit exceeded\nRetry after 30 seconds.",
+        "detail": "模型请求额度已用完",
+        "details": {
+          "retryAfter": 30,
+          "reasons": [
+            "rate_limit",
+            {
+              "message": "Tool queue is full",
+              "promptTokens": 1200
+            }
+          ]
+        },
+        "data": {
+          "status": 429,
+          "retryable": true,
+          "provider": {
+            "name": "sample"
+          }
+        },
+        "reason": "rate_limit",
+        "rawText": "Provider returned a quota error.\nAuthorization: <redacted>\nWhen opening <host-path>"
+      }
+    },
+    "retryable": false
+  }
+}

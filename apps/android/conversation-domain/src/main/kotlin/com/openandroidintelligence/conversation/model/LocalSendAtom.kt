@@ -30,6 +30,7 @@ data class LocalSendAtom(
     /** Keep steering and queued corrections distinguishable after recovery. */
     val delivery: MessageDeliveryMode = MessageDeliveryMode.NORMAL,
     val bodyOrigin: MessageBodyOrigin = MessageBodyOrigin.LEGACY_COMPAT,
+    val failure: ConversationFailure? = null,
 ) {
     val isDeleted: Boolean get() = snapshotDeleted || tombstoneRevision != null
 
@@ -168,6 +169,7 @@ fun mergeLocalSendAtoms(remote: List<TimelineMessage>, atoms: List<LocalSendAtom
             },
             conversationId = atom.conversationId,
             errorCode = atom.errorCode?.wireValue,
+            failure = atom.failure ?: matching?.failure,
             batchId = atom.batchId ?: matching?.batchId,
             clientMessageId = atom.clientMessageId,
             // 本地投递终态不等于取得权威消息 ID；保留来源，避免占位行被当成另一条原生输入。

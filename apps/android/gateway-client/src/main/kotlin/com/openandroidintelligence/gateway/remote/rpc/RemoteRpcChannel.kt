@@ -48,10 +48,15 @@ interface RemoteRpcHostHandler {
     fun connectionClosed(scope: RemoteRpcConnectionScope) {}
 }
 
-/** 仅保留固定错误码，服务端原始错误文本可能包含业务内容。 */
 enum class RemoteDeliveryOutcome { NOT_SENT, REJECTED, UNKNOWN }
+enum class RemoteRpcFailureOrigin { REMOTE, LOCAL_TRANSPORT, LOCAL }
+
+/** 仅来自认证 RPC 对端的错误字段，与用于日志和控制分支的分类码分开。 */
+class RemoteRpcDiagnostic(val wireCode: String, val fields: JsonValue.JObject)
 
 class RemoteRpcException(
     val code: String,
     val deliveryOutcome: RemoteDeliveryOutcome = RemoteDeliveryOutcome.REJECTED,
+    val origin: RemoteRpcFailureOrigin = RemoteRpcFailureOrigin.LOCAL,
+    val diagnostic: RemoteRpcDiagnostic? = null,
 ) : IllegalStateException(code)

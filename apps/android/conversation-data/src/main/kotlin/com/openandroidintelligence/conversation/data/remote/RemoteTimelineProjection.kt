@@ -29,8 +29,14 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     private var revision = 0L
     private fun nextRevision(): Long = (allocateRevision?.invoke() ?: (revision + 1L)).also { revision = it }
     private var lastSeq: Long? = null
-    data class TerminalReceipt(val generationId: String, val state: GenerationState, val occurredAt: Long)
+    data class TerminalReceipt(
+        val generationId: String,
+        val state: GenerationState,
+        val occurredAt: Long,
+        val failure: ConversationFailure? = null,
+    )
     private val terminals = mutableMapOf<String, TerminalReceipt>()
+    private val failureRowIds = mutableMapOf<String, String>()
     // 临时提交身份只能升级为本轮真实身份，不能在下一轮重新指向当前任务。
     private val generationAliases = mutableMapOf<String, String>()
     // 仅标识 beginTurn 建立的本地等待窗口，不授权使用通知中的原生身份。
@@ -43,6 +49,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         check(previous == null || previous == localId || previous == nativeId) { "REMOTE_GENERATION_MISMATCH" }
         generationAliases[localId] = nativeId
         terminals[localId]?.let { receipt -> terminals.putIfAbsent(nativeId, receipt.copy(generationId = nativeId)) }
+        failureRowIds[localId]?.let { failureRowIds.putIfAbsent(nativeId, it) }
         if (generationId == localId) confirmGeneration(nativeId)
     }
     fun cancellationGeneration(expectedId: String): String? {
@@ -543,7 +550,9 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     }
     private var historicalTurnId: String? = null
     private var lastHistoricalNumberedTurn: Long? = null
-    private data class NumberedTurnEnd(val number: Long, val state: GenerationState, val occurredAt: Long)
+    private data class NumberedTurnEnd(
+        val number: Long, val state: GenerationState, val occurredAt: Long, val failure: ConversationFailure? = null,
+    )
     private var historicalNumberedTurnEnd: NumberedTurnEnd? = null
     private var lastHistoricalTimestamp = 0L
     private val userRequestsByItem = mutableMapOf<String, ClientMessageId>()
@@ -653,7 +662,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             endedTurn != null && endedTurn.number == latestTurnNumber
         ) {
             generationId?.takeIf { matchesTurnIdentity(endedTurn.number.toString(), it) && terminal(it) == null }
-                ?.let { rememberTerminal(it, endedTurn.state, endedTurn.occurredAt) }
+                ?.let { rememberTerminal(it, endedTurn.state, endedTurn.occurredAt, endedTurn.failure) }
         } else null
         val skipAcpFlush = activeGen != null &&
             acpMessageId?.startsWith("history-acp:") == true &&
@@ -717,17 +726,59 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             generationState = receipt.state
         } ?: run { generationState = GenerationState.RUNNING }
     }
-    private fun recordTerminal(id: String, state: GenerationState, source: Source) {
-        if (!source.historical) rememberTerminal(id, state, source.time)
+    private fun recordTerminal(
+        id: String, state: GenerationState, source: Source, failure: ConversationFailure? = null,
+    ): List<VerifiedConversationEvent> {
+        val receipt = if (source.historical) terminals[resolveGeneration(id)]
+            ?: TerminalReceipt(id, state, source.time, failure)
+        else rememberTerminal(resolveGeneration(id), state, source.time, failure)
+        return if (receipt.state == GenerationState.FAILED) failureRow(receipt.generationId, receipt.failure, source) else emptyList()
     }
-    private fun rememberTerminal(id: String, state: GenerationState, occurredAt: Long): TerminalReceipt {
-        val receipt = terminals.getOrPut(id) { TerminalReceipt(id, state, occurredAt) }
+
+    private fun rememberTerminal(id: String, state: GenerationState, occurredAt: Long, failure: ConversationFailure? = null): TerminalReceipt {
+        val previous = terminals[id]
+        val receipt = when {
+            previous == null -> TerminalReceipt(id, state, occurredAt, failure)
+            previous.state == GenerationState.FAILED && state == GenerationState.FAILED && failure != null ->
+                previous.copy(failure = mergeConversationFailures(previous.failure, failure))
+            else -> previous
+        }
+        terminals[id] = receipt
         terminalGeneration = id to receipt.state
         if (id == generationId) generationState = receipt.state
         return receipt
     }
+
+    private fun failureRow(id: String, failure: ConversationFailure?, source: Source): List<VerifiedConversationEvent> {
+        val rowId = failureRowIds.getOrPut(id) { "remote-failure:$id" }
+        val previous = rows[rowId]
+        val detail = failure ?: previous?.failure ?: ConversationFailure(ConversationFailureOrigin.UNKNOWN)
+        if (previous?.failure == detail && previous.generationId == id) {
+            return if (source.historical) listOf(VerifiedConversationEvent.TimelineUpsert(
+                source.id(rowId), source.time, previous.contentRevision ?: 0L, previous,
+            )) else emptyList()
+        }
+        val revision = nextRevision()
+        val row = TimelineMessage(
+            rowId, "assistant", emptyList(), previous?.timestamp ?: source.time,
+            state = AgentMessageStatus.FAILED.wireValue, conversationId = ConversationId(sessionId),
+            generationId = id, contentRevision = revision, failure = detail,
+            bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE,
+            orderSequence = previous?.orderSequence ?: allocateOrder(historical = source.historical),
+        )
+        rows[rowId] = row
+        return listOf(VerifiedConversationEvent.TimelineUpsert(source.id("$rowId:$revision"), source.time, revision, row))
+    }
+
+    fun finishSubmission(id: String, state: GenerationState, failure: ConversationFailure?, occurredAt: Long): List<VerifiedConversationEvent> {
+        val source = Source(false, occurredAt)
+        val events = recordTerminal(id, state, source, failure)
+        return if (resolveGeneration(id) == generationId) finalizeStreaming("submission-end:$id", source) + events else events
+    }
     fun markUnknown() { generationState = GenerationState.OUTCOME_UNKNOWN }
-    fun markApprovalRequested() { generationState = GenerationState.RUNNING }
+    fun markApprovalRequested() {
+        if (generationId?.let(::terminal) == null) generationState = GenerationState.RUNNING
+    }
 
     fun accept(value: JsonValue, history: Boolean = false, historyRead: Long? = null): List<VerifiedConversationEvent> {
         return accept(value, history, clock(), historyRead)
@@ -795,6 +846,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         if (value.text("type") == "assistant-stream") {
             val frame = value.at("frame") ?: return emptyList()
             val turn = explicitTurn(frame) ?: attemptTurns[frame.text("attemptId")] ?: generationId
+            if (!history && turn?.let(::terminal)?.state == GenerationState.FAILED) return emptyList()
             return inToolTurn(turn) { assistantStream(frame, source, value) }
         }
         if (value.text("type") == "event" || value.at("event") != null) {
@@ -834,6 +886,9 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             val explicit = explicitTurn(params) ?: params.at("item")?.let(::explicitTurn) ?: explicitTurn(update)
             val active = if (history) historicalTurnId else generationId
             val acpKind = (update.text("sessionUpdate") ?: update.text("type")).takeIf { method == "session/update" }
+            if (!history && (explicit ?: active)?.let(::terminal)?.state == GenerationState.FAILED &&
+                (method.endsWith("/delta") || acpKind in setOf("agent_message_chunk", "agent_message", "agent_thought_chunk", "agent_thought", "tool_call"))
+            ) return emptyList()
             val priorCallTurn = if (explicit == null && acpKind == "tool_call_update") {
                 // 旧 ACP 的更新不带轮次。只有此前已收到且仍唯一的调用才能回写旧轮次。
                 extractToolCallId(update)?.takeUnless { inToolTurn(active) { it in knownTools } }?.let { id ->
@@ -894,18 +949,21 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                     "cancelled", "interrupted" -> GenerationState.CANCELLED
                     else -> GenerationState.COMPLETED
                 }
+                val reason = data.at("reason")
+                val failure = if (terminal == GenerationState.FAILED) reason?.let { remoteConversationFailure(it) } else null
                 if (source.historical) {
                     (numberedTurn ?: lastHistoricalNumberedTurn)?.let {
-                        historicalNumberedTurnEnd = NumberedTurnEnd(it, terminal, source.time)
+                        historicalNumberedTurnEnd = NumberedTurnEnd(it, terminal, source.time, failure)
                     }
                     val endedTurn = turn ?: historicalTurnId
                     val settled = if (endedTurn != null) settleHistoricalRunningTools(endedTurn, source) else emptyList()
                     if (turn == null || turn == historicalTurnId) historicalTurnId = null
-                    return settled
+                    val diagnosticIdentity = data.nonBlankText("nativeTurnId") ?: historicalTurnAliases[endedTurn] ?: endedTurn
+                    return settled + (diagnosticIdentity?.let { recordTerminal(it, terminal, source, failure) } ?: emptyList())
                 }
-                val terminalId = turn ?: generationId
-                terminalId?.let { recordTerminal(it, terminal, source) }
-                return if (terminalId != generationId) emptyList() else finalizeStreaming(id, source)
+                val terminalId = turn ?: generationId ?: return emptyList()
+                val diagnostic = recordTerminal(terminalId, terminal, source, failure)
+                return if (resolveGeneration(terminalId) != generationId) diagnostic else finalizeStreaming(id, source) + diagnostic
             }
             "user/message" -> {
                 val message = data.at("message") ?: data
@@ -1342,25 +1400,34 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                     startedTurnId?.let(::confirmGeneration)
                 }
             }
+            "error" -> {
+                if (backend != "codex" || params.flag("willRetry") != false || params.text("threadId") != nativeSessionId) return emptyList()
+                val turnId = params.nonBlankText("turnId") ?: return emptyList()
+                val diagnostic = recordTerminal(turnId, GenerationState.FAILED, source, remoteConversationFailure(params))
+                if (!source.historical && turnId == generationId) return finalizeStreaming("turn-error:$turnId", source) + diagnostic
+                return diagnostic
+            }
             "turn/completed" -> {
-                val terminalId = params.at("turn")?.text("id") ?: params.text("turnId") ?: if (source.historical) historicalTurnId else generationId
-                if (source.historical) {
-                    val settled = if (terminalId != null) settleHistoricalRunningTools(terminalId, source) else emptyList()
-                    if (terminalId == null || terminalId == historicalTurnId) historicalTurnId = null
-                    return settled
-                }
-                val terminal = when (params.at("turn")?.text("status")) {
+                val turn = params.at("turn")
+                val terminalId = turn?.text("id") ?: params.text("turnId") ?: if (source.historical) historicalTurnId else generationId
+                val terminal = when (turn?.text("status")) {
                     "failed" -> GenerationState.FAILED
                     "interrupted", "cancelled" -> GenerationState.CANCELLED
                     else -> GenerationState.COMPLETED
                 }
-                terminalId?.let { recordTerminal(it, terminal, source) }
+                val failure = if (terminal == GenerationState.FAILED) turn?.let { remoteConversationFailure(it) } else null
+                val diagnostic = terminalId?.let { recordTerminal(it, terminal, source, failure) } ?: emptyList()
+                if (source.historical) {
+                    val settled = if (terminalId != null) settleHistoricalRunningTools(terminalId, source) else emptyList()
+                    if (terminalId == null || terminalId == historicalTurnId) historicalTurnId = null
+                    return settled + diagnostic
+                }
                 // 冷打开可能错过 turn/started；已对齐的历史工具仍应随原生轮结束。
                 val settled = if (terminalId != null && terminalId in historicalTurnAliases.values) {
                     settleHistoricalRunningTools(terminalId, source)
                 } else emptyList()
-                if (terminalId != generationId) return settled
-                return settled + finalizeStreaming("turn-end:${++liveSequence}", source)
+                if (terminalId == null || resolveGeneration(terminalId) != generationId) return settled + diagnostic
+                return settled + finalizeStreaming("turn-end:${++liveSequence}", source) + diagnostic
             }
             "item/agentMessage/delta" -> {
                 if (!RemoteBodyVisibility.allowsAssistantBody(params)) return emptyList()
@@ -1555,6 +1622,11 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                         val chunk = visibleAcpUserBlock(params, update) ?: return finalizedEvents
                         // 只合并后端明确标为同一消息的分片；旧协议缺少身份时不能猜测消息边界。
                         val id = messageId?.let { "remote-acp-user:message:$it" } ?: nextAcpId("remote-acp-user")
+                        // ACP 无轮次 ID 的流以新用户输入为下一轮边界，同一条用户消息的迟到分片不能重开上一轮。
+                        if (!source.historical && generationState == GenerationState.FAILED && id !in rows) {
+                            ensureAcpLiveGeneration()
+                            generationState = GenerationState.RUNNING
+                        }
                         val content = if (messageId != null) {
                             acpUserContent.getOrPut(id) { mutableListOf() }.apply { add(chunk) }
                         } else listOf(chunk)
@@ -1648,19 +1720,25 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                     "prompt_completed", "prompt_failed" -> {
                         val recovered = recoverAcpCatchUp(update.array("catchUp").orEmpty(), source)
                         val state = when {
-                            update.text("sessionUpdate") == "prompt_failed" -> GenerationState.FAILED
+                            update.text("sessionUpdate") == "prompt_failed" || update.text("stopReason") == "error" -> GenerationState.FAILED
                             update.text("stopReason") == "cancelled" -> GenerationState.CANCELLED
                             update.text("stopReason") == "end_turn" -> GenerationState.COMPLETED
                             else -> GenerationState.OUTCOME_UNKNOWN
                         }
-                        val previousGeneration = generationId
-                        if (!source.historical) {
-                            unclaimedAcpResults.clear()
-                            val terminalId = generationId ?: acpMessageId ?: nextAcpId("acp-turn")
-                            if (generationId == null) generationId = terminalId
-                            recordTerminal(terminalId, state, source)
+                        val failure = if (state == GenerationState.FAILED) remoteConversationFailure(update) else null
+                        val explicitId = update.nonBlankText("turnId") ?: params.nonBlankText("turnId")
+                        if (source.historical) {
+                            val ended = explicitId ?: acpMessageId ?: historicalTurnId
+                            return recovered + finalizeStreaming("turn-end:${++liveSequence}", source) +
+                                (ended?.let { recordTerminal(it, state, source, failure) } ?: emptyList())
                         }
-                        return recovered + finalizeStreaming("turn-end:${++liveSequence}", source, previousGeneration)
+                        val previousGeneration = generationId
+                        val terminalId = explicitId ?: generationId ?: acpMessageId ?: nextAcpId("acp-turn")
+                        if (generationId == null) generationId = terminalId
+                        val diagnostic = recordTerminal(terminalId, state, source, failure)
+                        if (resolveGeneration(terminalId) != generationId) return recovered + diagnostic
+                        unclaimedAcpResults.clear()
+                        return recovered + finalizeStreaming("turn-end:${++liveSequence}", source, previousGeneration) + diagnostic
                     }
                 }
             }

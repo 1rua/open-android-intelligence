@@ -2,6 +2,8 @@ package com.openandroidintelligence.conversation.state
 
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.ComposerState
+import com.openandroidintelligence.conversation.model.ConversationFailure
+import com.openandroidintelligence.conversation.model.ConversationStreamFailure
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.ConversationOrganization
@@ -58,6 +60,9 @@ data class TimelineEntry(
     /** 该条目首次出现在时间线中的单调顺序号（协议 seq 或本地到达序）。 */
     val orderSequence: Long? = null,
     val isMeta: Boolean = false,
+    val failure: ConversationFailure? = null,
+    /** 独立错误行，不参与正文及执行过程分组。 */
+    val failureDiagnostic: Boolean = false,
 ) {
     /** 是否包含原生或统一时间线中的工具调用步骤。 */
     val hasExecutionSteps: Boolean
@@ -76,6 +81,7 @@ data class WorkbenchUiState(
     val catalog: Loadable<AgentCommandCatalog> = Loadable.Idle,
     val activeThreadId: String? = null,
     val activeThreadTitle: String = "",
+    val streamFailureDetail: ConversationStreamFailure? = null,
     val generation: GenerationState = GenerationState.IDLE,
     val draft: String = "",
     val draftEpoch: Long = 0L,

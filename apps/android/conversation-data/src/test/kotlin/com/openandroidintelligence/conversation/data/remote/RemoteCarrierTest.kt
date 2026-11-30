@@ -40,6 +40,25 @@ class RemoteCarrierTest {
     private suspend fun TestScope.repository(carrier: RemoteSessionCarrier) =
         RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, { null })
 
+    @Test fun `Typert 双包装拒绝保留错误内容及结构化详情`() = runTest {
+        val channel = Channel()
+        channel.result = { method, _ ->
+            assertEquals("harness.remote.call", method)
+            obj("ok" to true, "value" to obj("ok" to false, "error" to obj(
+                "code" to "provider/rate-limit", "message" to "Provider HTTP 429",
+                "details" to obj("retryAfter" to 60), "reason" to "配额已用尽", "rawText" to "原文\n第二行",
+            )))
+        }
+        val failure = assertFailsWith<RemoteSessionException> {
+            HarnessSessionCarrier(channel).prompt("S", "R", listOf(obj("type" to "text", "text" to "请求")), null)
+        }.failure!!
+        assertEquals("provider/rate-limit", failure.code)
+        assertEquals("Provider HTTP 429", failure.message)
+        assertEquals("配额已用尽", failure.reason)
+        assertEquals("{\"retryAfter\":60}", failure.details)
+        assertEquals("原文\n第二行", failure.rawText)
+    }
+
     @Test fun `Harness仓储保留会话完整标题与连续空格`() = runTest {
         val channel = Channel()
         channel.result = { method, request -> when (method) {

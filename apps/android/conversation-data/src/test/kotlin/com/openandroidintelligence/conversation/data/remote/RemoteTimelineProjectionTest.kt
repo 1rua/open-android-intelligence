@@ -288,8 +288,10 @@ class RemoteTimelineProjectionTest {
             projection.accept(obj("method" to "turn/started", "params" to obj("threadId" to native, "turn" to obj("id" to "T"))))
             projection.accept(obj("method" to "item/reasoning/textDelta", "params" to obj("threadId" to native, "itemId" to "reasoning", "delta" to "尚在推理")))
             projection.accept(obj("method" to "turn/completed", "params" to obj("threadId" to native, "turn" to obj("id" to "T", "status" to status))))
-            assertEquals(status, complete, projection.rows.values.single().reasoning.single().complete)
-            assertEquals("CONFIRMED", projection.rows.values.single().state)
+            val reasoning = projection.rows.values.single { it.reasoning.isNotEmpty() }
+            assertEquals(status, complete, reasoning.reasoning.single().complete)
+            assertEquals("CONFIRMED", reasoning.state)
+            assertEquals(if (status == "failed") 1 else 0, projection.rows.values.count { it.failure != null })
         }
     }
 
