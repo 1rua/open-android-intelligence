@@ -43,9 +43,6 @@
     <string name="conv_turn_process_collapse_label">Collapse process details</string>
     <string name="conv_turn_process_state_expanded">Expanded</string>
     <string name="conv_turn_process_state_collapsed">Collapsed</string>
-    <string name="conv_timeline_status_queued">Waiting for the agent</string>
-    <string name="conv_timeline_status_delivered">Received by the agent</string>
-    <string name="conv_timeline_status_completed">Agent finished</string>
     <string name="conv_timeline_status_failed_prefix">Agent failed: %1$s</string>
     <string name="conv_timeline_err_agent_unavailable">The agent is temporarily unavailable</string>
     <string name="conv_timeline_err_invalid_message">Invalid message or attachment parameters</string>
