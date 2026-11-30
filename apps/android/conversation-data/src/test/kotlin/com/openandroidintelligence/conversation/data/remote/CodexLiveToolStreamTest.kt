@@ -223,6 +223,20 @@ class CodexLiveToolStreamTest {
         assertEquals(null, completed.output)
     }
 
+    @Test fun `终帧仍在运行的文件工具按实际变更列表撤下旧预览`() {
+        val projection = projection()
+        projection.accept(frame("item/started", "item" to obj("id" to "patch", "type" to "fileChange", "status" to "inProgress")))
+        val changes = listOf(obj("path" to "sample.kt", "kind" to "update"))
+        projection.accept(frame("item/fileChange/patchUpdated", "itemId" to "patch", "changes" to changes))
+        val updated = projection.accept(frame("turn/completed", "turn" to obj("id" to TURN, "status" to "completed", "items" to listOf(obj(
+            "id" to "patch", "type" to "fileChange", "status" to "inProgress", "changes" to emptyList<JsonValue>(),
+        ))))).execution().single()
+        assertEquals("patch", updated.stepId)
+        assertEquals("[]", updated.arguments)
+        assertEquals(NativeExecutionStatus.RUNNING, updated.status)
+        assertEquals(null, updated.output)
+    }
+
     @Test fun `终帧独立结果内的条目标识能回写既有步骤`() {
         val projection = projection()
         projection.accept(frame("item/started", "item" to command("first", "inProgress")))

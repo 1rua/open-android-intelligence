@@ -1829,9 +1829,10 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             val paired = type in CODEX_FUNCTION_CALL_TYPES && ids.any { id ->
                 id in resultIds || pendingResults[id]?.status?.let(ToolCallPairing::isTerminalStatus) == true
             }
-            // 终帧可以补漏收的调用。无完成依据时保留执行中，交由既有的回合终态显示为未知。
-            val missingCall = running && !bareResult && ids.none { it in knownTools }
-            if (completed || paired || missingCall) codexToolItem(item, completed, source, turnId) else emptyList()
+            // 终帧可以补漏收的调用或更新文件列表。无完成依据时由既有回合终态显示为未知。
+            val runningSnapshot = running && !bareResult &&
+                (ids.none { it in knownTools } || (type == "fileChange" && item.array("changes") != null))
+            if (completed || paired || runningSnapshot) codexToolItem(item, completed, source, turnId) else emptyList()
         }
     }
 
