@@ -1437,7 +1437,18 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             }
             "turn/completed" -> {
                 val turn = params.at("turn")
-                val terminalId = turn?.text("id") ?: params.text("turnId") ?: if (source.historical) historicalTurnId else generationId
+                val explicitTerminalId = turn?.nonBlankText("id") ?: params.nonBlankText("turnId")
+                val terminalId = explicitTerminalId ?: if (source.historical) historicalTurnId else generationId
+                val toolUpdates = if (backend == "codex" && !source.historical && explicitTerminalId != null &&
+                    !RemoteBodyVisibility.isHidden(params) && turn != null && !RemoteBodyVisibility.isHidden(turn)
+                ) {
+                    // 终帧可能带有完整工具项，须先合并结果，再收束回合中仍缺结果的步骤。
+                    inToolTurn(explicitTerminalId) {
+                        turn.array("items").orEmpty().filter(::hasCodexToolResult).flatMap { item ->
+                            codexToolItem(item, completed = true, source = source, turnId = explicitTerminalId)
+                        }
+                    }
+                } else emptyList()
                 val terminal = when (turn?.text("status")) {
                     "failed" -> GenerationState.FAILED
                     "interrupted", "cancelled" -> GenerationState.CANCELLED
@@ -1454,8 +1465,8 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 val settled = if (terminalId != null && terminalId in historicalTurnAliases.values) {
                     settleHistoricalRunningTools(terminalId, source)
                 } else emptyList()
-                if (terminalId == null || resolveGeneration(terminalId) != generationId) return settled + diagnostic
-                return settled + finalizeStreaming("turn-end:${++liveSequence}", source) + diagnostic
+                if (terminalId == null || resolveGeneration(terminalId) != generationId) return toolUpdates + settled + diagnostic
+                return toolUpdates + settled + finalizeStreaming("turn-end:${++liveSequence}", source) + diagnostic
             }
             "item/agentMessage/delta" -> {
                 if (!RemoteBodyVisibility.allowsAssistantBody(params)) return emptyList()
@@ -1481,12 +1492,13 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 if (RemoteBodyVisibility.isHidden(params)) return emptyList()
                 val delta = params.text("delta") ?: params.text("message") ?: params.text("text") ?: ""
                 if (delta.isEmpty()) return emptyList()
-                val itemId = params.nonBlankText("itemId") ?: params.nonBlankText("item_id")
+                val itemId = codexFrameItemId(params)
                 if (itemId in hiddenCodexItems) return emptyList()
-                val callId = (extractToolCallId(params, allowRecordIdFallback = false) ?: itemId)?.let(::canonicalToolId)
-                    ?: return emptyList()
+                val explicitCallId = extractToolCallId(params, allowRecordIdFallback = false)
+                if (itemId != null && explicitCallId != null && !bindCodexToolIds(itemId, explicitCallId)) return emptyList()
+                val callId = (explicitCallId ?: itemId)?.let(::canonicalToolId) ?: return emptyList()
                 if (callId in hiddenToolCallIds) return emptyList()
-                val turnGen = params.nonBlankText("turnId") ?: if (source.historical) historicalTurnId else generationId
+                val turnGen = explicitTurn(params) ?: if (source.historical) historicalTurnId else generationId
                 val existing = knownTools[callId]
                 if (existing == null) {
                     val accumulated = (pendingResults[callId]?.output.orEmpty() + delta)
@@ -1512,7 +1524,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 val eventGeneration = toolGenerationByCallId[callId] ?: turnGen ?: generationId ?: "remote-execution:$sessionId"
                 return listOf(
                     VerifiedConversationEvent.ExecutionStepsUpdated(
-                        eventId = source.id("tool-delta:$callId:$revision"),
+                        eventId = codexToolEventId(turnGen, callId, "delta", revision),
                         occurredAt = source.time,
                         conversationId = ConversationId(sessionId),
                         generationId = eventGeneration,
@@ -1537,11 +1549,6 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 if (isHiddenProtocolToolPayload(item)) {
                     extractToolCallId(item, allowRecordIdFallback = true)?.let { hiddenToolCallIds[it] = Unit }
                     return emptyList()
-                }
-                if (itemType in CODEX_EXECUTION_ITEM_TYPES || itemType in setOf("functionCall", "function_call")) {
-                    val itemId = item.nonBlankText("id")
-                    val callId = extractToolCallId(item, allowRecordIdFallback = false)
-                    if (itemId != null && callId != null && !bindCodexToolIds(itemId, callId)) return emptyList()
                 }
                 return when (itemType) {
                     "agentMessage" -> {
@@ -1576,30 +1583,8 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                         if (method == "item/completed") content.finish()
                         upsertContent(id, content, source, method == "item/started", explicitGeneration = turnGen)
                     }
-                    "functionCall", "function_call" -> execution(
-                        value = item,
-                        eventId = item.nonBlankText("id") ?: "tool:${++liveSequence}",
-                        source = source,
-                        completed = isToolBlockCompleted(item),
-                        explicitTurn = turnGen,
-                        isBareResult = false,
-                    )
-                    "functionCallOutput", "function_call_output" -> execution(
-                        value = item,
-                        eventId = item.nonBlankText("id") ?: "tool:${++liveSequence}",
-                        source = source,
-                        completed = true,
-                        explicitTurn = turnGen,
-                        isBareResult = true,
-                    )
-                    in CODEX_EXECUTION_ITEM_TYPES -> execution(
-                        value = item,
-                        eventId = item.nonBlankText("id") ?: "tool:${++liveSequence}",
-                        source = source,
-                        completed = method == "item/completed",
-                        explicitTurn = turnGen,
-                        isBareResult = false,
-                    )
+                    in CODEX_EXECUTION_ITEM_TYPES, in CODEX_FUNCTION_CALL_TYPES, in CODEX_FUNCTION_RESULT_TYPES ->
+                        codexToolItem(item, method == "item/completed", source, explicitTurn(params) ?: turnGen, params)
                     else -> emptyList()
                 }
             }
@@ -1810,6 +1795,68 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             source.id("hide-message:$id:${nextRevision()}"), source.time, id, revision, ConversationId(sessionId),
             projectionOnly = true,
         ))
+    }
+
+    private fun codexFrameItemId(params: JsonValue): String? =
+        params.nonBlankText("itemId") ?: params.nonBlankText("item_id")
+
+    private fun codexToolEventId(turnId: String?, id: String, phase: String, revision: Long): String =
+        "codex-tool:$sessionId:${turnId.orEmpty()}:$phase:$id:$revision"
+
+    private fun hasCodexToolResult(item: JsonValue): Boolean {
+        val type = item.text("type")
+        if (type !in CODEX_EXECUTION_ITEM_TYPES && type !in CODEX_FUNCTION_CALL_TYPES && type !in CODEX_FUNCTION_RESULT_TYPES) return false
+        if (item.text("status")?.lowercase() in NON_TERMINAL_TOOL_STATUSES) return false
+        return type in CODEX_FUNCTION_RESULT_TYPES ||
+            (type == "dynamicToolCall" && item.flag("success") != null) || isToolBlockCompleted(item)
+    }
+
+    private fun codexToolItem(
+        item: JsonValue,
+        completed: Boolean,
+        source: Source,
+        turnId: String?,
+        params: JsonValue? = null,
+    ): List<VerifiedConversationEvent> {
+        if (item !is JsonValue.JObject || RemoteBodyVisibility.isHidden(item) || isHiddenProtocolToolPayload(item)) return emptyList()
+        val type = item.text("type")
+        val bareResult = type in CODEX_FUNCTION_RESULT_TYPES
+        val itemId = item.nonBlankText("id")
+        val frameItemId = params?.let(::codexFrameItemId)
+        val referenceId = if (bareResult) frameItemId?.takeUnless { it == itemId } else itemId ?: frameItemId
+        if (itemId in hiddenCodexItems || referenceId in hiddenCodexItems) return emptyList()
+        val itemCallId = extractToolCallId(item, allowRecordIdFallback = false)
+        val callId = itemCallId ?: params?.let { extractToolCallId(it, allowRecordIdFallback = false) }
+        if (referenceId != null && callId != null && !bindCodexToolIds(referenceId, callId)) return emptyList()
+        // 独立结果项的 id 标识结果本身。只用明确的调用或条目引用配对。
+        val pairingId = callId ?: referenceId ?: return emptyList()
+        val overrides = buildMap {
+            if (itemCallId == null && (bareResult || callId != null)) put("callId", JsonValue.JString(pairingId))
+            if (!bareResult && itemId == null && referenceId != null) put("id", JsonValue.JString(referenceId))
+            if (type == "dynamicToolCall" && item.flag("success") == false ||
+                type == "mcpToolCall" && item.at("result")?.flag("isError") == true
+            ) put("isError", JsonValue.JBool(true))
+            if (type == "fileChange" && completed && extractToolOutput(item, includeDataField = true) == null &&
+                knownTools[canonicalToolId(pairingId)]?.output.isNullOrEmpty()
+            ) {
+                item.array("changes").orEmpty().mapNotNull { change ->
+                    val path = change.nonBlankText("path") ?: return@mapNotNull null
+                    val kind = change.nonBlankText("kind") ?: change.at("kind")?.nonBlankText("type")
+                    listOfNotNull(kind, path).joinToString(" ")
+                }.joinToString("\n").takeIf { it.isNotEmpty() }?.let { put("output", JsonValue.JString(it)) }
+            }
+        }
+        val normalized = if (overrides.isEmpty()) item else JsonValue.JObject((item.fields.toMap() + overrides).toList())
+        val eventId = if (source.historical) itemId ?: pairingId else {
+            // 事件 ID 用于通知去重，步骤 ID 仍由原生条目或调用标识决定。
+            codexToolEventId(turnId, pairingId, if (completed) "completed" else "started", nextRevision())
+        }
+        val settled = when {
+            bareResult -> true
+            type in CODEX_FUNCTION_CALL_TYPES -> isToolBlockCompleted(normalized)
+            else -> completed
+        }
+        return execution(normalized, eventId, source, completed = settled, explicitTurn = turnId, isBareResult = bareResult)
     }
 
     private fun isAcpToolCatchUpFrame(frame: JsonValue): Boolean {
@@ -3048,6 +3095,9 @@ private val CODEX_EXECUTION_ITEM_TYPES = setOf(
     "commandExecution", "mcpToolCall", "dynamicToolCall", "fileChange", "collabAgentToolCall",
     "subAgentActivity", "webSearch", "imageView", "imageGeneration", "sleep", "enteredReviewMode", "exitedReviewMode",
 )
+
+private val CODEX_FUNCTION_CALL_TYPES = setOf("functionCall", "function_call")
+private val CODEX_FUNCTION_RESULT_TYPES = setOf("functionCallOutput", "function_call_output")
 
 private val TOOL_RESULT_BLOCK_TYPES = setOf(
     "tool_result",

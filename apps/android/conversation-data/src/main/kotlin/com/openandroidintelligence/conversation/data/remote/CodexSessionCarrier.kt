@@ -121,10 +121,7 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
         val directory = models(sessionId)
         if (directory.models.none { it.key == selection.key } || selection.effortId?.let { effort ->
                 directory.efforts[selection.key].orEmpty().none { it.id == effort } } == true) throw RemoteSessionException("REMOTE_MODEL_UNAVAILABLE")
-        // App Server 的 effort 属于下一 turn/start；这里只确认模型，effort 在发消息时随请求提交。
-        val result = call("thread/resume", obj("threadId" to sessionId, "model" to selection.key.modelId))
-        val confirmed = result.text("model") ?: result.at("thread")?.text("model")
-        if (confirmed != selection.key.modelId) throw RemoteSessionException("REMOTE_MODEL_NOT_CONFIRMED")
+        // 点选只校验目录和线程。下一次 turn/start 才应用 model 与 effort。
         return selection
     }
 

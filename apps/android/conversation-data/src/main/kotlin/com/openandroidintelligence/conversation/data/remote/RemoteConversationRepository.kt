@@ -53,6 +53,12 @@ class RemoteConversationRepository(
     private val pending = ConcurrentHashMap<String, LinkedHashMap<String, PendingTurn>>()
     private val batchMembers = ConcurrentHashMap<String, List<ClientMessageId>>()
     private val models = ConcurrentHashMap<String, RemoteModelSelection>()
+    private class CodexModelRequests {
+        var sequence = 0L
+        var appliedSelection = 0L
+        var latestCatalogRequest = 0L
+    }
+    private val codexModelRequests = ConcurrentHashMap<String, CodexModelRequests>()
     private val rows = ConcurrentHashMap<String, RemoteSessionRow>()
     private val announcedCommands = MutableStateFlow<Map<String, AgentCommandCatalog>>(emptyMap())
     private val commandLock = Any()
@@ -803,14 +809,47 @@ class RemoteConversationRepository(
     }
     override suspend fun updateTitle(conversationId: String, title: String): Boolean { current(); carrier.rename(RemoteLocalIds.decode(conversationId), title); current(); return true }
     override suspend fun setArchived(conversationId: String, archived: Boolean) { current(); carrier.archive(RemoteLocalIds.decode(conversationId), archived); current() }
-    suspend fun modelCatalog(sessionId: String): RemoteModelCatalog { current(); return carrier.models(RemoteLocalIds.decode(sessionId)).also { current() } }
+    suspend fun modelCatalog(sessionId: String): RemoteModelCatalog {
+        current()
+        val nativeId = RemoteLocalIds.decode(sessionId)
+        if (carrier.backend != "codex") return carrier.models(nativeId).also { current() }
+        val requests = codexModelRequests.computeIfAbsent(sessionId) { CodexModelRequests() }
+        val (request, selectionAtStart) = synchronized(requests) {
+            requests.latestCatalogRequest = ++requests.sequence
+            requests.latestCatalogRequest to requests.appliedSelection
+        }
+        val catalog = carrier.models(nativeId)
+        return synchronized(requests) {
+            current()
+            val selected = models[sessionId] ?: return@synchronized catalog
+            if (catalog.models.any { it.key == selected.key }) return@synchronized catalog.copy(selected = selected)
+            // 仅最新发起的刷新可以清除请求开始时已存在的选择。
+            if (request == requests.latestCatalogRequest && requests.appliedSelection == selectionAtStart) models.remove(sessionId)
+            catalog
+        }
+    }
+
     suspend fun selectModel(sessionId: String, selection: RemoteModelSelection): RemoteModelSelection {
         current()
-        val confirmed = carrier.selectModel(RemoteLocalIds.decode(sessionId), selection)
-        current()
-        // 原生 DSH 由 Host 保存会话模型，其他后端继续使用各自的发送参数。
-        if (carrier.backend != "harness") models[sessionId] = confirmed
-        return confirmed
+        val nativeId = RemoteLocalIds.decode(sessionId)
+        if (carrier.backend != "codex") {
+            val confirmed = carrier.selectModel(nativeId, selection)
+            current()
+            // 原生 DSH 由 Host 保存会话模型，其他后端继续使用各自的发送参数。
+            if (carrier.backend != "harness") models[sessionId] = confirmed
+            return confirmed
+        }
+        val requests = codexModelRequests.computeIfAbsent(sessionId) { CodexModelRequests() }
+        val request = synchronized(requests) { ++requests.sequence }
+        val validated = carrier.selectModel(nativeId, selection)
+        return synchronized(requests) {
+            current()
+            if (request > requests.appliedSelection) {
+                models[sessionId] = validated
+                requests.appliedSelection = request
+            }
+            models[sessionId] ?: validated
+        }
     }
     suspend fun close() {
         generation.close()
