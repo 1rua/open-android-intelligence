@@ -3,8 +3,10 @@ package com.openandroidintelligence.assistant
 import android.os.Bundle
 import android.service.voice.VoiceInteractionSession
 import android.view.Gravity
+import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
+import androidx.core.view.descendants
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSION
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffState
@@ -12,6 +14,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -410,6 +413,11 @@ class AssistantSessionServiceLifecycleTest {
         assertEquals(0, window.attributes.fitInsetsTypes)
         assertEquals(Gravity.BOTTOM, window.attributes.gravity)
         assertTrue("再次唤起不能保留上一轮包含键盘的窗口高度", window.attributes.height in 1 until heightWithIme)
+        val newHost = (window.decorView as ViewGroup).descendants.filterIsInstance<AssistantComposeHost>().single()
+        assertNotSame(host, newHost)
+        val freshHeight = 200
+        newHost.reportContentHeight(freshHeight)
+        assertEquals(freshHeight, window.attributes.height)
         session.onDestroy()
     }
 

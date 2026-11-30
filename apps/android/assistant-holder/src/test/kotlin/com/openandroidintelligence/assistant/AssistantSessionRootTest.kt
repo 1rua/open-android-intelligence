@@ -521,24 +521,43 @@ class AssistantSessionRootTest {
         lateinit var hostView: View
         var measuredHeight = 0
         val controller = AssistantSessionUiController()
+        val screenshot = Bitmap.createBitmap(40, 40, Bitmap.Config.ARGB_8888)
+        val previews = AssistantLocalPreviews()
+        var frozen by mutableStateOf(false)
         compose.setContent {
             hostView = LocalView.current
             MaterialTheme {
                 Box(Modifier.size(360.dp, 640.dp)) {
-                    AssistantSessionRoot(
-                        draft = "",
-                        onDraftChange = {},
-                        enabled = true,
-                        isGenerating = false,
-                        isStopping = false,
-                        hasUnknownOutcome = false,
-                        onSend = { true },
-                        onStop = {},
-                        onExit = {},
-                        modifier = Modifier.align(Alignment.BottomCenter),
-                        controller = controller,
-                        onContentHeightChanged = { measuredHeight = it },
-                    )
+                    if (frozen) {
+                        AssistantFrozenSelectionScene(
+                            screenshot = screenshot,
+                            previews = previews,
+                            draft = "",
+                            onDraftChange = {},
+                            enabled = true,
+                            isGenerating = false,
+                            isStopping = false,
+                            hasUnknownOutcome = false,
+                            onSend = { true },
+                            onStop = {},
+                            controller = controller,
+                        )
+                    } else {
+                        AssistantSessionRoot(
+                            draft = "",
+                            onDraftChange = {},
+                            enabled = true,
+                            isGenerating = false,
+                            isStopping = false,
+                            hasUnknownOutcome = false,
+                            onSend = { true },
+                            onStop = {},
+                            onExit = {},
+                            modifier = Modifier.align(Alignment.BottomCenter),
+                            controller = controller,
+                            onContentHeightChanged = { measuredHeight = it },
+                        )
+                    }
                 }
             }
         }
@@ -559,9 +578,8 @@ class AssistantSessionRootTest {
             compose.onNodeWithTag(AssistantCompactBarTags.INPUT).getUnclippedBoundsInRoot().bottom.toPx()
         }
 
-        // 较高键盘、换成较矮键盘、关闭后再次打开。紧凑态窗口高度与输入栏位移都只变化一次。
-        for (expanded in listOf(false, true)) {
-            if (expanded) compose.runOnIdle { controller.dispatch(AssistantUiEvent.SendRequested(accepted = true)) }
+        // 较高键盘、换成较矮键盘、关闭后再次打开。紧凑态的测量高度也只计入一次留白。
+        fun checkImeTravel(checkMeasuredHeight: Boolean = false) {
             dispatchIme(0)
             val bottomWithoutIme = inputBottomPx()
             val heightWithoutIme = measuredHeight
@@ -569,9 +587,24 @@ class AssistantSessionRootTest {
                 dispatchIme(imeBottomPx)
                 val expectedLiftPx = (imeBottomPx - navigationBarPx).coerceAtLeast(0)
                 assertEquals(expectedLiftPx.toFloat(), bottomWithoutIme - inputBottomPx(), 1f)
-                if (!expanded) assertEquals(heightWithoutIme + expectedLiftPx, measuredHeight)
+                if (checkMeasuredHeight) assertEquals(heightWithoutIme + expectedLiftPx, measuredHeight)
             }
         }
+
+        checkImeTravel(checkMeasuredHeight = true)
+        val compactBottomWithoutIme = inputBottomPx()
+        compose.runOnIdle { controller.dispatch(AssistantUiEvent.SendRequested(accepted = true)) }
+        checkImeTravel()
+        compose.runOnIdle { frozen = true }
+        checkImeTravel()
+        // 键盘仍显示时退出全屏，普通会话立即按当前键盘高度贴底。
+        val imeBottomPx = 480
+        dispatchIme(imeBottomPx)
+        compose.runOnIdle {
+            frozen = false
+            controller.dispatch(AssistantUiEvent.SessionShown)
+        }
+        assertEquals(compactBottomWithoutIme - (imeBottomPx - navigationBarPx), inputBottomPx(), 1f)
     }
 
     @Test
