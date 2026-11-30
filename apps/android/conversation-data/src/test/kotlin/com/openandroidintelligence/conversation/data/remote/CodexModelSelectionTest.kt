@@ -327,6 +327,43 @@ class CodexModelSelectionTest {
         }
     }
 
+    @Test fun `较新目录仅撤回强度时两个回执顺序都保留已选模型`() = runTest {
+        for (catalogFirst in listOf(false, true)) {
+            val channel = Channel()
+            val repo = repository(channel)
+            val releaseSelection = CompletableDeferred<Unit>()
+            val releaseCatalog = CompletableDeferred<Unit>()
+            try {
+                val selection = RemoteModelSelection(key(MODEL_B), "high")
+                channel.beforeRead = { releaseSelection.await() }
+                val pendingSelection = async { repo.selectModel(LOCAL_THREAD, selection) }
+                runCurrent()
+                channel.effortsForB = listOf("medium")
+                channel.beforeRead = { releaseCatalog.await() }
+                val pendingCatalog = async { repo.modelCatalog(LOCAL_THREAD) }
+                runCurrent()
+                if (catalogFirst) {
+                    releaseCatalog.complete(Unit)
+                    pendingCatalog.await()
+                    releaseSelection.complete(Unit)
+                    assertEquals(selection.copy(effortId = null), pendingSelection.await())
+                } else {
+                    releaseSelection.complete(Unit)
+                    pendingSelection.await()
+                    releaseCatalog.complete(Unit)
+                    assertEquals(selection.copy(effortId = null), pendingCatalog.await().selected)
+                }
+                val params = send(repo, channel)
+                assertEquals(MODEL_B, params.text("model"))
+                assertNull(params.at("effort"))
+            } finally {
+                releaseSelection.complete(Unit)
+                releaseCatalog.complete(Unit)
+                repo.close()
+            }
+        }
+    }
+
     @Test fun `旧点选等待线程校验时不会覆盖后来确认的选择`() = runTest {
         val channel = Channel()
         val repo = repository(channel)

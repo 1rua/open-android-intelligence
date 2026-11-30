@@ -248,6 +248,19 @@ class CodexLiveToolStreamTest {
         assertEquals("终帧输出", updated.output)
     }
 
+    @Test fun `终帧结果的条目引用与内容块调用标识更新同一步骤`() {
+        val projection = projection()
+        projection.accept(frame("item/started", "item" to command("tool-item", "inProgress")))
+        val updated = projection.accept(frame("turn/completed", "turn" to obj("id" to TURN, "status" to "completed", "items" to listOf(
+            obj("id" to "result-item", "itemId" to "tool-item", "type" to "functionCallOutput", "message" to obj("content" to listOf(
+                obj("type" to "tool-result", "toolCallId" to "call", "content" to listOf(obj("type" to "text", "text" to "真实结果"))),
+            ))),
+        )))).execution().single()
+        assertEquals("tool-item", updated.stepId)
+        assertEquals(NativeExecutionStatus.COMPLETED, updated.status)
+        assertEquals("真实结果", updated.output)
+    }
+
     private fun projection() = RemoteTimelineProjection(RemoteLocalIds.encode(THREAD), backend = "codex").also {
         it.accept(frame("turn/started", "turn" to obj("id" to TURN)))
     }

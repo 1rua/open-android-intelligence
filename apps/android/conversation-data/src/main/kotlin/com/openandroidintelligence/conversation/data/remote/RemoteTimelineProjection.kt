@@ -1861,7 +1861,8 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             else itemId ?: frameItemId
         if (itemId in hiddenCodexItems || referenceId in hiddenCodexItems) return emptyList()
         val itemCallId = extractToolCallId(item, allowRecordIdFallback = false)
-        val callId = itemCallId ?: params?.let { extractToolCallId(it, allowRecordIdFallback = false) }
+        val resultCallId = if (bareResult) extractToolCallIdsForDurableEvent("tool/result", item).singleOrNull() else null
+        val callId = resultCallId ?: itemCallId ?: params?.let { extractToolCallId(it, allowRecordIdFallback = false) }
         if (referenceId != null && callId != null && !bindCodexToolIds(referenceId, callId)) return emptyList()
         // 独立结果项的 id 标识结果本身。只用明确的调用或条目引用配对。
         val pairingId = callId ?: referenceId

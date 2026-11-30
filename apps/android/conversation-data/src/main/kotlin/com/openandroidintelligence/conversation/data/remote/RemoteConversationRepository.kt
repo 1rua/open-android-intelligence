@@ -826,17 +826,11 @@ class RemoteConversationRepository(
             val selected = models[sessionId] ?: return@synchronized catalog
             // 最新刷新可调整比它更早发起的点选，回执顺序不能改变该优先级。
             val canUpdateSelection = request == requests.latestCatalogRequest && requests.appliedSelection < request
-            if (catalog.models.none { it.key == selected.key }) {
-                if (canUpdateSelection) models.remove(sessionId)
-                return@synchronized catalog
+            val available = catalog.availableCodexSelection(selected)
+            if (canUpdateSelection) {
+                if (available == null) models.remove(sessionId) else models[sessionId] = available
             }
-            val effort = selected.effortId
-            if (canUpdateSelection && effort != null && catalog.efforts[selected.key].orEmpty().none { it.id == effort }) {
-                val updated = selected.copy(effortId = null)
-                models[sessionId] = updated
-                return@synchronized catalog.copy(selected = updated)
-            }
-            catalog.copy(selected = selected)
+            if (available == null) catalog else catalog.copy(selected = if (canUpdateSelection) available else selected)
         }
     }
 
@@ -858,10 +852,10 @@ class RemoteConversationRepository(
             if (request > requests.appliedSelection) {
                 // 点选的线程校验可能比更新的目录回执更晚返回。
                 val completed = requests.latestCompletedCatalog
-                if (completed != null && completed.request > request) {
-                    completed.catalog.requireCodexModelSelection(validated)
-                }
-                models[sessionId] = validated
+                val available = if (completed != null && completed.request > request) {
+                    completed.catalog.availableCodexSelection(validated) ?: throw RemoteSessionException("REMOTE_MODEL_UNAVAILABLE")
+                } else validated
+                models[sessionId] = available
                 requests.appliedSelection = request
             }
             models[sessionId] ?: validated
