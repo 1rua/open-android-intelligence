@@ -3225,6 +3225,9 @@ class WorkbenchController(
         return skipped + (verified.size - keptIds.size)
     }
 
+    /** 当前会话的草稿修订，离开会话再返回时从该会话的草稿恢复。 */
+    val composerEditRevision: Long get() = draftRevision
+
     /**
      * 交给主 App 的草稿快照：文字 + 尚未发送的附件。
      *

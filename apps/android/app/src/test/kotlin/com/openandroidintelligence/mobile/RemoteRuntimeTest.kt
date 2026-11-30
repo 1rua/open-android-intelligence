@@ -391,6 +391,27 @@ class RemoteRuntimeTest {
         assertEquals("主页面独立编辑", main.state.value.draft)
     }
 
+    @Test fun retryHandoffWithdrawsClearedTextAfterTheMainPageReturnsToTheSameThread() = runBlocking {
+        ready("one")
+        val token = "return-to-handoff"
+        val main = requireNotNull(runtime.controller.value)
+        val first = requireNotNull(main.state.value.activeThreadId)
+        val otherNative = "other-handoff-thread"
+        connection.channels.single().additionalSessionId = otherNative
+        val other = RemoteLocalIds.encode(otherNative)
+        val assistant = requireNotNull(runtime.createAssistantSessionController(token))
+        assistant.openThread(first)
+        assistant.editDraft("上次交接的草稿")
+        assertTrue(runtime.prepareAssistantHandoff(token) is AssistantHandoffResult.Accepted)
+
+        main.openThread(other)
+        main.openThread(first)
+        assertEquals("上次交接的草稿", main.state.value.draft)
+        assistant.editDraft("")
+        assertTrue(runtime.prepareAssistantHandoff(token) is AssistantHandoffResult.Accepted)
+        assertEquals("", main.state.value.draft)
+    }
+
     @Test fun `已发送的助手原稿交接到已打开会话并保留主窗口草稿`() = runBlocking {
         ready("one")
         val main = runtime.controller.value!!

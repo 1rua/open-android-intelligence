@@ -170,7 +170,7 @@ class RemoteRuntime(
         val target: AssistantHandoffTarget,
         val draft: AssistantDraftSnapshot,
         val receiverThread: String?,
-        val receiverDraftVersion: Long,
+        val receiverEditRevision: Long,
     )
     private val handoffs = ConcurrentHashMap<String, CommittedAssistantHandoff>()
     private val assistantWrappers = ConcurrentHashMap<String, AssistantAttachmentDraftCoordinator>()
@@ -3273,11 +3273,11 @@ class RemoteRuntime(
             if (previous?.draft == draft) return@withLock AssistantHandoffResult.Accepted(target)
             if (conversation != null && !receiver.openThreadFromAssistant(sender, conversation)) return@withLock notReady()
             val superseded = previous?.let {
-                if (receiver.state.value.draftVersion == it.receiverDraftVersion) it.draft else it.draft.copy(text = "")
+                if (receiver.composerEditRevision == it.receiverEditRevision) it.draft else it.draft.copy(text = "")
             }
             receiver.adoptAssistantDraft(draft.text, draft.attachments, superseded)
             assistantWrappers[token]?.let { wrapper -> draft.attachments.forEach { wrapper.disown(it.id.value) } }
-            handoffs[token] = CommittedAssistantHandoff(target, draft, receiverThread, receiver.state.value.draftVersion)
+            handoffs[token] = CommittedAssistantHandoff(target, draft, receiverThread, receiver.composerEditRevision)
             AssistantHandoffResult.Accepted(target)
         }
     }
