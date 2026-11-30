@@ -193,8 +193,9 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
             throw cause
         } finally {
             fun finish() {
-                completion.complete(failure)
+                // 已等待的请求保留原回执；处理回执后重新提交的消息读取最新登记。
                 modelWrites.remove(sessionId, completion)
+                completion.complete(failure)
             }
             // 排队中的切换取消后，也要等前一次切换结束，才可释放后续请求。
             if (previous == null) finish() else previous.invokeOnCompletion { finish() }

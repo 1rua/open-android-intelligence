@@ -10,6 +10,7 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
 import com.openandroidintelligence.gateway.schema.JsonValue
 import kotlin.test.assertFailsWith
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -168,19 +169,18 @@ class HarnessModelContractTest {
             assertFailsWith<RemoteSessionException> { carrier.selectModel("会话一", RemoteModelSelection(second)) }
         }
         switching.await()
-        val waiting = async {
-            assertFailsWith<RemoteSessionException> { carrier.prompt("会话一", "未发送消息", content) }
+        val waiting = async(Dispatchers.Unconfined) {
+            val failure = assertFailsWith<RemoteSessionException> { carrier.prompt("会话一", "未发送消息", content) }
+            assertEquals(listOf("session/selectModel"), channel.calls)
+            carrier.prompt("会话一", "新消息", content)
+            failure
         }
-        runCurrent()
         reject.complete(Unit)
 
         assertEquals("session/model-unavailable", write.await().code)
         val sendFailure = waiting.await()
         assertEquals(RemoteDeliveryOutcome.NOT_SENT, sendFailure.deliveryOutcome)
         assertEquals("session/model-unavailable", sendFailure.failure?.code)
-        assertEquals(listOf("session/selectModel"), channel.calls)
-
-        carrier.prompt("会话一", "新消息", content)
         assertEquals(listOf("session/selectModel", "session/prompt"), channel.calls)
     }
 
