@@ -51,6 +51,9 @@ data class RemoteSessionRow(val id: String, val title: String, val createdAt: Lo
     val archived: Boolean = false, val model: RemoteModelSelection? = null)
 data class RemoteCommandAnnouncement(val sessionId: String, val catalog: AgentCommandCatalog)
 data class RemoteSessionPage(val items: List<RemoteSessionRow>, val nextCursor: String? = null)
+/** 由 Android 载体按实际读取入口设置，不能由远端记录中的同名字段声明。 */
+enum class RemoteHistoryOrigin { DEFAULT, ACP_SESSION_HISTORY }
+
 data class RemoteHistoryPage(
     val records: List<JsonValue>,
     val nextCursor: String? = null,
@@ -59,6 +62,7 @@ data class RemoteHistoryPage(
     val activityKnown: Boolean = true,
     /** Codex Host 提供的末轮数字序号，仅在响应覆盖最新日志尾端时携带。 */
     val latestTurnNumber: Long? = null,
+    val origin: RemoteHistoryOrigin = RemoteHistoryOrigin.DEFAULT,
 )
 data class RemoteModelSelection(val key: ModelKey, val effortId: String? = null)
 data class RemoteModelCatalog(val models: List<SessionModelOption>,

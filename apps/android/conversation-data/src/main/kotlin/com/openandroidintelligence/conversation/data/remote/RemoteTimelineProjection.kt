@@ -800,8 +800,13 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         if (generationId?.let(::terminal) == null) generationState = GenerationState.RUNNING
     }
 
-    fun accept(value: JsonValue, history: Boolean = false, historyRead: Long? = null): List<VerifiedConversationEvent> {
-        return accept(value, history, clock(), historyRead)
+    fun accept(
+        value: JsonValue,
+        history: Boolean = false,
+        historyRead: Long? = null,
+        historyOrigin: RemoteHistoryOrigin = RemoteHistoryOrigin.DEFAULT,
+    ): List<VerifiedConversationEvent> {
+        return accept(value, history, clock(), historyRead, historyOrigin = historyOrigin)
     }
 
     private fun accept(
@@ -810,6 +815,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         receivedAt: Long,
         historyRead: Long? = null,
         catchUpReplay: Boolean = false,
+        historyOrigin: RemoteHistoryOrigin = RemoteHistoryOrigin.DEFAULT,
     ): List<VerifiedConversationEvent> {
         if (!history) terminalGeneration = null
         val source = Source(history, if (history) 0 else receivedAt, historyRead, catchUpReplay)
@@ -875,8 +881,9 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             if (!history && turn?.let(::terminal)?.state == GenerationState.FAILED) return emptyList()
             return inToolTurn(turn) { assistantStream(frame, source, value) }
         }
-        if (value.text("type") == "event" || value.at("event") != null) {
-            val event = value.at("event") ?: value
+        val wrappedEvent = value.at("event")
+        if (value.text("type") == "event" || wrappedEvent != null) {
+            val event = wrappedEvent ?: value
             val seq = event.number("seq")
             if (!history && seq != null && lastSeq != null) {
                 if (seq <= lastSeq!!) return emptyList()
@@ -901,7 +908,12 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 return (data?.at("message") ?: data)?.nonBlankText("id")
                     ?.let { hideTimelineRow(it, durableSource, mayBeArchived = true) }.orEmpty()
             }
-            return inToolTurn(turn) { durable(event, durableSource) }
+            // 来源由客户端读取路径确定，消息角色与来源由 Host 归档消息自身声明。
+            val acpArchive = history && historyOrigin == RemoteHistoryOrigin.ACP_SESSION_HISTORY &&
+                value.text("type") == "event" && wrappedEvent != null && seq != null && seq >= 0L &&
+                event.text("surfaceOp") == "append" && !RemoteBodyVisibility.declaresBodySource(value) &&
+                !RemoteBodyVisibility.declaresBodySource(event)
+            return inToolTurn(turn) { durable(event, durableSource, acpArchive) }
         }
         value.text("method")?.let { method ->
             val params = value.at("params") ?: obj()
@@ -954,7 +966,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         bufferPendingToolResult(callId, extractToolOutput(update), failed, status, source.time, unclaimedAcp = unclaimed)
     }
 
-    private fun durable(event: JsonValue, source: Source): List<VerifiedConversationEvent> {
+    private fun durable(event: JsonValue, source: Source, acpArchive: Boolean): List<VerifiedConversationEvent> {
         val data = event.at("data") ?: obj()
         val id = "event:${event.number("seq") ?: ++liveSequence}"
         val time = source.time
@@ -1009,11 +1021,16 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 return upsert(data, "user", false, event.number("seq"), source,
                     turn ?: if (source.historical) historicalTurnId else generationId,
                     inheritsHumanSource = backend == "harness" && humanSource == "user",
-                    confirmedClientId = request?.let(::ClientMessageId))
+                    confirmedClientId = request?.let(::ClientMessageId),
+                    inheritsAcpArchiveText = acpArchive && data.at("message") == null &&
+                        message.matchesAcpArchiveMessage(role = "user", sourceKind = "user") &&
+                        RemoteBodyVisibility.allowsUserBlock(message, inheritsHumanSource = false))
             }
             "assistant/message" -> return upsert(data, "assistant", false, event.number("seq"), source,
                 turn ?: if (source.historical) historicalTurnId else generationId,
-                requireAssistantBlockSource = source.historical && backend != "harness")
+                requireAssistantBlockSource = source.historical && backend != "harness",
+                inheritsAcpArchiveText = acpArchive &&
+                    data.at("message")?.matchesAcpArchiveMessage(role = "assistant", sourceKind = "model") == true)
             "tool/call", "tool_start", "tool_call" -> {
                 if (isHiddenProtocolToolPayload(data)) {
                     extractToolCallId(data, allowRecordIdFallback = true)?.let { hiddenToolCallIds[it] = Unit }
@@ -1034,6 +1051,21 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         }
         return emptyList()
     }
+
+    private fun JsonValue.matchesAcpArchiveMessage(role: String, sourceKind: String): Boolean {
+        val source = at("source") ?: return false
+        if (text("role") != role || source.text("kind") != sourceKind || array("content") == null) return false
+        if (role == "assistant" && source.text("provider") != backend) return false
+        val archiveSessionId = nativeSessionId.removePrefix("$backend:")
+        val prefix = "$backend-history:$archiveSessionId:"
+        val id = text("id") ?: return false
+        // Host 截断旧轮次时会重排事件序号，但仍保留原归档消息 ID。
+        return id.startsWith(prefix) && id.substring(prefix.length).toLongOrNull()?.let { it >= 0L } == true
+    }
+
+    /** Host 聚合的普通文本块只有类型与正文。有扩展字段的块仍走各自的来源校验。 */
+    private fun JsonValue.isPlainAcpArchiveText(): Boolean =
+        this is JsonValue.JObject && fields.size == 2 && text("type") == "text" && text("text") != null
 
     /** 统一判定 Codex / 原生协议的内部条目（如 `contextCompaction`、`codex.compaction`、`hookPrompt`），实时与历史入口共用。 */
     private fun isHiddenProtocolToolPayload(value: JsonValue): Boolean {
@@ -2306,7 +2338,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     private fun upsert(value: JsonValue, fallbackRole: String, streaming: Boolean, seq: Long?, source: Source,
         messageGeneration: String? = generationId, messageTimestamp: Long = source.time,
         inheritsHumanSource: Boolean = false, confirmedClientId: ClientMessageId? = null,
-        requireAssistantBlockSource: Boolean = false): List<VerifiedConversationEvent> {
+        requireAssistantBlockSource: Boolean = false, inheritsAcpArchiveText: Boolean = false): List<VerifiedConversationEvent> {
         val message = value.at("message") ?: value
         val metadataObj = message.at("metadata") ?: value.at("metadata")
         // 显式保留协议层声明的发送者（含明确空字符串），并将 user/assistant 别名归一为标准角色，防止缺失发送者误默认归类为 assistant 或无法匹配本地原子
@@ -2362,6 +2394,10 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             return hideTimelineRow(id, source)
         }
         val clientId = confirmedClientId ?: userRequestsByItem[id] ?: rows[id]?.clientMessageId
+        fun inheritsArchiveText(block: JsonValue): Boolean = inheritsAcpArchiveText && block.isPlainAcpArchiveText()
+        fun hasVerifiedAssistantBlockSource(block: JsonValue): Boolean =
+            RemoteBodyVisibility.hasAssistantBlockSource(block) || inheritsArchiveText(block)
+
         val visibleBlocks = when {
             role == "user" && !isToolResultMessage -> {
                 val hasUserEnvelope = (RemoteBodyVisibility.sourceKind(message) ?: RemoteBodyVisibility.sourceKind(value)) == "user"
@@ -2369,13 +2405,13 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                     // Codex 历史把用户来源放在消息外层，结构化附件仍须经过独立媒体校验。
                     val hasStructuredUserAttachment = hasUserEnvelope && block.text("type") in ATTACHMENT_BLOCK_TYPES &&
                         block.at("attachment")?.nonBlankText("attachmentId") != null
-                    RemoteBodyVisibility.allowsUserBlock(block, inheritsHumanSource || hasStructuredUserAttachment)
+                    RemoteBodyVisibility.allowsUserBlock(block, inheritsHumanSource || hasStructuredUserAttachment || inheritsArchiveText(block))
                 }
             }
             requireAssistantBlockSource && !isToolResultMessage -> blocks.filter { block ->
                 val type = block.text("type")
                 type in TOOL_USE_BLOCK_TYPES || type in TOOL_RESULT_BLOCK_TYPES || type in ATTACHMENT_BLOCK_TYPES ||
-                    RemoteBodyVisibility.hasAssistantBlockSource(block)
+                    hasVerifiedAssistantBlockSource(block)
             }
             role == "assistant" -> blocks.filter { block ->
                 block.text("type") !in ASSISTANT_BODY_BLOCK_TYPES || RemoteBodyVisibility.allowsAssistantBody(block)
@@ -2452,7 +2488,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val hasUnverifiedBody = requireAssistantBlockSource && role == "assistant" && !hasExplicitlyHiddenBody && (
             rawCandidateParts.none { it is MessagePart.Text } || blocks.any { block ->
                 block.text("type") in TEXT_BLOCK_TYPES && !block.text("text").isNullOrEmpty() &&
-                    RemoteBodyVisibility.allowsAssistantBody(block) && !RemoteBodyVisibility.hasAssistantBlockSource(block)
+                    RemoteBodyVisibility.allowsAssistantBody(block) && !hasVerifiedAssistantBlockSource(block)
             }
         )
         val candidate = TimelineMessage(

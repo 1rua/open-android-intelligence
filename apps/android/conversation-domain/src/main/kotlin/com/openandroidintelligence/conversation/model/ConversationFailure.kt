@@ -15,7 +15,10 @@ data class ConversationFailure(
     override fun toString(): String = "ConversationFailure(origin=$origin)"
 }
 
-class ConversationFailureException(val failure: ConversationFailure) : IllegalStateException("CONVERSATION_FAILED")
+class ConversationFailureException(
+    val failure: ConversationFailure,
+    code: String = "CONVERSATION_FAILED",
+) : IllegalStateException(code)
 
 data class ConversationStreamFailure(
     val conversationId: String,

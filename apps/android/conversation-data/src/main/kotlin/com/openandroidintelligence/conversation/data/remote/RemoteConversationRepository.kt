@@ -321,7 +321,7 @@ class RemoteConversationRepository(
         val (snapshotRows, snapshotMessages) = withSessionLock(conversationId) {
             val rows = synchronized(target) {
                 result.records.forEach { record ->
-                    target.accept(record, history = true, historyRead = mediaRead).forEach { event ->
+                    target.accept(record, history = true, historyRead = mediaRead, historyOrigin = result.origin).forEach { event ->
                         when (event) {
                             is VerifiedConversationEvent.TimelineUpsert -> acceptedPageIds += event.message.id
                             is VerifiedConversationEvent.TimelineTombstoned -> if (event.projectionOnly) {
@@ -554,6 +554,22 @@ class RemoteConversationRepository(
             }
         }
         if (content.isEmpty()) throw RemoteSessionException("INVALID_MESSAGE")
+        val nativeSessionId = RemoteLocalIds.decode(conversationId)
+        if (carrier is AcpSessionCarrier) {
+            try {
+                carrier.preparePrompt(nativeSessionId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                // 载入失败发生在 prompt 之前，保留确定的未送达结论及 Host 诊断。
+                batchMembers.remove(message.clientMessageId.value)
+                throw ConversationFailureException(
+                    failure.conversationFailure() ?: ConversationFailure(ConversationFailureOrigin.UNKNOWN),
+                    code = "REMOTE_SUBMISSION_NOT_SENT",
+                )
+            }
+            current()
+        }
         val localGeneration = "request:${message.clientMessageId.value}"
         val turn = PendingTurn(message, batchMembers.remove(message.clientMessageId.value) ?: listOf(message.clientMessageId),
             localGeneration, CompletableDeferred(lifetime))
@@ -569,7 +585,7 @@ class RemoteConversationRepository(
         }
         scope.launch {
             try {
-                val result = carrier.prompt(RemoteLocalIds.decode(conversationId), message.clientMessageId.value, content, models[conversationId])
+                val result = carrier.prompt(nativeSessionId, message.clientMessageId.value, content, models[conversationId])
                 current()
                 val nativeTurn = result.at("turn")
                 val explicitGeneration = nativeTurn?.text("id") ?: result.text("generationId")
