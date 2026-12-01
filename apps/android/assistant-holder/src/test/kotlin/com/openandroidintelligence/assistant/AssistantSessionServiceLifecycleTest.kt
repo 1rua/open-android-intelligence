@@ -1,8 +1,12 @@
 package com.openandroidintelligence.assistant
 
 import android.os.Bundle
-import android.view.WindowManager
 import android.service.voice.VoiceInteractionSession
+import android.view.Gravity
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowManager
+import androidx.core.view.descendants
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSION
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffState
@@ -10,6 +14,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -366,6 +371,56 @@ class AssistantSessionServiceLifecycleTest {
         )
     }
 
+    @Test fun creatingContentDisablesWindowFrameImeFitting() {
+        val session = createdSession()
+        val window = requireNotNull(session.window?.window)
+        // 拟合窗口边界和 Decor 是否给内容加留白是两套独立的配置。
+        window.attributes = window.attributes.apply { fitInsetsTypes = WindowInsets.Type.ime() }
+
+        session.onCreateContentView()
+
+        assertEquals("窗口边界必须延伸到键盘下方", 0, window.attributes.fitInsetsTypes)
+        assertEquals(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING, window.attributes.softInputMode)
+        session.onDestroy()
+    }
+
+    @Test fun showingAnExistingContentViewRestoresTheImePolicyAndBottomAnchor() {
+        val session = createdSession()
+        val window = requireNotNull(session.window?.window)
+        // 平台先安装内容，再调用 onShow；已有宿主时 onShow 不会再次建内容。
+        val host = session.onCreateContentView() as AssistantComposeHost
+        session.setContentView(host)
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN)
+        window.attributes = window.attributes.apply { fitInsetsTypes = WindowInsets.Type.ime() }
+
+        session.onShow(Bundle(), 0)
+
+        assertEquals(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING, window.attributes.softInputMode)
+        assertEquals(0, window.attributes.fitInsetsTypes)
+        assertEquals(Gravity.BOTTOM, window.attributes.gravity)
+        val insets = VoiceInteractionSession.Insets()
+        session.onComputeInsets(insets)
+        assertEquals(0, insets.contentInsets.bottom)
+        assertEquals(VoiceInteractionSession.Insets.TOUCHABLE_INSETS_FRAME, insets.touchableInsets)
+        val heightWithIme = 600
+        host.reportContentHeight(heightWithIme)
+        assertEquals(heightWithIme, window.attributes.height)
+
+        session.onHide()
+        session.onShow(Bundle(), 0)
+
+        assertEquals(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING, window.attributes.softInputMode)
+        assertEquals(0, window.attributes.fitInsetsTypes)
+        assertEquals(Gravity.BOTTOM, window.attributes.gravity)
+        assertTrue("再次唤起不能保留上一轮包含键盘的窗口高度", window.attributes.height in 1 until heightWithIme)
+        val newHost = (window.decorView as ViewGroup).descendants.filterIsInstance<AssistantComposeHost>().single()
+        assertNotSame(host, newHost)
+        val freshHeight = 200
+        newHost.reportContentHeight(freshHeight)
+        assertEquals(freshHeight, window.attributes.height)
+        session.onDestroy()
+    }
+
     /**
      * 真机上系统会先 `doCreate` 再展示会话；`startAssistantActivity` / `hide` 都要求
      * 已经拿到 token。测试里显式走一次 `doCreate`，否则这两条路径只会抛
@@ -403,6 +458,9 @@ class AssistantSessionServiceLifecycleTest {
         shadowOf(android.os.Looper.getMainLooper()).idle()
         val window = session.window?.window
         assertEquals(WindowManager.LayoutParams.MATCH_PARENT, window?.attributes?.height)
+        assertEquals(Gravity.TOP or Gravity.START, window?.attributes?.gravity)
+        assertEquals(0, window?.attributes?.fitInsetsTypes)
+        assertEquals(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING, window?.attributes?.softInputMode)
 
         // 语音已被主进程接收：界面侧只有这一个事件（不经过文字发送的 onExitFrozen）。
         session.uiStateOrNull()?.dispatch(AssistantUiEvent.VoiceSent)

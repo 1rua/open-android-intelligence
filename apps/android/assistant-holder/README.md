@@ -71,8 +71,11 @@ real Photo Picker/SAF adapter, encryption implementation, or upload path.
 7. **圈选来自系统截图**：只有 `onHandleScreenshot` 提供的截图可被圈选；圈选态窗口临时
    铺满屏幕（`TOP|START`），没有截图时给出明确提示，不降级到任何后台采集。确认后才裁剪
    并通过 `screen` 命令以管道提交，10 秒看门狗与 8MB 上限保持不变。
-8. **键盘与系统栏**：`SOFT_INPUT_ADJUST_NOTHING` + `setDecorFitsSystemWindows(false)`，
-   键盘留白由 Compose 的 `imePadding()` 承担，避免系统缩放与内容让位叠加。
+8. **键盘与系统栏**。创建窗口及每次显示时统一设置 `SOFT_INPUT_ADJUST_NOTHING`、
+   `WindowCompat.setDecorFitsSystemWindows(window, false)` 和 `fitInsetsTypes = 0`。
+   窗口边界不避让键盘，Compose 按当前键盘高度留白。普通会话在根节点取导航栏、挖孔
+   和键盘留白的并集，定格截图用自己的全屏输入区处理留白。`onComputeInsets` 沿用
+   系统默认的底部留白和触摸区域规则。
 9. **无障碍与减少动态**：图标按钮均有 `contentDescription`，动画令牌来自
    `conversation-ui` 的 `MotionSpecs` 并随系统动画缩放退化。
 

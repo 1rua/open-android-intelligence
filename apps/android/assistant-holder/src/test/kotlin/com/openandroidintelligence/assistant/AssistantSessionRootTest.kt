@@ -1,25 +1,24 @@
 package com.openandroidintelligence.assistant
 
 import android.graphics.Bitmap
-import android.graphics.Canvas
+import android.graphics.Insets
 import android.view.View
+import android.view.WindowInsets
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -514,6 +513,97 @@ class AssistantSessionRootTest {
     }
 
     @Test
+    fun composerTracksEachImeHeightOnceAndReturnsToTheNavigationBar() {
+        lateinit var hostView: View
+        var measuredHeight = 0
+        val controller = AssistantSessionUiController()
+        val screenshot = Bitmap.createBitmap(40, 40, Bitmap.Config.ARGB_8888)
+        val previews = AssistantLocalPreviews()
+        var frozen by mutableStateOf(false)
+        compose.setContent {
+            hostView = LocalView.current
+            MaterialTheme {
+                Box(Modifier.size(360.dp, 640.dp)) {
+                    if (frozen) {
+                        AssistantFrozenSelectionScene(
+                            screenshot = screenshot,
+                            previews = previews,
+                            draft = "",
+                            onDraftChange = {},
+                            enabled = true,
+                            isGenerating = false,
+                            isStopping = false,
+                            hasUnknownOutcome = false,
+                            onSend = { true },
+                            onStop = {},
+                            controller = controller,
+                        )
+                    } else {
+                        AssistantSessionRoot(
+                            draft = "",
+                            onDraftChange = {},
+                            enabled = true,
+                            isGenerating = false,
+                            isStopping = false,
+                            hasUnknownOutcome = false,
+                            onSend = { true },
+                            onStop = {},
+                            onExit = {},
+                            modifier = Modifier.align(Alignment.BottomCenter),
+                            controller = controller,
+                            onContentHeightChanged = { measuredHeight = it },
+                        )
+                    }
+                }
+            }
+        }
+        val navigationBarPx = 24
+        fun dispatchIme(imeBottomPx: Int) {
+            compose.runOnUiThread {
+                hostView.dispatchApplyWindowInsets(
+                    WindowInsets.Builder()
+                        .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, 0, 0, navigationBarPx))
+                        .setInsets(WindowInsets.Type.ime(), Insets.of(0, 0, 0, imeBottomPx))
+                        .setVisible(WindowInsets.Type.ime(), imeBottomPx > 0)
+                        .build(),
+                )
+            }
+            compose.waitForIdle()
+        }
+        fun inputBottomPx(): Float = with(compose.density) {
+            compose.onNodeWithTag(AssistantCompactBarTags.INPUT).getUnclippedBoundsInRoot().bottom.toPx()
+        }
+
+        // 较高键盘、换成较矮键盘、关闭后再次打开。紧凑态的测量高度也只计入一次留白。
+        fun checkImeTravel(checkMeasuredHeight: Boolean = false) {
+            dispatchIme(0)
+            val bottomWithoutIme = inputBottomPx()
+            val heightWithoutIme = measuredHeight
+            for (imeBottomPx in listOf(540, 320, 0, 480, 0)) {
+                dispatchIme(imeBottomPx)
+                val expectedLiftPx = (imeBottomPx - navigationBarPx).coerceAtLeast(0)
+                assertEquals(expectedLiftPx.toFloat(), bottomWithoutIme - inputBottomPx(), 1f)
+                if (checkMeasuredHeight) assertEquals(heightWithoutIme + expectedLiftPx, measuredHeight)
+            }
+        }
+
+        checkImeTravel(checkMeasuredHeight = true)
+        val compactBottomWithoutIme = inputBottomPx()
+        compose.runOnIdle { controller.dispatch(AssistantUiEvent.SendRequested(accepted = true)) }
+        checkImeTravel()
+        compose.runOnIdle { frozen = true }
+        checkImeTravel()
+        // 键盘仍显示时退出全屏，普通会话立即按当前键盘高度贴底。
+        val imeBottomPx = 480
+        dispatchIme(imeBottomPx)
+        compose.runOnIdle {
+            frozen = false
+            controller.dispatch(AssistantUiEvent.SessionShown)
+        }
+        assertEquals(compactBottomWithoutIme - (imeBottomPx - navigationBarPx), inputBottomPx(), 1f)
+    }
+
+    @Test
     fun heightIsReportedForEveryMeasurementNotOnlyTheFirst() {
         val heights = mutableListOf<Int>()
         var draft by mutableStateOf("")
@@ -551,7 +641,7 @@ class AssistantSessionRootTest {
     }
 
     @Test
-    fun `浮窗展开后历史过程卡静态呈现且新实时过程卡使用现有显现动画`() {
+    fun `浮窗展开后历史过程卡静态呈现且新实时过程卡逐帧展开`() {
         val historyStep = NativeExecutionStep("s-hist-root", "ev-h", "grep_code", "foo", "hit", NativeExecutionStatus.COMPLETED, 1L)
         val liveStep = NativeExecutionStep("s-live-root", "ev-l", "read_file", "bar.kt", null, NativeExecutionStatus.RUNNING, 1L)
         var timeline by mutableStateOf(
@@ -566,26 +656,20 @@ class AssistantSessionRootTest {
                     batchGroupId = null,
                     generationId = "g-turn",
                     executionSteps = listOf(historyStep),
+                    presentation = StreamPresentationMetadata(
+                        origin = StreamPresentationOrigin.SNAPSHOT,
+                        revision = 1L,
+                        toolOrigins = mapOf(historyStep.stepId to StreamPresentationOrigin.SNAPSHOT),
+                    ),
                 ),
             ),
         )
         var generation by mutableStateOf(GenerationState.IDLE)
         val controller = AssistantSessionUiController()
-        lateinit var rootView: View
-        // 面板底色设为纯红、工具卡底色设为纯绿，以便像素级区分水平左→右揭示与直接整卡呈现
-        val highContrastScheme = lightColorScheme(
-            surface = Color(0xFFFF0000),
-            surfaceContainer = Color(0xFFFF0000),
-            surfaceContainerLow = Color(0xFFFF0000),
-            surfaceContainerLowest = Color(0xFFFF0000),
-            surfaceContainerHigh = Color(0xFF00AA00),
-            surfaceContainerHighest = Color(0xFFFF0000),
-        )
 
         compose.setContent {
             CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = false)) {
-                MaterialTheme(colorScheme = highContrastScheme) {
-                    rootView = LocalView.current
+                MaterialTheme {
                     Box(Modifier.size(360.dp, 640.dp)) {
                         AssistantSessionRoot(
                             draft = "",
@@ -614,8 +698,8 @@ class AssistantSessionRootTest {
         val historyCard = compose.onNodeWithTag("turn-process-summary:a-turn")
         historyCard.assertIsDisplayed()
         compose.onNodeWithText("[grep_code]").assertDoesNotExist()
+        val historyHeight = historyCard.fetchSemanticsNode().boundsInRoot.height
 
-        // 在历史回合后开始一个新的实时回合，历史卡保持原位。
         compose.mainClock.autoAdvance = false
         compose.runOnIdle {
             timeline += timeline.single().copy(
@@ -625,48 +709,30 @@ class AssistantSessionRootTest {
                 generationId = "g-live",
                 executionGenerationState = GenerationState.RUNNING,
                 executionSteps = listOf(liveStep),
-                presentation = StreamPresentationMetadata(StreamPresentationOrigin.LIVE, 1L),
+                presentation = StreamPresentationMetadata(
+                    origin = StreamPresentationOrigin.LIVE,
+                    revision = 1L,
+                    toolOrigins = mapOf(liveStep.stepId to StreamPresentationOrigin.LIVE),
+                ),
             )
             generation = GenerationState.RUNNING
         }
-        val liveCard = compose.onNodeWithTag("turn-process-summary:live-turn")
-        compose.waitUntil(5_000) {
+        val liveCardTag = "turn-process-summary:live-turn"
+        // 每帧重新查询卡片。首次查询可能早于新卡片挂载，查询对象会保留首次匹配的节点。
+        val heights = List(16) {
             compose.mainClock.advanceTimeByFrame()
             compose.waitForIdle()
-            runCatching { liveCard.fetchSemanticsNode() }.isSuccess
+            assertEquals(historyHeight, historyCard.fetchSemanticsNode().boundsInRoot.height, 1f)
+            compose.onAllNodesWithTag(liveCardTag).fetchSemanticsNodes().singleOrNull()?.boundsInRoot?.height ?: 0f
         }
-        val histBounds = historyCard.fetchSemanticsNode().boundsInRoot
-        fun capturePixelMap(bounds: androidx.compose.ui.geometry.Rect) = compose.runOnIdle {
-            val bitmap = Bitmap.createBitmap(
-                bounds.width.toInt().coerceAtLeast(1),
-                bounds.height.toInt().coerceAtLeast(1),
-                Bitmap.Config.ARGB_8888,
-            )
-            val canvas = Canvas(bitmap)
-            canvas.translate(-bounds.left, -bounds.top)
-            rootView.draw(canvas)
-            bitmap.asImageBitmap()
-        }.toPixelMap()
-
-        val histMap = capturePixelMap(histBounds)
-        val histRightSample = histMap[(histMap.width * 0.92f).toInt(), (histMap.height * 0.15f).toInt()]
-        assertTrue(
-            "历史工具卡不得重播入场动画，右侧应保持完整绿色卡片: histRight=$histRightSample",
-            histRightSample.green > 0.45f,
-        )
-
-        val animated = (1..8).any {
-            val pixels = capturePixelMap(liveCard.fetchSemanticsNode().boundsInRoot)
-            val left = pixels[(pixels.width * 0.08f).toInt(), (pixels.height * 0.15f).toInt()]
-            val right = pixels[(pixels.width * 0.92f).toInt(), (pixels.height * 0.15f).toInt()]
-            val revealed = left.green > 0.05f && right.red > 0.90f && right.green < 0.10f
-            if (!revealed) compose.mainClock.advanceTimeByFrame()
-            revealed
-        }
-        assertTrue("新增过程卡应逐步向右显现", animated)
-
         compose.mainClock.autoAdvance = true
         compose.waitForIdle()
+        val liveCard = compose.onNodeWithTag(liveCardTag)
+        liveCard.assertIsDisplayed()
+        val fullHeight = liveCard.fetchSemanticsNode().boundsInRoot.height
+        val intermediateHeights = heights.filter { it > 0f && it < fullHeight }.distinct()
+        assertTrue("实时过程卡应逐帧展开，逐帧高度=$heights，最终高度=$fullHeight", intermediateHeights.size > 1)
+
         compose.onNodeWithText("[read_file]").assertDoesNotExist()
         liveCard.performClick()
         compose.onNodeWithText("bar.kt").assertDoesNotExist()
