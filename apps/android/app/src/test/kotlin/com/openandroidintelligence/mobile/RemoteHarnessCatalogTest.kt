@@ -3,6 +3,8 @@ package com.openandroidintelligence.mobile
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
+import com.openandroidintelligence.conversation.remote.ModelKey
+import com.openandroidintelligence.conversation.data.remote.RemoteModelSelection
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
 import com.openandroidintelligence.gateway.remote.auth.RemoteLoginResult
@@ -88,6 +90,93 @@ class RemoteHarnessCatalogTest {
         assertTrue("进入会话实际建立 Session V3 实时流", account.harnessSessionFollows > 0)
     }
 
+    @Test fun `模型目录与会话投影进入工作区并回显宿主确认的选择`() = runBlocking {
+        runtime.restoreSessionIfAvailable().join()
+        runtime.discover(account.listHosts().single()).join()
+        runtime.select(runtime.state.value.endpoints.single { it.endpoint.key.backendId.value == "harness" }).join()
+        val controller = requireNotNull(runtime.controller.value)
+        withTimeout(5_000) { controller.state.first { it.activeThreadId == RemoteLocalIds.encode("harness-session") && it.historyHydrated } }
+        val catalog = withTimeout(5_000) { runtime.workspaceContext.first { it.models != null && !it.modelBusy } }.models!!
+        assertEquals(setOf(ModelKey("shared", "first"), ModelKey("shared", "second")), catalog.models.map { it.key }.toSet())
+        assertEquals(RemoteModelSelection(ModelKey("shared", "first")), catalog.selected)
+        assertTrue(account.catalogReads > 0)
+        assertTrue(account.projectionReads.contains("harness-session"))
+
+        runtime.selectModel(RemoteModelSelection(ModelKey("shared", "second"))).join()
+        assertEquals(RemoteModelSelection(ModelKey("shared", "second"), "high"), runtime.workspaceContext.value.models?.selected)
+        runtime.refreshModels().join()
+        assertEquals(RemoteModelSelection(ModelKey("shared", "second"), "high"), runtime.workspaceContext.value.models?.selected)
+
+        val connections = account.connectionCount
+        val projectionReads = account.projectionReads.size
+        account.changeHostModel("harness-session", "first")
+        runtime.reconnectInPlace().join()
+        withTimeout(5_000) { runtime.workspaceContext.first { it.models?.selected == RemoteModelSelection(ModelKey("shared", "first")) } }
+        assertTrue("重连必须新建通道", account.connectionCount > connections)
+        assertTrue("重连必须从宿主读回当前会话模型", account.projectionReads.drop(projectionReads).contains("harness-session"))
+
+        account.rejectedProjectionSession = "harness-session"
+        val readsBeforeFailure = account.projectionReads.size
+        runtime.reconnectInPlace().join()
+        withTimeout(5_000) { runtime.workspaceContext.first { it.models == null && !it.modelBusy } }
+        assertTrue(account.projectionReads.drop(readsBeforeFailure).contains("harness-session"))
+
+        val readingOther = CompletableDeferred<Unit>()
+        val releaseRead = CompletableDeferred<Unit>()
+        account.beforeProjection = { id ->
+            if (id == "harness-other") {
+                readingOther.complete(Unit)
+                releaseRead.await()
+            }
+        }
+        controller.openThread(RemoteLocalIds.encode("harness-other"))
+        withTimeout(5_000) { readingOther.await() }
+        try {
+            runtime.refreshModels(RemoteLocalIds.encode("harness-session")).join()
+        } finally {
+            releaseRead.complete(Unit)
+        }
+        val other = withTimeout(5_000) { runtime.workspaceContext.first { it.models != null && !it.modelBusy } }
+        assertEquals(RemoteModelSelection(ModelKey("shared", "first")), other.models?.selected)
+        assertTrue(account.projectionReads.contains("harness-other"))
+
+        controller.openThread(RemoteLocalIds.encode("harness-session"))
+        withTimeout(5_000) { controller.state.first { it.activeThreadId == RemoteLocalIds.encode("harness-session") && it.historyHydrated } }
+        runtime.refreshModels().join()
+        assertNull("读取失败不能保留上一会话的模型", runtime.workspaceContext.value.models)
+        assertFalse(runtime.workspaceContext.value.modelBusy)
+    }
+
+    @Test fun `离开后回到同一会话不显示过期的模型切换错误`() = runBlocking {
+        runtime.restoreSessionIfAvailable().join()
+        runtime.discover(account.listHosts().single()).join()
+        runtime.select(runtime.state.value.endpoints.single { it.endpoint.key.backendId.value == "harness" }).join()
+        val controller = requireNotNull(runtime.controller.value)
+        withTimeout(5_000) { runtime.workspaceContext.first { it.models != null && !it.modelBusy } }
+
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        account.beforeSelection = {
+            started.complete(Unit)
+            release.await()
+            throw RemoteRpcException("MODEL_REJECTED")
+        }
+        val selection = runtime.selectModel(RemoteModelSelection(ModelKey("shared", "second")))
+        try {
+            withTimeout(5_000) { started.await() }
+            for (sessionId in listOf("harness-other", "harness-session")) {
+                controller.openThread(RemoteLocalIds.encode(sessionId))
+                withTimeout(5_000) { controller.state.first { it.activeThreadId == RemoteLocalIds.encode(sessionId) } }
+            }
+        } finally {
+            release.complete(Unit)
+        }
+        selection.join()
+        val models = withTimeout(5_000) { runtime.workspaceContext.first { it.models != null && !it.modelBusy } }.models
+        assertEquals(RemoteModelSelection(ModelKey("shared", "first")), models?.selected)
+        assertNull(runtime.agentConnection.value.errorCode)
+    }
+
     @Test fun `通过工作台获取当前远程会话的实际命令并在输入斜杠时刷新`() = runBlocking {
         runtime.restoreSessionIfAvailable().join()
         runtime.discover(account.listHosts().single()).join()
@@ -122,9 +211,20 @@ class RemoteHarnessCatalogTest {
         var harnessWorkspaceReads = 0
         var harnessHistoryReads = 0
         var harnessSessionFollows = 0
+        var catalogReads = 0
+        val projectionReads = java.util.concurrent.CopyOnWriteArrayList<String>()
+        @Volatile var rejectedProjectionSession: String? = null
+        @Volatile var beforeProjection: (suspend (String) -> Unit)? = null
+        @Volatile var beforeSelection: (suspend () -> Unit)? = null
+        private val selections = java.util.concurrent.ConcurrentHashMap<String, Map<String, String>>()
         @Volatile var commandName = "live-first"
         private var generation = 0L
         private val peers = mutableMapOf<String, AuthenticatedRemotePeer>()
+        val connectionCount: Long get() = generation
+
+        fun changeHostModel(sessionId: String, provider: String) {
+            selections[sessionId] = mapOf("provider" to provider, "model" to "shared")
+        }
 
         override suspend fun login(origin: String, email: String, password: String): RemoteLoginResult = error("本测试只恢复已认证账号")
         override suspend fun restore() = RemoteActiveAccount("https://remote.example", "catalog-account", 1).also { account.value = it }
@@ -150,7 +250,7 @@ class RemoteHarnessCatalogTest {
                                 "streamId" to JsonFields.string(params, "streamId"), "value" to mapOf(
                                     "type" to "baseline", "value" to mapOf("items" to listOf(mapOf(
                                         "workspaceId" to "harness-workspace", "path" to "/harness-workspace",
-                                        "sessionIds" to listOf("harness-session")))))))))
+                                        "sessionIds" to listOf("harness-session", "harness-other")))))))))
                         }
                         return value(emptyMap<String, Any>())
                     }
@@ -163,18 +263,54 @@ class RemoteHarnessCatalogTest {
                     check(method == "harness.remote.call") { "本测试不应调用其他载体" }
                     val result = when (JsonFields.string(params, "endpoint")) {
                         "session/list" -> mapOf("items" to listOf(mapOf("sessionId" to "harness-session", "title" to "DSH 会话",
-                            "updatedAt" to 1, "running" to false, "blank" to false)))
+                            "updatedAt" to 2, "running" to false, "blank" to false),
+                            mapOf("sessionId" to "harness-other", "title" to "另一会话", "updatedAt" to 1, "running" to false, "blank" to false)))
                         "session/page" -> {
                             harnessHistoryReads++
                             mapOf("cursor" to 1, "records" to listOf(mapOf("type" to "event", "event" to mapOf(
                                 "seq" to 1, "type" to "assistant/message", "data" to mapOf("message" to mapOf(
                                     "id" to "historical-reply", "content" to listOf(mapOf("type" to "text", "text" to "DSH已保存的回复"))))))), "hasMore" to false)
                         }
-                        "session/models" -> mapOf("groups" to emptyList<Any>())
+                        "session/modelCatalog" -> {
+                            val payload = JsonFields.obj(JsonFields.field(params, "payload"))
+                            val args = requireNotNull(JsonFields.obj(JsonFields.field(payload, "args")))
+                            assertTrue("模型目录请求不得携带会话参数", args.fields.isEmpty())
+                            catalogReads++
+                            mapOf("default" to mapOf("provider" to "first", "model" to "shared"),
+                                "routableProviders" to listOf("first", "second"),
+                                "groups" to listOf(
+                                    mapOf("id" to "first", "name" to "一号提供商", "models" to listOf(mapOf("id" to "shared", "name" to "一号模型"))),
+                                    mapOf("id" to "second", "name" to "二号提供商", "models" to listOf(mapOf("id" to "shared", "name" to "二号模型")))
+                                ), "failures" to emptyList<Any>())
+                        }
+                        "session/projections" -> {
+                            val payload = JsonFields.obj(JsonFields.field(params, "payload"))
+                            val args = JsonFields.obj(JsonFields.field(payload, "args"))
+                            val request = JsonFields.obj(JsonFields.field(args, "request"))
+                            val sessionId = requireNotNull(JsonFields.string(request, "sessionId"))
+                            projectionReads.add(sessionId)
+                            beforeProjection?.invoke(sessionId)
+                            if (sessionId == rejectedProjectionSession) throw RemoteRpcException("PROJECTION_REJECTED")
+                            val selected = selections[sessionId]
+                            mapOf("kind" to "sequenced", "asOfSeq" to 1, "values" to
+                                if (selected == null) emptyMap<String, Any>() else mapOf("modelSelection" to mapOf("next" to selected, "lastUsed" to null)))
+                        }
+                        "session/selectModel" -> {
+                            beforeSelection?.invoke()
+                            val payload = JsonFields.obj(JsonFields.field(params, "payload"))
+                            val args = JsonFields.obj(JsonFields.field(payload, "args"))
+                            val request = JsonFields.obj(JsonFields.field(args, "request"))
+                            val sessionId = requireNotNull(JsonFields.string(request, "sessionId"))
+                            assertEquals("second", JsonFields.string(request, "provider"))
+                            assertEquals("shared", JsonFields.string(request, "model"))
+                            val selected = mapOf("provider" to "second", "model" to "shared", "reasoningEffort" to "high")
+                            selections[sessionId] = selected
+                            mapOf("selected" to selected)
+                        }
                         "commands/list" -> {
                             val payload = JsonFields.obj(JsonFields.field(params, "payload"))
                             val args = JsonFields.obj(JsonFields.field(payload, "args"))
-                            assertEquals("harness-session", JsonFields.string(args, "agentId"))
+                            assertTrue(JsonFields.string(args, "agentId") in setOf("harness-session", "harness-other"))
                             listOf(mapOf("name" to commandName, "description" to "宿主命令", "input" to mapOf("hint" to "<文件>")))
                         }
                         else -> error("本测试不应调用其他 Harness 接口")

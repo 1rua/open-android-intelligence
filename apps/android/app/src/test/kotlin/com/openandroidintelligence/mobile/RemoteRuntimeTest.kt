@@ -1180,7 +1180,8 @@ class RemoteRuntimeTest {
                     mapOf("sessionId" to it, "title" to "会话", "updatedAt" to 1)
                 }))
                 "session/page" -> { pageReadCount.incrementAndGet(); Json.of(sessionPage()) }
-                "session/models" -> { modelReadCount.incrementAndGet(); models() }
+                "session/modelCatalog" -> { modelReadCount.incrementAndGet(); models() }
+                "session/projections" -> Json.of(mapOf("kind" to "sequenced", "asOfSeq" to 0, "values" to emptyMap<String, Any>()))
                 "session/prompt" -> {
                     onPrompt()
                     Json.of(emptyMap<String, Any>())
@@ -1195,6 +1196,6 @@ class RemoteRuntimeTest {
             connection.releasePeer(scope.connectionId)
         }
     }
-    private fun catalog(name: String): JsonValue = Json.of(mapOf("groups" to listOf(mapOf("id" to "provider", "models" to listOf(mapOf("id" to "model", "name" to name)))),
-        "current" to mapOf("provider" to "provider", "model" to "model")))
+    private fun catalog(name: String): JsonValue = Json.of(mapOf("groups" to listOf(mapOf("id" to "provider", "name" to "提供商", "models" to listOf(mapOf("id" to "model", "name" to name)))),
+        "default" to mapOf("provider" to "provider", "model" to "model"), "routableProviders" to listOf("provider"), "failures" to emptyList<Any>()))
 }

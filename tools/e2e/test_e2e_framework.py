@@ -812,12 +812,21 @@ await rpc('harness.remote.stream.open', {
   payload: { args: { request: { address: { kind: 'session', sessionId: sid }, assistantStream: true } } },
 });
 
-const models = await rpc('harness.remote.call', {
-  endpoint: 'session/models',
-  payload: { args: { request: { sessionId: sid } } },
-});
+function sessionCall(endpoint, args) {
+  return rpc('harness.remote.call', { endpoint, payload: { args } });
+}
+
+const models = await sessionCall('session/modelCatalog', {});
 assert.equal(models.ok, true);
-assert.ok(models.value.groups.length > 0);
+assert.deepEqual(models.value.default, { provider: 'sim', model: 'e2e-sim-model' });
+const group = models.value.groups.find(({ id }) => id === models.value.default.provider);
+const alternate = group.models.find(({ id }) => id !== models.value.default.model);
+const selected = { provider: group.id, model: alternate.id };
+const switched = await sessionCall('session/selectModel', { request: { sessionId: sid, ...selected } });
+assert.equal(switched.ok, true);
+assert.deepEqual(switched.value.selected, selected);
+const beforePrompt = await sessionCall('session/projections', { request: { sessionId: sid } });
+assert.deepEqual(beforePrompt.value.values.modelSelection, { next: selected, lastUsed: null });
 
 const cmds = await rpc('harness.remote.call', {
   endpoint: 'commands/list',
@@ -848,6 +857,10 @@ const promptRes = await rpc('harness.remote.call', {
   payload: { args: { request: { sessionId: sid, requestId: 'req-e2e-1', mode: 'queue', content: [{ type: 'text', text: 'Hello OAI E2E' }] } } },
 });
 assert.equal(promptRes.value.accepted, true);
+const afterPrompt = await sessionCall('session/projections', { request: { sessionId: sid } });
+assert.deepEqual(afterPrompt.value.values.modelSelection, { next: selected, lastUsed: selected });
+const original = await sessionCall('session/projections', { request: { sessionId: 'e2e-session-1' } });
+assert.deepEqual(original.value.values.modelSelection, { next: null, lastUsed: null });
 
 // 等待推送包含 E2E_PONG: Hello OAI E2E 与 turn/end
 const deadline = Date.now() + 5000;

@@ -1897,10 +1897,11 @@ class RemoteConnectionLifecycleTest {
                             }
                             Json.of(mapOf("cursor" to records.size, "records" to records, "hasMore" to false))
                         }
-                        "session/models" -> {
+                        "session/modelCatalog" -> {
                             owner.modelsError?.let { throw it }
-                            Json.of(mapOf("groups" to emptyList<Any>()))
+                            Json.of(mapOf("default" to mapOf("provider" to "provider", "model" to "model"), "routableProviders" to emptyList<Any>(), "groups" to emptyList<Any>(), "failures" to emptyList<Any>()))
                         }
+                        "session/projections" -> Json.of(mapOf("kind" to "sequenced", "asOfSeq" to 0, "values" to emptyMap<String, Any>()))
                         "commands/list" -> Json.of(mapOf("items" to emptyList<Any>()))
                         else -> Json.of(emptyMap<String, Any>())
                     }
