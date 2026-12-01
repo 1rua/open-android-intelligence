@@ -26,13 +26,22 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         wire.call(obj("method" to method, "params" to params), transfer,
             if (method == "session/prompt") 10 * 60_000 else 30_000)
 
-    override suspend fun workspaces(): List<RemoteWorkspace> =
-        call("dsh/workspaceList", obj("backend" to backend)).listValue().map { row ->
-            val path = row.requiredText("path")
-            val key = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(channel.scope.origin), channel.scope.accountId,
-                channel.scope.hostDeviceId, BackendId(backend), path)
-            RemoteWorkspace(AgentEndpoint(key, row.text("title") ?: path, EndpointAvailability.AVAILABLE), path)
+    override suspend fun workspaces(): List<RemoteWorkspace> {
+        val entries = call("dsh/workspaceList", obj("backend" to backend)).listValue()
+        if (backend == "hermes" && entries.isEmpty()) {
+            // 首次使用时没有会话目录，请 Host 解析并确认默认工作目录。
+            val directory = call("dsh/directoryList", obj("path" to "."))
+            return listOf(workspaceFrom(directory))
         }
+        return entries.map(::workspaceFrom)
+    }
+
+    private fun workspaceFrom(row: JsonValue): RemoteWorkspace {
+        val path = row.requiredText("path")
+        val key = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(channel.scope.origin), channel.scope.accountId,
+            channel.scope.hostDeviceId, BackendId(backend), path)
+        return RemoteWorkspace(AgentEndpoint(key, row.text("title") ?: path, EndpointAvailability.AVAILABLE), path)
+    }
 
     override suspend fun sessions(workspace: RemoteWorkspace, page: PageRequest): RemoteSessionPage {
         if (page.cursor != null) throw RemoteSessionException("CURSOR_EXPIRED")
@@ -59,7 +68,8 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     override suspend fun history(sessionId: String, page: PageRequest): RemoteHistoryPage {
         if (page.cursor != null) throw RemoteSessionException("CURSOR_EXPIRED")
         val result = call("dsh/sessionHistory", obj("sessionId" to sessionId, "backend" to backend), transfer = true)
-        return RemoteHistoryPage(result.requiredArray("events"), activityKnown = false)
+        val records = result.requiredArray("events")
+        return RemoteHistoryPage(if (backend == "pi") records.withPiHistorySources(sessionId) else records, activityKnown = false)
     }
 
     override fun follow(sessionId: String): Flow<JsonValue> = wire.stream(
@@ -90,10 +100,14 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         }
     }
 
-    override suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?): JsonValue =
-        call("session/prompt", obj("sessionId" to sessionId, "backend" to backend, "prompt" to content,
-            "_meta" to obj("openandroidintelligence/clientRequestId" to requestId)),
-            transfer = content.any { it.text("type") == "image" })
+    override suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?): JsonValue {
+        val params = obj("sessionId" to sessionId, "backend" to backend, "prompt" to content)
+        // 固定 Host 的 Hermes 请求只接受标准字段。首次发送即使用兼容参数，避免与停止请求竞争。
+        val request = if (backend == "hermes") params else JsonValue.JObject(
+            params.fields + ("_meta" to obj("openandroidintelligence/clientRequestId" to requestId)),
+        )
+        return call("session/prompt", request, transfer = content.any { it.text("type") == "image" })
+    }
 
     override suspend fun interrupt(sessionId: String, generationId: String): JsonValue =
         call("session/cancel", obj("sessionId" to sessionId))
