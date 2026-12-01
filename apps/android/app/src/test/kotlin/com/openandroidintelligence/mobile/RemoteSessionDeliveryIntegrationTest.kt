@@ -317,9 +317,11 @@ class RemoteSessionDeliveryIntegrationTest {
         withTimeout(5_000) { controller.state.first { it.generation == GenerationState.FAILED } }
 
         controller.editDraft(text)
-        controller.sendDraft()
-        val second = withTimeout(5_000) { connection.rpc.prompts.receive() }
-        second.complete(turnReceipt("retried-turn", "retried-user"))
+        withTimeout(5_000) { controller.state.first { it.canSend } }
+        assertNotNull(controller.enqueueDraft())
+        val second = withTimeoutOrNull(5_000) { connection.rpc.prompts.receive() }
+        assertNotNull("未重新发送，状态 ${controller.state.value.generation}，提示 ${controller.state.value.notice}", second)
+        requireNotNull(second).complete(turnReceipt("retried-turn", "retried-user"))
         connection.rpc.frame("turn/completed", obj("turn" to obj("id" to "retried-turn", "status" to "completed")))
         withTimeout(5_000) { controller.state.first { it.generation == GenerationState.COMPLETED } }
         assertEquals(listOf(text), rows(controller).filter { it.isUser }.map { it.text })

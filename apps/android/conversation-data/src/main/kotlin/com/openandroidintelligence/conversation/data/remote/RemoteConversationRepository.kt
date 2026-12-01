@@ -54,7 +54,7 @@ class RemoteConversationRepository(
         val members: List<ClientMessageId>,
         val requestGeneration: String,
         val identityReady: CompletableDeferred<IdentityResolution>,
-        var awaitingPreparation: Boolean,
+        var awaitingDispatch: Boolean,
         val attemptId: String,
     ) {
         var generation = requestGeneration
@@ -442,7 +442,7 @@ class RemoteConversationRepository(
                             if (frame.value.isAcpTurnUpdate()) {
                                 val active = synchronized(target) { target.generationId }
                                 val preparing = pending[id]?.let { turns -> synchronized(turns) {
-                                    turns.values.any { it.awaitingPreparation && it.requestGeneration == active }
+                                    turns.values.any { it.awaitingDispatch && it.requestGeneration == active }
                                 } } == true
                                 // 本轮尚未发出 prompt。加载重放及旧轮迟到帧由历史读取处理。
                                 if (preparing) return@withSessionLock
@@ -597,7 +597,7 @@ class RemoteConversationRepository(
             "$requestGeneration:$attemptId"
         } else requestGeneration
         val turn = PendingTurn(message, batchMembers.remove(message.clientMessageId.value) ?: listOf(message.clientMessageId),
-            localGeneration, CompletableDeferred(lifetime), awaitingPreparation = prepare != null,
+            localGeneration, CompletableDeferred(lifetime), awaitingDispatch = prepare != null,
             attemptId = attemptId)
         val turns = pending.computeIfAbsent(conversationId) { linkedMapOf() }
         synchronized(turns) { check(turns.putIfAbsent(message.clientMessageId.value, turn) == null) { "REMOTE_SUBMISSION_ALREADY_PENDING" } }
@@ -619,15 +619,21 @@ class RemoteConversationRepository(
                     } catch (failure: Exception) {
                         throw RemoteSessionException("REMOTE_SUBMISSION_NOT_SENT", failure.conversationFailure(), RemoteDeliveryOutcome.NOT_SENT)
                     }
-                    val prepared = withSessionLock(conversationId) {
-                        current()
-                        val stillPending = synchronized(turns) { turns[message.clientMessageId.value] === turn }
-                        if (stillPending) turn.awaitingPreparation = false
-                        stillPending
-                    }
-                    if (!prepared) return@launch
                 }
-                val result = carrier.prompt(nativeSessionId, message.clientMessageId.value, content, models[conversationId])
+                val model = models[conversationId]
+                val result = if (prepare == null) {
+                    carrier.prompt(nativeSessionId, message.clientMessageId.value, content, model)
+                } else {
+                    carrier.dispatchPrompt(nativeSessionId, message.clientMessageId.value, content, model) {
+                        withSessionLock(conversationId) {
+                            current()
+                            if (synchronized(turns) { turns[message.clientMessageId.value] !== turn }) {
+                                throw CancellationException("REMOTE_SUBMISSION_CANCELLED")
+                            }
+                            turn.awaitingDispatch = false
+                        }
+                    }
+                }
                 current()
                 val nativeTurn = result.at("turn")
                 val explicitGeneration = nativeTurn?.text("id") ?: result.text("generationId")
@@ -695,13 +701,14 @@ class RemoteConversationRepository(
                     if (rejected) {
                         val generationId = synchronized(target) { target.resolveGeneration(turn.generation) }
                         val events = synchronized(target) { target.finishSubmission(generationId, GenerationState.FAILED, detail, clock()) }
-                        events.forEach { publish(conversationId, it) }
                         // 未受理的消息只写入投递失败，消息状态事件会被镜像当作受理凭据。
                         settlePending(conversationId, target, unacceptedTurn = turn)
                         val code = if (delivery == RemoteDeliveryOutcome.NOT_SENT) "REMOTE_SUBMISSION_NOT_SENT" else "REMOTE_SUBMISSION_REJECTED"
                         turn.members.forEach { member -> publish(conversationId, VerifiedConversationEvent.PendingDeliveryUpdated(turn.eventId("rejected", member), clock(),
                             PendingDelivery(member, ConversationId(conversationId), message.text, message.attachmentIds.size,
                                 PendingDeliveryState.FAILED, code, generationId, detail))) }
+                        // 先落盘本次未送达的事实，再让失败卡和跟踪器允许工作台重试。
+                        events.forEach { publish(conversationId, it) }
                     } else {
                         synchronized(target) {
                             if (target.generationId == localGeneration) target.markUnknown()
@@ -818,7 +825,7 @@ class RemoteConversationRepository(
         current()
         if (SessionCapability.CANCEL !in carrier.capabilities) return CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
         val target = projection(conversationId)
-        if (carrier.promptPreparation != null && cancelPreparingTurn(conversationId, generationId, target)) {
+        if (carrier.promptPreparation != null && cancelUndispatchedTurn(conversationId, generationId, target)) {
             scope.launch { retryPendingDeliveries(conversationId) }
             return CancelGenerationResult(CancelGenerationOutcome.CANCELLED)
         }
@@ -853,13 +860,13 @@ class RemoteConversationRepository(
         current()
         return CancelGenerationResult(CancelGenerationOutcome.OUTCOME_UNKNOWN)
     }
-    private suspend fun cancelPreparingTurn(id: String, generationId: String, target: RemoteTimelineProjection): Boolean =
+    private suspend fun cancelUndispatchedTurn(id: String, generationId: String, target: RemoteTimelineProjection): Boolean =
         withSessionLock(id) {
             current()
             val active = synchronized(target) { target.cancellationGeneration(generationId) } ?: return@withSessionLock false
             val turns = pending[id] ?: return@withSessionLock false
             val preparing = synchronized(turns) {
-                turns.values.firstOrNull { it.awaitingPreparation && it.generation == active }
+                turns.values.firstOrNull { it.awaitingDispatch && it.generation == active }
             } ?: return@withSessionLock false
             preparing.identityReady.complete(IdentityResolution.TURN_ENDED)
             synchronized(target) { target.finishSubmission(active, GenerationState.CANCELLED, null, clock()) }

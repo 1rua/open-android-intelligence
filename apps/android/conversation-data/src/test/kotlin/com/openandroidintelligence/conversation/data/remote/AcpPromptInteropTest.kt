@@ -190,6 +190,29 @@ class AcpPromptInteropTest {
         }
     }
 
+    @Test fun `分块结束前到达的旧 ACP 终态不能确认新消息`() = runTest {
+        val chunkReady = CompletableDeferred<Unit>()
+        val host = Host("opencode").apply { transferChunkReady = chunkReady }
+        val observed = mutableListOf<VerifiedConversationEvent>()
+        val repository = repository(host, onEvent = { observed += it })
+        try {
+            repository.submitMessage(resumed, OutgoingMessage(ClientMessageId("media"), "带图", listOf("draft")))
+            runCurrent()
+            assertTrue(host.prompts.isEmpty())
+            host.update("history", obj("sessionUpdate" to "prompt_completed", "stopReason" to "end_turn"))
+            runCurrent()
+            assertEquals(GenerationState.QUEUED, repository.generationState.value)
+            assertTrue(observed.none { it is VerifiedConversationEvent.MessageStatus })
+            chunkReady.complete(Unit)
+            runCurrent()
+            assertEquals(1, host.prompts.size)
+            assertEquals(GenerationState.COMPLETED, repository.generationState.value)
+        } finally {
+            chunkReady.complete(Unit)
+            repository.close()
+        }
+    }
+
     @Test fun `ACP 模型达到限额或拒绝后正常结束本轮`() = runTest {
         for (reason in listOf("max_tokens", "max_turn_requests", "refusal")) {
             val host = Host("opencode").apply { stopReason = reason }
@@ -229,6 +252,7 @@ class AcpPromptInteropTest {
         var rejectLoad = false
         var stopReason = "end_turn"
         var sessionLoadReady: CompletableDeferred<Unit>? = null
+        var transferChunkReady: CompletableDeferred<Unit>? = null
         var promptReceiptReady: CompletableDeferred<Unit>? = null
 
         override suspend fun close() = Unit
@@ -236,8 +260,10 @@ class AcpPromptInteropTest {
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue = when (method) {
             "agent.acp.call" -> call(params)
             "agent.acp.transfer.open" -> obj().also { transferChunks[params.requiredText("transferId")] = ByteArrayOutputStream() }
-            "agent.acp.transfer.chunk" -> obj().also {
+            "agent.acp.transfer.chunk" -> {
+                transferChunkReady?.await()
                 transferChunks.getValue(params.requiredText("transferId")).write(Base64.getDecoder().decode(params.requiredText("data")))
+                obj()
             }
             "agent.acp.transfer.commit" -> {
                 val bytes = transferChunks.getValue(params.requiredText("transferId")).toByteArray()

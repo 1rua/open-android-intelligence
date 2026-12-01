@@ -32,13 +32,15 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
             if (backend == "opencode" && "agent.acp.opencode.archive.v1" in channel.capabilities) add(SessionCapability.ARCHIVE)
         }
     }
-    private suspend fun call(method: String, params: JsonValue.JObject, transfer: Boolean = false): JsonValue {
+    private suspend fun call(
+        method: String, params: JsonValue.JObject, transfer: Boolean = false, beforeDispatch: (suspend () -> Unit)? = null,
+    ): JsonValue {
         val timeout = when (method) {
             "session/prompt" -> 10 * 60_000L
             "session/load", "dsh/sessionHistory" -> 150_000L
             else -> 30_000L
         }
-        return wire.call(obj("method" to method, "params" to params), transfer, timeout)
+        return wire.call(obj("method" to method, "params" to params), transfer, timeout, beforeDispatch)
     }
 
     override suspend fun workspaces(): List<RemoteWorkspace> {
@@ -154,8 +156,16 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     }
 
     override suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?): JsonValue =
+        sendPrompt(sessionId, content)
+
+    override suspend fun dispatchPrompt(
+        sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?,
+        beforeDispatch: suspend () -> Unit,
+    ): JsonValue = sendPrompt(sessionId, content, beforeDispatch)
+
+    private suspend fun sendPrompt(sessionId: String, content: List<JsonValue>, beforeDispatch: (suspend () -> Unit)? = null): JsonValue =
         call("session/prompt", obj("sessionId" to sessionId, "backend" to backend, "prompt" to content),
-            transfer = content.any { it.text("type") == "image" })
+            transfer = content.any { it.text("type") == "image" }, beforeDispatch = beforeDispatch)
 
     override suspend fun interrupt(sessionId: String, generationId: String): JsonValue =
         call("session/cancel", obj("sessionId" to sessionId))
