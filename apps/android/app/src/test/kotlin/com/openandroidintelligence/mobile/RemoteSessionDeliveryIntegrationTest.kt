@@ -307,6 +307,36 @@ class RemoteSessionDeliveryIntegrationTest {
         assertSettledUserBeforeReply(controller, "user-a", "reply-a")
         assertFalse(controller.state.value.notice?.contains("SNAPSHOT_BASELINE_INVALID") == true)
     }
+    @Test fun `Codex工具在工作台实时完成且真正缺少回执的步骤回合结束后为未知`() = runBlocking {
+        val controller = ready()
+        val turn = "tool-turn"
+        val historyTransfers = connection.rpc.calls.count { it.startsWith("codex.app.transfer.commit:") }
+        fun toolSteps() = rows(controller).flatMap { it.executionSteps }.associateBy { it.stepId }
+        connection.rpc.frame("turn/started", obj("turn" to obj("id" to turn)))
+        connection.rpc.frame("item/agentMessage/delta", obj("turnId" to turn, "itemId" to "tool-answer", "delta" to "正在检查"))
+        awaitReply(controller, "正在检查")
+        for (id in listOf("completed-tool", "missing-tool")) {
+            connection.rpc.frame("item/started", obj("turnId" to turn, "item" to obj(
+                "id" to id, "type" to "commandExecution", "command" to "printf sample", "status" to "inProgress",
+            )))
+        }
+        withTimeout(5_000) { controller.state.first { toolSteps().size == 2 } }
+        connection.rpc.frame("item/completed", obj("turnId" to turn, "item" to obj(
+            "id" to "completed-tool", "type" to "commandExecution", "status" to "completed",
+            "aggregatedOutput" to "真实结果", "exitCode" to 0,
+        )))
+        withTimeout(5_000) { controller.state.first { toolSteps()["completed-tool"]?.output == "真实结果" } }
+        assertEquals(NativeExecutionStatus.COMPLETED, toolSteps().getValue("completed-tool").status)
+        assertEquals(NativeExecutionStatus.RUNNING, toolSteps().getValue("missing-tool").status)
+        assertEquals(historyTransfers, connection.rpc.calls.count { it.startsWith("codex.app.transfer.commit:") })
+        connection.rpc.frame("turn/completed", obj("turn" to obj("id" to turn, "status" to "completed", "items" to listOf(obj(
+            "id" to "snapshot-tool", "type" to "commandExecution", "command" to "printf sample", "status" to "inProgress",
+        )))))
+        withTimeout(5_000) { controller.state.first { toolSteps()["missing-tool"]?.status == NativeExecutionStatus.UNKNOWN } }
+        assertEquals(NativeExecutionStatus.UNKNOWN, toolSteps().getValue("snapshot-tool").status)
+        assertEquals("真实结果", toolSteps().getValue("completed-tool").output)
+    }
+
     @Test fun `Codex用户回声先于回执仍回并原稿且相同文本的不同发送分别保留`() = runBlocking {
         val controller = ready()
         repeat(2) { index ->

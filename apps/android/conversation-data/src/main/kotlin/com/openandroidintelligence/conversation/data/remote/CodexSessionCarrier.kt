@@ -118,13 +118,10 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
     }
 
     override suspend fun selectModel(sessionId: String, selection: RemoteModelSelection): RemoteModelSelection {
-        val directory = models(sessionId)
-        if (directory.models.none { it.key == selection.key } || selection.effortId?.let { effort ->
-                directory.efforts[selection.key].orEmpty().none { it.id == effort } } == true) throw RemoteSessionException("REMOTE_MODEL_UNAVAILABLE")
-        // App Server 的 effort 属于下一 turn/start；这里只确认模型，effort 在发消息时随请求提交。
-        val result = call("thread/resume", obj("threadId" to sessionId, "model" to selection.key.modelId))
-        val confirmed = result.text("model") ?: result.at("thread")?.text("model")
-        if (confirmed != selection.key.modelId) throw RemoteSessionException("REMOTE_MODEL_NOT_CONFIRMED")
+        if (models(sessionId).availableCodexSelection(selection) != selection) {
+            throw RemoteSessionException("REMOTE_MODEL_UNAVAILABLE")
+        }
+        // 点选只校验目录和线程。下一次 turn/start 才应用 model 与 effort。
         return selection
     }
 
@@ -132,6 +129,13 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
     override suspend fun archive(sessionId: String, archived: Boolean) {
         call(if (archived) "thread/archive" else "thread/unarchive", obj("threadId" to sessionId))
     }
+}
+
+internal fun RemoteModelCatalog.availableCodexSelection(selection: RemoteModelSelection): RemoteModelSelection? {
+    if (models.none { it.key == selection.key }) return null
+    val effort = selection.effortId
+    return if (effort == null || efforts[selection.key].orEmpty().any { it.id == effort }) selection
+        else selection.copy(effortId = null)
 }
 
 internal fun codexHistoryPage(result: JsonValue, isLatestPage: Boolean): RemoteHistoryPage {
