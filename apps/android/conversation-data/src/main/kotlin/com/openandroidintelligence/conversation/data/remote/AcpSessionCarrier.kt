@@ -97,8 +97,10 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         { id -> obj("streamId" to id, "sessionId" to sessionId) }, acceptsSessionId = sessionId)
         .onCompletion { sessionPreparations.remove(sessionId) }
 
+    override val promptPreparation: suspend (String) -> Unit = ::preparePrompt
+
     /** 历史由独立读取器提供，发送前要确认当前 ACP 进程也加载过此会话。 */
-    internal suspend fun preparePrompt(sessionId: String) {
+    private suspend fun preparePrompt(sessionId: String) {
         val preparation = sessionPreparations.computeIfAbsent(sessionId) { SessionPreparation() }
         preparation.mutex.withLock {
             if (preparation.loaded || !canLoadSession()) return

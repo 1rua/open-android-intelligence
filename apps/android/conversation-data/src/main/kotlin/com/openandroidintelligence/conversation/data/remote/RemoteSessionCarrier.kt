@@ -33,6 +33,8 @@ interface RemoteSessionCarrier {
             source.close()
         }
     }
+    /** 有预加载阶段的载体提供此动作，仓储先登记能够取消的本地轮次。 */
+    val promptPreparation: (suspend (sessionId: String) -> Unit)? get() = null
     suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection? = null): JsonValue
     suspend fun interrupt(sessionId: String, generationId: String): JsonValue
     suspend fun steer(sessionId: String, generationId: String, requestId: String, text: String): JsonValue =

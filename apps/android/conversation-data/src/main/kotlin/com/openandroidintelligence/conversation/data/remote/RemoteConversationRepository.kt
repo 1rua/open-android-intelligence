@@ -49,7 +49,7 @@ class RemoteConversationRepository(
     private val ready = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
     private enum class IdentityResolution { PROMPT_FINISHED, TURN_ENDED }
     private data class PendingTurn(val message: OutgoingMessage, val members: List<ClientMessageId>, var generation: String,
-        val identityReady: CompletableDeferred<IdentityResolution>)
+        val identityReady: CompletableDeferred<IdentityResolution>, var awaitingPreparation: Boolean)
     private val pending = ConcurrentHashMap<String, LinkedHashMap<String, PendingTurn>>()
     private val batchMembers = ConcurrentHashMap<String, List<ClientMessageId>>()
     private val models = ConcurrentHashMap<String, RemoteModelSelection>()
@@ -555,27 +555,17 @@ class RemoteConversationRepository(
         }
         if (content.isEmpty()) throw RemoteSessionException("INVALID_MESSAGE")
         val nativeSessionId = RemoteLocalIds.decode(conversationId)
-        if (carrier is AcpSessionCarrier) {
-            try {
-                carrier.preparePrompt(nativeSessionId)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                // 载入失败发生在 prompt 之前，保留确定的未送达结论及 Host 诊断。
-                batchMembers.remove(message.clientMessageId.value)
-                throw ConversationFailureException(
-                    failure.conversationFailure() ?: ConversationFailure(ConversationFailureOrigin.UNKNOWN),
-                    code = "REMOTE_SUBMISSION_NOT_SENT",
-                )
-            }
-            current()
-        }
-        val localGeneration = "request:${message.clientMessageId.value}"
+        val prepare = carrier.promptPreparation
+        val target = projection(conversationId)
+        val requestGeneration = "request:${message.clientMessageId.value}"
+        // 明确未送达的提交可沿用原消息身份，重新尝试时需要独立轮次。
+        val localGeneration = if (prepare != null && synchronized(target) { target.terminal(requestGeneration) != null }) {
+            "$requestGeneration:${UUID.randomUUID()}"
+        } else requestGeneration
         val turn = PendingTurn(message, batchMembers.remove(message.clientMessageId.value) ?: listOf(message.clientMessageId),
-            localGeneration, CompletableDeferred(lifetime))
+            localGeneration, CompletableDeferred(lifetime), awaitingPreparation = prepare != null)
         val turns = pending.computeIfAbsent(conversationId) { linkedMapOf() }
         synchronized(turns) { check(turns.putIfAbsent(message.clientMessageId.value, turn) == null) { "REMOTE_SUBMISSION_ALREADY_PENDING" } }
-        val target = projection(conversationId)
         withSessionLock(conversationId) {
             synchronized(target) {
                 if (target.generationState !in setOf(GenerationState.RUNNING, GenerationState.QUEUED, GenerationState.OUTCOME_UNKNOWN))
@@ -585,6 +575,23 @@ class RemoteConversationRepository(
         }
         scope.launch {
             try {
+                if (prepare != null) {
+                    if (synchronized(turns) { turns[message.clientMessageId.value] !== turn }) return@launch
+                    try {
+                        prepare(nativeSessionId)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        throw RemoteSessionException("REMOTE_SUBMISSION_NOT_SENT", failure.conversationFailure(), RemoteDeliveryOutcome.NOT_SENT)
+                    }
+                    val prepared = withSessionLock(conversationId) {
+                        current()
+                        val stillPending = synchronized(turns) { turns[message.clientMessageId.value] === turn }
+                        if (stillPending) turn.awaitingPreparation = false
+                        stillPending
+                    }
+                    if (!prepared) return@launch
+                }
                 val result = carrier.prompt(nativeSessionId, message.clientMessageId.value, content, models[conversationId])
                 current()
                 val nativeTurn = result.at("turn")
@@ -772,6 +779,10 @@ class RemoteConversationRepository(
         current()
         if (SessionCapability.CANCEL !in carrier.capabilities) return CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
         val target = projection(conversationId)
+        if (carrier.promptPreparation != null && cancelPreparingTurn(conversationId, generationId, target)) {
+            scope.launch { retryPendingDeliveries(conversationId) }
+            return CancelGenerationResult(CancelGenerationOutcome.CANCELLED)
+        }
         val identity = synchronized(target) {
             // Codex 的 start 通知不含 clientRequestId，只有本次 prompt 回执可以绑定临时身份。
             // 允许已显示真实 turn 的同轮临时请求继续等待，但绝不借用该 turn 发中断。
@@ -803,6 +814,22 @@ class RemoteConversationRepository(
         current()
         return CancelGenerationResult(CancelGenerationOutcome.OUTCOME_UNKNOWN)
     }
+    private suspend fun cancelPreparingTurn(id: String, generationId: String, target: RemoteTimelineProjection): Boolean =
+        withSessionLock(id) {
+            current()
+            val active = synchronized(target) { target.cancellationGeneration(generationId) } ?: return@withSessionLock false
+            val turns = pending[id] ?: return@withSessionLock false
+            val preparing = synchronized(turns) {
+                turns.values.firstOrNull { it.awaitingPreparation && it.generation == active }
+            } ?: return@withSessionLock false
+            preparing.identityReady.complete(IdentityResolution.TURN_ENDED)
+            synchronized(target) { target.finishSubmission(active, GenerationState.CANCELLED, null, clock()) }
+                .forEach { publish(id, it) }
+            settlePending(id, target)
+            activeConversationChanged()
+            true
+        }
+
     override suspend fun queryMessage(conversationId: String, clientMessageId: ClientMessageId): TimelineMessage? {
         current()
         // 原生后端没有按客户端请求身份查询的公开接口；投影缺项不能证明原 prompt 未执行。

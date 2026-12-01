@@ -1,13 +1,15 @@
 package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ClientMessageId
-import com.openandroidintelligence.conversation.model.ConversationFailureException
 import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
+import com.openandroidintelligence.conversation.ports.CancelGenerationOutcome
 import com.openandroidintelligence.conversation.ports.ConversationScope
+import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.PageRequest
+import com.openandroidintelligence.conversation.ports.PendingDeliveryState
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
@@ -20,9 +22,9 @@ import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.io.ByteArrayOutputStream
 import java.util.Base64
-import kotlin.test.assertFailsWith
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
@@ -98,18 +100,23 @@ class AcpPromptInteropTest {
         }
     }
 
-    @Test fun `加载被拒绝保留 Host 诊断且再次发送前重新准备`() = runTest {
+    @Test fun `加载被拒绝保留未送达诊断且再次发送前重新准备`() = runTest {
         val host = Host("hermes").apply { rejectLoad = true }
-        val repository = repository(host)
+        val observed = mutableListOf<VerifiedConversationEvent>()
+        val repository = repository(host, onEvent = { observed += it })
         try {
             val first = OutgoingMessage(ClientMessageId("first"), "历史续发")
-            val failure = assertFailsWith<ConversationFailureException> { repository.submitMessage(resumed, first) }
-            assertEquals("REMOTE_SUBMISSION_NOT_SENT", failure.message)
-            assertEquals(ConversationFailureOrigin.REMOTE, failure.failure.origin)
-            assertEquals("ACP_WORKSPACE_UNAVAILABLE", failure.failure.code)
-            assertEquals("Host 无法确认本会话工作区。", failure.failure.message)
+            repository.submitMessage(resumed, first)
+            runCurrent()
+            val delivery = observed.filterIsInstance<VerifiedConversationEvent.PendingDeliveryUpdated>().single().delivery
+            assertEquals(PendingDeliveryState.FAILED, delivery.state)
+            assertEquals("REMOTE_SUBMISSION_NOT_SENT", delivery.errorCode)
+            val detail = requireNotNull(delivery.failure)
+            assertEquals(ConversationFailureOrigin.REMOTE, detail.origin)
+            assertEquals("ACP_WORKSPACE_UNAVAILABLE", detail.code)
+            assertEquals("Host 无法确认本会话工作区。", detail.message)
             assertEquals(listOf("initialize", "session/load"), host.sessionRequests)
-            assertEquals(GenerationState.IDLE, repository.generationState.value)
+            assertEquals(GenerationState.FAILED, repository.generationState.value)
 
             host.rejectLoad = false
             repository.submitMessage(resumed, first)
@@ -118,6 +125,48 @@ class AcpPromptInteropTest {
             assertEquals(GenerationState.COMPLETED, repository.generationState.value)
         } finally {
             repository.close()
+        }
+    }
+
+    @Test fun `加载期间停止当前轮次后只派发已排队的下一条`() = runTest {
+        val loaded = CompletableDeferred<Unit>()
+        val host = Host("opencode").apply { sessionLoadReady = loaded }
+        val repository = repository(host)
+        val first = async { repository.submitMessage(resumed, OutgoingMessage(ClientMessageId("cancel-me"), "取消这条")) }
+        try {
+            runCurrent()
+            assertEquals(listOf("initialize", "session/load"), host.sessionRequests)
+            assertEquals(GenerationState.QUEUED, repository.generationState.value)
+            val generation = requireNotNull(repository.generationId.value)
+            assertEquals(generation, first.await().generationId)
+
+            val next = OutgoingMessage(ClientMessageId("queued"), "保留这条", delivery = MessageDeliveryMode.QUEUE)
+            assertEquals(MessageDeliveryMode.QUEUE, repository.submitMessage(resumed, next).delivery)
+            assertEquals(CancelGenerationOutcome.CANCELLED, repository.cancelGeneration(resumed, generation, "cancel").outcome)
+            loaded.complete(Unit)
+            runCurrent()
+
+            assertEquals(listOf("initialize", "session/load", "session/prompt"), host.sessionRequests)
+            assertEquals("保留这条", host.prompts.single().requiredArray("prompt").single().text("text"))
+            assertEquals(GenerationState.COMPLETED, repository.generationState.value)
+        } finally {
+            loaded.complete(Unit)
+            first.cancel()
+            repository.close()
+        }
+    }
+
+    @Test fun `ACP 模型达到限额或拒绝后正常结束本轮`() = runTest {
+        for (reason in listOf("max_tokens", "max_turn_requests", "refusal")) {
+            val host = Host("opencode").apply { stopReason = reason }
+            val repository = repository(host)
+            try {
+                repository.submitMessage(resumed, OutgoingMessage(ClientMessageId("terminal"), "输入"))
+                runCurrent()
+                assertEquals(reason, GenerationState.COMPLETED, repository.generationState.value)
+            } finally {
+                repository.close()
+            }
         }
     }
 
@@ -144,6 +193,8 @@ class AcpPromptInteropTest {
         val transferredRequests = mutableListOf<String>()
         val prompts = mutableListOf<JsonValue>()
         var rejectLoad = false
+        var stopReason = "end_turn"
+        var sessionLoadReady: CompletableDeferred<Unit>? = null
         var promptReceiptReady: CompletableDeferred<Unit>? = null
 
         override suspend fun close() = Unit
@@ -188,6 +239,7 @@ class AcpPromptInteropTest {
                     assertEquals(obj("sessionId" to "history", "backend" to backend).fields.toMap(), params.fields.toMap())
                     assertTrue(supportsLoad)
                     if (rejectLoad) throw reject("ACP_WORKSPACE_UNAVAILABLE", "Host 无法确认本会话工作区。")
+                    sessionLoadReady?.await()
                     liveSessions += "history"
                     // ACP v1 的加载响应允许没有 sessionId。
                     obj()
@@ -203,7 +255,7 @@ class AcpPromptInteropTest {
                     prompts += params
                     events.emit(RemoteRpcEvent("agent.acp.frame", obj("streamId" to "session:$native", "frame" to obj(
                         "method" to "session/update", "params" to obj("sessionId" to native,
-                            "update" to obj("sessionUpdate" to "prompt_completed", "stopReason" to "end_turn")),
+                            "update" to obj("sessionUpdate" to "prompt_completed", "stopReason" to stopReason)),
                     ))))
                     promptReceiptReady?.await()
                     obj("accepted" to true, "stopReason" to "in_progress")

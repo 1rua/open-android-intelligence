@@ -1724,10 +1724,11 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                     }
                     "prompt_completed", "prompt_failed" -> {
                         val recovered = recoverAcpCatchUp(update.array("catchUp").orEmpty(), source)
+                        val stopReason = update.text("stopReason")
                         val state = when {
-                            update.text("sessionUpdate") == "prompt_failed" || update.text("stopReason") == "error" -> GenerationState.FAILED
-                            update.text("stopReason") == "cancelled" -> GenerationState.CANCELLED
-                            update.text("stopReason") == "end_turn" -> GenerationState.COMPLETED
+                            update.text("sessionUpdate") == "prompt_failed" || stopReason == "error" -> GenerationState.FAILED
+                            stopReason == "cancelled" -> GenerationState.CANCELLED
+                            stopReason in setOf("end_turn", "max_tokens", "max_turn_requests", "refusal") -> GenerationState.COMPLETED
                             else -> GenerationState.OUTCOME_UNKNOWN
                         }
                         val failure = if (state == GenerationState.FAILED) remoteConversationFailure(update) else null
