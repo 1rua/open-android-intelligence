@@ -33,7 +33,17 @@ interface RemoteSessionCarrier {
             source.close()
         }
     }
+    /** 有预加载阶段的载体提供此动作，仓储先登记能够取消的本地轮次。 */
+    val promptPreparation: (suspend (sessionId: String) -> Unit)? get() = null
     suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection? = null): JsonValue
+    /** 分块载体在最终提交前调用此动作，由仓储确认本轮仍可派发。 */
+    suspend fun dispatchPrompt(
+        sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?,
+        beforeDispatch: suspend () -> Unit,
+    ): JsonValue {
+        beforeDispatch()
+        return prompt(sessionId, requestId, content, model)
+    }
     suspend fun interrupt(sessionId: String, generationId: String): JsonValue
     suspend fun steer(sessionId: String, generationId: String, requestId: String, text: String): JsonValue =
         throw RemoteSessionException("STEERING_UNSUPPORTED")
@@ -51,6 +61,9 @@ data class RemoteSessionRow(val id: String, val title: String, val createdAt: Lo
     val archived: Boolean = false, val model: RemoteModelSelection? = null)
 data class RemoteCommandAnnouncement(val sessionId: String, val catalog: AgentCommandCatalog)
 data class RemoteSessionPage(val items: List<RemoteSessionRow>, val nextCursor: String? = null)
+/** 由 Android 载体按实际读取入口设置，不能由远端记录中的同名字段声明。 */
+enum class RemoteHistoryOrigin { DEFAULT, ACP_SESSION_HISTORY }
+
 data class RemoteHistoryPage(
     val records: List<JsonValue>,
     val nextCursor: String? = null,
@@ -59,6 +72,7 @@ data class RemoteHistoryPage(
     val activityKnown: Boolean = true,
     /** Codex Host 提供的末轮数字序号，仅在响应覆盖最新日志尾端时携带。 */
     val latestTurnNumber: Long? = null,
+    val origin: RemoteHistoryOrigin = RemoteHistoryOrigin.DEFAULT,
 )
 data class RemoteModelSelection(val key: ModelKey, val effortId: String? = null)
 data class RemoteModelCatalog(val models: List<SessionModelOption>,

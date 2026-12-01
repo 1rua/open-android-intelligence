@@ -3583,7 +3583,7 @@ class WorkbenchController(
 
     private data class RetriedAttachmentRefs(val remoteIds:List<String>,val localDraftIds:List<String>)
 
-    /** 只在原消息查询为未受理后执行手动重试；文件来源和客户端消息身份保持不变。 */
+    /** 只在确认原消息未受理后执行手动重试，保留文件来源和客户端消息身份。 */
     private suspend fun retrySubmittedAttachments(threadId:String,atom:LocalSendAtom):RetriedAttachmentRefs {
         val oldParts=atom.parts.filterIsInstance<com.openandroidintelligence.conversation.model.MessagePart.Attachment>()
         val port=media ?: return RetriedAttachmentRefs(oldParts.map { it.draftId.value },emptyList())
@@ -3955,15 +3955,17 @@ class WorkbenchController(
                                 requireNotNull(previousAtom.messageId), message.clientMessageId.value,
                             )
                         previousAtom != null -> {
-                            // 用户确认重试后先查询原身份，不能把丢失回执当成请求未执行。
-                            val query = repository as? com.openandroidintelligence.conversation.ports.MessageOutcomeQuery
-                                ?: throw java.io.IOException("MESSAGE_QUERY_UNAVAILABLE")
-                            val known = try {
-                                query.queryMessage(target, message.clientMessageId)
-                            } catch (cancelled: CancellationException) {
-                                throw cancelled
-                            } catch (cause: Exception) {
-                                throw java.io.IOException("MESSAGE_QUERY_FAILED:${errorCodeOf(cause)}", cause)
+                            // 只有已确认未送达的请求才可跳过查询，丢失回执仍需按原身份对账。
+                            val known = if (isConfirmedNotDelivered(previousAtom)) null else {
+                                val query = repository as? com.openandroidintelligence.conversation.ports.MessageOutcomeQuery
+                                    ?: throw java.io.IOException("MESSAGE_QUERY_UNAVAILABLE")
+                                try {
+                                    query.queryMessage(target, message.clientMessageId)
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (cause: Exception) {
+                                    throw java.io.IOException("MESSAGE_QUERY_FAILED:${errorCodeOf(cause)}", cause)
+                                }
                             }
                             hydrateSendAtoms(target,refresh=true)
                             if (known?.isDeleted == true) changeSendAtom(target,message.clientMessageId.value) { old ->
@@ -3993,8 +3995,12 @@ class WorkbenchController(
                                 return@launch
                             }
                             val acceptedId=known?.id ?: latest?.takeIf { it.submissionState==LocalSubmissionState.ACCEPTED }?.messageId
-                            if (acceptedId != null) com.openandroidintelligence.conversation.ports.MessageAcceptance(acceptedId,message.clientMessageId.value)
-                            else submitMessageToRepository(target, message)
+                            if (acceptedId != null) {
+                                com.openandroidintelligence.conversation.ports.MessageAcceptance(acceptedId, message.clientMessageId.value)
+                            } else {
+                                persistDispatchBoundary(target, listOf(message.clientMessageId))
+                                submitMessageToRepository(target, message)
+                            }
                         }
                         else -> {
                             if (submission.isolatedThreadEpoch != null &&
@@ -4338,6 +4344,13 @@ class WorkbenchController(
         atom != null && atom.delivery == com.openandroidintelligence.conversation.ports.MessageDeliveryMode.STEER &&
             atom.submissionState == LocalSubmissionState.FAILED && atom.submissionErrorCode == "STEER_UNAVAILABLE"
 
+    private fun isConfirmedNotDelivered(atom: LocalSendAtom?): Boolean {
+        val code = atom?.submissionErrorCode ?: return false
+        return code.startsWith("REMOTE_ATTACHMENT_MESSAGE_NOT_SENT:") ||
+            (atom.submissionState == LocalSubmissionState.FAILED &&
+                (code == "REMOTE_SUBMISSION_NOT_SENT" || code == "REMOTE_SUBMISSION_REJECTED"))
+    }
+
     private fun recoverableOrdinaryAtoms(threadId: String): List<LocalSendAtom> {
         val batchMembers = collectingUnits.filterValues { it.first == threadId }.keys +
             frozenBatches.values.filter { it.conversationId == threadId }.flatMap { batch -> batch.messages.map { it.clientMessageId.value } }
@@ -4347,7 +4360,7 @@ class WorkbenchController(
         }
     }
 
-    /** 用户确认恢复当前会话；先查询原身份，保留原内容及批次归属。 */
+    /** 用户确认恢复当前会话，保留原身份、内容及批次归属。 */
     fun retryPendingSubmissions() {
         if (!_state.value.isOnline || !_state.value.historyHydrated) return
         val current = activeThreadId ?: run { resumeFrozenUpload(null); return }
@@ -4399,10 +4412,7 @@ class WorkbenchController(
         try {
             val query = repository as? com.openandroidintelligence.conversation.ports.MessageOutcomeQuery
                 ?: throw java.io.IOException("MESSAGE_QUERY_UNAVAILABLE")
-            val known = if ((atom.submissionState == LocalSubmissionState.FAILED && atom.submissionErrorCode in
-                setOf("REMOTE_SUBMISSION_NOT_SENT", "REMOTE_SUBMISSION_REJECTED")) ||
-                atom.submissionErrorCode?.startsWith("REMOTE_ATTACHMENT_MESSAGE_NOT_SENT:") == true) null
-                else query.queryMessage(threadId, atom.clientMessageId)
+            val known = if (isConfirmedNotDelivered(atom)) null else query.queryMessage(threadId, atom.clientMessageId)
             hydrateSendAtoms(threadId,refresh=true)
             querying = false
             if (known?.isDeleted == true || atomsFor(threadId)[atom.clientMessageId.value]?.isDeleted == true) {
@@ -4534,10 +4544,7 @@ class WorkbenchController(
             val liveMessages=messages.filterNot { atomsFor(threadId)[it.clientMessageId.value]?.isDeleted == true }
             val known = liveMessages.map { message ->
                 val atom = atomsFor(threadId)[message.clientMessageId.value]
-                if ((atom?.submissionState == LocalSubmissionState.FAILED && atom.submissionErrorCode in
-                    setOf("REMOTE_SUBMISSION_NOT_SENT", "REMOTE_SUBMISSION_REJECTED")) ||
-                    atom?.submissionErrorCode?.startsWith("REMOTE_ATTACHMENT_MESSAGE_NOT_SENT:") == true) null
-                else query.queryMessage(threadId, message.clientMessageId)
+                if (isConfirmedNotDelivered(atom)) null else query.queryMessage(threadId, message.clientMessageId)
             }
             hydrateSendAtoms(threadId,refresh=true)
             val hasDeletedMember=messages.any { atomsFor(threadId)[it.clientMessageId.value]?.isDeleted == true }

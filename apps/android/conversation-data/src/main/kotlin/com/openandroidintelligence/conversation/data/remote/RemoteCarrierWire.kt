@@ -21,9 +21,15 @@ import kotlinx.coroutines.withContext
 
 /** 固定上游的三个 transfer carrier 使用同一分块格式，但 RPC 名称保持各自领域。 */
 internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val prefix: String) {
-    suspend fun call(envelope: JsonValue.JObject, transfer: Boolean = false, timeoutMs: Long = 30_000): JsonValue {
+    suspend fun call(
+        envelope: JsonValue.JObject,
+        transfer: Boolean = false,
+        timeoutMs: Long = 30_000,
+        beforeDispatch: (suspend () -> Unit)? = null,
+    ): JsonValue {
         val bytes = Json.canonical(envelope).toByteArray(Charsets.UTF_8)
         if (!transfer && bytes.size <= DIRECT_BYTES) {
+            beforeDispatch?.invoke()
             return rpc.invoke("$prefix.call", envelope, timeoutMs = timeoutMs).unwrapJsonRpc()
         }
         if (bytes.isEmpty() || bytes.size > MAX_BYTES) throw RemoteSessionException("REMOTE_TRANSFER_TOO_LARGE")
@@ -38,6 +44,7 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
                 rpc.invoke("$prefix.transfer.chunk", obj("transferId" to id, "index" to index,
                     "data" to Base64.getEncoder().encodeToString(bytes.copyOfRange(from, minOf(from + CHUNK_BYTES, bytes.size)))))
             }
+            beforeDispatch?.invoke()
             val result = rpc.invoke("$prefix.transfer.commit", obj("transferId" to id), timeoutMs = timeoutMs)
             if (result.text("kind") == "inline") return result.at("response")?.unwrapJsonRpc() ?: JsonValue.JNull
             val response = try {

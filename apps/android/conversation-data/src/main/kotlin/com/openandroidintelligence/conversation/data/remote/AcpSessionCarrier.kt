@@ -7,13 +7,23 @@ import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.JsonValue
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.onCompletion
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** 各 ACP 后端直接走 agent.acp.*，后端标识不会因统一界面而丢失。 */
 class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val backend: String) : RemoteSessionCarrier {
     private val wire = RemoteCarrierWire(channel, "agent.acp")
+    private class SessionPreparation(var loaded: Boolean = false) {
+        val mutex = Mutex()
+    }
+    private val sessionPreparations = ConcurrentHashMap<String, SessionPreparation>()
+    private val loadCapabilityMutex = Mutex()
+    private var loadSessionSupported: Boolean? = null
     override val capabilities: Set<SessionCapability> = buildSet {
         if ("agent.acp.v1" in channel.capabilities && "agent.acp.$backend.v1" in channel.capabilities) {
             addAll(setOf(SessionCapability.LIST, SessionCapability.HISTORY, SessionCapability.CREATE,
@@ -22,9 +32,16 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
             if (backend == "opencode" && "agent.acp.opencode.archive.v1" in channel.capabilities) add(SessionCapability.ARCHIVE)
         }
     }
-    private suspend fun call(method: String, params: JsonValue.JObject, transfer: Boolean = false): JsonValue =
-        wire.call(obj("method" to method, "params" to params), transfer,
-            if (method == "session/prompt") 10 * 60_000 else 30_000)
+    private suspend fun call(
+        method: String, params: JsonValue.JObject, transfer: Boolean = false, beforeDispatch: (suspend () -> Unit)? = null,
+    ): JsonValue {
+        val timeout = when (method) {
+            "session/prompt" -> 10 * 60_000L
+            "session/load", "dsh/sessionHistory" -> 150_000L
+            else -> 30_000L
+        }
+        return wire.call(obj("method" to method, "params" to params), transfer, timeout, beforeDispatch)
+    }
 
     override suspend fun workspaces(): List<RemoteWorkspace> {
         val entries = call("dsh/workspaceList", obj("backend" to backend)).listValue()
@@ -55,7 +72,9 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     override suspend fun create(workspace: RemoteWorkspace): RemoteSessionRow {
         requireWorkspaceConnection(workspace)
         val result = call("session/new", obj("cwd" to workspace.path, "backend" to backend, "mcpServers" to emptyList<Any>()))
-        return RemoteSessionRow(result.requiredText("sessionId"), "", 0, 0)
+        val sessionId = result.requiredText("sessionId")
+        sessionPreparations[sessionId] = SessionPreparation(loaded = true)
+        return RemoteSessionRow(sessionId, "", 0, 0)
     }
 
     private fun requireWorkspaceConnection(workspace: RemoteWorkspace) {
@@ -69,11 +88,47 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         if (page.cursor != null) throw RemoteSessionException("CURSOR_EXPIRED")
         val result = call("dsh/sessionHistory", obj("sessionId" to sessionId, "backend" to backend), transfer = true)
         val records = result.requiredArray("events")
-        return RemoteHistoryPage(if (backend == "pi") records.withPiHistorySources(sessionId) else records, activityKnown = false)
+        return RemoteHistoryPage(
+            if (backend == "pi") records.withPiHistorySources(sessionId) else records,
+            activityKnown = false,
+            origin = RemoteHistoryOrigin.ACP_SESSION_HISTORY,
+        )
     }
 
     override fun follow(sessionId: String): Flow<JsonValue> = wire.stream(
         { id -> obj("streamId" to id, "sessionId" to sessionId) }, acceptsSessionId = sessionId)
+        .onCompletion { sessionPreparations.remove(sessionId) }
+
+    override val promptPreparation: suspend (String) -> Unit = ::preparePrompt
+
+    /** 历史由独立读取器提供，发送前要确认当前 ACP 进程也加载过此会话。 */
+    private suspend fun preparePrompt(sessionId: String) {
+        val preparation = sessionPreparations.computeIfAbsent(sessionId) { SessionPreparation() }
+        preparation.mutex.withLock {
+            if (preparation.loaded || !canLoadSession()) return
+            val result = call("session/load", obj("sessionId" to sessionId, "backend" to backend)).objectValue()
+            val returnedId = result.at("sessionId")
+            if (returnedId != null && returnedId != JsonValue.JString(sessionId)) {
+                throw RemoteSessionException("ACP_INVALID_SESSION")
+            }
+            preparation.loaded = true
+        }
+    }
+
+    private suspend fun canLoadSession(): Boolean = loadCapabilityMutex.withLock {
+        loadSessionSupported?.let { return@withLock it }
+        val capabilities = try {
+            call("initialize", obj("protocolVersion" to 1, "backend" to backend)).at("capabilities")
+        } catch (failure: RemoteRpcException) {
+            if (failure.code !in setOf("METHOD_NOT_ALLOWED", "METHOD_NOT_FOUND")) throw failure
+            null
+        }
+        val methods = capabilities?.array("methods")
+        val supported = capabilities?.flag("loadSession") == true &&
+            (methods == null || methods.any { it.stringValue() == "session/load" })
+        loadSessionSupported = supported
+        supported
+    }
 
     override fun commandAnnouncements(workspace: RemoteWorkspace): Flow<RemoteCommandAnnouncement> {
         requireWorkspaceConnection(workspace)
@@ -100,14 +155,17 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         }
     }
 
-    override suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?): JsonValue {
-        val params = obj("sessionId" to sessionId, "backend" to backend, "prompt" to content)
-        // 固定 Host 的 Hermes 请求只接受标准字段。首次发送即使用兼容参数，避免与停止请求竞争。
-        val request = if (backend == "hermes") params else JsonValue.JObject(
-            params.fields + ("_meta" to obj("openandroidintelligence/clientRequestId" to requestId)),
-        )
-        return call("session/prompt", request, transfer = content.any { it.text("type") == "image" })
-    }
+    override suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?): JsonValue =
+        sendPrompt(sessionId, content)
+
+    override suspend fun dispatchPrompt(
+        sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?,
+        beforeDispatch: suspend () -> Unit,
+    ): JsonValue = sendPrompt(sessionId, content, beforeDispatch)
+
+    private suspend fun sendPrompt(sessionId: String, content: List<JsonValue>, beforeDispatch: (suspend () -> Unit)? = null): JsonValue =
+        call("session/prompt", obj("sessionId" to sessionId, "backend" to backend, "prompt" to content),
+            transfer = content.any { it.text("type") == "image" }, beforeDispatch = beforeDispatch)
 
     override suspend fun interrupt(sessionId: String, generationId: String): JsonValue =
         call("session/cancel", obj("sessionId" to sessionId))

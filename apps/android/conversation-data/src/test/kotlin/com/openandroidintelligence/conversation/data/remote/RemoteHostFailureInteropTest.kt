@@ -42,7 +42,12 @@ class RemoteHostFailureInteropTest {
                 assertEquals("rate_limit", detail.reason)
                 assertTrue(detail.details.orEmpty().contains("模型请求额度已用完"))
                 assertTrue(detail.rawText.orEmpty().contains("Provider returned a quota error."))
-                assertEquals(detail, observed.filterIsInstance<VerifiedConversationEvent.MessageStatus>().last().failure)
+                if (backend == "codex") {
+                    assertTrue(observed.none { it is VerifiedConversationEvent.MessageStatus })
+                    assertEquals(detail, observed.filterIsInstance<VerifiedConversationEvent.PendingDeliveryUpdated>().single().delivery.failure)
+                } else {
+                    assertEquals(detail, observed.filterIsInstance<VerifiedConversationEvent.MessageStatus>().last().failure)
+                }
             } finally {
                 repository.close()
                 channel.close()

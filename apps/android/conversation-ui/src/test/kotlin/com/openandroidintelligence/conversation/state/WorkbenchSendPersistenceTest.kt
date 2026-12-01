@@ -493,6 +493,48 @@ class WorkbenchSendPersistenceTest {
         controller.close()
     }
 
+    @Test fun `明确未发送或被拒绝后原样点击发送沿用原消息且不查询`() = runTest {
+        for (code in listOf("REMOTE_SUBMISSION_NOT_SENT", "REMOTE_SUBMISSION_REJECTED")) {
+            val persistence = MemoryPersistence()
+            val repository = EmptyHostHistory().apply {
+                initiationOnly = true
+                commitOrdinaryMessage = false
+                queryFailure = true
+            }
+            val controller = controller(repository, persistence)
+            try {
+                runCurrent(); controller.openThread("conv_a"); runCurrent()
+                controller.editDraft("原样再次发送"); controller.sendDraft(); runCurrent()
+                val original = repository.messages.single()
+                val diagnostic = ConversationFailure(ConversationFailureOrigin.REMOTE, message = "宿主未受理请求")
+                repository.events.emit(VerifiedConversationEvent.PendingDeliveryUpdated("failed", 2,
+                    PendingDelivery(original.clientMessageId, ConversationId("conv_a"), original.text, 0,
+                        PendingDeliveryState.FAILED, code, generationId = "original-turn", failure = diagnostic)))
+                runCurrent()
+                val failed = persistence.loadSendAtoms("conv_a").single()
+                assertEquals(LocalSubmissionState.FAILED, failed.submissionState)
+                assertEquals(code, failed.submissionErrorCode)
+                assertEquals(diagnostic, failed.failure)
+
+                repository.initiationOnly = false
+                repository.commitOrdinaryMessage = true
+                repository.beforeMessage = {
+                    val dispatched = persistence.loadSendAtoms("conv_a").single()
+                    assertEquals(LocalSubmissionState.OUTCOME_UNKNOWN, dispatched.submissionState)
+                    assertNull("真实重试前消耗旧的未送达凭据", dispatched.submissionErrorCode)
+                }
+                controller.editDraft(original.text); controller.sendDraft(); runCurrent()
+
+                assertEquals("确定未送达时无需远端查询", 0, repository.queries)
+                assertEquals(listOf(original, original), repository.messages)
+                assertEquals(LocalSubmissionState.ACCEPTED, persistence.loadSendAtoms("conv_a").single().submissionState)
+                assertEquals(listOf(original.text), userTexts(controller))
+            } finally {
+                controller.close()
+            }
+        }
+    }
+
     @Test fun `原消息安全重试许可在实际执行前落盘消费且崩溃后不再使用旧许可`() = runTest {
         for (delivery in listOf(MessageDeliveryMode.NORMAL, MessageDeliveryMode.STEER)) {
             val persistence = MemoryPersistence()

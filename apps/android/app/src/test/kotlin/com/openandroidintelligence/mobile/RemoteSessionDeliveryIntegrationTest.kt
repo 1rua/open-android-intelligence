@@ -307,6 +307,26 @@ class RemoteSessionDeliveryIntegrationTest {
         assertSettledUserBeforeReply(controller, "user-a", "reply-a")
         assertFalse(controller.state.value.notice?.contains("SNAPSHOT_BASELINE_INVALID") == true)
     }
+    @Test fun `工作台可原样重发尚未派发的消息并更新加密镜像`() = runBlocking {
+        val controller = ready()
+        val text = "验证原消息重试"
+        controller.editDraft(text)
+        controller.sendDraft()
+        val first = withTimeout(5_000) { connection.rpc.prompts.receive() }
+        first.completeExceptionally(RemoteRpcException("RPC_NOT_SENT", RemoteDeliveryOutcome.NOT_SENT, RemoteRpcFailureOrigin.LOCAL_TRANSPORT))
+        withTimeout(5_000) { controller.state.first { it.generation == GenerationState.FAILED } }
+
+        controller.editDraft(text)
+        withTimeout(5_000) { controller.state.first { it.canSend } }
+        assertNotNull(controller.enqueueDraft())
+        val second = withTimeoutOrNull(5_000) { connection.rpc.prompts.receive() }
+        assertNotNull("未重新发送，状态 ${controller.state.value.generation}，提示 ${controller.state.value.notice}", second)
+        requireNotNull(second).complete(turnReceipt("retried-turn", "retried-user"))
+        connection.rpc.frame("turn/completed", obj("turn" to obj("id" to "retried-turn", "status" to "completed")))
+        withTimeout(5_000) { controller.state.first { it.generation == GenerationState.COMPLETED } }
+        assertEquals(listOf(text), rows(controller).filter { it.isUser }.map { it.text })
+    }
+
     @Test fun `Codex工具在工作台实时完成且真正缺少回执的步骤回合结束后为未知`() = runBlocking {
         val controller = ready()
         val turn = "tool-turn"

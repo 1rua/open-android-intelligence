@@ -23,6 +23,7 @@ class RemoteUnknownWireRecoveryTest {
             if (method.endsWith(".stream.open") || method.endsWith(".stream.close")) return obj()
             val nativeMethod = params.text("method")
             if (nativeMethod == "thread/resume") return obj()
+            if (nativeMethod == "initialize") return obj("capabilities" to obj("loadSession" to false))
             if (nativeMethod == "turn/start" || nativeMethod == "session/prompt") {
                 prompts += params
                 executions++
@@ -50,7 +51,9 @@ class RemoteUnknownWireRecoveryTest {
             try { reopened.queryMessage(local, original); fail("重连空投影也不是权威否定") } catch (_: java.io.IOException) { }
             assertEquals(1, channel.executions)
             // 当前公开 Codex/ACP prompt 均没有客户端请求身份字段，不能伪造其幂等能力。
-            assertNull(channel.prompts.single().at("params")?.text("clientRequestId"))
+            val promptParams = channel.prompts.single().at("params")
+            assertNull(promptParams?.text("clientRequestId"))
+            if (backend != "codex") assertNull(promptParams?.at("_meta"))
             reopened.close()
         }
     }
