@@ -118,11 +118,24 @@ class AcpPromptInteropTest {
             assertEquals(listOf("initialize", "session/load"), host.sessionRequests)
             assertEquals(GenerationState.FAILED, repository.generationState.value)
 
+            repository.submitMessage(resumed, first)
+            runCurrent()
+            assertEquals(GenerationState.FAILED, repository.generationState.value)
+            val rejections = observed.filterIsInstance<VerifiedConversationEvent.PendingDeliveryUpdated>()
+            assertEquals(List(2) { first.clientMessageId }, rejections.map { it.delivery.clientMessageId })
+            assertEquals(2, rejections.map { it.eventId }.toSet().size)
+            assertEquals(2, rejections.map { it.delivery.generationId }.toSet().size)
+
             host.rejectLoad = false
             repository.submitMessage(resumed, first)
             runCurrent()
-            assertEquals(listOf("initialize", "session/load", "session/load", "session/prompt"), host.sessionRequests)
+            assertEquals(listOf("initialize", "session/load", "session/load", "session/load", "session/prompt"), host.sessionRequests)
             assertEquals(GenerationState.COMPLETED, repository.generationState.value)
+            val statuses = observed.filterIsInstance<VerifiedConversationEvent.MessageStatus>()
+                .filter { it.status != AgentMessageStatus.DELIVERED }
+            assertEquals(listOf(AgentMessageStatus.FAILED, AgentMessageStatus.FAILED, AgentMessageStatus.COMPLETED), statuses.map { it.status })
+            assertEquals(3, statuses.map { it.eventId }.toSet().size)
+            assertTrue(statuses.zipWithNext().all { (previous, next) -> previous.revision < next.revision })
         } finally {
             repository.close()
         }

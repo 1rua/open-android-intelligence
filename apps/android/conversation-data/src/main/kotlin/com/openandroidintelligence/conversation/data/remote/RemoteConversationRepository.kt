@@ -11,6 +11,7 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedSendChannelException
@@ -48,9 +49,25 @@ class RemoteConversationRepository(
     private val follows = ConcurrentHashMap<String, Job>()
     private val ready = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
     private enum class IdentityResolution { PROMPT_FINISHED, TURN_ENDED }
-    private data class PendingTurn(val message: OutgoingMessage, val members: List<ClientMessageId>, var generation: String,
-        val identityReady: CompletableDeferred<IdentityResolution>, var awaitingPreparation: Boolean)
+    private data class PendingTurn(
+        val message: OutgoingMessage,
+        val members: List<ClientMessageId>,
+        var generation: String,
+        val identityReady: CompletableDeferred<IdentityResolution>,
+        var awaitingPreparation: Boolean,
+        val attemptId: String,
+        val versionedStatus: Boolean,
+    ) {
+        fun eventId(phase: String, client: ClientMessageId = message.clientMessageId) = "$phase:${client.value}:$attemptId"
+    }
     private val pending = ConcurrentHashMap<String, LinkedHashMap<String, PendingTurn>>()
+    private val fallbackStatusRevision = AtomicLong(2L)
+
+    private fun statusRevision(turn: PendingTurn, legacy: Long): Long {
+        if (!turn.versionedStatus) return legacy
+        // 旧客户端固定使用 1、2。同一消息多次尝试时，新的状态须在本机持久化修订之上。
+        return allocateProjectionRevision?.invoke()?.plus(2L) ?: fallbackStatusRevision.incrementAndGet()
+    }
     private val batchMembers = ConcurrentHashMap<String, List<ClientMessageId>>()
     private val models = ConcurrentHashMap<String, RemoteModelSelection>()
     private class CodexCatalogSnapshot(val request: Long, val catalog: RemoteModelCatalog)
@@ -558,12 +575,14 @@ class RemoteConversationRepository(
         val prepare = carrier.promptPreparation
         val target = projection(conversationId)
         val requestGeneration = "request:${message.clientMessageId.value}"
+        val attemptId = UUID.randomUUID().toString()
         // 明确未送达的提交可沿用原消息身份，重新尝试时需要独立轮次。
         val localGeneration = if (prepare != null && synchronized(target) { target.terminal(requestGeneration) != null }) {
-            "$requestGeneration:${UUID.randomUUID()}"
+            "$requestGeneration:$attemptId"
         } else requestGeneration
         val turn = PendingTurn(message, batchMembers.remove(message.clientMessageId.value) ?: listOf(message.clientMessageId),
-            localGeneration, CompletableDeferred(lifetime), awaitingPreparation = prepare != null)
+            localGeneration, CompletableDeferred(lifetime), awaitingPreparation = prepare != null,
+            attemptId = attemptId, versionedStatus = prepare != null)
         val turns = pending.computeIfAbsent(conversationId) { linkedMapOf() }
         synchronized(turns) { check(turns.putIfAbsent(message.clientMessageId.value, turn) == null) { "REMOTE_SUBMISSION_ALREADY_PENDING" } }
         withSessionLock(conversationId) {
@@ -628,9 +647,10 @@ class RemoteConversationRepository(
                             synchronized(target) { target.finishSubmission(nativeGeneration, terminal, detail, clock()) }
                                 .forEach { publish(conversationId, it) }
                         } else {
-                            turn.members.forEach { member -> publish(conversationId, VerifiedConversationEvent.MessageStatus("accepted:${member.value}", clock(),
+                            val revision = statusRevision(turn, legacy = 1L)
+                            turn.members.forEach { member -> publish(conversationId, VerifiedConversationEvent.MessageStatus(turn.eventId("accepted", member), clock(),
                                 ConversationId(conversationId), acceptedUserMessages[conversationId to member.value] ?: member.value,
-                                member, AgentMessageStatus.DELIVERED, 1, null, nativeGeneration)) }
+                                member, AgentMessageStatus.DELIVERED, revision, null, nativeGeneration)) }
                         }
                         // 流可先于 RPC 回执完成；用持久到本连接结束的终态事实再次核对，而不是重启该轮。
                         settlePending(conversationId, target)
@@ -662,14 +682,14 @@ class RemoteConversationRepository(
                         events.forEach { publish(conversationId, it) }
                         settlePending(conversationId, target)
                         val code = if (delivery == RemoteDeliveryOutcome.NOT_SENT) "REMOTE_SUBMISSION_NOT_SENT" else "REMOTE_SUBMISSION_REJECTED"
-                        turn.members.forEach { member -> publish(conversationId, VerifiedConversationEvent.PendingDeliveryUpdated("rejected:${member.value}", clock(),
+                        turn.members.forEach { member -> publish(conversationId, VerifiedConversationEvent.PendingDeliveryUpdated(turn.eventId("rejected", member), clock(),
                             PendingDelivery(member, ConversationId(conversationId), message.text, message.attachmentIds.size,
                                 PendingDeliveryState.FAILED, code, generationId, detail))) }
                     } else {
                         synchronized(target) {
                             if (target.generationId == localGeneration) target.markUnknown()
                         }
-                        turn.members.forEach { member -> publish(conversationId, VerifiedConversationEvent.PendingDeliveryUpdated("unknown:${member.value}", clock(),
+                        turn.members.forEach { member -> publish(conversationId, VerifiedConversationEvent.PendingDeliveryUpdated(turn.eventId("unknown", member), clock(),
                             PendingDelivery(member, ConversationId(conversationId), message.text, message.attachmentIds.size,
                                 PendingDeliveryState.OUTCOME_UNKNOWN, "REMOTE_SUBMISSION_OUTCOME_UNKNOWN", localGeneration, detail))) }
                     }
@@ -700,7 +720,7 @@ class RemoteConversationRepository(
                 publishedTurnTerminals += id to terminal.generationId
             }
             if (terminal.state == GenerationState.CANCELLED) {
-                publish(id, VerifiedConversationEvent.GenerationCancelled("cancelled:${entry.message.clientMessageId.value}", terminal.occurredAt,
+                publish(id, VerifiedConversationEvent.GenerationCancelled(entry.eventId("cancelled"), terminal.occurredAt,
                     terminal.generationId, ConversationId(id)))
                 return@forEach
             }
@@ -709,9 +729,10 @@ class RemoteConversationRepository(
                 GenerationState.FAILED -> AgentMessageStatus.FAILED
                 else -> return@forEach
             }
-            entry.members.forEach { member -> publish(id, VerifiedConversationEvent.MessageStatus("terminal:${member.value}", terminal.occurredAt, ConversationId(id),
-                acceptedUserMessages[id to member.value] ?: member.value, member, status, 2, if (status == AgentMessageStatus.FAILED) AgentMessageErrorCode.AGENT_REQUEST_FAILED else null,
-                terminal.generationId, terminal.failure)) }
+            val revision = statusRevision(entry, legacy = 2L)
+            entry.members.forEach { member -> publish(id, VerifiedConversationEvent.MessageStatus(entry.eventId("terminal", member), terminal.occurredAt, ConversationId(id),
+                acceptedUserMessages[id to member.value] ?: member.value, member, status, revision,
+                if (status == AgentMessageStatus.FAILED) AgentMessageErrorCode.AGENT_REQUEST_FAILED else null, terminal.generationId, terminal.failure)) }
         }
         return settled
     }
