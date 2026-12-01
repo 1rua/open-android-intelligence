@@ -132,9 +132,7 @@ class AcpPromptInteropTest {
             assertEquals(listOf("initialize", "session/load", "session/load", "session/load", "session/prompt"), host.sessionRequests)
             assertEquals(GenerationState.COMPLETED, repository.generationState.value)
             val statuses = observed.filterIsInstance<VerifiedConversationEvent.MessageStatus>()
-                .filter { it.status != AgentMessageStatus.DELIVERED }
-            assertEquals(listOf(AgentMessageStatus.FAILED, AgentMessageStatus.FAILED, AgentMessageStatus.COMPLETED), statuses.map { it.status })
-            assertEquals(3, statuses.map { it.eventId }.toSet().size)
+            assertEquals(listOf(AgentMessageStatus.COMPLETED), statuses.filter { it.status != AgentMessageStatus.DELIVERED }.map { it.status })
             assertTrue(statuses.zipWithNext().all { (previous, next) -> previous.revision < next.revision })
         } finally {
             repository.close()
@@ -165,6 +163,29 @@ class AcpPromptInteropTest {
         } finally {
             loaded.complete(Unit)
             first.cancel()
+            repository.close()
+        }
+    }
+
+    @Test fun `准备中的 ACP 发送不被历史回放或迟到的终态结算`() = runTest {
+        val load = CompletableDeferred<Unit>()
+        val host = Host("opencode").apply { sessionLoadReady = load }
+        val observed = mutableListOf<VerifiedConversationEvent>()
+        val repository = repository(host, onEvent = { observed += it })
+        try {
+            repository.submitMessage(resumed, OutgoingMessage(ClientMessageId("new-request"), "续发"))
+            runCurrent()
+            host.update("history", obj("sessionUpdate" to "agent_message_chunk", "content" to obj("type" to "text", "text" to "上一轮")))
+            host.update("history", obj("sessionUpdate" to "prompt_completed", "stopReason" to "end_turn"))
+            runCurrent()
+            assertEquals(GenerationState.QUEUED, repository.generationState.value)
+            assertTrue(observed.none { it is VerifiedConversationEvent.MessageStatus || it is VerifiedConversationEvent.TimelineUpsert })
+            load.complete(Unit)
+            runCurrent()
+            assertEquals(GenerationState.COMPLETED, repository.generationState.value)
+            assertEquals(1, host.prompts.size)
+        } finally {
+            load.complete(Unit)
             repository.close()
         }
     }
@@ -275,6 +296,12 @@ class AcpPromptInteropTest {
                 }
                 else -> error("意外的 ACP 方法 $method")
             }
+        }
+
+        suspend fun update(native: String, update: JsonValue) {
+            events.emit(RemoteRpcEvent("agent.acp.frame", obj("streamId" to "session:$native", "frame" to obj(
+                "method" to "session/update", "params" to obj("sessionId" to native, "update" to update),
+            ))))
         }
 
         private fun reject(code: String, message: String): RemoteRpcException = RemoteRpcException(code,

@@ -52,22 +52,20 @@ class RemoteConversationRepository(
     private data class PendingTurn(
         val message: OutgoingMessage,
         val members: List<ClientMessageId>,
-        var generation: String,
+        val requestGeneration: String,
         val identityReady: CompletableDeferred<IdentityResolution>,
         var awaitingPreparation: Boolean,
         val attemptId: String,
-        val versionedStatus: Boolean,
     ) {
+        var generation = requestGeneration
         fun eventId(phase: String, client: ClientMessageId = message.clientMessageId) = "$phase:${client.value}:$attemptId"
     }
     private val pending = ConcurrentHashMap<String, LinkedHashMap<String, PendingTurn>>()
     private val fallbackStatusRevision = AtomicLong(2L)
 
-    private fun statusRevision(turn: PendingTurn, legacy: Long): Long {
-        if (!turn.versionedStatus) return legacy
-        // 旧客户端固定使用 1、2。同一消息多次尝试时，新的状态须在本机持久化修订之上。
-        return allocateProjectionRevision?.invoke()?.plus(2L) ?: fallbackStatusRevision.incrementAndGet()
-    }
+    /** 兼容旧客户端固定的 1、2，沿用加密镜像分配的单调修订。 */
+    private fun nextStatusRevision(): Long =
+        allocateProjectionRevision?.invoke()?.plus(2L) ?: fallbackStatusRevision.incrementAndGet()
     private val batchMembers = ConcurrentHashMap<String, List<ClientMessageId>>()
     private val models = ConcurrentHashMap<String, RemoteModelSelection>()
     private class CodexCatalogSnapshot(val request: Long, val catalog: RemoteModelCatalog)
@@ -398,6 +396,16 @@ class RemoteConversationRepository(
         }
         return TimelinePage(snapshotRows, result.nextCursor, result.revision, projectionRetractions = projectionRetractions) to snapshot
     }
+    private fun JsonValue.isAcpTurnUpdate(): Boolean {
+        if (text("method") != "session/update") return false
+        val params = at("params") ?: return false
+        val update = params.at("update") ?: params
+        return (update.text("sessionUpdate") ?: update.text("type")) in setOf(
+            "user_message_chunk", "agent_message_chunk", "agent_message", "agent_thought_chunk", "agent_thought",
+            "tool_call", "tool_call_update", "prompt_completed", "prompt_failed",
+        )
+    }
+
     private suspend fun ensureFollow(id: String) {
         val opened = ready.computeIfAbsent(id) { CompletableDeferred() }
         follows.computeIfAbsent(id) {
@@ -431,6 +439,14 @@ class RemoteConversationRepository(
                         }
                         withSessionLock(id) {
                             val target = projection(id)
+                            if (frame.value.isAcpTurnUpdate()) {
+                                val active = synchronized(target) { target.generationId }
+                                val preparing = pending[id]?.let { turns -> synchronized(turns) {
+                                    turns.values.any { it.awaitingPreparation && it.requestGeneration == active }
+                                } } == true
+                                // 本轮尚未发出 prompt。加载重放及旧轮迟到帧由历史读取处理。
+                                if (preparing) return@withSessionLock
+                            }
                             val approvalEvents = if (SessionCapability.APPROVAL in carrier.capabilities) {
                                 approvals.accept(id, sessionId, frame)
                             } else emptyList()
@@ -452,7 +468,7 @@ class RemoteConversationRepository(
                             }
                             if (ended != null) pending[id]?.let { turns -> synchronized(turns) {
                                 turns.values.filter { turn -> turn.generation == ended.first ||
-                                    "request:${turn.message.clientMessageId.value}" == ended.second }
+                                    turn.requestGeneration == ended.second }
                                     .forEach { it.identityReady.complete(IdentityResolution.TURN_ENDED) }
                             } }
                             target.clientRequestId?.let { request -> pending[id]?.let { turns -> synchronized(turns) {
@@ -577,12 +593,12 @@ class RemoteConversationRepository(
         val requestGeneration = "request:${message.clientMessageId.value}"
         val attemptId = UUID.randomUUID().toString()
         // 明确未送达的提交可沿用原消息身份，重新尝试时需要独立轮次。
-        val localGeneration = if (prepare != null && synchronized(target) { target.terminal(requestGeneration) != null }) {
+        val localGeneration = if (synchronized(target) { target.terminal(requestGeneration) != null }) {
             "$requestGeneration:$attemptId"
         } else requestGeneration
         val turn = PendingTurn(message, batchMembers.remove(message.clientMessageId.value) ?: listOf(message.clientMessageId),
             localGeneration, CompletableDeferred(lifetime), awaitingPreparation = prepare != null,
-            attemptId = attemptId, versionedStatus = prepare != null)
+            attemptId = attemptId)
         val turns = pending.computeIfAbsent(conversationId) { linkedMapOf() }
         synchronized(turns) { check(turns.putIfAbsent(message.clientMessageId.value, turn) == null) { "REMOTE_SUBMISSION_ALREADY_PENDING" } }
         withSessionLock(conversationId) {
@@ -647,7 +663,7 @@ class RemoteConversationRepository(
                             synchronized(target) { target.finishSubmission(nativeGeneration, terminal, detail, clock()) }
                                 .forEach { publish(conversationId, it) }
                         } else {
-                            val revision = statusRevision(turn, legacy = 1L)
+                            val revision = nextStatusRevision()
                             turn.members.forEach { member -> publish(conversationId, VerifiedConversationEvent.MessageStatus(turn.eventId("accepted", member), clock(),
                                 ConversationId(conversationId), acceptedUserMessages[conversationId to member.value] ?: member.value,
                                 member, AgentMessageStatus.DELIVERED, revision, null, nativeGeneration)) }
@@ -680,7 +696,8 @@ class RemoteConversationRepository(
                         val generationId = synchronized(target) { target.resolveGeneration(turn.generation) }
                         val events = synchronized(target) { target.finishSubmission(generationId, GenerationState.FAILED, detail, clock()) }
                         events.forEach { publish(conversationId, it) }
-                        settlePending(conversationId, target)
+                        // 未受理的消息只写入投递失败，消息状态事件会被镜像当作受理凭据。
+                        settlePending(conversationId, target, unacceptedTurn = turn)
                         val code = if (delivery == RemoteDeliveryOutcome.NOT_SENT) "REMOTE_SUBMISSION_NOT_SENT" else "REMOTE_SUBMISSION_REJECTED"
                         turn.members.forEach { member -> publish(conversationId, VerifiedConversationEvent.PendingDeliveryUpdated(turn.eventId("rejected", member), clock(),
                             PendingDelivery(member, ConversationId(conversationId), message.text, message.attachmentIds.size,
@@ -706,7 +723,7 @@ class RemoteConversationRepository(
         return MessageAcceptance(message.clientMessageId.value, message.clientMessageId.value, localGeneration,
             message.delivery, authoritative = false)
     }
-    private suspend fun settlePending(id: String, target: RemoteTimelineProjection): Int {
+    private suspend fun settlePending(id: String, target: RemoteTimelineProjection, unacceptedTurn: PendingTurn? = null): Int {
         val turns = pending[id] ?: return 0
         val entries = synchronized(turns) { turns.values.mapNotNull { turn ->
             synchronized(target) { target.terminal(turn.generation) }?.let { turn to it }
@@ -719,6 +736,7 @@ class RemoteConversationRepository(
             if (terminal.state in setOf(GenerationState.CANCELLED, GenerationState.FAILED, GenerationState.COMPLETED)) {
                 publishedTurnTerminals += id to terminal.generationId
             }
+            if (entry === unacceptedTurn) return@forEach
             if (terminal.state == GenerationState.CANCELLED) {
                 publish(id, VerifiedConversationEvent.GenerationCancelled(entry.eventId("cancelled"), terminal.occurredAt,
                     terminal.generationId, ConversationId(id)))
@@ -729,7 +747,7 @@ class RemoteConversationRepository(
                 GenerationState.FAILED -> AgentMessageStatus.FAILED
                 else -> return@forEach
             }
-            val revision = statusRevision(entry, legacy = 2L)
+            val revision = nextStatusRevision()
             entry.members.forEach { member -> publish(id, VerifiedConversationEvent.MessageStatus(entry.eventId("terminal", member), terminal.occurredAt, ConversationId(id),
                 acceptedUserMessages[id to member.value] ?: member.value, member, status, revision,
                 if (status == AgentMessageStatus.FAILED) AgentMessageErrorCode.AGENT_REQUEST_FAILED else null, terminal.generationId, terminal.failure)) }
@@ -817,7 +835,7 @@ class RemoteConversationRepository(
         }
         if (carrier.backend == "codex" && identity) {
             val turns = pending[conversationId] ?: throw RemoteSessionException("STALE_GENERATION")
-            val request = synchronized(turns) { turns[generationId.removePrefix("request:")] }
+            val request = synchronized(turns) { turns.values.firstOrNull { it.requestGeneration == generationId } }
                 ?: throw RemoteSessionException("STALE_GENERATION")
             if (request.identityReady.await() == IdentityResolution.TURN_ENDED) throw RemoteSessionException("STALE_GENERATION")
             current()

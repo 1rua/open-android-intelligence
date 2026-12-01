@@ -97,7 +97,10 @@ class RemoteConversationRepositoryTest {
         runCurrent()
 
         assertEquals(GenerationState.FAILED, repo.generationState.value)
-        val detail = observed.filterIsInstance<VerifiedConversationEvent.MessageStatus>().single().failure!!
+        assertTrue(observed.none { it is VerifiedConversationEvent.MessageStatus })
+        val rejection = observed.filterIsInstance<VerifiedConversationEvent.PendingDeliveryUpdated>().single().delivery
+        assertEquals("REMOTE_SUBMISSION_REJECTED", rejection.errorCode)
+        val detail = requireNotNull(rejection.failure)
         assertEquals(ConversationFailureOrigin.REMOTE, detail.origin)
         assertEquals("429", detail.code)
         assertEquals("Provider HTTP 429", detail.message)
@@ -107,6 +110,36 @@ class RemoteConversationRepositoryTest {
         assertEquals(detail, row.failure)
         assertEquals("request:reject", row.generationId)
         repo.close()
+    }
+
+    @Test fun `Codex 确认未发送后同消息重试使用新的轮次和终态`() = runTest {
+        val workspace = RemoteWorkspace(AgentEndpoint(key("first", "codex"), "一"), "/first")
+        val carrier = Carrier(workspace).apply {
+            promptResult = { throw RemoteRpcException("RPC_NOT_SENT", RemoteDeliveryOutcome.NOT_SENT) }
+        }
+        val observed = mutableListOf<VerifiedConversationEvent>()
+        val repo = RemoteConversationRepository(carrier, workspace, backgroundScope, { local }, onEvent = { _, event -> observed += event })
+        try {
+            val message = OutgoingMessage(ClientMessageId("same"), "继续")
+            val first = repo.submitMessage(local, message)
+            runCurrent()
+            assertEquals(GenerationState.FAILED, repo.generationState.value)
+            assertTrue(observed.none { it is VerifiedConversationEvent.MessageStatus })
+            assertEquals("REMOTE_SUBMISSION_NOT_SENT", observed.filterIsInstance<VerifiedConversationEvent.PendingDeliveryUpdated>()
+                .single().delivery.errorCode)
+            carrier.promptResult = { obj("turn" to obj("id" to "accepted-turn")) }
+            val second = repo.submitMessage(local, message)
+            runCurrent()
+            assertNotEquals(first.generationId, second.generationId)
+            carrier.frames.emit(obj("method" to "turn/completed", "params" to obj("threadId" to RemoteLocalIds.decode(local),
+                "turn" to obj("id" to "accepted-turn", "status" to "completed"))))
+            runCurrent()
+            assertEquals(GenerationState.COMPLETED, repo.generationState.value)
+            assertEquals(listOf(AgentMessageStatus.DELIVERED, AgentMessageStatus.COMPLETED),
+                observed.filterIsInstance<VerifiedConversationEvent.MessageStatus>().map { it.status })
+        } finally {
+            repo.close()
+        }
     }
 
     @Test fun `Host 超时与客户端等待超时来源不同但送达均未知`() = runTest {
