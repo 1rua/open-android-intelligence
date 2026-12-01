@@ -25,12 +25,10 @@
 
 ## 项目介绍
 
-平时我们在电脑上用 Claude Code、Codex、Hermes、DSH 等 AI 助手时，常常遇到两个痛点：
+解决平时使用AI Agent常遇到的痛点：
 1. **离开电脑就断联**：人一走开，没法在手机上接着看刚才的 AI 对话，也没法随手发张手机截图让它接着干活。
 2. **云端 Agent 碰不到手机**：想让 AI 帮你留意一条重要通知、查个验证码短信，或者自动在手机屏幕上点几下。
 3. **本地 Agent 不互通**：要操控手机只能在手机再部署一个 Agent，占内存且记忆不互通 。
-
-**Open Android Intelligence（简称 OAI）** 就是为了解决这两件事：
 
 | | |
 | --- | --- |
@@ -41,10 +39,9 @@
 ### 手机与电脑怎样连接？
 
 1. **Android App** 保留聊天、附件、默认助理和本机能力管理；手机权限由 Android 内核裁决。
-2. **DSH Remote** 提供账号、电脑发现和加密连接；手机使用独立 Client 与 Virtual Host 身份。
+2. **DSH Remote** 提供账号、电脑发现和p2p加密连接；手机使用独立 Client 与 Virtual Host 身份。
 3. **电脑上的 AI 后端** 通过实际发现的 Host、后端与工作区提供会话。用户手动切换目标，消息、附件与审批保持各自归属。
 
-本仓不再提供独立 Core 服务的安装、管理员账号或旧 Gateway 配对向导。Remote 的服务和电脑端安装由上游维护。
 
 ### 为什么不怕 AI 乱动你的手机？
 
@@ -165,6 +162,12 @@ npm run test:full
 ```
 
 ---
+
+## 感谢
+
+本项目基于[ds-harness-remote](https://github.com/liguobao/ds-harness-remote)（[MIT](https://github.com/liguobao/ds-harness-remote/blob/main/LICENSE)）实现,欢迎给上游项目和本项目star
+
+本项目采用[KaTex](https://github.com/KaTeX/KaTeX)库([MIT](https://github.com/KaTeX/KaTeX/blob/main/LICENSE))
 
 ## 开源协议
 
