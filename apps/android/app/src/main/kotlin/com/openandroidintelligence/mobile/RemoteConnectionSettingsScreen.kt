@@ -1,5 +1,6 @@
 package com.openandroidintelligence.mobile
 
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Hub
@@ -20,6 +21,7 @@ import com.openandroidintelligence.conversation.components.SettingsListItem
 import com.openandroidintelligence.conversation.components.SettingsNavigationItem
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
 import com.openandroidintelligence.conversation.components.SettingsTone
+import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountConnectionState
 import com.openandroidintelligence.gateway.remote.runtime.RemoteHostConnectionState
 import com.openandroidintelligence.gateway.remote.authproduction.AndroidRemoteIdentityProtector
@@ -191,6 +193,7 @@ internal fun RemoteConnectionSettingsScreen(
     }
     if (confirmLogout) AlertDialog(
         onDismissRequest = { confirmLogout = false },
+        shape = RoundedCornerShape(AppRadius.Card),
         title = { Text(stringResource(UiR.string.conn_dialog_logout_title)) },
         text = { Text(stringResource(UiR.string.conn_dialog_logout_message)) },
         confirmButton = { TextButton(onClick = { confirmLogout = false; runtime.logout() }) {
@@ -212,6 +215,7 @@ internal fun RemoteDeviceNameSetting(name: String?, onSave: suspend (String) -> 
         enabled = name != null && !saving, onClick = { draft = name.orEmpty(); failed = false; editing = true })
     if (editing) AlertDialog(
         onDismissRequest = { if (!saving) editing = false },
+        shape = RoundedCornerShape(AppRadius.Card),
         title = { Text(stringResource(UiR.string.remote_device_name)) },
         text = {
             OutlinedTextField(value = draft, onValueChange = { draft = it; failed = false }, singleLine = true,

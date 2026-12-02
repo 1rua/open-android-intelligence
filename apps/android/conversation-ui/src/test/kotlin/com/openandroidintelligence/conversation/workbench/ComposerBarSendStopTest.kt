@@ -30,10 +30,44 @@ import org.robolectric.annotation.Config
 class ComposerBarSendStopTest {
     @get:Rule val compose = createComposeRule()
 
-    @Test fun idleComposerWithoutInputShowsDisabledSendAction() {
+    @Test fun idleComposerWithoutInputShowsVoiceActionAndRespectsVoiceEnabled() {
         render(generation = GenerationState.IDLE)
 
-        compose.onNodeWithContentDescription("发送").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithContentDescription("语音输入").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithContentDescription("发送").assertDoesNotExist()
+    }
+
+    @Test fun idleComposerSwitchesSinglePrimaryActionBetweenVoiceAndSend() {
+        var draft by mutableStateOf("")
+        var voices = 0
+        var sends = 0
+        compose.setContent {
+            MaterialTheme {
+                ComposerBar(
+                    draft = draft,
+                    onDraftChange = { draft = it },
+                    generation = GenerationState.IDLE,
+                    canSend = draft.isNotBlank(),
+                    onSend = { sends++ },
+                    onStop = {},
+                    onPickCamera = {},
+                    onPickGallery = {},
+                    onPickDocument = {},
+                    onVoiceInput = { voices++ },
+                    voiceInputEnabled = true,
+                )
+            }
+        }
+
+        compose.onNodeWithContentDescription("语音输入").assertIsDisplayed().assertIsEnabled().performClick()
+        compose.onNodeWithContentDescription("发送").assertDoesNotExist()
+        assertEquals(1, voices)
+
+        compose.runOnIdle { draft = "新消息" }
+        compose.waitForIdle()
+        compose.onNodeWithContentDescription("语音输入").assertDoesNotExist()
+        compose.onNodeWithContentDescription("发送").assertIsDisplayed().assertIsEnabled().performClick()
+        assertEquals(1, sends)
     }
 
     @Test fun runningWithoutInputShowsStopAndCallsOnlyStop() {

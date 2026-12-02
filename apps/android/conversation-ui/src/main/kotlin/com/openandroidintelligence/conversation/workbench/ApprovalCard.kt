@@ -137,7 +137,7 @@ fun ApprovalCard(
     val settledWhenFirstDrawn = remember(request) { state.isSettled }
 
     Surface(
-        shape = RoundedCornerShape(AppRadius.Medium),
+        shape = RoundedCornerShape(AppRadius.Card),
         color = MaterialTheme.colorScheme.surfaceContainerHighest,
         contentColor = MaterialTheme.colorScheme.onSurface,
         border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
@@ -466,7 +466,7 @@ fun ApprovalUnsupportedHint(onDismiss: (() -> Unit)? = null, modifier: Modifier 
             .fillMaxWidth()
             .padding(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceTiny)
             .testTag(ApprovalCardTags.UNSUPPORTED_HINT),
-        shape = RoundedCornerShape(AppRadius.Small),
+        shape = RoundedCornerShape(AppRadius.Card),
         color = MaterialTheme.colorScheme.surfaceVariant,
         contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
     ) {

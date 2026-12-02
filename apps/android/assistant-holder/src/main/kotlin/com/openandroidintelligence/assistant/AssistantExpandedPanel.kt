@@ -79,24 +79,24 @@ internal const val ASSISTANT_INPUT_BAR_TAG = "assistant-input-bar"
 internal const val ASSISTANT_SESSION_LIST_TAG = "assistant-session-list"
 
 /**
- * 会话框的形状：外缘两角用 [AppRadius.ExtraLarge]，与输入栏相接的底部两角为 0。
+ * 会话框的形状：外缘两角统一使用 [AppRadius.Card]（20dp），与输入栏相接的底部两角为 0。
  *
  * 两个容器上下紧贴、各自只保留外缘圆角，拼起来才是一张完整的卡片，
  * 而不是两个独立胶囊叠在一起。
  */
 internal val ConversationBoxShape = RoundedCornerShape(
-    topStart = AppRadius.ExtraLarge,
-    topEnd = AppRadius.ExtraLarge,
+    topStart = AppRadius.Card,
+    topEnd = AppRadius.Card,
     bottomStart = 0.dp,
     bottomEnd = 0.dp,
 )
 
-/** 输入栏的形状：顶部两角与消息区无缝衔接（0），外缘底部用 [AppRadius.ExtraLarge]。 */
+/** 输入栏的形状：顶部两角与消息区无缝衔接（0），外缘底部使用 [AppRadius.Card]（20dp）。 */
 internal val InputBarShape = RoundedCornerShape(
     topStart = 0.dp,
     topEnd = 0.dp,
-    bottomStart = AppRadius.ExtraLarge,
-    bottomEnd = AppRadius.ExtraLarge,
+    bottomStart = AppRadius.Card,
+    bottomEnd = AppRadius.Card,
 )
 
 /**

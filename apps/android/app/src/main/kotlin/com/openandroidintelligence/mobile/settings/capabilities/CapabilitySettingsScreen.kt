@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
@@ -41,6 +42,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.repeatOnLifecycle
 import com.openandroidintelligence.capability.RemoteScreenCaptureRegistry
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
+import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.control.ScreenHostRegistry
 import com.openandroidintelligence.gateway.schema.Json
@@ -139,7 +141,7 @@ private fun ScreenStopSection(environment: PlatformSettingsEnvironment, runtime:
         }
     }
     if (confirmStop) {
-        AlertDialog(onDismissRequest = { confirmStop = false }, title = { Text("停止当前屏幕请求") },
+        AlertDialog(onDismissRequest = { confirmStop = false }, shape = RoundedCornerShape(AppRadius.Card), title = { Text("停止当前屏幕请求") },
             text = { Text("将撤销所有临时授权并终止当前的屏幕请求，功能设置和系统权限不受影响。") },
             confirmButton = {
                 TextButton(onClick = {

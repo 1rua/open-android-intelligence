@@ -158,7 +158,7 @@ fun TimelineRow(
         ApprovalCard(
             state = approval,
             onDecide = { choice -> onDecide(approval.request.approvalId.value, choice) },
-            modifier = modifier.fillMaxWidth(0.85f),
+            modifier = modifier.fillMaxWidth(),
         )
     } else if (entry.isUser) {
         UserMessageBubble(
@@ -229,32 +229,49 @@ private fun UserMessageBubble(
     }
 }
 
-/** The row owns the width limit; each bubble is measured with a zero minimum width. */
+/**
+ * 用户与助手行宽策略分离：
+ * - 用户消息：右对齐，保持 `0.86f` 比例与 [Dimensions.MessageWidth] 上限；
+ * - 助手消息与过程/工具卡片：全宽铺满可用阅读区，与工具卡片左右严格对齐。
+ */
 @Composable
 private fun MessageRowLayout(
     isUser: Boolean,
     modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val alignment = if (isUser) Alignment.TopEnd else Alignment.TopStart
-    Box(modifier.fillMaxWidth(), contentAlignment = alignment) {
-        // Use ordinary layout nodes so expandable step cards can remeasure
-        // the bubble directly, without a subcomposition in the animated parent.
-        Box(Modifier.fillMaxWidth(Dimensions.MessageWidthFraction), contentAlignment = alignment) {
-            Column(
-                modifier = Modifier.widthIn(max = Dimensions.MessageWidth),
-                horizontalAlignment = if (isUser) Alignment.End else Alignment.Start,
-                verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-                content = content,
-            )
+    if (isUser) {
+        Box(modifier.fillMaxWidth(), contentAlignment = Alignment.TopEnd) {
+            // Use ordinary layout nodes so expandable step cards can remeasure
+            // the bubble directly, without a subcomposition in the animated parent.
+            Box(Modifier.fillMaxWidth(Dimensions.MessageWidthFraction), contentAlignment = Alignment.TopEnd) {
+                Column(
+                    modifier = Modifier.widthIn(max = Dimensions.MessageWidth),
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+                    content = content,
+                )
+            }
         }
+    } else {
+        Column(
+            modifier = modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.Start,
+            verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+            content = content,
+        )
     }
 }
 
 @Composable
-private fun MessageBubble(isUser: Boolean, messageKey: String, content: @Composable ColumnScope.() -> Unit) {
+private fun MessageBubble(
+    isUser: Boolean,
+    messageKey: String,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
     Surface(
-        modifier = Modifier.testTag("message-bubble:$messageKey"),
+        modifier = modifier.testTag("message-bubble:$messageKey"),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurface,
         shape = RoundedCornerShape(
@@ -345,6 +362,7 @@ internal fun ConversationFailureRow(
     if (detailsOpen) {
         AlertDialog(
             onDismissRequest = { detailsOpen = false },
+            shape = RoundedCornerShape(AppRadius.Card),
             title = { Text(stringResource(UiR.string.conv_failure_details)) },
             text = {
                 SelectionContainer(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
@@ -826,9 +844,18 @@ private fun AssistantMessageRow(
             streamingBubbleActive
 
         if (hasVisibleContent) {
-            MessageBubble(isUser = false, messageKey = entry.key) {
-                AssistantMessageContent(entry = entry, presentations = presentations)
-            }
+            AssistantMessageContent(
+                entry = entry,
+                presentations = presentations,
+                bubbleWrapper = { bubbleContent ->
+                    MessageBubble(
+                        isUser = false,
+                        messageKey = entry.key,
+                        modifier = Modifier.fillMaxWidth(),
+                        content = bubbleContent,
+                    )
+                },
+            )
         }
 
         if (!fileMetadataVisible && (hasVisibleContent || entry.isStreaming || entry.attachments.isNotEmpty() || failed)) {
@@ -981,7 +1008,11 @@ private fun ExecutionTurnRow(
             run = run,
             presentations = presentations,
             finalAnswerSlot = { _, _ ->
-                MessageBubble(isUser = false, messageKey = run.finalEntry.key) {
+                MessageBubble(
+                    isUser = false,
+                    messageKey = run.finalEntry.key,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
                     StreamingReplyBody(
                         entry = run.finalEntry,
                         registry = presentations,

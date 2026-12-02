@@ -149,7 +149,7 @@ fun CommandAutocompletePopup(
         modifier = modifier,
     ) {
         Surface(
-            shape = RoundedCornerShape(AppRadius.Medium),
+            shape = RoundedCornerShape(AppRadius.Card),
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             tonalElevation = 2.dp,
             shadowElevation = 4.dp,

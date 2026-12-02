@@ -4,6 +4,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -20,6 +21,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.ui.resources.R as UiR
 
 /** 只有协议要求的服务器/Host 确认和电脑验证码步骤；验证码不提供复制或分享入口。 */
@@ -51,6 +53,7 @@ fun RemotePairingDialog(bridge: RemoteLoginEntryBridge) {
     if (!visible) return
     AlertDialog(
         onDismissRequest = bridge::cancel,
+        shape = RoundedCornerShape(AppRadius.Card),
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         title = { Text(stringResource(if (state.awaitingBrowser) UiR.string.remote_oauth_wait_title else UiR.string.remote_pairing_title)) },
         text = {

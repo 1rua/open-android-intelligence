@@ -2,7 +2,9 @@ package com.openandroidintelligence.mobile.plugins
 
 import androidx.compose.runtime.*
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
+import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.plugin.ui.*
 import com.openandroidintelligence.gateway.schema.*
 import com.openandroidintelligence.gateway.schema.Json
@@ -36,7 +38,7 @@ import kotlinx.coroutines.*
         } }
         result?.let { Text(it,style=MaterialTheme.typography.bodySmall) }
     }
-    plugin?.let { id -> AlertDialog(onDismissRequest={ if(!busy) plugin=null },title={Text("确认设备能力调用")},
+    plugin?.let { id -> AlertDialog(onDismissRequest={ if(!busy) plugin=null }, shape = RoundedCornerShape(AppRadius.Card), title={Text("确认设备能力调用")},
         text={ Column {
             host.entries(id).forEach { entry -> TextButton(enabled=!busy,onClick={capability=entry.key}) { Text(entry.key) } }
             Text("当前选择：$capability")

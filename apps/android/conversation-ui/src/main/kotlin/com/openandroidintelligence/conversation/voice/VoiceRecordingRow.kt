@@ -58,7 +58,7 @@ fun VoiceRecordingRow(
 ) {
     val totalSeconds = elapsedMs.coerceAtLeast(0L) / 1_000L
     Surface(
-        shape = RoundedCornerShape(AppRadius.Bubble),
+        shape = RoundedCornerShape(AppRadius.Card),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurface,
         border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),

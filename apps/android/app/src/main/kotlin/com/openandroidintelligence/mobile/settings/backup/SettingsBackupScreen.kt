@@ -7,6 +7,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
@@ -27,6 +28,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.openandroidintelligence.conversation.components.SettingsListItem
 import com.openandroidintelligence.conversation.components.SettingsNavigationItem
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
+import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.mobile.LocalProfileStore
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
@@ -180,6 +182,7 @@ private fun ImportConfirmationDialog(
     val scroll = rememberScrollState()
     AlertDialog(
         onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(AppRadius.Card),
         title = { Text("导入这份设置？") },
         text = {
             // 十类摘要 + 安全说明在多语言/大字号/横屏下会超出对话框可用高度：

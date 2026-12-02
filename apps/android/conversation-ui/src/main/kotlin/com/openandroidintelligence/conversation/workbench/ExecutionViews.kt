@@ -64,20 +64,32 @@ fun AssistantMessageContent(
     entry: TimelineEntry,
     modifier: Modifier = Modifier,
     presentations: StreamingPresentationRegistry? = null,
+    bubbleWrapper: (@Composable (@Composable ColumnScope.() -> Unit) -> Unit)? = null,
 ) {
+    val renderInBubble: @Composable (@Composable ColumnScope.() -> Unit) -> Unit = { body ->
+        if (bubbleWrapper != null) {
+            bubbleWrapper(body)
+        } else {
+            Column(modifier = modifier, content = body)
+        }
+    }
     val text = entry.text
     if (text.isBlank() && !entry.hasExecutionSteps && !entry.hasReasoningSteps) {
         if (entry.isStreaming && (presentations == null || presentations.frameFor(entry)?.active == true)) {
-            StreamingCursor(
-                modifier = modifier.padding(vertical = Dimensions.SpaceTiny),
-            )
+            renderInBubble {
+                StreamingCursor(
+                    modifier = Modifier.padding(vertical = Dimensions.SpaceTiny),
+                )
+            }
         }
         return
     }
 
     if (!entry.hasPotentialExecutionBlocks()) {
-        StreamingReplyBody(entry, presentations, modifier = modifier) { shownBlocks, presenting ->
-            MarkdownDocumentView(blocks = shownBlocks, isStreaming = presenting)
+        renderInBubble {
+            StreamingReplyBody(entry, presentations) { shownBlocks, presenting ->
+                MarkdownDocumentView(blocks = shownBlocks, isStreaming = presenting)
+            }
         }
         return
     }
@@ -87,8 +99,10 @@ fun AssistantMessageContent(
 
     val lastExecutionIndex = orderedBlocks.indexOfLast { isExecutionBlock(it.block) }
     if (lastExecutionIndex < 0) {
-        StreamingReplyBody(entry, presentations, modifier = modifier) { shownBlocks, presenting ->
-            MarkdownDocumentView(blocks = shownBlocks, isStreaming = presenting)
+        renderInBubble {
+            StreamingReplyBody(entry, presentations) { shownBlocks, presenting ->
+                MarkdownDocumentView(blocks = shownBlocks, isStreaming = presenting)
+            }
         }
         return
     }
@@ -149,19 +163,21 @@ fun AssistantMessageContent(
         }
 
         if (finalBlocks.isNotEmpty()) {
-            // 尾部最终回答保持非紧凑正文样式，并接入 StreamingReplyBody 流式逐字渐显与触觉反馈。
-            if (presentations != null) {
-                StreamingReplyBody(entry, presentations, finalOnly = true) { shownBlocks, presenting ->
+            // 尾部最终回答与过程卡平级垂直排列，不再把过程卡嵌套在气泡 16dp 内边距里。
+            renderInBubble {
+                if (presentations != null) {
+                    StreamingReplyBody(entry, presentations, finalOnly = true) { shownBlocks, presenting ->
+                        MarkdownDocumentView(
+                            blocks = if (shownBlocks.isNotEmpty() || presenting) shownBlocks else finalBlocks,
+                            isStreaming = presenting,
+                        )
+                    }
+                } else {
                     MarkdownDocumentView(
-                        blocks = if (shownBlocks.isNotEmpty() || presenting) shownBlocks else finalBlocks,
-                        isStreaming = presenting,
+                        blocks = finalBlocks,
+                        isStreaming = entryStreaming,
                     )
                 }
-            } else {
-                MarkdownDocumentView(
-                    blocks = finalBlocks,
-                    isStreaming = entryStreaming,
-                )
             }
         }
     }
@@ -285,9 +301,9 @@ private fun TurnProcessCollapseCard(
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             contentColor = MaterialTheme.colorScheme.onSurface,
             border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
-            collapsedCornerRadius = AppRadius.Compact,
-            expandedCornerRadius = AppRadius.Medium,
-            pressedCornerRadius = AppRadius.Medium,
+            collapsedCornerRadius = AppRadius.Card,
+            expandedCornerRadius = AppRadius.Card,
+            pressedCornerRadius = AppRadius.Large,
             toggleClickLabel = stringResource(
                 if (expanded) UiR.string.conv_turn_process_collapse_label else UiR.string.conv_turn_process_expand_label,
             ),

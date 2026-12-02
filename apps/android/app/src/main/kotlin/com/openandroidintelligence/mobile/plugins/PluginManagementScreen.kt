@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
@@ -34,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import com.openandroidintelligence.conversation.components.SettingsIconBadge
+import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.AppTextStyles
 import com.openandroidintelligence.conversation.theme.LocalAppStateColors
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
@@ -217,7 +219,7 @@ fun PluginManagementScreen(
         }
     }
     pendingApproval?.let { candidate ->
-        AlertDialog(onDismissRequest = { pendingApproval = null },title = { Text("确认插件更新") },
+        AlertDialog(onDismissRequest = { pendingApproval = null }, shape = RoundedCornerShape(AppRadius.Card), title = { Text("确认插件更新") },
             text = { Text("该更新扩大了系统调用、联网、后台或资源范围。批准后，本机能力开关、系统权限和后台设置仍分别生效；作者和签名将再次核验。") },
             confirmButton = { TextButton(onClick = { installBytes(candidate,true) },enabled = !installing) { Text("批准更新") } },
             dismissButton = { TextButton(onClick = { pendingApproval = null }) { Text("取消") } })
@@ -225,6 +227,7 @@ fun PluginManagementScreen(
     removeDamagedPlugin?.let { directoryName ->
         AlertDialog(
             onDismissRequest = { removeDamagedPlugin = null },
+            shape = RoundedCornerShape(AppRadius.Card),
             title = { Text("卸载损坏包") },
             text = { Text("将删除插件目录 $directoryName 的损坏包及其本机设置。重新安装后需要重新启用插件，并重新检查系统权限与通知读取范围。") },
             confirmButton = {
@@ -244,6 +247,7 @@ fun PluginManagementScreen(
     removePlugin?.let { id ->
         AlertDialog(
             onDismissRequest = { removePlugin = null },
+            shape = RoundedCornerShape(AppRadius.Card),
             title = { Text("确认卸载插件") },
             text = { Text("将停用并卸载插件 $id，清理其插件私有数据、已保存的插件专属授权和后台任务。重新安装后需要重新启用并检查相关权限。") },
             confirmButton = {
@@ -261,6 +265,7 @@ fun PluginManagementScreen(
         val entries = host?.entries(id).orEmpty()
         AlertDialog(
             onDismissRequest = { grantPlugin = null },
+            shape = RoundedCornerShape(AppRadius.Card),
             title = { Text("权限与能力设置") },
             text = {
                 Column(
@@ -288,7 +293,7 @@ fun PluginManagementScreen(
         )
     }
     invokePlugin?.let { id ->
-        AlertDialog(onDismissRequest = { invokePlugin = null },title = { Text("调用插件能力") },
+        AlertDialog(onDismissRequest = { invokePlugin = null }, shape = RoundedCornerShape(AppRadius.Card), title = { Text("调用插件能力") },
             text = {
                 Column(
                     modifier = Modifier.imePadding().verticalScroll(rememberScrollState()),

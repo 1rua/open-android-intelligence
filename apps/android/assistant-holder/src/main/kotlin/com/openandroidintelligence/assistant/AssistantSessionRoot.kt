@@ -423,7 +423,7 @@ private fun AssistantEmptyState(
         modifier = Modifier.fillMaxWidth(),
         color = MaterialTheme.colorScheme.surfaceContainerHighest,
         contentColor = MaterialTheme.colorScheme.onSurface,
-        shape = RoundedCornerShape(AppRadius.Medium),
+        shape = RoundedCornerShape(AppRadius.Card),
     ) {
         Column(
             modifier = Modifier.padding(Dimensions.SpaceMedium),

@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -22,6 +23,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
+import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.kernel.DeviceOperation
 import com.openandroidintelligence.kernel.LocalCapabilityApproval
@@ -69,6 +71,7 @@ internal fun CapabilityTemporaryApprovals(
     if (revokeAll) {
         AlertDialog(
             onDismissRequest = { revokeAll = false },
+            shape = RoundedCornerShape(AppRadius.Card),
             title = { Text("撤销这些临时授权") },
             text = { Text("撤销后，相应请求需要重新确认；长期能力设置和 Android 系统权限不变。") },
             confirmButton = {

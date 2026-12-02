@@ -42,7 +42,7 @@ internal fun AssistantNoticeBar(
         modifier = modifier.fillMaxWidth(),
         color = colors.warningContainer,
         contentColor = colors.onWarningContainer,
-        shape = RoundedCornerShape(AppRadius.Medium),
+        shape = RoundedCornerShape(AppRadius.Card),
         border = BorderStroke(Dimensions.StrokeHairline, colors.warning),
     ) {
         Row(

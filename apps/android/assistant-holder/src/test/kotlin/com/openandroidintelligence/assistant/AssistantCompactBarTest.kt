@@ -134,9 +134,11 @@ class AssistantCompactBarTest {
     fun sendIsDisabledUntilTheDraftHasContent() {
         val editor = render()
 
-        compose.onNodeWithContentDescription("发送消息").assertIsNotEnabled()
+        compose.onNodeWithContentDescription("语音输入").assertIsDisplayed().assertIsEnabled()
+        compose.onNodeWithContentDescription("发送消息").assertDoesNotExist()
 
         type(editor, "你好")
+        compose.onNodeWithContentDescription("语音输入").assertDoesNotExist()
         compose.onNodeWithContentDescription("发送消息").assertIsEnabled()
     }
 
@@ -144,7 +146,21 @@ class AssistantCompactBarTest {
     fun whitespaceOnlyDraftCannotBeSent() {
         render(editorText = "   ")
 
-        compose.onNodeWithContentDescription("发送消息").assertIsNotEnabled()
+        compose.onNodeWithContentDescription("语音输入").assertIsDisplayed()
+        compose.onNodeWithContentDescription("发送消息").assertDoesNotExist()
+    }
+
+    @Test
+    fun attachmentOnlyDraftEnablesSendAction() {
+        render(
+            attachments = listOf(
+                AssistantCompactAttachment(id = "shot", filename = "截图.png", mediaType = "image/png"),
+            ),
+        )
+
+        compose.onNodeWithContentDescription("语音输入").assertDoesNotExist()
+        compose.onNodeWithContentDescription("发送消息").assertIsEnabled().performClick()
+        assertEquals(1, sends)
     }
 
     @Test
@@ -243,6 +259,22 @@ class AssistantCompactBarTest {
 
     @Test
     fun everyInteractiveElementHasChineseContentDescription() {
+        val editor = render()
+
+        listOf("助理消息输入", "添加附件", "语音输入").forEach { label ->
+            compose.onNodeWithContentDescription(label).assertExists()
+        }
+        compose.onNodeWithContentDescription("发送消息").assertDoesNotExist()
+
+        type(editor, "你好")
+        listOf("助理消息输入", "添加附件", "发送消息").forEach { label ->
+            compose.onNodeWithContentDescription(label).assertExists()
+        }
+        compose.onNodeWithContentDescription("语音输入").assertDoesNotExist()
+    }
+
+    @Test
+    fun attachmentItemExposesChineseContentDescriptionAndRemoveAction() {
         render(
             editorText = "你好",
             attachments = listOf(
@@ -250,9 +282,6 @@ class AssistantCompactBarTest {
             ),
         )
 
-        listOf("助理消息输入", "添加附件", "语音输入", "发送消息").forEach { label ->
-            compose.onNodeWithContentDescription(label).assertExists()
-        }
         compose.onNodeWithContentDescription("附件：截图.png", useUnmergedTree = true).assertExists()
         compose.onNodeWithContentDescription("移除附件：截图.png").assertExists()
     }
@@ -286,11 +315,13 @@ class AssistantCompactBarTest {
 
     @Test
     fun primaryActionsKeepTheMinimumTouchTarget() {
-        render(editorText = "你好")
+        val editor = render()
 
-        compose.onNodeWithContentDescription("发送消息").assertHeightIsAtLeast(Dimensions.MinimumTouchTarget)
         compose.onNodeWithContentDescription("语音输入").assertHeightIsAtLeast(Dimensions.MinimumTouchTarget)
         compose.onNodeWithContentDescription("添加附件").assertHeightIsAtLeast(Dimensions.MinimumTouchTarget)
+
+        type(editor, "你好")
+        compose.onNodeWithContentDescription("发送消息").assertHeightIsAtLeast(Dimensions.MinimumTouchTarget)
     }
 
     @Test
@@ -309,7 +340,7 @@ class AssistantCompactBarTest {
 
         compose.onNodeWithTag(AssistantCompactBarTags.INPUT).assertIsDisplayed()
         compose.onNodeWithContentDescription("语音输入").assertIsDisplayed()
-        compose.onNodeWithContentDescription("发送消息").assertExists()
+        compose.onNodeWithContentDescription("发送消息").assertDoesNotExist()
     }
 
     /**
