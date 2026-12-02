@@ -4,7 +4,10 @@ import com.openandroidintelligence.gateway.remote.runtime.*
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.test.*
 import org.junit.Assert.*
@@ -32,6 +35,36 @@ class RemoteRpcSessionTest {
         fun respond(type: String, payload: JsonValue.JObject, id: String = "response") { receive?.invoke(Json.canonical(obj("v" to 1, "id" to id, "timestamp" to 1,
             "type" to type, "payload" to payload)).encodeToByteArray()) }
     }
+
+    @Test fun RPC会话透传同一个路由流及后续变化() = runTest {
+        val routes = MutableStateFlow<RemoteTransportType?>(null)
+        val transport = object : RemoteMessageTransport by Wire() {
+            override val activeTransport = routes.asStateFlow()
+        }
+        val channel: RemoteRpcChannel = RemoteRpcSession(identity, emptySet(), transport, backgroundScope)
+
+        assertSame(transport.activeTransport, channel.activeTransport)
+        assertNull(channel.activeTransport.value)
+        routes.value = RemoteTransportType.LAN
+        assertEquals(RemoteTransportType.LAN, channel.activeTransport.value)
+        routes.value = RemoteTransportType.TURN
+        assertEquals(RemoteTransportType.TURN, channel.activeTransport.value)
+        channel.close()
+    }
+
+    @Test fun 旧RPC和消息通道实现默认没有路由() {
+        val legacy = object : RemoteRpcChannel {
+            override val scope = identity
+            override val capabilities = emptySet<String>()
+            override val events = emptyFlow<RemoteRpcEvent>()
+            override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long) = obj()
+            override suspend fun close() = Unit
+        }
+
+        assertNull(legacy.activeTransport.value)
+        assertNull(Wire().activeTransport.value)
+    }
+
     @Test fun 真实连接三种关闭均通知一次且普通观察取消不关闭连接() = runTest {
         for (reason in listOf("transport", "local", "parent")) {
             val wire = Wire(); val owner = SupervisorJob(backgroundScope.coroutineContext[Job])

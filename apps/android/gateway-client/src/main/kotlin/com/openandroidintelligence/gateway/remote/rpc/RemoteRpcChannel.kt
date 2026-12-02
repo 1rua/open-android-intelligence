@@ -3,6 +3,7 @@ package com.openandroidintelligence.gateway.remote.rpc
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.UUID
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 
 /** 一条已认证连接的不可变归属；切换目标必须创建新连接或代际。 */
 data class RemoteRpcConnectionScope(
@@ -27,6 +28,9 @@ interface RemoteRpcChannel {
     val capabilities: Set<String>
     val workspaceTypes: List<JsonValue.JObject> get() = emptyList()
     val events: Flow<RemoteRpcEvent>
+
+    /** 当前数据隧道实际使用的底层传输路由，旧测试桩或尚未选路时为 null。 */
+    val activeTransport: StateFlow<RemoteTransportType?> get() = EmptyActiveTransport
 
     suspend fun invoke(
         method: String,

@@ -2,17 +2,23 @@ package com.openandroidintelligence.gateway.remote.network
 
 import android.content.Context
 import com.openandroidintelligence.gateway.remote.protocol.RemoteConnectionBinding
+import com.openandroidintelligence.gateway.remote.rpc.EmptyActiveTransport
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
+import com.openandroidintelligence.gateway.remote.rpc.RemoteTransportType
 import com.openandroidintelligence.gateway.remote.runtime.*
 import com.openandroidintelligence.gateway.remote.transport.*
 import com.openandroidintelligence.gateway.schema.JsonValue
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.StateFlow
 import org.webrtc.*
 
 /** 隧道持有的单条 WebRTC 协商会话契约；生产实现由 [RemoteRtcPeer] 提供。 */
 internal interface RemoteRtcPeerSession : AutoCloseable {
+    /** 实时观测到的 WebRTC 传输路由变化（LAN / P2P / TURN）。 */
+    val observedTransport: StateFlow<RemoteTransportType?> get() = EmptyActiveTransport
+
     suspend fun initiate(): RtcDataChannelTransport
     suspend fun acceptOffer(sdp: String)
     suspend fun acceptAnswer(sdp: String)
@@ -41,14 +47,10 @@ internal class RemoteRtcPeer(
     private var transport: RtcDataChannelTransport? = null
     private val nativeReady = java.util.concurrent.CountDownLatch(1)
     private val boundary = RemoteRtcCallbackBoundary(
-        cleanup = ::cleanupNative,
-        executor = channelTasks,
-        onClosing = {
-            opened.completeExceptionally(RemoteRpcException("RTC_CLOSED"))
-            val owned = synchronized(channelLock) { transport }
-            owned?.close()
-        },
+        cleanup = ::cleanupNative, onClosing = ::onClosing, executor = channelTasks,
     )
+    private val transportObserver = RtcTransportObserver(scope, boundary, channelTasks, ::readSelectedTransport)
+    override val observedTransport: StateFlow<RemoteTransportType?> = transportObserver.observedTransport
     private lateinit var factory: PeerConnectionFactory
     private lateinit var peer: PeerConnection
     init {
@@ -69,7 +71,15 @@ internal class RemoteRtcPeer(
         peer = factory.createPeerConnection(config, object : PeerConnection.Observer {
             override fun onSignalingChange(state: PeerConnection.SignalingState) = Unit
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
-                if (state in setOf(PeerConnection.IceConnectionState.FAILED, PeerConnection.IceConnectionState.CLOSED)) close()
+                when (state) {
+                    PeerConnection.IceConnectionState.FAILED, PeerConnection.IceConnectionState.CLOSED -> close()
+                    PeerConnection.IceConnectionState.CONNECTED, PeerConnection.IceConnectionState.COMPLETED ->
+                        transportObserver.requestRefresh()
+                    else -> Unit
+                }
+            }
+            override fun onSelectedCandidatePairChanged(event: CandidatePairChangeEvent) {
+                transportObserver.requestRefresh()
             }
             override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
             override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) = Unit
@@ -116,28 +126,33 @@ internal class RemoteRtcPeer(
         }
         boundary.native { peer.addIceCandidate(candidate) }
     }
-    override suspend fun selectedTransport(): String = withTimeout(5_000) { suspendCancellableCoroutine { continuation ->
-        boundary.native { peer.getStats { report ->
-            if (boundary.isClosed) {
-                if (continuation.isActive) continuation.resumeWithException(RemoteRpcException("RTC_CLOSED"))
-                return@getStats
+    override suspend fun selectedTransport(): String = transportObserver.selectedTransport()
+
+    private suspend fun readSelectedTransport(): String {
+        val report = suspendCancellableCoroutine<RTCStatsReport> { continuation ->
+            boundary.native(closeOnFailure = false) {
+                peer.getStats { stats ->
+                    if (continuation.isActive) {
+                        if (boundary.isClosed) continuation.resumeWithException(RemoteRpcException("RTC_CLOSED"))
+                        else continuation.resume(stats)
+                    }
+                }
             }
-            val stats = report.statsMap.values
-            val selectedId = stats.firstOrNull { it.type == "transport" }?.members?.get("selectedCandidatePairId") as? String
-            val pair = selectedId?.let(report.statsMap::get) ?: stats.firstOrNull {
-                it.type == "candidate-pair" && it.members["state"] == "succeeded" && it.members["nominated"] == true
-            }
-            if (pair == null) {
-                if (continuation.isActive) continuation.resumeWithException(RemoteRpcException("RTC_SELECTED_PAIR_UNAVAILABLE"))
-                return@getStats
-            }
-            val local = (pair.members?.get("localCandidateId") as? String)?.let(report.statsMap::get)
-            val remote = (pair.members?.get("remoteCandidateId") as? String)?.let(report.statsMap::get)
-            val selected = if (local?.members?.get("candidateType") == "relay" || remote?.members?.get("candidateType") == "relay") "turn"
-                else if (local?.members?.get("candidateType") == "host" && remote?.members?.get("candidateType") == "host") "lan" else "p2p"
-            if (continuation.isActive) continuation.resume(selected)
-        } }
-    } }
+        }
+        val stats = report.statsMap.values
+        val selectedId = stats.firstOrNull { it.type == "transport" }?.members?.get("selectedCandidatePairId") as? String
+        val pair = selectedId?.let(report.statsMap::get) ?: stats.firstOrNull {
+            it.type == "candidate-pair" && it.members["state"] == "succeeded" && it.members["nominated"] == true
+        } ?: throw RemoteRpcException("RTC_SELECTED_PAIR_UNAVAILABLE")
+        val localType = (pair.members["localCandidateId"] as? String)?.let(report.statsMap::get)?.members?.get("candidateType")
+        val remoteType = (pair.members["remoteCandidateId"] as? String)?.let(report.statsMap::get)?.members?.get("candidateType")
+        return when {
+            localType == "relay" || remoteType == "relay" -> "turn"
+            localType == "host" && remoteType == "host" -> "lan"
+            else -> "p2p"
+        }
+    }
+
     override suspend fun awaitOpen(): RtcDataChannelTransport = withTimeout(15_000) {
         val carrier = opened.await()
         if (boundary.isClosed) throw RemoteRpcException("RTC_CLOSED")
@@ -225,6 +240,14 @@ internal class RemoteRtcPeer(
     override fun close() {
         boundary.close()
     }
+
+    private fun onClosing() {
+        transportObserver.close()
+        opened.completeExceptionally(RemoteRpcException("RTC_CLOSED"))
+        val owned = synchronized(channelLock) { transport }
+        owned?.close()
+    }
+
     private fun disposeChannel(channel: DataChannel) {
         channelTasks.execute { try { channel.close() } finally { channel.dispose() } }
     }

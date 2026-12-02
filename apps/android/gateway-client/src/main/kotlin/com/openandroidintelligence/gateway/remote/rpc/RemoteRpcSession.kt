@@ -10,10 +10,13 @@ import java.util.logging.Logger
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flow
 
 /** 已认证的字节通道；每个实例只能拥有一个 Noise/连接代际。 */
 interface RemoteMessageTransport {
+    val activeTransport: StateFlow<RemoteTransportType?> get() = EmptyActiveTransport
+
     suspend fun send(bytes: ByteArray)
     fun onMessage(handler: (ByteArray) -> Unit): AutoCloseable
     fun onClose(handler: (String) -> Unit): AutoCloseable
@@ -29,6 +32,8 @@ class RemoteRpcSession(
     private val host: RemoteRpcHostHandler? = null,
     private val onClosed: (String) -> Unit = {},
 ) : RemoteRpcChannel {
+    override val activeTransport: StateFlow<RemoteTransportType?> = transport.activeTransport
+
     private val lock = Any()
     private val lifetime = SupervisorJob(parentScope.coroutineContext[Job])
     private val worker = CoroutineScope(parentScope.coroutineContext + lifetime)

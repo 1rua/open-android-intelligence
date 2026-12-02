@@ -16,6 +16,10 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -278,6 +282,18 @@ internal class RemoteSignalService(
         }
     }
 
+    private data class HostRtcOpen(
+        val peer: RemoteRtcPeerSession,
+        val carrier: RtcDataChannelTransport,
+        val measuredTransport: RemoteTransportType?,
+    )
+
+    private data class InvalidatedRtc(
+        val peer: RemoteRtcPeerSession?,
+        val initTask: Job?,
+        val observerJob: Job?,
+    )
+
     private inner class Tunnel(val id: String, val peer: RemoteAuthorizedPeer, val assignment: JsonValue.JObject,
         private val selectionResult: CompletableDeferred<RemoteRpcChannel>?,
     ) : RemoteMessageTransport {
@@ -291,35 +307,37 @@ internal class RemoteSignalService(
         private val rtcStateLock = Any()
         private val messages = linkedSetOf<(ByteArray) -> Unit>(); private val closures = linkedSetOf<(String) -> Unit>()
         private val carrierReady = CompletableDeferred<Unit>()
-        private val hostRtcReady = CompletableDeferred<Pair<RemoteRtcPeerSession, RtcDataChannelTransport>>()
+        private val hostRtcReady = CompletableDeferred<HostRtcOpen>()
         private val hostRtcNotice = Mutex()
         private var hostRtcAnnounced = false
         @Volatile private var rtcDisabled = false
         private var rtcGeneration = 0L
         private var rtcPeer: RemoteRtcPeerSession? = null
         private var rtcInitTask: Deferred<RemoteRtcPeerSession?>? = null
+        private var rtcTransportObserverJob: Job? = null
         private var rtc: RtcDataChannelTransport? = null
         @Volatile private var relaySocket: RemoteSocket? = null
         private var outgoingCounter = 0L; private var incomingCounter = 0L
         @Volatile private var terminal: String? = null
         @Volatile private var selected: String? = null
+        private val mutableActiveTransport = MutableStateFlow<RemoteTransportType?>(null)
+        override val activeTransport: StateFlow<RemoteTransportType?> = mutableActiveTransport.asStateFlow()
         private var rpc: RemoteRpcSession? = null
         private fun isRtcGenerationActive(generation: Long): Boolean = synchronized(rtcStateLock) {
             terminal == null && selected != "relay" && !rtcDisabled && rtcGeneration == generation
         }
-        private fun invalidateRtc(): Pair<RemoteRtcPeerSession?, Deferred<RemoteRtcPeerSession?>?> {
-            val closingPeer: RemoteRtcPeerSession?
-            val cancellingInit: Deferred<RemoteRtcPeerSession?>?
-            synchronized(rtcStateLock) {
-                rtcDisabled = true
-                rtcGeneration++
-                rtc = null
-                closingPeer = rtcPeer.also { rtcPeer = null }
-                cancellingInit = rtcInitTask.also { rtcInitTask = null }
+        private fun invalidateRtc(): InvalidatedRtc = synchronized(rtcStateLock) {
+            rtcDisabled = true
+            rtcGeneration++
+            rtc = null
+            // 调用方可能仍持有状态锁，取消任务与关闭 Peer 由调用方在锁外执行。
+            InvalidatedRtc(rtcPeer, rtcInitTask, rtcTransportObserverJob).also {
+                rtcPeer = null
+                rtcInitTask = null
+                rtcTransportObserverJob = null
             }
-            return closingPeer to cancellingInit
         }
-        private fun cleanupRtcAsync(closingPeer: RemoteRtcPeerSession?, cancellingInit: Deferred<RemoteRtcPeerSession?>?) {
+        private fun cleanupRtcAsync(closingPeer: RemoteRtcPeerSession?, cancellingInit: Job?) {
             if (closingPeer == null && cancellingInit == null) return
             val dispatched = worker.isActive && runCatching {
                 worker.launch(NonCancellable) {
@@ -332,11 +350,39 @@ internal class RemoteSignalService(
                 runCatching { closingPeer?.close() }
             }
         }
+        private fun observeRtcTransport(generation: Long, peerRtc: RemoteRtcPeerSession) {
+            val observer = synchronized(rtcStateLock) {
+                if (!isRtcGenerationActive(generation) || rtcPeer !== peerRtc || rtc == null || rtcTransportObserverJob != null) {
+                    return
+                }
+                // 先登记任务，再在锁外启动，让并发关闭也能取消尚未启动的监听。
+                worker.launch(start = CoroutineStart.LAZY) {
+                    try {
+                        peerRtc.observedTransport.collect { updated ->
+                            if (updated == null || updated == RemoteTransportType.RELAY) return@collect
+                            synchronized(rtcStateLock) {
+                                // 代际检查同时排除已关闭或已切换到 Relay 的隧道。
+                                if (isRtcGenerationActive(generation) && rtcPeer === peerRtc) {
+                                    selected = updated.wireValue
+                                    mutableActiveTransport.value = updated
+                                }
+                            }
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // 路由观测失败时保留上次确认的值，数据隧道继续工作。
+                    }
+                }.also { rtcTransportObserverJob = it }
+            }
+            observer.start()
+        }
         suspend fun selectClientTransport() {
             val webRtcEnabled = negotiated.any { it in setOf("transport.lan", "transport.p2p", "transport.turn") }
-            if (webRtcEnabled) {
+            val rtcSelection = if (webRtcEnabled) {
                 try {
-                    val (generation, peerRtc) = ensureRtcPeer() ?: throw RemoteRpcException("RTC_UNAVAILABLE")
+                    val owner = ensureRtcPeer() ?: throw RemoteRpcException("RTC_UNAVAILABLE")
+                    val (generation, peerRtc) = owner
                     val carrier = peerRtc.initiate()
                     val transport = peerRtc.selectedTransport()
                     synchronized(rtcStateLock) {
@@ -344,28 +390,35 @@ internal class RemoteSignalService(
                         if (!isRtcGenerationActive(generation) || rtcPeer !== peerRtc) throw RemoteRpcException("RTC_CLOSED")
                         rtc = carrier
                         selected = transport
+                        mutableActiveTransport.value = RemoteTransportType.fromWireValue(transport)
                     }
+                    owner
                 } catch (failure: Exception) {
                     // 局部协商超时可以回退，外部取消不能再创建 Relay。
                     currentCoroutineContext().ensureActive()
                     if (failure is CancellationException && failure !is TimeoutCancellationException) throw failure
+                    null
                 }
-            }
+            } else null
             val activeRtc = synchronized(rtcStateLock) { rtc }
             if (activeRtc == null) selectRelay()
             activeRtc?.let { carrier -> carrier.onMessage(::receiveCiphertext); carrier.onClose { fail(it) } }
             carrierReady.complete(Unit)
             sendControl("transport.selected", obj("connectionId" to id, "targetDeviceId" to peer.device.deviceId, "transport" to selected))
+            // 首次选路帧发出后才接收动态观测，避免把 ICE 切换当作初始协商结果。
+            rtcSelection?.let { (generation, peerRtc) -> observeRtcTransport(generation, peerRtc) }
         }
         private suspend fun selectRelay() {
             hostRtcNotice.withLock {
                 synchronized(rtcStateLock) {
                     requireCurrentSelection()
                     selected = "relay"
+                    mutableActiveTransport.value = RemoteTransportType.RELAY
                 }
             }
             // 先让旧协商失效。即使 TURN 或原生构造仍未结束，中继也可以独立就绪。
-            val (closingRtc, cancellingInit) = invalidateRtc()
+            val (closingRtc, cancellingInit, cancellingObserver) = invalidateRtc()
+            cancellingObserver?.cancel()
             hostRtcReady.completeExceptionally(RemoteRpcException("RTC_UNAVAILABLE"))
             try {
                 attachRelay()
@@ -387,21 +440,29 @@ internal class RemoteSignalService(
                 selectRelay()
                 return@withLock
             }
-            synchronized(rtcStateLock) {
+            val generation = synchronized(rtcStateLock) {
                 requireCurrentSelection()
                 selected = transport
+                mutableActiveTransport.value = RemoteTransportType.fromWireValue(transport)
+                rtcGeneration
             }
-            val (peerRtc, opened) = withTimeout(15_000) { hostRtcReady.await() }
+            val (peerRtc, opened, measuredTransport) = withTimeout(15_000) { hostRtcReady.await() }
             synchronized(rtcStateLock) {
                 requireCurrentSelection()
-                if (rtcDisabled || rtcPeer !== peerRtc) throw RemoteRpcException("RTC_CLOSED")
+                if (!isRtcGenerationActive(generation) || rtcPeer !== peerRtc) throw RemoteRpcException("RTC_CLOSED")
                 rtc = opened
+                // 接管通道时先发布本机确认的实际路径，再由监听接收更新的观测值。
+                if (measuredTransport != null) {
+                    selected = measuredTransport.wireValue
+                    mutableActiveTransport.value = measuredTransport
+                }
             }
             opened.onMessage(::receiveCiphertext); opened.onClose { fail(it) }
             hostRtcNotice.withLock {
                 requireCurrentSelection()
                 if (!hostRtcAnnounced) announceHostTransport(transport)
             }
+            observeRtcTransport(generation, peerRtc)
             carrierReady.complete(Unit)
         }
         private fun preferredTransports(): List<String> =
@@ -421,13 +482,16 @@ internal class RemoteSignalService(
                     path == "lan" && "transport.p2p" in negotiated -> "p2p"
                     else -> null
                 }
+                val measuredTransport = RemoteTransportType.fromWireValue(path)
+                    ?.takeUnless { it == RemoteTransportType.RELAY }
                 hostRtcNotice.withLock {
                     if (!isRtcGenerationActive(epoch)) return
                     requireCurrentSelection()
                     if (!carrier.stats().connected) throw RemoteRpcException("RTC_CLOSED")
                     // 优先上报本机统计确认的路径。统计缺失时由接入方确认发起方的选择。
                     if (announced != null) announceHostTransport(announced)
-                    hostRtcReady.complete(peerRtc to carrier)
+                    // 初次统计随通道交接，在开始收集动态路径前发布。
+                    hostRtcReady.complete(HostRtcOpen(peerRtc, carrier, measuredTransport))
                 }
             } catch (cancelled: CancellationException) {
                 hostRtcReady.completeExceptionally(cancelled)
@@ -536,8 +600,9 @@ internal class RemoteSignalService(
                     }
                     if (discarded != null) {
                         // Host 本地候选不可用时等待桌面选择 Relay。
+                        discarded.observerJob?.cancel()
                         hostRtcReady.completeExceptionally(RemoteRpcException("RTC_UNAVAILABLE"))
-                        cleanupRtcAsync(discarded.first, discarded.second)
+                        cleanupRtcAsync(discarded.peer, discarded.initTask)
                         return
                     }
                 }
@@ -679,12 +744,13 @@ internal class RemoteSignalService(
                 messages.clear()
                 closures.toList().also { closures.clear() }
             }
-            val (closingRtc, cancellingInit) = invalidateRtc()
+            val (closingRtc, cancellingInit, cancellingObserver) = invalidateRtc()
             tunnels.remove(id, this)
             if (identityScope.role == RemoteRole.HOST && code != "CLIENT_CLOSED") {
                 Log.d(RemoteHostControl.TAG, "PEER_DISCONNECTED ${safeRoleErrorCode(code, "PEER_CONNECTION_CLOSED")}")
             }
             closeRemoteConnectionResources(
+                { cancellingObserver?.cancel(); Unit },
                 { onPeerClosed(connectionScope, code) },
                 { cancellingInit?.cancel(); Unit },
                 { hostRtcReady.completeExceptionally(RemoteRpcException(code)); Unit },

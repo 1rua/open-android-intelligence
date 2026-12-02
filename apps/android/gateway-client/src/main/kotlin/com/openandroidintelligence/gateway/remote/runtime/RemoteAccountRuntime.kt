@@ -369,6 +369,7 @@ class RemoteAccountRuntime(
             object : RemoteRpcChannel by opened {
                 override val capabilities = profile.capabilities
                 override val workspaceTypes = profile.workspaceTypes
+                override val activeTransport: StateFlow<RemoteTransportType?> = opened.activeTransport
                 override suspend fun close() {
                     try {
                         opened.close()

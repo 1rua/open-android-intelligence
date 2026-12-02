@@ -26,6 +26,10 @@ import java.util.concurrent.atomic.AtomicReferenceArray
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import okhttp3.*
@@ -90,6 +94,360 @@ class RemoteSignalServiceTest {
             assertEquals(JsonValue.JString("actual-result"), channel.invoke("harness.transport.describe", obj(), "request", 3000))
             channel.close(); assertEquals(listOf("harness.transport.describe"), requests)
         } finally { service.close(); parent.cancel(); server.shutdown(); secure.close() }
+    }
+
+    @Test fun Client真实选路LAN_P2P_TURN均暴露对应传输类型() = runBlocking {
+        for (expected in listOf(RemoteTransportType.LAN, RemoteTransportType.P2P, RemoteTransportType.TURN)) {
+            assertClientInitialTransport(expected)
+        }
+    }
+
+    @Test fun Client选路失败或超时回退RELAY时迟到RTC事件不会覆盖() = runBlocking {
+        for (failure in listOf(TestRtcSelectionFailure.ERROR, TestRtcSelectionFailure.TIMEOUT)) {
+            assertClientRelayFallback(failure)
+        }
+    }
+
+    @Test fun Client建链后ICE从LAN切换P2P再切换TURN时实时同步() = runBlocking {
+        val fixture = ClientRouteFixture(
+            selectedPath = RemoteTransportType.LAN.wireValue,
+            selectionFailure = TestRtcSelectionFailure.NONE,
+            observedInitial = null,
+        )
+        try {
+            val (channel, peer) = fixture.connect()
+            assertEquals(RemoteTransportType.LAN, channel.activeTransport.value)
+
+            peer.emit(RemoteTransportType.P2P)
+            awaitTransport(channel.activeTransport, RemoteTransportType.P2P)
+
+            peer.emit(RemoteTransportType.TURN)
+            awaitTransport(channel.activeTransport, RemoteTransportType.TURN)
+
+            // WebRTC 观察流不应把 RELAY 或未知路由写回数据隧道。
+            peer.emit(RemoteTransportType.RELAY)
+            assertTransportStable(channel.activeTransport, RemoteTransportType.TURN)
+        } finally {
+            fixture.shutdown()
+        }
+    }
+
+    @Test fun Client关闭后迟到RTC路由不会覆盖上次确认值() = runBlocking {
+        val fixture = ClientRouteFixture(
+            selectedPath = RemoteTransportType.LAN.wireValue,
+            selectionFailure = TestRtcSelectionFailure.NONE,
+            observedInitial = null,
+        )
+        try {
+            val (channel, peer) = fixture.connect()
+            peer.emit(RemoteTransportType.P2P)
+            awaitTransport(channel.activeTransport, RemoteTransportType.P2P)
+
+            channel.close()
+            peer.emit(RemoteTransportType.TURN)
+
+            assertTransportStable(channel.activeTransport, RemoteTransportType.P2P)
+        } finally {
+            fixture.shutdown()
+        }
+    }
+
+    @Test fun Host建链后实际路由与ICE切换同步可见() = runBlocking {
+        val host = RemoteStaticIdentityFactory.generate(RemoteDeviceId(UUID.randomUUID().toString()))
+        val client = RemoteStaticIdentityFactory.generate(RemoteDeviceId(UUID.randomUUID().toString()))
+        val binding = RemoteConnectionBinding("host-transport-observer", host.deviceId.value, client.deviceId.value)
+        val hostSecure = RemoteSecureChannel(NoiseIkChannel.create(
+            NoiseRole.HOST_RESPONDER, binding, host.privateKeyCopy(), client.publicKey,
+        ))
+        val clientSecure = RemoteSecureChannel(NoiseIkChannel.create(
+            NoiseRole.CLIENT_INITIATOR, binding, client.privateKeyCopy(), host.publicKey,
+        ))
+        val announced = CompletableDeferred<String>()
+        val authenticated = CompletableDeferred<Unit>()
+        val peerCreated = CompletableDeferred<ControllableRtcPeer>()
+        val noiseReplied = CompletableDeferred<Boolean>()
+        val server = MockWebServer()
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                val frame = RemoteControlCodec.decode(text.encodeToByteArray())
+                when (frame.type) {
+                    "hello" -> {
+                        webSocket.send(text(ack(listOf("transport.p2p", "transport.relay"), webRtcEnabled = true)))
+                        webSocket.send(text(control("connect.incoming", obj(
+                            "connectionId" to binding.connectionId,
+                            "clientDeviceId" to client.deviceId.value,
+                            "clientIdentityKey" to RemoteBase64Url.encode(client.publicKey),
+                            "authorization" to "account",
+                            "preferredTransports" to listOf("p2p", "relay"),
+                        ))))
+                    }
+                    "connect.accepted" -> {
+                        webSocket.send(text(control("signal.offer", obj(
+                            "connectionId" to binding.connectionId,
+                            "targetDeviceId" to host.deviceId.value,
+                            "sdp" to "v=0\r\n",
+                        ))))
+                        webSocket.send(text(control("transport.selected", obj(
+                            "connectionId" to binding.connectionId,
+                            "targetDeviceId" to host.deviceId.value,
+                            "transport" to "p2p",
+                        ))))
+                        webSocket.send(text(clientSecure.writeHandshakeFrame(
+                            UUID.randomUUID().toString(), System.currentTimeMillis(),
+                        )))
+                    }
+                    "transport.selected" -> announced.complete(frame.payload.requiredText("transport"))
+                    "secure.handshake" -> {
+                        clientSecure.readHandshakeFrame(frame)
+                        noiseReplied.complete(clientSecure.complete)
+                    }
+                }
+            }
+        }))
+        server.start()
+        val api = RemoteServerApi(server.url("/").toString().removeSuffix("/"))
+        val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val authorizedClient = RemoteAuthorizedPeer(
+            RemoteHostDevice(client.deviceId.value, "客户端", "linux", "member", true),
+            RemoteRole.CLIENT,
+            client.publicKey,
+        )
+        val service = RemoteSignalService(
+            context = context,
+            parentScope = parent,
+            api = api,
+            identityScope = RemoteIdentityScope(api.origin, "owner", RemoteRole.HOST),
+            credential = RemoteRoleCredential(host, token()),
+            requireCurrent = {},
+            authorizePeer = { _, _ -> authorizedClient },
+            hostHandler = object : RemoteRpcHostHandler {
+                override suspend fun invoke(scope: RemoteRpcConnectionScope, method: String, params: JsonValue.JObject) = obj("ok" to true)
+                override fun events(scope: RemoteRpcConnectionScope) = emptyFlow<RemoteRpcEvent>()
+            },
+            onAuthenticatedPeer = { authenticated.complete(Unit) },
+            iceServers = { emptyList() },
+            rtcPeerFactory = { rtcBinding, generation, _, _, _ ->
+                val peer = ControllableRtcPeer(
+                    carrier = testRtcCarrier(rtcBinding, generation, parent),
+                    selectedPath = "p2p",
+                    selectionFailure = TestRtcSelectionFailure.NONE,
+                    observedInitial = RemoteTransportType.P2P,
+                )
+                peerCreated.complete(peer)
+                peer
+            },
+        )
+        try {
+            service.startHost()
+            assertEquals("p2p", withTimeout(5_000) { announced.await() })
+            withTimeout(5_000) { authenticated.await() }
+            assertTrue("Host 必须完成客户端的 Noise 握手", withTimeout(5_000) { noiseReplied.await() })
+
+            val activeTransport = tunnelActiveTransport(service, binding.connectionId)
+            assertEquals(RemoteTransportType.P2P, activeTransport.value)
+            val peer = withTimeout(5_000) { peerCreated.await() }
+
+            peer.emit(RemoteTransportType.TURN)
+            awaitTransport(activeTransport, RemoteTransportType.TURN)
+
+            peer.emit(RemoteTransportType.LAN)
+            awaitTransport(activeTransport, RemoteTransportType.LAN)
+        } finally {
+            runCatching { service.close() }
+            parent.cancel()
+            server.shutdown()
+            hostSecure.close()
+            clientSecure.close()
+        }
+    }
+
+    private suspend fun assertClientInitialTransport(expected: RemoteTransportType) {
+        val fixture = ClientRouteFixture(
+            selectedPath = expected.wireValue,
+            selectionFailure = TestRtcSelectionFailure.NONE,
+            observedInitial = null,
+        )
+        try {
+            val (channel, _) = fixture.connect()
+            val preferred = withTimeout(5_000) { fixture.preferredOnWire.await() }
+            assertTrue("首选传输缺少裸值 ${expected.wireValue}", expected.wireValue in preferred)
+            assertEquals(expected, channel.activeTransport.value)
+            assertEquals(expected.wireValue, withTimeout(5_000) { fixture.selectedOnWire.await() })
+        } finally {
+            fixture.shutdown()
+        }
+    }
+
+    private suspend fun assertClientRelayFallback(failure: TestRtcSelectionFailure) {
+        val fixture = ClientRouteFixture(
+            selectedPath = null,
+            selectionFailure = failure,
+            observedInitial = null,
+        )
+        try {
+            val (channel, peer) = fixture.connect()
+            val preferred = withTimeout(5_000) { fixture.preferredOnWire.await() }
+            assertTrue("首选传输缺少裸值 ${fixture.webRtcTransport}", fixture.webRtcTransport in preferred)
+            assertEquals(RemoteTransportType.RELAY, channel.activeTransport.value)
+            assertEquals("relay", withTimeout(5_000) { fixture.selectedOnWire.await() })
+            peer.emit(RemoteTransportType.P2P)
+            assertTransportStable(channel.activeTransport, RemoteTransportType.RELAY)
+            peer.emit(RemoteTransportType.TURN)
+            assertTransportStable(channel.activeTransport, RemoteTransportType.RELAY)
+        } finally {
+            fixture.shutdown()
+        }
+    }
+
+    private suspend fun awaitTransport(
+        activeTransport: StateFlow<RemoteTransportType?>,
+        expected: RemoteTransportType,
+    ) {
+        assertEquals(expected, withTimeout(5_000) { activeTransport.first { it == expected } })
+    }
+
+    private suspend fun assertTransportStable(
+        activeTransport: StateFlow<RemoteTransportType?>,
+        expected: RemoteTransportType,
+    ) {
+        assertNull(withTimeoutOrNull(250) { activeTransport.first { it != expected } })
+        assertEquals(expected, activeTransport.value)
+    }
+
+    private fun tunnelActiveTransport(
+        service: RemoteSignalService,
+        connectionId: String,
+    ): StateFlow<RemoteTransportType?> {
+        val tunnels = RemoteSignalService::class.java.getDeclaredField("tunnels").apply { isAccessible = true }
+        val tunnel = requireNotNull((tunnels.get(service) as Map<*, *>)[connectionId]) { "测试隧道尚未创建" }
+        val getter = requireNotNull(tunnel.javaClass.methods.firstOrNull {
+            it.name == "getActiveTransport" && it.parameterCount == 0
+        }) { "测试隧道未暴露 activeTransport" }
+        @Suppress("UNCHECKED_CAST")
+        return getter.invoke(tunnel) as StateFlow<RemoteTransportType?>
+    }
+
+    private fun testRtcCarrier(
+        binding: RemoteConnectionBinding,
+        generation: Long,
+        parent: CoroutineScope,
+    ): RtcDataChannelTransport {
+        val identity = RtcChannelIdentity(binding, generation)
+        val port = HostRtcPort(identity)
+        val carrier = RtcDataChannelTransport(identity, port, parent)
+        port.open()
+        return carrier
+    }
+
+    private enum class TestRtcSelectionFailure { NONE, ERROR, TIMEOUT }
+
+    private class ControllableRtcPeer(
+        private val carrier: RtcDataChannelTransport,
+        private val selectedPath: String?,
+        private val selectionFailure: TestRtcSelectionFailure,
+        observedInitial: RemoteTransportType?,
+    ) : RemoteRtcPeerSession {
+        private val mutableObserved = MutableStateFlow(observedInitial)
+        override val observedTransport: StateFlow<RemoteTransportType?> = mutableObserved.asStateFlow()
+
+        override suspend fun initiate(): RtcDataChannelTransport = carrier
+        override suspend fun acceptOffer(sdp: String) = Unit
+        override suspend fun acceptAnswer(sdp: String) = Unit
+        override fun acceptIce(value: JsonValue.JObject) = Unit
+
+        override suspend fun selectedTransport(): String = when (selectionFailure) {
+            TestRtcSelectionFailure.NONE -> checkNotNull(selectedPath) { "测试夹具缺少选路结果" }
+            TestRtcSelectionFailure.ERROR -> throw RemoteRpcException("RTC_SELECTED_PAIR_UNAVAILABLE")
+            TestRtcSelectionFailure.TIMEOUT -> withTimeout(1) { awaitCancellation() }
+        }
+
+        override suspend fun awaitOpen(): RtcDataChannelTransport = carrier
+        override fun close() { carrier.close() }
+        fun emit(transport: RemoteTransportType?) { mutableObserved.value = transport }
+    }
+
+    private inner class ClientRouteFixture(
+        private val selectedPath: String?,
+        private val selectionFailure: TestRtcSelectionFailure,
+        private val observedInitial: RemoteTransportType?,
+    ) {
+        private val host = RemoteStaticIdentityFactory.generate(RemoteDeviceId(UUID.randomUUID().toString()))
+        private val client = RemoteStaticIdentityFactory.generate(RemoteDeviceId(UUID.randomUUID().toString()))
+        private val binding = RemoteConnectionBinding("client-transport-observer", host.deviceId.value, client.deviceId.value)
+        private val hostSecure = RemoteSecureChannel(NoiseIkChannel.create(
+            NoiseRole.HOST_RESPONDER, binding, host.privateKeyCopy(), client.publicKey,
+        ))
+        private val peerCreated = CompletableDeferred<ControllableRtcPeer>()
+        val selectedOnWire = CompletableDeferred<String>()
+        val preferredOnWire = CompletableDeferred<List<String>>()
+        private val server = MockWebServer()
+        private val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        private val authorizedHost = RemoteAuthorizedPeer(
+            RemoteHostDevice(host.deviceId.value, "电脑", "linux", "member", true),
+            RemoteRole.HOST,
+            host.publicKey,
+        )
+        private val service: RemoteSignalService
+        val webRtcTransport = selectedPath ?: "p2p"
+
+        init {
+            server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    val frame = RemoteControlCodec.decode(text.encodeToByteArray())
+                    when (frame.type) {
+                        "hello" -> webSocket.send(text(ack(
+                            listOf("transport.$webRtcTransport", "transport.relay"),
+                            webRtcEnabled = true,
+                        )))
+                        "connect.request" -> {
+                            val preferred = (frame.payload.fields.firstOrNull { it.first == "preferredTransports" }?.second as? JsonValue.JArray)
+                                ?.items?.mapNotNull { (it as? JsonValue.JString)?.value }.orEmpty()
+                            preferredOnWire.complete(preferred)
+                            webSocket.send(text(control("connect.accepted", obj("connectionId" to binding.connectionId))))
+                        }
+                        "transport.selected" -> selectedOnWire.complete(frame.payload.requiredText("transport"))
+                        "secure.handshake" -> {
+                            hostSecure.readHandshakeFrame(frame)
+                            webSocket.send(text(hostSecure.writeHandshakeFrame(
+                                UUID.randomUUID().toString(), System.currentTimeMillis(),
+                            )))
+                        }
+                    }
+                }
+            }))
+            server.start()
+            val api = RemoteServerApi(server.url("/").toString().removeSuffix("/"))
+            service = RemoteSignalService(
+                context = context,
+                parentScope = parent,
+                api = api,
+                identityScope = RemoteIdentityScope(api.origin, "owner", RemoteRole.CLIENT),
+                credential = RemoteRoleCredential(client, token()),
+                requireCurrent = {},
+                authorizePeer = { _, _ -> authorizedHost },
+                iceServers = { emptyList() },
+                rtcPeerFactory = { rtcBinding, generation, _, _, _ ->
+                    ControllableRtcPeer(
+                        carrier = testRtcCarrier(rtcBinding, generation, parent),
+                        selectedPath = selectedPath,
+                        selectionFailure = selectionFailure,
+                        observedInitial = observedInitial,
+                    ).also { peerCreated.complete(it) }
+                },
+            )
+        }
+
+        suspend fun connect(): Pair<RemoteRpcChannel, ControllableRtcPeer> {
+            val channel = service.connect(authorizedHost)
+            return channel to withTimeout(5_000) { peerCreated.await() }
+        }
+
+        fun shutdown() {
+            runCatching { service.close() }
+            parent.cancel()
+            server.shutdown()
+            hostSecure.close()
+        }
     }
 
     @Test fun 退役取消时旧隧道不能回退创建Relay() = verifyRetiredTunnel(forceClose = true)
