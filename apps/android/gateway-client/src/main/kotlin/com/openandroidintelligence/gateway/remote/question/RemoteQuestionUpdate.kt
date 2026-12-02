@@ -27,4 +27,4 @@ sealed interface RemoteQuestionUpdate {
     ) : RemoteQuestionUpdate
 }
 
-enum class RemoteQuestionResult { ANSWERED, CANCELLED, CONFIRMING, QUEUED, RETRY, CLOSED, UNKNOWN, UNSUPPORTED_ANSWER }
+enum class RemoteQuestionResult { ANSWERED, CANCELLED, RECEIVED, CONFIRMING, QUEUED, RETRY, CLOSED, UNKNOWN, UNSUPPORTED_ANSWER }

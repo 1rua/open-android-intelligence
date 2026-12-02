@@ -136,6 +136,7 @@ class RemoteConversationRepository(
     override val generationState: StateFlow<GenerationState> = generation.generationState
     private val approvals = RemoteApprovalInbox(clock)
     private val questions = RemoteQuestionInbox(clock)
+    private val questionControls = carrier.questionControlFrames()?.shareIn(scope, SharingStarted.Lazily)
     private val held = ConcurrentHashMap<String, LinkedHashMap<String, OutgoingMessage>>()
     private val deliveryLocks = ConcurrentHashMap<String, Mutex>()
     // 串行化同一会话内的投影推进、事件发布与状态快照更新，防止回执与终态在不同协程间错位。
@@ -429,9 +430,10 @@ class RemoteConversationRepository(
             val opened = follow.ready
             follow.job = scope.launch(start = CoroutineStart.LAZY) {
                 sharedStreamHealth.value = StreamHealth.CONNECTING
+                var reopenAfterCleanClose = false
                 try {
                     val sessionId = RemoteLocalIds.decode(id)
-                    carrier.followWithApprovalSource(sessionId).collect { frame ->
+                    carrier.followWithApprovalSource(sessionId, questionControls).collect { frame ->
                         current()
                         frame.questionUpdate?.let { update ->
                             val turn = projection(id).let { target ->
@@ -532,6 +534,7 @@ class RemoteConversationRepository(
                         // 队列跟随原生任务状态，不依赖该轮是否由本机提交。
                         retryPendingDeliveries(id)
                     }
+                    reopenAfterCleanClose = carrier.supportsAgentQuestions
                 } catch (cancelled: CancellationException) {
                     if (!opened.isCompleted) opened.completeExceptionally(cancelled)
                     throw cancelled
@@ -545,7 +548,8 @@ class RemoteConversationRepository(
                 } finally {
                     questions.disconnect(id)
                     if (!opened.isCompleted) opened.completeExceptionally(RemoteSessionException("REMOTE_STREAM_CLOSED"))
-                    follows.remove(id, follow)
+                    // 失败后的聊天历史仍可读取。重新连接时，新仓储重新获取 Host 的待答请求。
+                    if (reopenAfterCleanClose) follows.remove(id, follow)
                 }
             }
             follow

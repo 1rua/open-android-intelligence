@@ -318,6 +318,10 @@ data class AssistantStateDto(
     val questionNavigationEpoch: Long? = null,
     val agentQuestions: List<AgentQuestionCard> = emptyList(),
     val agentQuestionsTruncated: Boolean = false,
+    /** 线上预算省略了无法安全展示的正文或其他状态。 */
+    val bridgeContentOmitted: Boolean = false,
+    /** 草稿或附件未完整投影，不能使用当前浮层编辑或发送。 */
+    val bridgeComposerOmitted: Boolean = false,
 )
 
 // ---------------------------------------------------------------------------
@@ -341,6 +345,8 @@ fun encodeState(state: AssistantStateDto): String = JSONObject().apply {
     state.questionNavigationEpoch?.let { put("questionNavigationEpoch", it) }
     if (state.agentQuestions.isNotEmpty()) put("agentQuestions", state.agentQuestions.toJsonArray { it.toQuestionJson() })
     if (state.agentQuestionsTruncated) put("agentQuestionsTruncated", true)
+    if (state.bridgeContentOmitted) put("bridgeContentOmitted", true)
+    if (state.bridgeComposerOmitted) put("bridgeComposerOmitted", true)
     put("timeline", state.timeline.toJsonArray { entry -> entry.toJson() })
     put("timelineTruncated", state.timelineTruncated)
     put("attachments", state.attachments.toJsonArray { attachment -> attachment.toJson() })
@@ -384,6 +390,8 @@ private fun parseState(root: JSONObject): AssistantStateDto = AssistantStateDto(
         runCatching { question.toQuestionCard() }.getOrNull()
     }.filter { it.conversationId == root.stringOrNull("activeThread") },
     agentQuestionsTruncated = root.optBoolean("agentQuestionsTruncated"),
+    bridgeContentOmitted = root.optBoolean("bridgeContentOmitted"),
+    bridgeComposerOmitted = root.optBoolean("bridgeComposerOmitted"),
     timeline = root.optJSONArray("timeline").objects().map { it.toTimelineEntryDto() },
     timelineTruncated = root.optBoolean("timelineTruncated", false),
     attachments = root.optJSONArray("attachments").objects().map { it.toAttachmentDto() },
@@ -647,7 +655,7 @@ private fun AssistantApprovalDto.toApprovalCardState(): ApprovalCardState? {
  * 2. 其余每条正文超过 [MAX_TEXT_CHARS] 时保留首尾并插入 [TEXT_TRUNCATION_MARKER]；
  * 3. 条目数超过 [MAX_ENTRIES] 时从最旧开始丢弃；
  * 4. 时间线 JSON 超过 [MAX_PAYLOAD_BYTES] 时继续从最旧开始丢弃，直到放得下；
- *    其余字段（草稿、外观等）很小，预算只约束时间线本身。
+ *    这是时间线的独立预算。Binder 整帧预算由 [AssistantStateFrames] 校验。
  *
  * 返回的布尔值表示**时间线条目是否被丢弃过**（即 `timelineTruncated` 的取值）；
  * 单条正文截断由该条自己的 `textTruncated` 标记，不会把整个时间线标成截断。
@@ -676,34 +684,7 @@ object AssistantWireBudget {
     ): TimelineProjection {
         if (entries.isEmpty()) return TimelineProjection(emptyList(), false, 2L)
         val lastIndex = entries.lastIndex
-        val adjusted = entries.mapIndexed { index, entry ->
-            // 流式尾条是仍在增长的增量，截掉中段会隐藏最新内容；尾条正文必须完整送达。
-            val streamingTail = (index == lastIndex && entry.isStreaming) || entry.key == protectedMessageId
-            if (streamingTail) entry else {
-                val originalText = entry.text
-                entry.copy(
-                    text = truncateText(originalText),
-                    presentation = entry.presentation?.let { presentation ->
-                        presentation.copy(snapshotTextLength = rebaseTruncatedOffset(presentation.snapshotTextLength, originalText))
-                    },
-                    reasoning = entry.reasoning.map {
-                        it.copy(
-                            text = truncateText(it.text),
-                            bodyOffset = rebaseTruncatedOffset(it.bodyOffset, originalText),
-                        )
-                    },
-                    timelineSteps = entry.timelineSteps.map { step ->
-                        val rebasedOffset = rebaseTruncatedOffset(step.bodyOffset, originalText)
-                        when (step) {
-                            is com.openandroidintelligence.conversation.model.ExecutionTimelineStep.ThinkingStep ->
-                                step.copy(text = truncateText(step.text), bodyOffset = rebasedOffset)
-                            is com.openandroidintelligence.conversation.model.ExecutionTimelineStep.ToolCallStep ->
-                                step.withBodyOffset(rebasedOffset)
-                        }
-                    },
-                )
-            }
-        }
+        val adjusted = prepareTimelineEntries(entries, protectedMessageId)
 
         // 先按条数封顶；保留最新条目，因此流式尾条必然留下。
         val protectedIndex = adjusted.indexOfFirst { it.key == protectedMessageId }.takeIf { it >= 0 } ?: lastIndex
@@ -731,6 +712,39 @@ object AssistantWireBudget {
         }
 
         return TimelineProjection(adjusted.subList(start, adjusted.size).toList(), dropped, timelineBytes(start))
+    }
+
+    /** 复用首尾裁剪规则，并保留受保护的完整流式正文。 */
+    internal fun prepareTimelineEntries(entries: List<TimelineEntry>, protectedMessageId: String?): List<TimelineEntry> {
+        val lastIndex = entries.lastIndex
+        return entries.mapIndexed { index, entry ->
+            // 流式尾条是仍在增长的增量，截掉中段会隐藏最新内容；尾条正文必须完整送达。
+            val streamingTail = (index == lastIndex && entry.isStreaming) || entry.key == protectedMessageId
+            if (streamingTail) entry else {
+                val originalText = entry.text
+                entry.copy(
+                    text = truncateText(originalText),
+                    presentation = entry.presentation?.let { presentation ->
+                        presentation.copy(snapshotTextLength = rebaseTruncatedOffset(presentation.snapshotTextLength, originalText))
+                    },
+                    reasoning = entry.reasoning.map {
+                        it.copy(
+                            text = truncateText(it.text),
+                            bodyOffset = rebaseTruncatedOffset(it.bodyOffset, originalText),
+                        )
+                    },
+                    timelineSteps = entry.timelineSteps.map { step ->
+                        val rebasedOffset = rebaseTruncatedOffset(step.bodyOffset, originalText)
+                        when (step) {
+                            is com.openandroidintelligence.conversation.model.ExecutionTimelineStep.ThinkingStep ->
+                                step.copy(text = truncateText(step.text), bodyOffset = rebasedOffset)
+                            is com.openandroidintelligence.conversation.model.ExecutionTimelineStep.ToolCallStep ->
+                                step.withBodyOffset(rebasedOffset)
+                        }
+                    },
+                )
+            }
+        }
     }
 
     /** 测量一组条目编码成时间线 JSON 的实际字节数；与 [applyBudget] 共用同一编码。 */
@@ -874,7 +888,7 @@ private fun AssistantApprovalDto.toJson(): JSONObject = JSONObject().apply {
     put("options", options.toJsonArray { option -> option.toJson() })
 }
 
-private fun AssistantTimelineEntryDto.toJson(): JSONObject = JSONObject().apply {
+internal fun AssistantTimelineEntryDto.toJson(): JSONObject = JSONObject().apply {
     put("id", id)
     put("sender", sender)
     put("text", text)

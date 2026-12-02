@@ -72,7 +72,7 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
                             // 前台工具已放行时，保留同一份问卷，并改用宿主的迟答入口。
                             continued && previousState != AgentQuestionState.SUBMITTING ->
                                 offered.copy(state = AgentQuestionState.PENDING)
-                            previousState == AgentQuestionState.PENDING -> offered
+                            previousState in setOf(AgentQuestionState.PENDING, AgentQuestionState.QUEUED) -> offered
                             else -> offered.copy(canSubmit = false, canCancel = false)
                         }
                     }
@@ -112,7 +112,9 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
         val session = sessions[conversationId] ?: return
         session.entries.values.forEach { entry ->
             if ((entry.turnId == turnId || entry.turnId == submittedAlias || entry.turnId == null) && entry.followsTurn()) {
-                entry.finish(if (cancelled) AgentQuestionState.CANCELLED else AgentQuestionState.CLOSED)
+                // 轮次与问答是不同请求。若答案仍在途，可等明确的原请求回执补充结果。
+                val state = if (cancelled && entry.attempt == null) AgentQuestionState.CANCELLED else AgentQuestionState.CLOSED
+                entry.finish(state)
             }
         }
         session.publish()
@@ -142,9 +144,9 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
             val session = sessions[conversationId] ?: return false
             val entry = session.entries.values.firstOrNull { it.card.id == id } ?: return false
             val card = entry.card
-            if (card.state != AgentQuestionState.PENDING || card.deadlineAtMillis?.let { clock() >= it } == true) return false
-            if (action is AgentQuestionAction.Answer && (!card.canSubmit || !card.form.accepts(action.answers))) return false
-            if (action == AgentQuestionAction.Cancel && !card.canCancel) return false
+            if (card.deadlineAtMillis?.let { clock() >= it } == true) return false
+            if (action is AgentQuestionAction.Answer && (!card.canEditAnswers || !card.form.accepts(action.answers))) return false
+            if (action == AgentQuestionAction.Cancel && (card.state != AgentQuestionState.PENDING || !card.canCancel)) return false
             val offer = entry.offer?.respond ?: return false
             val attempt = Attempt(action, card.nextTurn, offer)
             entry.attempt = attempt
@@ -186,7 +188,10 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
                 RemoteQuestionResult.ANSWERED -> entry.finish(AgentQuestionState.ANSWERED, attempt.answers())
                 RemoteQuestionResult.CANCELLED -> entry.finish(AgentQuestionState.CANCELLED)
                 RemoteQuestionResult.CLOSED -> entry.finish(AgentQuestionState.CLOSED)
-                RemoteQuestionResult.QUEUED -> entry.card = entry.card.copy(state = AgentQuestionState.QUEUED)
+                RemoteQuestionResult.RECEIVED -> entry.card = entry.card.copy(state = AgentQuestionState.RECEIVED)
+                RemoteQuestionResult.QUEUED -> entry.card = entry.card.copy(
+                    state = AgentQuestionState.QUEUED, canSubmit = entry.card.nextTurn && entry.offer?.canSubmit == true,
+                )
                 RemoteQuestionResult.CONFIRMING, RemoteQuestionResult.UNKNOWN ->
                     entry.card = entry.card.copy(state = AgentQuestionState.CONFIRMING)
                 RemoteQuestionResult.RETRY, RemoteQuestionResult.UNSUPPORTED_ANSWER -> entry.restorePending(result)

@@ -12,12 +12,14 @@ import android.os.Looper
 import android.os.Message
 import android.os.Messenger
 import android.os.ParcelFileDescriptor
+import android.os.TransactionTooLargeException
 import com.openandroidintelligence.ui.resources.R as UiR
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_ALLOWED_KEYS
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSION
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_QUESTION_COMMAND
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_QUESTION_PAYLOAD_KEY
 import com.openandroidintelligence.conversation.assistant.AssistantQuestionCommand
+import com.openandroidintelligence.conversation.assistant.AssistantStateFrames
 import com.openandroidintelligence.conversation.assistant.encodeQuestionCommand
 import com.openandroidintelligence.conversation.model.AgentQuestionAction
 import com.openandroidintelligence.conversation.model.AgentQuestionId
@@ -152,10 +154,16 @@ internal class AssistantBridgeClient(
                 revision = parsed.revision,
                 draft = previous.draft.takeIf { previous.bridgeAvailable && previous.sessionId == null }.orEmpty(),
                 notice = parsed.notice,
+                bridgeContentOmitted = parsed.bridgeContentOmitted,
+                bridgeComposerOmitted = parsed.bridgeComposerOmitted,
                 appearance = parsed.appearance,
             )
         } else {
-            parsed.copy(sessionId = sessionId, draft = localDraft ?: parsed.draft)
+            // 精简帧里的空草稿不覆盖同一助理会话此前显示的未发送内容。
+            val projectedDraft = parsed.draft.ifEmpty {
+                previous.draft.takeIf { parsed.bridgeComposerOmitted && sessionId == previous.sessionId && !accepted }.orEmpty()
+            }
+            parsed.copy(sessionId = sessionId, draft = localDraft ?: projectedDraft)
         }
         val resetHandoffAdvisory = sessionChanged || recovered
         current.value = projection.copy(
@@ -171,7 +179,7 @@ internal class AssistantBridgeClient(
             advisoryBeforeHandoff = null
         }
         // 连接可能先于发送回执恢复。等原请求有结果后再同步尚存的编辑，不重发发送命令。
-        if (sessionReady && parsed.connected && pendingSend == null && draftReplayPending) {
+        if (sessionReady && parsed.connected && !parsed.bridgeComposerOmitted && pendingSend == null && draftReplayPending) {
             draftReplayPending = false
             localDraft?.let { text -> command(COMMAND_DRAFT) { putString("text", text) } }
         }
@@ -302,7 +310,7 @@ internal class AssistantBridgeClient(
 
     fun send(text: String, requestId: String = java.util.UUID.randomUUID().toString()): Boolean {
         val sessionId = current.value.sessionId ?: return false
-        if (requestId.isBlank() || pendingSend != null) return false
+        if (current.value.bridgeComposerOmitted || requestId.isBlank() || pendingSend != null) return false
         val bounded = text.take(MAX_ASSISTANT_DRAFT_CHARS)
         localDraft = bounded
         val pending = PendingSend(sessionId, requestId, draftRevision)
@@ -321,6 +329,7 @@ internal class AssistantBridgeClient(
 
     /** 草稿同步：上限与主进程校验保持一致（50 000 字符）。 */
     fun updateDraft(text: String) {
+        if (current.value.bridgeComposerOmitted) return
         if (text.length > MAX_ASSISTANT_DRAFT_CHARS) {
             showAdvisory(context.getString(UiR.string.assistant_draft_exceed_limit, MAX_ASSISTANT_DRAFT_CHARS))
         }
@@ -563,6 +572,8 @@ internal class AssistantBridgeClient(
             questionNavigationEpoch = null,
             agentQuestions = emptyList(),
             agentQuestionsTruncated = false,
+            bridgeContentOmitted = false,
+            bridgeComposerOmitted = false,
             acceptedSendRequestId = null,
             notice = message,
         )
@@ -584,10 +595,20 @@ internal class AssistantBridgeClient(
         if (!ALLOWED_KEYS.containsAll(body.keySet())) return false
         return runCatching {
             val target = bridge ?: error("BRIDGE_UNAVAILABLE")
-            target.send(Message.obtain().apply { data = body; replyTo = receiver })
+            val message = Message.obtain().apply { data = body; replyTo = receiver }
+            if (name == ASSISTANT_QUESTION_COMMAND && !AssistantStateFrames.fits(message)) {
+                message.recycle()
+                showAdvisory(context.getString(UiR.string.agent_question_bridge_payload_too_large))
+                return false
+            }
+            target.send(message)
             true
-        }.getOrElse {
-            if (!disposed) markDisconnected(context.getString(UiR.string.assistant_connection_interrupted_reopen))
+        }.getOrElse { failure ->
+            if (failure is TransactionTooLargeException) {
+                if (!disposed) showAdvisory(context.getString(if (name == ASSISTANT_QUESTION_COMMAND) {
+                    UiR.string.agent_question_bridge_payload_too_large
+                } else UiR.string.assistant_bridge_command_too_large))
+            } else if (!disposed) markDisconnected(context.getString(UiR.string.assistant_connection_interrupted_reopen))
             false
         }
     }

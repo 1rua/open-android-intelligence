@@ -52,6 +52,8 @@ internal data class AssistantState(
     val questionNavigationEpoch: Long? = null,
     val agentQuestions: List<AgentQuestionCard> = emptyList(),
     val agentQuestionsTruncated: Boolean = false,
+    val bridgeContentOmitted: Boolean = false,
+    val bridgeComposerOmitted: Boolean = false,
     /**
      * 当前草稿里已加入的附件元数据（旧 → 新）。
      *
@@ -138,6 +140,8 @@ internal fun parseAssistantState(payload: String): AssistantState? {
         questionNavigationEpoch = dto.questionNavigationEpoch,
         agentQuestions = dto.agentQuestions,
         agentQuestionsTruncated = dto.agentQuestionsTruncated,
+        bridgeContentOmitted = dto.bridgeContentOmitted,
+        bridgeComposerOmitted = dto.bridgeComposerOmitted,
         timeline = decodeTimeline(dto),
         timelineTruncated = dto.timelineTruncated,
         attachments = dto.attachments,

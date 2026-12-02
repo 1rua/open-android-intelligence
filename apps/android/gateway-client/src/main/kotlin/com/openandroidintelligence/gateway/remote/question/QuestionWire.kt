@@ -33,6 +33,8 @@ internal fun decodeQuestionForm(value: JsonValue?, cursor: Boolean = false): Age
             else -> return null
         }
         if (options.distinctBy { it.id }.size != options.size || options.distinctBy { it.title }.size != options.size) return null
+        // DSH 的权限问法只接受协议中给出的固定动作。
+        val fixedChoices = !cursor && row.field("intent").text("kind") == "approval"
         AgentQuestionItem(
             id = id,
             prompt = prompt,
@@ -40,7 +42,7 @@ internal fun decodeQuestionForm(value: JsonValue?, cursor: Boolean = false): Age
             detail = row.text("detail"),
             options = options,
             multiple = row.flag("multiSelect") == true || (cursor && row.flag("allowMultiple") == true),
-            allowsCustom = row.flag("allowsCustom") ?: row.flag("allowCustom") ?: true,
+            allowsCustom = !fixedChoices && (row.flag("allowsCustom") ?: row.flag("allowCustom") ?: true),
         )
     }
     if (questions.distinctBy { it.id }.size != questions.size) return null
@@ -75,7 +77,7 @@ internal fun rejectedQuestionWrite(code: String?): RemoteQuestionResult = when (
     "METHOD_NOT_ALLOWED", "METHOD_NOT_FOUND", "PERMISSION_NOT_PENDING", "ASK_CANCELLED", "ASK_TIMED_OUT",
     "gateway/invocation-unavailable", "gateway/method-unavailable", "gateway/interactions-forbidden" -> RemoteQuestionResult.CLOSED
     "BAD_ANSWER", "BAD_QUESTION_ANSWER", "INVALID_MESSAGE" -> RemoteQuestionResult.UNSUPPORTED_ANSWER
-    "REPLY_QUEUED" -> RemoteQuestionResult.CONFIRMING
+    "REPLY_QUEUED" -> RemoteQuestionResult.QUEUED
     "REQUEST_CONFLICT", "RATE_LIMITED" -> RemoteQuestionResult.RETRY
     else -> RemoteQuestionResult.UNKNOWN
 }

@@ -67,30 +67,37 @@ fun decodeQuestionCommand(payload: String): AssistantQuestionCommand? {
 /** 完整问卷与消息共用线上预算；不会为了省字节而丢掉单张问卷中的题目或选项。 */
 class AssistantQuestionProjection internal constructor(
     val cards: List<AgentQuestionCard>,
-    val byteSize: Int,
+    val encodedSize: Int,
     val truncated: Boolean,
 )
 
-fun budgetAssistantQuestions(cards: List<AgentQuestionCard>, maxBytes: Int): AssistantQuestionProjection {
-    var byteSize = 0
+fun budgetAssistantQuestions(cards: List<AgentQuestionCard>, maxBytes: Int): AssistantQuestionProjection =
+    budgetWholeQuestions(cards, maxBytes) { it.toByteArray(Charsets.UTF_8).size }
+
+internal fun budgetWholeQuestions(
+    cards: List<AgentQuestionCard>,
+    limit: Int,
+    measure: (String) -> Int,
+): AssistantQuestionProjection {
+    var sizeUsed = 0
     val selected = mutableSetOf<Int>()
     // 先保留仍有交互或状态变化的请求，再保留最近的结论。
     val priority = cards.indices.reversed().sortedBy { index ->
         when (cards[index].state) {
             AgentQuestionState.PENDING -> 0
-            AgentQuestionState.SUBMITTING, AgentQuestionState.CONFIRMING, AgentQuestionState.QUEUED -> 1
+            AgentQuestionState.SUBMITTING, AgentQuestionState.RECEIVED, AgentQuestionState.CONFIRMING, AgentQuestionState.QUEUED -> 1
             else -> 2
         }
     }
     for (index in priority) {
         val overhead = if (selected.isEmpty()) "\"agentQuestions\":[],".length else 1
-        val size = cards[index].toQuestionJson().toString().toByteArray(Charsets.UTF_8).size
-        if (size <= maxBytes - byteSize - overhead) {
+        val size = measure(cards[index].toQuestionJson().toString())
+        if (size <= limit - sizeUsed - overhead) {
             selected += index
-            byteSize += size + overhead
+            sizeUsed += size + overhead
         }
     }
-    return AssistantQuestionProjection(cards.filterIndexed { index, _ -> index in selected }, byteSize, selected.size < cards.size)
+    return AssistantQuestionProjection(cards.filterIndexed { index, _ -> index in selected }, sizeUsed, selected.size < cards.size)
 }
 
 internal fun AgentQuestionCard.toQuestionJson(): JSONObject = JSONObject().apply {
@@ -131,6 +138,7 @@ internal fun JSONObject.toQuestionCard(): AgentQuestionCard {
     val form = getJSONObject("form")
     // 未识别的状态只可作为结果待确认显示。
     val state = AgentQuestionState.entries.firstOrNull { it.name == opt("state") } ?: AgentQuestionState.CONFIRMING
+    val nextTurn = optBoolean("nextTurn")
     return AgentQuestionCard(
         id = AgentQuestionId(requiredString("id")),
         conversationId = requiredString("conversationId"),
@@ -152,10 +160,10 @@ internal fun JSONObject.toQuestionCard(): AgentQuestionCard {
         ),
         requestedAt = getLong("requestedAt"),
         state = state,
-        canSubmit = state == AgentQuestionState.PENDING && optBoolean("canSubmit"),
+        canSubmit = (state == AgentQuestionState.PENDING || state == AgentQuestionState.QUEUED && nextTurn) && optBoolean("canSubmit"),
         canCancel = state == AgentQuestionState.PENDING && optBoolean("canCancel"),
         answers = optJSONArray("answers")?.readAnswers().orEmpty(),
-        nextTurn = optBoolean("nextTurn"),
+        nextTurn = nextTurn,
         retryableError = optBoolean("retryableError"),
         deadlineAtMillis = (opt("deadlineAtMillis") as? Number)?.toLong(),
         replyUnsupported = optBoolean("replyUnsupported"),
@@ -163,7 +171,7 @@ internal fun JSONObject.toQuestionCard(): AgentQuestionCard {
 }
 
 private fun String.fitsQuestionCommand(): Boolean =
-    length <= AssistantWireBudget.MAX_PAYLOAD_BYTES && toByteArray(Charsets.UTF_8).size <= AssistantWireBudget.MAX_PAYLOAD_BYTES
+    length <= AssistantStateFrames.MAX_JSON_CHARS && toByteArray(Charsets.UTF_8).size <= AssistantWireBudget.MAX_PAYLOAD_BYTES
 
 private fun JSONObject.requiredString(key: String): String = (get(key) as String).also { require(it.isNotBlank()) }
 

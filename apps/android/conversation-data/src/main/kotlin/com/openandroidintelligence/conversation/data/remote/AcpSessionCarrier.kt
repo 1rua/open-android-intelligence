@@ -113,8 +113,8 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     override val supportsAgentQuestions: Boolean get() = backend == "cursor" &&
         "agent.acp.v1" in channel.capabilities && "agent.acp.cursor.v1" in channel.capabilities
 
-    override fun followWithApprovalSource(sessionId: String): Flow<RemoteFollowFrame> {
-        if (!supportsAgentQuestions) return super.followWithApprovalSource(sessionId)
+    override fun followWithApprovalSource(sessionId: String, questionControls: Flow<JsonValue>?): Flow<RemoteFollowFrame> {
+        if (!supportsAgentQuestions) return super.followWithApprovalSource(sessionId, questionControls)
         return flow {
             val approvalSource = RemoteApprovalSource { handle, allow -> respond(sessionId, handle, allow) }
             val questions = CursorQuestionAdapter(sessionId, channel)
@@ -134,33 +134,35 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         if (!supportsAgentQuestions || "attention.inbox.v1" !in channel.capabilities) return null
         val rpc = channel
         return channelFlow {
-            val events = Channel<JsonValue>(Channel.BUFFERED)
-            val listener = launch(start = CoroutineStart.UNDISPATCHED) {
-                try {
-                    rpc.events.collect { event ->
-                        if (event.event == "attention.follow.event") events.send(event.data)
+            questionConnectionLocks(rpc).cursorAttention.withLock {
+                val events = Channel<JsonValue>(Channel.BUFFERED)
+                val listener = launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        rpc.events.collect { event ->
+                            if (event.event == "attention.follow.event") events.send(event.data)
+                        }
+                    } finally {
+                        events.close()
                     }
+                }
+                try {
+                    val baseline = rpc.invoke("attention.follow", obj("enabled" to true))
+                    var revision = baseline.number("revision") ?: return@withLock
+                    for (event in events) {
+                        val next = event.number("revision") ?: continue
+                        if (next <= revision) continue
+                        revision = next
+                        cursorQuestionRemoval(event)?.let { send(it) }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    GatewayLog.protocolEvidence("question.attention", mapOf("code" to "QUESTION_ATTENTION_UNAVAILABLE"))
                 } finally {
-                    events.close()
-                }
-            }
-            try {
-                val baseline = rpc.invoke("attention.follow", obj("enabled" to true))
-                var revision = baseline.number("revision") ?: return@channelFlow
-                for (event in events) {
-                    val next = event.number("revision") ?: continue
-                    if (next <= revision) continue
-                    revision = next
-                    cursorQuestionRemoval(event)?.let { send(it) }
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                GatewayLog.protocolEvidence("question.attention", mapOf("code" to "QUESTION_ATTENTION_UNAVAILABLE"))
-            } finally {
-                listener.cancel()
-                withContext(NonCancellable) {
-                    runCatching { rpc.invoke("attention.unfollow", obj(), timeoutMs = 5_000) }
+                    listener.cancel()
+                    withContext(NonCancellable) {
+                        runCatching { rpc.invoke("attention.unfollow", obj(), timeoutMs = 5_000) }
+                    }
                 }
             }
         }

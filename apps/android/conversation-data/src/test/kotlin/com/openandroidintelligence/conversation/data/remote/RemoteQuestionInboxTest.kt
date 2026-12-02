@@ -132,6 +132,22 @@ class RemoteQuestionInboxTest {
         assertTrue(flow.value.isEmpty())
     }
 
+    @Test fun `同轮中止先于问答成功回执时保留已确认答案`() = runTest {
+        val inbox = RemoteQuestionInbox { 10L }
+        val flow = inbox.observe("会话")
+        val receipt = CompletableDeferred<RemoteQuestionResult>()
+        inbox.accept("会话", offer { receipt.await() }, "轮一")
+        val id = flow.value.single().id
+        val submitted = async { inbox.submit("会话", id, answer) { true } }
+        runCurrent()
+        inbox.endTurn("会话", "轮一", cancelled = true)
+        assertFalse(flow.value.single().canEditAnswers)
+        receipt.complete(RemoteQuestionResult.ANSWERED)
+        assertTrue(submitted.await())
+        assertEquals(AgentQuestionState.ANSWERED, flow.value.single().state)
+        assertEquals(answers, flow.value.single().answers)
+    }
+
     @Test fun `跨端移除先于待答帧时不会创建活跃卡片`() {
         val inbox = RemoteQuestionInbox { 10L }
         inbox.remove(RemoteQuestionUpdate.Ended(key, AgentQuestionState.CLOSED))

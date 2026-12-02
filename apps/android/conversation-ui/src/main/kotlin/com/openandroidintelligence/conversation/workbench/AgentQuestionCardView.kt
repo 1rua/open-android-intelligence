@@ -93,8 +93,9 @@ internal fun AgentQuestionCardView(
 ) {
     val pending = card.state == AgentQuestionState.PENDING
     val expired = questionDeadlineReached(card.deadlineAtMillis.takeIf { pending })
-    val showForm = pending || card.state == AgentQuestionState.SUBMITTING
-    val editable = pending && actionsAvailable && onAction != null && !expired && card.canSubmit && !card.replyUnsupported
+    val queuedRetry = card.state == AgentQuestionState.QUEUED && card.canEditAnswers
+    val showForm = pending || queuedRetry || card.state == AgentQuestionState.SUBMITTING
+    val editable = card.canEditAnswers && actionsAvailable && onAction != null && !expired && !card.replyUnsupported
     val cancellable = pending && actionsAvailable && onAction != null && !expired && card.canCancel
     val title = card.form.title?.takeUnless(String::isBlank)
         ?: if (showForm) null else card.form.questions.firstOrNull()?.let { it.title?.takeUnless(String::isBlank) ?: it.prompt }
@@ -130,7 +131,7 @@ internal fun AgentQuestionCardView(
             if (showForm) {
                 QuestionForm(card, drafts, editable) { answer -> drafts = drafts + (answer.questionId to answer) }
             }
-            if (pending) {
+            if (pending || queuedRetry) {
                 val answers = card.form.questions.map { item ->
                     val answer = drafts[item.id] ?: AgentQuestionAnswer(item.id)
                     answer.copy(customText = answer.customText?.takeUnless(String::isBlank))
@@ -140,7 +141,9 @@ internal fun AgentQuestionCardView(
                         modifier = Modifier.fillMaxWidth().testTag(AgentQuestionCardTags.SUBMIT),
                         enabled = editable && card.form.accepts(answers),
                         onClick = { onAction?.invoke(AgentQuestionAction.Answer(answers)) },
-                    ) { Text(stringResource(UiR.string.agent_question_submit)) }
+                    ) {
+                        Text(stringResource(if (queuedRetry) UiR.string.agent_question_resubmit else UiR.string.agent_question_submit))
+                    }
                 }
                 if (cancellable) {
                     TextButton(
@@ -300,6 +303,7 @@ private fun questionStatus(card: AgentQuestionCard, expired: Boolean, actionsAva
         else -> UiR.string.agent_question_pending
     }
     AgentQuestionState.SUBMITTING -> UiR.string.agent_question_submitting
+    AgentQuestionState.RECEIVED -> UiR.string.agent_question_received
     AgentQuestionState.CONFIRMING -> UiR.string.agent_question_confirming
     AgentQuestionState.QUEUED -> if (card.nextTurn) UiR.string.agent_question_queued_next_turn else UiR.string.agent_question_queued
     AgentQuestionState.ANSWERED -> UiR.string.agent_question_answered

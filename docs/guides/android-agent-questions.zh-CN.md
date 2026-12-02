@@ -9,7 +9,7 @@
 | 后端 | 支持范围 |
 | --- | --- |
 | DSH Session V3 | 普通问题使用 `$events/result` 回答或取消。计时问题在 Host 的 `attachWait` 窗口内经原请求回答。超时后仍可回答的问题用 `userQuestions/answer` 入队，Host 接纳后续轮次消息时结算。迟答没有独立取消接口。 |
-| Cursor ACP | `v0.6.6` 起可通过 `agent.acp.respond` 写回结构化答案。`v0.6.8` 起 Host 能暂挂并在获授权的连接重开流时重发仍待答的请求，前提是 Host 和原 Agent 仍存活且暂挂未过期。较旧 Host 可能下发题目但拒绝结构化答复，此时卡片提示当前 Host 无法提交，保留 Host 支持的取消操作。 |
+| Cursor ACP | `v0.6.6` 起可通过 `agent.acp.respond` 写回结构化问卷和纯文本提问的答案。`v0.6.8` 起 Host 能暂挂并在获授权的连接重开流时重发仍待答的请求，前提是 Host 和原 Agent 仍存活且暂挂未过期。较旧 Host 可能下发题目但拒绝结构化答复，此时卡片提示当前 Host 无法提交，保留 Host 支持的取消操作。 |
 | Codex | App Server 原生的 `item/tool/requestUserInput` 在 Remote Host 被拒绝。`codex.app.respond` 当前仅接受审批决策。 |
 | OpenCode、Claude、Hermes | Remote Host 未声明 ACP `elicitation` 能力，也未转发 `elicitation/create`。原生应用或 Agent 自带客户端的问答接口无法经当前 Remote 链路调用。 |
 | Pi、Antigravity、其他 ACP | Pi 的二选确认走标准审批。当前 Remote Host 的反向请求白名单没有为这些后端提供结构化问答。 |
@@ -18,9 +18,9 @@
 
 ## 状态与恢复
 
-- 提问通过当前认证连接上的会话流启用。DSH 用 `session/follow` 快照与 `session/control` 投影同步计时题。Cursor 用 Host 重发的有效请求恢复，收到 `attention.follow` 移除通知后结束对应卡片。已排队或已提交的问题由 Host 决定最终状态。
-- DSH 的普通事件空回执表示 Host 收到 RPC。卡片先等待确认。收到结束通知但缺少最终答案时，卡片只显示「提问已结束」。Cursor 的明确答复回执与 DSH 投影带来的答案可用于显示简洁结果。
-- 明确未送达的答复可继续编辑并重试。超时或网络中断导致的送达未知需要等 Host 重新给出状态。问答草稿存于界面，切换到新连接时由 Host 恢复仍可回答的问题。历史正文和备份不会携带本地草稿或远端答复句柄。
+- 提问通过当前认证连接上的会话流启用。DSH 用 `session/follow` 快照与 `session/control` 投影同步计时题。同一连接上的会话共享一个控制订阅。Cursor 用 Host 重发的有效请求恢复，收到 `attention.follow` 移除通知后结束对应卡片。已排队或已提交的问题由 Host 决定最终状态。
+- DSH 普通题收到空回执后显示 Host 已接收提交。计时题仍等待 Host 的投影结算。收到结束通知但缺少最终答案时，卡片只显示「提问已结束」。Cursor 的明确答复回执与 DSH 投影带来的答案可用于显示简洁结果。
+- 明确未送达的答复可继续编辑并重试。Host 可能丢弃已经入队的迟答，用户可主动再次提交，由 Host 按问题身份去重。超时或网络中断造成的送达未知需要等 Host 重新给出状态。问答草稿存于界面，切换到新连接时由 Host 恢复仍可回答的问题。历史正文和备份不会携带本地草稿或远端答复句柄。
 
 ## 验证
 

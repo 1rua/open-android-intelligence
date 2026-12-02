@@ -2781,10 +2781,10 @@ class WorkbenchController(
             if (!ownsQuestionTarget(target, state) || !state.isOnline) return@launch
             val card = state.agentQuestions.firstOrNull { it.conversationId == conversationId && it.id == questionId }
                 ?: return@launch
-            if (card.state != AgentQuestionState.PENDING || card.deadlineAtMillis?.let { clock() >= it } == true) return@launch
+            if (card.deadlineAtMillis?.let { clock() >= it } == true) return@launch
             val allowed = when (action) {
-                is AgentQuestionAction.Answer -> card.canSubmit && !card.replyUnsupported && card.form.accepts(action.answers)
-                AgentQuestionAction.Cancel -> card.canCancel
+                is AgentQuestionAction.Answer -> card.canEditAnswers && !card.replyUnsupported && card.form.accepts(action.answers)
+                AgentQuestionAction.Cancel -> card.state == AgentQuestionState.PENDING && card.canCancel
             }
             if (allowed) repository.submitQuestionAction(conversationId, questionId, action)
         }

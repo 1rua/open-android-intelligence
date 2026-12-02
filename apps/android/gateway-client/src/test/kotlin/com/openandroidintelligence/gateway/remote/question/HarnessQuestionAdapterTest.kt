@@ -30,7 +30,7 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class HarnessQuestionAdapterTest {
-    @Test fun `普通作答按原事件身份编码并等待确认`() = runTest {
+    @Test fun `普通作答按原事件身份编码并确认收到`() = runTest {
         val test = Fixture(backgroundScope)
         test.adapter.acceptEvent(waterfall())
         assertTrue(test.updates.isEmpty())
@@ -46,20 +46,20 @@ class HarnessQuestionAdapterTest {
         assertEquals("优先处理", offer.form.questions.single().options.first().description)
         assertEquals(RemoteQuestionResult.UNSUPPORTED_ANSWER, offer.reply(AgentQuestionAction.Answer(emptyList())))
         assertTrue(test.calls.isEmpty())
-        assertEquals(RemoteQuestionResult.CONFIRMING, offer.reply())
-        assertEquals(RemoteQuestionResult.CONFIRMING, offer.reply())
+        assertEquals(RemoteQuestionResult.RECEIVED, offer.reply())
+        assertEquals(RemoteQuestionResult.RECEIVED, offer.reply())
         assertEquals(listOf(EVENT_RESULT to obj("clientId" to "client-1", "eventId" to "event-1", "outcome" to
             obj("kind" to "result", "value" to encodedAnswer))), test.calls)
         assertTrue(test.updates.none { it is RemoteQuestionUpdate.Ended })
     }
 
-    @Test fun `取消原事件发送 ASK_CANCELLED，空回执仍待确认`() = runTest {
+    @Test fun `取消原事件发送 ASK_CANCELLED，空回执只证明收到`() = runTest {
         val test = Fixture(backgroundScope)
         test.ready()
         test.adapter.acceptEvent(waterfall())
         val offer = test.present()
 
-        assertEquals(RemoteQuestionResult.CONFIRMING, offer.reply(AgentQuestionAction.Cancel))
+        assertEquals(RemoteQuestionResult.RECEIVED, offer.reply(AgentQuestionAction.Cancel))
         assertEquals("ASK_CANCELLED", test.calls.single().second.field("outcome").field("error").text("code"))
         assertTrue(test.updates.none { it is RemoteQuestionUpdate.Ended })
         test.adapter.acceptEvent(cancelFrame())
@@ -105,7 +105,7 @@ class HarnessQuestionAdapterTest {
         test.adapter.acceptEvent(waterfall())
         val second = test.present()
         assertNotEquals(first.key, second.key)
-        assertEquals(RemoteQuestionResult.CONFIRMING, second.reply())
+        assertEquals(RemoteQuestionResult.RECEIVED, second.reply())
         assertEquals("client-2", test.calls.single().second.text("clientId"))
     }
 
@@ -235,6 +235,21 @@ class HarnessQuestionAdapterTest {
         test.adapter.acceptProjection(obj("type" to "projection", "sessionId" to SESSION, "seq" to 6,
             "key" to "userQuestions", "value" to obj("active" to emptyList<Any>(), "settled" to emptyList<Any>())))
         assertEquals(RemoteQuestionUpdate.Ended(restored.key, AgentQuestionState.CLOSED), test.updates.last())
+    }
+
+    @Test fun `迟答只在用户主动提交时再次发出且由 Host 拒绝重复入队`() = runTest {
+        val test = Fixture(backgroundScope)
+        test.adapter.acceptProjection(snapshot(1, active("continued")))
+        val offer = test.present()
+        test.receipt = { ack(true) }
+        assertEquals(RemoteQuestionResult.QUEUED, offer.reply())
+        test.adapter.acceptProjection(snapshot(2, active("continued")))
+        assertEquals(1, test.calls.size)
+        test.receipt = { obj("ok" to false, "error" to obj("code" to "REPLY_QUEUED")) }
+        assertEquals(RemoteQuestionResult.QUEUED, offer.reply())
+        test.receipt = { ack(true) }
+        assertEquals(RemoteQuestionResult.QUEUED, offer.reply())
+        assertEquals(3, test.calls.size)
     }
 
     @Test fun `本端迟答在途时保留投影结算的真实答案`() = runTest {

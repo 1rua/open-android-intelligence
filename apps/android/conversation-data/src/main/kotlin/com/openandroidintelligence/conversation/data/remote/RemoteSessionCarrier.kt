@@ -24,12 +24,14 @@ interface RemoteSessionCarrier {
     /** 只有已接通结构化提问的载体才进入问答状态流。 */
     val supportsAgentQuestions: Boolean get() = false
     fun questionRemovals(): Flow<RemoteQuestionUpdate.Ended>? = null
+    /** 全连接的控制帧由仓储共享。打开单个会话时单独请求其历史快照。 */
+    fun questionControlFrames(): Flow<JsonValue>? = null
     suspend fun workspaces(): List<RemoteWorkspace>
     suspend fun sessions(workspace: RemoteWorkspace, page: PageRequest): RemoteSessionPage
     suspend fun create(workspace: RemoteWorkspace): RemoteSessionRow
     suspend fun history(sessionId: String, page: PageRequest): RemoteHistoryPage
     fun follow(sessionId: String): Flow<JsonValue>
-    fun followWithApprovalSource(sessionId: String): Flow<RemoteFollowFrame> = flow {
+    fun followWithApprovalSource(sessionId: String, questionControls: Flow<JsonValue>? = null): Flow<RemoteFollowFrame> = flow {
         val source = RemoteApprovalSource { handle, allow -> respond(sessionId, handle, allow) }
         try {
             follow(sessionId).collect { emit(RemoteFollowFrame(it, source)) }

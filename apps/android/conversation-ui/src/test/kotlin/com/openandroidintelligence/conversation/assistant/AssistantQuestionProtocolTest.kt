@@ -69,11 +69,11 @@ class AssistantQuestionProtocolTest {
         val settled = card.copy(id = AgentQuestionId("settled"), state = AgentQuestionState.ANSWERED,
             canSubmit = false, answers = answer.answers)
         val single = budgetAssistantQuestions(listOf(card), AssistantWireBudget.MAX_PAYLOAD_BYTES)
-        val projection = budgetAssistantQuestions(listOf(card, settled), single.byteSize)
+        val projection = budgetAssistantQuestions(listOf(card, settled), single.encodedSize)
         assertEquals(listOf(card), projection.cards)
         assertTrue(projection.truncated)
-        assertEquals(single.byteSize, projection.byteSize)
-        val insufficient = budgetAssistantQuestions(listOf(card), single.byteSize - 1)
+        assertEquals(single.encodedSize, projection.encodedSize)
+        val insufficient = budgetAssistantQuestions(listOf(card), single.encodedSize - 1)
         assertTrue(insufficient.cards.isEmpty())
         assertTrue(insufficient.truncated)
     }

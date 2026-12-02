@@ -103,6 +103,14 @@ internal fun AssistantSessionContent(
 ) {
     val state by client.state.collectAsState()
     val context = LocalContext.current
+    val budgetNotice = when {
+        state.bridgeComposerOmitted -> context.getString(UiR.string.assistant_bridge_composer_omitted)
+        state.bridgeContentOmitted -> context.getString(UiR.string.assistant_bridge_content_omitted)
+        state.agentQuestionsTruncated -> context.getString(UiR.string.agent_question_bridge_truncated)
+        else -> null
+    }
+    val notice = listOfNotNull(state.advisory ?: state.notice.takeIf(String::isNotBlank), budgetNotice)
+        .takeIf { it.isNotEmpty() }?.joinToString("\n")
     LaunchedEffect(state.acceptedSendRequestId) {
         state.acceptedSendRequestId?.let { requestId ->
             controller.dispatch(AssistantUiEvent.SendRequested(accepted = true))
@@ -208,8 +216,8 @@ internal fun AssistantSessionContent(
                     modifier = androidx.compose.ui.Modifier.align(androidx.compose.ui.Alignment.BottomCenter),
                     draft = state.draft,
                     onDraftChange = client::updateDraft,
-                    // 未连接时不禁用输入：发送失败会保留草稿并给出提示。
-                    enabled = state.bridgeAvailable,
+                    // 未连接时仍可编辑完整草稿，省略了草稿或附件的帧则只能查看。
+                    enabled = state.bridgeAvailable && !state.bridgeComposerOmitted,
                     isGenerating = state.isGenerating,
                     isStopping = state.isStopping,
                     hasUnknownOutcome = state.hasUnknownOutcome,
@@ -228,8 +236,7 @@ internal fun AssistantSessionContent(
                     // 生成状态必须一起传：执行段的终态折叠与流式光标都依赖它。
                     generation = state.generationState,
                     generationId = state.generationId,
-                    notice = state.advisory ?: state.notice.takeIf { it.isNotBlank() }
-                        ?: if (state.agentQuestionsTruncated) context.getString(UiR.string.agent_question_bridge_truncated) else null,
+                    notice = notice,
                     onDismissNotice = if (state.advisory != null) client::clearAdvisory else null,
                     previews = previews,
                     initialText = initialText,
@@ -278,7 +285,7 @@ internal fun AssistantSessionContent(
                     previews = previews,
                     draft = state.draft,
                     onDraftChange = client::updateDraft,
-                    enabled = state.bridgeAvailable,
+                    enabled = state.bridgeAvailable && !state.bridgeComposerOmitted,
                     isGenerating = state.isGenerating,
                     isStopping = state.isStopping,
                     hasUnknownOutcome = state.hasUnknownOutcome,
@@ -286,7 +293,7 @@ internal fun AssistantSessionContent(
                     onSendDraft = { text -> client.send(text); false },
                     onStop = client::cancel,
                     controller = controller,
-                    notice = state.advisory ?: state.notice.takeIf { it.isNotBlank() },
+                    notice = notice,
                     onDismissNotice = if (state.advisory != null) client::clearAdvisory else null,
                     attachments = attachments,
                     onRemoveAttachment = { draftId -> client.removeAttachment(draftId) },

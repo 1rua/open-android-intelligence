@@ -49,7 +49,7 @@ sealed interface AgentQuestionAction {
     data object Cancel : AgentQuestionAction
 }
 
-enum class AgentQuestionState { PENDING, SUBMITTING, CONFIRMING, QUEUED, ANSWERED, CANCELLED, CLOSED }
+enum class AgentQuestionState { PENDING, SUBMITTING, RECEIVED, CONFIRMING, QUEUED, ANSWERED, CANCELLED, CLOSED }
 
 data class AgentQuestionCard(
     val id: AgentQuestionId,
@@ -64,4 +64,7 @@ data class AgentQuestionCard(
     val retryableError: Boolean = false,
     val deadlineAtMillis: Long? = null,
     val replyUnsupported: Boolean = false,
-)
+) {
+    val canEditAnswers: Boolean get() = canSubmit &&
+        (state == AgentQuestionState.PENDING || state == AgentQuestionState.QUEUED && nextTurn)
+}

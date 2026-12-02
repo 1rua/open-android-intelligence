@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.withLock
 
 /** Harness 只走官方 Session V3；不经过 Codex 或 ACP 的虚拟 Harness。 */
 class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessionCarrier {
@@ -90,7 +91,20 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
     override fun follow(sessionId: String): Flow<JsonValue> =
         followWithApprovalSource(sessionId).filter { it.questionUpdate == null }.map { it.value }
 
-    override fun followWithApprovalSource(sessionId: String): Flow<RemoteFollowFrame> = channelFlow {
+    override fun questionControlFrames(): Flow<JsonValue> = flow {
+        questionConnectionLocks(channel).harnessControl.withLock {
+            try {
+                stream("session/control", obj()).collect { emit(it) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // 旧 Host 的控制流不可用时，保留原有消息和审批订阅。
+                GatewayLog.protocolEvidence("question.control", mapOf("code" to "QUESTION_CONTROL_UNAVAILABLE"))
+            }
+        }
+    }
+
+    override fun followWithApprovalSource(sessionId: String, questionControls: Flow<JsonValue>?): Flow<RemoteFollowFrame> = channelFlow {
         val questionLifetime = SupervisorJob(coroutineContext[Job])
         val questions = HarnessQuestionAdapter(
             sessionId,
@@ -99,15 +113,8 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
             attachWait = { args -> stream("userQuestions/attachWait", args).filter { !it.isCarrierMarker() } },
             emit = { send(RemoteFollowFrame(JsonValue.JNull, questionUpdate = it)) },
         )
-        val control = launch(start = CoroutineStart.UNDISPATCHED) {
-            try {
-                stream("session/control", obj()).collect(questions::acceptProjection)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                // 旧 Host 的控制流不可用时，保留原有消息和审批订阅。
-                GatewayLog.protocolEvidence("question.control", mapOf("code" to "QUESTION_CONTROL_UNAVAILABLE"))
-            }
+        val control = questionControls?.let { controls ->
+            launch(start = CoroutineStart.UNDISPATCHED) { controls.collect(questions::acceptProjection) }
         }
         val events = launch(start = CoroutineStart.UNDISPATCHED) {
             eventStream(questions).collect { send(it) }
@@ -121,7 +128,7 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         } finally {
             questionLifetime.cancel()
             events.cancel()
-            control.cancel()
+            control?.cancel()
         }
     }
 

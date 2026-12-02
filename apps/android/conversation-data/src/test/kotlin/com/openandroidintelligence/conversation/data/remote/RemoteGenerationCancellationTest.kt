@@ -25,7 +25,8 @@ class RemoteGenerationCancellationTest {
         val streamIds = mutableMapOf<String, String>()
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
             calls += method to params
-            if (method.endsWith(".stream.open")) {
+            val isConversationStream = method != "harness.remote.stream.open" || params.text("endpoint") == "session/follow"
+            if (method.endsWith(".stream.open") && isConversationStream) {
                 streamIds[method.removeSuffix(".stream.open")] = params.requiredText("streamId")
                 if (method == "codex.app.stream.open") streamId = params.requiredText("streamId")
             }

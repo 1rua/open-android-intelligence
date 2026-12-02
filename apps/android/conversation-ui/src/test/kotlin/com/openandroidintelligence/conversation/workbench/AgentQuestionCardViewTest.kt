@@ -111,8 +111,11 @@ class AgentQuestionCardViewTest {
             current = pending.copy(state = AgentQuestionState.QUEUED, nextTurn = true)
         }
         status.assertTextContains("已入队，将在下一轮处理")
-        submit.assertDoesNotExist()
-        compose.runOnIdle { current = pending.copy(state = AgentQuestionState.ANSWERED, answers = expected.answers) }
+        submit.assertTextContains("再次提交").performScrollTo().performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(expected, expected, expected), actions)
+            current = pending.copy(state = AgentQuestionState.ANSWERED, answers = expected.answers)
+        }
         status.assertTextContains("已回答")
         custom.assertDoesNotExist()
         compose.onNodeWithText("第一项 · 第二项 · 还有一项").assertExists()

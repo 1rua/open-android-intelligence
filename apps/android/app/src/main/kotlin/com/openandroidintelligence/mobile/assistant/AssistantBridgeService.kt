@@ -16,14 +16,11 @@ import com.openandroidintelligence.conversation.assistant.AssistantHandoffDto
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffState
 import com.openandroidintelligence.conversation.assistant.AssistantNoticeDto
 import com.openandroidintelligence.conversation.assistant.AssistantStateDto
-import com.openandroidintelligence.conversation.assistant.AssistantWireBudget
+import com.openandroidintelligence.conversation.assistant.AssistantStateFrames
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_QUESTION_COMMAND
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_QUESTION_PAYLOAD_KEY
 import com.openandroidintelligence.conversation.assistant.AssistantQuestionCommand
-import com.openandroidintelligence.conversation.assistant.budgetAssistantQuestions
 import com.openandroidintelligence.conversation.assistant.decodeQuestionCommand
-import com.openandroidintelligence.conversation.assistant.encodeState
-import com.openandroidintelligence.conversation.assistant.toDto
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.AttachmentLocalState
 import com.openandroidintelligence.conversation.model.AttachmentState
@@ -52,8 +49,7 @@ import java.util.UUID
  * 每个 IPC 客户端拥有自己的助理会话：
  * - `connect` 创建/获取会话控制器；工作区不可用时如实返回未连接；
  * - `session.new` 释放旧控制器并创建全新控制器（restoreLastThread=false）；
- * - 状态通道只发布**当前活动会话**的时间线投影，并经过 [AssistantWireBudget]
- *   的条数 / 单条正文 / 总字节预算。
+ * - 状态通道只发布**当前活动会话**的时间线投影，并由 [AssistantStateFrames] 控制整帧 IPC 预算。
  *
  * 协议只传身份与投影：不传凭据、provider URI、文件路径或附件字节。屏幕截图与
  * 原始语音由主进程读入内存后直接进入附件提交通道，字节从不进入状态帧。
@@ -613,10 +609,6 @@ class AssistantBridgeService : Service() {
         val connected = access.connected && !retired
         val entries = if (shared) (state?.timeline as? Loadable.Ready)?.value.orEmpty() else emptyList()
         val visibleEntries = state?.openingSubmissionRows.orEmpty().ifEmpty { entries }
-        // 先按条数裁到预算上限再交给预算器：长会话不会为早已丢弃的旧条目反复序列化。
-        val trimmed = if (visibleEntries.size > AssistantWireBudget.MAX_ENTRIES) {
-            visibleEntries.takeLast(AssistantWireBudget.MAX_ENTRIES)
-        } else visibleEntries
         if (client.protectedThreadId != state?.activeThreadId) {
             client.protectedThreadId = state?.activeThreadId
             client.protectedReplyId = null
@@ -625,15 +617,6 @@ class AssistantBridgeService : Service() {
             (it.isStreaming || it.presentation?.origin == com.openandroidintelligence.conversation.model.StreamPresentationOrigin.LIVE)
         }?.let { client.protectedReplyId = it.key }
         val questions = state?.agentQuestions.orEmpty().filter { it.conversationId == state?.activeThreadId }
-        val maxBytes = AssistantWireBudget.MAX_PAYLOAD_BYTES
-        var questionProjection = budgetAssistantQuestions(questions, maxBytes)
-        val timelineProjection = AssistantWireBudget.budgetTimeline(trimmed, client.protectedReplyId, maxBytes - questionProjection.byteSize)
-        if (questionProjection.cards.isNotEmpty()) {
-            val remaining = (maxBytes - timelineProjection.byteSize).coerceAtLeast(0L).toInt()
-            // 活跃正文的既有保留规则可以超出剩余预算，此时保持问卷完整并标记省略。
-            if (remaining < questionProjection.byteSize) questionProjection = budgetAssistantQuestions(questions, remaining)
-        }
-        val dropped = timelineProjection.truncated || trimmed.size < visibleEntries.size
         val appearance = (application as OpenAndroidIntelligenceApplication).appearancePreferences.settings.value
         val profileId = runtime.connectedProfileId
         val accountId = runtime.connectedAccountId
@@ -659,10 +642,7 @@ class AssistantBridgeService : Service() {
             draft = if (shared) state?.draft.orEmpty() else "",
             activeThread = if (shared) state?.activeThreadId else null,
             questionNavigationEpoch = state?.takeIf { it.isOnline && it.activeThreadId != null }?.timelineRequestEpoch,
-            agentQuestions = questionProjection.cards,
-            agentQuestionsTruncated = questionProjection.truncated,
-            timeline = if (shared) timelineProjection.entries.map { it.toDto() } else emptyList(),
-            timelineTruncated = dropped && shared,
+            agentQuestions = questions,
             attachments = if (shared) state?.attachments.orEmpty().map { it.toAssistantDto() } else emptyList(),
             notice = notice,
             appearance = AssistantAppearanceDto(
@@ -677,16 +657,19 @@ class AssistantBridgeService : Service() {
             handoff = client.handoff.takeIf { client.sessionToken != null && !retired }
                 ?.toDto(accountId, profileId, client.handoffId.orEmpty()),
         )
-        val payload = runCatching { encodeState(dto) }.getOrNull() ?: return
-        runCatching {
-            client.reply.send(Message.obtain().apply {
-                data = Bundle().apply {
-                    putInt("version", ASSISTANT_BRIDGE_VERSION)
-                    putString("token", client.token)
-                    putString("state", payload)
-                }
-            })
-        }.onFailure { if (clients.remove(client.reply.binder, client)) releaseClient(client) }
+        val frame = AssistantStateFrames.build(client.token, dto, visibleEntries, client.protectedReplyId) ?: return
+        try {
+            client.reply.send(frame)
+        } catch (_: TransactionTooLargeException) {
+            val fallback = AssistantStateFrames.fallback(client.token, dto, visibleEntries.isNotEmpty()) ?: return
+            try {
+                client.reply.send(fallback)
+            } catch (_: RemoteException) {
+                // 低层事务失败后保留客户端，下次权威状态仍可送达。真正的死亡由监听器回收。
+            }
+        } catch (_: RemoteException) {
+            // Binder 共享缓冲区拥塞也可能导致事务失败，由已注册的死亡监听器回收客户端。
+        }
     }
 
     private val messenger = Messenger(handler)

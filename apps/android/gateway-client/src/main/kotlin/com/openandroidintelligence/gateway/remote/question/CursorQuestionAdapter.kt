@@ -1,6 +1,8 @@
 package com.openandroidintelligence.gateway.remote.question
 
 import com.openandroidintelligence.conversation.model.AgentQuestionAction
+import com.openandroidintelligence.conversation.model.AgentQuestionForm
+import com.openandroidintelligence.conversation.model.AgentQuestionItem
 import com.openandroidintelligence.conversation.model.AgentQuestionState
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.runtime.obj
@@ -15,7 +17,17 @@ class CursorQuestionAdapter(private val sessionId: String, private val channel: 
         val params = request.field("params")
         if (params.text("sessionId") != sessionId) return null
         val handle = params.text("requestHandle") ?: return null
-        val form = decodeQuestionForm(params, cursor = true) ?: return null
+        val items = params.field("questions")
+        val textOnly = items == null || (items is JsonValue.JArray && items.items.isEmpty())
+        val form = if (textOnly) {
+            val prompt = params.text("question") ?: return null
+            AgentQuestionForm(
+                title = params.text("title"),
+                questions = listOf(AgentQuestionItem(id = "q-1", prompt = prompt, detail = params.text("detail"))),
+            )
+        } else {
+            decodeQuestionForm(params, cursor = true) ?: return null
+        }
         return RemoteQuestionUpdate.Present(
             key = CURSOR_QUESTION_PREFIX + handle,
             form = form,
@@ -23,11 +35,15 @@ class CursorQuestionAdapter(private val sessionId: String, private val channel: 
             canCancel = true,
             respond = respond@{ action ->
                 val args = when (action) {
-                    is AgentQuestionAction.Answer -> obj(
-                        "requestHandle" to handle,
-                        "decision" to "allow-once",
-                        "result" to (form.encodeAnswers(action.answers) ?: return@respond RemoteQuestionResult.UNSUPPORTED_ANSWER),
-                    )
+                    is AgentQuestionAction.Answer -> {
+                        val result = if (textOnly) {
+                            if (!form.accepts(action.answers)) return@respond RemoteQuestionResult.UNSUPPORTED_ANSWER
+                            obj("response" to action.answers.single().customText)
+                        } else {
+                            form.encodeAnswers(action.answers) ?: return@respond RemoteQuestionResult.UNSUPPORTED_ANSWER
+                        }
+                        obj("requestHandle" to handle, "decision" to "allow-once", "result" to result)
+                    }
                     AgentQuestionAction.Cancel -> obj("requestHandle" to handle, "decision" to "cancel")
                 }
                 questionWrite {

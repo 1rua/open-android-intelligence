@@ -67,10 +67,14 @@ class RemoteAgentQuestionRepositoryTest {
     private val answers = listOf(AgentQuestionAnswer("food", listOf("面条")))
     private val answer = AgentQuestionAction.Answer(answers)
 
-    private fun TestScope.repository(carrier: RemoteSessionCarrier, active: () -> String? = { threadId }): RemoteConversationRepository {
+    private fun TestScope.repository(
+        carrier: RemoteSessionCarrier,
+        active: () -> String? = { threadId },
+        workspace: String = "workspace",
+    ): RemoteConversationRepository {
         val scope = carrier.channel.scope
         val key = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(scope.origin), scope.accountId,
-            scope.hostDeviceId, BackendId(carrier.backend), "workspace")
+            scope.hostDeviceId, BackendId(carrier.backend), workspace)
         return RemoteConversationRepository(carrier, RemoteWorkspace(AgentEndpoint(key, "工作区"), "/workspace"), backgroundScope, active)
     }
 
@@ -139,6 +143,40 @@ class RemoteAgentQuestionRepositoryTest {
             assertFalse(repository.submitQuestionAction(threadId, other.id, AgentQuestionAction.Cancel))
         } finally {
             repository.close()
+        }
+    }
+
+    @Test fun `多个 DSH 会话共用一个全局控制订阅`() = runTest {
+        val channel = Channel()
+        val repository = repository(HarnessSessionCarrier(channel))
+        try {
+            for (number in 1..6) repository.timeline(RemoteLocalIds.encode("session-$number"), PageRequest())
+            runCurrent()
+            assertEquals(1, channel.calls.count { (method, params) ->
+                method == "harness.remote.stream.open" && params.text("endpoint") == "session/control"
+            })
+            assertEquals(6, channel.calls.count { (method, params) ->
+                method == "harness.remote.stream.open" && params.text("endpoint") == "session/follow"
+            })
+        } finally {
+            repository.close()
+        }
+    }
+
+    @Test fun `Cursor 同连接切换工作区时先退出旧订阅再开启新订阅`() = runTest {
+        val channel = Channel()
+        val old = repository(AcpSessionCarrier(channel, "cursor"))
+        val next = repository(AcpSessionCarrier(channel, "cursor"), workspace = "workspace-2")
+        try {
+            runCurrent()
+            assertEquals(listOf("attention.follow"), channel.calls.map { it.first }.filter { it.startsWith("attention.") })
+            old.close()
+            runCurrent()
+            assertEquals(listOf("attention.follow", "attention.unfollow", "attention.follow"),
+                channel.calls.map { it.first }.filter { it.startsWith("attention.") })
+        } finally {
+            old.close()
+            next.close()
         }
     }
 

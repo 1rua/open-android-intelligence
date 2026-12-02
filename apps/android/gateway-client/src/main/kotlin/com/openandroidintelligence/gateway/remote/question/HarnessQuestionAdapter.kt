@@ -275,7 +275,10 @@ class HarnessQuestionAdapter(
             if (!scope.isActive || questions[question.key] !== question || question.presentation !== offer) {
                 return RemoteQuestionResult.CLOSED
             }
-            question.result?.let { return it }
+            question.result?.let { result ->
+                // 迟答由 Host 按 callId 去重。用户可以在回复被宿主丢弃后手动再交一次。
+                if (event != null || result != RemoteQuestionResult.QUEUED) return result
+            }
             if (question.attempt != null) return RemoteQuestionResult.CONFIRMING
             if (event != null) {
                 if (!current(question, event) || !event.available) return RemoteQuestionResult.CLOSED
@@ -298,7 +301,9 @@ class HarnessQuestionAdapter(
         val result = try {
             questionWrite {
                 val endpoint = if (event == null) "userQuestions/answer" else EVENT_RESULT
-                ack(call(endpoint, args), nextTurn = event == null)
+                val result = ack(call(endpoint, args), nextTurn = event == null)
+                if (question.callId == null && result == RemoteQuestionResult.CONFIRMING) RemoteQuestionResult.RECEIVED
+                else result
             }
         } catch (cancelled: CancellationException) {
             withContext(NonCancellable) { finishWrite(question, event, attempt, RemoteQuestionResult.UNKNOWN) }
