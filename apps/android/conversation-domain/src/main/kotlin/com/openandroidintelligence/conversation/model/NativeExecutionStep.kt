@@ -15,6 +15,8 @@ data class NativeExecutionStep(
     val occurredAt: Long? = null,
     /** 同一会话/回合内单调递增的事件到达序或协议 seq；结果更新保留首次调用时的顺序。 */
     val orderSequence: Long? = null,
+    /** 当前工具调用快照关联的文件变动；空列表表示本快照未提供文件变动。 */
+    val fileChanges: List<FileChangeEntry> = emptyList(),
 ) {
     /**
      * 合并同一工具调用步骤的前后快照，统一委托给领域唯一权威实现 [ToolCallPairing.mergeSteps]。

@@ -483,6 +483,15 @@ sealed interface VerifiedConversationEvent {
         val presentationOrigin: StreamPresentationOrigin = StreamPresentationOrigin.SNAPSHOT,
     ) : VerifiedConversationEvent
 
+    /** 单轮次文件变动汇总更新（支持协议原生权威 Diff 或聚合结果）。 */
+    data class TurnFileChangesUpdated(
+        override val eventId: String,
+        override val occurredAt: Long,
+        val conversationId: ConversationId,
+        val generationId: String,
+        val summary: TurnFileChangeSummary,
+    ) : VerifiedConversationEvent
+
     data class TimelineTombstoned(
         override val eventId: String,
         override val occurredAt: Long,

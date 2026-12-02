@@ -5366,6 +5366,7 @@ class WorkbenchController(
                     state.copy(timeline = Loadable.Ready(renderTimeline(state.pendingBatch)))
                 }
             }
+            is VerifiedConversationEvent.TurnFileChangesUpdated -> Unit // 阶段 1 正式接入状态记录
             is com.openandroidintelligence.conversation.ports.VerifiedConversationEvent.MessageAccepted -> {
                 val eventConvId = event.conversationId?.value
                 val correlationId = event.correlationId
