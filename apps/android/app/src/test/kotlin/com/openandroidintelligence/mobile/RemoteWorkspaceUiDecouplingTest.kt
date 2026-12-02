@@ -132,7 +132,7 @@ class RemoteWorkspaceUiDecouplingTest {
         }
         host2.assertIsSelected()
         host1.assertIsNotSelected()
-        compose.onAllNodesWithTag("remote-agent-item:harness").assertCountEquals(1)
+        compose.onNodeWithTag("remote-agent-item:harness").assertDoesNotExist()
         compose.onNodeWithTag("remote-agent-item:codex").assertTextContains("Codex")
         assertNoWorkspacePicker()
     }
@@ -198,6 +198,39 @@ class RemoteWorkspaceUiDecouplingTest {
             runtime.discover(host).join()
             val agents = runtime.agentConnection.value.agentsForHost(host.deviceId)
             assertEquals(setOf("next-account"), agents.map { it.key.accountId }.toSet())
+        }
+    }
+
+    @Test
+    fun `换账号时旧Host的恢复失败不会把新账号标记为离线`() = runBlocking {
+        val restoringOldHost = CompletableDeferred<Unit>()
+        val releaseRecovery = CompletableDeferred<Unit>()
+        val oldAgent = AgentKey(RemoteServiceOrigin.fromCanonicalOrigin(origin), accountId, "host-1", BackendId("harness"))
+        withTimeout(10_000) {
+            runtime.restoreSessionIfAvailable().join()
+            runtime.selectAgent(oldAgent).join()
+            assertEquals(AgentConnectionPhase.CONNECTED, runtime.agentConnection.value.phase)
+            account.beforeConnect = { hostId ->
+                if (hostId == "host-1") {
+                    restoringOldHost.complete(Unit)
+                    releaseRecovery.await()
+                    throw RemoteRpcException("CONNECTION_FAILED")
+                }
+            }
+            val discovery = runtime.discover(account.availableHosts[1])
+            try {
+                restoringOldHost.await()
+                runtime.login(origin, "next-account", "测试密码").join()
+            } finally {
+                releaseRecovery.complete(Unit)
+            }
+            discovery.join()
+            val next = runtime.agentConnection.value
+            assertEquals("next-account", next.account?.accountId)
+            assertEquals(AgentConnectionPhase.DISCONNECTED, next.phase)
+            assertFalse(next.offlineConfirmed)
+            assertNull(next.errorCode)
+            assertNull(runtime.controller.value)
         }
     }
 
@@ -273,7 +306,7 @@ class RemoteWorkspaceUiDecouplingTest {
         assertSame(initialController, runtime.controller.value)
         assertEquals(true, initialController?.state?.value?.isOnline)
         compose.onAllNodesWithTag("remote-agent-item:codex").assertCountEquals(1)
-        compose.onAllNodesWithTag("remote-agent-item:harness").assertCountEquals(1)
+        harness.assertDoesNotExist()
         codex.assertTextContains("Codex")
         compose.onNodeWithText("工作站 · Codex").assertDoesNotExist()
         codex.performScrollTo().performClick()
@@ -534,8 +567,8 @@ class RemoteWorkspaceUiDecouplingTest {
 
     private inner class FakeUiChannel(gen: Int, hostId: String, account: RemoteActiveAccount) : RemoteRpcChannel {
         override val scope = RemoteRpcConnectionScope(account.origin, account.accountId, hostId, "client", "ui-conn-$gen", gen.toLong())
-        override val capabilities = setOf("harness.remote.v3", "codex.appserver.v1")
-        override val workspaceTypes = listOf(
+        override val capabilities = if (hostId == "host-1") setOf("harness.remote.v3") else setOf("codex.appserver.v1")
+        override val workspaceTypes = if (hostId == "host-1") emptyList() else listOf(
             Json.of(
                 mapOf(
                     "id" to "codex",

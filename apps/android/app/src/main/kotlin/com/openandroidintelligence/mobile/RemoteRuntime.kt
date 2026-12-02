@@ -896,36 +896,47 @@ class RemoteRuntime(
 
     private suspend fun beginAccountReset(
         authenticate: suspend () -> Boolean,
-    ) {
-        updateLayerStates(agentTransform = { it.copy(busy = true, errorCode = null) })
-        try {
-            retireAllAndClearController()
-            val canRefreshHosts = try {
-                authenticate()
-            } catch (failure: Exception) {
-                // 登录失败且原授权已撤销时，登录页不能继续展示先前缓存的账号。
-                if (!failure.isTrueCancellation() && accountRuntime.account.value == null) {
-                    updateLayerStates(agentTransform = { AgentConnectionState(busy = true) },
-                        workspaceTransform = { WorkspaceContextState() })
+    ) = coroutineScope {
+        // 账号重置与 Host 发现、会话恢复使用同一把锁，先取消旧请求再交接控制器。
+        val accountResetJob = coroutineContext.job
+        synchronized(selectionRequestLock) {
+            switchGeneration.incrementAndGet()
+            activeOperationJob?.cancel()
+            reconnectLoopJob?.cancel()
+            activeOperationJob = accountResetJob
+            userSelectionJob = accountResetJob
+        }
+        selection.withLock {
+            updateLayerStates(agentTransform = { it.copy(busy = true, errorCode = null) })
+            try {
+                retireAllAndClearController()
+                val canRefreshHosts = try {
+                    authenticate()
+                } catch (failure: Exception) {
+                    // 登录失败且原授权已撤销时，登录页不能继续展示先前缓存的账号。
+                    if (!failure.isTrueCancellation() && accountRuntime.account.value == null) {
+                        updateLayerStates(agentTransform = { AgentConnectionState(busy = true) },
+                            workspaceTransform = { WorkspaceContextState() })
+                    }
+                    throw failure
                 }
-                throw failure
+                val acc = accountRuntime.account.value
+                updateLayerStates(
+                    agentTransform = {
+                        AgentConnectionState(
+                            account = acc,
+                            busy = true,
+                            accountAvatarBase64 = acc?.let(::avatar),
+                        )
+                    },
+                    workspaceTransform = { WorkspaceContextState() },
+                )
+                if (canRefreshHosts) {
+                    refreshHostsInternal()
+                }
+            } finally {
+                updateLayerStates(agentTransform = { it.copy(busy = false) })
             }
-            val acc = accountRuntime.account.value
-            updateLayerStates(
-                agentTransform = {
-                    AgentConnectionState(
-                        account = acc,
-                        busy = true,
-                        accountAvatarBase64 = acc?.let(::avatar),
-                    )
-                },
-                workspaceTransform = { WorkspaceContextState() },
-            )
-            if (canRefreshHosts) {
-                refreshHostsInternal()
-            }
-        } finally {
-            updateLayerStates(agentTransform = { it.copy(busy = false) })
         }
     }
 
@@ -1273,47 +1284,36 @@ class RemoteRuntime(
                             fail(failure)
                         }
                     } finally {
-                        withContext(NonCancellable) {
-                            try {
+                        try {
+                            withContext(NonCancellable) {
                                 if (discovery !== borrowed) discovery?.close()
-                            } finally {
-                                try {
-                                    val currentAccount = accountRuntime.account.value
-                                    val stillSameTarget = previousWorkspace != null &&
-                                        activeAccount != null &&
-                                        currentAccount == activeAccount &&
-                                        workspaceContext.value.activeWorkspace == previousWorkspace.endpoint.key
-                                    if (borrowed == null && stillSameTarget && scope.isActive && ownsDiscovery()) {
-                                        val restoredOnline = runCatching {
-                                            connectAndUpgradeCurrentWorkspaceLocked(currentAccount!!, previousWorkspace!!, forceFreshChannel = true)
-                                        }.onFailure {
-                                            if (it.isTrueCancellation()) throw it
-                                        }.isSuccess
-                                        if (restoredOnline) {
-                                            refreshModels()
-                                        } else {
-                                            updateLayerStates(
-                                                agentTransform = {
-                                                    it.copy(
-                                                        phase = AgentConnectionPhase.OFFLINE,
-                                                        offlineConfirmed = true,
-                                                        reconnectingInPlace = false,
-                                                    )
-                                                },
+                            }
+                        } finally {
+                            // 关闭临时通道必须完成。后续恢复原会话可被换账号或新的 Host 选择取消。
+                            if (borrowed == null && previousWorkspace != null && activeAccount != null &&
+                                workspaceContext.value.activeWorkspace == previousWorkspace.endpoint.key &&
+                                currentCoroutineContext().isActive && canPublishDiscovery()
+                            ) {
+                                val restoredOnline = runCatching {
+                                    connectAndUpgradeCurrentWorkspaceLocked(activeAccount, previousWorkspace, forceFreshChannel = true)
+                                }.onFailure {
+                                    if (it.isTrueCancellation()) throw it
+                                }.isSuccess
+                                if (canPublishDiscovery()) {
+                                    if (restoredOnline) {
+                                        refreshModels()
+                                    } else {
+                                        updateLayerStates(agentTransform = {
+                                            it.copy(
+                                                phase = AgentConnectionPhase.OFFLINE,
+                                                offlineConfirmed = true,
+                                                reconnectingInPlace = false,
                                             )
-                                            startBackgroundReconnectLoop(previousWorkspace!!, ticket)
-                                        }
-                                        if (ownDiscoveryError != null && agentConnection.value.errorCode == null) {
-                                            updateLayerStates(agentTransform = { it.copy(errorCode = ownDiscoveryError) })
-                                        }
+                                        })
+                                        startBackgroundReconnectLoop(previousWorkspace, ticket)
                                     }
-                                } finally {
-                                    if (ownsDiscovery()) {
-                                        updateLayerStates(
-                                            agentTransform = {
-                                                it.copy(busy = false, switchingAgent = null, reconnectingInPlace = false)
-                                            },
-                                        )
+                                    if (ownDiscoveryError != null && agentConnection.value.errorCode == null) {
+                                        updateLayerStates(agentTransform = { it.copy(errorCode = ownDiscoveryError) })
                                     }
                                 }
                             }
