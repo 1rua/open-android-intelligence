@@ -8,6 +8,9 @@ import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.model.ToolCallPairing
+import com.openandroidintelligence.conversation.model.TurnFileChangeAggregator
+import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
+import com.openandroidintelligence.conversation.state.ApprovalCardState
 import com.openandroidintelligence.conversation.state.TimelineEntry
 
 /**
@@ -27,6 +30,8 @@ sealed interface TimelineDisplayItem {
         val entry: TimelineEntry,
         /** 仅用于列表复用；用户行升级服务端身份时，entry.key 仍保留真实消息 ID。 */
         override val key: String = entry.key,
+        /** 该轮结束后归属到本条最终助手展示项的文件变动汇总；未结束或无变动时为空。 */
+        val turnFileChanges: TurnFileChangeSummary? = null,
     ) : TimelineDisplayItem {
         override val contentType: String get() = "single"
     }
@@ -77,6 +82,8 @@ data class AssistantExecutionRun(
     val generationId: String? = null,
     /** 首个执行步骤的来源，后续新增步骤不改变入场资格。 */
     val processOrigin: StreamPresentationOrigin? = null,
+    /** 该轮结束后归属到本执行段的文件变动汇总；未结束、无变动或已挂到后续终答气泡时为空。 */
+    val turnFileChanges: TurnFileChangeSummary? = null,
 ) {
     val toolCallCount: Int = steps.count { it is ExecutionStep.ToolCall }
 }
@@ -218,6 +225,7 @@ class TimelineDisplayModel(
         entries: List<TimelineEntry>,
         generation: GenerationState? = null,
         generationId: String? = null,
+        turnFileChangesByGeneration: Map<String, TurnFileChangeSummary> = emptyMap(),
     ): List<TimelineDisplayItem> {
         if (entries.isEmpty()) {
             userItemKeys.clear()
@@ -505,7 +513,21 @@ class TimelineDisplayModel(
             items,
             activeTurnKeys = if (generation.isActiveExecution()) currentTurnKeys else emptySet(),
         )
-        return retainToolTimingKeys(retainUserItemKeys(retainProcessKeys(withCompletionFlags)))
+        val rawGenerationAliases = mutableMapOf<String, MutableSet<String>>()
+        ephemeralToAuthoritativeGeneration.forEach { (ephemeral, authoritative) ->
+            rawGenerationAliases.getOrPut(authoritative) { linkedSetOf() }.add(ephemeral)
+        }
+        val withTurnFileChanges = attachTurnFileChanges(
+            items = withCompletionFlags,
+            entries = entries,
+            latestNativeSteps = latestNativeSteps,
+            effectiveGenerationId = ::effectiveGenerationId,
+            rawGenerationAliases = rawGenerationAliases,
+            generation = generation,
+            currentTurnKeys = currentTurnKeys,
+            turnFileChangesByGeneration = turnFileChangesByGeneration,
+        )
+        return retainToolTimingKeys(retainUserItemKeys(retainProcessKeys(withTurnFileChanges)))
     }
 
     /** 旧消息没有任务标识时，仅在已经划定的执行段内合并同一个调用。 */
@@ -697,6 +719,230 @@ class TimelineDisplayModel(
             }
         }
     }
+
+    private sealed interface TurnFileBucket {
+        data class ByGeneration(val resolvedGenerationId: String) : TurnFileBucket
+        data class Unbound(val ordinal: Int) : TurnFileBucket
+    }
+
+    /**
+     * 轮次文件变动后处理：在不增删列表项、不改动任何已有 item key 的前提下，
+     * 按轮次聚合全部关联原生步骤与权威轮次 Diff，并仅在该轮已结束且存在有效变动时，
+     * 挂载到该轮最后一个可见助手展示项上。
+     */
+    private fun attachTurnFileChanges(
+        items: List<TimelineDisplayItem>,
+        entries: List<TimelineEntry>,
+        latestNativeSteps: Map<Pair<String, String>, NativeExecutionStep>,
+        effectiveGenerationId: (String?) -> String?,
+        rawGenerationAliases: Map<String, Set<String>>,
+        generation: GenerationState?,
+        currentTurnKeys: Set<String>,
+        turnFileChangesByGeneration: Map<String, TurnFileChangeSummary>,
+    ): List<TimelineDisplayItem> {
+        if (items.isEmpty()) return items
+        val hasStepFileChanges = latestNativeSteps.values.any { it.fileChanges.isNotEmpty() } ||
+            entries.any { entry ->
+                isExecutionEligible(entry) &&
+                    entry.generationId.isNullOrBlank() &&
+                    entry.allNativeSteps().any { it.fileChanges.isNotEmpty() }
+            }
+        if (turnFileChangesByGeneration.isEmpty() && !hasStepFileChanges) {
+            return items
+        }
+
+        // 若纯工具段仍持临时 generationId，且紧邻同轮已完成的权威最终回复气泡，将其并入同一轮次归集。
+        val provisionalToAuthoritative = mutableMapOf<String, String>()
+        items.forEachIndexed { index, item ->
+            if (item !is TimelineDisplayItem.Execution) return@forEachIndexed
+            val run = item.run
+            val runGen = run.generationId?.takeIf { it.isNotBlank() } ?: return@forEachIndexed
+            if (!ToolCallPairing.isProvisionalGenerationId(runGen) || run.hasFinalAnswer || !run.hasCompletedFinalAnswer) {
+                return@forEachIndexed
+            }
+            val next = items.getOrNull(index + 1) as? TimelineDisplayItem.Single ?: return@forEachIndexed
+            val nextGen = next.entry.generationId?.takeIf { it.isNotBlank() } ?: return@forEachIndexed
+            if (isExecutionEligible(next.entry) &&
+                nextGen != runGen &&
+                !ToolCallPairing.isProvisionalGenerationId(nextGen)
+            ) {
+                provisionalToAuthoritative[runGen] = nextGen
+            }
+        }
+
+        fun resolveTurnGeneration(rawOrEffective: String?): String? {
+            val effective = effectiveGenerationId(rawOrEffective) ?: return null
+            return provisionalToAuthoritative[effective] ?: effective
+        }
+
+        val aliasesByResolvedGen = mutableMapOf<String, MutableSet<String>>()
+        rawGenerationAliases.forEach { (resolved, aliases) ->
+            val target = provisionalToAuthoritative[resolved] ?: resolved
+            val bucket = aliasesByResolvedGen.getOrPut(target) { linkedSetOf() }
+            if (resolved != target) bucket.add(resolved)
+            bucket.addAll(aliases)
+        }
+        provisionalToAuthoritative.forEach { (provisional, authoritative) ->
+            aliasesByResolvedGen.getOrPut(authoritative) { linkedSetOf() }.add(provisional)
+        }
+
+        val entriesByTurn = linkedMapOf<TurnFileBucket, MutableList<TimelineEntry>>()
+        val unboundStepsByTurn = linkedMapOf<TurnFileBucket.Unbound, LinkedHashMap<String, NativeExecutionStep>>()
+        val waitingApprovalTurns = hashSetOf<TurnFileBucket>()
+        var entryUnboundOrdinal = 0
+        entries.forEach { entry ->
+            if (entry.isUser) {
+                entryUnboundOrdinal++
+                return@forEach
+            }
+            val resolvedGen = resolveTurnGeneration(entry.generationId)
+            val bucket: TurnFileBucket = if (resolvedGen != null) {
+                TurnFileBucket.ByGeneration(resolvedGen)
+            } else {
+                TurnFileBucket.Unbound(entryUnboundOrdinal)
+            }
+            if (entry.approval is ApprovalCardState.Waiting || entry.approval is ApprovalCardState.Submitting) {
+                waitingApprovalTurns += bucket
+            }
+            if (!isExecutionEligible(entry)) return@forEach
+            entriesByTurn.getOrPut(bucket) { mutableListOf() }.add(entry)
+            if (bucket is TurnFileBucket.Unbound) {
+                val mergedSteps = unboundStepsByTurn.getOrPut(bucket) { linkedMapOf() }
+                entry.allNativeSteps().forEach { step ->
+                    val stepKey = normalizeNativeStepId(step.stepId).ifBlank { step.eventId }
+                    mergedSteps[stepKey] = mergedSteps[stepKey]?.mergeDisplaySnapshot(step) ?: step
+                }
+            }
+        }
+
+        val genStepsByTurn = linkedMapOf<TurnFileBucket.ByGeneration, LinkedHashMap<String, NativeExecutionStep>>()
+        latestNativeSteps.forEach { (canonicalKey, step) ->
+            val resolvedGen = resolveTurnGeneration(canonicalKey.first) ?: return@forEach
+            val bucket = TurnFileBucket.ByGeneration(resolvedGen)
+            val mergedSteps = genStepsByTurn.getOrPut(bucket) { linkedMapOf() }
+            val stepKey = normalizeNativeStepId(step.stepId).ifBlank { step.eventId }
+            mergedSteps[stepKey] = mergedSteps[stepKey]?.mergeDisplaySnapshot(step) ?: step
+        }
+
+        val itemIndicesByTurn = linkedMapOf<TurnFileBucket, MutableList<Int>>()
+        val lastVisibleIndexByTurn = linkedMapOf<TurnFileBucket, Int>()
+        var itemUnboundOrdinal = 0
+        items.forEachIndexed { index, item ->
+            when (item) {
+                is TimelineDisplayItem.Single -> {
+                    if (item.entry.isUser) {
+                        itemUnboundOrdinal++
+                        return@forEachIndexed
+                    }
+                    if (!isExecutionEligible(item.entry)) return@forEachIndexed
+                    val resolvedGen = resolveTurnGeneration(item.entry.generationId)
+                    val bucket: TurnFileBucket = if (resolvedGen != null) {
+                        TurnFileBucket.ByGeneration(resolvedGen)
+                    } else {
+                        TurnFileBucket.Unbound(itemUnboundOrdinal)
+                    }
+                    itemIndicesByTurn.getOrPut(bucket) { mutableListOf() }.add(index)
+                    if (isVisibleAssistantSingle(item.entry)) {
+                        lastVisibleIndexByTurn[bucket] = index
+                    }
+                }
+
+                is TimelineDisplayItem.Execution -> {
+                    val resolvedGen = resolveTurnGeneration(item.run.generationId)
+                    val bucket: TurnFileBucket = if (resolvedGen != null) {
+                        TurnFileBucket.ByGeneration(resolvedGen)
+                    } else {
+                        TurnFileBucket.Unbound(itemUnboundOrdinal)
+                    }
+                    itemIndicesByTurn.getOrPut(bucket) { mutableListOf() }.add(index)
+                    lastVisibleIndexByTurn[bucket] = index
+                }
+            }
+        }
+
+        if (lastVisibleIndexByTurn.isEmpty()) return items
+
+        val summaryByTargetIndex = mutableMapOf<Int, TurnFileChangeSummary>()
+        lastVisibleIndexByTurn.forEach { (bucket, targetIndex) ->
+            val turnEntries = entriesByTurn[bucket].orEmpty()
+            val turnItemIndices = itemIndicesByTurn[bucket].orEmpty()
+            val turnSteps = when (bucket) {
+                is TurnFileBucket.ByGeneration -> genStepsByTurn[bucket]?.values?.toList().orEmpty()
+                is TurnFileBucket.Unbound -> unboundStepsByTurn[bucket]?.values?.toList().orEmpty()
+            }
+
+            val explicitState = turnEntries.lastOrNull { it.executionGenerationState != null }?.executionGenerationState
+            val isCurrentTurn = turnEntries.any { it.key in currentTurnKeys }
+            val effectiveState = explicitState ?: generation.takeIf { isCurrentTurn }
+            val isTerminal = effectiveState?.isTerminal() == true
+            val hasUnfinishedGeneration = effectiveState.isActiveExecution() ||
+                effectiveState == GenerationState.OUTCOME_UNKNOWN ||
+                effectiveState == GenerationState.UNSUPPORTED
+            val hasPendingPlaceholder = turnEntries.any { it.localPlaceholder || it.pendingAcceptance }
+            val hasStreamingEntry = !isTerminal && turnEntries.any { it.isStreaming }
+            val hasStreamingOrInterruptedItem = turnItemIndices.any { idx ->
+                when (val displayItem = items[idx]) {
+                    is TimelineDisplayItem.Execution -> displayItem.run.isStreaming ||
+                        (!isTerminal && displayItem.run.interrupted)
+                    is TimelineDisplayItem.Single -> !isTerminal && displayItem.entry.isStreaming
+                }
+            }
+            val hasRunningStep = !isTerminal && (
+                turnSteps.any { it.status == NativeExecutionStatus.RUNNING } ||
+                    turnItemIndices.any { idx ->
+                        val execution = items[idx] as? TimelineDisplayItem.Execution ?: return@any false
+                        execution.run.steps.any { step -> step is ExecutionStep.ToolCall && step.block.isRunning }
+                    }
+                )
+            val hasWaitingApproval = !isTerminal && bucket in waitingApprovalTurns
+
+            if (hasUnfinishedGeneration ||
+                hasPendingPlaceholder ||
+                hasStreamingEntry ||
+                hasStreamingOrInterruptedItem ||
+                hasRunningStep ||
+                hasWaitingApproval
+            ) {
+                return@forEach
+            }
+
+            val authoritativeSummary = when (bucket) {
+                is TurnFileBucket.ByGeneration -> turnFileChangesByGeneration[bucket.resolvedGenerationId]
+                    ?: aliasesByResolvedGen[bucket.resolvedGenerationId]
+                        ?.firstNotNullOfOrNull { turnFileChangesByGeneration[it] }
+                is TurnFileBucket.Unbound -> null
+            }
+            val excludedStepIds = if (isTerminal) {
+                turnSteps.asSequence()
+                    .filter { it.status == NativeExecutionStatus.RUNNING }
+                    .mapTo(hashSetOf()) { it.stepId }
+            } else {
+                emptySet()
+            }
+            val summary = TurnFileChangeAggregator.aggregateTurn(
+                steps = turnSteps,
+                authoritativeSummary = authoritativeSummary,
+                excludedStepIds = excludedStepIds,
+            )?.takeIf { it.files.isNotEmpty() } ?: return@forEach
+
+            summaryByTargetIndex[targetIndex] = summary
+        }
+
+        if (summaryByTargetIndex.isEmpty()) return items
+        return items.mapIndexed { index, item ->
+            val summary = summaryByTargetIndex[index] ?: return@mapIndexed item
+            when (item) {
+                is TimelineDisplayItem.Execution -> item.copy(run = item.run.copy(turnFileChanges = summary))
+                is TimelineDisplayItem.Single -> item.copy(turnFileChanges = summary)
+            }
+        }
+    }
+
+    private fun isVisibleAssistantSingle(entry: TimelineEntry): Boolean =
+        entry.text.isNotBlank() ||
+            entry.attachments.isNotEmpty() ||
+            entry.hasExecutionSteps ||
+            entry.hasReasoningSteps
 
     private fun retainUserItemKeys(items: List<TimelineDisplayItem>): List<TimelineDisplayItem> {
         val singleUsersByClient = items.filterIsInstance<TimelineDisplayItem.Single>()
@@ -1304,10 +1550,13 @@ fun rememberTimelineDisplayItems(
     threadId: String? = null,
     generation: GenerationState? = null,
     generationId: String? = null,
+    turnFileChangesByGeneration: Map<String, TurnFileChangeSummary> = emptyMap(),
 ): List<TimelineDisplayItem> {
     // 解析缓存与用户展示身份属于当前会话，换会话时重建。
     val model = remember(threadId) { TimelineDisplayModel() }
-    return remember(model, entries, generation, generationId) { model.build(entries, generation, generationId) }
+    return remember(model, entries, generation, generationId, turnFileChangesByGeneration) {
+        model.build(entries, generation, generationId, turnFileChangesByGeneration)
+    }
 }
 
 /** 只有明确终态才强制结束流式判定；OUTCOME_UNKNOWN/UNSUPPORTED 仍可能继续输出。 */
