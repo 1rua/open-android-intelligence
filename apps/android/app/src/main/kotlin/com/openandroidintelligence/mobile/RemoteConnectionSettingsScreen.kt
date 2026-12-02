@@ -14,6 +14,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import com.openandroidintelligence.conversation.components.SettingsListItem
 import com.openandroidintelligence.conversation.components.SettingsNavigationItem
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
@@ -32,21 +34,22 @@ import com.openandroidintelligence.mobile.settings.SettingsPageColumn
 import com.openandroidintelligence.mobile.settings.SettingsPageScaffold
 import com.openandroidintelligence.ui.resources.R as UiR
 
-/** 登录页已登录态专用：只负责发现 Host 与选择/连接 Agent，彻底移除工作区展示与选择交互。 */
+/** 登录后选择 Host 与 Agent。 */
 @Composable
 internal fun RemoteLoginAgentSelector(runtime: RemoteRuntime) {
     val agentConn by runtime.agentConnection.collectAsState()
-    var autoDiscoveredHost by remember(agentConn.account?.accountId) { mutableStateOf<String?>(null) }
+    var autoDiscoveredHost by remember(agentConn.account?.origin, agentConn.account?.accountId) {
+        mutableStateOf<String?>(null)
+    }
 
-    LaunchedEffect(agentConn.hosts, agentConn.agents.size, agentConn.busy, agentConn.errorCode) {
-        val onlineHosts = agentConn.hosts.filter { it.online }
-        if (onlineHosts.size == 1 &&
-            agentConn.agents.isEmpty() &&
+    LaunchedEffect(agentConn.account, agentConn.hosts, agentConn.selectedHostId, agentConn.busy, agentConn.errorCode) {
+        val sole = agentConn.hosts.singleOrNull { it.online } ?: return@LaunchedEffect
+        if (agentConn.account != null &&
+            agentConn.selectedHostId == null &&
             !agentConn.busy &&
             agentConn.errorCode == null &&
-            autoDiscoveredHost != onlineHosts.single().deviceId
+            autoDiscoveredHost != sole.deviceId
         ) {
-            val sole = onlineHosts.single()
             autoDiscoveredHost = sole.deviceId
             runtime.discover(sole)
         }
@@ -55,58 +58,29 @@ internal fun RemoteLoginAgentSelector(runtime: RemoteRuntime) {
     RemoteHostAndAgentSections(
         runtime = runtime,
         agentConn = agentConn,
-        fallbackAgentHint = { stringResource(UiR.string.remote_agent_select_hint) },
+        agentSelectionHint = stringResource(UiR.string.remote_agent_select_hint),
     )
-}
-
-/** 设置页「连接与账号」：Host 主机 + 可用 Agent（已连接可即时切换）+ 当前 Agent 下工作区（同 Agent 复用通道切换）。 */
-@Composable
-internal fun RemoteHostAndAgentSettings(runtime: RemoteRuntime) {
-    val agentConn by runtime.agentConnection.collectAsState()
-    val workspaceCtx by runtime.workspaceContext.collectAsState()
-
-    RemoteHostAndAgentSections(
-        runtime = runtime,
-        agentConn = agentConn,
-        fallbackAgentHint = { it.backendName },
-    )
-
-    if (workspaceCtx.workspaces.isNotEmpty()) {
-        SectionLabel(stringResource(UiR.string.remote_current_agent_workspaces))
-        SettingsSectionCard {
-            workspaceCtx.workspaces.forEach { ws ->
-                val selected = workspaceCtx.activeWorkspace == ws.endpoint.key
-                val title = ws.endpoint.displayName.substringAfterLast(" · ").ifBlank { ws.endpoint.displayName }
-                SettingsListItem(
-                    headline = title,
-                    supporting = ws.path.takeIf { it.isNotBlank() }
-                        ?: if (selected) stringResource(UiR.string.remote_workspace_active) else null,
-                    selected = selected,
-                    icon = if (selected) Icons.Default.Check else Icons.Default.Hub,
-                    enabled = agentConn.switchingAgent == null,
-                    onClick = { runtime.selectWorkspace(ws) },
-                )
-            }
-        }
-    }
 }
 
 @Composable
 private fun RemoteHostAndAgentSections(
     runtime: RemoteRuntime,
     agentConn: AgentConnectionState,
-    fallbackAgentHint: @Composable (DiscoveredAgent) -> String,
+    agentSelectionHint: String? = null,
 ) {
+    val selectedHostId = agentConn.selectedHostId
+    val agents = agentConn.agents.filter { it.key.hostId == selectedHostId }
     SectionLabel(stringResource(UiR.string.remote_hosts))
     SettingsSectionCard {
         agentConn.hosts.forEach { host ->
-            val selected = agentConn.activeAgent?.hostId == host.deviceId
+            val isSelected = selectedHostId == host.deviceId
             SettingsListItem(
                 headline = host.name,
-                modifier = Modifier.testTag("remote-host-item:${host.deviceId}"),
+                modifier = Modifier.testTag("remote-host-item:${host.deviceId}")
+                    .semantics { selected = isSelected },
                 supporting = stringResource(if (host.online) UiR.string.common_status_online else UiR.string.common_status_offline),
-                selected = selected,
-                icon = if (selected) Icons.Default.Check else Icons.Default.Hub,
+                selected = isSelected,
+                icon = if (isSelected) Icons.Default.Check else Icons.Default.Hub,
                 enabled = !agentConn.busy && host.online,
                 onClick = { runtime.discover(host) },
             )
@@ -121,23 +95,23 @@ private fun RemoteHostAndAgentSections(
 
     SectionLabel(stringResource(UiR.string.remote_available_agents))
     SettingsSectionCard {
-        if (agentConn.agents.isEmpty()) {
+        if (agents.isEmpty()) {
             SettingsListItem(
                 headline = stringResource(UiR.string.remote_agent_none_discovered),
-                supporting = stringResource(UiR.string.remote_agent_select_host_hint),
+                supporting = if (selectedHostId == null) stringResource(UiR.string.remote_agent_select_host_hint) else null,
             )
         } else {
-            agentConn.agents.forEach { agent ->
+            agents.forEach { agent ->
                 val selected = agentConn.activeAgent == agent.key
                 val switching = agentConn.switchingAgent == agent.key
                 val statusHint = when {
                     switching -> stringResource(UiR.string.remote_agent_switching)
                     selected -> stringResource(UiR.string.remote_agent_active)
                     !agent.hostOnline -> stringResource(UiR.string.common_status_offline)
-                    else -> fallbackAgentHint(agent)
+                    else -> agentSelectionHint
                 }
                 SettingsListItem(
-                    headline = agent.displayName,
+                    headline = agent.backendName,
                     modifier = Modifier.testTag("remote-agent-item:${agent.key.backendId.value}"),
                     supporting = statusHint,
                     selected = selected,
@@ -147,8 +121,10 @@ private fun RemoteHostAndAgentSections(
                 )
             }
         }
-        agentConn.backendFailures.forEach { (backend, code) ->
-            SettingsListItem(backend, supporting = remoteConnectionFailureText(code), tone = SettingsTone.DANGER)
+        if (selectedHostId != null && selectedHostId == agentConn.browsedHostId) {
+            agentConn.backendFailures.forEach { (backend, code) ->
+                SettingsListItem(backend, supporting = remoteConnectionFailureText(code), tone = SettingsTone.DANGER)
+            }
         }
     }
 }
@@ -187,7 +163,7 @@ internal fun RemoteConnectionSettingsScreen(
                 }
                 SettingsNavigationItem(stringResource(UiR.string.conn_item_diagnostics), onClick = onOpenDiagnostics)
             }
-            RemoteHostAndAgentSettings(runtime)
+            RemoteHostAndAgentSections(runtime, agentConn)
             SectionLabel(stringResource(UiR.string.conn_section_account_management))
             SettingsSectionCard {
                 SettingsListItem(stringResource(UiR.string.conn_item_current_account), icon = Icons.Default.Person,

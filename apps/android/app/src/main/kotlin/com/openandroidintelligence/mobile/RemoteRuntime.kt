@@ -1235,7 +1235,7 @@ class RemoteRuntime(
                                 activeAccount?.let { saveDiscoveredAgents(it, mergedAgents) }
                                 current.copy(
                                     agents = mergedAgents,
-                                    backendFailures = failures,
+                                    backendFailures = if (switchGeneration.get() == ticket) failures else current.backendFailures,
                                 )
                             },
                             workspaceTransform = { current ->
@@ -1324,6 +1324,11 @@ class RemoteRuntime(
         }.also {
             activeOperationJob = it
             userSelectionJob = it
+            // 同步发布浏览目标，页面无需等待发现结果或原会话恢复。
+            updateLayerStates(agentTransform = { current ->
+                if (current.browsedHostId == host.deviceId) current
+                else current.copy(browsedHostId = host.deviceId, backendFailures = emptyMap())
+            })
         }
     }.also { it.start() }
 
@@ -2764,6 +2769,8 @@ class RemoteRuntime(
                     activeAgent = null,
                     activeHostName = null,
                     activeAgentName = null,
+                    browsedHostId = null,
+                    backendFailures = emptyMap(),
                     phase = AgentConnectionPhase.AUTH_REVOKED,
                     busy = false,
                     reconnectingInPlace = false,

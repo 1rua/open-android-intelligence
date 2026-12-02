@@ -104,13 +104,48 @@ class RemoteWorkspaceUiDecouplingTest {
     @Test
     fun `登录页已登录态只展示主机与可用Agent绝不暴露工作区选择`() {
         runBlocking {
-            withTimeout(10_000) {
-                runtime.restoreSessionIfAvailable().join()
-                val host1 = account.availableHosts.first()
-                runtime.discover(host1).join()
-            }
+            withTimeout(10_000) { runtime.restoreSessionIfAvailable().join() }
         }
 
+        showSignedInLogin()
+
+        val host1 = compose.onNodeWithTag("remote-host-item:host-1")
+        val host2 = compose.onNodeWithTag("remote-host-item:host-2")
+        compose.onNodeWithText(context.getString(UiR.string.remote_available_agents)).assertExists()
+        host1.performScrollTo().performClick()
+        compose.waitUntil(5_000) { !runtime.agentConnection.value.busy && runtime.agentConnection.value.agents.isNotEmpty() }
+        compose.onNodeWithTag("remote-agent-item:harness").assertTextContains("DSH")
+        compose.onNodeWithText("主力电脑 · DSH").assertDoesNotExist()
+        host1.assertIsSelected()
+        host2.assertIsNotSelected()
+
+        host2.performScrollTo().performClick()
+        compose.waitUntil(5_000) {
+            !runtime.agentConnection.value.busy && runtime.agentConnection.value.agents.any { it.key.hostId == "host-2" }
+        }
+        host2.assertIsSelected()
+        host1.assertIsNotSelected()
+        compose.onAllNodesWithTag("remote-agent-item:harness").assertCountEquals(1)
+        compose.onNodeWithTag("remote-agent-item:codex").assertTextContains("Codex")
+        assertNoWorkspacePicker()
+    }
+
+    @Test
+    fun `登录页保留唯一在线Host的自动发现与选中`() {
+        account.availableHosts = account.availableHosts.take(1)
+        runBlocking {
+            withTimeout(10_000) { runtime.restoreSessionIfAvailable().join() }
+        }
+
+        showSignedInLogin()
+
+        compose.waitUntil(5_000) { !runtime.agentConnection.value.busy && runtime.agentConnection.value.agents.isNotEmpty() }
+        compose.onNodeWithTag("remote-host-item:host-1").assertIsSelected()
+        compose.onNodeWithTag("remote-agent-item:harness").assertTextContains("DSH")
+        assertEquals(listOf("host-1"), account.channels.map { it.scope.hostDeviceId })
+    }
+
+    private fun showSignedInLogin() {
         compose.setContent {
             OpenAndroidIntelligenceTheme(darkTheme = false, dynamicColor = false) {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
@@ -129,37 +164,21 @@ class RemoteWorkspaceUiDecouplingTest {
                 }
             }
         }
-        compose.waitForIdle()
-
-        // 展示 Host 主机与可用 Agent
-        compose.onNodeWithText("Host 主机").assertExists()
-        compose.onNodeWithText("主力电脑").assertExists()
-        compose.onNodeWithText(context.getString(UiR.string.remote_available_agents)).assertExists()
-        compose.onNodeWithText("主力电脑 · DSH").assertExists()
-        compose.onNodeWithText("主力电脑 · Codex").assertExists()
-
-        // 绝不暴露任何工作区标题或路径
-        compose.onNodeWithText("Agent 与工作区").assertDoesNotExist()
-        compose.onNodeWithText("工作区一", substring = true).assertDoesNotExist()
-        compose.onNodeWithText("工作区二", substring = true).assertDoesNotExist()
-        compose.onNodeWithText("/repo/one", substring = true).assertDoesNotExist()
-        compose.onNodeWithText("/repo/two", substring = true).assertDoesNotExist()
     }
 
     @Test
-    fun `设置页连接与账号在已连接状态下切换其他Agent与同Agent工作区均即时生效`() {
+    fun `设置页发现新Host时立即替换列表并在选择Agent前保留原会话`() {
+        val allowHost2Discovery = CompletableDeferred<Unit>()
+        account.beforeConnect = { hostId -> if (hostId == "host-2") allowHost2Discovery.await() }
+        val initialAgent = AgentKey(RemoteServiceOrigin.fromCanonicalOrigin(origin), accountId, "host-1", BackendId("harness"))
         runBlocking {
             withTimeout(10_000) {
                 runtime.restoreSessionIfAvailable().join()
-                runtime.discover(account.availableHosts[0]).join()
-                runtime.discover(account.availableHosts[1]).join()
-
-                val initialAgent = AgentKey(RemoteServiceOrigin.fromCanonicalOrigin(origin), accountId, "host-1", BackendId("harness"))
                 runtime.selectAgent(initialAgent).join()
                 assertEquals(AgentConnectionPhase.CONNECTED, runtime.agentConnection.value.phase)
-                assertEquals(initialAgent, runtime.agentConnection.value.activeAgent)
             }
         }
+        val initialController = runtime.controller.value
 
         compose.setContent {
             OpenAndroidIntelligenceTheme(darkTheme = false, dynamicColor = false) {
@@ -171,24 +190,49 @@ class RemoteWorkspaceUiDecouplingTest {
                 )
             }
         }
-        compose.waitForIdle()
-
-        // 1) 已连接状态下，点击同 Agent 的另一个工作区：复用通道且切换生效
-        val channelCountBeforeWs = account.channels.size
-        compose.onNodeWithText("工作区二", substring = true).performScrollTo().performClick()
-        compose.waitUntil(5_000) {
-            runtime.workspaceContext.value.activeWorkspace?.workspaceId == "two"
+        val host1 = compose.onNodeWithTag("remote-host-item:host-1")
+        val host2 = compose.onNodeWithTag("remote-host-item:host-2")
+        val harness = compose.onNodeWithTag("remote-agent-item:harness")
+        val codex = compose.onNodeWithTag("remote-agent-item:codex")
+        host1.assertIsSelected()
+        harness.assertExists()
+        assertNoWorkspacePicker()
+        try {
+            host2.performScrollTo().performClick()
+            harness.assertDoesNotExist()
+            host2.assertIsSelected()
+            host1.assertIsNotSelected()
+            assertEquals(initialAgent, runtime.agentConnection.value.activeAgent)
+            assertSame(initialController, runtime.controller.value)
+        } finally {
+            allowHost2Discovery.complete(Unit)
         }
-        assertEquals("同 Agent 切工作区不应新建连接", channelCountBeforeWs, account.channels.size)
 
-        // 2) 已连接状态下，点击另一台 Host 的 Codex Agent：即时生效不被已连接拦截
-        compose.onNodeWithText("工作站 · Codex").performScrollTo().performClick()
+        compose.waitUntil(5_000) {
+            !runtime.agentConnection.value.busy && runtime.agentConnection.value.agents.any { it.key.hostId == "host-2" }
+        }
+        host2.assertIsSelected()
+        assertEquals(initialAgent, runtime.agentConnection.value.activeAgent)
+        assertSame(initialController, runtime.controller.value)
+        compose.onAllNodesWithTag("remote-agent-item:codex").assertCountEquals(1)
+        compose.onAllNodesWithTag("remote-agent-item:harness").assertCountEquals(1)
+        codex.assertTextContains("Codex")
+        compose.onNodeWithText("工作站 · Codex").assertDoesNotExist()
+        codex.performScrollTo().performClick()
         compose.waitUntil(5_000) {
             runtime.agentConnection.value.activeAgent?.hostId == "host-2" &&
                 runtime.agentConnection.value.activeAgent?.backendId?.value == "codex" &&
                 runtime.agentConnection.value.phase == AgentConnectionPhase.CONNECTED
         }
         assertNull(runtime.agentConnection.value.errorCode)
+    }
+
+    private fun assertNoWorkspacePicker() {
+        compose.onNodeWithText("当前 Agent 工作区").assertDoesNotExist()
+        compose.onNodeWithText("工作区一", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("工作区二", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("/repo/one", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("/repo/two", substring = true).assertDoesNotExist()
     }
 
     @Test
@@ -385,8 +429,9 @@ class RemoteWorkspaceUiDecouplingTest {
         override val hostState = MutableStateFlow(RemoteHostConnectionState.ONLINE)
         val channels = CopyOnWriteArrayList<FakeUiChannel>()
         private val peers = mutableMapOf<String, AuthenticatedRemotePeer>()
+        var beforeConnect: suspend (String) -> Unit = {}
         var restorable: RemoteActiveAccount? = RemoteActiveAccount(origin, accountId, 1)
-        val availableHosts = listOf(
+        var availableHosts = listOf(
             RemoteHostDevice("host-1", "主力电脑", "linux", "membership", true),
             RemoteHostDevice("host-2", "工作站", "linux", "membership", true),
         )
@@ -395,8 +440,9 @@ class RemoteWorkspaceUiDecouplingTest {
         override suspend fun login(origin: String, email: String, password: String): RemoteLoginResult = error("unused")
         override suspend fun restore(): RemoteActiveAccount? = restorable?.also { account.value = it }
         override suspend fun listHosts(): List<RemoteHostDevice> = availableHosts
-        override suspend fun connect(hostDeviceId: String): RemoteRpcChannel =
-            FakeUiChannel(channels.size + 1, hostDeviceId).also { ch ->
+        override suspend fun connect(hostDeviceId: String): RemoteRpcChannel {
+            beforeConnect(hostDeviceId)
+            return FakeUiChannel(channels.size + 1, hostDeviceId).also { ch ->
                 channels += ch
                 peers[ch.scope.connectionId] = AuthenticatedRemotePeer(
                     ch.scope,
@@ -405,6 +451,7 @@ class RemoteWorkspaceUiDecouplingTest {
                     RemoteRole.CLIENT,
                 )
             }
+        }
 
         override fun authenticatedPeer(connectionId: String): AuthenticatedRemotePeer =
             peers[connectionId] ?: throw RemoteRpcException("CONNECTION_BINDING_MISMATCH")
