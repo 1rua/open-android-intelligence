@@ -38,14 +38,18 @@ import com.openandroidintelligence.ui.resources.R as UiR
 @Composable
 internal fun RemoteLoginAgentSelector(runtime: RemoteRuntime) {
     val agentConn by runtime.agentConnection.collectAsState()
+    val soleOnlineHost = agentConn.hosts.singleOrNull { it.online }
+    val selectedHostId = agentConn.selectedHostId
+        ?: soleOnlineHost?.deviceId?.takeIf { agentConn.agentsForHost(it).isNotEmpty() }
     var autoDiscoveredHost by remember(agentConn.account?.origin, agentConn.account?.accountId) {
         mutableStateOf<String?>(null)
     }
 
-    LaunchedEffect(agentConn.account, agentConn.hosts, agentConn.selectedHostId, agentConn.busy, agentConn.errorCode) {
-        val sole = agentConn.hosts.singleOrNull { it.online } ?: return@LaunchedEffect
+    LaunchedEffect(agentConn.account, soleOnlineHost, selectedHostId, agentConn.agents.isEmpty(), agentConn.busy, agentConn.errorCode) {
+        val sole = soleOnlineHost ?: return@LaunchedEffect
         if (agentConn.account != null &&
-            agentConn.selectedHostId == null &&
+            selectedHostId == null &&
+            agentConn.agents.isEmpty() &&
             !agentConn.busy &&
             agentConn.errorCode == null &&
             autoDiscoveredHost != sole.deviceId
@@ -58,6 +62,7 @@ internal fun RemoteLoginAgentSelector(runtime: RemoteRuntime) {
     RemoteHostAndAgentSections(
         runtime = runtime,
         agentConn = agentConn,
+        selectedHostId = selectedHostId,
         agentSelectionHint = stringResource(UiR.string.remote_agent_select_hint),
     )
 }
@@ -66,10 +71,10 @@ internal fun RemoteLoginAgentSelector(runtime: RemoteRuntime) {
 private fun RemoteHostAndAgentSections(
     runtime: RemoteRuntime,
     agentConn: AgentConnectionState,
+    selectedHostId: String? = agentConn.selectedHostId,
     agentSelectionHint: String? = null,
 ) {
-    val selectedHostId = agentConn.selectedHostId
-    val agents = agentConn.agents.filter { it.key.hostId == selectedHostId }
+    val agents = agentConn.agentsForHost(selectedHostId)
     SectionLabel(stringResource(UiR.string.remote_hosts))
     SettingsSectionCard {
         agentConn.hosts.forEach { host ->

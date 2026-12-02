@@ -58,4 +58,6 @@
     <string name="conv_failure_details">Error details</string>
     <string name="conv_failure_copy">Copy error</string>
     <string name="conv_failure_close">Close</string>
+
+    <string name="conv_workspace_switch_cd">Switch to workspace %1$s</string>
 </resources>

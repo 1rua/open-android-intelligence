@@ -16,6 +16,8 @@ import com.openandroidintelligence.conversation.remote.RemoteServiceOrigin
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
 import com.openandroidintelligence.gateway.remote.auth.RemoteLoginResult
+import com.openandroidintelligence.gateway.remote.auth.RemoteRoleRegistration
+import com.openandroidintelligence.gateway.remote.auth.RemoteRoleRegistrationState
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.identity.RemoteRole
 import com.openandroidintelligence.gateway.remote.network.AuthenticatedRemotePeer
@@ -62,6 +64,10 @@ class RemoteWorkspaceUiDecouplingTest {
     @Before
     fun setup() {
         account = FakeUiAccountConnection()
+        runtime = newRuntime()
+    }
+
+    private fun newRuntime(): RemoteRuntime {
         val audit = AndroidAuditStore(InMemoryAuditSink())
         val grants = PairingGrantStateHolder(InMemoryPairingGrantStore(), audit)
         val trust = DeveloperTrustMode()
@@ -80,7 +86,7 @@ class RemoteWorkspaceUiDecouplingTest {
                 authorizeInvocation = host::authorizeKernelInvocation,
             )
         )
-        runtime = RemoteRuntime(
+        return RemoteRuntime(
             context = context,
             scope = scope,
             pluginHost = host,
@@ -88,6 +94,7 @@ class RemoteWorkspaceUiDecouplingTest {
             confirmLocally = { _, _, _ -> false },
             accountFactory = { account },
             localDocumentKeyProvider = key,
+            coldStartOnInit = false,
         )
     }
 
@@ -104,7 +111,7 @@ class RemoteWorkspaceUiDecouplingTest {
     @Test
     fun `登录页已登录态只展示主机与可用Agent绝不暴露工作区选择`() {
         runBlocking {
-            withTimeout(10_000) { runtime.restoreSessionIfAvailable().join() }
+            withTimeout(10_000) { runtime.login(origin, accountId, "测试密码").join() }
         }
 
         showSignedInLogin()
@@ -143,6 +150,55 @@ class RemoteWorkspaceUiDecouplingTest {
         compose.onNodeWithTag("remote-host-item:host-1").assertIsSelected()
         compose.onNodeWithTag("remote-agent-item:harness").assertTextContains("DSH")
         assertEquals(listOf("host-1"), account.channels.map { it.scope.hostDeviceId })
+    }
+
+    @Test
+    fun `登录页唯一在线Host已有缓存时直接展示Agent而不重新发现`() {
+        account.availableHosts = account.availableHosts.take(1)
+        runBlocking {
+            withTimeout(10_000) {
+                runtime.restoreSessionIfAvailable().join()
+                runtime.discover(account.availableHosts.single()).join()
+                runtime.closeRuntimeWithoutClearingCacheForTest()
+                runtime = newRuntime()
+                runtime.restoreSessionIfAvailable().join()
+            }
+        }
+
+        showSignedInLogin()
+
+        compose.onNodeWithTag("remote-host-item:host-1").assertIsSelected()
+        compose.onNodeWithTag("remote-agent-item:harness").assertTextContains("DSH")
+        assertEquals("重建页面应直接复用已保存的 Agent 记录", 1, account.channels.size)
+        assertNull(runtime.agentConnection.value.browsedHostId)
+    }
+
+    @Test
+    fun `换账号后忽略旧账号对同名Host的迟到发现结果`() = runBlocking {
+        val discoveryStarted = CompletableDeferred<Unit>()
+        val releaseDiscovery = CompletableDeferred<Unit>()
+        account.beforeConnect = {
+            discoveryStarted.complete(Unit)
+            releaseDiscovery.await()
+        }
+        withTimeout(10_000) {
+            runtime.restoreSessionIfAvailable().join()
+            val host = account.availableHosts.first()
+            val oldDiscovery = runtime.discover(host)
+            try {
+                discoveryStarted.await()
+                runtime.login(origin, "next-account", "测试密码").join()
+                assertEquals("next-account", runtime.agentConnection.value.account?.accountId)
+            } finally {
+                releaseDiscovery.complete(Unit)
+            }
+            oldDiscovery.join()
+            assertTrue(runtime.agentConnection.value.agents.isEmpty())
+            assertNull(runtime.agentConnection.value.selectedHostId)
+            runtime.discover(host).join()
+            val agents = runtime.agentConnection.value.agentsForHost(host.deviceId)
+            assertEquals(setOf("next-account"), agents.map { it.key.accountId }.toSet())
+        }
     }
 
     private fun showSignedInLogin() {
@@ -213,7 +269,9 @@ class RemoteWorkspaceUiDecouplingTest {
         }
         host2.assertIsSelected()
         assertEquals(initialAgent, runtime.agentConnection.value.activeAgent)
+        assertEquals(AgentConnectionPhase.CONNECTED, runtime.agentConnection.value.phase)
         assertSame(initialController, runtime.controller.value)
+        assertEquals(true, initialController?.state?.value?.isOnline)
         compose.onAllNodesWithTag("remote-agent-item:codex").assertCountEquals(1)
         compose.onAllNodesWithTag("remote-agent-item:harness").assertCountEquals(1)
         codex.assertTextContains("Codex")
@@ -437,12 +495,20 @@ class RemoteWorkspaceUiDecouplingTest {
         )
 
         override fun peekRestorableAccount(): RemoteActiveAccount? = account.value ?: restorable
-        override suspend fun login(origin: String, email: String, password: String): RemoteLoginResult = error("unused")
+        override suspend fun login(origin: String, email: String, password: String): RemoteLoginResult {
+            account.value = RemoteActiveAccount(origin, email, (account.value?.epoch ?: 0) + 1)
+            return RemoteLoginResult(
+                email,
+                RemoteRoleRegistration(RemoteRole.CLIENT, RemoteRoleRegistrationState.REGISTERED),
+                RemoteRoleRegistration(RemoteRole.HOST, RemoteRoleRegistrationState.REGISTERED),
+            )
+        }
         override suspend fun restore(): RemoteActiveAccount? = restorable?.also { account.value = it }
         override suspend fun listHosts(): List<RemoteHostDevice> = availableHosts
         override suspend fun connect(hostDeviceId: String): RemoteRpcChannel {
+            val active = requireNotNull(account.value)
             beforeConnect(hostDeviceId)
-            return FakeUiChannel(channels.size + 1, hostDeviceId).also { ch ->
+            return FakeUiChannel(channels.size + 1, hostDeviceId, active).also { ch ->
                 channels += ch
                 peers[ch.scope.connectionId] = AuthenticatedRemotePeer(
                     ch.scope,
@@ -466,8 +532,8 @@ class RemoteWorkspaceUiDecouplingTest {
         }
     }
 
-    private inner class FakeUiChannel(gen: Int, hostId: String) : RemoteRpcChannel {
-        override val scope = RemoteRpcConnectionScope(origin, accountId, hostId, "client", "ui-conn-$gen", gen.toLong())
+    private inner class FakeUiChannel(gen: Int, hostId: String, account: RemoteActiveAccount) : RemoteRpcChannel {
+        override val scope = RemoteRpcConnectionScope(account.origin, account.accountId, hostId, "client", "ui-conn-$gen", gen.toLong())
         override val capabilities = setOf("harness.remote.v3", "codex.appserver.v1")
         override val workspaceTypes = listOf(
             Json.of(

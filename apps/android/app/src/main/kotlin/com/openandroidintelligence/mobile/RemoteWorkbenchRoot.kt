@@ -362,6 +362,9 @@ internal fun RemoteWorkbenchRoot(app: OpenAndroidIntelligenceApplication, shared
                                                 onCreateWorkspaceThread = { wsKey ->
                                                     workspacesByMenuKey[wsKey]?.let { runtime.createSessionInWorkspace(it) }
                                                 },
+                                                onSelectWorkspace = { wsKey ->
+                                                    workspacesByMenuKey[wsKey]?.let { runtime.selectWorkspace(it) }
+                                                },
                                             )
                                         }
                                         var dismissedError by remember(agentConn.errorCode) { mutableStateOf(false) }

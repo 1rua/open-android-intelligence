@@ -76,6 +76,14 @@ data class AgentConnectionState(
     internal val selectedHostId: String?
         get() = browsedHostId?.takeIf { id -> hosts.any { it.deviceId == id } }
             ?: activeAgent?.hostId?.takeIf { id -> hosts.any { it.deviceId == id } }
+
+    internal fun agentsForHost(hostId: String?): List<DiscoveredAgent> {
+        val activeAccount = account ?: return emptyList()
+        return agents.filter {
+            it.key.hostId == hostId && it.key.accountId == activeAccount.accountId &&
+                it.key.origin.value == activeAccount.origin
+        }
+    }
 }
 
 /** 当前 Agent 工作区目录水合阶段。 */
