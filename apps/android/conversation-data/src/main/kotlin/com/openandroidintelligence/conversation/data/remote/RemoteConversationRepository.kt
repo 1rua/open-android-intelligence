@@ -507,6 +507,7 @@ class RemoteConversationRepository(
                             } else emptyList()
                             val (decoded, ended) = synchronized(target) {
                                 val previousTurn = target.generationId
+                                val wasTerminal = previousTurn?.let(target::terminal) != null
                                 val decoded = target.accept(frame.value)
                                 if (approvalEvents.any { it is VerifiedConversationEvent.ApprovalRequested || it is VerifiedConversationEvent.ApprovalTextFallback }) {
                                     target.markApprovalRequested()
@@ -518,19 +519,18 @@ class RemoteConversationRepository(
                                         }
                                         turnId to (adoptedAlias ?: target.submittedGenerationId)
                                     }
-                                decoded to ended
-                            }
-                            if (carrier.supportsAgentQuestions) {
-                                synchronized(target) {
-                                    val turnId = target.generationId
-                                    if (turnId != null) {
-                                        if (ended != null) {
-                                            questions.endTurn(id, turnId, target.generationState == GenerationState.CANCELLED, ended.second)
-                                        } else if (target.generationState == GenerationState.RUNNING) {
-                                            questions.bindTurn(id, turnId)
+                                if (carrier.supportsAgentQuestions) {
+                                    if (ended != null) {
+                                        val (turnId, alias) = ended
+                                        // 同一终态的回放不能认领后来到达且尚未绑定轮次的新题。
+                                        if (!wasTerminal || turnId != previousTurn) {
+                                            questions.endTurn(id, turnId, target.generationState == GenerationState.CANCELLED, alias)
                                         }
+                                    } else if (target.generationState == GenerationState.RUNNING) {
+                                        target.generationId?.let { questions.bindTurn(id, it) }
                                     }
                                 }
+                                decoded to ended
                             }
                             if (ended != null) {
                                 val notice = streamFailures[id]

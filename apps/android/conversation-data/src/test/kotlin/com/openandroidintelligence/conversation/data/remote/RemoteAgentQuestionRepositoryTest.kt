@@ -180,6 +180,28 @@ class RemoteAgentQuestionRepositoryTest {
         }
     }
 
+    @Test fun `Cursor 重放已确认的取消帧不会关闭尚未绑定的新题`() = runTest {
+        val channel = Channel()
+        val repository = repository(AcpSessionCarrier(channel, "cursor"))
+        try {
+            repository.timeline(threadId, PageRequest())
+            repeat(2) { index ->
+                if (index == 1) {
+                    channel.frame(obj("method" to "cursor/ask_question", "params" to obj(
+                        "sessionId" to sessionId, "requestHandle" to "新的待答题", "questions" to listOf(question),
+                    )), "agent.acp", null)
+                    runCurrent()
+                    assertEquals(AgentQuestionState.PENDING, repository.cards().value.single().state)
+                }
+                channel.cursorUpdate("prompt_completed", "turnId" to "already-cancelled", "stopReason" to "cancelled")
+                runCurrent()
+            }
+            assertEquals(AgentQuestionState.PENDING, repository.cards().value.single().state)
+        } finally {
+            repository.close()
+        }
+    }
+
     private suspend fun Channel.cursorUpdate(type: String, vararg fields: Pair<String, Any?>) {
         frame(obj("method" to "session/update", "params" to obj(
             "sessionId" to sessionId, "update" to obj("sessionUpdate" to type, *fields),
