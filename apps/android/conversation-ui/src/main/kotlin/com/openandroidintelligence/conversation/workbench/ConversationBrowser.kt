@@ -22,10 +22,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import com.openandroidintelligence.ui.resources.R as UiR
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -281,7 +278,7 @@ fun ConversationBrowser(
                     null
                 },
                 singleLine = true,
-                shape = RoundedCornerShape(AppRadius.Medium),
+                shape = RoundedCornerShape(AppRadius.Bubble),
                 modifier = Modifier.fillMaxWidth(),
             )
         }
@@ -528,7 +525,7 @@ fun ConversationBrowser(
 
 /**
  * 抽屉/气泡共用的会话行：48–56dp、标题一行省略、右侧相对时间（等宽小字）、
- * 选中态用 `surfaceContainerHighest` + 左侧 3dp 主色指示条，不复用 `secondaryContainer`。
+ * 选中态用 20dp 圆角卡片背景高亮区分，不再绘制左侧竖线。
  * 首次进入按 [MotionSpecs.staggerEnter] 错峰淡入 + 上浮（M19）。
  */
 @Composable
@@ -567,7 +564,6 @@ private fun ConversationBrowserRow(
         label = "drawer-row-rise",
     )
     val risePx = with(LocalDensity.current) { rise.dp.toPx() }
-    val indicatorColor = MaterialTheme.colorScheme.primary
     // 相对时间放在副标题里而不是行尾：抽屉只有 320dp 宽，行尾再占一块等宽时间
     // 会把标题压到 120dp 左右（"Call the open_..." 就是这么被截断的）。
     val details = listOfNotNull(
@@ -639,27 +635,29 @@ private fun ConversationBrowserRow(
         },
         colors = ListItemDefaults.colors(
             containerColor = if (selected) {
-                MaterialTheme.colorScheme.surfaceContainerHighest
+                MaterialTheme.colorScheme.secondaryContainer
             } else {
                 Color.Transparent
             },
-            supportingColor = MaterialTheme.colorScheme.onSurfaceVariant,
-            leadingIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            headlineColor = if (selected) {
+                MaterialTheme.colorScheme.onSecondaryContainer
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            },
+            supportingColor = if (selected) {
+                MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.78f)
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            leadingIconColor = if (selected) {
+                MaterialTheme.colorScheme.onSecondaryContainer
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
         ),
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(AppRadius.Medium))
-            .drawWithContent {
-                drawContent()
-                if (selected) {
-                    val barWidth = 3.dp.toPx()
-                    drawRoundRect(
-                        color = indicatorColor,
-                        size = androidx.compose.ui.geometry.Size(barWidth, size.height),
-                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(barWidth),
-                    )
-                }
-            }
+            .clip(RoundedCornerShape(AppRadius.Bubble))
             .bouncyClickable(
                 // 列表项不声明 Role.Button：它已经带有 onClick 语义与 onClickLabel，
                 // 再叠加 button 角色会让 TalkBack 把「会话行」读成按钮，也会和抽屉里
@@ -670,11 +668,6 @@ private fun ConversationBrowserRow(
             .graphicsLayer {
                 this.alpha = alpha
                 translationY = risePx
-            }
-            .drawBehind {
-                if (selected) {
-                    drawRect(color = indicatorColor, size = Size(DrawerSelectionWidth.toPx(), size.height))
-                }
             },
     )
 }
@@ -736,9 +729,6 @@ private const val WEEK_MILLIS = 7 * DAY_MILLIS
 
 /** 会话行进入时的上浮位移（M19：淡入 + 小位移，不做逐 token 炫技）。 */
 private const val DrawerRowEnterRise = 12f
-
-/** 选中行左侧指示条宽度。 */
-private val DrawerSelectionWidth = 3.dp
 
 /** 列表底部留白：避免最后一项贴住页脚/导航栏。 */
 private val DrawerListBottomSpace = 24.dp

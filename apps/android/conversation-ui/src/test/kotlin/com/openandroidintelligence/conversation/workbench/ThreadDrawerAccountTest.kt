@@ -4,6 +4,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
+import com.openandroidintelligence.conversation.model.RemoteTransportRoute
 import com.openandroidintelligence.conversation.model.StreamHealth
 import com.openandroidintelligence.conversation.state.Loadable
 import org.junit.Assert.*
@@ -55,5 +56,45 @@ class ThreadDrawerAccountTest {
         }
         assertEquals("DSH 在线", accountConnectionLabel("DSH", true, StreamHealth.LIVE))
         assertEquals("DSH 离线", accountConnectionLabel("DSH", false, StreamHealth.LIVE))
+        assertEquals("DSH LAN", accountConnectionLabel("DSH", true, StreamHealth.LIVE, RemoteTransportRoute.LAN))
+        assertEquals("DSH P2P", accountConnectionLabel("DSH", true, StreamHealth.LIVE, RemoteTransportRoute.P2P))
+        assertEquals("DSH TURN", accountConnectionLabel("DSH", true, StreamHealth.LIVE, RemoteTransportRoute.TURN))
+        assertEquals("DSH Relay", accountConnectionLabel("DSH", true, StreamHealth.LIVE, RemoteTransportRoute.RELAY))
+        assertEquals("DSH 离线", accountConnectionLabel("DSH", false, StreamHealth.LIVE, RemoteTransportRoute.LAN))
+        assertEquals("DSH 重连中…", accountConnectionLabel("DSH", true, StreamHealth.RECONNECTING, RemoteTransportRoute.P2P))
+    }
+
+    @Test fun drawerDeduplicatesHostPrefixAndShowsRealTransportRoute() {
+        val route = mutableStateOf<RemoteTransportRoute?>(RemoteTransportRoute.LAN)
+        compose.setContent {
+            MaterialTheme {
+                ThreadDrawer(
+                    gatewayLabel = "https://dsh.example",
+                    threads = Loadable.Empty,
+                    activeThreadId = null,
+                    onOpenThread = {},
+                    onCreateThread = {},
+                    onRefresh = {},
+                    onOpenSettings = {},
+                    onCloseDrawer = {},
+                    accountName = "alice",
+                    agentName = "djbd-cachyos · DSH · core",
+                    streamHealth = StreamHealth.LIVE,
+                    online = true,
+                    hostMenu = DrawerHostMenuState(
+                        activeHostName = "djbd-cachyos",
+                        hosts = listOf(DrawerHostOption("h1", "djbd-cachyos", online = true, selected = true)),
+                        onSelectHost = {},
+                    ),
+                    transportRoute = route.value,
+                )
+            }
+        }
+        compose.onNodeWithText("djbd-cachyos").assertIsDisplayed()
+        compose.onNodeWithContentDescription("DSH · core LAN").assertIsDisplayed()
+        compose.runOnIdle { route.value = RemoteTransportRoute.RELAY }
+        compose.onNodeWithContentDescription("DSH · core Relay").assertIsDisplayed()
+        compose.runOnIdle { route.value = null }
+        compose.onNodeWithContentDescription("DSH · core 在线").assertIsDisplayed()
     }
 }

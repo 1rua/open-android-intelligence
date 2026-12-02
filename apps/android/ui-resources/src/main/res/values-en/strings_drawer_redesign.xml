@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- ================================================================= -->
+    <!-- Drawer Host / Backend Agent Switcher (English)                    -->
+    <!-- ================================================================= -->
+    <string name="drawer_host_switcher_title">Switch host</string>
+    <string name="drawer_host_switcher_cd">Switch host: %1$s</string>
+    <string name="drawer_host_refresh_cd">Refresh hosts</string>
+    <string name="drawer_host_switching">Switching host…</string>
+    <string name="drawer_host_switching_to">Switching to %1$s…</string>
+    <string name="drawer_host_empty">No available hosts</string>
+
+    <string name="drawer_agent_switcher_title">Switch backend agent</string>
+    <string name="drawer_agent_switcher_cd">Backend agent: %1$s</string>
+    <string name="drawer_agent_switching">Switching agent…</string>
+    <string name="drawer_agent_switching_to">Switching to %1$s…</string>
+    <string name="drawer_agent_empty">No backend available</string>
+    <string name="drawer_agent_offline">Offline</string>
+    <string name="drawer_agent_select_placeholder">Select backend agent</string>
+
+    <string name="drawer_expand_cd">Expand list</string>
+    <string name="drawer_collapse_cd">Collapse list</string>
+</resources>

@@ -1,51 +1,65 @@
 package com.openandroidintelligence.conversation.workbench
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ExitToApp
-import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.openandroidintelligence.conversation.components.SettingsListItem
-import com.openandroidintelligence.conversation.components.SettingsTone
-import com.openandroidintelligence.conversation.components.SignalStitch
+import com.openandroidintelligence.conversation.components.ExpandableRegion
+import com.openandroidintelligence.conversation.components.connectionLabel
+import com.openandroidintelligence.conversation.components.rememberExpandChevronRotation
+import com.openandroidintelligence.conversation.components.transportRouteLabel
+import com.openandroidintelligence.conversation.model.RemoteTransportRoute
+import com.openandroidintelligence.conversation.model.StreamHealth
 import com.openandroidintelligence.conversation.ports.ConversationOrganization
 import com.openandroidintelligence.conversation.ports.ConversationSummary
 import com.openandroidintelligence.conversation.state.Loadable
-import com.openandroidintelligence.conversation.model.StreamHealth
 import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.AppTextStyles
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.LocalAppStateColors
+import com.openandroidintelligence.ui.design.LocalMotionPolicy
+import com.openandroidintelligence.ui.design.isReduced
+import com.openandroidintelligence.ui.resources.R as UiR
 
 /**
- * 侧边抽屉面板：严格遵循主 App 信息架构（设计规格 §5.2）：
- * 1. 顶部 tonal 头部：信号缝线 + 品牌字标（不再是紫色渐变 + 白字）；
- * 2. Gateway 身份与账号信息（首字母头像、主机名、在线状态的文字 + 圆点）；
- * 3. 当前 Gateway 的对话线程（支持搜索、选中高亮与相对时间）；
- * 4. 附件库；
- * 5. 设置（置于底部页脚常驻区吸底显示）。
- * 底部安全区由抽屉自己承担 `navigationBarsPadding()`，页脚不会落进手势导航条。
- * 坚决不包含假设备卡片（ADB、电量、Wi-Fi）及越界导航项（通知中心、帮助反馈等）。
+ * 侧边抽屉面板：
+ * 1. 精简品牌顶栏（仅保留主标题与窄屏关闭按钮）；
+ * 2. 账号与 Host 快捷切换区（头像、账号名、可展开的 Host 快捷切换按钮、真实连接方式状态行）；
+ * 3. 工作区与对话线程列表（全工作区可拖拽排序、20dp 圆角统一）；
+ * 4. 常驻吸底页脚：左侧后端 Agent 选择触发器（在分割线上方平滑展开列表），右侧设置入口。
+ *
+ * `onOpenAttachments` 与 `onLogout` 暂保留签名默认值以保持调用方零破坏，UI 不再在抽屉内渲染这两个入口。
  */
+@Suppress("UNUSED_PARAMETER")
 @Composable
 fun ThreadDrawer(
     gatewayLabel: String,
@@ -59,7 +73,7 @@ fun ThreadDrawer(
     modifier: Modifier = Modifier,
     showClose: Boolean = true,
     onOpenAttachments: (() -> Unit)? = null,
-    onLogout: () -> Unit,
+    onLogout: () -> Unit = {},
     organization: ConversationOrganization = ConversationOrganization(),
     managementSupported: Boolean = false,
     deleteSupported: Boolean = managementSupported,
@@ -78,7 +92,29 @@ fun ThreadDrawer(
     onChangeAvatar: (() -> Unit)? = null,
     streamHealth: StreamHealth = StreamHealth.IDLE,
     workspaceMenu: WorkspaceMenuState? = null,
+    hostMenu: DrawerHostMenuState? = null,
+    agentMenu: DrawerAgentMenuState? = null,
+    transportRoute: RemoteTransportRoute? = null,
 ) {
+    val reduceMotion = LocalMotionPolicy.current.isReduced
+    var hostExpanded by remember { mutableStateOf(false) }
+    var agentExpanded by remember { mutableStateOf(false) }
+
+    val isSwitchingHost = hostMenu?.switchingHostId != null
+    val canExpandHosts = hostMenu != null &&
+        !isSwitchingHost &&
+        (hostMenu.hosts.isNotEmpty() || hostMenu.onRefreshHosts != null)
+    LaunchedEffect(canExpandHosts) {
+        if (!canExpandHosts) hostExpanded = false
+    }
+
+    val isSwitchingAgent = agentMenu?.switchingAgentId != null
+    val agentEffectiveEnabled = online && (agentMenu?.enabled == true)
+    val availableAgents = agentMenu?.agents.orEmpty()
+    val canExpandAgents = !isSwitchingAgent && agentEffectiveEnabled && availableAgents.size >= 2
+    LaunchedEffect(canExpandAgents) {
+        if (!canExpandAgents) agentExpanded = false
+    }
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -97,6 +133,25 @@ fun ThreadDrawer(
                 avatar = avatar,
                 onChangeAvatar = onChangeAvatar,
                 streamHealth = streamHealth,
+                transportRoute = transportRoute,
+                hostMenu = hostMenu,
+                hostExpanded = hostExpanded && canExpandHosts,
+                canExpandHosts = canExpandHosts,
+                reduceMotion = reduceMotion,
+                onToggleHostMenu = {
+                    if (canExpandHosts) {
+                        val next = !hostExpanded
+                        hostExpanded = next
+                        if (next) agentExpanded = false
+                    }
+                },
+                onSelectHost = { hostId ->
+                    hostExpanded = false
+                    val alreadySelected = hostMenu?.hosts?.any { it.id == hostId && it.selected } == true
+                    if (!alreadySelected) {
+                        hostMenu?.onSelectHost?.invoke(hostId)
+                    }
+                },
                 showClose = showClose,
                 onCloseDrawer = onCloseDrawer,
             )
@@ -146,6 +201,7 @@ fun ThreadDrawer(
                     archiveSupported = archiveSupported,
                     unarchiveSupported = unarchiveSupported,
                     renameSupported = renameSupported,
+                    organizationStoredLocally = organizationStoredLocally,
                     managing = managing,
                     online = online,
                     busyThreadIds = busyThreadIds,
@@ -174,28 +230,62 @@ fun ThreadDrawer(
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                 )
             }
-            DrawerNavItem(
-                icon = Icons.Default.AttachFile,
-                label = "附件库",
-                onClick = {
-                    onOpenAttachments?.invoke() ?: onOpenSettings()
-                    onCloseDrawer()
-                },
-                modifier = Modifier.padding(horizontal = 12.dp),
-            )
+
+            // 后端 Agent 列表卡片：在底栏分割线上方平滑展开，复用全 App 统一折叠曲线。
+            ExpandableRegion(
+                expanded = agentExpanded && canExpandAgents,
+                reduced = reduceMotion,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                DrawerAgentMenuCard(
+                    agents = availableAgents,
+                    switchingAgentId = agentMenu?.switchingAgentId,
+                    onSelectAgent = { agentId ->
+                        agentExpanded = false
+                        val alreadySelected = availableAgents.any { it.id == agentId && it.selected }
+                        if (!alreadySelected) {
+                            agentMenu?.onSelectAgent?.invoke(agentId)
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceSmall),
+                )
+            }
+
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-            // ===== 页脚：设置与退出登录，常驻吸底 =====
+            // ===== 页脚：左侧后端 Agent 选择器 + 右侧设置按钮，常驻吸底 =====
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                    .padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceSmall),
+                horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                DrawerAgentSwitcherTrigger(
+                    agentMenu = agentMenu,
+                    online = online,
+                    expanded = agentExpanded && canExpandAgents,
+                    canExpand = canExpandAgents,
+                    reduceMotion = reduceMotion,
+                    onToggleExpand = {
+                        if (canExpandAgents) {
+                            val next = !agentExpanded
+                            agentExpanded = next
+                            if (next) hostExpanded = false
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+
                 TextButton(
                     onClick = onOpenSettings,
+                    shape = RoundedCornerShape(AppRadius.Bubble),
                     contentPadding = PaddingValues(horizontal = Dimensions.SpaceSmall, vertical = Dimensions.SpaceTiny),
+                    modifier = Modifier
+                        .wrapContentWidth(unbounded = false)
+                        .testTag("drawer-settings-button"),
                 ) {
                     Icon(
                         imageVector = Icons.Default.Settings,
@@ -205,29 +295,12 @@ fun ThreadDrawer(
                     )
                     Spacer(Modifier.width(Dimensions.SpaceTiny))
                     Text(
-                        text = "设置",
+                        text = stringResource(UiR.string.conv_drawer_nav_settings),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontWeight = FontWeight.Medium,
-                    )
-                }
-
-                TextButton(
-                    onClick = onLogout,
-                    contentPadding = PaddingValues(horizontal = Dimensions.SpaceSmall, vertical = Dimensions.SpaceTiny),
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ExitToApp,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.size(Dimensions.SmallIcon),
-                    )
-                    Spacer(Modifier.width(Dimensions.SpaceTiny))
-                    Text(
-                        text = "退出登录",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.error,
-                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 }
             }
@@ -236,8 +309,7 @@ fun ThreadDrawer(
 }
 
 /**
- * 抽屉头部：`surfaceContainerLow` 上的 tonal 区块 + 顶部安全区，
- * 品牌只用「信号缝线 + 字标」这一处签名，不再有渐变与白字压浅紫。
+ * 抽屉头部：`surfaceContainerLow` 上的精简头部，保留品牌主标题、窄屏关闭按钮与账号/Host 切换区。
  */
 @Composable
 private fun DrawerHeader(
@@ -250,6 +322,13 @@ private fun DrawerHeader(
     avatar: ImageBitmap?,
     onChangeAvatar: (() -> Unit)?,
     streamHealth: StreamHealth,
+    transportRoute: RemoteTransportRoute?,
+    hostMenu: DrawerHostMenuState?,
+    hostExpanded: Boolean,
+    canExpandHosts: Boolean,
+    reduceMotion: Boolean,
+    onToggleHostMenu: () -> Unit,
+    onSelectHost: (String) -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -262,28 +341,25 @@ private fun DrawerHeader(
                 bottom = Dimensions.SpaceMedium,
             ),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            SignalStitch(modifier = Modifier.height(DrawerStitchHeight).width(DrawerStitchWidth))
-            Spacer(Modifier.width(Dimensions.SpaceCompact))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Open Android Intelligence",
-                    style = AppTextStyles.BrandWordmark,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = "Agent Gateway",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("drawer-header-title-row"),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(UiR.string.common_app_name),
+                style = AppTextStyles.BrandWordmark,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
             if (showClose) {
                 IconButton(onClick = onCloseDrawer) {
                     Icon(
                         imageVector = Icons.Default.Close,
-                        contentDescription = "关闭抽屉",
+                        contentDescription = stringResource(UiR.string.conv_drawer_cd_close),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
@@ -299,7 +375,29 @@ private fun DrawerHeader(
             avatar = avatar,
             onChangeAvatar = onChangeAvatar,
             streamHealth = streamHealth,
+            transportRoute = transportRoute,
+            hostMenu = hostMenu,
+            hostExpanded = hostExpanded,
+            canExpandHosts = canExpandHosts,
+            reduceMotion = reduceMotion,
+            onToggleHostMenu = onToggleHostMenu,
         )
+
+        if (hostMenu != null) {
+            ExpandableRegion(
+                expanded = hostExpanded && canExpandHosts,
+                reduced = reduceMotion,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(end = Dimensions.SpaceCompact),
+            ) {
+                Spacer(Modifier.height(Dimensions.SpaceSmall))
+                DrawerHostMenuCard(
+                    hostMenu = hostMenu,
+                    onSelectHost = onSelectHost,
+                )
+            }
+        }
     }
 }
 
@@ -312,10 +410,42 @@ private fun DrawerAccountRow(
     avatar: ImageBitmap?,
     onChangeAvatar: (() -> Unit)?,
     streamHealth: StreamHealth,
+    transportRoute: RemoteTransportRoute?,
+    hostMenu: DrawerHostMenuState?,
+    hostExpanded: Boolean,
+    canExpandHosts: Boolean,
+    reduceMotion: Boolean,
+    onToggleHostMenu: () -> Unit,
 ) {
     val stateColors = LocalAppStateColors.current
     // 在线状态不是只靠颜色：文字始终在场，颜色只做第二通道。
     val statusColor = if (online && streamHealth == StreamHealth.LIVE) stateColors.success else stateColors.warning
+    val avatarCd = stringResource(
+        if (onChangeAvatar != null) UiR.string.conv_drawer_cd_change_avatar
+        else UiR.string.conv_drawer_cd_account_avatar,
+    )
+    val activeHostLabel = hostMenu?.activeHostName?.trim()?.takeIf(String::isNotEmpty)
+        ?: gatewayLabel.removePrefix("https://")
+    val isSwitchingHost = hostMenu?.switchingHostId != null
+    val switchingHostTarget = hostMenu?.switchingHostId?.let { targetId ->
+        hostMenu.hosts.firstOrNull { it.id == targetId }?.name
+    }
+    val hostButtonText = when {
+        isSwitchingHost && !switchingHostTarget.isNullOrBlank() ->
+            stringResource(UiR.string.drawer_host_switching_to, switchingHostTarget)
+        isSwitchingHost ->
+            stringResource(UiR.string.drawer_host_switching)
+        else -> activeHostLabel
+    }
+    val conciseAgentContext = conciseDrawerAgentContext(agentName, hostMenu?.activeHostName)
+    val connectionSummaryCd = accountConnectionLabel(conciseAgentContext, online, streamHealth, transportRoute)
+    val connectionStatusText = accountConnectionLabel(null, online, streamHealth, transportRoute)
+    val hostChevronRotation = rememberExpandChevronRotation(
+        expanded = hostExpanded,
+        reduced = reduceMotion,
+        label = "drawer-host-chevron",
+    )
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -327,7 +457,7 @@ private fun DrawerAccountRow(
                 .clip(CircleShape)
                 .background(MaterialTheme.colorScheme.primaryContainer)
                 .then(if (onChangeAvatar != null) Modifier.clickable(role = Role.Button, onClick = onChangeAvatar) else Modifier)
-                .semantics { contentDescription = if (onChangeAvatar != null) "更换账号头像" else "账号头像" },
+                .semantics { contentDescription = avatarCd },
             contentAlignment = Alignment.Center,
         ) {
             if (avatar != null) Image(
@@ -350,20 +480,93 @@ private fun DrawerAccountRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = gatewayLabel.removePrefix("https://"),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(top = Dimensions.SpaceTiny),
-            )
+            if (hostMenu != null) {
+                val hostSwitcherCd = stringResource(UiR.string.drawer_host_switcher_cd, hostButtonText)
+                Surface(
+                    shape = RoundedCornerShape(AppRadius.Bubble),
+                    color = when {
+                        hostExpanded -> MaterialTheme.colorScheme.secondaryContainer
+                        canExpandHosts || isSwitchingHost -> MaterialTheme.colorScheme.surfaceContainerHigh
+                        else -> Color.Transparent
+                    },
+                    modifier = Modifier
+                        .padding(top = Dimensions.SpaceTiny, end = Dimensions.SpaceCompact)
+                        .clip(RoundedCornerShape(AppRadius.Bubble))
+                        .clickable(
+                            enabled = canExpandHosts && !isSwitchingHost,
+                            role = Role.Button,
+                            onClick = onToggleHostMenu,
+                        )
+                        .semantics { contentDescription = hostSwitcherCd }
+                        .testTag("drawer-host-switcher"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(
+                            horizontal = if (canExpandHosts || isSwitchingHost) Dimensions.SpaceSmall else 0.dp,
+                            vertical = 3.dp,
+                        ),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
+                    ) {
+                        if (isSwitchingHost) {
+                            CircularProgressIndicator(
+                                modifier = Modifier
+                                    .size(DrawerInlineProgressSize)
+                                    .testTag("drawer-host-switching-indicator"),
+                                strokeWidth = Dimensions.StrokeStitch,
+                            )
+                        }
+                        Text(
+                            text = hostButtonText,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Medium,
+                            color = if (hostExpanded) {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (canExpandHosts && !isSwitchingHost) {
+                            Icon(
+                                imageVector = Icons.Default.ExpandMore,
+                                contentDescription = stringResource(
+                                    if (hostExpanded) UiR.string.drawer_collapse_cd
+                                    else UiR.string.drawer_expand_cd,
+                                ),
+                                tint = if (hostExpanded) {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier
+                                    .testTag("drawer-host-chevron")
+                                    .size(DrawerInlineChevronSize)
+                                    .graphicsLayer { rotationZ = hostChevronRotation },
+                            )
+                        }
+                    }
+                }
+            } else {
+                Text(
+                    text = activeHostLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = Dimensions.SpaceTiny),
+                )
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
-                modifier = Modifier.padding(top = Dimensions.SpaceTiny).semantics(mergeDescendants = true) {
-                    contentDescription = accountConnectionLabel(agentName, online, streamHealth)
-                },
+                modifier = Modifier
+                    .padding(top = Dimensions.SpaceTiny)
+                    .semantics(mergeDescendants = true) {
+                        contentDescription = connectionSummaryCd
+                    },
             ) {
                 Box(
                     modifier = Modifier
@@ -371,7 +574,7 @@ private fun DrawerAccountRow(
                         .clip(CircleShape)
                         .background(statusColor),
                 )
-                agentName?.trim()?.takeIf(String::isNotEmpty)?.let { name ->
+                conciseAgentContext?.let { name ->
                     Text(
                         text = name,
                         style = MaterialTheme.typography.labelSmall,
@@ -382,7 +585,7 @@ private fun DrawerAccountRow(
                     )
                 }
                 Text(
-                    text = accountConnectionLabel(null, online, streamHealth),
+                    text = connectionStatusText,
                     style = MaterialTheme.typography.labelSmall,
                     color = statusColor,
                     maxLines = 1,
@@ -393,51 +596,438 @@ private fun DrawerAccountRow(
     }
 }
 
+@Composable
+private fun DrawerHostMenuCard(
+    hostMenu: DrawerHostMenuState,
+    onSelectHost: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val stateColors = LocalAppStateColors.current
+    val isSwitchingHost = hostMenu.switchingHostId != null
+    Surface(
+        shape = RoundedCornerShape(AppRadius.Bubble),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("drawer-host-menu"),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(Dimensions.SpaceSmall),
+            verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = Dimensions.SpaceSmall, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(UiR.string.drawer_host_switcher_title),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                hostMenu.onRefreshHosts?.let { refresh ->
+                    IconButton(
+                        onClick = refresh,
+                        enabled = !hostMenu.refreshing && !isSwitchingHost,
+                        modifier = Modifier
+                            .size(DrawerCardActionSize)
+                            .testTag("drawer-host-refresh"),
+                    ) {
+                        if (hostMenu.refreshing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(DrawerInlineProgressSize),
+                                strokeWidth = Dimensions.StrokeStitch,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = stringResource(UiR.string.drawer_host_refresh_cd),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(Dimensions.SmallIcon),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (hostMenu.hosts.isEmpty()) {
+                Text(
+                    text = stringResource(UiR.string.drawer_host_empty),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = Dimensions.SpaceSmall, vertical = Dimensions.SpaceSmall),
+                )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = DrawerSwitcherListMaxHeight)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
+                ) {
+                    hostMenu.hosts.forEach { host ->
+                        val itemSwitching = hostMenu.switchingHostId == host.id
+                        val clickable = host.online && !isSwitchingHost
+                        Surface(
+                            shape = RoundedCornerShape(AppRadius.Bubble),
+                            color = if (host.selected) {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            } else {
+                                Color.Transparent
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(AppRadius.Bubble))
+                                .clickable(
+                                    enabled = clickable,
+                                    role = Role.Button,
+                                    onClick = { onSelectHost(host.id) },
+                                )
+                                .semantics { selected = host.selected }
+                                .testTag("drawer-host-option:${host.id}"),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceSmall),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(DrawerStatusDot)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (host.online) stateColors.success
+                                            else MaterialTheme.colorScheme.outline,
+                                        ),
+                                )
+                                Text(
+                                    text = host.name,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = if (host.selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = when {
+                                        host.selected -> MaterialTheme.colorScheme.onSecondaryContainer
+                                        host.online -> MaterialTheme.colorScheme.onSurface
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                when {
+                                    itemSwitching -> CircularProgressIndicator(
+                                        modifier = Modifier.size(DrawerInlineProgressSize),
+                                        strokeWidth = Dimensions.StrokeStitch,
+                                    )
+                                    host.selected -> Icon(
+                                        imageVector = Icons.Default.Check,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(Dimensions.SmallIcon),
+                                    )
+                                    !host.online -> Text(
+                                        text = stringResource(UiR.string.common_status_offline),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DrawerAgentSwitcherTrigger(
+    agentMenu: DrawerAgentMenuState?,
+    online: Boolean,
+    expanded: Boolean,
+    canExpand: Boolean,
+    reduceMotion: Boolean,
+    onToggleExpand: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val isSwitching = agentMenu?.switchingAgentId != null
+    val effectiveEnabled = online && (agentMenu?.enabled == true)
+    val agents = agentMenu?.agents.orEmpty()
+    val isSingleAgent = !isSwitching && effectiveEnabled && agents.size == 1
+    val isOfflineOrEmpty = !isSwitching && (!effectiveEnabled || agents.isEmpty())
+
+    val switchingTargetLabel = agentMenu?.switchingAgentId?.let { id ->
+        agents.firstOrNull { it.id == id }?.label
+    }
+    val activeLabel = agentMenu?.activeAgentLabel?.trim()?.takeIf(String::isNotEmpty)
+        ?: agents.firstOrNull { it.selected }?.label
+        ?: agents.singleOrNull()?.label
+
+    val displayText = when {
+        isSwitching && !switchingTargetLabel.isNullOrBlank() ->
+            stringResource(UiR.string.drawer_agent_switching_to, switchingTargetLabel)
+        isSwitching ->
+            stringResource(UiR.string.drawer_agent_switching)
+        canExpand ->
+            activeLabel ?: stringResource(UiR.string.drawer_agent_select_placeholder)
+        isSingleAgent ->
+            activeLabel ?: agents.single().label
+        else ->
+            activeLabel ?: if (!online || agentMenu?.enabled == false) {
+                stringResource(UiR.string.drawer_agent_offline)
+            } else {
+                stringResource(UiR.string.drawer_agent_empty)
+            }
+    }
+    val triggerCd = stringResource(UiR.string.drawer_agent_switcher_cd, displayText)
+    // 底栏向上展开：收起时箭头朝上（180°），展开后朝下（0°）。
+    val chevronRotation = rememberExpandChevronRotation(
+        expanded = expanded,
+        reduced = reduceMotion,
+        label = "drawer-agent-chevron",
+        collapsedDegrees = 180f,
+        expandedDegrees = 0f,
+    )
+
+    val containerColor = when {
+        expanded -> MaterialTheme.colorScheme.secondaryContainer
+        canExpand -> MaterialTheme.colorScheme.surfaceContainerHigh
+        isSingleAgent || isSwitching -> MaterialTheme.colorScheme.surfaceContainer
+        else -> MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.6f)
+    }
+    val contentColor = when {
+        expanded -> MaterialTheme.colorScheme.onSecondaryContainer
+        isOfflineOrEmpty -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    val iconTint = when {
+        expanded -> MaterialTheme.colorScheme.onSecondaryContainer
+        canExpand -> MaterialTheme.colorScheme.primary
+        isOfflineOrEmpty -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    Surface(
+        shape = RoundedCornerShape(AppRadius.Bubble),
+        color = containerColor,
+        modifier = modifier
+            .clip(RoundedCornerShape(AppRadius.Bubble))
+            .clickable(
+                enabled = canExpand,
+                role = Role.Button,
+                onClick = onToggleExpand,
+            )
+            .semantics { contentDescription = triggerCd }
+            .testTag("drawer-agent-switcher"),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceSmall),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+        ) {
+            if (isSwitching) {
+                CircularProgressIndicator(
+                    modifier = Modifier
+                        .size(DrawerInlineProgressSize)
+                        .testTag("drawer-agent-switching-indicator"),
+                    strokeWidth = Dimensions.StrokeStitch,
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Default.Hub,
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(Dimensions.SmallIcon),
+                )
+            }
+            Text(
+                text = displayText,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (canExpand || isSingleAgent) FontWeight.Medium else FontWeight.Normal,
+                color = contentColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (canExpand) {
+                Icon(
+                    imageVector = Icons.Default.ExpandMore,
+                    contentDescription = stringResource(
+                        if (expanded) UiR.string.drawer_collapse_cd
+                        else UiR.string.drawer_expand_cd,
+                    ),
+                    tint = contentColor,
+                    modifier = Modifier
+                        .testTag("drawer-agent-chevron")
+                        .size(Dimensions.SmallIcon)
+                        .graphicsLayer { rotationZ = chevronRotation },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DrawerAgentMenuCard(
+    agents: List<DrawerAgentOption>,
+    switchingAgentId: String?,
+    onSelectAgent: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val stateColors = LocalAppStateColors.current
+    val isSwitching = switchingAgentId != null
+    Surface(
+        shape = RoundedCornerShape(AppRadius.Bubble),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = modifier.testTag("drawer-agent-menu"),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(Dimensions.SpaceSmall),
+            verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
+        ) {
+            Text(
+                text = stringResource(UiR.string.drawer_agent_switcher_title),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = Dimensions.SpaceSmall, vertical = 2.dp),
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = DrawerSwitcherListMaxHeight)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
+            ) {
+                agents.forEach { agent ->
+                    val clickable = agent.online && !isSwitching
+                    Surface(
+                        shape = RoundedCornerShape(AppRadius.Bubble),
+                        color = if (agent.selected) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            Color.Transparent
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(AppRadius.Bubble))
+                            .clickable(
+                                enabled = clickable,
+                                role = Role.Button,
+                                onClick = { onSelectAgent(agent.id) },
+                            )
+                            .semantics { selected = agent.selected }
+                            .testTag("drawer-agent-option:${agent.id}"),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceSmall),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(DrawerStatusDot)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (agent.online) stateColors.success
+                                        else MaterialTheme.colorScheme.outline,
+                                    ),
+                            )
+                            Text(
+                                text = agent.label,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = if (agent.selected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = when {
+                                    agent.selected -> MaterialTheme.colorScheme.onSecondaryContainer
+                                    agent.online -> MaterialTheme.colorScheme.onSurface
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            when {
+                                agent.selected -> Icon(
+                                    imageVector = Icons.Default.Check,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(Dimensions.SmallIcon),
+                                )
+                                !agent.online -> Text(
+                                    text = stringResource(UiR.string.common_status_offline),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 internal fun accountInitial(username: String): String = username.trim().let { name ->
     if (name.isEmpty()) "?" else String(Character.toChars(name.codePointAt(0))).uppercase(java.util.Locale.ROOT)
 }
 
-internal fun accountConnectionLabel(agentName: String?, online: Boolean, health: StreamHealth): String {
+/**
+ * 若 `agentName` 已以当前 `activeHostName + " · "` 开头则剥离重复前缀，
+ * 避免与上方独立 Host 按钮重复显示主机名。
+ */
+internal fun conciseDrawerAgentContext(agentName: String?, activeHostName: String?): String? {
+    val trimmedAgent = agentName?.trim()?.takeIf(String::isNotEmpty) ?: return null
+    val trimmedHost = activeHostName?.trim()?.takeIf(String::isNotEmpty) ?: return trimmedAgent
+    val duplicatePrefix = "$trimmedHost · "
+    return if (trimmedAgent.startsWith(duplicatePrefix)) {
+        trimmedAgent.removePrefix(duplicatePrefix).trim().takeIf(String::isNotEmpty)
+    } else {
+        trimmedAgent
+    }
+}
+
+internal fun accountConnectionLabel(
+    agentName: String?,
+    online: Boolean,
+    health: StreamHealth,
+    transportRoute: RemoteTransportRoute? = null,
+): String {
     val status = when {
         !online -> "离线"
+        health == StreamHealth.LIVE && transportRoute != null -> transportRouteLabel(transportRoute)
         health == StreamHealth.LIVE -> "在线"
-        else -> com.openandroidintelligence.conversation.components.connectionLabel(health)
+        else -> connectionLabel(health)
     }
     return listOfNotNull(agentName?.trim()?.takeIf(String::isNotEmpty), status).joinToString(" ")
 }
 
-/** 抽屉底部的功能入口：与设置页共用同一套官方 ListItem 规范。 */
-@Composable
-private fun DrawerNavItem(
-    icon: ImageVector,
-    label: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    isActive: Boolean = false,
-) {
-    SettingsListItem(
-        headline = label,
-        modifier = modifier
-            .clip(RoundedCornerShape(AppRadius.Medium))
-            .semantics(mergeDescendants = true) {}
-            .testTag("drawer-nav-item-$label"),
-        icon = icon,
-        tone = if (isActive) SettingsTone.PRIMARY else SettingsTone.NEUTRAL,
-        onClick = onClick,
-    )
-}
-
 /** 抽屉头部顶部留白（规格 §5.2：tonal 头部顶部 20dp）。 */
 private val DrawerHeaderTopPadding = 20.dp
-
-/** 品牌缝线宽度：只占极窄一列，不抢字标。 */
-private val DrawerStitchWidth = 8.dp
-
-/** 品牌缝线高度：字标旁边的小尺寸标记，不做整屏品牌墙。 */
-private val DrawerStitchHeight = 28.dp
 
 /** 首字母头像直径。 */
 private val DrawerAvatarSize = 40.dp
 
 /** 在线状态小圆点直径。 */
 private val DrawerStatusDot = 6.dp
+
+/** Host/Agent 行内加载指示器尺寸。 */
+private val DrawerInlineProgressSize = 14.dp
+
+/** Host 快捷按钮展开箭头尺寸。 */
+private val DrawerInlineChevronSize = 16.dp
+
+/** 展开卡片内刷新图标按钮尺寸。 */
+private val DrawerCardActionSize = 32.dp
+
+/** Host/Agent 展开列表最大高度，避免在窄高屏挤压会话列表。 */
+private val DrawerSwitcherListMaxHeight = 220.dp
