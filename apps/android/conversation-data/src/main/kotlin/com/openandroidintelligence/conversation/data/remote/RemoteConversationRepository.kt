@@ -178,6 +178,18 @@ class RemoteConversationRepository(
             allocateRevision = allocateProjectionRevision,
         )
     }
+
+    /** 从当前连接的会话投影读取最近一次快捷控制快照。 */
+    fun projectedQuickControl(conversationId: String): StateFlow<SessionQuickControlSnapshot> =
+        projection(conversationId).projectedQuickControl
+
+    fun observeProjectedQuickControl(conversationId: String): Flow<RemoteQuickControlUpdate> =
+        projectedQuickControl(conversationId).map { RemoteQuickControlUpdate.SnapshotUpdated(it) }
+
+    /** 返回已捕获的轮次原生 Diff 快照，键为原生轮次标识。 */
+    fun authoritativeTurnFileChanges(conversationId: String): Map<String, TurnFileChangeSummary> =
+        projections[conversationId]?.let { target -> synchronized(target) { target.authoritativeTurnFileChanges() } }.orEmpty()
+
     /** 断流失败按当前会话发布，业务提示走原有诊断流。 */
     private fun streamHealthFor(failure: Flow<ConversationStreamFailure?>): Flow<StreamHealth> =
         combine(sharedStreamHealth, failure) { shared, detail ->
@@ -336,7 +348,8 @@ class RemoteConversationRepository(
         val (snapshotRows, snapshotMessages) = withSessionLock(conversationId) {
             val rows = synchronized(target) {
                 result.records.forEach { record ->
-                    target.accept(record, history = true, historyRead = mediaRead, historyOrigin = result.origin).forEach { event ->
+                    target.accept(record, history = true, historyRead = mediaRead, historyOrigin = result.origin,
+                        projectQuickControl = page.cursor == null).forEach { event ->
                         when (event) {
                             is VerifiedConversationEvent.TimelineUpsert -> acceptedPageIds += event.message.id
                             is VerifiedConversationEvent.TimelineTombstoned -> if (event.projectionOnly) {
@@ -397,6 +410,7 @@ class RemoteConversationRepository(
         return TimelinePage(snapshotRows, result.nextCursor, result.revision, projectionRetractions = projectionRetractions) to snapshot
     }
     private fun JsonValue.isAcpTurnUpdate(): Boolean {
+        if (isAcpTaskUpdate()) return true
         if (text("method") != "session/update") return false
         val params = at("params") ?: return false
         val update = params.at("update") ?: params
@@ -444,8 +458,8 @@ class RemoteConversationRepository(
                                 val preparing = pending[id]?.let { turns -> synchronized(turns) {
                                     turns.values.any { it.awaitingDispatch && it.requestGeneration == active }
                                 } } == true
-                                // 本轮尚未发出 prompt。加载重放及旧轮迟到帧由历史读取处理。
-                                if (preparing) return@withSessionLock
+                                // 预加载只接收会话级待办，旧轮的正文和工具仍由历史读取处理。
+                                if (preparing && !frame.value.isAcpTaskUpdate()) return@withSessionLock
                             }
                             val approvalEvents = if (SessionCapability.APPROVAL in carrier.capabilities) {
                                 approvals.accept(id, sessionId, frame)

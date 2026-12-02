@@ -15,6 +15,8 @@ import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+private val unsupportedAcpPermissionMethods = setOf("METHOD_NOT_ALLOWED", "METHOD_NOT_FOUND")
+
 /** 各 ACP 后端直接走 agent.acp.*，后端标识不会因统一界面而丢失。 */
 class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val backend: String) : RemoteSessionCarrier {
     private val wire = RemoteCarrierWire(channel, "agent.acp")
@@ -24,11 +26,14 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     private val sessionPreparations = ConcurrentHashMap<String, SessionPreparation>()
     private val loadCapabilityMutex = Mutex()
     private var loadSessionSupported: Boolean? = null
+    @Volatile private var permissionPresetsSupported = true
+    private val permissionPresets = RemotePermissionPresetCache()
     override val capabilities: Set<SessionCapability> = buildSet {
         if ("agent.acp.v1" in channel.capabilities && "agent.acp.$backend.v1" in channel.capabilities) {
             addAll(setOf(SessionCapability.LIST, SessionCapability.HISTORY, SessionCapability.CREATE,
                 SessionCapability.SEND, SessionCapability.STREAM, SessionCapability.CANCEL, SessionCapability.APPROVAL,
-                SessionCapability.MODEL_SELECTION, SessionCapability.EFFORT_SELECTION))
+                SessionCapability.MODEL_SELECTION, SessionCapability.EFFORT_SELECTION, SessionCapability.SESSION_TASKS,
+                SessionCapability.PERMISSION_PRESETS))
             if (backend == "opencode" && "agent.acp.opencode.archive.v1" in channel.capabilities) add(SessionCapability.ARCHIVE)
         }
     }
@@ -86,14 +91,50 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
 
     override suspend fun history(sessionId: String, page: PageRequest): RemoteHistoryPage {
         if (page.cursor != null) throw RemoteSessionException("CURSOR_EXPIRED")
+        val readOrder = permissionPresets.beginRead()
         val result = call("dsh/sessionHistory", obj("sessionId" to sessionId, "backend" to backend), transfer = true)
         val records = result.requiredArray("events")
-        return RemoteHistoryPage(
+        val history = RemoteHistoryPage(
             if (backend == "pi") records.withPiHistorySources(sessionId) else records,
             activityKnown = false,
             origin = RemoteHistoryOrigin.ACP_SESSION_HISTORY,
         )
+        permissionPresets.recordRead(
+            sessionId, result.nonBlankText("permissionPreset") ?: DEFAULT_REMOTE_PERMISSION_PRESET, readOrder,
+        )
+        return history
     }
+
+    override suspend fun readQuickControlSnapshot(sessionId: String): SessionQuickControlSnapshot =
+        SessionQuickControlSnapshot(permission = currentPermissionState(sessionId))
+
+    override suspend fun selectPermissionPreset(sessionId: String, preset: String): SessionPermissionState {
+        if (!permissionPresetsSupported) return SessionPermissionState(supported = false)
+        val result = try {
+            call("dsh/selectPermission", obj("sessionId" to sessionId, "backend" to backend, "preset" to preset))
+        } catch (failure: RemoteRpcException) {
+            if (failure.code !in unsupportedAcpPermissionMethods && failure.diagnostic?.wireCode !in unsupportedAcpPermissionMethods) {
+                throw failure
+            }
+            return disablePermissionPresets()
+        } catch (failure: RemoteSessionException) {
+            if (failure.code !in unsupportedAcpPermissionMethods && failure.failure?.code !in unsupportedAcpPermissionMethods) {
+                throw failure
+            }
+            return disablePermissionPresets()
+        }
+        permissionPresets.recordSelection(sessionId, result.nonBlankText("preset") ?: preset)
+        return currentPermissionState(sessionId)
+    }
+
+    private fun disablePermissionPresets(): SessionPermissionState {
+        permissionPresetsSupported = false
+        return SessionPermissionState(supported = false)
+    }
+
+    private fun currentPermissionState(sessionId: String): SessionPermissionState =
+        if (permissionPresetsSupported) standardPermissionState(permissionPresets[sessionId])
+        else SessionPermissionState(supported = false)
 
     override fun follow(sessionId: String): Flow<JsonValue> = wire.stream(
         { id -> obj("streamId" to id, "sessionId" to sessionId) }, acceptsSessionId = sessionId)

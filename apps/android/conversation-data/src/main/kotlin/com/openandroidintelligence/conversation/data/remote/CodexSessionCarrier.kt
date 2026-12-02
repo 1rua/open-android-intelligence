@@ -3,18 +3,23 @@ package com.openandroidintelligence.conversation.data.remote
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.JsonValue
 import kotlinx.coroutines.flow.Flow
+
+private const val CODEX_THREAD_BUSY = "CODEX_THREAD_BUSY"
 
 /** Codex App Server 原生 Thread/Turn 通路，不向 Host 请求第二份 Harness。 */
 class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessionCarrier {
     override val backend = "codex"
     private val wire = RemoteCarrierWire(channel, "codex.app")
+    private val permissionPresets = RemotePermissionPresetCache()
     override val capabilities: Set<SessionCapability> = if ("codex.appserver.v1" in channel.capabilities)
         setOf(SessionCapability.LIST, SessionCapability.HISTORY, SessionCapability.CREATE, SessionCapability.SEND,
             SessionCapability.STREAM, SessionCapability.CANCEL, SessionCapability.STEER, SessionCapability.APPROVAL,
             SessionCapability.MODEL_SELECTION, SessionCapability.EFFORT_SELECTION, SessionCapability.RENAME,
-            SessionCapability.ARCHIVE, SessionCapability.UNARCHIVE) else emptySet()
+            SessionCapability.ARCHIVE, SessionCapability.UNARCHIVE, SessionCapability.SESSION_TASKS,
+            SessionCapability.AGENT_TEAMS, SessionCapability.PERMISSION_PRESETS) else emptySet()
     private suspend fun call(method: String, params: JsonValue.JObject, transfer: Boolean = false): JsonValue =
         wire.call(obj("method" to method, "params" to params), transfer)
 
@@ -33,7 +38,7 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
     }
 
     override suspend fun workspaces(): List<RemoteWorkspace> {
-        val projects = try { all("project/list") } catch (failure: com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException) {
+        val projects = try { all("project/list") } catch (failure: RemoteRpcException) {
             if (failure.code !in setOf("METHOD_NOT_ALLOWED", "METHOD_NOT_FOUND", "method-not-found")) throw failure
             emptyList()
         }
@@ -66,8 +71,11 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
         value.text("model")?.let { RemoteModelSelection(ModelKey(it, "codex"), value.text("reasoningEffort")) })
 
     override suspend fun create(workspace: RemoteWorkspace): RemoteSessionRow {
+        val readOrder = permissionPresets.beginRead()
         val result = call("thread/start", obj("cwd" to workspace.path))
-        return row(result.at("thread") ?: throw RemoteSessionException("REMOTE_INVALID_SESSION"))
+        val created = row(result.at("thread") ?: throw RemoteSessionException("REMOTE_INVALID_SESSION"))
+        permissionPresets.recordRead(created.id, codexPermissionPreset(result), readOrder)
+        return created
     }
 
     override suspend fun history(sessionId: String, page: PageRequest): RemoteHistoryPage {
@@ -77,20 +85,44 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
             params += "throughSeq" to (parsed.number("throughSeq") ?: throw RemoteSessionException("CURSOR_EXPIRED"))
             params += "beforeSeq" to (parsed.number("beforeSeq") ?: throw RemoteSessionException("CURSOR_EXPIRED"))
         }
-        return codexHistoryPage(
-            call("dsh/sessionHistory", obj(*params.toTypedArray()), transfer = true),
-            isLatestPage = page.cursor == null,
-        )
+        val readOrder = permissionPresets.beginRead()
+        val result = call("dsh/sessionHistory", obj(*params.toTypedArray()), transfer = true)
+        val history = codexHistoryPage(result, isLatestPage = page.cursor == null)
+        permissionPresets.recordRead(sessionId, result.nonBlankText("permissionPreset"), readOrder)
+        return history
     }
 
     override fun follow(sessionId: String): Flow<JsonValue> =
         wire.stream({ id -> obj("streamId" to id, "threadId" to sessionId) })
 
     override suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?): JsonValue {
-        call("thread/resume", obj("threadId" to sessionId))
+        val readOrder = permissionPresets.beginRead()
+        val resumed = call("thread/resume", obj("threadId" to sessionId))
+        permissionPresets.recordRead(sessionId, codexPermissionPreset(resumed), readOrder)
         val params = listOf("threadId" to sessionId, "input" to content) + listOfNotNull(
             model?.key?.modelId?.let { "model" to it }, model?.effortId?.let { "effort" to it })
         return call("turn/start", obj(*params.toTypedArray()), transfer = content.any { it.text("type") == "image" })
+    }
+
+    override suspend fun readQuickControlSnapshot(sessionId: String): SessionQuickControlSnapshot =
+        SessionQuickControlSnapshot(permission = standardPermissionState(permissionPresets[sessionId]))
+
+    override suspend fun selectPermissionPreset(sessionId: String, preset: String): SessionPermissionState {
+        val result = try {
+            call("thread/resume", obj("threadId" to sessionId, "permissionPreset" to preset))
+        } catch (failure: RemoteRpcException) {
+            val diagnostic = failure.diagnostic
+            if (failure.code != CODEX_THREAD_BUSY && diagnostic?.wireCode != CODEX_THREAD_BUSY) throw failure
+            val detail = diagnostic?.let { remoteConversationFailure(it.fields, it.wireCode) }
+                ?: failure.conversationFailure()
+            throw RemoteSessionException(CODEX_THREAD_BUSY, detail, failure.deliveryOutcome)
+        } catch (failure: RemoteSessionException) {
+            if (failure.code == CODEX_THREAD_BUSY || failure.failure?.code != CODEX_THREAD_BUSY) throw failure
+            throw RemoteSessionException(CODEX_THREAD_BUSY, failure.failure, failure.deliveryOutcome)
+        }
+        val confirmed = codexPermissionPreset(result) ?: preset
+        permissionPresets.recordSelection(sessionId, confirmed)
+        return standardPermissionState(confirmed)
     }
 
     override suspend fun steer(sessionId: String, generationId: String, requestId: String, text: String): JsonValue =
