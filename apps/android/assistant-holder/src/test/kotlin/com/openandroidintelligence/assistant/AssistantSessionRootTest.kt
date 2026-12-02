@@ -26,6 +26,13 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.unit.dp
+import com.openandroidintelligence.conversation.model.AgentQuestionAction
+import com.openandroidintelligence.conversation.model.AgentQuestionAnswer
+import com.openandroidintelligence.conversation.model.AgentQuestionCard
+import com.openandroidintelligence.conversation.model.AgentQuestionForm
+import com.openandroidintelligence.conversation.model.AgentQuestionId
+import com.openandroidintelligence.conversation.model.AgentQuestionItem
+import com.openandroidintelligence.conversation.model.AgentQuestionOption
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.ApprovalId
 import com.openandroidintelligence.conversation.model.ApprovalOption
@@ -38,6 +45,7 @@ import com.openandroidintelligence.conversation.state.StreamPresentationMetadata
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.state.ApprovalCardState
 import com.openandroidintelligence.conversation.state.TimelineEntry
+import com.openandroidintelligence.conversation.workbench.AgentQuestionActionHandler
 import com.openandroidintelligence.conversation.workbench.ApprovalCardTags
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.MotionPolicy
@@ -111,6 +119,8 @@ class AssistantSessionRootTest {
         attachments: List<AssistantCompactAttachment> = emptyList(),
         onRemoveAttachment: (String) -> Unit = {},
         onDecide: (String, ApprovalChoice) -> Unit = { _, _ -> },
+        agentQuestions: List<AgentQuestionCard> = emptyList(),
+        onQuestionAction: AgentQuestionActionHandler? = null,
     ): AssistantSessionUiController {
         compose.setContent {
             CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = false)) {
@@ -133,12 +143,31 @@ class AssistantSessionRootTest {
                             attachments = attachments,
                             onRemoveAttachment = onRemoveAttachment,
                             onDecide = onDecide,
+                            agentQuestions = agentQuestions,
+                            onQuestionAction = onQuestionAction,
                         )
                     }
                 }
             }
         }
         return controller
+    }
+
+    @Test fun `展开助理显示本会话问卷并回传结构化回答`() {
+        val card = AgentQuestionCard(AgentQuestionId("question"), "thread_1", AgentQuestionForm(questions = listOf(
+            AgentQuestionItem("q", "选择格式", options = listOf(AgentQuestionOption("simple", "简洁格式")), allowsCustom = false),
+        )), requestedAt = 1L, canSubmit = true)
+        val other = card.copy(conversationId = "other-thread", form = AgentQuestionForm(title = "另一个会话的问题", questions = emptyList()))
+        val actions = mutableListOf<Triple<String, AgentQuestionId, AgentQuestionAction>>()
+        val controller = render(agentQuestions = listOf(card, other), onQuestionAction = { conversationId, id, action ->
+            actions += Triple(conversationId, id, action)
+        })
+        compose.runOnIdle { controller.dispatch(AssistantUiEvent.SendRequested(accepted = true)) }
+        compose.onNodeWithText("另一个会话的问题").assertDoesNotExist()
+        compose.onNodeWithText("简洁格式").performClick()
+        compose.onNodeWithTag("agent_question_submit").performClick()
+        compose.runOnIdle { assertEquals(listOf(Triple(card.conversationId, card.id,
+            AgentQuestionAction.Answer(listOf(AgentQuestionAnswer("q", listOf("simple")))))), actions) }
     }
 
     // ---- 状态机集成 ----

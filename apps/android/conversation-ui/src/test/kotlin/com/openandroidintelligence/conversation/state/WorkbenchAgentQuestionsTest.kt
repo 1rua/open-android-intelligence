@@ -1,0 +1,126 @@
+package com.openandroidintelligence.conversation.state
+
+import com.openandroidintelligence.conversation.model.AgentQuestionAction
+import com.openandroidintelligence.conversation.model.AgentQuestionAnswer
+import com.openandroidintelligence.conversation.model.AgentQuestionCard
+import com.openandroidintelligence.conversation.model.AgentQuestionForm
+import com.openandroidintelligence.conversation.model.AgentQuestionId
+import com.openandroidintelligence.conversation.model.AgentQuestionItem
+import com.openandroidintelligence.conversation.model.AgentQuestionState
+import com.openandroidintelligence.conversation.model.CatalogVersion
+import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
+import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
+import com.openandroidintelligence.conversation.ports.CancelGenerationOutcome
+import com.openandroidintelligence.conversation.ports.CancelGenerationResult
+import com.openandroidintelligence.conversation.ports.ConversationPage
+import com.openandroidintelligence.conversation.ports.ConversationRepository
+import com.openandroidintelligence.conversation.ports.ConversationScope
+import com.openandroidintelligence.conversation.ports.MessageBatch
+import com.openandroidintelligence.conversation.ports.OutgoingMessage
+import com.openandroidintelligence.conversation.ports.PageRequest
+import com.openandroidintelligence.conversation.ports.TimelinePage
+import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class WorkbenchAgentQuestionsTest {
+    @Test fun `选中会话观察权威卡片且旧代次不会提交`() = runTest {
+        val repository = QuestionRepository()
+        val controller = WorkbenchController(
+            backgroundScope, repository, catalog, { identity }, restoreLastThread = false, clock = { 100L },
+        )
+        val a = card("a")
+        val b = card("b")
+        repository.cards("a").value = listOf(a, b)
+        repository.cards("b").value = listOf(b)
+        val answer = AgentQuestionAction.Answer(listOf(AgentQuestionAnswer("q", customText = "答复")))
+        try {
+            runCurrent()
+            assertTrue(repository.observed.isEmpty())
+            controller.openThread("a")
+            runCurrent()
+            val epochA = controller.state.value.timelineRequestEpoch
+            assertEquals(listOf("a"), repository.observed)
+            assertEquals(listOf(a), controller.state.value.agentQuestions)
+            controller.openThread("b")
+            assertTrue(controller.state.value.agentQuestions.isEmpty())
+            runCurrent()
+            val epochB = controller.state.value.timelineRequestEpoch
+            repository.cards("a").value = listOf(a.copy(state = AgentQuestionState.CANCELLED))
+            controller.submitQuestionAction("a", epochA, a.id, answer)
+            controller.submitQuestionAction("b", epochA, b.id, answer)
+            controller.submitQuestionAction("b", epochB, b.id, AgentQuestionAction.Answer(emptyList()))
+            controller.submitQuestionAction("b", epochB, b.id, AgentQuestionAction.Cancel)
+            runCurrent()
+            assertEquals(listOf(b), controller.state.value.agentQuestions)
+            assertTrue(repository.actions.isEmpty())
+
+            controller.setRemoteConversationOnline(false)
+            controller.submitQuestionAction("b", epochB, b.id, answer)
+            controller.setRemoteConversationOnline(true)
+            repository.cards("b").value = listOf(b.copy(deadlineAtMillis = 100L))
+            runCurrent()
+            controller.submitQuestionAction("b", epochB, b.id, answer)
+            assertTrue(repository.actions.isEmpty())
+
+            repository.cards("b").value = listOf(b.copy(canCancel = true))
+            runCurrent()
+            controller.submitQuestionAction("b", epochB, b.id, answer)
+            runCurrent()
+            assertEquals(listOf(Triple("b", b.id, answer)), repository.actions)
+            // 仓储返回认领成功时，卡片仍等待权威帧。
+            assertEquals(AgentQuestionState.PENDING, controller.state.value.agentQuestions.single().state)
+            val queued = b.copy(state = AgentQuestionState.QUEUED, nextTurn = true)
+            repository.cards("b").value = listOf(queued)
+            runCurrent()
+            assertEquals(listOf(queued), controller.state.value.agentQuestions)
+            controller.submitQuestionAction("b", epochB, b.id, answer)
+            assertEquals(1, repository.actions.size)
+
+            controller.openThread("a")
+            repository.cards("a").value = listOf(a)
+            runCurrent()
+            controller.submitQuestionAction("a", epochA, a.id, answer)
+            assertEquals(1, repository.actions.size)
+            assertEquals(listOf("a", "b", "a"), repository.observed)
+        } finally {
+            controller.close()
+        }
+    }
+
+    private class QuestionRepository : ConversationRepository {
+        val observed = mutableListOf<String>()
+        val actions = mutableListOf<Triple<String, AgentQuestionId, AgentQuestionAction>>()
+        private val questionFlows = mutableMapOf<String, MutableStateFlow<List<AgentQuestionCard>>>()
+        fun cards(id: String) = questionFlows.getOrPut(id) { MutableStateFlow(emptyList()) }
+        override fun observeAgentQuestions(conversationId: String) = cards(conversationId).also { observed += conversationId }
+        override suspend fun submitQuestionAction(conversationId: String, questionId: AgentQuestionId, action: AgentQuestionAction): Boolean {
+            actions += Triple(conversationId, questionId, action)
+            return true
+        }
+        override suspend fun listConversations(scope: ConversationScope, page: PageRequest) = ConversationPage(emptyList(), null)
+        override suspend fun createConversation(scope: ConversationScope, clientConversationId: String) = error("本用例不会创建会话")
+        override suspend fun timeline(conversationId: String, page: PageRequest) = TimelinePage(emptyList(), null)
+        override suspend fun submitBatch(batch: MessageBatch) = error("本用例不会发送批次")
+        override suspend fun submitMessage(message: OutgoingMessage) = error("问答不能转成聊天消息")
+        override fun observeEvents(scope: ConversationScope) = emptyFlow<VerifiedConversationEvent>()
+        override suspend fun cancelGeneration(generationId: String, requestId: String) = CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
+    }
+
+    private val identity = ConversationScope("profile", "gateway", "account", "install")
+    private val catalog = object : AgentCommandCatalogRepository {
+        override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(CatalogVersion("test"), emptyList())
+    }
+
+    private fun card(conversationId: String) = AgentQuestionCard(
+        AgentQuestionId("same-question-id"), conversationId,
+        AgentQuestionForm(questions = listOf(AgentQuestionItem("q", "填写回复"))), requestedAt = 1L, canSubmit = true,
+    )
+}

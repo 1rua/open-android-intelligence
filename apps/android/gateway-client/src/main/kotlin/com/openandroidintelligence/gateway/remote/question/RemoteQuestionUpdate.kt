@@ -1,0 +1,30 @@
+package com.openandroidintelligence.gateway.remote.question
+
+import com.openandroidintelligence.conversation.model.AgentQuestionAction
+import com.openandroidintelligence.conversation.model.AgentQuestionAnswer
+import com.openandroidintelligence.conversation.model.AgentQuestionForm
+import com.openandroidintelligence.conversation.model.AgentQuestionState
+
+sealed interface RemoteQuestionUpdate {
+    val key: String
+
+    data class Present(
+        override val key: String,
+        val form: AgentQuestionForm,
+        val canSubmit: Boolean,
+        val canCancel: Boolean,
+        val nextTurn: Boolean = false,
+        val deadlineAtMillis: Long? = null,
+        val respond: (suspend (AgentQuestionAction) -> RemoteQuestionResult)? = null,
+        /** 生命周期由 Host 投影收敛，普通轮次结束不应关闭卡片。 */
+        val managedByProjection: Boolean = false,
+    ) : RemoteQuestionUpdate
+
+    data class Ended(
+        override val key: String,
+        val state: AgentQuestionState,
+        val answers: List<AgentQuestionAnswer> = emptyList(),
+    ) : RemoteQuestionUpdate
+}
+
+enum class RemoteQuestionResult { ANSWERED, CANCELLED, CONFIRMING, QUEUED, RETRY, CLOSED, UNKNOWN, UNSUPPORTED_ANSWER }

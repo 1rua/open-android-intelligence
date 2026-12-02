@@ -214,6 +214,13 @@ class HotSwappableConversationRepository(
     override suspend fun readConversation(conversationId: String): Conversation? =
         currentRepo().readConversation(conversationId)
 
+    override fun observeAgentQuestions(conversationId: String): Flow<List<AgentQuestionCard>> =
+        onlineFlow.flatMapLatest { delegate -> delegate?.observeAgentQuestions(conversationId) ?: flowOf(emptyList()) }
+
+    override suspend fun submitQuestionAction(
+        conversationId: String, questionId: AgentQuestionId, action: AgentQuestionAction,
+    ): Boolean = onlineDelegate?.submitQuestionAction(conversationId, questionId, action) ?: false
+
     override suspend fun submitApprovalDecision(approvalId: ApprovalId, choice: ApprovalChoice): ApprovalSubmissionResult =
         currentRepo().submitApprovalDecision(approvalId, choice)
 

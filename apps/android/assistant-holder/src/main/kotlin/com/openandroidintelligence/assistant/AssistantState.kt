@@ -9,6 +9,7 @@ import com.openandroidintelligence.conversation.assistant.AssistantHandoffDto
 import com.openandroidintelligence.conversation.assistant.AssistantSendReceiptDto
 import com.openandroidintelligence.conversation.assistant.decodeState
 import com.openandroidintelligence.conversation.assistant.decodeTimeline
+import com.openandroidintelligence.conversation.model.AgentQuestionCard
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.state.TimelineEntry
 
@@ -48,6 +49,9 @@ internal data class AssistantState(
     val timeline: List<TimelineEntry> = emptyList(),
     /** 时间线条目是否被线上预算整体丢弃过；单条正文截断见各条自身标记。 */
     val timelineTruncated: Boolean = false,
+    val questionNavigationEpoch: Long? = null,
+    val agentQuestions: List<AgentQuestionCard> = emptyList(),
+    val agentQuestionsTruncated: Boolean = false,
     /**
      * 当前草稿里已加入的附件元数据（旧 → 新）。
      *
@@ -131,6 +135,9 @@ internal fun parseAssistantState(payload: String): AssistantState? {
         generationId = dto.generationId,
         draft = dto.draft,
         activeThread = dto.activeThread,
+        questionNavigationEpoch = dto.questionNavigationEpoch,
+        agentQuestions = dto.agentQuestions,
+        agentQuestionsTruncated = dto.agentQuestionsTruncated,
         timeline = decodeTimeline(dto),
         timelineTruncated = dto.timelineTruncated,
         attachments = dto.attachments,

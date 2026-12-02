@@ -36,6 +36,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.openandroidintelligence.conversation.model.AgentQuestionCard
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.state.TimelineEntry
@@ -45,6 +46,7 @@ import com.openandroidintelligence.conversation.voice.ActiveVoiceRecording
 import com.openandroidintelligence.conversation.workbench.AttachmentPreviewHost
 import com.openandroidintelligence.conversation.workbench.ThinkingIndicator
 import com.openandroidintelligence.conversation.workbench.rememberStreamingPresentations
+import com.openandroidintelligence.conversation.workbench.AgentQuestionActionHandler
 import com.openandroidintelligence.conversation.workbench.TimelineDisplayRow
 import com.openandroidintelligence.conversation.workbench.rememberExecutionTimingStore
 import com.openandroidintelligence.conversation.workbench.rememberToolCardRevealTracker
@@ -165,6 +167,8 @@ internal fun AssistantSessionRoot(
     onRemoveAttachment: (String) -> Unit = {},
     /** 审批决策：卡片把自身的 approvalId 绑定进回调，宿主负责提交。 */
     onDecide: (approvalId: String, choice: ApprovalChoice) -> Unit = { _, _ -> },
+    agentQuestions: List<AgentQuestionCard> = emptyList(),
+    onQuestionAction: AgentQuestionActionHandler? = null,
     /**
      * 屏幕圈选入口：**只有 ASSIST 兜底页**传入（它没有系统截图，点它给出说明）。
      * 系统助理会话传 null，输入栏里没有第二个圈选入口。
@@ -325,6 +329,8 @@ internal fun AssistantSessionRoot(
                     enabled = enabled,
                     onOpenApp = onOpenApp,
                     onDecide = onDecide,
+                    agentQuestions = agentQuestions,
+                    onQuestionAction = onQuestionAction,
                     composer = { composer(false) },
                 )
             } else {
@@ -352,6 +358,8 @@ private fun ExpandedConversation(
     enabled: Boolean,
     onOpenApp: () -> Unit,
     onDecide: (approvalId: String, choice: ApprovalChoice) -> Unit,
+    agentQuestions: List<AgentQuestionCard>,
+    onQuestionAction: AgentQuestionActionHandler?,
     composer: @Composable () -> Unit,
 ) {
     val content = rememberAssistantTimelineContent(
@@ -360,6 +368,7 @@ private fun ExpandedConversation(
         threadId = threadId,
         generation = generation,
         generationId = generationId,
+        agentQuestions = agentQuestions,
     )
     val timing = rememberExecutionTimingStore(threadId = threadId)
     val presentations = rememberStreamingPresentations(content.entries, threadId, generation = generation)
@@ -397,6 +406,8 @@ private fun ExpandedConversation(
                     // 审批决策走桥接层的 `approval` 命令；卡片已把自身的 approvalId
                     // 绑定进回调，这里只做转发，不伪造一次已提交的裁决。
                     onDecide = onDecide,
+                    questionActionsAvailable = onQuestionAction != null,
+                    onQuestionAction = onQuestionAction,
                     timing = timing,
                     onOpenAttachmentPreview = openPreview,
                     evidenceOwner = threadId,

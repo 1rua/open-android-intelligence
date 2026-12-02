@@ -226,7 +226,13 @@ internal fun BubbleChat(
     val state by controller.state.collectAsState()
     val displayedTimeline = state.displayedTimeline
     val entries = (displayedTimeline as? Loadable.Ready)?.value.orEmpty()
-    val displayItems = rememberTimelineDisplayItems(entries, state.activeThreadId, state.generation, state.generationId)
+    val displayItems = rememberTimelineDisplayItems(
+        entries, state.activeThreadId, state.generation, state.generationId, state.agentQuestions,
+    )
+    val hasQuestionCards = state.agentQuestions.isNotEmpty()
+    val questionNavigationEpoch = state.timelineRequestEpoch
+    val visibleTimeline = if (hasQuestionCards && displayedTimeline !is Loadable.Ready) Loadable.Ready(entries)
+        else displayedTimeline
     val presentations = rememberStreamingPresentations(entries, controller to state.activeThreadId, generation = state.generation)
     val executionTiming = rememberExecutionTimingStore(state.activeThreadId)
     val toolCardRevealTracker = rememberToolCardRevealTracker(
@@ -270,10 +276,10 @@ internal fun BubbleChat(
     }
     Column(modifier.fillMaxWidth()) {
         if (status != null) Text(status.label(), Modifier.padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceTiny), style = MaterialTheme.typography.labelMedium)
-        if (state.openingSubmissionRows.isNotEmpty()) {
+        if (state.openingSubmissionRows.isNotEmpty() || hasQuestionCards) {
             OpeningHistoryStatus(state.timeline, controller::retryTimeline, Modifier.padding(horizontal = Dimensions.SpaceCompact))
         }
-        when (val timeline = displayedTimeline) {
+        when (val timeline = visibleTimeline) {
             Loadable.Idle, Loadable.Loading -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
             is Loadable.Failed -> Column(Modifier.weight(1f).padding(Dimensions.SpaceCompact)) {
                 Text(readableFailure(timeline.code))
@@ -287,12 +293,17 @@ internal fun BubbleChat(
             ) { openPreview ->
                 LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(Dimensions.SpaceCompact), verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact)) {
                     if (displayItems.isEmpty()) item { Text("此会话暂无消息") }
-                    items(displayItems, key = { it.key }) { item ->
+                    items(displayItems, key = { it.key }, contentType = { it.contentType }) { item ->
                         TimelineDisplayRow(
                             item = item,
                             presentations = presentations,
                             toolCardRevealTracker = toolCardRevealTracker,
                             onDecide = controller::decideApproval,
+                            evidenceOwner = controller to state.activeThreadId,
+                            questionActionsAvailable = state.isOnline,
+                            onQuestionAction = { conversationId, questionId, action ->
+                                controller.submitQuestionAction(conversationId, questionNavigationEpoch, questionId, action)
+                            },
                             timing = executionTiming,
                             onDownloadAttachment = downloadAction,
                             onRequestOriginalAttachment = controller::requestOriginalImage,

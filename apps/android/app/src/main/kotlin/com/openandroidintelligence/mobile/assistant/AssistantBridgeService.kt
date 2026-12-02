@@ -17,6 +17,11 @@ import com.openandroidintelligence.conversation.assistant.AssistantHandoffState
 import com.openandroidintelligence.conversation.assistant.AssistantNoticeDto
 import com.openandroidintelligence.conversation.assistant.AssistantStateDto
 import com.openandroidintelligence.conversation.assistant.AssistantWireBudget
+import com.openandroidintelligence.conversation.assistant.ASSISTANT_QUESTION_COMMAND
+import com.openandroidintelligence.conversation.assistant.ASSISTANT_QUESTION_PAYLOAD_KEY
+import com.openandroidintelligence.conversation.assistant.AssistantQuestionCommand
+import com.openandroidintelligence.conversation.assistant.budgetAssistantQuestions
+import com.openandroidintelligence.conversation.assistant.decodeQuestionCommand
 import com.openandroidintelligence.conversation.assistant.encodeState
 import com.openandroidintelligence.conversation.assistant.toDto
 import com.openandroidintelligence.conversation.model.ApprovalChoice
@@ -29,6 +34,7 @@ import com.openandroidintelligence.conversation.ports.AttachmentContentSource
 import com.openandroidintelligence.conversation.ports.LocalAttachmentSelection
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchController
+import com.openandroidintelligence.conversation.state.WorkbenchUiState
 import com.openandroidintelligence.core.model.MAX_ASSISTANT_AUDIO_BYTES
 import com.openandroidintelligence.core.model.MAX_ASSISTANT_AUDIO_DURATION_MS
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
@@ -192,6 +198,14 @@ class AssistantBridgeService : Service() {
                 "attachment.remove" -> {
                     val draftId = b.getString("draftId") ?: error("DRAFT_ID_REQUIRED")
                     controller.removeAttachment(draftId)
+                }
+                ASSISTANT_QUESTION_COMMAND -> {
+                    val request = b.getString(ASSISTANT_QUESTION_PAYLOAD_KEY)?.let(::decodeQuestionCommand)
+                    if (request != null && runtime.assistantAccess().connected &&
+                        assistantQuestionActionAllowed(request, client.sessionToken, controller.state.value)
+                    ) {
+                        controller.submitQuestionAction(request.conversationId, request.navigationEpoch, request.questionId, request.action)
+                    }
                 }
                 "approval" -> {
                     val approvalId = b.getString("approvalId") ?: error("APPROVAL_ID_REQUIRED")
@@ -610,8 +624,16 @@ class AssistantBridgeService : Service() {
         visibleEntries.lastOrNull { !it.isUser && !it.executionFact &&
             (it.isStreaming || it.presentation?.origin == com.openandroidintelligence.conversation.model.StreamPresentationOrigin.LIVE)
         }?.let { client.protectedReplyId = it.key }
-        val (budgeted, truncated) = AssistantWireBudget.applyBudget(trimmed, client.protectedReplyId)
-        val dropped = truncated || trimmed.size < visibleEntries.size
+        val questions = state?.agentQuestions.orEmpty().filter { it.conversationId == state?.activeThreadId }
+        val maxBytes = AssistantWireBudget.MAX_PAYLOAD_BYTES
+        var questionProjection = budgetAssistantQuestions(questions, maxBytes)
+        val timelineProjection = AssistantWireBudget.budgetTimeline(trimmed, client.protectedReplyId, maxBytes - questionProjection.byteSize)
+        if (questionProjection.cards.isNotEmpty()) {
+            val remaining = (maxBytes - timelineProjection.byteSize).coerceAtLeast(0L).toInt()
+            // 活跃正文的既有保留规则可以超出剩余预算，此时保持问卷完整并标记省略。
+            if (remaining < questionProjection.byteSize) questionProjection = budgetAssistantQuestions(questions, remaining)
+        }
+        val dropped = timelineProjection.truncated || trimmed.size < visibleEntries.size
         val appearance = (application as OpenAndroidIntelligenceApplication).appearancePreferences.settings.value
         val profileId = runtime.connectedProfileId
         val accountId = runtime.connectedAccountId
@@ -636,7 +658,10 @@ class AssistantBridgeService : Service() {
             creatingThread = state?.creatingThread == true,
             draft = if (shared) state?.draft.orEmpty() else "",
             activeThread = if (shared) state?.activeThreadId else null,
-            timeline = if (shared) budgeted.map { it.toDto() } else emptyList(),
+            questionNavigationEpoch = state?.takeIf { it.isOnline && it.activeThreadId != null }?.timelineRequestEpoch,
+            agentQuestions = questionProjection.cards,
+            agentQuestionsTruncated = questionProjection.truncated,
+            timeline = if (shared) timelineProjection.entries.map { it.toDto() } else emptyList(),
             timelineTruncated = dropped && shared,
             attachments = if (shared) state?.attachments.orEmpty().map { it.toAssistantDto() } else emptyList(),
             notice = notice,
@@ -807,3 +832,10 @@ internal fun audioExtension(mediaType: String): String = when (mediaType.lowerca
     "audio/wav", "audio/x-wav" -> "wav"
     else -> "m4a"
 }
+
+/** 助理会话 token 与控制器活动线程必须同时匹配。 */
+internal fun assistantQuestionActionAllowed(
+    request: AssistantQuestionCommand,
+    sessionId: String?,
+    state: WorkbenchUiState,
+): Boolean = state.isOnline && request.matches(sessionId, state.activeThreadId, state.timelineRequestEpoch)

@@ -94,6 +94,7 @@ private fun Modifier.dockBottomPadding(
 private data class TimelineReadingAnchor(val key: String, val offset: Int)
 
 private fun TimelineDisplayItem.hasLiveEntrance(): Boolean = when (this) {
+    is TimelineDisplayItem.Question -> false
     is TimelineDisplayItem.Single -> entry.presentation?.origin == StreamPresentationOrigin.LIVE ||
         entry.pendingAcceptance || entry.approval != null || entry.systemThreadId != null
     is TimelineDisplayItem.Execution -> run.processOrigin == StreamPresentationOrigin.LIVE ||
@@ -195,7 +196,13 @@ fun WorkbenchScreen(
     val displayedTimeline = state.displayedTimeline
     val entries = (displayedTimeline as? Loadable.Ready)?.value.orEmpty()
     // 时间线按“展示项”渲染：普通消息逐条呈现，执行段按真实发生时序平铺步骤并在底部呈现最终回答。
-    val displayItems = rememberTimelineDisplayItems(entries, state.activeThreadId, state.generation, state.generationId)
+    val displayItems = rememberTimelineDisplayItems(
+        entries, state.activeThreadId, state.generation, state.generationId, state.agentQuestions,
+    )
+    val hasQuestionCards = state.agentQuestions.isNotEmpty()
+    val questionNavigationEpoch = state.timelineRequestEpoch
+    val visibleTimeline = if (hasQuestionCards && displayedTimeline !is Loadable.Ready) Loadable.Ready(entries)
+        else displayedTimeline
     val presentations = rememberStreamingPresentations(
         entries, controller to state.activeThreadId, enabled = !settingsOpen, generation = state.generation,
     )
@@ -620,7 +627,9 @@ fun WorkbenchScreen(
                                 header()
                                 // a) 会话消息区域
                                 Box(Modifier.weight(1f)) {
-                                    if (state.timeline == Loadable.Empty || (state.activeThreadId == null && state.timeline == Loadable.Idle)) {
+                                    if (!hasQuestionCards &&
+                                        (state.timeline == Loadable.Empty || (state.activeThreadId == null && state.timeline == Loadable.Idle))
+                                    ) {
                                         Column(Modifier.fillMaxSize()) {
                                             pluginCards()
                                             ConversationWelcome(
@@ -632,7 +641,7 @@ fun WorkbenchScreen(
                                         }
                                     } else {
                                         LoadableRegion(
-                                            displayedTimeline,
+                                            visibleTimeline,
                                             "发送消息开始对话",
                                             controller::retryTimeline,
                                             modifier = Modifier.fillMaxSize(),
@@ -665,7 +674,7 @@ fun WorkbenchScreen(
                                                             placementSpec = MotionSpecs.morph(reduceMotion),
                                                         )) {
                                                             Column {
-                                                                if (state.openingSubmissionRows.isNotEmpty()) {
+                                                                if (state.openingSubmissionRows.isNotEmpty() || hasQuestionCards) {
                                                                     OpeningHistoryStatus(state.timeline, controller::retryTimeline)
                                                                 }
                                                                 pluginCards()
@@ -718,6 +727,10 @@ fun WorkbenchScreen(
                                                                 toolCardRevealTracker = toolCardRevealTracker,
                                                                 evidenceOwner = controller to state.activeThreadId,
                                                                 onDecide = controller::decideApproval,
+                                                                questionActionsAvailable = state.isOnline,
+                                                                onQuestionAction = { conversationId, questionId, action ->
+                                                                    controller.submitQuestionAction(conversationId, questionNavigationEpoch, questionId, action)
+                                                                },
                                                                 timing = executionTiming,
                                                                 onDownloadAttachment = downloadAction,
                                                                 onRequestOriginalAttachment = controller::requestOriginalImage,
@@ -762,7 +775,7 @@ fun WorkbenchScreen(
                                         )
                                     }
                                     ScrollToLatestButton(
-                                        visible = !followLatest && entries.isNotEmpty() && !latestItemVisible,
+                                        visible = !followLatest && displayItems.isNotEmpty() && !latestItemVisible,
                                         onClick = {
                                             followLatest = true
                                             scope.launch {

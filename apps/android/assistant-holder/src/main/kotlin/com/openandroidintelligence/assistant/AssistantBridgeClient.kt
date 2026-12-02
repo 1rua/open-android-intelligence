@@ -15,6 +15,12 @@ import android.os.ParcelFileDescriptor
 import com.openandroidintelligence.ui.resources.R as UiR
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_ALLOWED_KEYS
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSION
+import com.openandroidintelligence.conversation.assistant.ASSISTANT_QUESTION_COMMAND
+import com.openandroidintelligence.conversation.assistant.ASSISTANT_QUESTION_PAYLOAD_KEY
+import com.openandroidintelligence.conversation.assistant.AssistantQuestionCommand
+import com.openandroidintelligence.conversation.assistant.encodeQuestionCommand
+import com.openandroidintelligence.conversation.model.AgentQuestionAction
+import com.openandroidintelligence.conversation.model.AgentQuestionId
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -329,6 +335,26 @@ internal class AssistantBridgeClient(
         }
     }
 
+    /** 只投递同一帧的问答动作；提交状态由主进程的投影更新。 */
+    fun submitQuestionAction(
+        sessionId: String,
+        conversationId: String,
+        navigationEpoch: Long,
+        questionId: AgentQuestionId,
+        action: AgentQuestionAction,
+    ): Boolean {
+        val state = current.value
+        if (disposed || !state.canInteract || token == null || state.sessionId != sessionId ||
+            state.activeThread != conversationId || state.questionNavigationEpoch != navigationEpoch
+        ) return false
+        val request = AssistantQuestionCommand(sessionId, conversationId, navigationEpoch, questionId, action)
+        val payload = encodeQuestionCommand(request) ?: run {
+            showAdvisory(context.getString(UiR.string.agent_question_bridge_payload_too_large))
+            return false
+        }
+        return command(ASSISTANT_QUESTION_COMMAND) { putString(ASSISTANT_QUESTION_PAYLOAD_KEY, payload) }
+    }
+
     /** 从当前草稿移除一个附件（按附件草稿 ID）。 */
     fun removeAttachment(draftId: String): Boolean {
         if (draftId.isBlank()) return false
@@ -534,6 +560,9 @@ internal class AssistantBridgeClient(
             activeThread = null,
             timeline = emptyList(),
             timelineTruncated = false,
+            questionNavigationEpoch = null,
+            agentQuestions = emptyList(),
+            agentQuestionsTruncated = false,
             acceptedSendRequestId = null,
             notice = message,
         )

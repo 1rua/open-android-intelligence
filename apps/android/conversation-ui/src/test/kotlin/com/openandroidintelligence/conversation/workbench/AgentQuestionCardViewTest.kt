@@ -1,0 +1,168 @@
+package com.openandroidintelligence.conversation.workbench
+
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
+import com.openandroidintelligence.conversation.model.AgentQuestionAction
+import com.openandroidintelligence.conversation.model.AgentQuestionAnswer
+import com.openandroidintelligence.conversation.model.AgentQuestionCard
+import com.openandroidintelligence.conversation.model.AgentQuestionForm
+import com.openandroidintelligence.conversation.model.AgentQuestionId
+import com.openandroidintelligence.conversation.model.AgentQuestionItem
+import com.openandroidintelligence.conversation.model.AgentQuestionOption
+import com.openandroidintelligence.conversation.model.AgentQuestionState
+import org.junit.Assert.assertEquals
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "zh-rCN-w411dp-h891dp-420dpi")
+class AgentQuestionCardViewTest {
+    @get:Rule val compose = createComposeRule()
+
+    @Test fun `每题有效才能提交且单选与自定义互斥`() {
+        val longLabel = "保持当前设置。根据本轮任务要求，使用已有内容和当前目录，不需要更改其他设置。".repeat(6)
+        val details = "选项详情支持完整换行。".repeat(12)
+        val card = card(
+            AgentQuestionItem("choice", "使用哪个设置？", options = listOf(AgentQuestionOption("keep", longLabel, details))),
+            AgentQuestionItem("note", "还需要填写备注。"),
+        )
+        val actions = mutableListOf<Triple<String, AgentQuestionId, AgentQuestionAction>>()
+        render({ card }, onAction = { conversationId, id, action -> actions += Triple(conversationId, id, action) })
+        val submit = compose.onNodeWithTag(AgentQuestionCardTags.SUBMIT)
+        submit.assertIsNotEnabled()
+        // 同一可点击行合并长标签和详情，由行承担单选语义。
+        compose.onNodeWithText(longLabel)
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton))
+            .assertTextContains(details)
+            .performScrollTo().performClick().assertIsSelected()
+        submit.assertIsNotEnabled()
+        compose.onNodeWithTag(AgentQuestionCardTags.customChoice("choice")).performScrollTo().performClick()
+        compose.onNodeWithTag(AgentQuestionCardTags.customInput("choice")).performScrollTo().performTextInput("另一个设置")
+        compose.onNodeWithTag(AgentQuestionCardTags.customInput("note")).performScrollTo().performTextInput("备注")
+        submit.assertIsEnabled()
+        compose.onNodeWithText(longLabel).performScrollTo().performClick()
+        compose.onNodeWithTag(AgentQuestionCardTags.customInput("choice")).assertDoesNotExist()
+        submit.performScrollTo().performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(Triple(card.conversationId, card.id, AgentQuestionAction.Answer(listOf(
+                AgentQuestionAnswer("choice", listOf("keep")), AgentQuestionAnswer("note", customText = "备注"),
+            )))), actions)
+        }
+    }
+
+    @Test fun `多选可补文本且权威状态回到待答后仍可重试草稿`() {
+        val pending = card(AgentQuestionItem(
+            "multi", "要查看哪些项目？", options = listOf(
+                AgentQuestionOption("first", "第一项"), AgentQuestionOption("second", "第二项"),
+            ), multiple = true,
+        ))
+        var current by mutableStateOf(pending)
+        val actions = mutableListOf<AgentQuestionAction>()
+        render({ current }, onAction = { _, _, action -> actions += action })
+        val first = compose.onNodeWithText("第一项")
+        val second = compose.onNodeWithText("第二项")
+        val custom = compose.onNodeWithTag(AgentQuestionCardTags.customInput("multi"))
+        val submit = compose.onNodeWithTag(AgentQuestionCardTags.SUBMIT)
+        val status = compose.onNodeWithTag(AgentQuestionCardTags.STATUS)
+        first.assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Checkbox))
+            .assertIsOff().performClick().assertIsOn()
+        second.performClick().assertIsOn()
+        custom.performTextInput("还有一项")
+        submit.performScrollTo().performClick()
+        compose.runOnIdle { current = pending.copy(state = AgentQuestionState.SUBMITTING, canSubmit = false) }
+        status.assertTextContains("正在提交…")
+        compose.runOnIdle { current = pending.copy(state = AgentQuestionState.CONFIRMING, canSubmit = false) }
+        status.assertTextContains("提交结果待确认")
+        submit.assertDoesNotExist()
+        compose.runOnIdle { current = pending.copy(retryableError = true) }
+        status.assertTextContains("上次操作未完成，可重试")
+        first.assertIsOn()
+        second.assertIsOn()
+        custom.assertTextContains("还有一项")
+        submit.performScrollTo().performClick()
+        val expected = AgentQuestionAction.Answer(listOf(AgentQuestionAnswer("multi", listOf("first", "second"), "还有一项")))
+        compose.runOnIdle {
+            assertEquals(listOf(expected, expected), actions)
+            current = pending.copy(state = AgentQuestionState.QUEUED, nextTurn = true)
+        }
+        status.assertTextContains("已入队，将在下一轮处理")
+        submit.assertDoesNotExist()
+        compose.runOnIdle { current = pending.copy(state = AgentQuestionState.ANSWERED, answers = expected.answers) }
+        status.assertTextContains("已回答")
+        custom.assertDoesNotExist()
+        compose.onNodeWithText("第一项 · 第二项 · 还有一项").assertExists()
+    }
+
+    @Test fun `只有有效取消邀请可操作且不支持回答有独立提示`() {
+        val offer = card(AgentQuestionItem("q", "填写你的选择")).copy(replyUnsupported = true, canCancel = true)
+        var current by mutableStateOf(offer)
+        var online by mutableStateOf(true)
+        val actions = mutableListOf<AgentQuestionAction>()
+        render({ current }, { online }) { _, _, action -> actions += action }
+        val cancel = compose.onNodeWithTag(AgentQuestionCardTags.CANCEL)
+        val status = compose.onNodeWithTag(AgentQuestionCardTags.STATUS)
+        compose.onNodeWithTag(AgentQuestionCardTags.SUBMIT).assertDoesNotExist()
+        status.assertTextContains("当前连接不支持通过卡片回答")
+        cancel.performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(AgentQuestionAction.Cancel), actions)
+            online = false
+        }
+        cancel.assertDoesNotExist()
+        compose.runOnIdle {
+            online = true
+            current = offer.copy(deadlineAtMillis = 1L)
+        }
+        cancel.assertDoesNotExist()
+        status.assertTextContains("回答期限已过")
+        compose.runOnIdle { current = offer.copy(state = AgentQuestionState.CANCELLED) }
+        cancel.assertDoesNotExist()
+        status.assertTextContains("已取消")
+    }
+
+    private fun card(vararg items: AgentQuestionItem) = AgentQuestionCard(
+        AgentQuestionId("question-1"), "thread-1", AgentQuestionForm(questions = items.toList()),
+        requestedAt = 2L, canSubmit = true,
+    )
+
+    private fun render(
+        card: () -> AgentQuestionCard,
+        online: () -> Boolean = { true },
+        onAction: AgentQuestionActionHandler,
+    ) = compose.setContent {
+        MaterialTheme {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                TimelineDisplayRow(
+                    TimelineDisplayItem.Question(card()), onDecide = { _, _ -> },
+                    timing = rememberExecutionTimingStore(threadId = "thread-1"),
+                    questionActionsAvailable = online(), onQuestionAction = onAction,
+                )
+            }
+        }
+    }
+}

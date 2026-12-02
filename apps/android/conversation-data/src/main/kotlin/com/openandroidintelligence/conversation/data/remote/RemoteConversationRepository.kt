@@ -46,8 +46,11 @@ class RemoteConversationRepository(
     private val lifetime = SupervisorJob(parentScope.coroutineContext[Job])
     private val scope = CoroutineScope(parentScope.coroutineContext + lifetime)
     private val projections = ConcurrentHashMap<String, RemoteTimelineProjection>()
-    private val follows = ConcurrentHashMap<String, Job>()
-    private val ready = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
+    private class SessionFollow {
+        val ready = CompletableDeferred<Unit>()
+        lateinit var job: Job
+    }
+    private val follows = ConcurrentHashMap<String, SessionFollow>()
     private enum class IdentityResolution { PROMPT_FINISHED, TURN_ENDED }
     private data class PendingTurn(
         val message: OutgoingMessage,
@@ -132,6 +135,7 @@ class RemoteConversationRepository(
     override val generationId: StateFlow<String?> = generation.generationId
     override val generationState: StateFlow<GenerationState> = generation.generationState
     private val approvals = RemoteApprovalInbox(clock)
+    private val questions = RemoteQuestionInbox(clock)
     private val held = ConcurrentHashMap<String, LinkedHashMap<String, OutgoingMessage>>()
     private val deliveryLocks = ConcurrentHashMap<String, Mutex>()
     // 串行化同一会话内的投影推进、事件发布与状态快照更新，防止回执与终态在不同协程间错位。
@@ -155,6 +159,11 @@ class RemoteConversationRepository(
 
     init {
         require(workspace.endpoint.key.backendId.value == carrier.backend) { "REMOTE_BACKEND_MISMATCH" }
+        carrier.questionRemovals()?.let { removals ->
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                removals.collect { update -> if (isCurrent()) questions.remove(update) }
+            }
+        }
         commandAnnouncements = carrier.commandAnnouncements(workspace)
         commandAnnouncements?.let { announcements ->
             // 同一订阅贯穿创建和实时阶段，避免等待开流时漏收或让旧帧覆盖新值。
@@ -219,6 +228,7 @@ class RemoteConversationRepository(
         private val activeThread: () -> String?,
     ) : ConversationRepository by repository, StreamHealthSource by repository,
         EventCommitBarrier by repository, MessageOutcomeQuery by repository, GenerationTracker, AutoCloseable {
+        @Volatile private var closed = false
         private val generation = RemoteGenerationState()
         private val activeStreamFailure = MutableStateFlow<ConversationStreamFailure?>(null)
         override val streamFailureDetail: Flow<ConversationStreamFailure?> = activeStreamFailure.asStateFlow()
@@ -250,10 +260,17 @@ class RemoteConversationRepository(
             return repository.cancelGeneration(id, generationId, requestId)
         }
 
+        override suspend fun submitQuestionAction(
+            conversationId: String, questionId: AgentQuestionId, action: AgentQuestionAction,
+        ): Boolean = repository.submitQuestionAction(conversationId, questionId, action) {
+            if (closed) null else activeThread()
+        }
+
         override suspend fun submitApprovalDecision(approvalId: ApprovalId, choice: ApprovalChoice): ApprovalSubmissionResult =
             repository.submitApprovalDecision(approvalId, choice, activeThread)
 
         override fun close() {
+            closed = true
             repository.surfaces.remove(this)
             generation.close()
             activeStreamFailure.value = null
@@ -407,14 +424,27 @@ class RemoteConversationRepository(
     }
 
     private suspend fun ensureFollow(id: String) {
-        val opened = ready.computeIfAbsent(id) { CompletableDeferred() }
-        follows.computeIfAbsent(id) {
-            scope.launch {
+        val binding = follows.computeIfAbsent(id) {
+            val follow = SessionFollow()
+            val opened = follow.ready
+            follow.job = scope.launch(start = CoroutineStart.LAZY) {
                 sharedStreamHealth.value = StreamHealth.CONNECTING
                 try {
                     val sessionId = RemoteLocalIds.decode(id)
                     carrier.followWithApprovalSource(sessionId).collect { frame ->
                         current()
+                        frame.questionUpdate?.let { update ->
+                            val turn = projection(id).let { target ->
+                                synchronized(target) {
+                                    target.generationId?.takeIf {
+                                        target.generationState in setOf(GenerationState.RUNNING, GenerationState.QUEUED)
+                                    }
+                                }
+                            }
+                            questions.accept(id, update, turn)
+                            return@collect
+                        }
+                        if (frame.value.text("type") == "remote-stream-closed") questions.disconnect(id)
                         if (frame.value.text("type") == "remote-stream-ready") {
                             streamFailures.remove(id)
                             activeConversationChanged()
@@ -459,6 +489,18 @@ class RemoteConversationRepository(
                                     ?.let { it.first to target.submittedGenerationId }
                                 decoded to ended
                             }
+                            if (carrier.supportsAgentQuestions) {
+                                synchronized(target) {
+                                    val turnId = target.generationId
+                                    if (turnId != null) {
+                                        if (ended != null) {
+                                            questions.endTurn(id, turnId, target.generationState == GenerationState.CANCELLED, ended.second)
+                                        } else if (target.generationState == GenerationState.RUNNING) {
+                                            questions.bindTurn(id, turnId)
+                                        }
+                                    }
+                                }
+                            }
                             if (ended != null) {
                                 val notice = streamFailures[id]
                                 val terminal = synchronized(target) { target.terminal(ended.first) }
@@ -500,10 +542,20 @@ class RemoteConversationRepository(
                     streamFailures[id] = ConversationStreamFailure(id, detail)
                     activeConversationChanged()
                     if (!opened.isCompleted) opened.completeExceptionally(ConversationFailureException(detail))
+                } finally {
+                    questions.disconnect(id)
+                    if (!opened.isCompleted) opened.completeExceptionally(RemoteSessionException("REMOTE_STREAM_CLOSED"))
+                    follows.remove(id, follow)
                 }
             }
+            follow
         }
-        opened.await()
+        binding.job.start()
+        if (binding.job.isCancelled && !binding.ready.isCompleted) {
+            binding.ready.cancel()
+            follows.remove(id, binding)
+        }
+        binding.ready.await()
     }
     private suspend fun publish(id: String, event: VerifiedConversationEvent) {
         current()
@@ -883,6 +935,19 @@ class RemoteConversationRepository(
             projection(conversationId).rows.values.firstOrNull { it.clientMessageId == clientMessageId }
         } ?: throw java.io.IOException("REMOTE_MESSAGE_QUERY_UNAVAILABLE")
     }
+    override fun observeAgentQuestions(conversationId: String): Flow<List<AgentQuestionCard>> =
+        if (carrier.supportsAgentQuestions) questions.observe(conversationId) else flowOf(emptyList())
+
+    override suspend fun submitQuestionAction(
+        conversationId: String, questionId: AgentQuestionId, action: AgentQuestionAction,
+    ): Boolean = submitQuestionAction(conversationId, questionId, action, activeConversationId)
+
+    private suspend fun submitQuestionAction(
+        conversationId: String, questionId: AgentQuestionId, action: AgentQuestionAction, activeThread: () -> String?,
+    ): Boolean = questions.submit(conversationId, questionId, action) {
+        isCurrent() && activeThread() == conversationId
+    }
+
     override suspend fun submitApprovalDecision(approvalId: ApprovalId, choice: ApprovalChoice): ApprovalSubmissionResult =
         submitApprovalDecision(approvalId, choice, activeConversationId)
 
@@ -964,6 +1029,7 @@ class RemoteConversationRepository(
         }
         sharedStreamHealth.value = StreamHealth.IDLE
         approvals.clear()
+        questions.close()
         pending.clear()
         acceptedUserMessages.clear()
         sessionLocks.clear()

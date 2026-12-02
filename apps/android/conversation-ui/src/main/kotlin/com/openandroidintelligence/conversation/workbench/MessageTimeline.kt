@@ -859,19 +859,19 @@ fun TimelineDisplayRow(
     evidenceOwner: Any? = null,
     presentations: StreamingPresentationRegistry? = null,
     toolCardRevealTracker: ToolCardRevealTracker? = LocalToolCardRevealTracker.current,
+    questionActionsAvailable: Boolean = true,
+    onQuestionAction: AgentQuestionActionHandler? = null,
 ) {
     val inheritedPreviewScope = LocalImagePreviewScope.current
-    if (GatewayLog.protocolEvidenceEnabled) {
-        val entry = when (item) {
-            is TimelineDisplayItem.Single -> item.entry
-            is TimelineDisplayItem.Execution -> item.run.finalEntry
-        }
+    val entry = if (GatewayLog.protocolEvidenceEnabled) when (item) {
+        is TimelineDisplayItem.Single -> item.entry
+        is TimelineDisplayItem.Execution -> item.run.finalEntry
+        is TimelineDisplayItem.Question -> null
+    } else null
+    if (entry != null) {
         val steps = (item as? TimelineDisplayItem.Execution)?.run?.steps.orEmpty()
         val hasContent = entry.text.isNotBlank() || entry.attachments.isNotEmpty() || steps.isNotEmpty()
-        val streaming = when (item) {
-            is TimelineDisplayItem.Single -> entry.isStreaming
-            is TimelineDisplayItem.Execution -> item.run.isStreaming
-        }
+        val streaming = (item as? TimelineDisplayItem.Execution)?.run?.isStreaming ?: entry.isStreaming
         val unknownStep = steps.filterIsInstance<ExecutionStep.ToolCall>()
             .any { it.block.executionStatus == NativeExecutionStatus.UNKNOWN }
         var observed by rememberSaveable(evidenceOwner, item.key, entry.clientMessageId, entry.generationId) { mutableIntStateOf(0) }
@@ -943,6 +943,17 @@ fun TimelineDisplayRow(
                     onRequestOriginalAttachment = onRequestOriginalAttachment,
                     onOpenAttachmentPreview = onOpenAttachmentPreview,
                 )
+
+                is TimelineDisplayItem.Question -> key(evidenceOwner) {
+                    AgentQuestionCardView(
+                        card = item.card,
+                        actionsAvailable = questionActionsAvailable,
+                        onAction = onQuestionAction?.let { dispatch ->
+                            { action -> dispatch(item.card.conversationId, item.card.id, action) }
+                        },
+                        modifier = modifier,
+                    )
+                }
             }
         }
     }

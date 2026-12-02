@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.gateway.remote.question.RemoteQuestionUpdate
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.conversation.model.ConversationFailure
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
@@ -20,6 +21,9 @@ interface RemoteSessionCarrier {
     val channel: RemoteRpcChannel
     val backend: String
     val capabilities: Set<SessionCapability>
+    /** 只有已接通结构化提问的载体才进入问答状态流。 */
+    val supportsAgentQuestions: Boolean get() = false
+    fun questionRemovals(): Flow<RemoteQuestionUpdate.Ended>? = null
     suspend fun workspaces(): List<RemoteWorkspace>
     suspend fun sessions(workspace: RemoteWorkspace, page: PageRequest): RemoteSessionPage
     suspend fun create(workspace: RemoteWorkspace): RemoteSessionRow

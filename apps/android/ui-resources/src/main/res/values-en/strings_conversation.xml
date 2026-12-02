@@ -60,4 +60,26 @@
     <string name="conv_failure_close">Close</string>
 
     <string name="conv_workspace_switch_cd">Switch to workspace %1$s</string>
+
+    <!-- Agent 问答时间线卡 -->
+    <string name="agent_question_title">Question from the agent</string>
+    <string name="agent_question_pending">Awaiting an answer</string>
+    <string name="agent_question_submitting">Submitting…</string>
+    <string name="agent_question_confirming">Waiting to confirm the submission</string>
+    <string name="agent_question_queued">Queued for processing</string>
+    <string name="agent_question_queued_next_turn">Queued for the next turn</string>
+    <string name="agent_question_next_turn">The answer will be processed in the next turn</string>
+    <string name="agent_question_answered">Answered</string>
+    <string name="agent_question_cancelled">Canceled</string>
+    <string name="agent_question_closed">Question closed</string>
+    <string name="agent_question_retryable">The last action did not complete. You can try again.</string>
+    <string name="agent_question_deadline_reached">The response deadline has passed</string>
+    <string name="agent_question_reply_unsupported">The current connection does not support answering from this card</string>
+    <string name="agent_question_offline">Reconnect to respond</string>
+    <string name="agent_question_custom_choice">Custom answer</string>
+    <string name="agent_question_custom_answer">Enter a custom answer</string>
+    <string name="agent_question_submit">Submit answers</string>
+    <string name="agent_question_cancel">Cancel questions</string>
+    <string name="agent_question_bridge_truncated">Some questions could not be shown here. Open the main app to view them.</string>
+    <string name="agent_question_bridge_payload_too_large">This answer is too large to send from the assistant. You can answer in the main app.</string>
 </resources>

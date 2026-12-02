@@ -4,18 +4,27 @@ import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import com.openandroidintelligence.gateway.remote.question.HarnessQuestionAdapter
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.merge
 
 /** Harness 只走官方 Session V3；不经过 Codex 或 ACP 的虚拟 Harness。 */
 class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessionCarrier {
@@ -26,6 +35,8 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         SessionCapability.CREATE, SessionCapability.SEND, SessionCapability.STREAM, SessionCapability.CANCEL,
         SessionCapability.STEER, SessionCapability.APPROVAL, SessionCapability.MODEL_SELECTION,
         SessionCapability.EFFORT_SELECTION, SessionCapability.RENAME) else emptySet()
+
+    override val supportsAgentQuestions: Boolean get() = "harness.remote.v3" in channel.capabilities
 
     private suspend fun invoke(endpoint: String, args: JsonValue.JObject = obj()): JsonValue =
         wire.call(obj("endpoint" to endpoint, "payload" to obj("args" to args))).unwrapResult().unwrapResult()
@@ -76,17 +87,52 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         return harnessHistoryPage(result)
     }
 
-    override fun follow(sessionId: String): Flow<JsonValue> = followWithApprovalSource(sessionId).map { it.value }
+    override fun follow(sessionId: String): Flow<JsonValue> =
+        followWithApprovalSource(sessionId).filter { it.questionUpdate == null }.map { it.value }
 
-    override fun followWithApprovalSource(sessionId: String): Flow<RemoteFollowFrame> = merge(
-        stream("session/follow", obj("request" to obj("address" to obj("kind" to "session", "sessionId" to sessionId),
-            "assistantStream" to true))).map { RemoteFollowFrame(it, approvalJournal = true) }, eventStream())
+    override fun followWithApprovalSource(sessionId: String): Flow<RemoteFollowFrame> = channelFlow {
+        val questionLifetime = SupervisorJob(coroutineContext[Job])
+        val questions = HarnessQuestionAdapter(
+            sessionId,
+            CoroutineScope(coroutineContext + questionLifetime),
+            call = { endpoint, args -> wire.call(obj("endpoint" to endpoint, "payload" to obj("args" to args))) },
+            attachWait = { args -> stream("userQuestions/attachWait", args).filter { !it.isCarrierMarker() } },
+            emit = { send(RemoteFollowFrame(JsonValue.JNull, questionUpdate = it)) },
+        )
+        val control = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                stream("session/control", obj()).collect(questions::acceptProjection)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // 旧 Host 的控制流不可用时，保留原有消息和审批订阅。
+                GatewayLog.protocolEvidence("question.control", mapOf("code" to "QUESTION_CONTROL_UNAVAILABLE"))
+            }
+        }
+        val events = launch(start = CoroutineStart.UNDISPATCHED) {
+            eventStream(questions).collect { send(it) }
+        }
+        try {
+            stream("session/follow", obj("request" to obj("address" to obj("kind" to "session", "sessionId" to sessionId),
+                "assistantStream" to true))).collect { value ->
+                questions.acceptProjection(value)
+                send(RemoteFollowFrame(value, approvalJournal = true))
+            }
+        } finally {
+            questionLifetime.cancel()
+            events.cancel()
+            control.cancel()
+        }
+    }
 
-    private fun eventStream(): Flow<RemoteFollowFrame> = flow {
+    private fun JsonValue.isCarrierMarker(): Boolean = text("type") in setOf("remote-stream-ready", "remote-stream-closed")
+
+    private fun eventStream(questions: HarnessQuestionAdapter): Flow<RemoteFollowFrame> = flow {
         var clientId: String? = null
         var source: RemoteApprovalSource? = null
         try {
             stream("\$events", obj()).collect { value ->
+                questions.acceptEvent(value)
                 when (value.text("type")) {
                     "remote-stream-ready" -> Unit
                     "remote-stream-closed" -> source?.close()

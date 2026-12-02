@@ -6,6 +6,7 @@ import com.openandroidintelligence.conversation.model.ApprovalSubmissionOutcome
 import com.openandroidintelligence.conversation.model.ApprovalSubmissionResult
 import com.openandroidintelligence.conversation.model.asChoice
 import com.openandroidintelligence.conversation.model.toOutcome
+import com.openandroidintelligence.gateway.remote.question.RemoteQuestionUpdate
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.JsonValue
@@ -14,6 +15,7 @@ class RemoteFollowFrame internal constructor(
     val value: JsonValue,
     internal val approvalSource: RemoteApprovalSource? = null,
     internal val approvalJournal: Boolean = false,
+    internal val questionUpdate: RemoteQuestionUpdate? = null,
 )
 
 /** 每条订阅使用独立答复目标，关闭或改换身份后旧请求仍绑定原订阅。 */

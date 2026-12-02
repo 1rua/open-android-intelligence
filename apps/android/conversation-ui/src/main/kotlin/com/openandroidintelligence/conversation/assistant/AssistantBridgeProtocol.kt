@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.assistant
 
+import com.openandroidintelligence.conversation.model.AgentQuestionCard
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.ApprovalId
 import com.openandroidintelligence.conversation.model.ApprovalOption
@@ -51,6 +52,7 @@ val ASSISTANT_BRIDGE_ALLOWED_KEYS: Set<String> = setOf(
     // 屏幕/拍照附件的展示文件名：主进程原先硬编码「assist-screen.png」，
     // 拍照来源需要区分，否则相册里会同时出现多张同名不同内容的图。
     "filename",
+    ASSISTANT_QUESTION_PAYLOAD_KEY,
 )
 
 /**
@@ -313,6 +315,9 @@ data class AssistantStateDto(
     val generationId: String? = null,
     val sessionReady: Boolean = connected,
     val sendReceipt: AssistantSendReceiptDto? = null,
+    val questionNavigationEpoch: Long? = null,
+    val agentQuestions: List<AgentQuestionCard> = emptyList(),
+    val agentQuestionsTruncated: Boolean = false,
 )
 
 // ---------------------------------------------------------------------------
@@ -333,6 +338,9 @@ fun encodeState(state: AssistantStateDto): String = JSONObject().apply {
     put("creatingThread", state.creatingThread)
     put("draft", state.draft)
     state.activeThread?.let { put("activeThread", it) }
+    state.questionNavigationEpoch?.let { put("questionNavigationEpoch", it) }
+    if (state.agentQuestions.isNotEmpty()) put("agentQuestions", state.agentQuestions.toJsonArray { it.toQuestionJson() })
+    if (state.agentQuestionsTruncated) put("agentQuestionsTruncated", true)
     put("timeline", state.timeline.toJsonArray { entry -> entry.toJson() })
     put("timelineTruncated", state.timelineTruncated)
     put("attachments", state.attachments.toJsonArray { attachment -> attachment.toJson() })
@@ -371,6 +379,11 @@ private fun parseState(root: JSONObject): AssistantStateDto = AssistantStateDto(
     creatingThread = root.optBoolean("creatingThread", false),
     draft = root.stringOrEmpty("draft"),
     activeThread = root.stringOrNull("activeThread"),
+    questionNavigationEpoch = (root.opt("questionNavigationEpoch") as? Number)?.toLong()?.takeIf { it >= 0L },
+    agentQuestions = root.optJSONArray("agentQuestions").objects().mapNotNull { question ->
+        runCatching { question.toQuestionCard() }.getOrNull()
+    }.filter { it.conversationId == root.stringOrNull("activeThread") },
+    agentQuestionsTruncated = root.optBoolean("agentQuestionsTruncated"),
     timeline = root.optJSONArray("timeline").objects().map { it.toTimelineEntryDto() },
     timelineTruncated = root.optBoolean("timelineTruncated", false),
     attachments = root.optJSONArray("attachments").objects().map { it.toAttachmentDto() },
@@ -647,8 +660,21 @@ object AssistantWireBudget {
     /** 首尾保留比例：开头承载更多上下文，尾部保留最新结论。 */
     private const val HEAD_SHARE = 0.6
 
-    fun applyBudget(entries: List<TimelineEntry>, protectedMessageId: String? = null): Pair<List<TimelineEntry>, Boolean> {
-        if (entries.isEmpty()) return emptyList<TimelineEntry>() to false
+    class TimelineProjection internal constructor(
+        val entries: List<TimelineEntry>,
+        val truncated: Boolean,
+        val byteSize: Long,
+    )
+
+    fun applyBudget(entries: List<TimelineEntry>, protectedMessageId: String? = null): Pair<List<TimelineEntry>, Boolean> =
+        budgetTimeline(entries, protectedMessageId).let { it.entries to it.truncated }
+
+    fun budgetTimeline(
+        entries: List<TimelineEntry>,
+        protectedMessageId: String?,
+        maxPayloadBytes: Int = MAX_PAYLOAD_BYTES,
+    ): TimelineProjection {
+        if (entries.isEmpty()) return TimelineProjection(emptyList(), false, 2L)
         val lastIndex = entries.lastIndex
         val adjusted = entries.mapIndexed { index, entry ->
             // 流式尾条是仍在增长的增量，截掉中段会隐藏最新内容；尾条正文必须完整送达。
@@ -699,12 +725,12 @@ object AssistantWireBudget {
         }
 
         // 至少留下最后一条：即使预算仍不够，也宁可超限也不返回空时间线。
-        while (start < protectedIndex && timelineBytes(start) > MAX_PAYLOAD_BYTES) {
+        while (start < protectedIndex && timelineBytes(start) > maxPayloadBytes) {
             start += 1
             dropped = true
         }
 
-        return adjusted.subList(start, adjusted.size).toList() to dropped
+        return TimelineProjection(adjusted.subList(start, adjusted.size).toList(), dropped, timelineBytes(start))
     }
 
     /** 测量一组条目编码成时间线 JSON 的实际字节数；与 [applyBudget] 共用同一编码。 */

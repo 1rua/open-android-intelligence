@@ -13,8 +13,20 @@ import android.os.Messenger
 import android.os.ParcelFileDescriptor
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_ALLOWED_KEYS
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSION
+import com.openandroidintelligence.conversation.assistant.ASSISTANT_QUESTION_COMMAND
+import com.openandroidintelligence.conversation.assistant.ASSISTANT_QUESTION_PAYLOAD_KEY
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffState
+import com.openandroidintelligence.conversation.assistant.AssistantQuestionCommand
+import com.openandroidintelligence.conversation.assistant.AssistantStateDto
+import com.openandroidintelligence.conversation.assistant.decodeQuestionCommand
+import com.openandroidintelligence.conversation.assistant.encodeState
+import com.openandroidintelligence.conversation.model.AgentQuestionAction
+import com.openandroidintelligence.conversation.model.AgentQuestionAnswer
+import com.openandroidintelligence.conversation.model.AgentQuestionCard
+import com.openandroidintelligence.conversation.model.AgentQuestionForm
+import com.openandroidintelligence.conversation.model.AgentQuestionId
+import com.openandroidintelligence.conversation.model.AgentQuestionItem
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
 import org.junit.After
@@ -95,6 +107,34 @@ class AssistantBridgeClientTest {
     @After fun cleanup() {
         client?.dispose()
         shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @Test fun `通过 Messenger 投递问答动作且上一导航代次和助理会话失效`() {
+        val id = AgentQuestionId("question")
+        val card = AgentQuestionCard(id, "thread", AgentQuestionForm(questions = listOf(AgentQuestionItem("q", "填空"))),
+            requestedAt = 1L, canSubmit = true, canCancel = true)
+        val frame = AssistantStateDto(revision = 1L, connected = true, sessionId = "session-a",
+            activeThread = "thread", questionNavigationEpoch = 2L, agentQuestions = listOf(card))
+        val target = connect(encodeState(frame))
+        assertEquals(listOf(card), target.state.value.agentQuestions)
+        val action = AgentQuestionAction.Answer(listOf(AgentQuestionAnswer("q", customText = "原回答")))
+        assertTrue(target.submitQuestionAction("session-a", "thread", 2L, id, action))
+        assertTrue(target.submitQuestionAction("session-a", "thread", 2L, id, AgentQuestionAction.Cancel))
+        shadowOf(Looper.getMainLooper()).idle()
+        val questionCommands = sent.filter { it.getString("command") == ASSISTANT_QUESTION_COMMAND }
+        assertEquals(listOf(
+            AssistantQuestionCommand("session-a", "thread", 2L, id, action),
+            AssistantQuestionCommand("session-a", "thread", 2L, id, AgentQuestionAction.Cancel),
+        ), questionCommands.map { decodeQuestionCommand(it.getString(ASSISTANT_QUESTION_PAYLOAD_KEY)!!) })
+        assertTrue(questionCommands.all { it.keySet().all(ASSISTANT_BRIDGE_ALLOWED_KEYS::contains) })
+        assertEquals(listOf(card), target.state.value.agentQuestions)
+
+        publish(ASSISTANT_BRIDGE_VERSION, encodeState(frame.copy(revision = 2L, questionNavigationEpoch = 3L)))
+        assertFalse(target.submitQuestionAction("session-a", "thread", 2L, id, action))
+        publish(ASSISTANT_BRIDGE_VERSION, encodeState(frame.copy(revision = 3L, sessionId = "session-b")))
+        assertFalse(target.submitQuestionAction("session-a", "thread", 2L, id, action))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(2, sent.count { it.getString("command") == ASSISTANT_QUESTION_COMMAND })
     }
 
     @Test fun handshakeAndEveryCommandCarryTheV2VersionAndWhitelistedFields() {

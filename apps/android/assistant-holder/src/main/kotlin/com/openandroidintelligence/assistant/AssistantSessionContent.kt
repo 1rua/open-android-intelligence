@@ -22,6 +22,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import com.openandroidintelligence.conversation.assistant.AssistantAttachmentDto
 import com.openandroidintelligence.ui.resources.R as UiR
+import com.openandroidintelligence.conversation.workbench.AgentQuestionActionHandler
 import com.openandroidintelligence.conversation.workbench.ComposerAttachmentOverlay
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.conversation.voice.VoiceRecorder
@@ -191,6 +192,15 @@ internal fun AssistantSessionContent(
                     onCropRejected = { client.showAdvisory(context.getString(UiR.string.assistant_selection_crop_too_small)) },
                 )
             } else if (frozenSource == null) {
+                // 捕获绘制时的身份，让旧卡片的点击无法借用新会话凭据。
+                val questionSessionId = state.sessionId
+                val questionEpoch = state.questionNavigationEpoch
+                val onQuestionAction: AgentQuestionActionHandler? =
+                    if (state.canInteract && questionSessionId != null && questionEpoch != null) {
+                        { conversationId, questionId, action ->
+                            client.submitQuestionAction(questionSessionId, conversationId, questionEpoch, questionId, action)
+                        }
+                    } else null
                 AssistantSessionRoot(
                     // 根 Box 在**无界高度**下测量（窗口高度由它的测量结果决定），
                     // 默认从顶部开始排就会把内容顶到窗口上沿，输入栏与卡片之间出现空隙。
@@ -218,7 +228,8 @@ internal fun AssistantSessionContent(
                     // 生成状态必须一起传：执行段的终态折叠与流式光标都依赖它。
                     generation = state.generationState,
                     generationId = state.generationId,
-                    notice = state.advisory ?: state.notice.takeIf { it.isNotBlank() },
+                    notice = state.advisory ?: state.notice.takeIf { it.isNotBlank() }
+                        ?: if (state.agentQuestionsTruncated) context.getString(UiR.string.agent_question_bridge_truncated) else null,
                     onDismissNotice = if (state.advisory != null) client::clearAdvisory else null,
                     previews = previews,
                     initialText = initialText,
@@ -247,6 +258,8 @@ internal fun AssistantSessionContent(
                     attachments = attachments,
                     onRemoveAttachment = { draftId -> client.removeAttachment(draftId) },
                     onDecide = { approvalId, choice -> client.decideApproval(approvalId, choice) },
+                    agentQuestions = state.agentQuestions,
+                    onQuestionAction = onQuestionAction,
                     onStartScreenSelection = onStartSelection,
                     onOpenApp = onOpenApp,
                     onRequestHandoff = onRequestHandoff,
