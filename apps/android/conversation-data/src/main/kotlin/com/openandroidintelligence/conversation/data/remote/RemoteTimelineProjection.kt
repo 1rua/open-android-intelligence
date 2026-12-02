@@ -1742,6 +1742,12 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                         val request = update.nonBlankText("clientRequestId")?.let { "request:$it" }
                         if (explicitId != null && request != null && request == submittedGenerationId && request == previousGeneration) {
                             bindSubmittedGeneration(request, explicitId)
+                        } else if (backend == "cursor" && explicitId != null && previousGeneration != null &&
+                            previousGeneration.startsWith("acp-turn:$acpProjectionId:") &&
+                            terminal(previousGeneration) == null && terminal(explicitId) == null
+                        ) {
+                            // 接管后的正文没有轮次 ID，首个对应终态才携带 Host 的轮次 ID。
+                            bindSubmittedGeneration(previousGeneration, explicitId)
                         }
                         val terminalId = explicitId ?: generationId ?: acpMessageId ?: nextAcpId("acp-turn")
                         if (generationId == null) generationId = terminalId

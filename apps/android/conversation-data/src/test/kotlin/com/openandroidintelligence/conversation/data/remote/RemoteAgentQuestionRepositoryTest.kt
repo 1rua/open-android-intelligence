@@ -4,6 +4,7 @@ import com.openandroidintelligence.conversation.model.AgentQuestionAction
 import com.openandroidintelligence.conversation.model.AgentQuestionAnswer
 import com.openandroidintelligence.conversation.model.AgentQuestionCard
 import com.openandroidintelligence.conversation.model.AgentQuestionState
+import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.remote.AgentEndpoint
 import com.openandroidintelligence.conversation.remote.BackendId
@@ -144,6 +145,45 @@ class RemoteAgentQuestionRepositoryTest {
         } finally {
             repository.close()
         }
+    }
+
+    @Test fun `Cursor 接管后的本地流式轮次可接收 Host 的同轮取消`() = runTest {
+        val channel = Channel()
+        val repository = repository(AcpSessionCarrier(channel, "cursor"))
+        try {
+            repository.timeline(threadId, PageRequest())
+            channel.cursorUpdate("prompt_completed", "turnId" to "older-turn", "stopReason" to "end_turn")
+            runCurrent()
+            channel.cursorUpdate("agent_message_chunk", "content" to obj("type" to "text", "text" to "已接管的回复"))
+            runCurrent()
+            assertEquals(GenerationState.RUNNING, repository.generationState.value)
+            channel.frame(obj("method" to "cursor/ask_question", "params" to obj(
+                "sessionId" to sessionId, "requestHandle" to "取消的题", "questions" to listOf(question),
+            )), "agent.acp", null)
+            runCurrent()
+            channel.events.emit(RemoteRpcEvent("attention.follow.event", obj("type" to "remove", "revision" to 2,
+                "itemId" to "acp:cursor:approval:取消的题")))
+            runCurrent()
+            assertEquals(AgentQuestionState.CLOSED, repository.cards().value.single().state)
+
+            channel.cursorUpdate("prompt_completed", "turnId" to "older-turn", "stopReason" to "end_turn")
+            runCurrent()
+            assertEquals(GenerationState.RUNNING, repository.generationState.value)
+            assertEquals(AgentQuestionState.CLOSED, repository.cards().value.single().state)
+
+            channel.cursorUpdate("prompt_completed", "turnId" to "host-turn", "stopReason" to "cancelled")
+            runCurrent()
+            assertEquals(AgentQuestionState.CANCELLED, repository.cards().value.single().state)
+            assertEquals(GenerationState.CANCELLED, repository.generationState.value)
+        } finally {
+            repository.close()
+        }
+    }
+
+    private suspend fun Channel.cursorUpdate(type: String, vararg fields: Pair<String, Any?>) {
+        frame(obj("method" to "session/update", "params" to obj(
+            "sessionId" to sessionId, "update" to obj("sessionUpdate" to type, *fields),
+        )), "agent.acp", null)
     }
 
     @Test fun `多个 DSH 会话共用一个全局控制订阅`() = runTest {

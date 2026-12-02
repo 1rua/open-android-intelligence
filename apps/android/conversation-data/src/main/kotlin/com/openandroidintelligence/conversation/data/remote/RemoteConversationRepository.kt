@@ -506,12 +506,18 @@ class RemoteConversationRepository(
                                 approvals.accept(id, sessionId, frame)
                             } else emptyList()
                             val (decoded, ended) = synchronized(target) {
+                                val previousTurn = target.generationId
                                 val decoded = target.accept(frame.value)
                                 if (approvalEvents.any { it is VerifiedConversationEvent.ApprovalRequested || it is VerifiedConversationEvent.ApprovalTextFallback }) {
                                     target.markApprovalRequested()
                                 }
                                 val ended = target.terminalGeneration?.takeIf { it.first == target.generationId }
-                                    ?.let { it.first to target.submittedGenerationId }
+                                    ?.let { (turnId, _) ->
+                                        val adoptedAlias = previousTurn?.takeIf {
+                                            it != turnId && target.resolveGeneration(it) == turnId
+                                        }
+                                        turnId to (adoptedAlias ?: target.submittedGenerationId)
+                                    }
                                 decoded to ended
                             }
                             if (carrier.supportsAgentQuestions) {

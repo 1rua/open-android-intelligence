@@ -196,6 +196,17 @@ class RemoteQuestionInboxTest {
         }
     }
 
+    @Test fun `无轮次的问卷正常结束后不会被下一轮取消改写`() {
+        val inbox = RemoteQuestionInbox { 10L }
+        val flow = inbox.observe("会话")
+        inbox.accept("会话", offer { RemoteQuestionResult.ANSWERED }, null)
+        inbox.remove(attentionRemoval())
+        inbox.endTurn("会话", "已正常结束的轮次", cancelled = false)
+        inbox.bindTurn("会话", "下一轮")
+        inbox.endTurn("会话", "下一轮", cancelled = true)
+        assertEquals(AgentQuestionState.CLOSED, flow.value.single().state)
+    }
+
     @Test fun `答复在途时收件箱移除和重发不开放重复提交`() = runTest {
         val inbox = RemoteQuestionInbox { 10L }
         val flow = inbox.observe("会话")

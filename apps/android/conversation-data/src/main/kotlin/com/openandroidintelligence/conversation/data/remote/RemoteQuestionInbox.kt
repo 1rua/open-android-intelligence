@@ -123,6 +123,8 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
         session.entries.values.forEach { entry ->
             val matchesTurn = entry.turnId == null || entry.turnId == turnId || entry.turnId == submittedAlias
             val activeForTurn = matchesTurn && entry.followsTurn()
+            // 已结束的轮次不能把尚未绑定的问卷留给下一轮认领。
+            if (entry.turnId == null && (activeForTurn || entry.withdrawn)) entry.turnId = turnId
             if (cancelled && matchesTurn && (activeForTurn || entry.withdrawn)) {
                 // 明确中止立即停用问卷，同一次在途提交仍可用已确认答案补全。
                 entry.turnCancelled = true
