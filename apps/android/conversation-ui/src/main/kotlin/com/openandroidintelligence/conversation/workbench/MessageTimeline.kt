@@ -305,6 +305,7 @@ internal fun ConversationFailureRow(
     modifier: Modifier = Modifier,
     legacyCode: AgentMessageErrorCode? = null,
     subscription: Boolean = false,
+    onRetry: (() -> Unit)? = null,
 ) {
     val fields = remember(failure) {
         listOfNotNull(failure?.message, failure?.reason, failure?.details, failure?.rawText)
@@ -335,10 +336,15 @@ internal fun ConversationFailureRow(
         if (failure?.origin == ConversationFailureOrigin.LOCAL_TRANSPORT && fields.isNotEmpty()) {
             Text(fallback, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
         }
-        if (fullText.isNotBlank()) {
+        if (fullText.isNotBlank() || onRetry != null) {
             Row {
-                TextButton(onClick = { detailsOpen = true }) { Text(stringResource(UiR.string.conv_failure_details)) }
-                TextButton(onClick = { clipboard.setText(AnnotatedString(copyText)) }) { Text(copyLabel) }
+                if (onRetry != null) {
+                    TextButton(onClick = onRetry) { Text(stringResource(UiR.string.common_action_retry)) }
+                }
+                if (fullText.isNotBlank()) {
+                    TextButton(onClick = { detailsOpen = true }) { Text(stringResource(UiR.string.conv_failure_details)) }
+                    TextButton(onClick = { clipboard.setText(AnnotatedString(copyText)) }) { Text(copyLabel) }
+                }
             }
         }
     }

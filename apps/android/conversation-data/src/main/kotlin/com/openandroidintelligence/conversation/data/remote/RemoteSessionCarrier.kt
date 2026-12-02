@@ -30,9 +30,9 @@ interface RemoteSessionCarrier {
     /** 全连接的控制帧由仓储共享。打开单个会话时单独请求其历史快照。 */
     fun questionControlFrames(): Flow<JsonValue>? = null
     /** 为一个仓储建立共用的连接订阅，返回按会话打开跟随流的入口。 */
-    fun sessionFollows(scope: CoroutineScope): (String) -> Flow<RemoteFollowFrame> {
+    fun sessionFollows(scope: CoroutineScope): RemoteSessionFollows {
         val controls = questionControlFrames()?.shareIn(scope, SharingStarted.Lazily)
-        return { sessionId -> followWithApprovalSource(sessionId, controls) }
+        return RemoteSessionFollows(open = { sessionId -> followWithApprovalSource(sessionId, controls) })
     }
     suspend fun workspaces(): List<RemoteWorkspace>
     suspend fun sessions(workspace: RemoteWorkspace, page: PageRequest): RemoteSessionPage
@@ -69,6 +69,11 @@ interface RemoteSessionCarrier {
     suspend fun rename(sessionId: String, title: String): Unit = throw RemoteSessionException("RENAME_UNSUPPORTED")
     suspend fun archive(sessionId: String, archived: Boolean): Unit = throw RemoteSessionException("ARCHIVE_UNSUPPORTED")
 }
+
+class RemoteSessionFollows(
+    val open: (String) -> Flow<RemoteFollowFrame>,
+    val restoreSharedEvents: (() -> Unit)? = null,
+)
 
 data class RemoteWorkspace(val endpoint: AgentEndpoint, val path: String, val sessionIds: Set<String>? = null)
 data class RemoteSessionRow(val id: String, val title: String, val createdAt: Long, val updatedAt: Long,

@@ -812,6 +812,7 @@ fun WorkbenchScreen(
                                             failure = failure.failure,
                                             modifier = Modifier.padding(horizontal = Dimensions.SpaceMedium),
                                             subscription = true,
+                                            onRetry = if (failure.canRetry) controller::retryTimeline else null,
                                         )
                                     }
                                     PendingBatchStrip(state.pendingBatch)

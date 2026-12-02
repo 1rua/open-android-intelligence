@@ -126,6 +126,7 @@ class RemoteConversationRepository(
     private val inFlightEventBarriers = MutableStateFlow(0)
     private val sharedStreamHealth = MutableStateFlow(StreamHealth.IDLE)
     private val streamFailures = ConcurrentHashMap<String, ConversationStreamFailure>()
+    private val sharedEventFailures = ConcurrentHashMap<String, ConversationStreamFailure>()
     private val activeStreamFailure = MutableStateFlow<ConversationStreamFailure?>(null)
     override val streamFailureDetail: Flow<ConversationStreamFailure?> = activeStreamFailure
     override val streamHealth: Flow<StreamHealth> = streamHealthFor(activeStreamFailure)
@@ -207,10 +208,15 @@ class RemoteConversationRepository(
         }
     }
 
+    private fun streamFailureFor(id: String): ConversationStreamFailure? {
+        val failure = streamFailures[id]
+        return failure?.takeUnless { it.sessionNotice } ?: sharedEventFailures[id] ?: failure
+    }
+
     fun activeConversationChanged() {
         generation.publish {
             val id = activeConversationId()
-            activeStreamFailure.value = id?.let(streamFailures::get)
+            activeStreamFailure.value = id?.let(::streamFailureFor)
             snapshotFor(id)
         }
         surfaces.forEach(Surface::activeConversationChanged)
@@ -251,7 +257,7 @@ class RemoteConversationRepository(
 
         fun activeConversationChanged() = generation.publish {
             val id = activeThread()
-            activeStreamFailure.value = id?.let(repository.streamFailures::get)
+            activeStreamFailure.value = id?.let(repository::streamFailureFor)
             repository.snapshotFor(id)
         }
 
@@ -430,18 +436,28 @@ class RemoteConversationRepository(
     }
 
     private suspend fun ensureFollow(id: String) {
+        sessionFollows.restoreSharedEvents?.invoke()
         val binding = follows.computeIfAbsent(id) {
             val follow = SessionFollow()
             val opened = follow.ready
             follow.job = scope.launch(start = CoroutineStart.LAZY) {
                 sharedStreamHealth.value = StreamHealth.CONNECTING
-                var reopenAfterCleanClose = false
+                var openFailure: Throwable? = null
                 try {
                     // 先接上连接的移除通知，再让 Host 重发待答请求。
                     questionRemovalsReady.await()
                     val sessionId = RemoteLocalIds.decode(id)
-                    sessionFollows(sessionId).collect { frame ->
+                    sessionFollows.open(sessionId).collect { frame ->
                         current()
+                        frame.sharedEventsStatus?.let { status ->
+                            when (status) {
+                                RemoteSharedEventsStatus.Ready -> sharedEventFailures.remove(id)
+                                is RemoteSharedEventsStatus.Failed -> sharedEventFailures[id] =
+                                    ConversationStreamFailure(id, status.failure, sessionNotice = true, canRetry = true)
+                            }
+                            activeConversationChanged()
+                            return@collect
+                        }
                         frame.questionUpdate?.let { update ->
                             val turn = projection(id).let { target ->
                                 synchronized(target) {
@@ -541,22 +557,23 @@ class RemoteConversationRepository(
                         // 队列跟随原生任务状态，不依赖该轮是否由本机提交。
                         retryPendingDeliveries(id)
                     }
-                    reopenAfterCleanClose = carrier.supportsAgentQuestions
                 } catch (cancelled: CancellationException) {
-                    if (!opened.isCompleted) opened.completeExceptionally(cancelled)
+                    openFailure = cancelled
                     throw cancelled
                 } catch (cause: Exception) {
                     val detail = if (cause is RemoteRpcException && cause.origin == RemoteRpcFailureOrigin.LOCAL_TRANSPORT && cause.code == "RPC_TIMEOUT") {
                         ConversationFailure(ConversationFailureOrigin.UNKNOWN, cause.code)
                     } else cause.conversationFailure() ?: ConversationFailure(ConversationFailureOrigin.UNKNOWN)
-                    streamFailures[id] = ConversationStreamFailure(id, detail)
-                    activeConversationChanged()
-                    if (!opened.isCompleted) opened.completeExceptionally(ConversationFailureException(detail))
+                    streamFailures[id] = ConversationStreamFailure(id, detail, canRetry = carrier.supportsAgentQuestions)
+                    openFailure = ConversationFailureException(detail)
                 } finally {
                     questions.disconnect(id)
-                    if (!opened.isCompleted) opened.completeExceptionally(RemoteSessionException("REMOTE_STREAM_CLOSED"))
-                    // 失败后的聊天历史仍可读取。重新连接时，新仓储重新获取 Host 的待答请求。
-                    if (reopenAfterCleanClose) follows.remove(id, follow)
+                    // 先释放旧绑定，再唤醒等待开流的调用方。重试可让 Host 重新发送待答请求。
+                    if (carrier.supportsAgentQuestions) follows.remove(id, follow)
+                    if (openFailure is ConversationFailureException) activeConversationChanged()
+                    if (!opened.isCompleted) {
+                        opened.completeExceptionally(openFailure ?: RemoteSessionException("REMOTE_STREAM_CLOSED"))
+                    }
                 }
             }
             follow
@@ -1034,6 +1051,7 @@ class RemoteConversationRepository(
         eventSubscribers.clear()
         lifetime.cancelAndJoin()
         streamFailures.clear()
+        sharedEventFailures.clear()
         synchronized(commandLock) {
             commandCreations.clear()
             announcedCommands.value = emptyMap()

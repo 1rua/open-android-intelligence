@@ -202,6 +202,9 @@ data class AssistantApprovalDto(
     val options: List<AssistantApprovalOptionDto> = emptyList(),
 )
 
+internal fun AssistantApprovalDto.isActionable(): Boolean =
+    state == APPROVAL_WAITING || state.startsWith(APPROVAL_SUBMITTING_PREFIX)
+
 /** 当前账号投影；不含凭据。 */
 data class AssistantAccountDto(
     val profileId: String = "",
@@ -322,6 +325,8 @@ data class AssistantStateDto(
     val bridgeContentOmitted: Boolean = false,
     /** 草稿或附件未完整投影，不能使用当前浮层编辑或发送。 */
     val bridgeComposerOmitted: Boolean = false,
+    /** 当前会话的事件订阅失败，可请求重新加载时间线。 */
+    val canRetryTimeline: Boolean = false,
 )
 
 // ---------------------------------------------------------------------------
@@ -347,6 +352,7 @@ fun encodeState(state: AssistantStateDto): String = JSONObject().apply {
     if (state.agentQuestionsTruncated) put("agentQuestionsTruncated", true)
     if (state.bridgeContentOmitted) put("bridgeContentOmitted", true)
     if (state.bridgeComposerOmitted) put("bridgeComposerOmitted", true)
+    if (state.canRetryTimeline) put("canRetryTimeline", true)
     put("timeline", state.timeline.toJsonArray { entry -> entry.toJson() })
     put("timelineTruncated", state.timelineTruncated)
     put("attachments", state.attachments.toJsonArray { attachment -> attachment.toJson() })
@@ -392,6 +398,7 @@ private fun parseState(root: JSONObject): AssistantStateDto = AssistantStateDto(
     agentQuestionsTruncated = root.optBoolean("agentQuestionsTruncated"),
     bridgeContentOmitted = root.optBoolean("bridgeContentOmitted"),
     bridgeComposerOmitted = root.optBoolean("bridgeComposerOmitted"),
+    canRetryTimeline = root.optBoolean("canRetryTimeline"),
     timeline = root.optJSONArray("timeline").objects().map { it.toTimelineEntryDto() },
     timelineTruncated = root.optBoolean("timelineTruncated", false),
     attachments = root.optJSONArray("attachments").objects().map { it.toAttachmentDto() },

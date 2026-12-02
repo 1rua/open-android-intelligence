@@ -641,6 +641,7 @@ class AssistantBridgeService : Service() {
             creatingThread = state?.creatingThread == true,
             draft = if (shared) state?.draft.orEmpty() else "",
             activeThread = if (shared) state?.activeThreadId else null,
+            canRetryTimeline = state?.assistantTimelineRetryAvailable() == true,
             questionNavigationEpoch = state?.takeIf { it.isOnline && it.activeThreadId != null }?.timelineRequestEpoch,
             agentQuestions = questions,
             attachments = if (shared) state?.attachments.orEmpty().map { it.toAssistantDto() } else emptyList(),
@@ -756,6 +757,9 @@ internal fun noticeFor(message: String): AssistantNoticeDto {
     val stable = candidate.isNotEmpty() && candidate.all { it in 'A'..'Z' || it in '0'..'9' || it == '_' }
     return if (stable) AssistantNoticeDto(candidate, message) else AssistantNoticeDto("ASSISTANT_NOTICE", message)
 }
+
+internal fun WorkbenchUiState.assistantTimelineRetryAvailable(): Boolean =
+    streamFailureDetail?.let { it.conversationId == activeThreadId && it.canRetry } == true
 
 /** 交接结果 → 状态帧投影；身份字段供浮层构造打开主 App 的深链。 */
 internal fun AssistantHandoffResult.toDto(

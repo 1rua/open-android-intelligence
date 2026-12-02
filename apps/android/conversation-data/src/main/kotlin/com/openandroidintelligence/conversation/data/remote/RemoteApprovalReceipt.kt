@@ -4,6 +4,7 @@ import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.ApprovalOutcome
 import com.openandroidintelligence.conversation.model.ApprovalSubmissionOutcome
 import com.openandroidintelligence.conversation.model.ApprovalSubmissionResult
+import com.openandroidintelligence.conversation.model.ConversationFailure
 import com.openandroidintelligence.conversation.model.asChoice
 import com.openandroidintelligence.conversation.model.toOutcome
 import com.openandroidintelligence.gateway.remote.question.RemoteQuestionUpdate
@@ -16,10 +17,17 @@ class RemoteFollowFrame internal constructor(
     internal val approvalSource: RemoteApprovalSource? = null,
     internal val approvalJournal: Boolean = false,
     internal val questionUpdate: RemoteQuestionUpdate? = null,
+    internal val sharedEventsStatus: RemoteSharedEventsStatus? = null,
 )
 
-/** 每条订阅使用独立答复目标，关闭或改换身份后旧请求仍绑定原订阅。 */
+internal sealed interface RemoteSharedEventsStatus {
+    data object Ready : RemoteSharedEventsStatus
+    data class Failed(val failure: ConversationFailure) : RemoteSharedEventsStatus
+}
+
+/** 答复权限随本地订阅结束。重放同一个远端事件时，可用共同身份更新该审批的答复目标。 */
 internal class RemoteApprovalSource(
+    val identity: Any = Any(),
     private val send: suspend (String, Boolean) -> JsonValue,
 ) {
     @Volatile

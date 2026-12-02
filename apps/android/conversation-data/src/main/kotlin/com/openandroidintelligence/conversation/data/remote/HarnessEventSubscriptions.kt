@@ -1,6 +1,9 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.model.ConversationFailure
+import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.JsonValue
@@ -10,7 +13,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.ClosedSendChannelException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.isActive
@@ -31,28 +35,31 @@ internal class HarnessEventSubscriptions(
     }
 
     private class Pending(val sessionId: String, val event: String, var replay: JsonValue?)
+    private class Ready(val frame: JsonValue, val clientId: String, val approvalIdentity: Any)
 
     private val monitor = Any()
     private val connectionLock = synchronized(connectionLocks) { connectionLocks.getOrPut(channel, ::Mutex) }
     private val subscribers = mutableSetOf<Subscriber>()
     private val pending = mutableMapOf<String, Pending>()
-    private var ready: JsonValue? = null
+    private var approvalIdentity = Any()
+    private var ready: Ready? = null
     private var pump: Job? = null
+    private var closingDelivery: Job? = null
 
     fun forSession(sessionId: String): Flow<RemoteFollowFrame> = flow {
         val subscriber = Subscriber(sessionId)
         val (reader, replay) = synchronized(monitor) {
             subscribers += subscriber
             val replay = ready?.let { current ->
-                subscriber.approvalSource = approvalSource(subscriber, current.requiredText("clientId"))
+                subscriber.approvalSource = approvalSource(subscriber, current)
                 buildList {
-                    add(RemoteFollowFrame(current))
+                    add(RemoteFollowFrame(current.frame, sharedEventsStatus = RemoteSharedEventsStatus.Ready))
                     pending.values.filter { it.sessionId == sessionId }.forEach { request ->
                         request.replay?.let { add(RemoteFollowFrame(it, subscriber.approvalSource)) }
                     }
                 }
             }.orEmpty()
-            (pump ?: scope.launch(start = CoroutineStart.LAZY) { collectFrames() }.also { pump = it }) to replay
+            readerLocked() to replay
         }
         try {
             reader.start()
@@ -62,19 +69,36 @@ internal class HarnessEventSubscriptions(
             synchronized(monitor) {
                 subscribers -= subscriber
                 subscriber.approvalSource?.close()
-                subscriber.frames.close()
+                // 监听者已退出，取消缓冲区也会释放挂起的发送者。
+                subscriber.frames.cancel()
             }
         }
+    }
+
+    /** 已打开的会话也可重开事件流。正文与控制流继续使用原订阅。 */
+    fun restore() {
+        val reader = synchronized(monitor) { if (subscribers.isEmpty()) null else readerLocked() }
+        reader?.start()
+    }
+
+    private fun readerLocked(): Job {
+        pump?.let { return it }
+        val closing = closingDelivery
+        return scope.launch(start = CoroutineStart.LAZY) {
+            // 让旧关闭通知排在新客户端的就绪帧之前。
+            closing?.join()
+            collectFrames()
+        }.also { pump = it }
     }
 
     suspend fun replyQuestion(sessionId: String, args: JsonValue.JObject, isCurrent: () -> Boolean): JsonValue =
         reply(sessionId, args, "user-questions/request", isCurrent)
 
-    private fun approvalSource(subscriber: Subscriber, clientId: String): RemoteApprovalSource =
-        RemoteApprovalSource { eventId, allow ->
-            reply(subscriber.sessionId, obj("clientId" to clientId, "eventId" to eventId,
+    private fun approvalSource(subscriber: Subscriber, binding: Ready): RemoteApprovalSource =
+        RemoteApprovalSource(binding.approvalIdentity) { eventId, allow ->
+            reply(subscriber.sessionId, obj("clientId" to binding.clientId, "eventId" to eventId,
                 "outcome" to obj("kind" to "result", "value" to if (allow) "allowed-once" else "rejected")),
-                "approval/request") { subscriber in subscribers }
+                "approval/request") { subscriber in subscribers && ready === binding }
         }
 
     private suspend fun reply(
@@ -88,9 +112,9 @@ internal class HarnessEventSubscriptions(
         val response = sendResult(args) {
             synchronized(monitor) {
                 val current = pending[eventId]
-                if (!scope.isActive || !isCurrent() || ready?.text("clientId") != args.text("clientId") ||
+                if (!scope.isActive || !isCurrent() || ready?.clientId != args.text("clientId") ||
                     current?.sessionId != sessionId || current.event != event || current.replay == null
-                ) throw RemoteRpcException("PERMISSION_NOT_PENDING")
+                ) throw RemoteRpcException("PERMISSION_NOT_PENDING", RemoteDeliveryOutcome.NOT_SENT)
                 request = current
             }
         }
@@ -108,10 +132,14 @@ internal class HarnessEventSubscriptions(
         } catch (_: Exception) {
             GatewayLog.protocolEvidence("harness.events", mapOf("code" to "HARNESS_EVENTS_UNAVAILABLE"))
         } finally {
-            synchronized(monitor) {
-                closeSource()
-                pump = null
+            val notification = synchronized(monitor) {
+                val deliveries = closeSourceLocked()
+                scope.launch(start = CoroutineStart.LAZY) { deliver(deliveries) }.also {
+                    closingDelivery = it
+                    pump = null
+                }
             }
+            notification.start()
         }
     }
 
@@ -120,19 +148,20 @@ internal class HarnessEventSubscriptions(
             when (value.text("type")) {
                 "ready" -> {
                     val id = value.text("clientId")?.takeIf(String::isNotBlank)
-                    if (id == null) {
-                        closeSource()
-                        return
-                    }
-                    if (ready?.text("clientId") != id) {
+                        ?: throw RemoteSessionException("HARNESS_EVENTS_UNAVAILABLE")
+                    if (ready?.clientId != id) {
+                        // 新开流会换答复客户端，Host 重放的待处理事件仍使用原 eventId。
+                        // 若在同一条流内直接替换身份，则不复用旧答复权限。
+                        if (ready != null) approvalIdentity = Any()
+                        val binding = Ready(value, id, approvalIdentity)
+                        ready = binding
                         pending.clear()
                         subscribers.forEach {
                             it.approvalSource?.close()
-                            it.approvalSource = approvalSource(it, id)
+                            it.approvalSource = approvalSource(it, binding)
                         }
                     }
-                    ready = value
-                    subscribers.map { it to RemoteFollowFrame(value) }
+                    subscribers.map { it to RemoteFollowFrame(value, sharedEventsStatus = RemoteSharedEventsStatus.Ready) }
                 }
                 "waterfall" -> {
                     val event = value.text("event") ?: return
@@ -154,18 +183,20 @@ internal class HarnessEventSubscriptions(
                     val sessionId = value.array("args")?.firstOrNull()?.stringValue() ?: return
                     deliveriesFor(sessionId, value)
                 }
-                "remote-stream-closed" -> {
-                    closeSource()
-                    return
-                }
+                "remote-stream-closed" -> return
                 else -> approvalResolution(value)
             }
         }
+        deliver(deliveries)
+    }
+
+    private suspend fun deliver(deliveries: List<Pair<Subscriber, RemoteFollowFrame>>) {
         for ((subscriber, frame) in deliveries) {
             try {
                 subscriber.frames.send(frame)
-            } catch (_: ClosedSendChannelException) {
-                // 该会话在分发过程中已结束。
+            } catch (_: CancellationException) {
+                // 单个监听退出时继续分发。整个仓储关闭时则停止。
+                currentCoroutineContext().ensureActive()
             }
         }
     }
@@ -185,15 +216,16 @@ internal class HarnessEventSubscriptions(
         return deliveriesFor(request.sessionId, value)
     }
 
-    private fun closeSource() {
-        if (ready == null) return
+    private fun closeSourceLocked(): List<Pair<Subscriber, RemoteFollowFrame>> {
         ready = null
         pending.clear()
-        subscribers.forEach {
-            it.approvalSource?.close()
-            it.approvalSource = null
-            // 关闭时不能等待下游。若队列已满，结束此本地监听也会使问题源失效。
-            if (!it.frames.trySend(RemoteFollowFrame(obj("type" to "remote-stream-closed"))).isSuccess) it.frames.close()
+        val failure = ConversationFailure(ConversationFailureOrigin.UNKNOWN, "HARNESS_EVENTS_UNAVAILABLE")
+        val lost = RemoteFollowFrame(obj("type" to "remote-stream-closed"), sharedEventsStatus = RemoteSharedEventsStatus.Failed(failure))
+        // 作废旧答复权限。状态通知由分发协程排队，缓冲区已满也能继续收正文。
+        return subscribers.map { subscriber ->
+            subscriber.approvalSource?.close()
+            subscriber.approvalSource = null
+            subscriber to lost
         }
     }
 

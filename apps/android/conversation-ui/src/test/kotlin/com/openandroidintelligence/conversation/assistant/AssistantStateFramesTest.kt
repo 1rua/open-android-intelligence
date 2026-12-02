@@ -7,6 +7,12 @@ import com.openandroidintelligence.conversation.model.AgentQuestionForm
 import com.openandroidintelligence.conversation.model.AgentQuestionId
 import com.openandroidintelligence.conversation.model.AgentQuestionItem
 import com.openandroidintelligence.conversation.model.AgentQuestionState
+import com.openandroidintelligence.conversation.model.ApprovalChoice
+import com.openandroidintelligence.conversation.model.ApprovalId
+import com.openandroidintelligence.conversation.model.ApprovalOption
+import com.openandroidintelligence.conversation.model.ApprovalOptionStyle
+import com.openandroidintelligence.conversation.model.ApprovalRequest
+import com.openandroidintelligence.conversation.state.ApprovalCardState
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -73,6 +79,36 @@ class AssistantStateFramesTest {
         assertEquals(state.draft, fallback.draft)
     }
 
+    @Test fun `整帧缩减先保留待处理审批再使用剩余预算容纳历史问卷`() {
+        val active = question("active", "a".repeat(8 * 1024))
+        val history = List(7) { index ->
+            question("history-$index", "h".repeat(28 * 1024)).copy(
+                state = AgentQuestionState.CLOSED,
+                canSubmit = false,
+            )
+        }
+        val state = state().copy(agentQuestions = listOf(active) + history)
+        val pendingApproval = approvalEntry("command ".repeat(4 * 1024))
+        val liveText = "live".repeat(1024)
+
+        val frame = requireNotNull(AssistantStateFrames.build(
+            TOKEN,
+            state,
+            listOf(pendingApproval, entry(liveText)),
+            "live",
+        ))
+        val result = decodeAndCheck(frame)
+
+        assertEquals(listOf("approval", "live"), result.timeline.map { it.id })
+        assertEquals(liveText, result.timeline.single { it.id == "live" }.text)
+        assertTrue(result.timeline.single { it.id == "approval" }.approval != null)
+        assertTrue(result.agentQuestions.any { it.id == active.id })
+        assertTrue("历史问卷必须为审批让出空间", result.agentQuestions.size < 1 + history.size)
+        assertTrue(result.agentQuestionsTruncated)
+        assertFalse(result.timelineTruncated)
+        assertFalse(result.bridgeContentOmitted)
+    }
+
     private fun decodeAndCheck(message: Message): AssistantStateDto {
         val parcel = Parcel.obtain()
         return try {
@@ -90,6 +126,27 @@ class AssistantStateFramesTest {
         activeThread = "thread", generation = "RUNNING", questionNavigationEpoch = 2L)
 
     private fun entry(text: String) = TimelineEntry("live", "assistant", text, false, 2L, false, null, isStreaming = true)
+
+    private fun approvalEntry(command: String) = TimelineEntry(
+        key = "approval",
+        sender = "assistant",
+        text = "",
+        isUser = false,
+        timestamp = 2L,
+        pendingAcceptance = false,
+        batchGroupId = null,
+        approval = ApprovalCardState.Waiting(
+            ApprovalRequest(
+                approvalId = ApprovalId("approval"),
+                conversationId = null,
+                command = command,
+                reason = "等待确认",
+                options = listOf(ApprovalOption(ApprovalChoice.ONCE, "允许", ApprovalOptionStyle.PRIMARY)),
+                timeoutSeconds = 60L,
+                requestedAt = 1L,
+            ),
+        ),
+    )
 
     private fun question(id: String, prompt: String) = AgentQuestionCard(AgentQuestionId(id), "thread",
         AgentQuestionForm(questions = listOf(AgentQuestionItem("item", prompt))), requestedAt = 1L, canSubmit = true)

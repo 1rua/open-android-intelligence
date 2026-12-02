@@ -91,7 +91,7 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
     }
 
     override fun follow(sessionId: String): Flow<JsonValue> =
-        followWithApprovalSource(sessionId).filter { it.questionUpdate == null }.map { it.value }
+        followWithApprovalSource(sessionId).filter { it.questionUpdate == null && it.sharedEventsStatus == null }.map { it.value }
 
     override fun questionControlFrames(): Flow<JsonValue> = flow {
         questionConnectionLocks(channel).harnessControl.withLock {
@@ -106,10 +106,13 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         }
     }
 
-    override fun sessionFollows(scope: CoroutineScope): (String) -> Flow<RemoteFollowFrame> {
+    override fun sessionFollows(scope: CoroutineScope): RemoteSessionFollows {
         val controls = questionControlFrames().shareIn(scope, SharingStarted.Lazily)
         val events = eventSubscriptions(scope)
-        return { sessionId -> followSession(sessionId, controls, events) }
+        return RemoteSessionFollows(
+            open = { sessionId -> followSession(sessionId, controls, events) },
+            restoreSharedEvents = events::restore,
+        )
     }
 
     override fun followWithApprovalSource(sessionId: String, questionControls: Flow<JsonValue>?): Flow<RemoteFollowFrame> =
@@ -147,7 +150,7 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         val events = launch(start = CoroutineStart.UNDISPATCHED) {
             subscriptions.forSession(sessionId).collect { frame ->
                 questions.acceptEvent(frame.value)
-                if (frame.value.text("type") != "ready" && !frame.value.isCarrierMarker()) send(frame)
+                if (frame.sharedEventsStatus != null || !frame.value.isCarrierMarker()) send(frame)
             }
             questions.closeEventSource()
         }

@@ -21,4 +21,5 @@ data class ConversationStreamFailure(
     val conversationId: String,
     val failure: ConversationFailure,
     val sessionNotice: Boolean = false,
+    val canRetry: Boolean = false,
 )

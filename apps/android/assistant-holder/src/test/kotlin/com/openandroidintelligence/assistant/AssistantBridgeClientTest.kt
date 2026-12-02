@@ -348,7 +348,11 @@ class AssistantBridgeClientTest {
 
         publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":3,"sessionId":"session-a","connected":true,"sessionReady":false}""")
         assertEquals(listOf("未同步的原稿"), draftEdits())
-        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":4,"sessionId":"session-a","connected":true}""")
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":4,"sessionId":"session-a","connected":true,"bridgeComposerOmitted":true}""")
+        assertEquals("未同步的原稿", target.state.value.draft)
+        assertEquals(listOf("未同步的原稿"), draftEdits())
+
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":5,"sessionId":"session-a","connected":true,"draft":"主进程旧稿"}""")
         assertEquals("未同步的原稿", target.state.value.draft)
         assertEquals(listOf("未同步的原稿", "未同步的原稿"), draftEdits())
     }
@@ -383,9 +387,37 @@ class AssistantBridgeClientTest {
         assertEquals("", target.state.value.draft)
         assertEquals(listOf("已回显的原稿"), draftEdits())
 
-        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":4,"sessionId":"session-a","connected":true}""")
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":4,"sessionId":"session-a","connected":true,"bridgeComposerOmitted":true}""")
+        assertEquals(listOf("已回显的原稿"), draftEdits())
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":5,"sessionId":"session-a","connected":true}""")
         assertEquals("已回显的原稿", target.state.value.draft)
         assertEquals(listOf("已回显的原稿", "已回显的原稿"), draftEdits())
+    }
+
+    @Test fun `重连精简帧之后的完整新稿不会被旧回显覆盖`() {
+        val target = connect("""{"version":2,"revision":1,"sessionId":"session-a","connected":true,"draft":"已回显的原稿"}""")
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"connected":false}""")
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":3,"sessionId":"session-a","connected":true,"bridgeComposerOmitted":true}""")
+        assertTrue(draftEdits().isEmpty())
+
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":4,"sessionId":"session-a","connected":true,"draft":"主进程新稿"}""")
+        assertEquals("主进程新稿", target.state.value.draft)
+        assertTrue(draftEdits().isEmpty())
+    }
+
+    @Test fun `等待完整帧时轮换会话和令牌不会补写旧回显`() {
+        val target = connect("""{"version":2,"revision":1,"sessionId":"session-a","connected":true,"draft":"旧会话的原稿"}""")
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"connected":false}""")
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":3,"sessionId":"session-a","connected":true,"bridgeComposerOmitted":true}""")
+        publish(
+            ASSISTANT_BRIDGE_VERSION,
+            """{"version":2,"revision":4,"sessionId":"session-b","connected":true,"draft":""}""",
+            bridgeToken = "bridge-token-b",
+        )
+
+        assertEquals("session-b", target.state.value.sessionId)
+        assertEquals("", target.state.value.draft)
+        assertTrue(draftEdits().isEmpty())
     }
 
     @Test fun sameSessionWaitsForTheOriginalSendReceiptBeforeReplayingAnEdit() {

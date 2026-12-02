@@ -57,7 +57,7 @@ class CursorQuestionAdapter(private val sessionId: String, private val channel: 
     }
 }
 
-/** attention 只报告待处理项离开列表，无法从 remove 推断回答或取消。 */
+/** attention 的移除也可能来自容量淘汰，仍待答的原请求可由 Host 重发。 */
 fun cursorQuestionRemoval(value: JsonValue): RemoteQuestionUpdate.Ended? {
     val change = when (value.text("event")) {
         null -> value
@@ -67,5 +67,5 @@ fun cursorQuestionRemoval(value: JsonValue): RemoteQuestionUpdate.Ended? {
     if (change.text("type") != "remove") return null
     val key = change.text("itemId") ?: return null
     if (!key.startsWith(CURSOR_QUESTION_PREFIX) || key.removePrefix(CURSOR_QUESTION_PREFIX).isBlank()) return null
-    return RemoteQuestionUpdate.Ended(key, AgentQuestionState.CLOSED)
+    return RemoteQuestionUpdate.Ended(key, AgentQuestionState.CLOSED, recoverable = true)
 }

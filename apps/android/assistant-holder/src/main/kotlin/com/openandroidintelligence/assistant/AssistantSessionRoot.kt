@@ -154,6 +154,7 @@ internal fun AssistantSessionRoot(
     generationId: String? = null,
     notice: String? = null,
     onDismissNotice: (() -> Unit)? = null,
+    onRetryTimeline: (() -> Unit)? = null,
     previews: AssistantLocalPreviews? = null,
     /** 初值文本（ASSIST 的 `EXTRA_TEXT`）：草稿为空时填入一次，不覆盖用户已输入内容。 */
     initialText: String? = null,
@@ -177,6 +178,7 @@ internal fun AssistantSessionRoot(
     onOpenApp: () -> Unit = {},
     /** 横条上滑超过阈值：请求把当前会话交给主 App（严格交接，失败保留浮层）。 */
     onRequestHandoff: () -> Unit = {},
+    handoffEnabled: Boolean = enabled,
     /** 拖动横条期间窗口是否需要临时铺满（见 [AssistantDragHandle.onDragWindowExpanded]）。 */
     onDragWindowExpanded: (Boolean) -> Unit = {},
     /** 点击「＋」：打开系统文件/媒体选择器。 */
@@ -278,7 +280,7 @@ internal fun AssistantSessionRoot(
             // 它放在 Column 最顶部，因此两种形态共用同一实例，且始终显示（需求 5.1）。
             AssistantDragHandle(
                 onRequestHandoff = onRequestHandoff,
-                enabled = enabled,
+                enabled = handoffEnabled,
                 stateDescription = if (expanded) stringResource(UiR.string.assistant_handle_state_expanded) else stringResource(UiR.string.assistant_handle_state_compact),
                 onDragProgress = { handoffProgress = it },
                 onDragWindowExpanded = onDragWindowExpanded,
@@ -288,6 +290,7 @@ internal fun AssistantSessionRoot(
                     text = notice,
                     onDismiss = onDismissNotice,
                     modifier = Modifier.testTag(AssistantSessionRootTags.NOTICE),
+                    onRetry = onRetryTimeline,
                 )
             }
             val composer: @Composable (Boolean) -> Unit = { animateEntrance ->

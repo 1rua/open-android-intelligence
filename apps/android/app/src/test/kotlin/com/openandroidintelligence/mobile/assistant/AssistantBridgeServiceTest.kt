@@ -3,6 +3,9 @@ package com.openandroidintelligence.mobile.assistant
 import com.openandroidintelligence.conversation.assistant.AssistantQuestionCommand
 import com.openandroidintelligence.conversation.model.AgentQuestionAction
 import com.openandroidintelligence.conversation.model.AgentQuestionId
+import com.openandroidintelligence.conversation.model.ConversationFailure
+import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
+import com.openandroidintelligence.conversation.model.ConversationStreamFailure
 import com.openandroidintelligence.conversation.model.AttachmentDraft
 import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
 import com.openandroidintelligence.conversation.model.AttachmentDraftId
@@ -20,6 +23,17 @@ import org.junit.Test
 
 /** 助理桥接 v2 发布的纯投影规则；跨进程帧本身由集成环境验证。 */
 class AssistantBridgeServiceTest {
+
+    @Test fun `只为当前会话投影可重试的事件订阅失败`() {
+        val failure = ConversationStreamFailure("thread-a", ConversationFailure(ConversationFailureOrigin.LOCAL_TRANSPORT),
+            sessionNotice = true, canRetry = true)
+        val state = WorkbenchUiState(activeThreadId = "thread-a", streamFailureDetail = failure)
+
+        assertTrue(state.assistantTimelineRetryAvailable())
+        assertFalse(state.copy(activeThreadId = "thread-b").assistantTimelineRetryAvailable())
+        assertFalse(state.copy(streamFailureDetail = failure.copy(canRetry = false)).assistantTimelineRetryAvailable())
+        assertFalse(state.copy(streamFailureDetail = null).assistantTimelineRetryAvailable())
+    }
 
     @Test fun `仅当前助理会话当前导航代次能转发问答动作`() {
         val action = AssistantQuestionCommand("session-a", "thread-a", 4L, AgentQuestionId("question"), AgentQuestionAction.Cancel)

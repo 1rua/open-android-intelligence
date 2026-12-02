@@ -109,8 +109,24 @@ internal fun AssistantSessionContent(
         state.agentQuestionsTruncated -> context.getString(UiR.string.agent_question_bridge_truncated)
         else -> null
     }
-    val notice = listOfNotNull(state.advisory ?: state.notice.takeIf(String::isNotBlank), budgetNotice)
-        .takeIf { it.isNotEmpty() }?.joinToString("\n")
+    val timelineRetryThread = state.activeThread?.takeIf { state.canRetryTimeline }
+    val subscriptionNotice = timelineRetryThread?.let { context.getString(UiR.string.conv_failure_subscription) }
+    val remoteNotice = state.notice.takeIf {
+        it.isNotBlank() && (subscriptionNotice == null || !it.startsWith("EVENTS_FAILED:"))
+    }
+    val notice = listOfNotNull(state.advisory ?: remoteNotice, subscriptionNotice, budgetNotice)
+        .distinct().takeIf { it.isNotEmpty() }?.joinToString("\n")
+    val retrySessionId = state.sessionId
+    val onRetryTimeline: (() -> Unit)? = if (state.canInteract && timelineRetryThread != null && retrySessionId != null) {
+        {
+            val latest = client.state.value
+            if (latest.sessionId == retrySessionId && latest.activeThread == timelineRetryThread &&
+                latest.canInteract && latest.canRetryTimeline
+            ) {
+                client.retry(AssistantRetryTarget.TIMELINE)
+            }
+        }
+    } else null
     LaunchedEffect(state.acceptedSendRequestId) {
         state.acceptedSendRequestId?.let { requestId ->
             controller.dispatch(AssistantUiEvent.SendRequested(accepted = true))
@@ -238,6 +254,7 @@ internal fun AssistantSessionContent(
                     generationId = state.generationId,
                     notice = notice,
                     onDismissNotice = if (state.advisory != null) client::clearAdvisory else null,
+                    onRetryTimeline = onRetryTimeline,
                     previews = previews,
                     initialText = initialText,
                     onStartRecording = {
@@ -269,6 +286,8 @@ internal fun AssistantSessionContent(
                     onQuestionAction = onQuestionAction,
                     onStartScreenSelection = onStartSelection,
                     onOpenApp = onOpenApp,
+                    // 主进程持有完整草稿，交接不依赖本帧携带草稿或附件。
+                    handoffEnabled = state.bridgeAvailable,
                     onRequestHandoff = onRequestHandoff,
                     onDragWindowExpanded = onDragWindowExpanded,
                     onAddAttachment = onAddAttachment,
@@ -295,6 +314,7 @@ internal fun AssistantSessionContent(
                     controller = controller,
                     notice = notice,
                     onDismissNotice = if (state.advisory != null) client::clearAdvisory else null,
+                    onRetryTimeline = onRetryTimeline,
                     attachments = attachments,
                     onRemoveAttachment = { draftId -> client.removeAttachment(draftId) },
                     onStartRecording = {
@@ -314,6 +334,7 @@ internal fun AssistantSessionContent(
                     onCancelRecording = { recorder.cancel() },
                     onFinishRecording = { recorder.send { state.sessionId } },
                     onAddAttachment = onAddAttachment,
+                    handoffEnabled = state.bridgeAvailable,
                     onRequestHandoff = onRequestHandoff,
                     onSelectionReady = { result ->
                         // 与既有圈选路径一致：先登记临时键，主进程回传权威草稿 ID 后再改挂。

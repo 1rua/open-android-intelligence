@@ -24,6 +24,8 @@ sealed interface RemoteQuestionUpdate {
         override val key: String,
         val state: AgentQuestionState,
         val answers: List<AgentQuestionAnswer> = emptyList(),
+        /** 仅撤下答复入口，Host 再次发出待答请求时可恢复。 */
+        val recoverable: Boolean = false,
     ) : RemoteQuestionUpdate
 }
 

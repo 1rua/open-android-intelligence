@@ -29,9 +29,7 @@ class HarnessQuestionAdapter(
     private val attachWait: (JsonValue.JObject) -> Flow<JsonValue>,
     private val emit: suspend (RemoteQuestionUpdate) -> Unit,
 ) {
-    private class EventSource(val clientId: String) {
-        val revokedIds = mutableSetOf<String>()
-    }
+    private class EventSource(val clientId: String)
 
     private class Event(val source: EventSource, val id: String) {
         var deadline: Deadline? = null
@@ -50,7 +48,6 @@ class HarnessQuestionAdapter(
         }
 
         fun revoke() {
-            source.revokedIds += id
             available = false
             releaseWait()
             rejecting?.cancel()
@@ -68,9 +65,14 @@ class HarnessQuestionAdapter(
         val deadlineAtMillis: Long?,
     )
 
+    private data class Retraction(val afterSequence: Long?) {
+        fun precedes(sequence: Long?) = afterSequence == null || (sequence != null && sequence > afterSequence)
+    }
+
     private class Question(val key: String, val callId: String?, var form: AgentQuestionForm) {
         var event: Event? = null
         var projected = false
+        var retraction: Retraction? = null
         var nextTurn = false
         var presentation: Presentation? = null
         var attempt: Any? = null
@@ -82,6 +84,7 @@ class HarnessQuestionAdapter(
     private val questions = mutableMapOf<String, Question>()
     private val settledCalls = mutableSetOf<String>()
     private var eventSource: EventSource? = null
+    private val retiredEventIds = mutableSetOf<String>()
     private var projectionSequence: Long? = null
 
     suspend fun acceptEvent(frame: JsonValue) = mutex.withLock {
@@ -97,13 +100,16 @@ class HarnessQuestionAdapter(
             "waterfall" -> acceptRequest(frame)
             "cancel" -> {
                 val id = frame.text("eventId") ?: return@withLock
+                if (eventSource == null) return@withLock
+                retiredEventIds += id
                 val question = questions.values.firstOrNull { it.event?.id == id } ?: return@withLock
                 if (question.callId == null) {
                     // 其他客户端的回复也会触发 cancel，不能据此判断本端操作结果。
                     end(question, AgentQuestionState.CLOSED)
                 } else {
                     revokeEvent(question)
-                    // timed 的 cancel 只结束原等待，continued/settled 由投影决定。
+                    // 先撤下前台入口，再由后续投影确定该题还能否迟答。
+                    question.retraction = Retraction(projectionSequence)
                     publish(question)
                 }
             }
@@ -115,12 +121,12 @@ class HarnessQuestionAdapter(
         if (frame.text("event") != "user-questions/request" || frame.text("agentId") != sessionId) return
         val source = eventSource ?: return
         val id = frame.text("eventId") ?: return
-        if (id in source.revokedIds) return
+        if (id in retiredEventIds) return
         val request = frame.field("request")
         val wait = request.field("wait")
         val callId = if (wait.flag("timed") == true) wait.text("callId") ?: return else null
         if (callId != null && callId in settledCalls) return
-        val key = if (callId == null) eventKey(source, id) else timedKey(callId)
+        val key = if (callId == null) eventKey(id) else timedKey(callId)
         val existing = questions[key]
         if (existing?.nextTurn == true || existing?.event?.id == id) return
         val form = decodeQuestionForm(request) ?: return
@@ -129,6 +135,7 @@ class HarnessQuestionAdapter(
         question.attempt = null
         question.result = null
         question.form = form
+        question.retraction = null
         val event = Event(source, id)
         question.event = event
         if (callId != null) {
@@ -192,7 +199,10 @@ class HarnessQuestionAdapter(
             publish(question)
         }
         for (question in questions.values.toList()) {
-            if (question.projected && question.callId !in activeByCall) end(question, AgentQuestionState.CLOSED)
+            if (question.callId == null || question.callId in activeByCall) continue
+            if (question.projected || question.retraction?.precedes(sequence) == true) {
+                end(question, AgentQuestionState.CLOSED)
+            }
         }
     }
 
@@ -202,10 +212,10 @@ class HarnessQuestionAdapter(
         eventSource = null
         for (question in questions.values.toList()) {
             if (question.event == null) continue
-            if (question.callId == null) end(question, AgentQuestionState.CLOSED)
+            if (question.callId == null) end(question, AgentQuestionState.CLOSED, recoverable = true)
             else {
                 question.attempt = null
-                revokeEvent(question)
+                revokeEvent(question, retire = false)
                 publish(question)
             }
         }
@@ -360,19 +370,24 @@ class HarnessQuestionAdapter(
         question: Question,
         state: AgentQuestionState,
         answers: List<AgentQuestionAnswer> = emptyList(),
+        recoverable: Boolean = false,
     ) {
         questions.remove(question.key)
-        revokeEvent(question)
+        revokeEvent(question, retire = !recoverable)
         question.ended = state
-        if (question.presentation != null) emit(RemoteQuestionUpdate.Ended(question.key, state, answers))
+        if (question.presentation != null) emit(RemoteQuestionUpdate.Ended(question.key, state, answers, recoverable))
     }
 
-    private fun revokeEvent(question: Question) {
-        question.event?.revoke()
+    private fun revokeEvent(question: Question, retire: Boolean = true) {
+        question.event?.let { event ->
+            if (retire) retiredEventIds += event.id
+            event.revoke()
+        }
         question.event = null
     }
 
-    private fun eventKey(source: EventSource, id: String) = "harness:event:" + Json.canonical(Json.of(listOf(sessionId, source.clientId, id)))
+    // Host 给每次请求分配事件 ID，重开订阅只会改变负责答复的客户端 ID。
+    private fun eventKey(id: String) = "harness:event:" + Json.canonical(Json.of(listOf(sessionId, id)))
     private fun timedKey(callId: String) = "harness:timed:" + Json.canonical(Json.of(listOf(sessionId, callId)))
 
     private fun eventArgs(event: Event, outcome: JsonValue.JObject) =

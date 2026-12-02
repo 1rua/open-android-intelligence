@@ -21,6 +21,8 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
         var turnId: String?,
         var attempt: Attempt? = null,
         var streamClosed: Boolean = false,
+        var withdrawn: Boolean = false,
+        var turnCancelled: Boolean = false,
     )
 
     private class Attempt(
@@ -64,13 +66,17 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
                 } else {
                     val previousState = previous.card.state
                     val continued = update.nextTurn && !previous.card.nextTurn
-                    if (previousState in terminalStates && !(previousState == AgentQuestionState.CLOSED && continued)) return
+                    val reoffered = previous.withdrawn || (previousState == AgentQuestionState.CLOSED && continued)
+                    if (previousState in terminalStates && !reoffered) return
+                    previous.withdrawn = false
                     previous.offer = update
                     if (previous.turnId == null) previous.turnId = turnId
                     previous.card = previous.card.withOffer(update).let { offered ->
                         when {
-                            // 前台工具已放行时，保留同一份问卷，并改用宿主的迟答入口。
-                            continued && previousState != AgentQuestionState.SUBMITTING ->
+                            // 重发或迟答沿用原卡片，已有提交仍等待同一次回执。
+                            reoffered && previous.attempt != null ->
+                                offered.copy(state = AgentQuestionState.SUBMITTING, canSubmit = false, canCancel = false)
+                            reoffered || continued && previousState != AgentQuestionState.SUBMITTING ->
                                 offered.copy(state = AgentQuestionState.PENDING)
                             previousState in setOf(AgentQuestionState.PENDING, AgentQuestionState.QUEUED) -> offered
                             else -> offered.copy(canSubmit = false, canCancel = false)
@@ -80,9 +86,13 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
             }
             is RemoteQuestionUpdate.Ended -> {
                 if (previous == null) return
-                previous.streamClosed = false
                 if (previous.card.state in terminalStates && previous.card.state != AgentQuestionState.CLOSED) return
-                previous.finish(update.state, update.answers)
+                if (update.recoverable) {
+                    if (previous.card.state == AgentQuestionState.CLOSED && !previous.withdrawn) return
+                    previous.attempt = null
+                }
+                previous.streamClosed = false
+                previous.finish(update.state, update.answers, withdrawn = update.recoverable)
             }
         }
         session.publish()
@@ -91,11 +101,11 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
     @Synchronized
     fun remove(update: RemoteQuestionUpdate.Ended) {
         if (closed) return
-        removedKeys += update.key
+        if (!update.recoverable) removedKeys += update.key
         sessions.values.forEach { session ->
             val entry = session.entries[update.key] ?: return@forEach
-            if (entry.card.state in terminalStates) return@forEach
-            entry.finish(update.state, update.answers)
+            if (entry.card.state in terminalStates && !entry.withdrawn) return@forEach
+            entry.finish(update.state, update.answers, withdrawn = update.recoverable)
             session.publish()
         }
     }
@@ -103,7 +113,7 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
     @Synchronized
     fun bindTurn(conversationId: String, turnId: String) {
         sessions[conversationId]?.entries?.values?.forEach { entry ->
-            if (entry.turnId == null && entry.followsTurn()) entry.turnId = turnId
+            if (entry.turnId == null && (entry.followsTurn() || entry.withdrawn)) entry.turnId = turnId
         }
     }
 
@@ -111,10 +121,14 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
     fun endTurn(conversationId: String, turnId: String, cancelled: Boolean, submittedAlias: String? = null) {
         val session = sessions[conversationId] ?: return
         session.entries.values.forEach { entry ->
-            if ((entry.turnId == turnId || entry.turnId == submittedAlias || entry.turnId == null) && entry.followsTurn()) {
-                // 轮次与问答是不同请求。若答案仍在途，可等明确的原请求回执补充结果。
-                val state = if (cancelled && entry.attempt == null) AgentQuestionState.CANCELLED else AgentQuestionState.CLOSED
-                entry.finish(state)
+            val matchesTurn = entry.turnId == null || entry.turnId == turnId || entry.turnId == submittedAlias
+            val activeForTurn = matchesTurn && entry.followsTurn()
+            if (cancelled && matchesTurn && (activeForTurn || entry.withdrawn)) {
+                // 明确中止立即停用问卷，同一次在途提交仍可用已确认答案补全。
+                entry.turnCancelled = true
+                entry.finish(AgentQuestionState.CANCELLED)
+            } else if (activeForTurn) {
+                entry.finish(AgentQuestionState.CLOSED)
             }
         }
         session.publish()
@@ -172,13 +186,11 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
         if (closed || entry.attempt !== attempt) return
         entry.attempt = null
         if (entry.card.state in terminalStates) {
-            // 移除通知可能先于本次回执到达。同一次成功回执只可补充未知的终态。
-            if (entry.card.state == AgentQuestionState.CLOSED) {
-                when (result) {
-                    RemoteQuestionResult.ANSWERED -> entry.finish(AgentQuestionState.ANSWERED, attempt.answers())
-                    RemoteQuestionResult.CANCELLED -> entry.finish(AgentQuestionState.CANCELLED)
-                    else -> Unit
-                }
+            val neutralClose = entry.card.state == AgentQuestionState.CLOSED
+            if (result == RemoteQuestionResult.ANSWERED && (neutralClose || entry.turnCancelled)) {
+                entry.finish(AgentQuestionState.ANSWERED, attempt.answers())
+            } else if (result == RemoteQuestionResult.CANCELLED && neutralClose) {
+                entry.finish(AgentQuestionState.CANCELLED)
             }
         } else if (!attempt.nextTurn && entry.card.nextTurn && result !in definitiveSuccess) {
             // 高优先级投影已把同一问卷切到迟答入口。旧等待通道的回执不能挡住用户再次确认。
@@ -230,8 +242,13 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
         )
     }
 
-    private fun Entry.finish(state: AgentQuestionState, answers: List<AgentQuestionAnswer> = emptyList()) {
+    private fun Entry.finish(
+        state: AgentQuestionState,
+        answers: List<AgentQuestionAnswer> = emptyList(),
+        withdrawn: Boolean = false,
+    ) {
         offer = null
+        this.withdrawn = withdrawn
         card = card.copy(state = state, canSubmit = false, canCancel = false, answers = answers,
             retryableError = false, deadlineAtMillis = null, replyUnsupported = false)
     }

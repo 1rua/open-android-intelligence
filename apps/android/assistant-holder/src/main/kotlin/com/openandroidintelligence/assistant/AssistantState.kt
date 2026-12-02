@@ -54,6 +54,7 @@ internal data class AssistantState(
     val agentQuestionsTruncated: Boolean = false,
     val bridgeContentOmitted: Boolean = false,
     val bridgeComposerOmitted: Boolean = false,
+    val canRetryTimeline: Boolean = false,
     /**
      * 当前草稿里已加入的附件元数据（旧 → 新）。
      *
@@ -142,6 +143,7 @@ internal fun parseAssistantState(payload: String): AssistantState? {
         agentQuestionsTruncated = dto.agentQuestionsTruncated,
         bridgeContentOmitted = dto.bridgeContentOmitted,
         bridgeComposerOmitted = dto.bridgeComposerOmitted,
+        canRetryTimeline = dto.canRetryTimeline,
         timeline = decodeTimeline(dto),
         timelineTruncated = dto.timelineTruncated,
         attachments = dto.attachments,

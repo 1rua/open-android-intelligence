@@ -117,9 +117,12 @@ internal class AssistantBridgeClient(
         val sessionUnavailable = sessionId == null && lastKnownSessionId != null
         val sessionChanged = sessionId != null && lastKnownSessionId != null && sessionId != lastKnownSessionId
         val sessionReady = sessionId != null && parsed.sessionReady
+        val completeComposer = sessionReady && !parsed.bridgeComposerOmitted
         if (sessionChanged) {
             clearSessionEdits()
-        } else if (!sessionReady && previous.sessionId != null && previous.sessionReady && localDraft == null) {
+        } else if (!sessionReady && previous.sessionId != null && previous.sessionReady &&
+            localDraft == null && (!previous.bridgeComposerOmitted || previous.draft.isNotEmpty())
+        ) {
             // 已回显的草稿也可能先于工作区被清空，仅在原令牌恢复且主进程草稿为空时补回。
             lastEchoedDraft = previous.draft.takeIf(String::isNotEmpty)
         }
@@ -132,16 +135,20 @@ internal class AssistantBridgeClient(
         if (matches) pendingSend = null
         val recovered = sessionReady && parsed.connected &&
             (previous.sessionId != sessionId || !previous.canInteract)
-        if (recovered && !sessionChanged) {
-            if (localDraft == null && parsed.draft.isEmpty()) localDraft = lastEchoedDraft
+        if (recovered && !sessionChanged) draftReplayPending = localDraft != null
+        // 精简帧的空草稿无法确认主进程内容。等同一会话的完整帧再决定是否补回旧回显。
+        if (completeComposer && parsed.connected && lastEchoedDraft != null) {
+            if (localDraft == null && parsed.draft.isEmpty() && !accepted) {
+                localDraft = lastEchoedDraft
+                draftReplayPending = true
+            }
             lastEchoedDraft = null
-            draftReplayPending = localDraft != null
         }
         // 匹配的接纳回执只消费该次原稿。等待回执时保留本地编辑，避免回显帧先清掉它。
         if (accepted && pending?.draftRevision == draftRevision) {
             localDraft = null
             lastEchoedDraft = null
-        } else if (sessionReady && pendingSend == null && localDraft == parsed.draft) {
+        } else if (completeComposer && pendingSend == null && localDraft == parsed.draft) {
             localDraft = null
         }
         if (localDraft == null) draftReplayPending = false
@@ -179,7 +186,7 @@ internal class AssistantBridgeClient(
             advisoryBeforeHandoff = null
         }
         // 连接可能先于发送回执恢复。等原请求有结果后再同步尚存的编辑，不重发发送命令。
-        if (sessionReady && parsed.connected && !parsed.bridgeComposerOmitted && pendingSend == null && draftReplayPending) {
+        if (completeComposer && parsed.connected && pendingSend == null && draftReplayPending) {
             draftReplayPending = false
             localDraft?.let { text -> command(COMMAND_DRAFT) { putString("text", text) } }
         }
@@ -569,6 +576,7 @@ internal class AssistantBridgeClient(
             activeThread = null,
             timeline = emptyList(),
             timelineTruncated = false,
+            canRetryTimeline = false,
             questionNavigationEpoch = null,
             agentQuestions = emptyList(),
             agentQuestionsTruncated = false,

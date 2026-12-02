@@ -102,10 +102,10 @@ class CursorQuestionAdapterTest {
         assertEquals(RemoteQuestionResult.UNKNOWN, requireNotNull(next.respond)(AgentQuestionAction.Cancel))
     }
 
-    @Test fun `attention remove 与 live key 对齐，仅报告关闭`() {
+    @Test fun `attention remove 与 live key 对齐，仅暂时撤下卡片`() {
         val offer = requireNotNull(CursorQuestionAdapter(SESSION, Channel()).acceptLive(request()))
         val remove = obj("type" to "remove", "revision" to 3, "itemId" to "acp:cursor:approval:$HANDLE")
-        val ended = RemoteQuestionUpdate.Ended(offer.key, AgentQuestionState.CLOSED)
+        val ended = RemoteQuestionUpdate.Ended(offer.key, AgentQuestionState.CLOSED, recoverable = true)
         assertEquals(ended, cursorQuestionRemoval(remove))
         assertEquals(ended, cursorQuestionRemoval(obj("event" to "attention.follow.event", "data" to remove)))
         assertNull(cursorQuestionRemoval(obj("type" to "remove", "itemId" to "acp:hermes:approval:$HANDLE")))

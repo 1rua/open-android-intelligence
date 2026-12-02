@@ -3,6 +3,8 @@ package com.openandroidintelligence.conversation.assistant
 import android.os.Bundle
 import android.os.Message
 import android.os.Parcel
+import com.openandroidintelligence.conversation.model.AgentQuestionCard
+import com.openandroidintelligence.conversation.model.AgentQuestionState
 import com.openandroidintelligence.conversation.state.TimelineEntry
 
 /** 状态 JSON 和 Messenger 信封使用同一整帧预算。 */
@@ -28,7 +30,7 @@ object AssistantStateFrames {
         val window = if (olderProtected == null) tail else listOf(olderProtected) + tail.drop(1)
         val candidates = AssistantWireBudget.prepareTimelineEntries(window, protectedMessageId).map { it.toDto() }
         val selected = BooleanArray(candidates.size)
-        var protectedOmitted = false
+        var requiredOmitted = false
 
         fun retain(index: Int): Boolean {
             // 数组括号已计入基础帧，多留一个逗号的空间。
@@ -44,22 +46,49 @@ object AssistantStateFrames {
             candidates[i].id == protectedMessageId || (i == candidates.lastIndex && candidates[i].streaming)
         }
         for (index in protected.asReversed()) {
-            if (!retain(index)) protectedOmitted = true
+            if (!retain(index)) requiredOmitted = true
         }
-        val questions = budgetWholeQuestions(state.agentQuestions, remaining, String::length)
-        remaining -= questions.encodedSize
+
+        // 待处理审批与实时正文都应优先取得帧预算。
         for (index in candidates.indices.reversed()) {
-            if (index !in protected && !retain(index)) break
+            if (!selected[index] && candidates[index].approval?.isActionable() == true && !retain(index)) {
+                requiredOmitted = true
+            }
         }
+
+        // 正在待答的问卷也属于当前操作，先保留；历史问卷只使用后续剩余预算。
+        val (activeQuestions, historicalQuestions) = state.agentQuestions.partition { !it.isHistorical() }
+        val activeQuestionsProjection = budgetWholeQuestions(activeQuestions, remaining, String::length)
+        remaining -= activeQuestionsProjection.encodedSize
+        for (index in candidates.indices.reversed()) {
+            if (!selected[index] && !retain(index)) break
+        }
+        val historicalQuestionsProjection = budgetWholeQuestions(historicalQuestions, remaining, String::length)
+
+        // 分组预算后按原顺序回填问卷，避免历史卡与待答卡在时间线中互换位置。
+        val selectedQuestionIds = buildSet {
+            activeQuestionsProjection.cards.forEach { add(it.id.value) }
+            historicalQuestionsProjection.cards.forEach { add(it.id.value) }
+        }
+        val projectedQuestions = state.agentQuestions.filter { it.id.value in selectedQuestionIds }
         val timeline = candidates.filterIndexed { i, _ -> selected[i] }
         val projected = base.copy(
             timeline = timeline,
             timelineTruncated = state.timelineTruncated || timeline.size < entries.size,
-            agentQuestions = questions.cards,
-            agentQuestionsTruncated = state.agentQuestionsTruncated || questions.truncated,
-            bridgeContentOmitted = base.bridgeContentOmitted || protectedOmitted,
+            agentQuestions = projectedQuestions,
+            agentQuestionsTruncated = state.agentQuestionsTruncated ||
+                activeQuestionsProjection.truncated || historicalQuestionsProjection.truncated,
+            bridgeContentOmitted = base.bridgeContentOmitted || requiredOmitted,
         )
         return messageWithinBudget(token, projected, MAX_MESSAGE_BYTES) ?: fallback(token, state, entries.isNotEmpty())
+    }
+
+    private fun AgentQuestionCard.isHistorical(): Boolean = when (state) {
+        AgentQuestionState.ANSWERED,
+        AgentQuestionState.CANCELLED,
+        AgentQuestionState.CLOSED -> true
+
+        else -> false
     }
 
     /** 系统繁忙导致发送超限时，保留身份和回执，最多补发一次小帧。 */

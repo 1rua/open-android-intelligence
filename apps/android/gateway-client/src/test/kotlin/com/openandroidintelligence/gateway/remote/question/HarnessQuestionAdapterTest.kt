@@ -22,7 +22,6 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -97,16 +96,42 @@ class HarnessQuestionAdapterTest {
         val first = test.present()
         test.adapter.closeEventSource()
         test.adapter.acceptEvent(waterfall())
-        assertEquals(RemoteQuestionUpdate.Ended(first.key, AgentQuestionState.CLOSED), test.updates.last())
+        assertEquals(RemoteQuestionUpdate.Ended(first.key, AgentQuestionState.CLOSED, recoverable = true), test.updates.last())
         assertEquals(RemoteQuestionResult.CLOSED, first.reply())
         assertTrue(test.calls.isEmpty())
 
         test.ready("client-2")
         test.adapter.acceptEvent(waterfall())
         val second = test.present()
-        assertNotEquals(first.key, second.key)
+        assertEquals(first.key, second.key)
         assertEquals(RemoteQuestionResult.RECEIVED, second.reply())
         assertEquals("client-2", test.calls.single().second.text("clientId"))
+    }
+
+    @Test fun `同一事件源重开只恢复断流撤下的普通题`() = runTest {
+        val test = Fixture(backgroundScope)
+        test.ready()
+        test.adapter.acceptEvent(waterfall())
+        val first = test.present()
+        test.adapter.acceptEvent(obj("type" to "remote-stream-closed"))
+        assertEquals(RemoteQuestionUpdate.Ended(first.key, AgentQuestionState.CLOSED, recoverable = true), test.updates.last())
+
+        test.ready()
+        test.adapter.acceptEvent(waterfall())
+        val restored = test.present()
+        assertEquals(first.key, restored.key)
+        assertEquals(RemoteQuestionResult.CLOSED, first.reply())
+        assertEquals(RemoteQuestionResult.RECEIVED, restored.reply())
+        assertEquals("client-1", test.calls.single().second.text("clientId"))
+
+        test.adapter.acceptEvent(cancelFrame())
+        val settled = RemoteQuestionUpdate.Ended(first.key, AgentQuestionState.CLOSED)
+        assertEquals(settled, test.updates.last())
+        test.adapter.closeEventSource()
+        test.ready("client-2")
+        test.adapter.acceptEvent(waterfall())
+        assertEquals(settled, test.updates.last())
+        assertEquals(RemoteQuestionResult.CLOSED, restored.reply())
     }
 
     @Test fun `未发送可重试，未知拒绝不能再次写入`() = runTest {
@@ -170,6 +195,68 @@ class HarnessQuestionAdapterTest {
         test.adapter.acceptProjection(controlChange(2, active("continued")))
         assertEquals(1, test.updates.count { it is RemoteQuestionUpdate.Ended })
         assertTrue(test.updates.last() is RemoteQuestionUpdate.Ended)
+    }
+
+    @Test fun `撤销未进入投影的计时题后由新的权威投影结算`() = runTest {
+        val test = Fixture(backgroundScope)
+        test.ready()
+        test.adapter.acceptProjection(snapshot(1, emptyList()))
+        test.adapter.acceptEvent(waterfall(timed = true))
+        runCurrent()
+        val foreground = test.present()
+        assertTrue(foreground.canSubmit && foreground.canCancel)
+
+        test.adapter.acceptProjection(snapshot(2, emptyList()))
+        assertTrue(test.present().canSubmit)
+        test.adapter.acceptEvent(cancelFrame())
+        assertFalse(test.present().canSubmit || test.present().canCancel)
+        test.adapter.acceptProjection(snapshot(2, emptyList()))
+        test.adapter.acceptProjection(snapshot(1, emptyList()))
+        test.adapter.acceptProjection(obj("type" to "projection", "sessionId" to SESSION, "seq" to 3,
+            "key" to "userQuestions", "value" to obj("active" to emptyList<JsonValue>())))
+        assertTrue(test.updates.none { it is RemoteQuestionUpdate.Ended })
+
+        test.adapter.acceptProjection(controlChange(3, emptyList()))
+        assertEquals(listOf(RemoteQuestionUpdate.Ended(foreground.key, AgentQuestionState.CLOSED)),
+            test.updates.filterIsInstance<RemoteQuestionUpdate.Ended>())
+        assertEquals(RemoteQuestionResult.CLOSED, foreground.reply())
+        assertTrue(test.calls.isEmpty())
+    }
+
+    @Test fun `计时题结算后同一源的旧前台事件不可重开`() = runTest {
+        val test = Fixture(backgroundScope)
+        test.ready()
+        test.adapter.acceptEvent(waterfall(timed = true))
+        runCurrent()
+        val foreground = test.present()
+        test.adapter.acceptProjection(snapshot(1, active("open")))
+        test.adapter.acceptProjection(snapshot(2, emptyList()))
+        val ended = RemoteQuestionUpdate.Ended(foreground.key, AgentQuestionState.CLOSED)
+        assertEquals(ended, test.updates.last())
+
+        test.adapter.acceptEvent(waterfall(timed = true))
+        runCurrent()
+        assertEquals(ended, test.updates.last())
+        assertEquals(1, test.attachArguments.size)
+    }
+
+    @Test fun `撤销原事件后保留权威投影中仍待答的计时题`() = runTest {
+        val test = Fixture(backgroundScope)
+        test.ready()
+        test.adapter.acceptEvent(waterfall(timed = true))
+        runCurrent()
+        val foreground = test.present()
+
+        test.adapter.acceptEvent(cancelFrame())
+        test.adapter.acceptProjection(snapshot(1, active("continued")))
+        val continued = test.present()
+        assertEquals(foreground.key, continued.key)
+        assertTrue(continued.nextTurn && continued.canSubmit)
+        assertFalse(continued.canCancel)
+        assertTrue(test.updates.none { it is RemoteQuestionUpdate.Ended })
+        test.receipt = { ack(true) }
+        assertEquals(RemoteQuestionResult.QUEUED, continued.reply())
+        assertEquals("userQuestions/answer", test.calls.single().first)
     }
 
     @Test fun `前台回复在途时不并发送 timeout，确定未发送后才放行`() = runTest {
