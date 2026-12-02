@@ -72,6 +72,8 @@ data class WorkspaceMenuState(
     val onForceRefresh: (() -> Unit)? = null,
     val onOpenWorkspaceThread: (workspaceKey: String, threadId: String) -> Unit = { _, _ -> },
     val onCreateWorkspaceThread: (workspaceKey: String) -> Unit = {},
+    /** 可离线调用的工作区选择入口，未提供时隐藏按钮。 */
+    val onSelectWorkspace: ((workspaceKey: String) -> Unit)? = null,
 )
 
 private const val WORKSPACE_FILTER_ALL = "all"
@@ -432,6 +434,9 @@ fun WorkspaceConversationBrowser(
                         }
                     },
                     onCreateInWorkspace = { workspaceMenu.onCreateWorkspaceThread(workspaceKey) },
+                    onSelectWorkspace = workspaceMenu.onSelectWorkspace?.let { selectWorkspace ->
+                        { selectWorkspace(workspaceKey) }
+                    },
                     modifier = Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null, placementSpec = placementSpec),
                 )
             }
@@ -680,6 +685,7 @@ private fun WorkspaceGroupHeader(
     reduceMotion: Boolean,
     onToggleCollapse: () -> Unit,
     onCreateInWorkspace: () -> Unit,
+    onSelectWorkspace: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
@@ -753,6 +759,15 @@ private fun WorkspaceGroupHeader(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (!group.isActive && onSelectWorkspace != null) {
+                IconButton(onClick = onSelectWorkspace) {
+                    Icon(
+                        imageVector = Icons.Default.SwapHoriz,
+                        contentDescription = stringResource(UiR.string.conv_workspace_switch_cd, group.title),
+                        modifier = Modifier.size(Dimensions.SmallIcon),
                     )
                 }
             }

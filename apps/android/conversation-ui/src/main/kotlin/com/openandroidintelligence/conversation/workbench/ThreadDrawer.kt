@@ -126,6 +126,12 @@ fun ThreadDrawer(
                             workspaceMenu.onCreateWorkspaceThread(workspaceKey)
                             onCloseDrawer()
                         },
+                        onSelectWorkspace = workspaceMenu.onSelectWorkspace?.let { selectWorkspace ->
+                            { workspaceKey: String ->
+                                selectWorkspace(workspaceKey)
+                                onCloseDrawer()
+                            }
+                        },
                     )
                 }
                 WorkspaceConversationBrowser(

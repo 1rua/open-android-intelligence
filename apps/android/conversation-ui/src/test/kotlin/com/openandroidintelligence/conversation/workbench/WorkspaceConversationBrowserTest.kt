@@ -12,6 +12,7 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.dp
+import androidx.test.platform.app.InstrumentationRegistry
 import com.openandroidintelligence.conversation.model.CatalogVersion
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.ports.*
@@ -19,6 +20,7 @@ import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.MotionPolicy
+import com.openandroidintelligence.ui.resources.R as UiR
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -258,6 +260,59 @@ class WorkspaceConversationBrowserTest {
             assertEquals(listOf("ws-two" to "t2"), opened)
             assertEquals(listOf("ws-two"), created)
             assertEquals(2, closedDrawer)
+        }
+    }
+
+    @Test
+    fun `离线时可从会话抽屉切换到空工作区且不新建会话`() {
+        val events = mutableListOf<String>()
+        val activeWorkspace = sampleGroups().first()
+        val emptyWorkspace = WorkspaceConversationGroup(
+            workspaceKey = "ws-empty",
+            title = "空工作区",
+            threads = Loadable.Ready(emptyList()),
+        )
+        val menu = WorkspaceMenuState(
+            groups = listOf(activeWorkspace, emptyWorkspace),
+            onCreateWorkspaceThread = { events += "在工作区新建:$it" },
+            onSelectWorkspace = { events += "切换:$it" },
+        )
+
+        compose.setContent {
+            MaterialTheme {
+                ThreadDrawer(
+                    gatewayLabel = "https://remote.example",
+                    threads = Loadable.Empty,
+                    activeThreadId = "t1",
+                    onOpenThread = {},
+                    onCreateThread = { events += "在当前工作区新建" },
+                    onRefresh = {},
+                    onOpenSettings = {},
+                    onCloseDrawer = { events += "关闭抽屉" },
+                    onLogout = {},
+                    managementSupported = true,
+                    online = false,
+                    workspaceMenu = menu,
+                )
+            }
+        }
+
+        val resources = InstrumentationRegistry.getInstrumentation().targetContext.resources
+        val activeSwitchLabel = resources.getString(UiR.string.conv_workspace_switch_cd, activeWorkspace.title)
+        val emptySwitchLabel = resources.getString(UiR.string.conv_workspace_switch_cd, emptyWorkspace.title)
+        val emptyNotice = resources.getString(UiR.string.conv_workspace_no_sessions)
+
+        compose.onNodeWithContentDescription(activeSwitchLabel).assertDoesNotExist()
+        compose.onNodeWithText(emptyNotice).assertIsDisplayed()
+        compose.onNodeWithTag("workspace-group-create:ws-empty").assertIsNotEnabled()
+        compose.onNodeWithContentDescription(emptySwitchLabel)
+            .assertIsDisplayed()
+            .assertIsEnabled()
+            .performTouchInput { click() }
+
+        compose.onNodeWithText(emptyNotice).assertIsDisplayed()
+        compose.runOnIdle {
+            assertEquals(listOf("切换:ws-empty", "关闭抽屉"), events)
         }
     }
 

@@ -16,6 +16,8 @@ import com.openandroidintelligence.conversation.remote.RemoteServiceOrigin
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
 import com.openandroidintelligence.gateway.remote.auth.RemoteLoginResult
+import com.openandroidintelligence.gateway.remote.auth.RemoteRoleRegistration
+import com.openandroidintelligence.gateway.remote.auth.RemoteRoleRegistrationState
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.identity.RemoteRole
 import com.openandroidintelligence.gateway.remote.network.AuthenticatedRemotePeer
@@ -62,6 +64,10 @@ class RemoteWorkspaceUiDecouplingTest {
     @Before
     fun setup() {
         account = FakeUiAccountConnection()
+        runtime = newRuntime()
+    }
+
+    private fun newRuntime(): RemoteRuntime {
         val audit = AndroidAuditStore(InMemoryAuditSink())
         val grants = PairingGrantStateHolder(InMemoryPairingGrantStore(), audit)
         val trust = DeveloperTrustMode()
@@ -80,7 +86,7 @@ class RemoteWorkspaceUiDecouplingTest {
                 authorizeInvocation = host::authorizeKernelInvocation,
             )
         )
-        runtime = RemoteRuntime(
+        return RemoteRuntime(
             context = context,
             scope = scope,
             pluginHost = host,
@@ -88,6 +94,7 @@ class RemoteWorkspaceUiDecouplingTest {
             confirmLocally = { _, _, _ -> false },
             accountFactory = { account },
             localDocumentKeyProvider = key,
+            coldStartOnInit = false,
         )
     }
 
@@ -104,13 +111,130 @@ class RemoteWorkspaceUiDecouplingTest {
     @Test
     fun `登录页已登录态只展示主机与可用Agent绝不暴露工作区选择`() {
         runBlocking {
+            withTimeout(10_000) { runtime.login(origin, accountId, "测试密码").join() }
+        }
+
+        showSignedInLogin()
+
+        val host1 = compose.onNodeWithTag("remote-host-item:host-1")
+        val host2 = compose.onNodeWithTag("remote-host-item:host-2")
+        compose.onNodeWithText(context.getString(UiR.string.remote_available_agents)).assertExists()
+        host1.performScrollTo().performClick()
+        compose.waitUntil(5_000) { !runtime.agentConnection.value.busy && runtime.agentConnection.value.agents.isNotEmpty() }
+        compose.onNodeWithTag("remote-agent-item:harness").assertTextContains("DSH")
+        compose.onNodeWithText("主力电脑 · DSH").assertDoesNotExist()
+        host1.assertIsSelected()
+        host2.assertIsNotSelected()
+
+        host2.performScrollTo().performClick()
+        compose.waitUntil(5_000) {
+            !runtime.agentConnection.value.busy && runtime.agentConnection.value.agents.any { it.key.hostId == "host-2" }
+        }
+        host2.assertIsSelected()
+        host1.assertIsNotSelected()
+        compose.onNodeWithTag("remote-agent-item:harness").assertDoesNotExist()
+        compose.onNodeWithTag("remote-agent-item:codex").assertTextContains("Codex")
+        assertNoWorkspacePicker()
+    }
+
+    @Test
+    fun `登录页保留唯一在线Host的自动发现与选中`() {
+        account.availableHosts = account.availableHosts.take(1)
+        runBlocking {
+            withTimeout(10_000) { runtime.restoreSessionIfAvailable().join() }
+        }
+
+        showSignedInLogin()
+
+        compose.waitUntil(5_000) { !runtime.agentConnection.value.busy && runtime.agentConnection.value.agents.isNotEmpty() }
+        compose.onNodeWithTag("remote-host-item:host-1").assertIsSelected()
+        compose.onNodeWithTag("remote-agent-item:harness").assertTextContains("DSH")
+        assertEquals(listOf("host-1"), account.channels.map { it.scope.hostDeviceId })
+    }
+
+    @Test
+    fun `登录页唯一在线Host已有缓存时直接展示Agent而不重新发现`() {
+        account.availableHosts = account.availableHosts.take(1)
+        runBlocking {
             withTimeout(10_000) {
                 runtime.restoreSessionIfAvailable().join()
-                val host1 = account.availableHosts.first()
-                runtime.discover(host1).join()
+                runtime.discover(account.availableHosts.single()).join()
+                runtime.closeRuntimeWithoutClearingCacheForTest()
+                runtime = newRuntime()
+                runtime.restoreSessionIfAvailable().join()
             }
         }
 
+        showSignedInLogin()
+
+        compose.onNodeWithTag("remote-host-item:host-1").assertIsSelected()
+        compose.onNodeWithTag("remote-agent-item:harness").assertTextContains("DSH")
+        assertEquals("重建页面应直接复用已保存的 Agent 记录", 1, account.channels.size)
+        assertNull(runtime.agentConnection.value.browsedHostId)
+    }
+
+    @Test
+    fun `换账号后忽略旧账号对同名Host的迟到发现结果`() = runBlocking {
+        val discoveryStarted = CompletableDeferred<Unit>()
+        val releaseDiscovery = CompletableDeferred<Unit>()
+        account.beforeConnect = {
+            discoveryStarted.complete(Unit)
+            releaseDiscovery.await()
+        }
+        withTimeout(10_000) {
+            runtime.restoreSessionIfAvailable().join()
+            val host = account.availableHosts.first()
+            val oldDiscovery = runtime.discover(host)
+            try {
+                discoveryStarted.await()
+                runtime.login(origin, "next-account", "测试密码").join()
+                assertEquals("next-account", runtime.agentConnection.value.account?.accountId)
+            } finally {
+                releaseDiscovery.complete(Unit)
+            }
+            oldDiscovery.join()
+            assertTrue(runtime.agentConnection.value.agents.isEmpty())
+            assertNull(runtime.agentConnection.value.selectedHostId)
+            runtime.discover(host).join()
+            val agents = runtime.agentConnection.value.agentsForHost(host.deviceId)
+            assertEquals(setOf("next-account"), agents.map { it.key.accountId }.toSet())
+        }
+    }
+
+    @Test
+    fun `换账号时旧Host的恢复失败不会把新账号标记为离线`() = runBlocking {
+        val restoringOldHost = CompletableDeferred<Unit>()
+        val releaseRecovery = CompletableDeferred<Unit>()
+        val oldAgent = AgentKey(RemoteServiceOrigin.fromCanonicalOrigin(origin), accountId, "host-1", BackendId("harness"))
+        withTimeout(10_000) {
+            runtime.restoreSessionIfAvailable().join()
+            runtime.selectAgent(oldAgent).join()
+            assertEquals(AgentConnectionPhase.CONNECTED, runtime.agentConnection.value.phase)
+            account.beforeConnect = { hostId ->
+                if (hostId == "host-1") {
+                    restoringOldHost.complete(Unit)
+                    releaseRecovery.await()
+                    throw RemoteRpcException("CONNECTION_FAILED")
+                }
+            }
+            val discovery = runtime.discover(account.availableHosts[1])
+            try {
+                restoringOldHost.await()
+                runtime.login(origin, "next-account", "测试密码").join()
+            } finally {
+                releaseRecovery.complete(Unit)
+            }
+            discovery.join()
+            val next = runtime.agentConnection.value
+            assertEquals("next-account", next.account?.accountId)
+            assertEquals(AgentConnectionPhase.DISCONNECTED, next.phase)
+            assertFalse(next.offlineConfirmed)
+            assertNull(next.errorCode)
+            assertNull(runtime.controller.value)
+        }
+    }
+
+    private fun showSignedInLogin() {
         compose.setContent {
             OpenAndroidIntelligenceTheme(darkTheme = false, dynamicColor = false) {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
@@ -129,37 +253,21 @@ class RemoteWorkspaceUiDecouplingTest {
                 }
             }
         }
-        compose.waitForIdle()
-
-        // 展示 Host 主机与可用 Agent
-        compose.onNodeWithText("Host 主机").assertExists()
-        compose.onNodeWithText("主力电脑").assertExists()
-        compose.onNodeWithText(context.getString(UiR.string.remote_available_agents)).assertExists()
-        compose.onNodeWithText("主力电脑 · DSH").assertExists()
-        compose.onNodeWithText("主力电脑 · Codex").assertExists()
-
-        // 绝不暴露任何工作区标题或路径
-        compose.onNodeWithText("Agent 与工作区").assertDoesNotExist()
-        compose.onNodeWithText("工作区一", substring = true).assertDoesNotExist()
-        compose.onNodeWithText("工作区二", substring = true).assertDoesNotExist()
-        compose.onNodeWithText("/repo/one", substring = true).assertDoesNotExist()
-        compose.onNodeWithText("/repo/two", substring = true).assertDoesNotExist()
     }
 
     @Test
-    fun `设置页连接与账号在已连接状态下切换其他Agent与同Agent工作区均即时生效`() {
+    fun `设置页发现新Host时立即替换列表并在选择Agent前保留原会话`() {
+        val allowHost2Discovery = CompletableDeferred<Unit>()
+        account.beforeConnect = { hostId -> if (hostId == "host-2") allowHost2Discovery.await() }
+        val initialAgent = AgentKey(RemoteServiceOrigin.fromCanonicalOrigin(origin), accountId, "host-1", BackendId("harness"))
         runBlocking {
             withTimeout(10_000) {
                 runtime.restoreSessionIfAvailable().join()
-                runtime.discover(account.availableHosts[0]).join()
-                runtime.discover(account.availableHosts[1]).join()
-
-                val initialAgent = AgentKey(RemoteServiceOrigin.fromCanonicalOrigin(origin), accountId, "host-1", BackendId("harness"))
                 runtime.selectAgent(initialAgent).join()
                 assertEquals(AgentConnectionPhase.CONNECTED, runtime.agentConnection.value.phase)
-                assertEquals(initialAgent, runtime.agentConnection.value.activeAgent)
             }
         }
+        val initialController = runtime.controller.value
 
         compose.setContent {
             OpenAndroidIntelligenceTheme(darkTheme = false, dynamicColor = false) {
@@ -171,24 +279,51 @@ class RemoteWorkspaceUiDecouplingTest {
                 )
             }
         }
-        compose.waitForIdle()
-
-        // 1) 已连接状态下，点击同 Agent 的另一个工作区：复用通道且切换生效
-        val channelCountBeforeWs = account.channels.size
-        compose.onNodeWithText("工作区二", substring = true).performScrollTo().performClick()
-        compose.waitUntil(5_000) {
-            runtime.workspaceContext.value.activeWorkspace?.workspaceId == "two"
+        val host1 = compose.onNodeWithTag("remote-host-item:host-1")
+        val host2 = compose.onNodeWithTag("remote-host-item:host-2")
+        val harness = compose.onNodeWithTag("remote-agent-item:harness")
+        val codex = compose.onNodeWithTag("remote-agent-item:codex")
+        host1.assertIsSelected()
+        harness.assertExists()
+        assertNoWorkspacePicker()
+        try {
+            host2.performScrollTo().performClick()
+            harness.assertDoesNotExist()
+            host2.assertIsSelected()
+            host1.assertIsNotSelected()
+            assertEquals(initialAgent, runtime.agentConnection.value.activeAgent)
+            assertSame(initialController, runtime.controller.value)
+        } finally {
+            allowHost2Discovery.complete(Unit)
         }
-        assertEquals("同 Agent 切工作区不应新建连接", channelCountBeforeWs, account.channels.size)
 
-        // 2) 已连接状态下，点击另一台 Host 的 Codex Agent：即时生效不被已连接拦截
-        compose.onNodeWithText("工作站 · Codex").performScrollTo().performClick()
+        compose.waitUntil(5_000) {
+            !runtime.agentConnection.value.busy && runtime.agentConnection.value.agents.any { it.key.hostId == "host-2" }
+        }
+        host2.assertIsSelected()
+        assertEquals(initialAgent, runtime.agentConnection.value.activeAgent)
+        assertEquals(AgentConnectionPhase.CONNECTED, runtime.agentConnection.value.phase)
+        assertSame(initialController, runtime.controller.value)
+        assertEquals(true, initialController?.state?.value?.isOnline)
+        compose.onAllNodesWithTag("remote-agent-item:codex").assertCountEquals(1)
+        harness.assertDoesNotExist()
+        codex.assertTextContains("Codex")
+        compose.onNodeWithText("工作站 · Codex").assertDoesNotExist()
+        codex.performScrollTo().performClick()
         compose.waitUntil(5_000) {
             runtime.agentConnection.value.activeAgent?.hostId == "host-2" &&
                 runtime.agentConnection.value.activeAgent?.backendId?.value == "codex" &&
                 runtime.agentConnection.value.phase == AgentConnectionPhase.CONNECTED
         }
         assertNull(runtime.agentConnection.value.errorCode)
+    }
+
+    private fun assertNoWorkspacePicker() {
+        compose.onNodeWithText("当前 Agent 工作区").assertDoesNotExist()
+        compose.onNodeWithText("工作区一", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("工作区二", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("/repo/one", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("/repo/two", substring = true).assertDoesNotExist()
     }
 
     @Test
@@ -385,18 +520,28 @@ class RemoteWorkspaceUiDecouplingTest {
         override val hostState = MutableStateFlow(RemoteHostConnectionState.ONLINE)
         val channels = CopyOnWriteArrayList<FakeUiChannel>()
         private val peers = mutableMapOf<String, AuthenticatedRemotePeer>()
+        var beforeConnect: suspend (String) -> Unit = {}
         var restorable: RemoteActiveAccount? = RemoteActiveAccount(origin, accountId, 1)
-        val availableHosts = listOf(
+        var availableHosts = listOf(
             RemoteHostDevice("host-1", "主力电脑", "linux", "membership", true),
             RemoteHostDevice("host-2", "工作站", "linux", "membership", true),
         )
 
         override fun peekRestorableAccount(): RemoteActiveAccount? = account.value ?: restorable
-        override suspend fun login(origin: String, email: String, password: String): RemoteLoginResult = error("unused")
+        override suspend fun login(origin: String, email: String, password: String): RemoteLoginResult {
+            account.value = RemoteActiveAccount(origin, email, (account.value?.epoch ?: 0) + 1)
+            return RemoteLoginResult(
+                email,
+                RemoteRoleRegistration(RemoteRole.CLIENT, RemoteRoleRegistrationState.REGISTERED),
+                RemoteRoleRegistration(RemoteRole.HOST, RemoteRoleRegistrationState.REGISTERED),
+            )
+        }
         override suspend fun restore(): RemoteActiveAccount? = restorable?.also { account.value = it }
         override suspend fun listHosts(): List<RemoteHostDevice> = availableHosts
-        override suspend fun connect(hostDeviceId: String): RemoteRpcChannel =
-            FakeUiChannel(channels.size + 1, hostDeviceId).also { ch ->
+        override suspend fun connect(hostDeviceId: String): RemoteRpcChannel {
+            val active = requireNotNull(account.value)
+            beforeConnect(hostDeviceId)
+            return FakeUiChannel(channels.size + 1, hostDeviceId, active).also { ch ->
                 channels += ch
                 peers[ch.scope.connectionId] = AuthenticatedRemotePeer(
                     ch.scope,
@@ -405,6 +550,7 @@ class RemoteWorkspaceUiDecouplingTest {
                     RemoteRole.CLIENT,
                 )
             }
+        }
 
         override fun authenticatedPeer(connectionId: String): AuthenticatedRemotePeer =
             peers[connectionId] ?: throw RemoteRpcException("CONNECTION_BINDING_MISMATCH")
@@ -419,10 +565,10 @@ class RemoteWorkspaceUiDecouplingTest {
         }
     }
 
-    private inner class FakeUiChannel(gen: Int, hostId: String) : RemoteRpcChannel {
-        override val scope = RemoteRpcConnectionScope(origin, accountId, hostId, "client", "ui-conn-$gen", gen.toLong())
-        override val capabilities = setOf("harness.remote.v3", "codex.appserver.v1")
-        override val workspaceTypes = listOf(
+    private inner class FakeUiChannel(gen: Int, hostId: String, account: RemoteActiveAccount) : RemoteRpcChannel {
+        override val scope = RemoteRpcConnectionScope(account.origin, account.accountId, hostId, "client", "ui-conn-$gen", gen.toLong())
+        override val capabilities = if (hostId == "host-1") setOf("harness.remote.v3") else setOf("codex.appserver.v1")
+        override val workspaceTypes = if (hostId == "host-1") emptyList() else listOf(
             Json.of(
                 mapOf(
                     "id" to "codex",

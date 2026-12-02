@@ -1091,7 +1091,7 @@ class RemoteConnectionLifecycleTest {
     }
 
     @Test
-    fun `离线态未缓存兄弟工作区标记为Empty而非停留Loading或Idle`() = runBlocking {
+    fun `离线态可切入没有缓存会话的兄弟工作区`() = runBlocking {
         seedSavedWorkspaceWithCachedTimeline(workspaceId = "one")
         val backgroundReconnectGate = CompletableDeferred<Unit>()
         val coldAccount = FakeAccountConnection().apply {
@@ -1125,6 +1125,12 @@ class RemoteConnectionLifecycleTest {
             assertEquals(WorkspaceCatalogPhase.READY, ctx.catalogPhase)
             assertTrue(ctx.sessionsByWorkspace[wsOne.endpoint.key] is Loadable.Ready)
             assertEquals(Loadable.Empty, ctx.sessionsByWorkspace[wsTwo.endpoint.key])
+
+            coldAccount.nextConnectError = RemoteRpcException("NETWORK_UNREACHABLE")
+            coldRuntime.selectWorkspace(wsTwo).join()
+            assertEquals(wsTwo.endpoint.key, coldRuntime.workspaceContext.value.activeWorkspace)
+            assertFalse(requireNotNull(coldRuntime.controller.value).state.value.isOnline)
+            assertEquals(0, coldAccount.createdSessionsCount.get())
         } finally {
             backgroundReconnectGate.complete(Unit)
             coldRuntime.logout().join()

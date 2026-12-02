@@ -70,7 +70,21 @@ data class AgentConnectionState(
     val errorCode: String? = null,
     val backendFailures: Map<String, String> = emptyMap(),
     val accountAvatarBase64: String? = null,
-)
+    /** 正在浏览的 Host，只决定选择页的列表，与当前会话的连接目标独立。 */
+    val browsedHostId: String? = null,
+) {
+    internal val selectedHostId: String?
+        get() = browsedHostId?.takeIf { id -> hosts.any { it.deviceId == id } }
+            ?: activeAgent?.hostId?.takeIf { id -> hosts.any { it.deviceId == id } }
+
+    internal fun agentsForHost(hostId: String?): List<DiscoveredAgent> {
+        val activeAccount = account ?: return emptyList()
+        return agents.filter {
+            it.key.hostId == hostId && it.key.accountId == activeAccount.accountId &&
+                it.key.origin.value == activeAccount.origin
+        }
+    }
+}
 
 /** 当前 Agent 工作区目录水合阶段。 */
 enum class WorkspaceCatalogPhase {

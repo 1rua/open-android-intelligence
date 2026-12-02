@@ -201,6 +201,7 @@
     <string name="conv_workspace_badge_current">当前</string>
     <string name="conv_workspace_collapse_cd">折叠工作区 %1$s</string>
     <string name="conv_workspace_expand_cd">展开工作区 %1$s</string>
+    <string name="conv_workspace_switch_cd">切换到工作区 %1$s</string>
     <string name="conv_workspace_new_session_cd">在 %1$s 中新建会话</string>
     <string name="conv_workspace_no_sessions">该工作区暂无会话</string>
     <string name="conv_workspace_catalog_empty">暂无可用工作区</string>

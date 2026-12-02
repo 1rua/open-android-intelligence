@@ -896,36 +896,47 @@ class RemoteRuntime(
 
     private suspend fun beginAccountReset(
         authenticate: suspend () -> Boolean,
-    ) {
-        updateLayerStates(agentTransform = { it.copy(busy = true, errorCode = null) })
-        try {
-            retireAllAndClearController()
-            val canRefreshHosts = try {
-                authenticate()
-            } catch (failure: Exception) {
-                // 登录失败且原授权已撤销时，登录页不能继续展示先前缓存的账号。
-                if (!failure.isTrueCancellation() && accountRuntime.account.value == null) {
-                    updateLayerStates(agentTransform = { AgentConnectionState(busy = true) },
-                        workspaceTransform = { WorkspaceContextState() })
+    ) = coroutineScope {
+        // 账号重置与 Host 发现、会话恢复使用同一把锁，先取消旧请求再交接控制器。
+        val accountResetJob = coroutineContext.job
+        synchronized(selectionRequestLock) {
+            switchGeneration.incrementAndGet()
+            activeOperationJob?.cancel()
+            reconnectLoopJob?.cancel()
+            activeOperationJob = accountResetJob
+            userSelectionJob = accountResetJob
+        }
+        selection.withLock {
+            updateLayerStates(agentTransform = { it.copy(busy = true, errorCode = null) })
+            try {
+                retireAllAndClearController()
+                val canRefreshHosts = try {
+                    authenticate()
+                } catch (failure: Exception) {
+                    // 登录失败且原授权已撤销时，登录页不能继续展示先前缓存的账号。
+                    if (!failure.isTrueCancellation() && accountRuntime.account.value == null) {
+                        updateLayerStates(agentTransform = { AgentConnectionState(busy = true) },
+                            workspaceTransform = { WorkspaceContextState() })
+                    }
+                    throw failure
                 }
-                throw failure
+                val acc = accountRuntime.account.value
+                updateLayerStates(
+                    agentTransform = {
+                        AgentConnectionState(
+                            account = acc,
+                            busy = true,
+                            accountAvatarBase64 = acc?.let(::avatar),
+                        )
+                    },
+                    workspaceTransform = { WorkspaceContextState() },
+                )
+                if (canRefreshHosts) {
+                    refreshHostsInternal()
+                }
+            } finally {
+                updateLayerStates(agentTransform = { it.copy(busy = false) })
             }
-            val acc = accountRuntime.account.value
-            updateLayerStates(
-                agentTransform = {
-                    AgentConnectionState(
-                        account = acc,
-                        busy = true,
-                        accountAvatarBase64 = acc?.let(::avatar),
-                    )
-                },
-                workspaceTransform = { WorkspaceContextState() },
-            )
-            if (canRefreshHosts) {
-                refreshHostsInternal()
-            }
-        } finally {
-            updateLayerStates(agentTransform = { it.copy(busy = false) })
         }
     }
 
@@ -1138,6 +1149,10 @@ class RemoteRuntime(
     /** 发现目标 Host 上的所有可用 Agent 与工作区；跨 Host 时不影响既有控制器停留会话页。 */
     fun discover(host: RemoteHostDevice): Job = synchronized(selectionRequestLock) {
         val ticket = switchGeneration.incrementAndGet()
+        val activeAccount = agentConnection.value.account
+        fun ownsDiscovery() = switchGeneration.get() == ticket && agentConnection.value.account == activeAccount
+        fun canPublishDiscovery() = ownsDiscovery() && accountRuntime.account.value == activeAccount
+
         val lossEpochAtStart = networkLossEpoch.get()
         val previousLoop = reconnectLoopJob
         val previousJob = activeOperationJob
@@ -1146,7 +1161,7 @@ class RemoteRuntime(
                 previousLoop?.cancel()
                 previousJob?.cancel()
                 selection.withLock {
-                    if (switchGeneration.get() != ticket) return@withLock
+                    if (!ownsDiscovery()) return@withLock
                     updateLayerStates(
                         agentTransform = {
                             it.copy(
@@ -1157,7 +1172,6 @@ class RemoteRuntime(
                             )
                         },
                     )
-                    val activeAccount = agentConnection.value.account ?: accountRuntime.account.value
                     val previousWorkspace = workspaceContext.value.activeWorkspace?.let { activeKey ->
                         workspaceContext.value.workspaces.firstOrNull { it.endpoint.key == activeKey }
                             ?: activeAccount?.let { loadSavedSelectionIfMatches(it, activeKey) }
@@ -1188,6 +1202,7 @@ class RemoteRuntime(
                             closeChannelOnly()
                         }
                         discovery = borrowed ?: accountRuntime.connect(host.deviceId)
+                        if (!canPublishDiscovery()) return@withLock
                         val discoveredCarriers = carriers(discovery)
                         val failures = linkedMapOf<String, String>()
                         val origin = RemoteServiceOrigin.fromCanonicalOrigin(discovery.scope.origin)
@@ -1210,6 +1225,7 @@ class RemoteRuntime(
                                 failures[carrier.backend] = errorCodeOf(failure)
                                 emptyList()
                             }
+                            if (!canPublishDiscovery()) return@withLock
                             if (workspaces.isNotEmpty() || failures[carrier.backend] == null) {
                                 val backendLabel = backendDisplayName(carrier.backend)
                                 discoveredAgents += DiscoveredAgent(
@@ -1228,82 +1244,76 @@ class RemoteRuntime(
                             }
                         }
 
-                        updateLayerStates(
-                            agentTransform = { current ->
-                                val mergedAgents = (current.agents.filterNot { it.key.hostId == host.deviceId } + discoveredAgents)
-                                    .distinctBy { it.key }
-                                activeAccount?.let { saveDiscoveredAgents(it, mergedAgents) }
-                                current.copy(
-                                    agents = mergedAgents,
-                                    backendFailures = failures,
-                                )
-                            },
-                            workspaceTransform = { current ->
-                                discoveredWorkspacesByAgent.forEach { (agentKey, list) ->
-                                    cachedWorkspacesByAgent[agentKey] = list
-                                }
-                                val activeAgent = current.agentKey
-                                if (activeAgent != null &&
-                                    activeAgent.hostId == host.deviceId &&
-                                    failures[activeAgent.backendId.value] == null
-                                ) {
-                                    val updated = discoveredWorkspacesByAgent[activeAgent]
-                                        ?: cachedWorkspacesByAgent[activeAgent].orEmpty()
+                        synchronized(stateLock) {
+                            if (!canPublishDiscovery()) return@withLock
+                            updateLayerStates(
+                                agentTransform = { current ->
+                                    val mergedAgents = (current.agents.filterNot { it.key.hostId == host.deviceId } + discoveredAgents)
+                                        .distinctBy { it.key }
+                                    activeAccount?.let { saveDiscoveredAgents(it, mergedAgents) }
                                     current.copy(
-                                        workspaces = updated,
-                                        catalogPhase = WorkspaceCatalogPhase.READY,
+                                        agents = mergedAgents,
+                                        backendFailures = failures,
                                     )
-                                } else {
-                                    current
-                                }
-                            },
-                        )
+                                },
+                                workspaceTransform = { current ->
+                                    discoveredWorkspacesByAgent.forEach { (agentKey, list) ->
+                                        cachedWorkspacesByAgent[agentKey] = list
+                                    }
+                                    val activeAgent = current.agentKey
+                                    if (activeAgent != null &&
+                                        activeAgent.hostId == host.deviceId &&
+                                        failures[activeAgent.backendId.value] == null
+                                    ) {
+                                        val updated = discoveredWorkspacesByAgent[activeAgent]
+                                            ?: cachedWorkspacesByAgent[activeAgent].orEmpty()
+                                        current.copy(
+                                            workspaces = updated,
+                                            catalogPhase = WorkspaceCatalogPhase.READY,
+                                        )
+                                    } else {
+                                        current
+                                    }
+                                },
+                            )
+                        }
                     } catch (failure: Exception) {
                         if (failure.isTrueCancellation()) throw failure
-                        ownDiscoveryError = errorCodeOf(failure)
-                        fail(failure)
+                        if (ownsDiscovery()) {
+                            ownDiscoveryError = errorCodeOf(failure)
+                            fail(failure)
+                        }
                     } finally {
-                        withContext(NonCancellable) {
-                            try {
+                        try {
+                            withContext(NonCancellable) {
                                 if (discovery !== borrowed) discovery?.close()
-                            } finally {
-                                try {
-                                    val currentAccount = accountRuntime.account.value
-                                    val stillSameTarget = previousWorkspace != null &&
-                                        activeAccount != null &&
-                                        currentAccount == activeAccount &&
-                                        workspaceContext.value.activeWorkspace == previousWorkspace.endpoint.key
-                                    if (borrowed == null && stillSameTarget && scope.isActive && switchGeneration.get() == ticket) {
-                                        val restoredOnline = runCatching {
-                                            connectAndUpgradeCurrentWorkspaceLocked(currentAccount!!, previousWorkspace!!, forceFreshChannel = true)
-                                        }.onFailure {
-                                            if (it.isTrueCancellation()) throw it
-                                        }.isSuccess
-                                        if (restoredOnline) {
-                                            refreshModels()
-                                        } else {
-                                            updateLayerStates(
-                                                agentTransform = {
-                                                    it.copy(
-                                                        phase = AgentConnectionPhase.OFFLINE,
-                                                        offlineConfirmed = true,
-                                                        reconnectingInPlace = false,
-                                                    )
-                                                },
+                            }
+                        } finally {
+                            // 关闭临时通道必须完成。后续恢复原会话可被换账号或新的 Host 选择取消。
+                            if (borrowed == null && previousWorkspace != null && activeAccount != null &&
+                                workspaceContext.value.activeWorkspace == previousWorkspace.endpoint.key &&
+                                currentCoroutineContext().isActive && canPublishDiscovery()
+                            ) {
+                                val restoredOnline = runCatching {
+                                    connectAndUpgradeCurrentWorkspaceLocked(activeAccount, previousWorkspace, forceFreshChannel = true)
+                                }.onFailure {
+                                    if (it.isTrueCancellation()) throw it
+                                }.isSuccess
+                                if (canPublishDiscovery()) {
+                                    if (restoredOnline) {
+                                        refreshModels()
+                                    } else {
+                                        updateLayerStates(agentTransform = {
+                                            it.copy(
+                                                phase = AgentConnectionPhase.OFFLINE,
+                                                offlineConfirmed = true,
+                                                reconnectingInPlace = false,
                                             )
-                                            startBackgroundReconnectLoop(previousWorkspace!!, ticket)
-                                        }
-                                        if (ownDiscoveryError != null && agentConnection.value.errorCode == null) {
-                                            updateLayerStates(agentTransform = { it.copy(errorCode = ownDiscoveryError) })
-                                        }
+                                        })
+                                        startBackgroundReconnectLoop(previousWorkspace, ticket)
                                     }
-                                } finally {
-                                    if (switchGeneration.get() == ticket) {
-                                        updateLayerStates(
-                                            agentTransform = {
-                                                it.copy(busy = false, switchingAgent = null, reconnectingInPlace = false)
-                                            },
-                                        )
+                                    if (ownDiscoveryError != null && agentConnection.value.errorCode == null) {
+                                        updateLayerStates(agentTransform = { it.copy(errorCode = ownDiscoveryError) })
                                     }
                                 }
                             }
@@ -1312,7 +1322,7 @@ class RemoteRuntime(
                 }
             } finally {
                 withContext(NonCancellable) {
-                    if (switchGeneration.get() == ticket) {
+                    if (ownsDiscovery()) {
                         updateLayerStates(
                             agentTransform = {
                                 it.copy(busy = false, switchingAgent = null, reconnectingInPlace = false)
@@ -1324,6 +1334,11 @@ class RemoteRuntime(
         }.also {
             activeOperationJob = it
             userSelectionJob = it
+            // 同步发布浏览目标，页面无需等待发现结果或原会话恢复。
+            updateLayerStates(agentTransform = { current ->
+                if (current.account != activeAccount || current.browsedHostId == host.deviceId) current
+                else current.copy(browsedHostId = host.deviceId, backendFailures = emptyMap())
+            })
         }
     }.also { it.start() }
 
@@ -2764,6 +2779,8 @@ class RemoteRuntime(
                     activeAgent = null,
                     activeHostName = null,
                     activeAgentName = null,
+                    browsedHostId = null,
+                    backendFailures = emptyMap(),
                     phase = AgentConnectionPhase.AUTH_REVOKED,
                     busy = false,
                     reconnectingInPlace = false,
