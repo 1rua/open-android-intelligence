@@ -130,7 +130,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         }
     }
 
-    override fun questionRemovals(): Flow<RemoteQuestionUpdate.Ended>? {
+    override fun questionRemovals(onReady: () -> Unit): Flow<RemoteQuestionUpdate.Ended>? {
         if (!supportsAgentQuestions || "attention.inbox.v1" !in channel.capabilities) return null
         val rpc = channel
         return channelFlow {
@@ -146,11 +146,12 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
                     }
                 }
                 try {
-                    val baseline = rpc.invoke("attention.follow", obj("enabled" to true))
+                    val baseline = rpc.invoke("attention.follow", obj("enabled" to true), timeoutMs = 5_000)
                     var revision = baseline.number("revision") ?: return@withLock
+                    onReady()
                     for (event in events) {
                         val next = event.number("revision") ?: continue
-                        if (next <= revision) continue
+                        if (next < revision) continue
                         revision = next
                         cursorQuestionRemoval(event)?.let { send(it) }
                     }
@@ -159,6 +160,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
                 } catch (_: Exception) {
                     GatewayLog.protocolEvidence("question.attention", mapOf("code" to "QUESTION_ATTENTION_UNAVAILABLE"))
                 } finally {
+                    onReady()
                     listener.cancel()
                     withContext(NonCancellable) {
                         runCatching { rpc.invoke("attention.unfollow", obj(), timeoutMs = 5_000) }

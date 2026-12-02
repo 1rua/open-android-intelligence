@@ -13,8 +13,11 @@ import com.openandroidintelligence.conversation.remote.SessionModelOption
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.shareIn
 
 /** 原生后端保留独立的网络方法，只有进入聊天领域后才共享展示模型。 */
 interface RemoteSessionCarrier {
@@ -23,9 +26,14 @@ interface RemoteSessionCarrier {
     val capabilities: Set<SessionCapability>
     /** 只有已接通结构化提问的载体才进入问答状态流。 */
     val supportsAgentQuestions: Boolean get() = false
-    fun questionRemovals(): Flow<RemoteQuestionUpdate.Ended>? = null
+    fun questionRemovals(onReady: () -> Unit): Flow<RemoteQuestionUpdate.Ended>? = null
     /** 全连接的控制帧由仓储共享。打开单个会话时单独请求其历史快照。 */
     fun questionControlFrames(): Flow<JsonValue>? = null
+    /** 为一个仓储建立共用的连接订阅，返回按会话打开跟随流的入口。 */
+    fun sessionFollows(scope: CoroutineScope): (String) -> Flow<RemoteFollowFrame> {
+        val controls = questionControlFrames()?.shareIn(scope, SharingStarted.Lazily)
+        return { sessionId -> followWithApprovalSource(sessionId, controls) }
+    }
     suspend fun workspaces(): List<RemoteWorkspace>
     suspend fun sessions(workspace: RemoteWorkspace, page: PageRequest): RemoteSessionPage
     suspend fun create(workspace: RemoteWorkspace): RemoteSessionRow

@@ -21,10 +21,11 @@ import org.robolectric.annotation.Config
 class AssistantStateFramesTest {
     @Test fun `大 ASCII 问卷与草稿同帧时按 Parcel 整帧限额保留完整可答问卷和关键状态`() {
         val oversized = question("oversized", "a".repeat(480 * 1024))
-        val pending = question("pending", "b".repeat(164 * 1024))
-        val received = question("received", "c".repeat(100 * 1024)).copy(state = AgentQuestionState.RECEIVED, canSubmit = false)
+        // 完整保留待答问卷、草稿和实时尾条后，剩余预算不足以再放下终态问卷。
+        val pending = question("pending", "b".repeat(72 * 1024))
+        val received = question("received", "c".repeat(36 * 1024)).copy(state = AgentQuestionState.RECEIVED, canSubmit = false)
         val queued = question("queued", "d".repeat(8 * 1024)).copy(state = AgentQuestionState.QUEUED, nextTurn = true)
-        val closed = question("closed", "e".repeat(100 * 1024)).copy(state = AgentQuestionState.CLOSED, canSubmit = false)
+        val closed = question("closed", "e".repeat(32 * 1024)).copy(state = AgentQuestionState.CLOSED, canSubmit = false)
         val draft = "x".repeat(48 * 1024)
         val attachments = listOf(AssistantAttachmentDto(draftId = "attachment", filename = "notes.txt", mediaType = "text/plain"))
         val receipt = AssistantSendReceiptDto("request-id", "client-message-id")

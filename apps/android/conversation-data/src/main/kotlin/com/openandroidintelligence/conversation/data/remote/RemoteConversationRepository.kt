@@ -136,7 +136,8 @@ class RemoteConversationRepository(
     override val generationState: StateFlow<GenerationState> = generation.generationState
     private val approvals = RemoteApprovalInbox(clock)
     private val questions = RemoteQuestionInbox(clock)
-    private val questionControls = carrier.questionControlFrames()?.shareIn(scope, SharingStarted.Lazily)
+    private val questionRemovalsReady = CompletableDeferred<Unit>(lifetime)
+    private val sessionFollows = carrier.sessionFollows(scope)
     private val held = ConcurrentHashMap<String, LinkedHashMap<String, OutgoingMessage>>()
     private val deliveryLocks = ConcurrentHashMap<String, Mutex>()
     // 串行化同一会话内的投影推进、事件发布与状态快照更新，防止回执与终态在不同协程间错位。
@@ -160,9 +161,13 @@ class RemoteConversationRepository(
 
     init {
         require(workspace.endpoint.key.backendId.value == carrier.backend) { "REMOTE_BACKEND_MISMATCH" }
-        carrier.questionRemovals()?.let { removals ->
-            scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                removals.collect { update -> if (isCurrent()) questions.remove(update) }
+        val questionRemovals = carrier.questionRemovals { questionRemovalsReady.complete(Unit) }
+        if (questionRemovals == null) questionRemovalsReady.complete(Unit)
+        else scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                questionRemovals.collect { update -> if (isCurrent()) questions.remove(update) }
+            } finally {
+                questionRemovalsReady.complete(Unit)
             }
         }
         commandAnnouncements = carrier.commandAnnouncements(workspace)
@@ -432,8 +437,10 @@ class RemoteConversationRepository(
                 sharedStreamHealth.value = StreamHealth.CONNECTING
                 var reopenAfterCleanClose = false
                 try {
+                    // 先接上连接的移除通知，再让 Host 重发待答请求。
+                    questionRemovalsReady.await()
                     val sessionId = RemoteLocalIds.decode(id)
-                    carrier.followWithApprovalSource(sessionId, questionControls).collect { frame ->
+                    sessionFollows(sessionId).collect { frame ->
                         current()
                         frame.questionUpdate?.let { update ->
                             val turn = projection(id).let { target ->

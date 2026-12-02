@@ -20,11 +20,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.sync.withLock
 
 /** Harness 只走官方 Session V3；不经过 Codex 或 ACP 的虚拟 Harness。 */
@@ -104,12 +106,38 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         }
     }
 
-    override fun followWithApprovalSource(sessionId: String, questionControls: Flow<JsonValue>?): Flow<RemoteFollowFrame> = channelFlow {
+    override fun sessionFollows(scope: CoroutineScope): (String) -> Flow<RemoteFollowFrame> {
+        val controls = questionControlFrames().shareIn(scope, SharingStarted.Lazily)
+        val events = eventSubscriptions(scope)
+        return { sessionId -> followSession(sessionId, controls, events) }
+    }
+
+    override fun followWithApprovalSource(sessionId: String, questionControls: Flow<JsonValue>?): Flow<RemoteFollowFrame> =
+        followSession(sessionId, questionControls)
+
+    private fun eventSubscriptions(scope: CoroutineScope) = HarnessEventSubscriptions(
+        scope, channel, frames = { stream("\$events", obj()) },
+        sendResult = { args, beforeDispatch ->
+            wire.call(obj("endpoint" to "\$events/result", "payload" to obj("args" to args)), beforeDispatch = beforeDispatch)
+        },
+    )
+
+    private fun followSession(
+        sessionId: String,
+        questionControls: Flow<JsonValue>?,
+        sharedEvents: HarnessEventSubscriptions? = null,
+    ): Flow<RemoteFollowFrame> = channelFlow {
         val questionLifetime = SupervisorJob(coroutineContext[Job])
+        val questionScope = CoroutineScope(coroutineContext + questionLifetime)
+        val localEventLifetime = if (sharedEvents == null) Job(coroutineContext[Job]) else null
+        val subscriptions = sharedEvents ?: eventSubscriptions(CoroutineScope(coroutineContext + checkNotNull(localEventLifetime)))
         val questions = HarnessQuestionAdapter(
             sessionId,
-            CoroutineScope(coroutineContext + questionLifetime),
-            call = { endpoint, args -> wire.call(obj("endpoint" to endpoint, "payload" to obj("args" to args))) },
+            questionScope,
+            call = { endpoint, args ->
+                if (endpoint == "\$events/result") subscriptions.replyQuestion(sessionId, args) { questionLifetime.isActive }
+                else wire.call(obj("endpoint" to endpoint, "payload" to obj("args" to args)))
+            },
             attachWait = { args -> stream("userQuestions/attachWait", args).filter { !it.isCarrierMarker() } },
             emit = { send(RemoteFollowFrame(JsonValue.JNull, questionUpdate = it)) },
         )
@@ -117,7 +145,11 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
             launch(start = CoroutineStart.UNDISPATCHED) { controls.collect(questions::acceptProjection) }
         }
         val events = launch(start = CoroutineStart.UNDISPATCHED) {
-            eventStream(questions).collect { send(it) }
+            subscriptions.forSession(sessionId).collect { frame ->
+                questions.acceptEvent(frame.value)
+                if (frame.value.text("type") != "ready" && !frame.value.isCarrierMarker()) send(frame)
+            }
+            questions.closeEventSource()
         }
         try {
             stream("session/follow", obj("request" to obj("address" to obj("kind" to "session", "sessionId" to sessionId),
@@ -127,43 +159,13 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
             }
         } finally {
             questionLifetime.cancel()
+            localEventLifetime?.cancel()
             events.cancel()
             control?.cancel()
         }
     }
 
     private fun JsonValue.isCarrierMarker(): Boolean = text("type") in setOf("remote-stream-ready", "remote-stream-closed")
-
-    private fun eventStream(questions: HarnessQuestionAdapter): Flow<RemoteFollowFrame> = flow {
-        var clientId: String? = null
-        var source: RemoteApprovalSource? = null
-        try {
-            stream("\$events", obj()).collect { value ->
-                questions.acceptEvent(value)
-                when (value.text("type")) {
-                    "remote-stream-ready" -> Unit
-                    "remote-stream-closed" -> source?.close()
-                    "ready" -> {
-                        val readyId = value.text("clientId")?.takeIf { it.isNotBlank() }
-                        if (readyId != clientId) {
-                            source?.close()
-                            clientId = readyId
-                            source = readyId?.let { id ->
-                                RemoteApprovalSource { handle, allow ->
-                                    wire.call(obj("endpoint" to "\$events/result", "payload" to obj("args" to obj(
-                                        "clientId" to id, "eventId" to handle, "outcome" to obj("kind" to "result",
-                                            "value" to if (allow) "allowed-once" else "rejected")))))
-                                }
-                            }
-                        }
-                    }
-                    else -> emit(RemoteFollowFrame(value, source))
-                }
-            }
-        } finally {
-            source?.close()
-        }
-    }
 
     override suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?): JsonValue {
         // 原生 DSH 的消息使用 Host 已安装的会话模型，发送不会改写会话选择。

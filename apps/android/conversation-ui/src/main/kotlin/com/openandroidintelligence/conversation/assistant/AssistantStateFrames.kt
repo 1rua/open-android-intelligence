@@ -7,8 +7,8 @@ import com.openandroidintelligence.conversation.state.TimelineEntry
 
 /** 状态 JSON 和 Messenger 信封使用同一整帧预算。 */
 object AssistantStateFrames {
-    // Binder 缓冲区由同一进程的在途事务共享，给事务头及其他调用留余量。
-    const val MAX_MESSAGE_BYTES = 768 * 1024
+    // 单向 Binder 事务共享异步缓冲区，给事务头和同时投递的消息留出空间。
+    const val MAX_MESSAGE_BYTES = 448 * 1024
     private const val FALLBACK_MESSAGE_BYTES = 192 * 1024
     private const val ENVELOPE_BYTES = 4096
     internal const val MAX_JSON_CHARS = (MAX_MESSAGE_BYTES - ENVELOPE_BYTES) / 2
