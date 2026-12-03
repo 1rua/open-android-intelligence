@@ -74,12 +74,25 @@ class ExceptionFallbackTest(unittest.TestCase):
         self.write("count.py", PYTHON_FALLBACK)
         self.assertEqual(self.lint(expected=1), [("count.py", "silent-except")])
 
+    def test_python_catch_cannot_assign_and_return_a_default(self):
+        source = PYTHON_FALLBACK.replace("return 0", "count = 0\n            return count")
+        self.write("count.py", source)
+        self.assertEqual(self.lint(expected=1), [("count.py", "silent-except")])
+
     def test_java_catch_cannot_replace_failure_with_null(self):
         self.write("Read.java", JAVA_FALLBACK)
         self.assertEqual(self.lint(expected=1), [("Read.java", "silent-except")])
 
+    def test_java_catch_cannot_replace_failure_with_an_empty_string(self):
+        self.write("Read.java", JAVA_FALLBACK.replace("return null;", 'return "";'))
+        self.assertEqual(self.lint(expected=1), [("Read.java", "silent-except")])
+
     def test_kotlin_run_catching_cannot_replace_failure_with_zero(self):
         self.write("Read.kt", KOTLIN_FALLBACK)
+        self.assertEqual(self.lint(expected=1), [("Read.kt", "silent-except")])
+
+    def test_kotlin_get_or_else_cannot_replace_failure_with_zero(self):
+        self.write("Read.kt", KOTLIN_FALLBACK.replace(".getOrDefault(0)", ".getOrElse { 0 }"))
         self.assertEqual(self.lint(expected=1), [("Read.kt", "silent-except")])
 
     def test_kotlin_empty_failure_callback_does_not_handle_the_error(self):
@@ -111,7 +124,8 @@ class ExceptionFallbackTest(unittest.TestCase):
                     return int(text)
                 except ValueError:
                     logging.exception("Count could not be read")
-                    return 0
+                    count = 0
+                    return count
 
 
             def read_or_raise(text):
@@ -125,7 +139,8 @@ class ExceptionFallbackTest(unittest.TestCase):
                 try:
                     return int(text)
                 except ValueError as error:
-                    return ReadFailure(error)
+                    result = ReadFailure(error)
+                    return result
             """)
         self.assertEqual(self.lint(expected=0), [])
 
@@ -140,7 +155,7 @@ class ExceptionFallbackTest(unittest.TestCase):
 
                 String readWithLog(BufferedReader reader, Logger logger) {
                     try { return reader.readLine(); }
-                    catch (IOException error) { logger.warning(error.toString()); return null; }
+                    catch (IOException error) { logger.warning(error.toString()); return ""; }
                 }
 
                 String readOrThrow(BufferedReader reader) throws IOException {
@@ -173,6 +188,16 @@ class ExceptionFallbackTest(unittest.TestCase):
 
             fun readOrFail(text: String): ReadResult = runCatching<ReadResult> { ReadResult.Count(text.toInt()) }
                 .getOrDefault(ReadResult.InvalidCount)
+
+            fun readOrLogElse(text: String, logger: Logger): Int = runCatching { text.toInt() }.getOrElse {
+                logger.warning(it.toString())
+                0
+            }
+
+            fun readOrThrowElse(text: String): Int = runCatching { text.toInt() }.getOrElse { throw it }
+
+            fun readOrFailElse(text: String): ReadResult = runCatching<ReadResult> { ReadResult.Count(text.toInt()) }
+                .getOrElse { ReadResult.InvalidCount }
             """)
         self.assertEqual(self.lint(expected=0), [])
 

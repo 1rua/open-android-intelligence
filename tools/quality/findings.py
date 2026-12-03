@@ -3,6 +3,8 @@ from collections import Counter
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 
+from quality.declaration_lines import previous_declarations
+
 FILE_LENGTH = "file-length"
 MAX_FILE_LINES = 500
 MAX_FUNCTION_LINES = 50
@@ -81,20 +83,32 @@ def previous_length_key(finding, start, seen):
     return min(matches)[1] if matches else None
 
 
+def compared_key(finding, line_map, declarations, seen):
+    if finding.rule == "cyclic-import":
+        # 循环诊断定位到模块，不依赖文件首行是否改变。
+        return finding.line, finding.end, finding.rule, finding.message
+    if length_measurement(finding.rule, finding.message) is not None:
+        return previous_length_key(finding, declarations.get(finding.line), seen)
+    start, end = previous_location(finding, line_map)
+    return start, end, finding.rule, finding.message
+
+
+def function_lines(findings):
+    return {finding.line for finding in findings if finding.rule in FUNCTION_LENGTH}
+
+
 def added_findings(current, previous, old_lines, new_lines):
-    if not previous:
+    if not current or not previous:
         return current
     line_map = matching_lines(old_lines, new_lines)
+    # 长度基线按声明及外层上下文定位，避免整段相同的函数体跨作用域借用旧额度。
+    declarations = previous_declarations(current[0].path, old_lines, new_lines, function_lines(previous), function_lines(current))
     seen = Counter((f.line, f.end, f.rule, f.message) for f in previous)
     result = []
     for finding in current:
         if finding.rule == FILE_LENGTH and MAX_FILE_LINES < len(new_lines) <= len(old_lines):
             continue
-        start, end = previous_location(finding, line_map)
-        key = start, end, finding.rule, finding.message
-        if not seen[key]:
-            # 超长函数以对应的声明行为锚点，函数体缩短时不要求整段源码相同。
-            key = previous_length_key(finding, line_map.get(finding.line), seen)
+        key = compared_key(finding, line_map, declarations, seen)
         if seen[key]:
             seen[key] -= 1
         else:

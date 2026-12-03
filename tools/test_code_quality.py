@@ -205,7 +205,9 @@ class CodeQualityTest(unittest.TestCase):
         original = prefix + "        1,\n" * 57 + "    ]\n"
         write(self.repo, "example.py", original)
         self.commit("example.py")
-        write(self.repo, "example.py", original.replace("        1,\n", "", 1))
+        shrunk = original.replace("        1,\n", "", 1)
+        # 修改声明行的说明不改变函数的身份。
+        write(self.repo, "example.py", shrunk.replace("def values():", "def values():  # 返回所有值。"))
         git(self.repo, "add", "example.py")
         self.assertEqual(self.run_lint("--staged", expected=0), [])
         self.assertEqual([row["rule"] for row in self.run_lint("--all", expected=1)], ["function-length"])
@@ -222,6 +224,29 @@ class CodeQualityTest(unittest.TestCase):
         write(self.repo, "example.py", "def new_values():\n" + body)
 
         self.assertEqual([row["rule"] for row in self.run_lint(expected=1)], ["function-length"])
+
+    def test_same_method_name_in_another_class_cannot_use_history(self):
+        (self.repo / ".toolchains").symlink_to(ROOT / ".toolchains", target_is_directory=True)
+        config = "tools/quality/checkstyle.xml"
+        write(self.repo, config, (ROOT / config).read_text(encoding="utf-8"))
+        # Java 的类作用域由花括号决定，源码没有缩进也要区分同名方法。
+        prefix = "int values() {\nint count = 0;\n"
+        repeated = "count++;\n"
+        suffix = "return count;\n}\n"
+        short = "int values() { return 0; }\n"
+        long = prefix + repeated * 57 + suffix
+        original = f"class First {{\n{long}}}\nclass Second {{\n{short}}}\n"
+        write(self.repo, "Example.java", original)
+        self.commit(config, "Example.java")
+
+        shrunk = prefix + repeated * 52 + suffix
+        write(self.repo, "Example.java", f"class First {{\n{shrunk}}}\nclass Second {{\n{short}}}\n")
+        self.assertEqual(self.run_lint(expected=0), [])
+
+        write(self.repo, "Example.java", f"class First {{\n{short}}}\nclass Second {{\n{shrunk}}}\n")
+        git(self.repo, "add", "Example.java")
+        rows = self.run_lint("--staged", expected=1)
+        self.assertEqual([(row["rule"], row["line"]) for row in rows], [("MethodLengthCheck", 5)])
 
     def test_shrinking_reported_methods_is_allowed_in_java_kotlin_and_javascript(self):
         (self.repo / ".toolchains").symlink_to(ROOT / ".toolchains", target_is_directory=True)

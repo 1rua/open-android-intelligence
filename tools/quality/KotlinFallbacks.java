@@ -56,7 +56,7 @@ class KotlinFallbacks {
 
     private static void reportFallback(KtQualifiedExpression expression, Document document, int index) {
         var call = expression.getSelectorExpression();
-        if (!(call instanceof KtCallExpression fallback) || !callName(fallback).equals("getOrDefault")) {
+        if (!(call instanceof KtCallExpression fallback)) {
             return;
         }
         if (!usesPlainDefault(fallback) || !isUnhandledResult(expression.getReceiverExpression())) {
@@ -87,8 +87,7 @@ class KotlinFallbacks {
     }
 
     private static boolean hasEmptyCallback(KtCallExpression call) {
-        var arguments = call.getValueArguments();
-        if (arguments.size() != 1 || !(arguments.get(0).getArgumentExpression() instanceof KtLambdaExpression lambda)) {
+        if (!(singleArgument(call) instanceof KtLambdaExpression lambda)) {
             return false;
         }
         var body = lambda.getBodyExpression();
@@ -96,8 +95,25 @@ class KotlinFallbacks {
     }
 
     private static boolean usesPlainDefault(KtCallExpression call) {
+        return switch (callName(call)) {
+            case "getOrDefault" -> isPlainDefault(singleArgument(call));
+            case "getOrElse" -> lambdaReturnsPlainDefault(singleArgument(call));
+            default -> false;
+        };
+    }
+
+    private static KtExpression singleArgument(KtCallExpression call) {
         var arguments = call.getValueArguments();
-        return arguments.size() == 1 && isPlainDefault(arguments.get(0).getArgumentExpression());
+        return arguments.size() == 1 ? KtPsiUtil.deparenthesize(arguments.get(0).getArgumentExpression()) : null;
+    }
+
+    private static boolean lambdaReturnsPlainDefault(KtExpression callback) {
+        if (!(callback instanceof KtLambdaExpression lambda) || lambda.getBodyExpression() == null) {
+            return false;
+        }
+        // 仅检查只有一个表达式的兜底，保留日志、重抛和显式失败结果。
+        var statements = lambda.getBodyExpression().getStatements();
+        return statements.size() == 1 && isPlainDefault(statements.get(0));
     }
 
     private static boolean isPlainDefault(KtExpression expression) {

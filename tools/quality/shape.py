@@ -12,7 +12,7 @@ JAVA_BLOCKS = {
     "LITERAL_IF", "LITERAL_FOR", "LITERAL_WHILE", "LITERAL_DO", "LITERAL_SWITCH", "LITERAL_TRY", "LITERAL_SYNCHRONIZED",
 }
 JAVA_SCOPES = {"METHOD_DEF", "CTOR_DEF", "COMPACT_CTOR_DEF", "OBJBLOCK", "STATIC_INIT", "INSTANCE_INIT", "LAMBDA"}
-JAVA_TREE_NODE = re.compile(r"((?:\|   |    )*)([|`]--)?([A-Z_0-9]+) -> .*\[(-?\d+):-?\d+\]")
+JAVA_TREE_NODE = re.compile(r"((?:\|   |    )*)([|`]--)?([A-Z_0-9]+) -> (.*) \[(-?\d+):-?\d+\]")
 JAVA_PLAIN_VALUES = {"LITERAL_NULL", "LITERAL_TRUE", "LITERAL_FALSE", "NUM_INT", "NUM_LONG", "NUM_FLOAT", "NUM_DOUBLE"}
 JAVA_PARENS = {"LPAREN", "RPAREN"}
 BASH_BLOCKS = {"if_statement", "for_statement", "c_style_for_statement", "while_statement", "case_statement"}
@@ -40,16 +40,27 @@ def python_default(value):
     return isinstance(value, (ast.List, ast.Tuple, ast.Dict)) and not any(ast.iter_child_nodes(value))
 
 
+def python_silent_return(statements):
+    match statements:
+        case [ast.Return(value=value) as action] if python_default(value):
+            return action
+        # 只匹配紧邻的简单赋值和对同一变量的返回。
+        case [
+            ast.Assign(targets=[ast.Name(id=target)], value=value),
+            ast.Return(value=ast.Name(id=result)) as action,
+        ] if target == result and python_default(value):
+            return action
+    return None
+
+
 def exception_shape(path, handler):
     types = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
     broad = {"Exception", "BaseException", "builtins.Exception", "builtins.BaseException"}
     if any(error is None or ast.unparse(error) in broad for error in types):
         # 即使有日志，也不能用语言的顶层异常类型掩盖真正的错误边界。
         yield Finding(path, handler.lineno, "broad-except", "请捕获此操作可处理的具体异常")
-    if len(handler.body) != 1:
-        return
-    action = handler.body[0]
-    if isinstance(action, ast.Return) and python_default(action.value):
+    action = python_silent_return(handler.body)
+    if action is not None:
         # 覆盖兜底值所在行，防止同一捕获块的新兜底继承旧诊断。
         message = "捕获异常后直接返回默认值会丢失失败原因"
         yield Finding(path, handler.lineno, "silent-except", message, action.end_lineno)
@@ -82,6 +93,7 @@ def lizard_shape(path, source):
 class JavaNode:
     token: str
     line: int
+    text: str = ""
     children: list["JavaNode"] = field(default_factory=list)
 
 
@@ -92,10 +104,10 @@ def java_tree(output):
         match = JAVA_TREE_NODE.fullmatch(line)
         if not match:
             continue
-        indent, branch, token, row = match.groups()
+        indent, branch, token, text, row = match.groups()
         # Checkstyle 的语法树每级缩进占四列，分支符号表示末一级。
         level = len(indent) // 4 + int(bool(branch))
-        node = JavaNode(token, int(row))
+        node = JavaNode(token, int(row), text)
         del parents[level + 1:]
         parents[-1].children.append(node)
         parents.append(node)
@@ -132,6 +144,8 @@ def java_nesting(path, node, parent="", in_control=False):
 def java_plain_value(node):
     if node.token in JAVA_PLAIN_VALUES:
         return True
+    if node.token == "STRING_LITERAL":
+        return node.text == '""'
     if node.token not in {"EXPR", "UNARY_PLUS", "UNARY_MINUS"}:
         return False
     values = [child for child in node.children if child.token not in JAVA_PARENS]

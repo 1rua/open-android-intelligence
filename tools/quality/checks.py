@@ -9,8 +9,11 @@ from tempfile import TemporaryDirectory
 
 from quality.findings import Finding
 from quality.git_sources import language_of
+from quality.python_cycles import python_cycle_scopes, reachable_modules
 from quality.rust_checks import rust_findings
 from quality.shape import bash_shape, java_shape, lizard_shape, python_shape
+
+RUFF_SYNTAX = "invalid-syntax"
 
 
 def run(command, target, issue_code=1, env=None):
@@ -42,56 +45,67 @@ def ruff(_root, config_dir, target, paths):
         "--no-cache", "--ignore-noqa", "--output-format=json", "--", *paths,
     ], target)
     for result in results:
-        yield Finding(relative(result["filename"], target), result["location"]["row"], result["code"], result["message"])
+        path = relative(result["filename"], target)
+        yield Finding(path, result["location"]["row"], result["code"] or RUFF_SYNTAX, result["message"])
 
 
 def python_findings(root, config_dir, target, paths):
-    yield from ruff(root, config_dir, target, paths)
+    invalid = set()
+    for finding in ruff(root, config_dir, target, paths):
+        if finding.rule == RUFF_SYNTAX:
+            invalid.add(finding.path)
+        yield finding
+    # 已报告语法错误的文件不再传给循环或结构检查，其他文件继续检查。
+    valid = [path for path in paths if path not in invalid]
+    if valid:
+        yield from python_cycle_findings(target, valid)
+    for path in valid:
+        yield from python_shape(path, (target / path).read_text(encoding="utf-8"))
+
+
+def python_cycle_findings(target, paths):
     reported = set()
-    for scope, scoped_paths in python_cycle_scopes(paths):
+    for scope, scoped_paths, entries in python_cycle_scopes(target, paths):
         directory = target / scope
         modules = python_modules(scoped_paths)
-        for result in pylint_cycles(directory, scoped_paths):
-            cycle = python_cycle_members(result, scope, modules, directory)
-            if cycle in reported:
+        for result in pylint_cycles(directory, scoped_paths, entries):
+            finding = python_cycle_finding(result, scope, modules, directory)
+            if finding in reported:
                 continue
-            reported.add(cycle)
-            yield Finding(cycle[0], 1, result["symbol"], result["message"])
+            reported.add(finding)
+            yield finding
 
 
-def python_cycle_scopes(paths):
-    # 仓库根用于包导入，直接执行子目录脚本时还要按入口目录解析同目录模块。
-    yield Path("."), paths
-    groups = defaultdict(list)
-    script_roots = {Path(path).parent for path in paths} - {Path(".")}
-    for path in paths:
-        source = Path(path)
-        for scope in source.parents:
-            if scope in script_roots:
-                groups[scope].append(source.relative_to(scope).as_posix())
-    for scope, members in sorted(groups.items()):
-        if len(members) > 1:
-            yield scope, members
-
-
-def pylint_cycles(target, paths):
-    command = [
-        sys.executable, "-m", "pylint", f"--rcfile={os.devnull}", "--source-roots=.",
-        "--disable=all", "--enable=cyclic-import", "--persistent=no", "--reports=no",
-        "--score=no", "--output-format=json", "--", *paths,
+def pylint_cycles(target, paths, entries):
+    # Ruff 负责语法诊断。此处避免 Pylint 在导入已报告的坏文件时重复报错并中止循环扫描。
+    options = [
+        f"--rcfile={os.devnull}", "--source-roots=.",
+        "--disable=all,syntax-error", "--enable=cyclic-import", "--persistent=no", "--reports=no",
+        "--score=no", "--", *paths,
     ]
     # Pylint 使用位掩码返回状态，8 表示重构类诊断。
-    return json_output(command, target, issue_code=8)
+    if entries is None:
+        return json_output([sys.executable, "-m", "pylint", "--output-format=json", *options], target, issue_code=8)
+    helper = Path(__file__).with_name("python_cycles.py")
+    report = json_output([sys.executable, "-P", str(helper), *options], target, issue_code=8)
+    reachable = reachable_modules(report["imports"], entries)
+    return [result for result in report["diagnostics"] if reachable.intersection(cycle_module_names(result))]
 
 
-def python_cycle_members(result, scope, modules, directory):
-    chain = result["message"].removeprefix("Cyclic import (").removesuffix(")").split(" -> ")
+def cycle_module_names(result):
+    return result["message"].removeprefix("Cyclic import (").removesuffix(")").split(" -> ")
+
+
+def python_cycle_finding(result, scope, modules, directory):
+    chain = cycle_module_names(result)
     if not all(module in modules for module in chain):
-        return ((scope / relative(result["path"], directory)).as_posix(), result["message"])
-    # Pylint 的报告路径可能与环无关，统一使用真实成员并按起点去重。
+        path = (scope / relative(result["path"], directory)).as_posix()
+        return Finding(path, 1, result["symbol"], result["message"])
+    # 按真实文件路径固定环起点，保留边的方向，并统一包与脚本解析下的模块别名。
     members = tuple((scope / modules[module]).as_posix() for module in chain)
     first = members.index(min(members))
-    return members[first:] + members[:first]
+    ordered = members[first:] + members[:first]
+    return Finding(ordered[0], 1, result["symbol"], f"Cyclic import ({' -> '.join(ordered)})")
 
 
 def python_modules(paths):
@@ -129,7 +143,11 @@ def detekt(root, config_dir, target, paths):
 
 
 def kotlin_exception_fallbacks(jar, target, paths):
-    candidates = [path for path in paths if b"getOrDefault" in (target / path).read_bytes()]
+    candidates = []
+    for path in paths:
+        source = (target / path).read_bytes()
+        if b"getOrDefault" in source or b"getOrElse" in source:
+            candidates.append(path)
     if not candidates:
         return
     helper = Path(__file__).with_name("KotlinFallbacks.java")
@@ -193,7 +211,7 @@ def shellcheck(_root, _config_dir, target, paths):
 
 
 LINTERS = {"python": python_findings, "javascript": eslint, "kotlin": detekt, "java": checkstyle, "shell": shellcheck, "rust": rust_findings}
-SHAPE = {"python": python_shape, "rust": lizard_shape, "shell": bash_shape}
+SHAPE = {"rust": lizard_shape, "shell": bash_shape}
 
 
 def collect_findings(root, config_dir, target, sources):
