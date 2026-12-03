@@ -1,5 +1,6 @@
 package com.openandroidintelligence.mobile
 
+import android.util.Log
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
@@ -31,6 +32,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
+import java.io.IOException
+import java.security.GeneralSecurityException
 import com.openandroidintelligence.mobile.settings.SectionLabel
 import com.openandroidintelligence.mobile.settings.SettingsPageColumn
 import com.openandroidintelligence.mobile.settings.SettingsPageScaffold
@@ -249,14 +252,42 @@ internal fun RemoteDeviceNameSetting(name: String?, onSave: suspend (String) -> 
             onClick = {
                 saving = true
                 scope.launch {
-                    try { onSave(draft); editing = false }
-                    catch (cancelled: CancellationException) { throw cancelled }
-                    catch (_: Exception) { failed = true }
-                    finally { saving = false }
+                    try {
+                        if (saveRemoteDeviceName(draft, onSave)) editing = false else failed = true
+                    } finally {
+                        saving = false
+                    }
                 }
             }) { Text(stringResource(UiR.string.common_action_save)) } },
         dismissButton = { TextButton(enabled = !saving, onClick = { editing = false }) { Text(stringResource(UiR.string.common_action_cancel)) } },
     )
+}
+
+private const val REMOTE_SETTINGS_LOG_TAG = "RemoteConnectionSettings"
+
+private suspend fun saveRemoteDeviceName(
+    draft: String,
+    onSave: suspend (String) -> Unit,
+): Boolean = try {
+    onSave(draft)
+    true
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (cause: IllegalArgumentException) {
+    Log.w(REMOTE_SETTINGS_LOG_TAG, "REMOTE_DEVICE_NAME_SAVE_FAILED", cause)
+    false
+} catch (cause: IllegalStateException) {
+    Log.w(REMOTE_SETTINGS_LOG_TAG, "REMOTE_DEVICE_NAME_SAVE_FAILED", cause)
+    false
+} catch (cause: IOException) {
+    Log.w(REMOTE_SETTINGS_LOG_TAG, "REMOTE_DEVICE_NAME_SAVE_FAILED", cause)
+    false
+} catch (cause: GeneralSecurityException) {
+    Log.w(REMOTE_SETTINGS_LOG_TAG, "REMOTE_DEVICE_NAME_SAVE_FAILED", cause)
+    false
+} catch (cause: SecurityException) {
+    Log.w(REMOTE_SETTINGS_LOG_TAG, "REMOTE_DEVICE_NAME_SAVE_FAILED", cause)
+    false
 }
 
 @Composable
