@@ -2126,7 +2126,12 @@ class WorkbenchController(
             }
             source.streamHealth.collect { health ->
                 val previous = _state.value.streamHealth
-                update { it.copy(streamHealth = health) }
+                update { state -> state.copy(
+                    streamHealth = health,
+                    notice = state.notice?.takeUnless {
+                        health == com.openandroidintelligence.conversation.model.StreamHealth.LIVE && it == STREAM_FAILED_NOTICE
+                    },
+                ) }
                 if (previous == com.openandroidintelligence.conversation.model.StreamHealth.LIVE &&
                     health != com.openandroidintelligence.conversation.model.StreamHealth.LIVE
                 ) {
@@ -2138,7 +2143,7 @@ class WorkbenchController(
                 }
                 if (health == com.openandroidintelligence.conversation.model.StreamHealth.FAILED) {
                     update { it.copy(notice = it.notice?.takeIf { notice -> notice.startsWith("EVENTS_FAILED:NATIVE_EVENT_SYNC_FAILED:") }
-                        ?: "EVENTS_FAILED:EVENT_STREAM_FAILED") }
+                        ?: STREAM_FAILED_NOTICE) }
                 }
             }
         }
@@ -7392,6 +7397,7 @@ class WorkbenchController(
         command.trim().trimStart('/').equals(NEW_CONVERSATION_COMMAND.trimStart('/'), ignoreCase = true)
 
     private companion object {
+        const val STREAM_FAILED_NOTICE = "EVENTS_FAILED:EVENT_STREAM_FAILED"
         const val MAX_ORGANIZATION_UPDATE_ATTEMPTS = 3
         val APPROVAL_ERROR_CODE = Regex("[A-Za-z0-9_./:-]{1,128}")
 
