@@ -9,6 +9,8 @@ import com.openandroidintelligence.conversation.model.ApprovalRequest
 import com.openandroidintelligence.conversation.model.AttachmentLocalState
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.ComposerState
+import com.openandroidintelligence.conversation.model.FileChangeEntry
+import com.openandroidintelligence.conversation.model.FileChangeKind
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
@@ -28,7 +30,8 @@ import org.json.JSONObject
  * 与 v1 的 Messenger 状态相比，v2 的差异只有一处：状态里携带完整的
  * 时间线投影（执行步骤、审批卡、消息状态、附件元数据），而不是被裁成
  * `id/sender/text/streaming/attachments` 的摘要。协议仍然只传身份和投影，
- * 不传凭据、provider URI、文件路径或字节内容。
+ * 不传凭据、provider URI 或原始文件字节；文件变更投影可携带路径与差异文本，
+ * 供接收方直接渲染变更摘要。
  *
  * 所有字段都是**可丢弃的投影**：解码失败或版本未知时返回 null，调用方保留
  * 上一帧，而不是把坏数据当成"未连接"或"空对话"。
@@ -151,6 +154,19 @@ data class AssistantAttachmentDto(
     val localState: String = AttachmentLocalState.PENDING.name,
 )
 
+/** 单个文件变更的桥接投影；字段与领域层 [FileChangeEntry] 对齐。 */
+data class AssistantFileChangeDto(
+    val path: String = "",
+    val oldPath: String? = null,
+    val kind: String = FileChangeKind.UNKNOWN.name,
+    val addedLines: Int? = null,
+    val removedLines: Int? = null,
+    val unifiedDiff: String? = null,
+    val oldText: String? = null,
+    val newText: String? = null,
+    val sourceStepId: String? = null,
+)
+
 /** 一次工具调用；[status] 是 `NativeExecutionStatus` 名。 */
 data class AssistantExecutionStepDto(
     val stepId: String = "",
@@ -171,6 +187,8 @@ data class AssistantExecutionStepDto(
     val occurredAt: Long? = null,
     /** 同一会话/回合内的单调到达顺序号。 */
     val orderSequence: Long? = null,
+    /** 当前步骤关联的文件变更；旧报文缺失时为空列表。 */
+    val fileChanges: List<AssistantFileChangeDto> = emptyList(),
 )
 
 /** 一个审批选项；意图（[choice]）与样式分开，样式只是展示提示。 */
@@ -557,6 +575,7 @@ private fun NativeExecutionStep.toAssistantExecutionStepDto(): AssistantExecutio
         sourceMessageId = sourceMessageId,
         occurredAt = occurredAt,
         orderSequence = orderSequence,
+        fileChanges = fileChanges.map { it.toAssistantFileChangeDto() },
     )
 
 private fun AssistantExecutionStepDto.toNativeExecutionStep(): NativeExecutionStep = NativeExecutionStep(
@@ -572,6 +591,32 @@ private fun AssistantExecutionStepDto.toNativeExecutionStep(): NativeExecutionSt
     sourceMessageId = sourceMessageId,
     occurredAt = occurredAt,
     orderSequence = orderSequence,
+    fileChanges = fileChanges.map { it.toFileChangeEntry() },
+)
+
+private fun FileChangeEntry.toAssistantFileChangeDto(): AssistantFileChangeDto = AssistantFileChangeDto(
+    path = path,
+    oldPath = oldPath,
+    kind = kind.name,
+    addedLines = addedLines,
+    removedLines = removedLines,
+    unifiedDiff = unifiedDiff,
+    oldText = oldText,
+    newText = newText,
+    sourceStepId = sourceStepId,
+)
+
+private fun AssistantFileChangeDto.toFileChangeEntry(): FileChangeEntry = FileChangeEntry(
+    path = path,
+    oldPath = oldPath,
+    kind = FileChangeKind.entries.firstOrNull { it.name == kind.trim().uppercase() }
+        ?: FileChangeKind.UNKNOWN,
+    addedLines = addedLines,
+    removedLines = removedLines,
+    unifiedDiff = unifiedDiff,
+    oldText = oldText,
+    newText = newText,
+    sourceStepId = sourceStepId,
 )
 
 private fun ApprovalCardState.toAssistantApprovalDto(): AssistantApprovalDto = AssistantApprovalDto(
@@ -821,6 +866,18 @@ private fun AssistantAttachmentDto.toJson(): JSONObject = JSONObject().apply {
     put("localState", localState)
 }
 
+private fun AssistantFileChangeDto.toJson(): JSONObject = JSONObject().apply {
+    put("path", path)
+    oldPath?.let { put("oldPath", it) }
+    put("kind", kind)
+    addedLines?.let { put("addedLines", it) }
+    removedLines?.let { put("removedLines", it) }
+    unifiedDiff?.let { put("unifiedDiff", it) }
+    oldText?.let { put("oldText", it) }
+    newText?.let { put("newText", it) }
+    sourceStepId?.let { put("sourceStepId", it) }
+}
+
 private fun AssistantExecutionStepDto.toJson(): JSONObject = JSONObject().apply {
     put("stepId", stepId)
     put("toolName", toolName)
@@ -831,6 +888,9 @@ private fun AssistantExecutionStepDto.toJson(): JSONObject = JSONObject().apply 
     sourceMessageId?.let { put("sourceMessageId", it) }
     occurredAt?.let { put("occurredAt", it) }
     orderSequence?.let { put("orderSequence", it) }
+    if (fileChanges.isNotEmpty()) {
+        put("fileChanges", fileChanges.toJsonArray { change -> change.toJson() })
+    }
 }
 
 private fun AssistantApprovalOptionDto.toJson(): JSONObject = JSONObject().apply {
@@ -934,6 +994,19 @@ private fun JSONObject.toExecutionStepDto(): AssistantExecutionStepDto = Assista
     sourceMessageId = stringOrNull("sourceMessageId"),
     occurredAt = if (has("occurredAt") && !isNull("occurredAt")) optLong("occurredAt") else null,
     orderSequence = if (has("orderSequence") && !isNull("orderSequence")) optLong("orderSequence") else null,
+    fileChanges = optJSONArray("fileChanges").objects().map { it.toFileChangeDto() },
+)
+
+private fun JSONObject.toFileChangeDto(): AssistantFileChangeDto = AssistantFileChangeDto(
+    path = (opt("path") as? String).orEmpty(),
+    oldPath = opt("oldPath") as? String,
+    kind = (opt("kind") as? String).orEmpty().ifBlank { FileChangeKind.UNKNOWN.name },
+    addedLines = intOrNull("addedLines"),
+    removedLines = intOrNull("removedLines"),
+    unifiedDiff = opt("unifiedDiff") as? String,
+    oldText = opt("oldText") as? String,
+    newText = opt("newText") as? String,
+    sourceStepId = opt("sourceStepId") as? String,
 )
 
 private fun JSONObject.toApprovalOptionDto(): AssistantApprovalOptionDto = AssistantApprovalOptionDto(
@@ -1017,6 +1090,9 @@ private fun JSONObject.stringOrNull(key: String): String? {
     if (!has(key) || isNull(key)) return null
     return optString(key).takeUnless { it == "null" }
 }
+
+private fun JSONObject.intOrNull(key: String): Int? =
+    if (!has(key) || isNull(key)) null else optInt(key)
 
 private fun JSONArray?.objects(): List<JSONObject> {
     val array = this ?: return emptyList()
