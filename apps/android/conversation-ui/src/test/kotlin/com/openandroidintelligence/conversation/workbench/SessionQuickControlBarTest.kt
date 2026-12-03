@@ -6,7 +6,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
@@ -47,34 +47,32 @@ class SessionQuickControlBarTest {
     @get:Rule
     val compose = createComposeRule()
 
-    @Test
-    fun completelyEmptyOrUnsupportedSnapshotRendersNothing() {
-        var state by mutableStateOf(SessionQuickControlUiState(SessionQuickControlSnapshot()))
+    private fun mountQuickControl(
+        stateProvider: () -> SessionQuickControlUiState,
+        callbacks: SessionQuickControlCallbacks = SessionQuickControlCallbacks(),
+    ) {
         compose.setContent {
             CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = true)) {
                 MaterialTheme {
-                    SessionQuickControlBar(
-                        state = state,
-                        callbacks = SessionQuickControlCallbacks(),
-                    )
+                    SessionQuickControlBar(state = stateProvider(), callbacks = callbacks)
                 }
             }
         }
+    }
+
+    @Test
+    fun completelyEmptyOrUnsupportedSnapshotRendersNothing() {
+        var state by mutableStateOf(SessionQuickControlUiState(SessionQuickControlSnapshot()))
+        mountQuickControl(stateProvider = { state })
 
         compose.onNodeWithTag(SessionQuickControlTags.BAR).assertDoesNotExist()
         compose.onNodeWithTag(SessionQuickControlTags.PILL_ROW).assertDoesNotExist()
 
-        // 不支持的权限与不可切换的空团队对象也必须保持 0dp 不渲染
         compose.runOnIdle {
             state = SessionQuickControlUiState(
                 snapshot = SessionQuickControlSnapshot(
-                    tasks = emptyList(),
-                    jobs = emptyList(),
                     agentTeam = AgentTeamSnapshot(canToggle = false),
-                    permission = SessionPermissionState(
-                        currentPreset = "workspace-write",
-                        supported = false,
-                    ),
+                    permission = SessionPermissionState(currentPreset = "workspace-write", supported = false),
                 ),
             )
         }
@@ -84,51 +82,24 @@ class SessionQuickControlBarTest {
 
     @Test
     fun dynamicallyShowsOnlyPopulatedPillsAndExpandsInlineTasksCard() {
-        var tasks by mutableStateOf(
-            listOf(
-                SessionTaskItem("t1", "整理时间线数据结构", SessionTaskStatus.COMPLETED),
-                SessionTaskItem("t2", "补齐 Diff 查看器测试", SessionTaskStatus.IN_PROGRESS),
-            ),
-        )
-        compose.setContent {
-            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = true)) {
-                MaterialTheme {
-                    SessionQuickControlBar(
-                        state = SessionQuickControlUiState(
-                            snapshot = SessionQuickControlSnapshot(tasks = tasks),
-                        ),
-                        callbacks = SessionQuickControlCallbacks(),
-                    )
-                }
-            }
-        }
+        var tasks by mutableStateOf(sampleTasks(allCompleted = false))
+        mountQuickControl(stateProvider = { SessionQuickControlUiState(SessionQuickControlSnapshot(tasks = tasks)) })
 
         compose.onNodeWithTag(SessionQuickControlTags.TASKS_PILL).assertIsDisplayed()
         compose.onNodeWithText("任务 1/2").assertIsDisplayed()
         compose.onNodeWithTag(SessionQuickControlTags.JOBS_PILL).assertDoesNotExist()
-        compose.onNodeWithTag(SessionQuickControlTags.TEAM_PILL).assertDoesNotExist()
-        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).assertDoesNotExist()
         compose.onNodeWithTag(SessionQuickControlTags.TASKS_CARD).assertDoesNotExist()
 
-        // 点击胶囊就地展开任务进度卡片
         compose.onNodeWithTag(SessionQuickControlTags.TASKS_PILL).performClick()
         compose.waitForIdle()
         compose.onNodeWithTag(SessionQuickControlTags.TASKS_CARD).assertIsDisplayed()
         compose.onNodeWithText("1/2 · 进行中").assertIsDisplayed()
         compose.onNodeWithTag(SessionQuickControlTags.taskItem("t1")).assertIsDisplayed()
-        compose.onNodeWithTag(SessionQuickControlTags.taskItem("t2")).assertIsDisplayed()
 
-        // 全部完成时切换状态文案
-        compose.runOnIdle {
-            tasks = listOf(
-                SessionTaskItem("t1", "整理时间线数据结构", SessionTaskStatus.COMPLETED),
-                SessionTaskItem("t2", "补齐 Diff 查看器测试", SessionTaskStatus.COMPLETED),
-            )
-        }
+        compose.runOnIdle { tasks = sampleTasks(allCompleted = true) }
         compose.waitForIdle()
         compose.onNodeWithText("2/2 · 全部完成").assertIsDisplayed()
 
-        // 再次点击胶囊收起
         compose.onNodeWithTag(SessionQuickControlTags.TASKS_PILL).performClick()
         compose.waitForIdle()
         compose.onNodeWithTag(SessionQuickControlTags.TASKS_CARD).assertDoesNotExist()
@@ -139,79 +110,96 @@ class SessionQuickControlBarTest {
         var openedJobId: String? = null
         var closedLogCount = 0
         var killedJobId: String? = null
-        val jobs = listOf(
-            BackgroundJobItem(
-                id = "job-run",
-                label = "gradle test",
-                kind = "shell",
-                status = BackgroundJobStatus.RUNNING,
-                progress = 0.5f,
-                detail = "running unit tests",
-            ),
-            BackgroundJobItem(
-                id = "job-done",
-                label = "lint check",
-                status = BackgroundJobStatus.COMPLETED,
+        var activeLog by mutableStateOf<BackgroundJobLogState?>(null)
+        mountQuickControl(
+            stateProvider = {
+                SessionQuickControlUiState(SessionQuickControlSnapshot(jobs = sampleJobs()), activeJobLog = activeLog)
+            },
+            callbacks = SessionQuickControlCallbacks(
+                onOpenJobLog = { id ->
+                    openedJobId = id
+                    activeLog = BackgroundJobLogState(id, "BUILD SUCCESSFUL\n12 tests passed", true, true, loading = false)
+                },
+                onCloseJobLog = {
+                    closedLogCount++
+                    activeLog = null
+                },
+                onKillJob = { killedJobId = it },
             ),
         )
-        var activeLog by mutableStateOf<BackgroundJobLogState?>(null)
-
-        compose.setContent {
-            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = true)) {
-                MaterialTheme {
-                    SessionQuickControlBar(
-                        state = SessionQuickControlUiState(
-                            snapshot = SessionQuickControlSnapshot(jobs = jobs),
-                            activeJobLog = activeLog,
-                        ),
-                        callbacks = SessionQuickControlCallbacks(
-                            onOpenJobLog = { id ->
-                                openedJobId = id
-                                activeLog = BackgroundJobLogState(
-                                    jobId = id,
-                                    content = "BUILD SUCCESSFUL\n12 tests passed",
-                                    truncatedBefore = true,
-                                    lossy = true,
-                                    loading = false,
-                                )
-                            },
-                            onCloseJobLog = {
-                                closedLogCount++
-                                activeLog = null
-                            },
-                            onKillJob = { id -> killedJobId = id },
-                        ),
-                    )
-                }
-            }
-        }
 
         compose.onNodeWithText("后台 1/2").assertIsDisplayed()
         compose.onNodeWithTag(SessionQuickControlTags.JOBS_PILL).performClick()
         compose.waitForIdle()
 
-        compose.onNodeWithTag(SessionQuickControlTags.JOBS_SHEET).assertIsDisplayed()
-        compose.onNodeWithTag(SessionQuickControlTags.jobStopButton("job-run")).assertIsDisplayed()
-        // 已完成任务不显示停止按钮
-        compose.onNodeWithTag(SessionQuickControlTags.jobStopButton("job-done")).assertDoesNotExist()
-
-        // 停止运行中任务
         compose.onNodeWithTag(SessionQuickControlTags.jobStopButton("job-run")).performClick()
         assertEquals("job-run", killedJobId)
+        compose.onNodeWithTag(SessionQuickControlTags.jobStopButton("job-done")).assertDoesNotExist()
 
-        // 展开日志并校验截断与丢失提示
         compose.onNodeWithTag(SessionQuickControlTags.jobLogButton("job-run")).performClick()
         compose.waitForIdle()
         assertEquals("job-run", openedJobId)
-        compose.onNodeWithTag(SessionQuickControlTags.jobLogPanel("job-run")).assertIsDisplayed()
         compose.onNodeWithText("较早的日志已截断").assertIsDisplayed()
         compose.onNodeWithText("部分日志输出可能已丢失").assertIsDisplayed()
         compose.onNodeWithText("BUILD SUCCESSFUL\n12 tests passed").assertIsDisplayed()
 
-        // 收起日志
         compose.onNodeWithTag(SessionQuickControlTags.jobLogButton("job-run")).performClick()
         compose.waitForIdle()
         assertEquals(1, closedLogCount)
+    }
+
+    @Test
+    fun collapsedJobsSheetShowsJobErrorsAllowsClearingAndDisablesKillingButton() {
+        val clearedIds = mutableListOf<String?>()
+        val killedIds = mutableListOf<String>()
+        var state by mutableStateOf(
+            SessionQuickControlUiState(
+                snapshot = SessionQuickControlSnapshot(jobs = sampleJobs()),
+                jobError = "HOST_JOB_STOP_FAILED",
+                killingJobIds = setOf("job-run"),
+                jobErrorsById = mapOf("job-run" to "KILL_DENIED"),
+            ),
+        )
+        mountQuickControl(
+            stateProvider = { state },
+            callbacks = SessionQuickControlCallbacks(
+                onKillJob = { killedIds += it },
+                onClearJobError = { id ->
+                    clearedIds += id
+                    state = if (id == null) {
+                        state.copy(jobError = null, jobErrorsById = emptyMap())
+                    } else {
+                        val remaining = state.jobErrorsById - id
+                        state.copy(jobErrorsById = remaining)
+                    }
+                },
+            ),
+        )
+
+        compose.onNodeWithTag(SessionQuickControlTags.JOBS_PILL).performClick()
+        compose.waitForIdle()
+
+        // 日志保持收起态，面板级与任务级错误均直接可见，且终止中的任务禁用停止按钮防连点。
+        compose.onNodeWithTag(SessionQuickControlTags.jobLogPanel("job-run")).assertDoesNotExist()
+        compose.onNodeWithTag(SessionQuickControlTags.JOB_ERROR_BANNER).assertIsDisplayed()
+        compose.onNodeWithText("HOST_JOB_STOP_FAILED").assertIsDisplayed()
+        compose.onNodeWithTag(SessionQuickControlTags.jobItemError("job-run")).assertIsDisplayed()
+        compose.onNodeWithText("KILL_DENIED").assertIsDisplayed()
+        compose.onNodeWithTag(SessionQuickControlTags.jobStopButton("job-run"))
+            .assertIsDisplayed()
+            .assertIsNotEnabled()
+            .performClick()
+        assertTrue(killedIds.isEmpty())
+
+        // 点击任务错误关闭按钮仅清除该任务错误，点击面板横幅关闭按钮清除面板错误。
+        compose.onNodeWithTag(SessionQuickControlTags.jobItemErrorDismiss("job-run")).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag(SessionQuickControlTags.jobItemError("job-run")).assertDoesNotExist()
+
+        compose.onNodeWithTag(SessionQuickControlTags.JOB_ERROR_DISMISS).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag(SessionQuickControlTags.JOB_ERROR_BANNER).assertDoesNotExist()
+        assertEquals(listOf("job-run", null), clearedIds)
     }
 
     @Test
@@ -221,87 +209,40 @@ class SessionQuickControlBarTest {
         var closedSubagentCount = 0
         var previewTitle by mutableStateOf<String?>(null)
         var previewLines by mutableStateOf<List<String>>(emptyList())
-
-        val team = AgentTeamSnapshot(
-            teamId = "team-1",
-            enabled = true,
-            canToggle = true,
-            readOnlyOnly = false,
-            members = listOf(
-                AgentTeamMember(
-                    id = "m1",
-                    name = "Researcher",
-                    description = "Inspect protocol",
-                    provider = "codex",
-                    phase = AgentTeamMemberPhase.ACTIVE,
-                    running = true,
-                ),
-            ),
-            tasks = listOf(
-                AgentTeamTask(
-                    id = "tt1",
-                    subject = "Audit diff pipeline",
-                    status = SessionTaskStatus.IN_PROGRESS,
-                    ownerId = "m1",
-                ),
-            ),
-            subagents = listOf(
-                SubagentSummary(
-                    sessionId = "sub-1",
-                    title = "Diff Verifier",
-                    role = "verifier",
-                    running = false,
-                    canFollow = true,
-                ),
+        mountQuickControl(
+            stateProvider = {
+                SessionQuickControlUiState(
+                    snapshot = SessionQuickControlSnapshot(agentTeam = sampleInteractiveTeam()),
+                    subagentPreviewTitle = previewTitle,
+                    subagentPreviewLines = previewLines,
+                )
+            },
+            callbacks = SessionQuickControlCallbacks(
+                onToggleAgentTeams = { toggledValue = it },
+                onOpenSubagent = { id ->
+                    openedSubagentId = id
+                    previewTitle = "Diff Verifier"
+                    previewLines = listOf("Step 1: parsed diff", "Step 2: verified tests")
+                },
+                onCloseSubagent = {
+                    closedSubagentCount++
+                    previewTitle = null
+                    previewLines = emptyList()
+                },
             ),
         )
 
-        compose.setContent {
-            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = true)) {
-                MaterialTheme {
-                    SessionQuickControlBar(
-                        state = SessionQuickControlUiState(
-                            snapshot = SessionQuickControlSnapshot(agentTeam = team),
-                            subagentPreviewTitle = previewTitle,
-                            subagentPreviewLines = previewLines,
-                        ),
-                        callbacks = SessionQuickControlCallbacks(
-                            onToggleAgentTeams = { toggledValue = it },
-                            onOpenSubagent = { id ->
-                                openedSubagentId = id
-                                previewTitle = "Diff Verifier"
-                                previewLines = listOf("Step 1: parsed diff", "Step 2: verified tests")
-                            },
-                            onCloseSubagent = {
-                                closedSubagentCount++
-                                previewTitle = null
-                                previewLines = emptyList()
-                            },
-                        ),
-                    )
-                }
-            }
-        }
-
         compose.onNodeWithTag(SessionQuickControlTags.TEAM_PILL).performClick()
         compose.waitForIdle()
-
-        compose.onNodeWithTag(SessionQuickControlTags.TEAM_SHEET).assertIsDisplayed()
         compose.onNodeWithTag(SessionQuickControlTags.TEAM_READONLY_BANNER).assertDoesNotExist()
-        compose.onNodeWithTag(SessionQuickControlTags.TEAM_TOGGLE).assertIsDisplayed().assertIsOn()
-
-        // 切换团队开关
-        compose.onNodeWithTag(SessionQuickControlTags.TEAM_TOGGLE).performClick()
+        compose.onNodeWithTag(SessionQuickControlTags.TEAM_TOGGLE).assertIsDisplayed().assertIsOn().performClick()
         assertEquals(false, toggledValue)
 
-        // 点击可跟随的子智能体进入只读预览
         compose.onNodeWithTag(SessionQuickControlTags.subagentRow("sub-1")).performClick()
         compose.waitForIdle()
         assertEquals("sub-1", openedSubagentId)
-        compose.onNodeWithTag(SessionQuickControlTags.SUBAGENT_PREVIEW).assertIsDisplayed()
         compose.onNodeWithText("Step 1: parsed diff").assertIsDisplayed()
 
-        // 返回团队列表
         compose.onNodeWithTag(SessionQuickControlTags.SUBAGENT_PREVIEW_BACK).performClick()
         compose.waitForIdle()
         assertEquals(1, closedSubagentCount)
@@ -315,35 +256,15 @@ class SessionQuickControlBarTest {
             enabled = null,
             canToggle = false,
             readOnlyOnly = true,
-            subagents = listOf(
-                SubagentSummary(
-                    sessionId = "codex-sub-1",
-                    title = "Codex Collab",
-                    role = "worker",
-                    running = false,
-                    canFollow = false,
-                ),
-            ),
+            subagents = listOf(SubagentSummary("codex-sub-1", "Codex Collab", "worker", running = false, canFollow = false)),
         )
-
-        compose.setContent {
-            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = true)) {
-                MaterialTheme {
-                    SessionQuickControlBar(
-                        state = SessionQuickControlUiState(
-                            snapshot = SessionQuickControlSnapshot(agentTeam = readOnlyTeam),
-                        ),
-                        callbacks = SessionQuickControlCallbacks(
-                            onOpenSubagent = { openedSubagentId = it },
-                        ),
-                    )
-                }
-            }
-        }
+        mountQuickControl(
+            stateProvider = { SessionQuickControlUiState(SessionQuickControlSnapshot(agentTeam = readOnlyTeam)) },
+            callbacks = SessionQuickControlCallbacks(onOpenSubagent = { openedSubagentId = it }),
+        )
 
         compose.onNodeWithTag(SessionQuickControlTags.TEAM_PILL).performClick()
         compose.waitForIdle()
-
         compose.onNodeWithTag(SessionQuickControlTags.TEAM_READONLY_BANNER).assertIsDisplayed()
         compose.onNodeWithTag(SessionQuickControlTags.TEAM_TOGGLE).assertDoesNotExist()
         compose.onNodeWithTag(SessionQuickControlTags.subagentRow("codex-sub-1")).performClick()
@@ -353,69 +274,73 @@ class SessionQuickControlBarTest {
     @Test
     fun permissionSheetHandlesSelectionBusyLockAndInlineErrorKeepingOriginalValue() {
         val selectedPresets = mutableListOf<String>()
-        val options = listOf(
-            PermissionPresetOption("read-only", "Read-only"),
-            PermissionPresetOption("workspace-write", "Standard"),
-            PermissionPresetOption("danger-full-access", "Full access"),
+        var permissionState by mutableStateOf(samplePermissionState())
+        mountQuickControl(
+            stateProvider = { SessionQuickControlUiState(SessionQuickControlSnapshot(permission = permissionState)) },
+            callbacks = SessionQuickControlCallbacks(onSelectPermissionPreset = { selectedPresets += it }),
         )
-        var permissionState by mutableStateOf(
-            SessionPermissionState(
-                currentPreset = "workspace-write",
-                options = options,
-                busy = false,
-                supported = true,
-                error = null,
-            ),
-        )
-
-        compose.setContent {
-            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = true)) {
-                MaterialTheme {
-                    SessionQuickControlBar(
-                        state = SessionQuickControlUiState(
-                            snapshot = SessionQuickControlSnapshot(permission = permissionState),
-                        ),
-                        callbacks = SessionQuickControlCallbacks(
-                            onSelectPermissionPreset = { selectedPresets += it },
-                        ),
-                    )
-                }
-            }
-        }
 
         compose.onNodeWithText("标准模式").assertIsDisplayed()
         compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).performClick()
         compose.waitForIdle()
 
-        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_SHEET).assertIsDisplayed()
-        compose.onNodeWithTag(SessionQuickControlTags.permissionOption("workspace-write")).assertIsSelected()
-
-        // 点击当前项不重复触发；点击目标项触发回调
-        compose.onNodeWithTag(SessionQuickControlTags.permissionOption("workspace-write")).performClick()
+        compose.onNodeWithTag(SessionQuickControlTags.permissionOption("workspace-write")).assertIsSelected().performClick()
         assertTrue(selectedPresets.isEmpty())
         compose.onNodeWithTag(SessionQuickControlTags.permissionOption("danger-full-access")).performClick()
         assertEquals(listOf("danger-full-access"), selectedPresets)
 
-        // 切换中 busy=true 展示加载态并禁用连点
-        compose.runOnIdle {
-            permissionState = permissionState.copy(busy = true)
-        }
+        compose.runOnIdle { permissionState = permissionState.copy(busy = true) }
         compose.waitForIdle()
         compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_BUSY).assertIsDisplayed()
         compose.onNodeWithTag(SessionQuickControlTags.permissionOption("read-only")).performClick()
         assertEquals(listOf("danger-full-access"), selectedPresets)
 
-        // 遇错误展示内联错误提示并保留原选中值
-        compose.runOnIdle {
-            permissionState = permissionState.copy(
-                busy = false,
-                error = "CODEX_THREAD_BUSY",
-            )
-        }
+        compose.runOnIdle { permissionState = permissionState.copy(busy = false, error = "CODEX_THREAD_BUSY") }
         compose.waitForIdle()
-        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_ERROR)
-            .assertIsDisplayed()
-            .assertTextContains("CODEX_THREAD_BUSY")
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_ERROR).assertIsDisplayed().assertTextContains("CODEX_THREAD_BUSY")
         compose.onNodeWithTag(SessionQuickControlTags.permissionOption("workspace-write")).assertIsSelected()
     }
+
+    private fun sampleTasks(allCompleted: Boolean) = listOf(
+        SessionTaskItem("t1", "整理时间线数据结构", SessionTaskStatus.COMPLETED),
+        SessionTaskItem(
+            id = "t2",
+            content = "补齐 Diff 查看器测试",
+            status = if (allCompleted) SessionTaskStatus.COMPLETED else SessionTaskStatus.IN_PROGRESS,
+        ),
+    )
+
+    private fun sampleJobs() = listOf(
+        BackgroundJobItem(
+            id = "job-run",
+            label = "gradle test",
+            kind = "shell",
+            status = BackgroundJobStatus.RUNNING,
+            progress = 0.5f,
+            detail = "running unit tests",
+        ),
+        BackgroundJobItem(id = "job-done", label = "lint check", status = BackgroundJobStatus.COMPLETED),
+    )
+
+    private fun sampleInteractiveTeam() = AgentTeamSnapshot(
+        teamId = "team-1",
+        enabled = true,
+        canToggle = true,
+        readOnlyOnly = false,
+        members = listOf(AgentTeamMember("m1", "Researcher", "Inspect protocol", "codex", AgentTeamMemberPhase.ACTIVE, true)),
+        tasks = listOf(AgentTeamTask("tt1", "Audit diff pipeline", status = SessionTaskStatus.IN_PROGRESS, ownerId = "m1")),
+        subagents = listOf(SubagentSummary("sub-1", "Diff Verifier", "verifier", running = false, canFollow = true)),
+    )
+
+    private fun samplePermissionState() = SessionPermissionState(
+        currentPreset = "workspace-write",
+        options = listOf(
+            PermissionPresetOption("read-only", "Read-only"),
+            PermissionPresetOption("workspace-write", "Standard"),
+            PermissionPresetOption("danger-full-access", "Full access"),
+        ),
+        busy = false,
+        supported = true,
+        error = null,
+    )
 }

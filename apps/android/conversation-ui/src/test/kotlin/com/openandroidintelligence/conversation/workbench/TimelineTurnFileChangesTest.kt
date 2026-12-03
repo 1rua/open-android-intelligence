@@ -184,63 +184,46 @@ class TimelineTurnFileChangesTest {
 
     @Test
     fun hidesFileChangesWhileTurnIsStillActiveStreamingOrHasRunningTool() {
-        val stepCompleted = editStep(
-            stepId = "call-1",
-            status = NativeExecutionStatus.COMPLETED,
-            fileChanges = listOf(FileChangeEntry(path = "a.kt", kind = FileChangeKind.MODIFY, addedLines = 2, removedLines = 0)),
-        )
-        val stepRunning = editStep(
-            stepId = "call-2",
-            status = NativeExecutionStatus.RUNNING,
-            fileChanges = listOf(FileChangeEntry(path = "b.kt", kind = FileChangeKind.MODIFY, addedLines = 1, removedLines = 0)),
-        )
+        val stepCompleted = editStep("call-1", NativeExecutionStatus.COMPLETED, listOf(FileChangeEntry("a.kt", kind = FileChangeKind.MODIFY, addedLines = 2)))
+        val stepRunning = editStep("call-2", NativeExecutionStatus.RUNNING, listOf(FileChangeEntry("b.kt", kind = FileChangeKind.MODIFY, addedLines = 1)))
 
-        // 1. 仅纯工具行且 generation = RUNNING（即便工具已完成、run.isStreaming=false）
         val runningTurn = TimelineDisplayModel().build(
-            entries = listOf(
-                assistantEntry(key = "t1", generationId = "gen-live", executionFact = true, steps = listOf(stepCompleted)),
-            ),
+            listOf(assistantEntry("t1", generationId = "gen-live", executionFact = true, steps = listOf(stepCompleted))),
             generation = GenerationState.RUNNING,
             generationId = "gen-live",
         )
         assertNull((runningTurn.single() as TimelineDisplayItem.Execution).run.turnFileChanges)
 
-        // 2. 最终回复仍在流式
         val streamingAnswer = TimelineDisplayModel().build(
-            entries = listOf(
-                assistantEntry(key = "t1", generationId = "gen-stream", executionFact = true, steps = listOf(stepCompleted)),
-                assistantEntry(key = "a1", text = "正在输出…", generationId = "gen-stream", streaming = true),
+            listOf(
+                assistantEntry("t1", generationId = "gen-stream", executionFact = true, steps = listOf(stepCompleted)),
+                assistantEntry("a1", text = "正在输出…", generationId = "gen-stream", streaming = true),
             ),
             generation = null,
         )
         assertNull((streamingAnswer[0] as TimelineDisplayItem.Execution).run.turnFileChanges)
         assertNull((streamingAnswer[1] as TimelineDisplayItem.Single).turnFileChanges)
 
-        // 3. 工具仍在运行
         val runningTool = TimelineDisplayModel().build(
-            entries = listOf(
-                assistantEntry(key = "t1", generationId = "gen-tool", executionFact = true, steps = listOf(stepCompleted, stepRunning)),
-            ),
+            listOf(assistantEntry("t1", generationId = "gen-tool", executionFact = true, steps = listOf(stepCompleted, stepRunning))),
             generation = null,
         )
         assertNull((runningTool.single() as TimelineDisplayItem.Execution).run.turnFileChanges)
 
-        // 4. OUTCOME_UNKNOWN 未确认完成态
         val unknownOutcome = TimelineDisplayModel().build(
-            entries = listOf(
-                assistantEntry(key = "t1", generationId = "gen-unknown", executionFact = true, steps = listOf(stepCompleted)),
-                assistantEntry(key = "a1", text = "done", generationId = "gen-unknown"),
+            listOf(
+                assistantEntry("t1", generationId = "gen-unknown", executionFact = true, steps = listOf(stepCompleted)),
+                assistantEntry("a1", text = "done", generationId = "gen-unknown"),
             ),
             generation = GenerationState.OUTCOME_UNKNOWN,
             generationId = "gen-unknown",
         )
         assertNull((unknownOutcome[1] as TimelineDisplayItem.Single).turnFileChanges)
 
-        // 5. 同轮存在待审批卡片
         val waitingApproval = TimelineDisplayModel().build(
-            entries = listOf(
-                assistantEntry(key = "t1", generationId = "gen-apr", executionFact = true, steps = listOf(stepCompleted)),
-                approvalEntry(key = "apr-1", generationId = "gen-apr", waiting = true),
+            listOf(
+                assistantEntry("t1", generationId = "gen-apr", executionFact = true, steps = listOf(stepCompleted)),
+                approvalEntry("apr-1", generationId = "gen-apr", waiting = true),
             ),
             generation = null,
         )

@@ -179,27 +179,48 @@ internal fun RemoteConnectionSettingsScreen(
                     tone = SettingsTone.DANGER, onClick = { confirmLogout = true })
             }
             SectionLabel(stringResource(UiR.string.conn_section_security))
-            SettingsSectionCard {
-                val connected = client == RemoteAccountConnectionState.CONNECTED || host == RemoteHostConnectionState.ONLINE
-                val address = agentConn.account?.origin?.let(ServiceAddress::parse).takeIf { connected }
-                SettingsListItem(stringResource(UiR.string.conn_item_transport_encryption), supporting = stringResource(when {
+            RemoteTransportSecurityCard(agentConn.account?.origin, client, host)
+        }
+    }
+    if (confirmLogout) {
+        RemoteLogoutConfirmDialog(
+            onConfirm = { confirmLogout = false; runtime.logout() },
+            onDismiss = { confirmLogout = false },
+        )
+    }
+}
+
+@Composable
+private fun RemoteTransportSecurityCard(
+    origin: String?,
+    client: RemoteAccountConnectionState,
+    host: RemoteHostConnectionState,
+) {
+    SettingsSectionCard {
+        val connected = client == RemoteAccountConnectionState.CONNECTED || host == RemoteHostConnectionState.ONLINE
+        val address = origin?.let(ServiceAddress::parse).takeIf { connected }
+        SettingsListItem(
+            stringResource(UiR.string.conn_item_transport_encryption),
+            supporting = stringResource(
+                when {
                     address == null -> UiR.string.conn_encryption_none
                     address.scheme.equals("https", ignoreCase = true) -> UiR.string.conn_encryption_system_ca
                     else -> UiR.string.conn_encryption_http_warning
-                }))
-
-            }
-        }
+                },
+            ),
+        )
     }
-    if (confirmLogout) AlertDialog(
-        onDismissRequest = { confirmLogout = false },
+}
+
+@Composable
+private fun RemoteLogoutConfirmDialog(onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
         shape = RoundedCornerShape(AppRadius.Card),
         title = { Text(stringResource(UiR.string.conn_dialog_logout_title)) },
         text = { Text(stringResource(UiR.string.conn_dialog_logout_message)) },
-        confirmButton = { TextButton(onClick = { confirmLogout = false; runtime.logout() }) {
-            Text(stringResource(UiR.string.common_action_logout))
-        } },
-        dismissButton = { TextButton(onClick = { confirmLogout = false }) { Text(stringResource(UiR.string.common_action_cancel)) } },
+        confirmButton = { TextButton(onClick = onConfirm) { Text(stringResource(UiR.string.common_action_logout)) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(UiR.string.common_action_cancel)) } },
     )
 }
 

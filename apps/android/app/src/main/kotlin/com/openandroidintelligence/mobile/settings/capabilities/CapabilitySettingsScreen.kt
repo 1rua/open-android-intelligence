@@ -146,10 +146,8 @@ private fun ScreenStopSection(environment: PlatformSettingsEnvironment, runtime:
             confirmButton = {
                 TextButton(onClick = {
                     environment.pairingGrants.revokeTemporaryApprovals()
-                    stopError = runCatching { ScreenHostRegistry.current?.revoke() }
-                        .fold(onSuccess = { null }, onFailure = { "临时授权已撤销，但未能停止屏幕请求，请重试。" })
-                    runCatching { runtime?.refreshCapabilities?.invoke() }
-                    confirmStop = false
+                    stopError = runCatching { ScreenHostRegistry.current?.revoke() }.fold(onSuccess = { null }, onFailure = { "临时授权已撤销，但未能停止屏幕请求，请重试。" })
+                    runCatching { runtime?.refreshCapabilities?.invoke() }; confirmStop = false
                 }) { Text("停止并撤销") }
             }, dismissButton = { TextButton(onClick = { confirmStop = false }) { Text("取消") } })
     }

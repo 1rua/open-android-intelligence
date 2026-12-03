@@ -69,18 +69,9 @@ internal fun CapabilityTemporaryApprovals(
 
     var revokeAll by remember { mutableStateOf(false) }
     if (revokeAll) {
-        AlertDialog(
-            onDismissRequest = { revokeAll = false },
-            shape = RoundedCornerShape(AppRadius.Card),
-            title = { Text("撤销这些临时授权") },
-            text = { Text("撤销后，相应请求需要重新确认；长期能力设置和 Android 系统权限不变。") },
-            confirmButton = {
-                TextButton(onClick = {
-                    approvals.forEach { controller.revoke(it.id) }
-                    revokeAll = false
-                }, modifier = Modifier.testTag("confirm-revoke-capability-approvals")) { Text("撤销") }
-            },
-            dismissButton = { TextButton(onClick = { revokeAll = false }) { Text("取消") } },
+        RevokeTemporaryApprovalsDialog(
+            onConfirm = { approvals.forEach { controller.revoke(it.id) }; revokeAll = false },
+            onDismiss = { revokeAll = false },
         )
     }
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
@@ -88,27 +79,48 @@ internal fun CapabilityTemporaryApprovals(
             Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
                 Text("生效中的临时授权", style = MaterialTheme.typography.titleSmall)
                 approvals.forEach { approval ->
-                    val operation = when (approval.scope.operation) {
-                        DeviceOperation.READ -> "读取"
-                        DeviceOperation.WRITE -> "修改"
-                        DeviceOperation.CONTROL -> "控制"
-                    }
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("$operation · ${if (approval.onlyRequestId != null) "单次请求" else "相同参数请求"}",
-                                style = MaterialTheme.typography.bodyMedium)
-                            val seconds = remember(approval, clockTick) { remainingSeconds(controller.remainingMillis(approval)) }
-                            Text("剩余约 $seconds 秒", style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        TextButton(onClick = { controller.revoke(approval.id) },
-                            modifier = Modifier.testTag("revoke-capability-approval:${approval.id}")) { Text("撤销") }
-                    }
+                    TemporaryApprovalItemRow(approval, clockTick, controller::remainingMillis) { controller.revoke(approval.id) }
                 }
                 TextButton(onClick = { revokeAll = true }, modifier = Modifier.testTag("revoke-capability-approvals")) {
                     Text("撤销全部")
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun RevokeTemporaryApprovalsDialog(onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(AppRadius.Card),
+        title = { Text("撤销这些临时授权") },
+        text = { Text("撤销后，相应请求需要重新确认；长期能力设置和 Android 系统权限不变。") },
+        confirmButton = {
+            TextButton(onClick = onConfirm, modifier = Modifier.testTag("confirm-revoke-capability-approvals")) { Text("撤销") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
+@Composable
+private fun TemporaryApprovalItemRow(
+    approval: LocalCapabilityApproval,
+    clockTick: Long,
+    remainingMillis: (LocalCapabilityApproval) -> Long,
+    onRevoke: () -> Unit,
+) {
+    val operation = when (approval.scope.operation) {
+        DeviceOperation.READ -> "读取"
+        DeviceOperation.WRITE -> "修改"
+        DeviceOperation.CONTROL -> "控制"
+    }
+    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text("$operation · ${if (approval.onlyRequestId != null) "单次请求" else "相同参数请求"}", style = MaterialTheme.typography.bodyMedium)
+            val seconds = remember(approval, clockTick) { remainingSeconds(remainingMillis(approval)) }
+            Text("剩余约 $seconds 秒", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        TextButton(onClick = onRevoke, modifier = Modifier.testTag("revoke-capability-approval:${approval.id}")) { Text("撤销") }
     }
 }

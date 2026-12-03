@@ -56,11 +56,7 @@ object TurnFileChangesCardTags {
 
 private const val MAX_PREVIEW_FILES = 3
 
-/**
- * 轮次结束“文件变动列表”汇总卡片：
- * 统一使用 20dp（[AppRadius.Card]）圆角并与加宽后助手气泡/工具卡左右严格齐平，
- * 最多预览前 3 个文件，点击任意文件行或底栏即可在 [FileDiffSheetHost] 中查看完整 Diff。
- */
+/** 轮次结束“文件变动列表”汇总卡片，最多预览前 3 个文件，点击后打开 Diff 查看器。 */
 @Composable
 fun TurnFileChangesCard(
     summary: TurnFileChangeSummary,
@@ -71,7 +67,6 @@ fun TurnFileChangesCard(
 
     val previewFiles = summary.files.take(MAX_PREVIEW_FILES)
     val remainingCount = (summary.files.size - previewFiles.size).coerceAtLeast(0)
-    val viewChangesLabel = stringResource(UiR.string.conv_file_changes_view_action)
 
     Surface(
         modifier = modifier
@@ -83,105 +78,127 @@ fun TurnFileChangesCard(
         border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceCompact)
-                    .testTag(TurnFileChangesCardTags.HEADER),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.Difference,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(Dimensions.SmallIcon),
-                )
-                Text(
-                    text = pluralStringResource(
-                        UiR.plurals.conv_file_changes_summary_title,
-                        summary.files.size,
-                        summary.files.size,
-                    ),
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                FileDiffLineCounts(
-                    addedLines = summary.totalAddedLines,
-                    removedLines = summary.totalRemovedLines,
-                )
-            }
-
-            HorizontalDivider(
-                thickness = Dimensions.StrokeHairline,
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+            TurnFileChangesCardHeader(summary = summary)
+            TurnFileChangesSectionDivider()
+            TurnFileChangesPreviewList(
+                previewFiles = previewFiles,
+                onClickFile = { index -> onOpenDiff(summary, index) },
             )
-
-            previewFiles.forEachIndexed { index, entry ->
-                TurnFileChangePreviewRow(
-                    entry = entry,
-                    onClick = { onOpenDiff(summary, index) },
-                    modifier = Modifier.testTag(TurnFileChangesCardTags.fileRow(index)),
-                )
-                if (index < previewFiles.lastIndex) {
-                    HorizontalDivider(
-                        modifier = Modifier.padding(horizontal = Dimensions.SpaceMedium),
-                        thickness = Dimensions.StrokeHairline,
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-                    )
-                }
-            }
-
-            HorizontalDivider(
-                thickness = Dimensions.StrokeHairline,
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+            TurnFileChangesSectionDivider()
+            TurnFileChangesCardFooter(
+                remainingCount = remainingCount,
+                onClick = { onOpenDiff(summary, 0) },
             )
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 44.dp)
-                    .bouncyClickable(
-                        role = Role.Button,
-                        onClickLabel = viewChangesLabel,
-                        onClick = { onOpenDiff(summary, 0) },
-                    )
-                    .padding(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceCompact)
-                    .testTag(TurnFileChangesCardTags.FOOTER),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
-            ) {
-                Text(
-                    text = viewChangesLabel,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                Spacer(modifier = Modifier.weight(1f))
-                if (remainingCount > 0) {
-                    Text(
-                        text = pluralStringResource(
-                            UiR.plurals.conv_file_changes_more_files,
-                            remainingCount,
-                            remainingCount,
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.testTag(TurnFileChangesCardTags.MORE_COUNT),
-                    )
-                }
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(Dimensions.SmallIcon),
-                )
-            }
         }
+    }
+}
+
+@Composable
+private fun TurnFileChangesSectionDivider() {
+    HorizontalDivider(
+        thickness = Dimensions.StrokeHairline,
+        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+    )
+}
+
+@Composable
+private fun TurnFileChangesCardHeader(summary: TurnFileChangeSummary) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceCompact)
+            .testTag(TurnFileChangesCardTags.HEADER),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+    ) {
+        Icon(
+            imageVector = Icons.Outlined.Difference,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(Dimensions.SmallIcon),
+        )
+        Text(
+            text = pluralStringResource(
+                UiR.plurals.conv_file_changes_summary_title,
+                summary.files.size,
+                summary.files.size,
+            ),
+            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        FileDiffLineCounts(
+            addedLines = summary.totalAddedLines,
+            removedLines = summary.totalRemovedLines,
+        )
+    }
+}
+
+@Composable
+private fun TurnFileChangesPreviewList(
+    previewFiles: List<FileChangeEntry>,
+    onClickFile: (Int) -> Unit,
+) {
+    previewFiles.forEachIndexed { index, entry ->
+        TurnFileChangePreviewRow(
+            entry = entry,
+            onClick = { onClickFile(index) },
+            modifier = Modifier.testTag(TurnFileChangesCardTags.fileRow(index)),
+        )
+        if (index < previewFiles.lastIndex) {
+            HorizontalDivider(
+                modifier = Modifier.padding(horizontal = Dimensions.SpaceMedium),
+                thickness = Dimensions.StrokeHairline,
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun TurnFileChangesCardFooter(
+    remainingCount: Int,
+    onClick: () -> Unit,
+) {
+    val viewChangesLabel = stringResource(UiR.string.conv_file_changes_view_action)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 44.dp)
+            .bouncyClickable(role = Role.Button, onClickLabel = viewChangesLabel, onClick = onClick)
+            .padding(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceCompact)
+            .testTag(TurnFileChangesCardTags.FOOTER),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
+    ) {
+        Text(
+            text = viewChangesLabel,
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        Spacer(modifier = Modifier.weight(1f))
+        if (remainingCount > 0) {
+            Text(
+                text = pluralStringResource(
+                    UiR.plurals.conv_file_changes_more_files,
+                    remainingCount,
+                    remainingCount,
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.testTag(TurnFileChangesCardTags.MORE_COUNT),
+            )
+        }
+        Icon(
+            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(Dimensions.SmallIcon),
+        )
     }
 }
 
@@ -199,11 +216,7 @@ private fun TurnFileChangePreviewRow(
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
-            .bouncyClickable(
-                role = Role.Button,
-                onClickLabel = openLabel,
-                onClick = onClick,
-            )
+            .bouncyClickable(role = Role.Button, onClickLabel = openLabel, onClick = onClick)
             .padding(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceSmall),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact),
@@ -214,38 +227,50 @@ private fun TurnFileChangePreviewRow(
             tint = fileChangeKindTint(entry.kind),
             modifier = Modifier.size(Dimensions.SmallIcon),
         )
-        Column(
+        TurnFileChangeRowTitle(
+            basename = basename,
+            kind = entry.kind,
+            parentPath = parentPath,
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-            ) {
-                Text(
-                    text = basename,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                FileChangeKindBadge(kind = entry.kind, showForModify = false)
-            }
-            if (parentPath != null) {
-                Text(
-                    text = parentPath,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-        FileDiffLineCounts(
-            addedLines = entry.addedLines,
-            removedLines = entry.removedLines,
         )
+        FileDiffLineCounts(addedLines = entry.addedLines, removedLines = entry.removedLines)
+    }
+}
+
+@Composable
+private fun TurnFileChangeRowTitle(
+    basename: String,
+    kind: FileChangeKind,
+    parentPath: String?,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+        ) {
+            Text(
+                text = basename,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            FileChangeKindBadge(kind = kind, showForModify = false)
+        }
+        if (parentPath != null) {
+            Text(
+                text = parentPath,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
@@ -287,39 +312,7 @@ internal fun FileChangeKindBadge(
     showForModify: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val stateColors = LocalAppStateColors.current
-    val spec: Triple<Int, Color, Color>? = when (kind) {
-        FileChangeKind.CREATE -> Triple(
-            UiR.string.conv_file_changes_kind_create,
-            stateColors.successContainer,
-            stateColors.onSuccessContainer,
-        )
-        FileChangeKind.DELETE -> Triple(
-            UiR.string.conv_file_changes_kind_delete,
-            MaterialTheme.colorScheme.errorContainer,
-            MaterialTheme.colorScheme.onErrorContainer,
-        )
-        FileChangeKind.RENAME -> Triple(
-            UiR.string.conv_file_changes_kind_rename,
-            MaterialTheme.colorScheme.primaryContainer,
-            MaterialTheme.colorScheme.onPrimaryContainer,
-        )
-        FileChangeKind.MODIFY -> if (showForModify) {
-            Triple(
-                UiR.string.conv_file_changes_kind_modify,
-                MaterialTheme.colorScheme.surfaceContainerHigh,
-                MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        } else null
-        FileChangeKind.UNKNOWN -> if (showForModify) {
-            Triple(
-                UiR.string.conv_file_changes_kind_unknown,
-                MaterialTheme.colorScheme.surfaceContainerHigh,
-                MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        } else null
-    }
-    if (spec == null) return
+    val spec = fileChangeKindBadgeSpec(kind = kind, showForModify = showForModify) ?: return
     val (labelRes, containerColor, contentColor) = spec
     Surface(
         modifier = modifier,
@@ -333,6 +326,23 @@ internal fun FileChangeKindBadge(
             maxLines = 1,
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
         )
+    }
+}
+
+@Composable
+private fun fileChangeKindBadgeSpec(
+    kind: FileChangeKind,
+    showForModify: Boolean,
+): Triple<Int, Color, Color>? {
+    val stateColors = LocalAppStateColors.current
+    val neutralBg = MaterialTheme.colorScheme.surfaceContainerHigh
+    val neutralFg = MaterialTheme.colorScheme.onSurfaceVariant
+    return when (kind) {
+        FileChangeKind.CREATE -> Triple(UiR.string.conv_file_changes_kind_create, stateColors.successContainer, stateColors.onSuccessContainer)
+        FileChangeKind.DELETE -> Triple(UiR.string.conv_file_changes_kind_delete, MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer)
+        FileChangeKind.RENAME -> Triple(UiR.string.conv_file_changes_kind_rename, MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
+        FileChangeKind.MODIFY -> if (showForModify) Triple(UiR.string.conv_file_changes_kind_modify, neutralBg, neutralFg) else null
+        FileChangeKind.UNKNOWN -> if (showForModify) Triple(UiR.string.conv_file_changes_kind_unknown, neutralBg, neutralFg) else null
     }
 }
 

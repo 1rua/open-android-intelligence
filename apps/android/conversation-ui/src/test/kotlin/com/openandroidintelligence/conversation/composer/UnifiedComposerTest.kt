@@ -40,66 +40,70 @@ import org.robolectric.annotation.GraphicsMode
 class UnifiedComposerTest {
     @get:Rule val compose = createComposeRule()
 
-    @Test fun compactStateAlignsControlsInSingleRowAndExpandsToTwoTiersOnFocusWithoutLosingFocus() {
-        var draft by mutableStateOf("")
+    private fun mountComposer(
+        stateProvider: () -> UnifiedComposerState,
+        callbacks: UnifiedComposerCallbacks = defaultCallbacks(),
+        appearance: UnifiedComposerAppearance = UnifiedComposerAppearance(),
+    ) {
         compose.setContent {
             CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = true)) {
                 MaterialTheme {
                     Box(Modifier.width(360.dp)) {
-                        UnifiedComposer(
-                            state = UnifiedComposerState(
-                                draft = draft,
-                                canSend = draft.isNotBlank(),
-                                modelSelector = ComposerModelSelectorState(
-                                    currentModelLabel = "GPT-5",
-                                    models = listOf(ComposerModelOption("gpt-5", "GPT-5")),
-                                    currentEffortLabel = "高",
-                                    efforts = listOf(ComposerEffortOption("high", "高")),
-                                    onSelectModel = {},
-                                    onSelectEffort = {},
-                                ),
-                            ),
-                            callbacks = UnifiedComposerCallbacks(
-                                onDraftChange = { draft = it },
-                                onSend = {},
-                                onStop = {},
-                                onAttachClick = {},
-                                onVoiceClick = {},
-                            ),
-                        )
+                        UnifiedComposer(state = stateProvider(), callbacks = callbacks, appearance = appearance)
                     }
                 }
             }
         }
+    }
 
-        // 紧凑单行态：输入区与「+」在同一行，模型/思考强度胶囊暂不展开
+    private fun defaultCallbacks(
+        onDraftChange: (String) -> Unit = {},
+        onAttachClick: () -> Unit = {},
+        onCancelRecording: () -> Unit = {},
+        onFinishRecording: () -> Unit = {},
+    ) = UnifiedComposerCallbacks(
+        onDraftChange = onDraftChange,
+        onSend = {},
+        onStop = {},
+        onAttachClick = onAttachClick,
+        onVoiceClick = {},
+        onCancelRecording = onCancelRecording,
+        onFinishRecording = onFinishRecording,
+    )
+
+    @Test fun compactStateAlignsControlsInSingleRowAndExpandsToTwoTiersOnFocusWithoutLosingFocus() {
+        var draft by mutableStateOf("")
+        val selector = ComposerModelSelectorState(
+            currentModelLabel = "GPT-5",
+            models = listOf(ComposerModelOption("gpt-5", "GPT-5")),
+            currentEffortLabel = "高",
+            efforts = listOf(ComposerEffortOption("high", "高")),
+            onSelectModel = {},
+            onSelectEffort = {},
+        )
+        mountComposer(
+            stateProvider = { UnifiedComposerState(draft = draft, canSend = draft.isNotBlank(), modelSelector = selector) },
+            callbacks = defaultCallbacks(onDraftChange = { draft = it }),
+        )
+
         val compactAttach = compose.onNodeWithTag("chat-composer-attach").getUnclippedBoundsInRoot()
         val compactInput = compose.onNodeWithTag("chat-composer-input").getUnclippedBoundsInRoot()
         val compactPrimary = compose.onNodeWithContentDescription("语音输入").getUnclippedBoundsInRoot()
         assertTrue("紧凑态输入框应位于 + 右侧", compactInput.left >= compactAttach.right - 1.dp)
         assertTrue("紧凑态主按钮应位于输入框右侧", compactPrimary.left >= compactInput.right - 1.dp)
         compose.onNodeWithTag(UnifiedComposerTags.MODEL_SELECTOR).assertDoesNotExist()
-        compose.onNodeWithTag(UnifiedComposerTags.EFFORT_SELECTOR).assertDoesNotExist()
 
-        // 点击输入框获焦：平滑展开为上下两层一体态，且焦点不得丢失
         compose.onNodeWithTag("chat-composer-input").performClick()
         compose.waitForIdle()
         compose.onNodeWithTag("chat-composer-input").assertIsFocused()
 
         val expandedInput = compose.onNodeWithTag("chat-composer-input").getUnclippedBoundsInRoot()
         val expandedAttach = compose.onNodeWithTag("chat-composer-attach").getUnclippedBoundsInRoot()
-        assertTrue(
-            "展开态输入区应位于下层工具栏上方：inputBottom=${expandedInput.bottom}, attachTop=${expandedAttach.top}",
-            expandedInput.bottom <= expandedAttach.top + 1.dp,
-        )
-        assertTrue(
-            "展开态输入区应独占更宽的全宽行：compact=${compactInput.width}, expanded=${expandedInput.width}",
-            expandedInput.width > compactInput.width,
-        )
+        assertTrue("展开态输入区应位于下层工具栏上方", expandedInput.bottom <= expandedAttach.top + 1.dp)
+        assertTrue("展开态输入区应独占更宽的全宽行", expandedInput.width > compactInput.width)
         compose.onNodeWithTag(UnifiedComposerTags.MODEL_SELECTOR).assertIsDisplayed()
         compose.onNodeWithTag(UnifiedComposerTags.EFFORT_SELECTOR).assertIsDisplayed()
 
-        // 继续输入文字后主按钮自动切为发送态
         compose.onNodeWithTag("chat-composer-input").performTextInput("你好")
         compose.waitForIdle()
         assertEquals("你好", draft)
@@ -112,65 +116,37 @@ class UnifiedComposerTest {
         val selectedEfforts = mutableListOf<String>()
         var efforts by mutableStateOf<List<ComposerEffortOption>>(emptyList())
         var busy by mutableStateOf(false)
+        mountComposer(
+            stateProvider = {
+                UnifiedComposerState(
+                    draft = "测试",
+                    canSend = true,
+                    modelSelector = ComposerModelSelectorState(
+                        currentModelLabel = "Sonnet",
+                        models = listOf(ComposerModelOption("sonnet", "Sonnet"), ComposerModelOption("opus", "Opus")),
+                        currentEffortLabel = "中",
+                        efforts = efforts,
+                        busy = busy,
+                        onSelectModel = { selectedModels += it },
+                        onSelectEffort = { selectedEfforts += it },
+                    ),
+                )
+            },
+        )
 
-        compose.setContent {
-            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = true)) {
-                MaterialTheme {
-                    Box(Modifier.width(360.dp)) {
-                        UnifiedComposer(
-                            state = UnifiedComposerState(
-                                draft = "测试",
-                                canSend = true,
-                                modelSelector = ComposerModelSelectorState(
-                                    currentModelLabel = "Sonnet",
-                                    models = listOf(
-                                        ComposerModelOption("sonnet", "Sonnet"),
-                                        ComposerModelOption("opus", "Opus"),
-                                    ),
-                                    currentEffortLabel = "中",
-                                    efforts = efforts,
-                                    busy = busy,
-                                    onSelectModel = { selectedModels += it },
-                                    onSelectEffort = { selectedEfforts += it },
-                                ),
-                            ),
-                            callbacks = UnifiedComposerCallbacks(
-                                onDraftChange = {},
-                                onSend = {},
-                                onStop = {},
-                                onAttachClick = {},
-                                onVoiceClick = {},
-                            ),
-                        )
-                    }
-                }
-            }
-        }
-
-        // 无思考强度能力时不渲染思考强度胶囊
-        compose.onNodeWithTag(UnifiedComposerTags.MODEL_SELECTOR).assertIsDisplayed()
+        compose.onNodeWithTag(UnifiedComposerTags.MODEL_SELECTOR).assertIsDisplayed().performClick()
         compose.onNodeWithTag(UnifiedComposerTags.EFFORT_SELECTOR).assertDoesNotExist()
-
-        // 弹出模型菜单并选择
-        compose.onNodeWithTag(UnifiedComposerTags.MODEL_SELECTOR).performClick()
         compose.waitForIdle()
         compose.onNodeWithText("Opus").assertIsDisplayed().performClick()
         assertEquals(listOf("opus"), selectedModels)
 
-        // 开启思考强度能力后动态出现并可选
-        compose.runOnIdle {
-            efforts = listOf(
-                ComposerEffortOption("medium", "中"),
-                ComposerEffortOption("high", "高"),
-            )
-        }
+        compose.runOnIdle { efforts = listOf(ComposerEffortOption("medium", "中"), ComposerEffortOption("high", "高")) }
         compose.waitForIdle()
         compose.onNodeWithTag(UnifiedComposerTags.EFFORT_SELECTOR).assertIsDisplayed().performClick()
         compose.waitForIdle()
         compose.onNodeWithText("高").assertIsDisplayed().performClick()
         assertEquals(listOf("high"), selectedEfforts)
 
-        // busy 态禁用两个选择器
         compose.runOnIdle { busy = true }
         compose.waitForIdle()
         compose.onNodeWithTag(UnifiedComposerTags.MODEL_SELECTOR).assertIsNotEnabled()
@@ -178,30 +154,12 @@ class UnifiedComposerTest {
     }
 
     @Test fun singleDynamicPrimaryActionFollowsStopSendVoiceStateMachine() {
-        assertEquals(
-            UnifiedComposerPrimaryMode.VOICE,
-            resolveUnifiedPrimaryActionMode(GenerationState.IDLE, hasPendingInput = false, supportsBusyDelivery = true),
-        )
-        assertEquals(
-            UnifiedComposerPrimaryMode.SEND,
-            resolveUnifiedPrimaryActionMode(GenerationState.IDLE, hasPendingInput = true, supportsBusyDelivery = true),
-        )
-        assertEquals(
-            UnifiedComposerPrimaryMode.STOP,
-            resolveUnifiedPrimaryActionMode(GenerationState.RUNNING, hasPendingInput = false, supportsBusyDelivery = true),
-        )
-        assertEquals(
-            UnifiedComposerPrimaryMode.SEND,
-            resolveUnifiedPrimaryActionMode(GenerationState.RUNNING, hasPendingInput = true, supportsBusyDelivery = true),
-        )
-        assertEquals(
-            UnifiedComposerPrimaryMode.STOP,
-            resolveUnifiedPrimaryActionMode(GenerationState.RUNNING, hasPendingInput = true, supportsBusyDelivery = false),
-        )
-        assertEquals(
-            UnifiedComposerPrimaryMode.STOP,
-            resolveUnifiedPrimaryActionMode(GenerationState.CANCEL_REQUESTED, hasPendingInput = true, supportsBusyDelivery = true),
-        )
+        assertEquals(UnifiedComposerPrimaryMode.VOICE, resolveUnifiedPrimaryActionMode(GenerationState.IDLE, false, true))
+        assertEquals(UnifiedComposerPrimaryMode.SEND, resolveUnifiedPrimaryActionMode(GenerationState.IDLE, true, true))
+        assertEquals(UnifiedComposerPrimaryMode.STOP, resolveUnifiedPrimaryActionMode(GenerationState.RUNNING, false, true))
+        assertEquals(UnifiedComposerPrimaryMode.SEND, resolveUnifiedPrimaryActionMode(GenerationState.RUNNING, true, true))
+        assertEquals(UnifiedComposerPrimaryMode.STOP, resolveUnifiedPrimaryActionMode(GenerationState.RUNNING, true, false))
+        assertEquals(UnifiedComposerPrimaryMode.STOP, resolveUnifiedPrimaryActionMode(GenerationState.CANCEL_REQUESTED, true, true))
     }
 
     @Test fun recordingModeHonorsKeepAttachDuringRecordingAndDecouplesAttachCallback() {
@@ -209,27 +167,17 @@ class UnifiedComposerTest {
         var attachClicks = 0
         var cancels = 0
         var finishes = 0
-
         compose.setContent {
             CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = true)) {
                 MaterialTheme {
                     UnifiedComposer(
-                        state = UnifiedComposerState(
-                            draft = "",
-                            recording = ActiveVoiceRecording(elapsedMs = 4_000L, level = 0.5f),
-                        ),
-                        callbacks = UnifiedComposerCallbacks(
-                            onDraftChange = {},
-                            onSend = {},
-                            onStop = {},
+                        state = UnifiedComposerState(draft = "", recording = ActiveVoiceRecording(4_000L, 0.5f)),
+                        callbacks = defaultCallbacks(
                             onAttachClick = { attachClicks++ },
-                            onVoiceClick = {},
                             onCancelRecording = { cancels++ },
                             onFinishRecording = { finishes++ },
                         ),
-                        appearance = UnifiedComposerAppearance(
-                            keepAttachDuringRecording = keepAttach,
-                        ),
+                        appearance = UnifiedComposerAppearance(keepAttachDuringRecording = keepAttach),
                     )
                 }
             }

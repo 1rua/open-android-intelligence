@@ -132,35 +132,11 @@ fun ComposerBar(
     onSubmitDraft: ((String, Long, MessageDeliveryMode) -> Long?)? = null,
     modelSelector: ComposerModelSelectorState? = null,
 ) {
-    val reduced = LocalMotionPolicy.current.isReduced
     val running = generation == GenerationState.RUNNING || generation == GenerationState.QUEUED
     val hasPendingAttachments = attachments.any { it.id.value !in inFlightAttachmentIds }
-    val hasPendingInput = draft.isNotBlank() || hasPendingAttachments
-    val showBusyDeliveryChoice = running && hasPendingInput
+    val showBusyDeliveryChoice = running && (draft.isNotBlank() || hasPendingAttachments)
     var deliveryMode by remember(editorKey, running) { mutableStateOf(MessageDeliveryMode.STEER) }
     var showAttachmentsSheet by remember { mutableStateOf(false) }
-
-    val legacySubmitDraft: () -> Unit = {
-        if (showBusyDeliveryChoice) {
-            when (deliveryMode) {
-                MessageDeliveryMode.QUEUE -> onQueue()
-                MessageDeliveryMode.STEER -> onSteer()
-                MessageDeliveryMode.NORMAL -> onSend()
-            }
-        } else {
-            onSend()
-        }
-    }
-
-    val submitWithEpoch: ((String, Long) -> Long?)? = onSubmitDraft?.let { submit ->
-        { text, epoch ->
-            submit(
-                text,
-                epoch,
-                if (showBusyDeliveryChoice) deliveryMode else MessageDeliveryMode.NORMAL,
-            )
-        }
-    }
 
     UnifiedComposer(
         state = UnifiedComposerState(
@@ -180,77 +156,134 @@ fun ComposerBar(
             recording = recording,
             modelSelector = modelSelector,
         ),
-        callbacks = UnifiedComposerCallbacks(
-            onDraftChange = onDraftChange,
-            onDraftEdit = onDraftEdit,
-            onSubmitDraft = submitWithEpoch,
-            onSend = legacySubmitDraft,
-            onStop = onStop,
-            onAttachClick = { showAttachmentsSheet = true },
-            onVoiceClick = onVoiceInput,
-            onCancelRecording = onCancelRecording,
-            onFinishRecording = onFinishRecording,
-            onPasteImages = onPasteImages,
+        callbacks = buildComposerBarCallbacks(
+            onDraftChange, onDraftEdit, onSubmitDraft, showBusyDeliveryChoice, deliveryMode,
+            onSend, onQueue, onSteer, onStop, { showAttachmentsSheet = true }, onVoiceInput,
+            onCancelRecording, onFinishRecording, onPasteImages,
         ),
-        appearance = UnifiedComposerAppearance(
-            applyWindowInsets = true,
-            applyImePadding = applyImePadding,
-            showFocusBorder = true,
-            showGenerationStatus = true,
-            keepAttachDuringRecording = true,
-            useSharedBounds = true,
-            attachContentDescription = stringResource(UiR.string.conv_composer_cd_add_attachment),
-            sendContentDescription = stringResource(UiR.string.conv_action_send),
-            stopContentDescription = stringResource(UiR.string.conv_action_stop_generating),
-            stoppingContentDescription = stringResource(UiR.string.conv_composer_action_wait_cancel),
-            voiceContentDescription = stringResource(UiR.string.conv_composer_cd_voice_input),
-        ),
+        appearance = composerBarAppearance(applyImePadding),
         modifier = modifier,
         topSlot = {
-            PendingDeliveryStrip(
-                deliveries = pendingDeliveries,
-                onRetry = onRetryPendingDelivery,
+            ComposerBarTopSlot(
+                pendingDeliveries, onRetryPendingDelivery, attachments, inFlightAttachmentIds,
+                onRemoveAttachment, onRetryAttachment, showBusyDeliveryChoice, deliveryMode,
+                onSelectDeliveryMode = { deliveryMode = it },
             )
-            AnimatedVisibility(
-                visible = attachments.isNotEmpty(),
-                enter = fadeIn(MotionSpecs.fade(reduced)) +
-                    expandVertically(animationSpec = MotionSpecs.morph(reduced)),
-                exit = fadeOut(MotionSpecs.fade(reduced)) +
-                    shrinkVertically(animationSpec = MotionSpecs.morph(reduced)),
-            ) {
-                AttachmentDraftStrip(
-                    attachments = attachments,
-                    inFlightAttachmentIds = inFlightAttachmentIds,
-                    onRemove = onRemoveAttachment,
-                    onRetry = onRetryAttachment,
-                    modifier = Modifier.padding(bottom = Dimensions.SpaceSmall),
-                )
-            }
-            if (showBusyDeliveryChoice) {
-                BusyDeliveryChoice(
-                    selectedMode = deliveryMode,
-                    onSelect = { deliveryMode = it },
-                )
-            }
         },
         bottomSlot = {
-            generationLabel(generation)?.let { label ->
-                ComposerGenerationStatus(label = label, generation = generation)
-            }
+            generationLabel(generation)?.let { label -> ComposerGenerationStatus(label = label, generation = generation) }
         },
     )
 
     if (showAttachmentsSheet) {
         ComposerAttachmentSheet(
             onDismiss = { showAttachmentsSheet = false },
-            onPick = { source ->
-                when (source) {
-                    ComposerAttachmentSource.CAMERA -> onPickCamera()
-                    ComposerAttachmentSource.GALLERY -> onPickGallery()
-                    ComposerAttachmentSource.DOCUMENT -> onPickDocument()
-                }
-            },
+            onPick = { source -> dispatchAttachmentSourcePick(source, onPickCamera, onPickGallery, onPickDocument) },
         )
+    }
+}
+
+private fun buildComposerBarCallbacks(
+    onDraftChange: (String) -> Unit,
+    onDraftEdit: ((String, Long) -> Unit)?,
+    onSubmitDraft: ((String, Long, MessageDeliveryMode) -> Long?)?,
+    showBusyDeliveryChoice: Boolean,
+    deliveryMode: MessageDeliveryMode,
+    onSend: () -> Unit,
+    onQueue: () -> Unit,
+    onSteer: () -> Unit,
+    onStop: () -> Unit,
+    onAttachClick: () -> Unit,
+    onVoiceInput: () -> Unit,
+    onCancelRecording: () -> Unit,
+    onFinishRecording: () -> Unit,
+    onPasteImages: ((PastedImageContent) -> Unit)?,
+): UnifiedComposerCallbacks {
+    val activeMode = if (showBusyDeliveryChoice) deliveryMode else MessageDeliveryMode.NORMAL
+    return UnifiedComposerCallbacks(
+        onDraftChange = onDraftChange,
+        onDraftEdit = onDraftEdit,
+        onSubmitDraft = onSubmitDraft?.let { submit -> { text, epoch -> submit(text, epoch, activeMode) } },
+        onSend = { dispatchLegacyDelivery(activeMode, onSend, onQueue, onSteer) },
+        onStop = onStop,
+        onAttachClick = onAttachClick,
+        onVoiceClick = onVoiceInput,
+        onCancelRecording = onCancelRecording,
+        onFinishRecording = onFinishRecording,
+        onPasteImages = onPasteImages,
+    )
+}
+
+private fun dispatchLegacyDelivery(
+    mode: MessageDeliveryMode,
+    onSend: () -> Unit,
+    onQueue: () -> Unit,
+    onSteer: () -> Unit,
+) {
+    when (mode) {
+        MessageDeliveryMode.QUEUE -> onQueue()
+        MessageDeliveryMode.STEER -> onSteer()
+        MessageDeliveryMode.NORMAL -> onSend()
+    }
+}
+
+private fun dispatchAttachmentSourcePick(
+    source: ComposerAttachmentSource,
+    onPickCamera: () -> Unit,
+    onPickGallery: () -> Unit,
+    onPickDocument: () -> Unit,
+) {
+    when (source) {
+        ComposerAttachmentSource.CAMERA -> onPickCamera()
+        ComposerAttachmentSource.GALLERY -> onPickGallery()
+        ComposerAttachmentSource.DOCUMENT -> onPickDocument()
+    }
+}
+
+@Composable
+private fun composerBarAppearance(applyImePadding: Boolean): UnifiedComposerAppearance = UnifiedComposerAppearance(
+    applyWindowInsets = true,
+    applyImePadding = applyImePadding,
+    showFocusBorder = true,
+    showGenerationStatus = true,
+    keepAttachDuringRecording = true,
+    useSharedBounds = true,
+    attachContentDescription = stringResource(UiR.string.conv_composer_cd_add_attachment),
+    sendContentDescription = stringResource(UiR.string.conv_action_send),
+    stopContentDescription = stringResource(UiR.string.conv_action_stop_generating),
+    stoppingContentDescription = stringResource(UiR.string.conv_composer_action_wait_cancel),
+    voiceContentDescription = stringResource(UiR.string.conv_composer_cd_voice_input),
+)
+
+@Composable
+private fun ComposerBarTopSlot(
+    pendingDeliveries: List<PendingDelivery>,
+    onRetryPendingDelivery: () -> Unit,
+    attachments: List<AttachmentDraft>,
+    inFlightAttachmentIds: Set<String>,
+    onRemoveAttachment: (String) -> Unit,
+    onRetryAttachment: (String) -> Unit,
+    showBusyDeliveryChoice: Boolean,
+    deliveryMode: MessageDeliveryMode,
+    onSelectDeliveryMode: (MessageDeliveryMode) -> Unit,
+) {
+    val reduced = LocalMotionPolicy.current.isReduced
+    PendingDeliveryStrip(deliveries = pendingDeliveries, onRetry = onRetryPendingDelivery)
+    AnimatedVisibility(
+        visible = attachments.isNotEmpty(),
+        enter = fadeIn(MotionSpecs.fade(reduced)) + expandVertically(animationSpec = MotionSpecs.morph(reduced)),
+        exit = fadeOut(MotionSpecs.fade(reduced)) + shrinkVertically(animationSpec = MotionSpecs.morph(reduced)),
+    ) {
+        AttachmentDraftStrip(
+            attachments = attachments,
+            inFlightAttachmentIds = inFlightAttachmentIds,
+            onRemove = onRemoveAttachment,
+            onRetry = onRetryAttachment,
+            modifier = Modifier.padding(bottom = Dimensions.SpaceSmall),
+        )
+    }
+    if (showBusyDeliveryChoice) {
+        BusyDeliveryChoice(selectedMode = deliveryMode, onSelect = onSelectDeliveryMode)
     }
 }
 
@@ -336,17 +369,55 @@ fun AttachmentDraftChip(
     removeEnabled: Boolean = true,
 ) {
     val reduced = LocalMotionPolicy.current.isReduced
-    val stateColors = LocalAppStateColors.current
-    val state = draft.state
+    val style = rememberAttachmentChipStyle(draft.state)
+    Surface(
+        shape = RoundedCornerShape(AppRadius.Card),
+        color = style.container,
+        contentColor = style.content,
+        modifier = modifier.animateContentSize(MotionSpecs.morph(reduced)),
+    ) {
+        AttachmentDraftChipRow(draft, style, onRemove, onRetry, removeEnabled)
+    }
+}
+
+private data class AttachmentChipStyle(
+    val container: androidx.compose.ui.graphics.Color,
+    val content: androidx.compose.ui.graphics.Color,
+    val stateTint: androidx.compose.ui.graphics.Color,
+    val working: Boolean,
+    val canRetry: Boolean,
+    val unknown: Boolean,
+)
+
+@Composable
+private fun rememberAttachmentChipStyle(state: AttachmentState): AttachmentChipStyle {
     val failed = state == AttachmentState.RETRYABLE_FAILURE || state == AttachmentState.TERMINAL_FAILURE
     val unknown = state == AttachmentState.OUTCOME_UNKNOWN
-    val canRetry = state == AttachmentState.RETRYABLE_FAILURE || state == AttachmentState.OUTCOME_UNKNOWN
-    val verifying = state == AttachmentState.VERIFYING
-    val working = state == AttachmentState.LOCAL_PREPARING ||
+    val working = isAttachmentStateWorking(state)
+    val (container, content, stateTint) = attachmentChipColors(state, failed, unknown)
+    return AttachmentChipStyle(
+        container = container,
+        content = content,
+        stateTint = stateTint,
+        working = working,
+        canRetry = state == AttachmentState.RETRYABLE_FAILURE || unknown,
+        unknown = unknown,
+    )
+}
+
+private fun isAttachmentStateWorking(state: AttachmentState): Boolean =
+    state == AttachmentState.LOCAL_PREPARING ||
         state == AttachmentState.CREATE_PENDING ||
         state == AttachmentState.UPLOADING ||
-        verifying
+        state == AttachmentState.VERIFYING
 
+@Composable
+private fun attachmentChipColors(
+    state: AttachmentState,
+    failed: Boolean,
+    unknown: Boolean,
+): Triple<androidx.compose.ui.graphics.Color, androidx.compose.ui.graphics.Color, androidx.compose.ui.graphics.Color> {
+    val stateColors = LocalAppStateColors.current
     val container = when {
         failed -> MaterialTheme.colorScheme.errorContainer
         unknown -> stateColors.warningContainer
@@ -357,100 +428,125 @@ fun AttachmentDraftChip(
         unknown -> stateColors.onWarningContainer
         else -> MaterialTheme.colorScheme.onSurface
     }
-    val stateTint = when {
+    return Triple(container, content, attachmentChipStateTint(state, failed, unknown))
+}
+
+@Composable
+private fun attachmentChipStateTint(
+    state: AttachmentState,
+    failed: Boolean,
+    unknown: Boolean,
+): androidx.compose.ui.graphics.Color {
+    val stateColors = LocalAppStateColors.current
+    return when {
         failed -> MaterialTheme.colorScheme.error
         unknown -> stateColors.warning
         state == AttachmentState.VERIFIED -> stateColors.success
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
+}
 
-    Surface(
-        shape = RoundedCornerShape(AppRadius.Card),
-        color = container,
-        contentColor = content,
-        modifier = modifier.animateContentSize(MotionSpecs.morph(reduced)),
+@Composable
+private fun AttachmentDraftChipRow(
+    draft: AttachmentDraft,
+    style: AttachmentChipStyle,
+    onRemove: () -> Unit,
+    onRetry: () -> Unit,
+    removeEnabled: Boolean,
+) {
+    Row(
+        modifier = Modifier.padding(
+            start = Dimensions.SpaceCompact,
+            end = Dimensions.SpaceTiny,
+            top = Dimensions.SpaceTiny,
+            bottom = Dimensions.SpaceTiny,
+        ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
     ) {
-        Row(
-            modifier = Modifier.padding(
-                start = Dimensions.SpaceCompact,
-                end = Dimensions.SpaceTiny,
-                top = Dimensions.SpaceTiny,
-                bottom = Dimensions.SpaceTiny,
-            ),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-        ) {
+        Icon(
+            imageVector = if (draft.mediaType.startsWith("image/")) Icons.Default.Image else Icons.AutoMirrored.Filled.InsertDriveFile,
+            contentDescription = null,
+            tint = style.stateTint,
+            modifier = Modifier.size(Dimensions.SmallIcon),
+        )
+        AttachmentDraftChipLabels(draft, style.content)
+        AttachmentDraftChipStatus(draft.state, style)
+        AttachmentDraftChipActions(style, removeEnabled, onRetry, onRemove)
+    }
+}
+
+@Composable
+private fun AttachmentDraftChipLabels(draft: AttachmentDraft, content: androidx.compose.ui.graphics.Color) {
+    Column(modifier = Modifier.widthIn(max = AttachmentNameWidth)) {
+        Text(
+            text = draft.filename,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = attachmentProgressLabel(draft),
+            style = MaterialTheme.typography.labelSmall,
+            color = content.copy(alpha = 0.8f),
+        )
+        draft.errorMessage?.let { code ->
+            Text(
+                text = attachmentErrorLabel(code),
+                style = MaterialTheme.typography.labelSmall,
+                color = content.copy(alpha = 0.9f),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun AttachmentDraftChipStatus(state: AttachmentState, style: AttachmentChipStyle) {
+    if (style.working) {
+        CircularProgressIndicator(
+            modifier = Modifier.size(AttachmentProgressSize),
+            strokeWidth = 2.dp,
+            color = style.stateTint,
+        )
+    } else {
+        Icon(
+            imageVector = attachmentStatusIcon(state),
+            contentDescription = null,
+            tint = style.stateTint,
+            modifier = Modifier.size(Dimensions.SmallIcon),
+        )
+    }
+}
+
+@Composable
+private fun AttachmentDraftChipActions(
+    style: AttachmentChipStyle,
+    removeEnabled: Boolean,
+    onRetry: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    if (style.canRetry) {
+        IconButton(onClick = onRetry) {
             Icon(
-                imageVector = when {
-                    draft.mediaType.startsWith("image/") -> Icons.Default.Image
-                    else -> Icons.AutoMirrored.Filled.InsertDriveFile
-                },
-                contentDescription = null,
-                tint = stateTint,
+                imageVector = Icons.Default.Refresh,
+                contentDescription = stringResource(
+                    if (style.unknown) UiR.string.conv_composer_cd_verify_upload else UiR.string.conv_composer_cd_retry_upload,
+                ),
+                tint = style.stateTint,
                 modifier = Modifier.size(Dimensions.SmallIcon),
             )
-
-            Column(modifier = Modifier.widthIn(max = AttachmentNameWidth)) {
-                Text(
-                    text = draft.filename,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = attachmentProgressLabel(draft),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = content.copy(alpha = 0.8f),
-                )
-                draft.errorMessage?.let { code ->
-                    Text(
-                        text = attachmentErrorLabel(code),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = content.copy(alpha = 0.9f),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            if (working) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(AttachmentProgressSize),
-                    strokeWidth = 2.dp,
-                    color = stateTint,
-                )
-            } else {
-                Icon(
-                    imageVector = attachmentStatusIcon(state),
-                    contentDescription = null,
-                    tint = stateTint,
-                    modifier = Modifier.size(Dimensions.SmallIcon),
-                )
-            }
-
-            if (canRetry) {
-                IconButton(onClick = onRetry) {
-                    Icon(
-                        imageVector = Icons.Default.Refresh,
-                        contentDescription = stringResource(
-                            if (unknown) UiR.string.conv_composer_cd_verify_upload else UiR.string.conv_composer_cd_retry_upload,
-                        ),
-                        tint = stateTint,
-                        modifier = Modifier.size(Dimensions.SmallIcon),
-                    )
-                }
-            }
-
-            IconButton(onClick = onRemove, enabled = removeEnabled) {
-                Icon(
-                    imageVector = Icons.Default.Close,
-                    contentDescription = stringResource(UiR.string.conv_composer_cd_remove_attachment),
-                    tint = content.copy(alpha = if (removeEnabled) 0.8f else 0.38f),
-                    modifier = Modifier.size(Dimensions.SmallIcon),
-                )
-            }
         }
+    }
+    IconButton(onClick = onRemove, enabled = removeEnabled) {
+        Icon(
+            imageVector = Icons.Default.Close,
+            contentDescription = stringResource(UiR.string.conv_composer_cd_remove_attachment),
+            tint = style.content.copy(alpha = if (removeEnabled) 0.8f else 0.38f),
+            modifier = Modifier.size(Dimensions.SmallIcon),
+        )
     }
 }
 
@@ -581,57 +677,62 @@ fun PendingDeliveryStrip(
         verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
     ) {
         deliveries.forEach { delivery ->
-            Surface(
-                shape = RoundedCornerShape(AppRadius.Small),
-                color = MaterialTheme.colorScheme.secondaryContainer,
-                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = Dimensions.SpaceSmall, vertical = Dimensions.SpaceTiny),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Schedule,
-                        contentDescription = null,
-                        modifier = Modifier.size(Dimensions.SmallIcon),
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = delivery.text.ifBlank {
-                                stringResource(UiR.string.conv_composer_delivery_attachments, delivery.attachmentCount)
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = when (delivery.state) {
-                                PendingDeliveryState.QUEUED -> stringResource(UiR.string.conv_composer_delivery_queued)
-                                PendingDeliveryState.SENDING -> stringResource(UiR.string.conv_composer_delivery_sending)
-                                PendingDeliveryState.FAILED -> if (delivery.failure?.origin == ConversationFailureOrigin.LOCAL_TRANSPORT) {
-                                    stringResource(UiR.string.conv_failure_local_transport)
-                                } else {
-                                    stringResource(UiR.string.conv_composer_delivery_failed)
-                                }
-                                PendingDeliveryState.OUTCOME_UNKNOWN -> stringResource(UiR.string.conv_composer_delivery_unknown)
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                        )
-                        if (delivery.state == PendingDeliveryState.OUTCOME_UNKNOWN) {
-                            delivery.failure?.let { failure ->
-                                ConversationFailureRow(key = "pending:${delivery.clientMessageId.value}", failure = failure)
-                            }
-                        }
-                    }
-                    if (delivery.state == PendingDeliveryState.FAILED) {
-                        TextButton(onClick = onRetry) { Text(stringResource(UiR.string.conv_composer_delivery_retry)) }
+            PendingDeliveryItemRow(delivery = delivery, onRetry = onRetry)
+        }
+    }
+}
+
+@Composable
+private fun PendingDeliveryItemRow(delivery: PendingDelivery, onRetry: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(AppRadius.Small),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = Dimensions.SpaceSmall, vertical = Dimensions.SpaceTiny),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+        ) {
+            Icon(
+                imageVector = Icons.Default.Schedule,
+                contentDescription = null,
+                modifier = Modifier.size(Dimensions.SmallIcon),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = delivery.text.ifBlank {
+                        stringResource(UiR.string.conv_composer_delivery_attachments, delivery.attachmentCount)
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(text = pendingDeliveryStateLabel(delivery), style = MaterialTheme.typography.labelSmall)
+                if (delivery.state == PendingDeliveryState.OUTCOME_UNKNOWN) {
+                    delivery.failure?.let { failure ->
+                        ConversationFailureRow(key = "pending:${delivery.clientMessageId.value}", failure = failure)
                     }
                 }
             }
+            if (delivery.state == PendingDeliveryState.FAILED) {
+                TextButton(onClick = onRetry) { Text(stringResource(UiR.string.conv_composer_delivery_retry)) }
+            }
         }
     }
+}
+
+@Composable
+private fun pendingDeliveryStateLabel(delivery: PendingDelivery): String = when (delivery.state) {
+    PendingDeliveryState.QUEUED -> stringResource(UiR.string.conv_composer_delivery_queued)
+    PendingDeliveryState.SENDING -> stringResource(UiR.string.conv_composer_delivery_sending)
+    PendingDeliveryState.FAILED -> if (delivery.failure?.origin == ConversationFailureOrigin.LOCAL_TRANSPORT) {
+        stringResource(UiR.string.conv_failure_local_transport)
+    } else {
+        stringResource(UiR.string.conv_composer_delivery_failed)
+    }
+    PendingDeliveryState.OUTCOME_UNKNOWN -> stringResource(UiR.string.conv_composer_delivery_unknown)
 }
 
 /** 附件卡片文件名区域的最大宽度，避免长文件名把操作按钮挤出屏幕。 */

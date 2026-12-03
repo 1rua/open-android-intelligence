@@ -1,6 +1,5 @@
 package com.openandroidintelligence.conversation.workbench
 
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.*
@@ -23,15 +22,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import com.openandroidintelligence.ui.resources.R as UiR
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -549,127 +545,95 @@ private fun ConversationBrowserRow(
     entranceVisible: Boolean = true,
     relativeTime: String = "",
 ) {
-    var menu by remember { mutableStateOf(false) }
-    val reduced = LocalMotionPolicy.current.isReduced
-    val entranceSpec = MotionSpecs.staggerEnter<Float>(entranceIndex, reduced)
-    val alpha by animateFloatAsState(
-        targetValue = if (entranceVisible) 1f else 0f,
-        animationSpec = entranceSpec,
-        label = "drawer-row-alpha",
-    )
-    val rise by animateFloatAsState(
-        // 减少动态时只保留淡化：位移本身就是要被关掉的那个效果。
-        targetValue = if (entranceVisible || reduced) 0f else DrawerRowEnterRise,
-        animationSpec = entranceSpec,
-        label = "drawer-row-rise",
-    )
-    val risePx = with(LocalDensity.current) { rise.dp.toPx() }
-    // 相对时间放在副标题里而不是行尾：抽屉只有 320dp 宽，行尾再占一块等宽时间
-    // 会把标题压到 120dp 左右（"Call the open_..." 就是这么被截断的）。
-    val details = listOfNotNull(
-        if (busy) "任务进行中" else null,
-        if (thread.archived) "已归档" else null,
-        folder,
-        relativeTime.takeIf { it.isNotEmpty() },
-    )
-
+    val entranceModifier = rememberDrawerRowEntranceModifier(entranceIndex, entranceVisible, DrawerRowEnterRise)
+    val details = buildConversationRowDetails(busy, thread.archived, folder, relativeTime)
     ListItem(
-        headlineContent = {
-            Text(
-                text = resolveDisplayConversationTitle(thread.title),
-                style = MaterialTheme.typography.bodyLarge,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+        headlineContent = { ConversationBrowserRowHeadline(resolveDisplayConversationTitle(thread.title), selected) },
+        supportingContent = details.takeIf { it.isNotEmpty() }?.let { { ConversationBrowserRowSupporting(it) } },
+        leadingContent = if (canManage) { { ConversationBrowserRowDragIcon() } } else null,
+        trailingContent = {
+            ConversationRowManageMenu(
+                thread, busy, canManage, canRename, canArchive, canDelete, deleteSupported,
+                onRename, onClassify, onArchive, onDelete,
             )
         },
-        supportingContent = if (details.isNotEmpty()) {
-            {
-                Text(
-                    text = details.joinToString(" · "),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        } else {
-            null
-        },
-        leadingContent = if (canManage) {
-            {
-                Icon(
-                    imageVector = Icons.Default.DragHandle,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(Dimensions.SmallIcon),
-                )
-            }
-        } else {
-            null
-        },
-        trailingContent = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box {
-                    IconButton(onClick = { menu = true }) {
-                        Icon(
-                            Icons.Default.MoreVert,
-                            stringResource(UiR.string.conv_browser_item_manage_cd, resolveDisplayConversationTitle(thread.title)),
-                            modifier = Modifier.size(Dimensions.SmallIcon),
-                        )
-                    }
-                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        DropdownMenuItem(text = { Text("重命名对话") }, enabled = canRename, onClick = { menu = false; onRename() })
-                        DropdownMenuItem(text = { Text("移动到文件夹") }, enabled = canManage, onClick = { menu = false; onClassify() })
-                        DropdownMenuItem(text = { Text(if (thread.archived) "取消归档" else "归档对话") }, enabled = canArchive && !busy,
-                            onClick = { menu = false; onArchive() })
-                        DropdownMenuItem(text = { Text("删除对话", color = MaterialTheme.colorScheme.error) }, enabled = canDelete && !busy,
-                            onClick = { menu = false; onDelete() })
-                        if (!deleteSupported) Text("当前 Agent 不支持删除对话", style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
-                        if (busy) Text("任务结束后可归档或删除", style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
-                    }
-                }
-            }
-        },
-        colors = ListItemDefaults.colors(
-            containerColor = if (selected) {
-                MaterialTheme.colorScheme.secondaryContainer
-            } else {
-                Color.Transparent
-            },
-            headlineColor = if (selected) {
-                MaterialTheme.colorScheme.onSecondaryContainer
-            } else {
-                MaterialTheme.colorScheme.onSurface
-            },
-            supportingColor = if (selected) {
-                MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.78f)
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            },
-            leadingIconColor = if (selected) {
-                MaterialTheme.colorScheme.onSecondaryContainer
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            },
-        ),
+        colors = conversationRowColors(selected),
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(AppRadius.Card))
-            .bouncyClickable(
-                // 列表项不声明 Role.Button：它已经带有 onClick 语义与 onClickLabel，
-                // 再叠加 button 角色会让 TalkBack 把「会话行」读成按钮，也会和抽屉里
-                // 真正的按钮（筛选、管理）产生语义重复。
-                onClickLabel = "打开会话",
-                onClick = onOpen,
-            )
-            .graphicsLayer {
-                this.alpha = alpha
-                translationY = risePx
-            },
+            .bouncyClickable(onClickLabel = "打开会话", onClick = onOpen)
+            .then(entranceModifier),
     )
+}
+
+private fun buildConversationRowDetails(
+    busy: Boolean,
+    archived: Boolean,
+    folder: String?,
+    relativeTime: String,
+): List<String> = listOfNotNull(
+    if (busy) "任务进行中" else null,
+    if (archived) "已归档" else null,
+    folder,
+    relativeTime.takeIf { it.isNotEmpty() },
+)
+
+@Composable
+private fun ConversationRowManageMenu(
+    thread: ConversationSummary,
+    busy: Boolean,
+    canManage: Boolean,
+    canRename: Boolean,
+    canArchive: Boolean,
+    canDelete: Boolean,
+    deleteSupported: Boolean,
+    onRename: () -> Unit,
+    onClassify: () -> Unit,
+    onArchive: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    var menu by remember { mutableStateOf(false) }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box {
+            IconButton(onClick = { menu = true }) {
+                Icon(
+                    Icons.Default.MoreVert,
+                    stringResource(UiR.string.conv_browser_item_manage_cd, resolveDisplayConversationTitle(thread.title)),
+                    modifier = Modifier.size(Dimensions.SmallIcon),
+                )
+            }
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                DropdownMenuItem(text = { Text("重命名对话") }, enabled = canRename, onClick = { menu = false; onRename() })
+                DropdownMenuItem(text = { Text("移动到文件夹") }, enabled = canManage, onClick = { menu = false; onClassify() })
+                DropdownMenuItem(
+                    text = { Text(if (thread.archived) "取消归档" else "归档对话") },
+                    enabled = canArchive && !busy,
+                    onClick = { menu = false; onArchive() },
+                )
+                DropdownMenuItem(
+                    text = { Text("删除对话", color = MaterialTheme.colorScheme.error) },
+                    enabled = canDelete && !busy,
+                    onClick = { menu = false; onDelete() },
+                )
+                if (!deleteSupported) {
+                    Text(
+                        "当前 Agent 不支持删除对话",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
+                }
+                if (busy) {
+                    Text(
+                        "任务结束后可归档或删除",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
+                }
+            }
+        }
+    }
 }
 
 @Composable

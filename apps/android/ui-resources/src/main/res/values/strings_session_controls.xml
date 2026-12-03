@@ -60,6 +60,7 @@
     <string name="conv_quick_control_job_log_empty">暂无日志输出</string>
     <string name="conv_quick_control_job_log_truncated">较早的日志已截断</string>
     <string name="conv_quick_control_job_log_lossy">部分日志输出可能已丢失</string>
+    <string name="conv_quick_control_job_error_dismiss_cd">清除错误提示</string>
 
     <!-- 智能体团队 -->
     <string name="conv_quick_control_team_pill_count">团队 %1$d</string>

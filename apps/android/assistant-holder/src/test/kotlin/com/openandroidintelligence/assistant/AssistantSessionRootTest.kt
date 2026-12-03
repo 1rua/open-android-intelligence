@@ -28,18 +28,16 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.model.ApprovalChoice
-import com.openandroidintelligence.conversation.model.ApprovalId
-import com.openandroidintelligence.conversation.model.ApprovalOption
-import com.openandroidintelligence.conversation.model.ApprovalOptionStyle
-import com.openandroidintelligence.conversation.model.ApprovalRequest
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.state.StreamPresentationMetadata
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
-import com.openandroidintelligence.conversation.state.ApprovalCardState
+import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import com.openandroidintelligence.conversation.workbench.ApprovalCardTags
+import com.openandroidintelligence.conversation.workbench.FileDiffSheetTags
+import com.openandroidintelligence.conversation.workbench.TurnFileChangesCardTags
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.MotionPolicy
 import org.junit.Assert.assertEquals
@@ -68,40 +66,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 class AssistantSessionRootTest {
     @get:Rule val compose = createComposeRule()
 
-    private fun userEntry(id: String, text: String) = TimelineEntry(
-        key = id,
-        sender = "user",
-        text = text,
-        isUser = true,
-        timestamp = 1L,
-        pendingAcceptance = false,
-        batchGroupId = null,
-    )
+    private fun userEntry(id: String, text: String) = assistantUserEntry(id, text)
 
-    private fun approvalEntry(): TimelineEntry = TimelineEntry(
-        key = "approval_row",
-        sender = "assistant",
-        text = "",
-        isUser = false,
-        timestamp = 3L,
-        pendingAcceptance = false,
-        batchGroupId = null,
-        approval = ApprovalCardState.Waiting(
-            ApprovalRequest(
-                approvalId = ApprovalId("apr_9"),
-                conversationId = null,
-                command = "reboot",
-                reason = "需要重启设备",
-                severity = null,
-                options = listOf(
-                    ApprovalOption(ApprovalChoice.ONCE, "允许一次", ApprovalOptionStyle.PRIMARY),
-                    ApprovalOption(ApprovalChoice.DENY, "拒绝", ApprovalOptionStyle.DANGER),
-                ),
-                timeoutSeconds = 60L,
-                requestedAt = System.currentTimeMillis(),
-            ),
-        ),
-    )
+    private fun approvalEntry(): TimelineEntry = assistantApprovalEntry()
 
     private fun render(
         draft: String = "",
@@ -112,35 +79,9 @@ class AssistantSessionRootTest {
         attachments: List<AssistantCompactAttachment> = emptyList(),
         onRemoveAttachment: (String) -> Unit = {},
         onDecide: (String, ApprovalChoice) -> Unit = { _, _ -> },
-    ): AssistantSessionUiController {
-        compose.setContent {
-            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = false)) {
-                MaterialTheme {
-                    Box(Modifier.size(360.dp, 640.dp)) {
-                        AssistantSessionRoot(
-                            draft = draft,
-                            onDraftChange = {},
-                            enabled = true,
-                            isGenerating = false,
-                            isStopping = false,
-                            hasUnknownOutcome = false,
-                            onSend = onSend,
-                            onStop = {},
-                            onExit = {},
-                            controller = controller,
-                            timeline = timeline,
-                            threadId = "thread_1",
-                            onContentHeightChanged = { heights += it },
-                            attachments = attachments,
-                            onRemoveAttachment = onRemoveAttachment,
-                            onDecide = onDecide,
-                        )
-                    }
-                }
-            }
-        }
-        return controller
-    }
+    ): AssistantSessionUiController = renderAssistantRootFixture(
+        compose, draft, onSend, controller, timeline, heights, attachments, onRemoveAttachment, onDecide,
+    )
 
     // ---- 状态机集成 ----
 
@@ -743,58 +684,53 @@ class AssistantSessionRootTest {
 
     @Test
     fun expandedConversationOpensFileDiffInSameWindowOverlayWithoutModalBottomSheet() {
-        val editStep = NativeExecutionStep(
-            stepId = "step-edit-1",
-            eventId = "evt-edit-1",
-            toolName = "edit_file",
-            arguments = """{"path":"src/Demo.kt"}""",
-            output = "ok",
-            status = NativeExecutionStatus.COMPLETED,
-            fileChanges = listOf(
-                com.openandroidintelligence.conversation.model.FileChangeEntry(
-                    path = "src/Demo.kt",
-                    kind = com.openandroidintelligence.conversation.model.FileChangeKind.MODIFY,
-                    addedLines = 2,
-                    removedLines = 1,
-                    unifiedDiff = "--- a/src/Demo.kt\n+++ b/src/Demo.kt\n@@ -1 +1,2 @@\n-old\n+new1\n+new2",
-                ),
-            ),
-        )
         val controller = render(
-            timeline = listOf(
-                TimelineEntry(
-                    key = "assistant-diff-turn",
-                    sender = "assistant",
-                    text = "已修改 Demo.kt。",
-                    isUser = false,
-                    timestamp = 10L,
-                    pendingAcceptance = false,
-                    batchGroupId = null,
-                    generationId = "gen-assistant-diff",
-                    executionGenerationState = GenerationState.COMPLETED,
-                    executionSteps = listOf(editStep),
-                ),
-            ),
+            timeline = listOf(assistantTurnEntryWithStepFileChange("gen-assistant-diff", "src/Demo.kt")),
             onSend = { true },
         )
+        compose.runOnIdle { controller.dispatch(AssistantUiEvent.SendRequested(accepted = true)) }
+        compose.waitForIdle()
+        compose.onNodeWithTag(TurnFileChangesCardTags.CARD).assertIsDisplayed()
+        compose.onNodeWithTag(TurnFileChangesCardTags.fileRow(0)).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag(FileDiffSheetTags.OVERLAY_SHEET).assertIsDisplayed()
+        compose.onNodeWithTag(FileDiffSheetTags.MODAL_SHEET).assertDoesNotExist()
+        compose.onNodeWithTag(FileDiffSheetTags.SELECTED_PATH).assertTextContains("src/Demo.kt")
+    }
 
-        compose.runOnIdle {
-            controller.dispatch(AssistantUiEvent.SendRequested(accepted = true))
+    @Test
+    fun authoritativeTurnFileChangesFromAssistantStateRendersCardAndOpensOverlayWithoutStepChanges() {
+        val state = AssistantState(
+            connected = true,
+            sessionId = "session-diff",
+            activeThread = "thread-diff",
+            generation = AssistantGeneration.IDLE,
+            timeline = listOf(assistantTurnEntryWithoutStepFiles("gen-auth-only", "已通过轮次权威补丁修改文件。")),
+            turnFileChangesByGeneration = mapOf("gen-auth-only" to assistantAuthoritativeTurnSummary("src/Authoritative.kt")),
+        )
+        withRenderedAssistantSessionContent(compose, state) {
+            compose.onNodeWithTag(TurnFileChangesCardTags.CARD).assertIsDisplayed()
+            compose.onNodeWithTag(TurnFileChangesCardTags.fileRow(0)).performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag(FileDiffSheetTags.OVERLAY_SHEET).assertIsDisplayed()
+            compose.onNodeWithTag(FileDiffSheetTags.SELECTED_PATH).assertTextContains("src/Authoritative.kt")
         }
-        compose.waitForIdle()
+    }
 
-        compose.onNodeWithTag(com.openandroidintelligence.conversation.workbench.TurnFileChangesCardTags.CARD)
-            .assertIsDisplayed()
-        compose.onNodeWithTag(com.openandroidintelligence.conversation.workbench.TurnFileChangesCardTags.fileRow(0))
-            .performClick()
-        compose.waitForIdle()
-
-        // VoiceInteractionSession 专用：必须使用同窗口 Overlay，严禁弹出 ModalBottomSheet
-        compose.onNodeWithTag(com.openandroidintelligence.conversation.workbench.FileDiffSheetTags.OVERLAY_SHEET)
-            .assertIsDisplayed()
-        compose.onNodeWithTag(com.openandroidintelligence.conversation.workbench.FileDiffSheetTags.MODAL_SHEET)
-            .assertDoesNotExist()
-        compose.onNodeWithTag(com.openandroidintelligence.conversation.workbench.FileDiffSheetTags.SELECTED_PATH)
-            .assertTextContains("src/Demo.kt")
+    @Test
+    fun explicitEmptyAuthoritativeTurnDiffSuppressesStepDerivedFileChangesCard() {
+        val emptyAuthoritative = TurnFileChangeSummary(emptyList(), 0, 0, authoritativeTurnDiff = true)
+        val state = AssistantState(
+            connected = true,
+            sessionId = "session-empty-diff",
+            activeThread = "thread-empty-diff",
+            generation = AssistantGeneration.IDLE,
+            timeline = listOf(assistantTurnEntryWithStepFileChange("gen-auth-empty", "src/StaleStep.kt")),
+            turnFileChangesByGeneration = mapOf("gen-auth-empty" to emptyAuthoritative),
+        )
+        withRenderedAssistantSessionContent(compose, state) {
+            compose.onNodeWithText("已修改 src/StaleStep.kt。").assertIsDisplayed()
+            compose.onNodeWithTag(TurnFileChangesCardTags.CARD).assertDoesNotExist()
+        }
     }
 }

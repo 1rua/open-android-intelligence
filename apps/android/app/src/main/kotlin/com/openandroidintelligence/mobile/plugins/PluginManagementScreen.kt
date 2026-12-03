@@ -226,8 +226,7 @@ fun PluginManagementScreen(
     }
     removeDamagedPlugin?.let { directoryName ->
         AlertDialog(
-            onDismissRequest = { removeDamagedPlugin = null },
-            shape = RoundedCornerShape(AppRadius.Card),
+            onDismissRequest = { removeDamagedPlugin = null }, shape = RoundedCornerShape(AppRadius.Card),
             title = { Text("卸载损坏包") },
             text = { Text("将删除插件目录 $directoryName 的损坏包及其本机设置。重新安装后需要重新启用插件，并重新检查系统权限与通知读取范围。") },
             confirmButton = {
@@ -246,8 +245,7 @@ fun PluginManagementScreen(
     }
     removePlugin?.let { id ->
         AlertDialog(
-            onDismissRequest = { removePlugin = null },
-            shape = RoundedCornerShape(AppRadius.Card),
+            onDismissRequest = { removePlugin = null }, shape = RoundedCornerShape(AppRadius.Card),
             title = { Text("确认卸载插件") },
             text = { Text("将停用并卸载插件 $id，清理其插件私有数据、已保存的插件专属授权和后台任务。重新安装后需要重新启用并检查相关权限。") },
             confirmButton = {
@@ -264,8 +262,7 @@ fun PluginManagementScreen(
     grantPlugin?.let { id ->
         val entries = host?.entries(id).orEmpty()
         AlertDialog(
-            onDismissRequest = { grantPlugin = null },
-            shape = RoundedCornerShape(AppRadius.Card),
+            onDismissRequest = { grantPlugin = null }, shape = RoundedCornerShape(AppRadius.Card),
             title = { Text("权限与能力设置") },
             text = {
                 Column(
@@ -710,16 +707,8 @@ private fun CapabilityStatusRow(entryId: String, status: String, reason: String?
         Spacer(modifier = Modifier.width(Dimensions.SpaceSmall))
         Column(modifier = Modifier.weight(1f)) {
             // 能力 ID 是技术元数据，用等宽样式；状态说明走正文辅助样式。
-            Text(
-                text = entryId,
-                style = AppTextStyles.MonoSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Text(
-                text = capabilityStatusLabel(status, reason),
-                style = MaterialTheme.typography.bodySmall,
-                color = textColor,
-            )
+            Text(text = entryId, style = AppTextStyles.MonoSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(text = capabilityStatusLabel(status, reason), style = MaterialTheme.typography.bodySmall, color = textColor)
         }
     }
 }

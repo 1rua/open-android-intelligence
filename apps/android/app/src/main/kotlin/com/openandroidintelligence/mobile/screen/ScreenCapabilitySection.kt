@@ -183,73 +183,18 @@ private fun ScreenConsentDialog(
         shape = RoundedCornerShape(AppRadius.Card),
         title = { Text("允许屏幕能力") },
         text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact),
-            ) {
-                Text(
-                    text = "这些许可只保存在这台手机上，随时可以结束。进程重启后需要重新确认。",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                ConsentRow(
-                    headline = screenPermissionHeadline(ScreenPermission.READ),
-                    supporting = screenPermissionDescription(ScreenPermission.READ),
-                    checked = read,
-                    enabled = true,
-                    testTag = "screen-consent-read",
-                    onCheckedChange = { read = it },
-                )
-                ConsentRow(
-                    headline = screenPermissionHeadline(ScreenPermission.CAPTURE),
-                    supporting = screenPermissionDescription(ScreenPermission.CAPTURE),
-                    checked = capture,
-                    enabled = true,
-                    testTag = "screen-consent-capture",
-                    onCheckedChange = { capture = it },
-                )
-                ConsentRow(
-                    headline = screenPermissionHeadline(ScreenPermission.CONTROL),
-                    supporting = if (controlAvailable) {
-                        screenPermissionDescription(ScreenPermission.CONTROL)
-                    } else {
-                        "需要先在系统设置中开启无障碍服务，开启后才能选择这一项"
-                    },
-                    checked = control && controlAvailable,
-                    enabled = controlAvailable,
-                    testTag = "screen-consent-control",
-                    onCheckedChange = { control = it },
-                )
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Text(
-                    text = "有效期",
-                    style = MaterialTheme.typography.bodyLarge,
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-                ) {
-                    TTL_OPTIONS.forEachIndexed { index, (label, _) ->
-                        TextButton(
-                            onClick = { ttlIndex = index },
-                            modifier = Modifier.testTag("screen-consent-ttl-$index"),
-                        ) {
-                            Text(
-                                text = label,
-                                color = if (index == ttlIndex) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                            )
-                        }
-                    }
-                }
-                Text(
-                    text = captureWarning(selected),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+            ScreenConsentDialogBody(
+                read = read,
+                capture = capture,
+                control = control,
+                controlAvailable = controlAvailable,
+                ttlIndex = ttlIndex,
+                selected = selected,
+                onReadChange = { read = it },
+                onCaptureChange = { capture = it },
+                onControlChange = { control = it },
+                onTtlSelect = { ttlIndex = it },
+            )
         },
         confirmButton = {
             TextButton(
@@ -258,10 +203,54 @@ private fun ScreenConsentDialog(
                 modifier = Modifier.testTag("screen-consent-confirm"),
             ) { Text("开始屏幕会话") }
         },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
-        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
     )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ScreenConsentDialogBody(
+    read: Boolean,
+    capture: Boolean,
+    control: Boolean,
+    controlAvailable: Boolean,
+    ttlIndex: Int,
+    selected: Set<ScreenPermission>,
+    onReadChange: (Boolean) -> Unit,
+    onCaptureChange: (Boolean) -> Unit,
+    onControlChange: (Boolean) -> Unit,
+    onTtlSelect: (Int) -> Unit,
+) {
+    Column(
+        modifier = Modifier.verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact),
+    ) {
+        Text(
+            text = "这些许可只保存在这台手机上，随时可以结束。进程重启后需要重新确认。",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        ConsentRow(screenPermissionHeadline(ScreenPermission.READ), screenPermissionDescription(ScreenPermission.READ), read, true, "screen-consent-read", onReadChange)
+        ConsentRow(screenPermissionHeadline(ScreenPermission.CAPTURE), screenPermissionDescription(ScreenPermission.CAPTURE), capture, true, "screen-consent-capture", onCaptureChange)
+        ConsentRow(
+            headline = screenPermissionHeadline(ScreenPermission.CONTROL),
+            supporting = if (controlAvailable) screenPermissionDescription(ScreenPermission.CONTROL) else "需要先在系统设置中开启无障碍服务，开启后才能选择这一项",
+            checked = control && controlAvailable,
+            enabled = controlAvailable,
+            testTag = "screen-consent-control",
+            onCheckedChange = onControlChange,
+        )
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        Text(text = "有效期", style = MaterialTheme.typography.bodyLarge)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
+            TTL_OPTIONS.forEachIndexed { index, (label, _) ->
+                TextButton(onClick = { onTtlSelect(index) }, modifier = Modifier.testTag("screen-consent-ttl-$index")) {
+                    Text(label, color = if (index == ttlIndex) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        Text(text = captureWarning(selected), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
 }
 
 @Composable

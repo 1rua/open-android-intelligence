@@ -62,6 +62,7 @@
     <string name="conv_quick_control_job_log_empty">No log output yet</string>
     <string name="conv_quick_control_job_log_truncated">Earlier log output was truncated</string>
     <string name="conv_quick_control_job_log_lossy">Some log output may have been dropped</string>
+    <string name="conv_quick_control_job_error_dismiss_cd">Dismiss error</string>
 
     <!-- Agent team -->
     <string name="conv_quick_control_team_pill_count">Team %1$d</string>

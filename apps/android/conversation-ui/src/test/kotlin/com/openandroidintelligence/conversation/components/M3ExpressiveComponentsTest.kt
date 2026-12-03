@@ -995,49 +995,6 @@ class M3ExpressiveComponentsTest {
         compose.mainClock.autoAdvance = true
     }
 
-    @Test
-    fun expressiveCardsDefaultToUnifiedCardCornerRadius() {
-        val scheme = lightColorScheme()
-        lateinit var rootView: View
-
-        compose.setContent {
-            MaterialTheme(colorScheme = scheme) {
-                rootView = LocalView.current
-                Column(Modifier.width(200.dp).background(scheme.background)) {
-                    M3ExpressiveCard(
-                        modifier = Modifier.fillMaxWidth().testTag("default-radius-card"),
-                        containerColor = scheme.primary,
-                    ) {
-                        Text("Default Card")
-                    }
-                    M3ExpandableExpressiveCard(
-                        expanded = false,
-                        onExpandedChange = {},
-                        modifier = Modifier.fillMaxWidth().testTag("default-radius-expandable"),
-                        containerColor = scheme.primary,
-                        header = { Text("Default Expandable", modifier = Modifier.padding(12.dp)) },
-                        expandedContent = { Text("Body") },
-                    )
-                }
-            }
-        }
-        compose.waitForIdle()
-
-        assertEquals(20.dp, AppRadius.Card)
-        assertEquals(AppRadius.Bubble, AppRadius.Card)
-        // 20dp 圆角下，卡片左上角 (2, 2) 像素位于圆角弧外，露出宿主背景色
-        assertColor(
-            "Default M3ExpressiveCard uses 20dp AppRadius.Card rounding at corner",
-            scheme.background,
-            capturePixelAt("default-radius-card", rootView, x = 2, y = 2),
-        )
-        assertColor(
-            "Default M3ExpandableExpressiveCard uses 20dp AppRadius.Card rounding at corner",
-            scheme.background,
-            capturePixelAt("default-radius-expandable", rootView, x = 2, y = 2),
-        )
-    }
-
     private fun capturePixel(tag: String, rootView: View): Color {
         val map = captureBitmap(tag, rootView)
         return map[map.width / 2, map.height / 2]

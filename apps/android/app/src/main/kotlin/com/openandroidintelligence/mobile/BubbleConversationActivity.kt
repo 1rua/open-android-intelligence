@@ -225,8 +225,7 @@ internal fun BubbleChat(
     modifier: Modifier,
 ) {
     val state by controller.state.collectAsState()
-    val displayedTimeline = state.displayedTimeline
-    val entries = (displayedTimeline as? Loadable.Ready)?.value.orEmpty()
+    val entries = (state.displayedTimeline as? Loadable.Ready)?.value.orEmpty()
     val displayItems = rememberTimelineDisplayItems(
         entries = entries,
         threadId = state.activeThreadId,
@@ -234,6 +233,64 @@ internal fun BubbleChat(
         generationId = state.generationId,
         turnFileChangesByGeneration = state.turnFileChangesByGeneration,
     )
+    Column(modifier.fillMaxWidth()) {
+        if (status != null) {
+            Text(
+                status.label(),
+                Modifier.padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceTiny),
+                style = MaterialTheme.typography.labelMedium,
+            )
+        }
+        if (state.openingSubmissionRows.isNotEmpty()) {
+            OpeningHistoryStatus(state.timeline, controller::retryTimeline, Modifier.padding(horizontal = Dimensions.SpaceCompact))
+        }
+        BubbleChatTimelineHost(
+            controller = controller,
+            state = state,
+            entries = entries,
+            displayItems = displayItems,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+        )
+        state.notice?.let { notice ->
+            Text(
+                noticeText(notice),
+                Modifier.fillMaxWidth().padding(horizontal = Dimensions.SpaceCompact),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        BubbleChatComposer(controller = controller, state = state, pickers = pickers)
+    }
+}
+
+@Composable
+private fun BubbleChatTimelineHost(
+    controller: WorkbenchController,
+    state: com.openandroidintelligence.conversation.state.WorkbenchUiState,
+    entries: List<com.openandroidintelligence.conversation.state.TimelineEntry>,
+    displayItems: List<com.openandroidintelligence.conversation.workbench.TimelineDisplayItem>,
+    modifier: Modifier,
+) {
+    when (val timeline = state.displayedTimeline) {
+        Loadable.Idle, Loadable.Loading -> Box(modifier, contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+        is Loadable.Failed -> Column(modifier.padding(Dimensions.SpaceCompact)) {
+            Text(readableFailure(timeline.code))
+            TextButton(onClick = controller::retryTimeline) { Text("重试") }
+        }
+        else -> BubbleChatTimelineList(controller, state, entries, displayItems, modifier)
+    }
+}
+
+@Composable
+private fun BubbleChatTimelineList(
+    controller: WorkbenchController,
+    state: com.openandroidintelligence.conversation.state.WorkbenchUiState,
+    entries: List<com.openandroidintelligence.conversation.state.TimelineEntry>,
+    displayItems: List<com.openandroidintelligence.conversation.workbench.TimelineDisplayItem>,
+    modifier: Modifier,
+) {
     val presentations = rememberStreamingPresentations(entries, controller to state.activeThreadId, generation = state.generation)
     val executionTiming = rememberExecutionTimingStore(state.activeThreadId)
     val toolCardRevealTracker = rememberToolCardRevealTracker(
@@ -241,26 +298,94 @@ internal fun BubbleChat(
         displayItems = displayItems,
         ready = state.timeline is Loadable.Ready || state.timeline is Loadable.Empty,
     )
-    val reduceMotion = LocalMotionPolicy.current.isReduced
-    val downloadAction: ((String) -> Unit)? =
-        if (controller.downloadsSupported) controller::downloadAttachment else null
+    val downloadAction: ((String) -> Unit)? = if (controller.downloadsSupported) controller::downloadAttachment else null
     val list = rememberLazyListState()
-    var initialHistoryPositioned by rememberSaveable(state.activeThreadId) { mutableStateOf(false) }
-    val positionInitialHistory = !initialHistoryPositioned && state.openingSubmissionRows.isEmpty() &&
-        (state.timeline is Loadable.Ready || state.timeline is Loadable.Empty)
-    SideEffect {
-        if (positionInitialHistory) {
-            // 发送反馈可以先显示，完整历史到达时让列表的首次测量直接定位到最新行。
-            if (displayItems.isNotEmpty()) list.requestScrollToItem(displayItems.lastIndex)
-            initialHistoryPositioned = true
+    val follow = rememberBubbleFollowLatest(list, state, entries, displayItems)
+
+    FileDiffSheetHost(useModalBottomSheet = true, modifier = modifier) { openFileDiff ->
+        AttachmentPreviewHost(
+            attachments = entries.flatMap { it.attachments },
+            onDownload = downloadAction,
+            onRequestOriginal = controller::requestOriginalImage,
+            modifier = Modifier.fillMaxSize(),
+        ) { openPreview ->
+            BubbleChatTimelineItems(
+                controller, state, displayItems, presentations, executionTiming, toolCardRevealTracker,
+                downloadAction, list, follow, openPreview, openFileDiff,
+            )
         }
     }
+}
+
+@Composable
+private fun BubbleChatTimelineItems(
+    controller: WorkbenchController,
+    state: com.openandroidintelligence.conversation.state.WorkbenchUiState,
+    displayItems: List<com.openandroidintelligence.conversation.workbench.TimelineDisplayItem>,
+    presentations: com.openandroidintelligence.conversation.workbench.StreamingPresentationRegistry,
+    executionTiming: com.openandroidintelligence.conversation.workbench.ExecutionTimingStore,
+    toolCardRevealTracker: com.openandroidintelligence.conversation.workbench.ToolCardRevealTracker,
+    downloadAction: ((String) -> Unit)?,
+    list: androidx.compose.foundation.lazy.LazyListState,
+    follow: BubbleFollowState,
+    openPreview: (String) -> Unit,
+    openFileDiff: (com.openandroidintelligence.conversation.model.TurnFileChangeSummary, Int) -> Unit,
+) {
+    val reduceMotion = LocalMotionPolicy.current.isReduced
     val scope = rememberCoroutineScope()
+    var tailHeight by remember(state.activeThreadId) { mutableIntStateOf(0) }
+    var tailKey by remember(state.activeThreadId) { mutableStateOf<String?>(null) }
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        state = list,
+        contentPadding = PaddingValues(Dimensions.SpaceCompact),
+        verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact),
+    ) {
+        if (displayItems.isEmpty()) item { Text("此会话暂无消息") }
+        items(displayItems, key = { it.key }) { item ->
+            TimelineDisplayRow(
+                item = item,
+                presentations = presentations,
+                toolCardRevealTracker = toolCardRevealTracker,
+                onDecide = controller::decideApproval,
+                timing = executionTiming,
+                onDownloadAttachment = downloadAction,
+                onRequestOriginalAttachment = controller::requestOriginalImage,
+                onOpenAttachmentPreview = openPreview,
+                onOpenFileDiff = openFileDiff,
+                modifier = Modifier.onSizeChanged { measured ->
+                    if (item.key == displayItems.lastOrNull()?.key) {
+                        val previous = if (tailKey == item.key) tailHeight else measured.height
+                        tailKey = item.key
+                        tailHeight = measured.height
+                        val growth = measured.height - previous
+                        if (growth > 0 && follow.followLatest && !follow.dragging) {
+                            scope.launch { list.scrollBy(growth.toFloat()) }
+                        }
+                    }
+                }.animateItem(fadeInSpec = null, placementSpec = MotionSpecs.morph(reduceMotion)),
+            )
+        }
+    }
+}
+
+private data class BubbleFollowState(val followLatest: Boolean, val dragging: Boolean)
+
+@Composable
+private fun rememberBubbleFollowLatest(
+    list: androidx.compose.foundation.lazy.LazyListState,
+    state: com.openandroidintelligence.conversation.state.WorkbenchUiState,
+    entries: List<com.openandroidintelligence.conversation.state.TimelineEntry>,
+    displayItems: List<com.openandroidintelligence.conversation.workbench.TimelineDisplayItem>,
+): BubbleFollowState {
+    val positionInitialHistory = applyBubbleInitialHistoryScroll(list, state, displayItems)
     var followLatest by remember(state.activeThreadId) { mutableStateOf(true) }
-    val nearLatest by remember { derivedStateOf {
-        val lastVisible = list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: Int.MAX_VALUE
-        lastVisible >= list.layoutInfo.totalItemsCount - 2
-    } }
+    val nearLatest by remember {
+        derivedStateOf {
+            val lastVisible = list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: Int.MAX_VALUE
+            lastVisible >= list.layoutInfo.totalItemsCount - 2
+        }
+    }
     val dragging by list.interactionSource.collectIsDraggedAsState()
     LaunchedEffect(dragging) { if (dragging) followLatest = false }
     LaunchedEffect(list, state.activeThreadId) {
@@ -268,96 +393,63 @@ internal fun BubbleChat(
             if (!scrolling) followLatest = latest
         }
     }
-    var tailHeight by remember(state.activeThreadId) { mutableIntStateOf(0) }
-    var tailKey by remember(state.activeThreadId) { mutableStateOf<String?>(null) }
     LaunchedEffect(displayItems.lastOrNull()?.key, entries.lastOrNull()?.text) {
         if (!positionInitialHistory && displayItems.isNotEmpty() && followLatest && !list.isScrollInProgress) {
             list.animateScrollToItem(displayItems.lastIndex)
         }
     }
-    Column(modifier.fillMaxWidth()) {
-        if (status != null) Text(status.label(), Modifier.padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceTiny), style = MaterialTheme.typography.labelMedium)
-        if (state.openingSubmissionRows.isNotEmpty()) {
-            OpeningHistoryStatus(state.timeline, controller::retryTimeline, Modifier.padding(horizontal = Dimensions.SpaceCompact))
+    return BubbleFollowState(followLatest = followLatest, dragging = dragging)
+}
+
+@Composable
+private fun applyBubbleInitialHistoryScroll(
+    list: androidx.compose.foundation.lazy.LazyListState,
+    state: com.openandroidintelligence.conversation.state.WorkbenchUiState,
+    displayItems: List<com.openandroidintelligence.conversation.workbench.TimelineDisplayItem>,
+): Boolean {
+    var positioned by rememberSaveable(state.activeThreadId) { mutableStateOf(false) }
+    val shouldPosition = !positioned && state.openingSubmissionRows.isEmpty() &&
+        (state.timeline is Loadable.Ready || state.timeline is Loadable.Empty)
+    SideEffect {
+        if (shouldPosition) {
+            if (displayItems.isNotEmpty()) list.requestScrollToItem(displayItems.lastIndex)
+            positioned = true
         }
-        when (val timeline = displayedTimeline) {
-            Loadable.Idle, Loadable.Loading -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
-            is Loadable.Failed -> Column(Modifier.weight(1f).padding(Dimensions.SpaceCompact)) {
-                Text(readableFailure(timeline.code))
-                TextButton(onClick = controller::retryTimeline) { Text("重试") }
-            }
-            else -> FileDiffSheetHost(
-                useModalBottomSheet = true,
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-            ) { openFileDiff ->
-                AttachmentPreviewHost(
-                    attachments = entries.flatMap { it.attachments },
-                    onDownload = downloadAction,
-                    onRequestOriginal = controller::requestOriginalImage,
-                    modifier = Modifier.fillMaxSize(),
-                ) { openPreview ->
-                    LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(Dimensions.SpaceCompact), verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact)) {
-                        if (displayItems.isEmpty()) item { Text("此会话暂无消息") }
-                        items(displayItems, key = { it.key }) { item ->
-                            TimelineDisplayRow(
-                                item = item,
-                                presentations = presentations,
-                                toolCardRevealTracker = toolCardRevealTracker,
-                                onDecide = controller::decideApproval,
-                                timing = executionTiming,
-                                onDownloadAttachment = downloadAction,
-                                onRequestOriginalAttachment = controller::requestOriginalImage,
-                                onOpenAttachmentPreview = openPreview,
-                                onOpenFileDiff = openFileDiff,
-                                modifier = Modifier.onSizeChanged { measured ->
-                                    if (item.key == displayItems.lastOrNull()?.key) {
-                                        val previous = if (tailKey == item.key) tailHeight else measured.height
-                                        tailKey = item.key
-                                        tailHeight = measured.height
-                                        val growth = measured.height - previous
-                                        // 后续吐字只改变真实行高，不改变 receivedText；贴底跟随必须消费布局增长。
-                                        if (growth > 0 && followLatest && !dragging) scope.launch { list.scrollBy(growth.toFloat()) }
-                                    }
-                                }.animateItem(
-                                    fadeInSpec = null,
-                                    placementSpec = MotionSpecs.morph(reduceMotion),
-                                ),
-                            )
-                        }
-                    }
-                }
-            }
-        }
-        state.notice?.let { notice ->
-            Text(noticeText(notice), Modifier.fillMaxWidth().padding(horizontal = Dimensions.SpaceCompact), style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error, maxLines = 3, overflow = TextOverflow.Ellipsis)
-        }
-        ComposerBar(
-            editorKey = controller to state.activeThreadId,
-            onPasteImages = pickers.paste,
-            draft = state.draft,
-            onDraftChange = controller::editDraft,
-            generation = state.generation,
-            canSend = state.canSend,
-            onSend = controller::sendDraft,
-            onQueue = { controller.sendDraft(com.openandroidintelligence.conversation.ports.MessageDeliveryMode.QUEUE) },
-            onSteer = { controller.sendDraft(com.openandroidintelligence.conversation.ports.MessageDeliveryMode.STEER) },
-            pendingDeliveries = state.pendingDeliveries,
-            onRetryPendingDelivery = controller::retryPendingDeliveries,
-            onStop = controller::stopGeneration,
-            onPickCamera = pickers.camera,
-            onPickGallery = pickers.gallery,
-            onPickDocument = pickers.document,
-            onVoiceInput = {},
-            voiceInputEnabled = false,
-            attachments = state.attachments,
-            inFlightAttachmentIds = state.inFlightAttachmentIds,
-            onRemoveAttachment = controller::removeAttachment,
-            onRetryAttachment = controller::retryAttachment,
-            applyImePadding = false,
-            modifier = Modifier.padding(horizontal = Dimensions.SpaceSmall, vertical = Dimensions.SpaceTiny),
-        )
     }
+    return shouldPosition
+}
+
+@Composable
+private fun BubbleChatComposer(
+    controller: WorkbenchController,
+    state: com.openandroidintelligence.conversation.state.WorkbenchUiState,
+    pickers: ConversationAttachmentPickers,
+) {
+    ComposerBar(
+        editorKey = controller to state.activeThreadId,
+        onPasteImages = pickers.paste,
+        draft = state.draft,
+        onDraftChange = controller::editDraft,
+        generation = state.generation,
+        canSend = state.canSend,
+        onSend = controller::sendDraft,
+        onQueue = { controller.sendDraft(com.openandroidintelligence.conversation.ports.MessageDeliveryMode.QUEUE) },
+        onSteer = { controller.sendDraft(com.openandroidintelligence.conversation.ports.MessageDeliveryMode.STEER) },
+        pendingDeliveries = state.pendingDeliveries,
+        onRetryPendingDelivery = controller::retryPendingDeliveries,
+        onStop = controller::stopGeneration,
+        onPickCamera = pickers.camera,
+        onPickGallery = pickers.gallery,
+        onPickDocument = pickers.document,
+        onVoiceInput = {},
+        voiceInputEnabled = false,
+        attachments = state.attachments,
+        inFlightAttachmentIds = state.inFlightAttachmentIds,
+        onRemoveAttachment = controller::removeAttachment,
+        onRetryAttachment = controller::retryAttachment,
+        applyImePadding = false,
+        modifier = Modifier.padding(horizontal = Dimensions.SpaceSmall, vertical = Dimensions.SpaceTiny),
+    )
 }
 
 @Composable
