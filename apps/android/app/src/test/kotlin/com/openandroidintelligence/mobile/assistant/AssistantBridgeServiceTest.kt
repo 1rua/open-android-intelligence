@@ -198,22 +198,7 @@ class AssistantBridgeServiceTest {
     }
 
     @Test fun 超限后仅清空文件正文并使用原身份版本和回执重发() {
-        val fileWithText = AssistantFileChangeDto(path = "raw.txt", kind = "MODIFY", oldText = "old", newText = "new")
-        val fileWithDiff = AssistantFileChangeDto(path = "tool.txt", kind = "MODIFY", unifiedDiff = changedFile.unifiedDiff)
-        val execution = AssistantExecutionStepDto(stepId = "edit", toolName = "edit", fileChanges = listOf(fileWithText))
-        val toolCall = AssistantTimelineStepDto("tool_call", "patch", tool = execution.copy(
-            stepId = "patch", toolName = "apply_patch", fileChanges = listOf(fileWithDiff),
-        ))
-        val entry = AssistantTimelineEntryDto(
-            id = "reply", text = "streaming answer", streaming = true, generationId = "turn-1",
-            executionSteps = listOf(execution), timelineSteps = listOf(toolCall),
-        )
-        val dto = AssistantStateDto(
-            revision = 42L, connected = true, account = AssistantAccountDto(profileId = "profile", accountId = "account"),
-            sessionId = "assistant-session", activeThread = "conversation", generationId = "turn-1", draft = "draft",
-            timeline = listOf(entry), sendReceipt = AssistantSendReceiptDto("request", "sent-message"),
-            handoff = AssistantHandoffDto(handoffId = "handoff", state = "PREPARED", conversationId = "conversation"),
-        )
+        val dto = retryState()
         val frames = mutableListOf<Message>()
         var sendFailures = 0
         publishAssistantStateFrame(dto, "token", turnChanges, send = {
@@ -253,6 +238,25 @@ class AssistantBridgeServiceTest {
             retry,
         )
         assertTrue(retry.turnFileChangesByGeneration.getValue("turn-empty").authoritativeTurnDiff)
+    }
+
+    private fun retryState(): AssistantStateDto {
+        val fileWithText = AssistantFileChangeDto(path = "raw.txt", kind = "MODIFY", oldText = "old", newText = "new")
+        val fileWithDiff = AssistantFileChangeDto(path = "tool.txt", kind = "MODIFY", unifiedDiff = changedFile.unifiedDiff)
+        val execution = AssistantExecutionStepDto(stepId = "edit", toolName = "edit", fileChanges = listOf(fileWithText))
+        val toolCall = AssistantTimelineStepDto("tool_call", "patch", tool = execution.copy(
+            stepId = "patch", toolName = "apply_patch", fileChanges = listOf(fileWithDiff),
+        ))
+        val entry = AssistantTimelineEntryDto(
+            id = "reply", text = "streaming answer", streaming = true, generationId = "turn-1",
+            executionSteps = listOf(execution), timelineSteps = listOf(toolCall),
+        )
+        return AssistantStateDto(
+            revision = 42L, connected = true, account = AssistantAccountDto(profileId = "profile", accountId = "account"),
+            sessionId = "assistant-session", activeThread = "conversation", generationId = "turn-1", draft = "draft",
+            timeline = listOf(entry), sendReceipt = AssistantSendReceiptDto("request", "sent-message"),
+            handoff = AssistantHandoffDto(handoffId = "handoff", state = "PREPARED", conversationId = "conversation"),
+        )
     }
 
     @Test fun 普通发送异常不重发并触发现有清理() {

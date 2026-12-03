@@ -11,107 +11,13 @@ import kotlinx.coroutines.test.*
 import org.junit.Assert.*
 import org.junit.Test
 
+private typealias Carrier = RepositoryTestCarrier
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class RemoteConversationRepositoryTest {
     private val local = RemoteLocalIds.encode("hermes:相同/session")
     private val scope = ConversationScope("profile", "endpoint", "account", "install")
     private fun key(workspace: String, backend: String = "hermes") = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin("https://remote.example"), "account", "host", BackendId(backend), workspace)
-    private class Carrier(workspace: RemoteWorkspace) : RemoteSessionCarrier {
-        override val channel = object : RemoteRpcChannel {
-            override val scope = RemoteRpcConnectionScope("https://remote.example", "account", "host", "client", "connection", 1)
-            override val capabilities = setOf("agent.acp.v1", "agent.acp.hermes.v1")
-            override val events = emptyFlow<RemoteRpcEvent>()
-            override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long) = obj()
-            override suspend fun close() = Unit
-        }
-        override val backend = workspace.endpoint.key.backendId.value
-        override val capabilities = setOf(SessionCapability.LIST, SessionCapability.HISTORY, SessionCapability.CREATE, SessionCapability.SEND)
-        val frames = MutableSharedFlow<JsonValue>()
-        var followFrames: (String) -> Flow<JsonValue> = { frames }
-        val prompts = mutableListOf<Pair<String, List<JsonValue>>>()
-        var promptResult: suspend () -> JsonValue = { obj("accepted" to true, "stopReason" to "in_progress") }
-        override var promptPreparation: (suspend (String) -> Unit)? = null
-        var historyRead: suspend () -> RemoteHistoryPage = { RemoteHistoryPage(listOf(obj("type" to "event", "event" to obj(
-            "seq" to 0, "type" to "assistant/message", "data" to obj("message" to obj("id" to "message", "content" to listOf(obj("type" to "text", "text" to "历史")))))))) }
-        private val row = workspace
-        override suspend fun workspaces() = listOf(row)
-        override suspend fun sessions(workspace: RemoteWorkspace, page: PageRequest) = RemoteSessionPage(listOf(RemoteSessionRow("hermes:相同/session", "会话", 0, 1)))
-        override suspend fun create(workspace: RemoteWorkspace) = RemoteSessionRow("hermes:相同/session", "", 0, 0)
-        override suspend fun history(sessionId: String, page: PageRequest): RemoteHistoryPage { assertEquals("hermes:相同/session", sessionId); return historyRead() }
-        override fun follow(sessionId: String): Flow<JsonValue> = flow { emit(obj("type" to "remote-stream-ready")); emitAll(followFrames(sessionId)) }
-        override suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?): JsonValue {
-            prompts += sessionId to content; return promptResult()
-        }
-        override suspend fun interrupt(sessionId: String, generationId: String) = obj("accepted" to true)
-        override suspend fun respond(sessionId: String, handle: String, allow: Boolean) = obj()
-        override suspend fun models(sessionId: String) = RemoteModelCatalog(emptyList(), emptyMap())
-        override suspend fun selectModel(sessionId: String, selection: RemoteModelSelection) = selection
-    }
-
-    @Test fun `ACP 预加载接收会话计划和 Cursor 待办并保持轮次隔离`() = runTest {
-        val workspace = RemoteWorkspace(AgentEndpoint(key("first"), "一"), "/first")
-        val preload = CompletableDeferred<Unit>()
-        val carrier = Carrier(workspace).apply { promptPreparation = { preload.await() } }
-        val events = mutableListOf<VerifiedConversationEvent>()
-        val repo = RemoteConversationRepository(carrier, workspace, backgroundScope, { local }, onEvent = { _, event -> events += event })
-        val snapshot = repo.projectedQuickControl(local)
-        val otherSnapshot = repo.projectedQuickControl(RemoteLocalIds.encode("hermes:另一会话"))
-        try {
-            repo.submitMessage(local, OutgoingMessage(ClientMessageId("request"), "继续"))
-            runCurrent()
-            assertTrue(carrier.prompts.isEmpty())
-            carrier.frames.emit(obj("method" to "session/update", "params" to obj("sessionId" to "hermes:相同/session", "update" to obj(
-                "sessionUpdate" to "plan", "entries" to listOf(obj("content" to "计划", "status" to "pending")),
-            ))))
-            runCurrent()
-            assertEquals("计划", snapshot.value.tasks.single().content)
-            assertTrue(otherSnapshot.value.tasks.isEmpty())
-            assertEquals(GenerationState.QUEUED, repo.generationState.value)
-
-            carrier.frames.emit(obj("method" to "cursor/update_todos", "params" to obj("sessionId" to "hermes:相同/session",
-                "todos" to listOf(obj("content" to "待办已完成", "status" to "completed")),
-            )))
-            carrier.frames.emit(obj("method" to "session/update", "params" to obj("sessionId" to "hermes:相同/session", "update" to obj(
-                "sessionUpdate" to "agent_message_chunk", "content" to obj("type" to "text", "text" to "旧轮正文"),
-            ))))
-            runCurrent()
-            assertEquals(SessionTaskStatus.COMPLETED, snapshot.value.tasks.single().status)
-            assertTrue(events.none { it is VerifiedConversationEvent.TimelineUpsert })
-            assertEquals(RemoteQuickControlUpdate.SnapshotUpdated(snapshot.value), repo.observeProjectedQuickControl(local).first())
-            preload.complete(Unit)
-            runCurrent()
-            assertEquals(1, carrier.prompts.size)
-        } finally {
-            repo.close()
-        }
-    }
-
-    @Test fun `Codex 仓储按会话暴露权威轮次补丁和快捷状态`() = runTest {
-        val workspace = RemoteWorkspace(AgentEndpoint(key("first", "codex"), "一"), "/first")
-        val carrier = Carrier(workspace)
-        val events = mutableListOf<VerifiedConversationEvent>()
-        val repo = RemoteConversationRepository(carrier, workspace, backgroundScope, { local }, onEvent = { _, event -> events += event })
-        try {
-            repo.timeline(local, PageRequest())
-            runCurrent()
-            val diff = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-before\n+after"
-            carrier.frames.emit(obj("method" to "turn/diff/updated", "params" to obj(
-                "threadId" to "hermes:相同/session", "turnId" to "turn", "diff" to diff,
-            )))
-            carrier.frames.emit(obj("method" to "thread/settings/updated", "params" to obj(
-                "threadId" to "hermes:相同/session", "threadSettings" to obj(
-                    "approvalPolicy" to "never", "sandboxPolicy" to obj("type" to "dangerFullAccess"),
-                ),
-            )))
-            runCurrent()
-            val update = events.filterIsInstance<VerifiedConversationEvent.TurnFileChangesUpdated>().single()
-            assertEquals(mapOf("turn" to update.summary), repo.authoritativeTurnFileChanges(local))
-            assertTrue(repo.authoritativeTurnFileChanges(RemoteLocalIds.encode("other")).isEmpty())
-            assertEquals("danger-full-access", repo.projectedQuickControl(local).value.permission?.currentPreset)
-        } finally {
-            repo.close()
-        }
-    }
 
     @Test fun `原生不透明身份仅在界面可逆编码且不同端点不会共享投影`() = runTest {
         val firstWorkspace = RemoteWorkspace(AgentEndpoint(key("first"), "一"), "/first")

@@ -9,13 +9,9 @@ import com.openandroidintelligence.conversation.model.ApprovalRequest
 import com.openandroidintelligence.conversation.model.AttachmentLocalState
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.ComposerState
-import com.openandroidintelligence.conversation.model.FileChangeEntry
-import com.openandroidintelligence.conversation.model.FileChangeKind
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
-import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.model.TimelineAttachment
-import com.openandroidintelligence.conversation.model.TurnFileChangeAggregator
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
@@ -154,27 +150,6 @@ data class AssistantAttachmentDto(
     val localKey: String = "",
     /** `AttachmentLocalState` 名；未知值解码为 `PENDING`。 */
     val localState: String = AttachmentLocalState.PENDING.name,
-)
-
-/** 单个文件变更的桥接投影；字段与领域层 [FileChangeEntry] 对齐。 */
-data class AssistantFileChangeDto(
-    val path: String = "",
-    val oldPath: String? = null,
-    val kind: String = FileChangeKind.UNKNOWN.name,
-    val addedLines: Int? = null,
-    val removedLines: Int? = null,
-    val unifiedDiff: String? = null,
-    val oldText: String? = null,
-    val newText: String? = null,
-    val sourceStepId: String? = null,
-)
-
-/** 轮次文件变更投影，权威空表也需要完整传输。 */
-data class AssistantTurnFileChangeSummaryDto(
-    val files: List<AssistantFileChangeDto> = emptyList(),
-    val totalAddedLines: Int? = null,
-    val totalRemovedLines: Int? = null,
-    val authoritativeTurnDiff: Boolean = false,
 )
 
 /** 一次工具调用；[status] 是 `NativeExecutionStatus` 名。 */
@@ -371,17 +346,8 @@ private fun stateToJson(state: AssistantStateDto): JSONObject = JSONObject().app
     state.notice?.let { put("notice", it.toJson()) }
     put("appearance", state.appearance.toJson())
     state.handoff?.let { put("handoff", it.toJson()) }
-    state.sendReceipt?.let { receipt ->
-        put("sendReceipt", JSONObject().apply {
-            put("requestId", receipt.requestId)
-            receipt.clientMessageId?.let { put("clientMessageId", it) }
-        })
-    }
-    if (state.turnFileChangesByGeneration.isNotEmpty()) {
-        put("turnFileChangesByGeneration", JSONObject().apply {
-            state.turnFileChangesByGeneration.forEach { (generationId, summary) -> put(generationId, summary.toJson()) }
-        })
-    }
+    state.sendReceipt?.let { put("sendReceipt", it.toJson()) }
+    state.turnFileChangesByGeneration.toFileChangeSummariesJson()?.let { put("turnFileChangesByGeneration", it) }
 }
 
 /**
@@ -588,78 +554,9 @@ private fun AssistantAttachmentDto.toTimelineAttachment(): TimelineAttachment {
     )
 }
 
-private fun NativeExecutionStep.toAssistantExecutionStepDto(): AssistantExecutionStepDto =
-    AssistantExecutionStepDto(
-        stepId = stepId,
-        toolName = toolName,
-        status = status.name,
-        arguments = arguments,
-        output = output,
-        revision = revision,
-        sourceMessageId = sourceMessageId,
-        occurredAt = occurredAt,
-        orderSequence = orderSequence,
-        fileChanges = fileChanges.map { it.toAssistantFileChangeDto() },
-    )
+fun TurnFileChangeSummary.toAssistantDto(): AssistantTurnFileChangeSummaryDto = toFileChangeSummaryDto()
 
-private fun AssistantExecutionStepDto.toNativeExecutionStep(): NativeExecutionStep = NativeExecutionStep(
-    stepId = stepId,
-    // 线上没有独立的 eventId；stepId 在宿主侧就是稳定身份，沿用它而不编造新值。
-    eventId = stepId,
-    toolName = toolName,
-    arguments = arguments,
-    output = output,
-    status = NativeExecutionStatus.entries.firstOrNull { it.name == status }
-        ?: NativeExecutionStatus.UNKNOWN,
-    revision = revision,
-    sourceMessageId = sourceMessageId,
-    occurredAt = occurredAt,
-    orderSequence = orderSequence,
-    fileChanges = fileChanges.map { it.toFileChangeEntry() },
-)
-
-private fun FileChangeEntry.toAssistantFileChangeDto(): AssistantFileChangeDto = AssistantFileChangeDto(
-    path = path,
-    oldPath = oldPath,
-    kind = kind.name,
-    addedLines = addedLines,
-    removedLines = removedLines,
-    unifiedDiff = unifiedDiff,
-    oldText = oldText,
-    newText = newText,
-    sourceStepId = sourceStepId,
-)
-
-private fun AssistantFileChangeDto.toFileChangeEntry(): FileChangeEntry = FileChangeEntry(
-    path = path,
-    oldPath = oldPath,
-    kind = kind.toFileChangeKind(),
-    addedLines = addedLines,
-    removedLines = removedLines,
-    unifiedDiff = unifiedDiff,
-    oldText = oldText,
-    newText = newText,
-    sourceStepId = sourceStepId,
-)
-
-private fun String.toFileChangeKind(): FileChangeKind {
-    val normalized = trim().uppercase()
-    return FileChangeKind.entries.firstOrNull { it.name == normalized } ?: FileChangeKind.UNKNOWN
-}
-
-fun TurnFileChangeSummary.toAssistantDto(): AssistantTurnFileChangeSummaryDto = AssistantTurnFileChangeSummaryDto(
-    files = files.map { it.toAssistantFileChangeDto() },
-    totalAddedLines = totalAddedLines,
-    totalRemovedLines = totalRemovedLines,
-    authoritativeTurnDiff = authoritativeTurnDiff,
-)
-
-fun AssistantTurnFileChangeSummaryDto.toTurnFileChangeSummary(): TurnFileChangeSummary = TurnFileChangeSummary(
-    files = files.map { it.toFileChangeEntry() },
-    totalAddedLines = totalAddedLines,
-    totalRemovedLines = totalRemovedLines,
-    authoritativeTurnDiff = authoritativeTurnDiff,
-)
+fun AssistantTurnFileChangeSummaryDto.toTurnFileChangeSummary(): TurnFileChangeSummary = toDomainSummary()
 
 private fun ApprovalCardState.toAssistantApprovalDto(): AssistantApprovalDto = AssistantApprovalDto(
     approvalId = request.approvalId.value,
@@ -774,7 +671,7 @@ object AssistantWireBudget {
         var dropped = start > 0
 
         // 后缀字节和：每条的投影都是独立 JSON 对象，数组开销是分离符 + 方括号。
-        val encoded = FileChangesBudget().applyToTimeline(adjusted.map { it.toDto() }).map { entry ->
+        val encoded = AssistantBridgeFileChangesBudget().applyToTimeline(adjusted.map { it.toDto() }).map { entry ->
             encodeTimelineEntry(entry).toByteArray(Charsets.UTF_8).size
         }
         val suffix = LongArray(adjusted.size + 1)
@@ -798,106 +695,12 @@ object AssistantWireBudget {
 
     /** 测量一组条目编码成时间线 JSON 的实际字节数；与 [applyBudget] 共用同一编码。 */
     fun timelinePayloadBytes(entries: List<TimelineEntry>): Int =
-        encodeTimelineArray(FileChangesBudget().applyToTimeline(entries.map { it.toDto() }))
+        encodeTimelineArray(AssistantBridgeFileChangesBudget().applyToTimeline(entries.map { it.toDto() }))
             .toByteArray(Charsets.UTF_8).size
 
     /** 整帧共用一份文件正文预算；再次发送时可只保留文件元数据。 */
-    fun applyFileChangesBudget(state: AssistantStateDto, metadataOnly: Boolean = false): AssistantStateDto {
-        val budget = FileChangesBudget(metadataOnly)
-        val summaries = state.turnFileChangesByGeneration.mapValues { (_, summary) ->
-            summary.copy(files = budget.applyToFiles(summary.files))
-        }
-        return state.copy(
-            timeline = budget.applyToTimeline(state.timeline),
-            turnFileChangesByGeneration = summaries,
-        )
-    }
-
-    private class FileChangesBudget(private val metadataOnly: Boolean = false) {
-        private var remainingBytes = MAX_FRAME_FILE_CHANGES_BYTES
-
-        fun applyToTimeline(entries: List<AssistantTimelineEntryDto>): List<AssistantTimelineEntryDto> =
-            // 先给新条目分配预算，丢弃旧条目时已测量的新条目字节数不会变化。
-            entries.asReversed().map { entry ->
-                entry.copy(
-                    executionSteps = entry.executionSteps.map(::applyToStep),
-                    timelineSteps = entry.timelineSteps.map { step ->
-                        step.tool?.let { step.copy(tool = applyToStep(it)) } ?: step
-                    },
-                )
-            }.asReversed()
-
-        private fun applyToStep(step: AssistantExecutionStepDto): AssistantExecutionStepDto =
-            if (step.fileChanges.isEmpty()) step else step.copy(fileChanges = applyToFiles(step.fileChanges))
-
-        fun applyToFiles(files: List<AssistantFileChangeDto>): List<AssistantFileChangeDto> = files.map { file ->
-            val counted = file.withLineCounts()
-            val limit = minOf(remainingBytes, MAX_FILE_CHANGE_DIFF_BYTES)
-            when {
-                metadataOnly -> counted.copy(unifiedDiff = null, oldText = null, newText = null)
-                !file.unifiedDiff.isNullOrBlank() -> {
-                    val diff = file.unifiedDiff.fitDiffWithin(limit)
-                    remainingBytes -= diff.utf8SizeWithin(limit)
-                    counted.copy(unifiedDiff = diff, oldText = null, newText = null)
-                }
-                else -> {
-                    val bytes = file.oldText.utf8SizeWithin(limit) + file.newText.utf8SizeWithin(limit)
-                    if (bytes > limit) {
-                        counted.copy(unifiedDiff = null, oldText = null, newText = null)
-                    } else {
-                        remainingBytes -= bytes
-                        counted.copy(unifiedDiff = null)
-                    }
-                }
-            }
-        }
-    }
-
-    private fun AssistantFileChangeDto.withLineCounts(): AssistantFileChangeDto {
-        if (addedLines != null || removedLines != null) return this
-        if (!unifiedDiff.isNullOrBlank()) {
-            // 有些工具只返回补丁区块，补齐解析器需要的文件头。
-            val patch = if (unifiedDiff.startsWith("@@ ")) "--- a/file\n+++ b/file\n$unifiedDiff" else unifiedDiff
-            val entries = TurnFileChangeAggregator.parseUnifiedDiff(patch)
-            val normalizedPath = TurnFileChangeAggregator.normalizePath(path)
-            val parsed = entries.firstOrNull { it.path == normalizedPath } ?: entries.singleOrNull()
-            if (parsed != null && (parsed.addedLines != null || parsed.removedLines != null)) {
-                return copy(addedLines = parsed.addedLines, removedLines = parsed.removedLines)
-            }
-        }
-        if (oldText == null && newText == null) return this
-        val stats = TurnFileChangeAggregator.computeLineDiffStats(oldText, newText, kind.toFileChangeKind())
-        return copy(addedLines = stats.addedLines, removedLines = stats.removedLines)
-    }
-
-    private fun String?.utf8SizeWithin(limit: Int): Int = when {
-        this == null -> 0
-        length > limit -> limit + 1
-        else -> toByteArray(Charsets.UTF_8).size
-    }
-
-    private fun String.fitDiffWithin(limit: Int): String? {
-        if (utf8SizeWithin(limit) <= limit) return this
-        var remaining = limit
-        var end = 0
-        val isPatch = startsWith("diff --git ") || startsWith("--- ") || startsWith("@@ ")
-        var inHunk = false
-        var hasChange = false
-        while (end < length && remaining > 0) {
-            var next = indexOfAny(charArrayOf('\r', '\n'), startIndex = end).takeIf { it >= 0 } ?: length
-            if (getOrNull(next) == '\r') next++
-            if (getOrNull(next) == '\n') next++
-            if (next - end > remaining) break
-            val bytes = substring(end, next).utf8SizeWithin(remaining)
-            if (bytes > remaining) break
-            if (startsWith("@@ ", end)) inHunk = true
-            if (inHunk && (this[end] == '+' || this[end] == '-')) hasChange = true
-            end = next
-            remaining -= bytes
-        }
-        // 仅剩补丁头时没有可展示的变更，保留文件元数据即可。
-        return if (end == 0 || (isPatch && !hasChange)) null else substring(0, end)
-    }
+    fun applyFileChangesBudget(state: AssistantStateDto, metadataOnly: Boolean = false): AssistantStateDto =
+        AssistantBridgeFileChangesBudget(metadataOnly).applyToState(state)
 
     private data class TruncationCuts(val headEnd: Int, val tailStart: Int, val keep: Int)
 
@@ -992,6 +795,11 @@ private fun JSONObject.toHandoffDto(): AssistantHandoffDto {
     )
 }
 
+private fun AssistantSendReceiptDto.toJson(): JSONObject = JSONObject().apply {
+    put("requestId", requestId)
+    clientMessageId?.let { put("clientMessageId", it) }
+}
+
 private fun AssistantAppearanceDto.toJson(): JSONObject = JSONObject().apply {
     put("theme", theme)
     put("dynamicColor", dynamicColor)
@@ -1007,40 +815,6 @@ private fun AssistantAttachmentDto.toJson(): JSONObject = JSONObject().apply {
     put("isImage", isImage)
     put("localKey", localKey)
     put("localState", localState)
-}
-
-private fun AssistantFileChangeDto.toJson(): JSONObject = JSONObject().apply {
-    put("path", path)
-    oldPath?.let { put("oldPath", it) }
-    put("kind", kind)
-    addedLines?.let { put("addedLines", it) }
-    removedLines?.let { put("removedLines", it) }
-    unifiedDiff?.let { put("unifiedDiff", it) }
-    oldText?.let { put("oldText", it) }
-    newText?.let { put("newText", it) }
-    sourceStepId?.let { put("sourceStepId", it) }
-}
-
-private fun AssistantTurnFileChangeSummaryDto.toJson(): JSONObject = JSONObject().apply {
-    put("files", files.toJsonArray { it.toJson() })
-    totalAddedLines?.let { put("totalAddedLines", it) }
-    totalRemovedLines?.let { put("totalRemovedLines", it) }
-    put("authoritativeTurnDiff", authoritativeTurnDiff)
-}
-
-private fun AssistantExecutionStepDto.toJson(): JSONObject = JSONObject().apply {
-    put("stepId", stepId)
-    put("toolName", toolName)
-    put("status", status)
-    put("arguments", arguments)
-    output?.let { put("output", it) }
-    put("revision", revision)
-    sourceMessageId?.let { put("sourceMessageId", it) }
-    occurredAt?.let { put("occurredAt", it) }
-    orderSequence?.let { put("orderSequence", it) }
-    if (fileChanges.isNotEmpty()) {
-        put("fileChanges", fileChanges.toJsonArray { change -> change.toJson() })
-    }
 }
 
 private fun AssistantApprovalOptionDto.toJson(): JSONObject = JSONObject().apply {
@@ -1065,7 +839,7 @@ private fun AssistantTimelineEntryDto.toJson(): JSONObject = JSONObject().apply 
     put("streaming", streaming)
     put("textTruncated", textTruncated)
     put("attachments", attachments.toJsonArray { attachment -> attachment.toJson() })
-    put("executionSteps", executionSteps.toJsonArray { step -> step.toJson() })
+    put("executionSteps", executionSteps.toJsonArray { step -> step.toExecutionStepJson() })
     approval?.let { put("approval", it.toJson()) }
     messageStatus?.let { put("messageStatus", it) }
     submissionFailureCode?.let { put("submissionFailureCode", it) }
@@ -1090,7 +864,7 @@ private fun AssistantTimelineEntryDto.toJson(): JSONObject = JSONObject().apply 
                 put("text", step.text)
                 put("complete", step.complete)
             }
-            step.tool?.let { put("tool", it.toJson()) }
+            step.tool?.let { put("tool", it.toExecutionStepJson()) }
         } })
     }
     orderSequence?.let { put("orderSequence", it) }
@@ -1102,7 +876,7 @@ private fun encodeTimelineEntry(dto: AssistantTimelineEntryDto): String = dto.to
 private fun encodeTimelineArray(entries: List<AssistantTimelineEntryDto>): String =
     entries.toJsonArray { entry -> entry.toJson() }.toString()
 
-private fun <T> List<T>.toJsonArray(encode: (T) -> JSONObject): JSONArray = JSONArray().apply {
+internal fun <T> List<T>.toJsonArray(encode: (T) -> JSONObject): JSONArray = JSONArray().apply {
     forEach { put(encode(it)) }
 }
 
@@ -1133,46 +907,6 @@ private fun JSONObject.toAttachmentDto(): AssistantAttachmentDto = AssistantAtta
     localKey = stringOrEmpty("localKey"),
     localState = stringOrEmpty("localState").ifBlank { AttachmentLocalState.PENDING.name },
 )
-
-private fun JSONObject.toExecutionStepDto(): AssistantExecutionStepDto = AssistantExecutionStepDto(
-    stepId = stringOrEmpty("stepId"),
-    toolName = stringOrEmpty("toolName"),
-    status = stringOrEmpty("status").ifBlank { NativeExecutionStatus.UNKNOWN.name },
-    arguments = stringOrEmpty("arguments"),
-    output = stringOrNull("output"),
-    revision = optLong("revision", 0L),
-    sourceMessageId = stringOrNull("sourceMessageId"),
-    occurredAt = if (has("occurredAt") && !isNull("occurredAt")) optLong("occurredAt") else null,
-    orderSequence = if (has("orderSequence") && !isNull("orderSequence")) optLong("orderSequence") else null,
-    fileChanges = optJSONArray("fileChanges").objects().map { it.toFileChangeDto() },
-)
-
-private fun JSONObject.toFileChangeDto(): AssistantFileChangeDto = AssistantFileChangeDto(
-    path = (opt("path") as? String).orEmpty(),
-    oldPath = opt("oldPath") as? String,
-    kind = (opt("kind") as? String).orEmpty().ifBlank { FileChangeKind.UNKNOWN.name },
-    addedLines = intOrNull("addedLines"),
-    removedLines = intOrNull("removedLines"),
-    unifiedDiff = opt("unifiedDiff") as? String,
-    oldText = opt("oldText") as? String,
-    newText = opt("newText") as? String,
-    sourceStepId = opt("sourceStepId") as? String,
-)
-
-private fun JSONObject?.toTurnFileChangeSummaryDtos(): Map<String, AssistantTurnFileChangeSummaryDto> {
-    val summaries = this ?: return emptyMap()
-    return buildMap {
-        for (generationId in summaries.keys()) {
-            val summary = summaries.optJSONObject(generationId) ?: continue
-            put(generationId, AssistantTurnFileChangeSummaryDto(
-                files = summary.optJSONArray("files").objects().map { it.toFileChangeDto() },
-                totalAddedLines = summary.intOrNull("totalAddedLines"),
-                totalRemovedLines = summary.intOrNull("totalRemovedLines"),
-                authoritativeTurnDiff = summary.optBoolean("authoritativeTurnDiff", false),
-            ))
-        }
-    }
-}
 
 private fun JSONObject.toApprovalOptionDto(): AssistantApprovalOptionDto = AssistantApprovalOptionDto(
     choice = stringOrEmpty("choice").ifBlank { ApprovalChoice.UNKNOWN.wireValue },
@@ -1249,17 +983,14 @@ private fun JSONObject.toTimelineEntryDto(): AssistantTimelineEntryDto = Assista
  * `optString` 对 JSON `null` 返回字符串 "null"；这里统一折成空串，
  * 避免界面出现字面量 "null"。
  */
-private fun JSONObject.stringOrEmpty(key: String): String = stringOrNull(key).orEmpty()
+internal fun JSONObject.stringOrEmpty(key: String): String = stringOrNull(key).orEmpty()
 
-private fun JSONObject.stringOrNull(key: String): String? {
+internal fun JSONObject.stringOrNull(key: String): String? {
     if (!has(key) || isNull(key)) return null
     return optString(key).takeUnless { it == "null" }
 }
 
-private fun JSONObject.intOrNull(key: String): Int? =
-    if (!has(key) || isNull(key)) null else optInt(key)
-
-private fun JSONArray?.objects(): List<JSONObject> {
+internal fun JSONArray?.objects(): List<JSONObject> {
     val array = this ?: return emptyList()
     return (0 until array.length()).mapNotNull { index -> array.optJSONObject(index) }
 }

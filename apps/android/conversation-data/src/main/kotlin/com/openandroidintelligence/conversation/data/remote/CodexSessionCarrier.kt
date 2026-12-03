@@ -5,9 +5,12 @@ import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.JsonValue
+import java.util.logging.Level
+import java.util.logging.Logger
 import kotlinx.coroutines.flow.Flow
 
 private const val CODEX_THREAD_BUSY = "CODEX_THREAD_BUSY"
+private val codexCarrierLogger = Logger.getLogger("CodexSessionCarrier")
 
 /** Codex App Server 原生 Thread/Turn 通路，不向 Host 请求第二份 Harness。 */
 class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessionCarrier {
@@ -111,11 +114,8 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
         val result = try {
             call("thread/resume", obj("threadId" to sessionId, "permissionPreset" to preset))
         } catch (failure: RemoteRpcException) {
-            val diagnostic = failure.diagnostic
-            if (failure.code != CODEX_THREAD_BUSY && diagnostic?.wireCode != CODEX_THREAD_BUSY) throw failure
-            val detail = diagnostic?.let { remoteConversationFailure(it.fields, it.wireCode) }
-                ?: failure.conversationFailure()
-            throw RemoteSessionException(CODEX_THREAD_BUSY, detail, failure.deliveryOutcome)
+            if (failure.code != CODEX_THREAD_BUSY && failure.diagnostic?.wireCode != CODEX_THREAD_BUSY) throw failure
+            throw codexThreadBusyFailure(failure)
         } catch (failure: RemoteSessionException) {
             if (failure.code == CODEX_THREAD_BUSY || failure.failure?.code != CODEX_THREAD_BUSY) throw failure
             throw RemoteSessionException(CODEX_THREAD_BUSY, failure.failure, failure.deliveryOutcome)
@@ -161,6 +161,13 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
     override suspend fun archive(sessionId: String, archived: Boolean) {
         call(if (archived) "thread/archive" else "thread/unarchive", obj("threadId" to sessionId))
     }
+}
+
+private fun codexThreadBusyFailure(failure: RemoteRpcException): RemoteSessionException {
+    codexCarrierLogger.log(Level.FINE, CODEX_THREAD_BUSY, failure)
+    val detail = failure.diagnostic?.let { remoteConversationFailure(it.fields, it.wireCode) }
+        ?: failure.conversationFailure()
+    return RemoteSessionException(CODEX_THREAD_BUSY, detail, failure.deliveryOutcome).apply { initCause(failure) }
 }
 
 internal fun RemoteModelCatalog.availableCodexSelection(selection: RemoteModelSelection): RemoteModelSelection? {

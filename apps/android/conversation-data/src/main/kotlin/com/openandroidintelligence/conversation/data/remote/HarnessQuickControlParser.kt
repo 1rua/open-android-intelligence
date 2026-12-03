@@ -14,6 +14,9 @@ import com.openandroidintelligence.conversation.remote.SessionTaskItem
 import com.openandroidintelligence.conversation.remote.SessionTaskStatus
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.time.Instant
+import java.time.format.DateTimeParseException
+import java.util.logging.Level
+import java.util.logging.Logger
 
 /** 解析宿主投影和工具入参共用的待办数组。 */
 internal fun parseHarnessTaskItems(value: JsonValue?): List<SessionTaskItem> =
@@ -48,30 +51,40 @@ internal fun parseHarnessAgentTeam(value: JsonValue?): AgentTeamSnapshot? {
         enabled = row.flag("enabled"),
         canToggle = true,
         failure = row.text("failure"),
-        members = row.array("members").orEmpty().mapNotNull { member ->
-            val id = member.nonBlankText("id") ?: return@mapNotNull null
-            AgentTeamMember(
-                id = id,
-                name = member.nonBlankText("name") ?: id,
-                description = member.text("description"),
-                provider = member.text("provider"),
-                phase = when (member.text("phase")) {
-                    "provisioning" -> AgentTeamMemberPhase.PROVISIONING
-                    "active" -> AgentTeamMemberPhase.ACTIVE
-                    "failed" -> AgentTeamMemberPhase.FAILED
-                    else -> AgentTeamMemberPhase.UNKNOWN
-                },
-                error = member.text("error"),
-            )
-        },
-        tasks = row.array("tasks").orEmpty().mapNotNull { task ->
-            val id = task.nonBlankText("id") ?: return@mapNotNull null
-            val subject = task.text("subject") ?: return@mapNotNull null
-            val status = harnessTaskStatus(task.text("status")) ?: return@mapNotNull null
-            AgentTeamTask(id, subject, task.text("description"), status, task.text("ownerId"),
-                task.array("blockedBy").orEmpty().mapNotNull { it.stringValue() })
-        },
+        members = row.array("members").orEmpty().mapNotNull(::parseHarnessTeamMember),
+        tasks = row.array("tasks").orEmpty().mapNotNull(::parseHarnessTeamTask),
         readOnlyOnly = false,
+    )
+}
+
+private fun parseHarnessTeamMember(member: JsonValue): AgentTeamMember? {
+    val id = member.nonBlankText("id") ?: return null
+    return AgentTeamMember(
+        id = id,
+        name = member.nonBlankText("name") ?: id,
+        description = member.text("description"),
+        provider = member.text("provider"),
+        phase = when (member.text("phase")) {
+            "provisioning" -> AgentTeamMemberPhase.PROVISIONING
+            "active" -> AgentTeamMemberPhase.ACTIVE
+            "failed" -> AgentTeamMemberPhase.FAILED
+            else -> AgentTeamMemberPhase.UNKNOWN
+        },
+        error = member.text("error"),
+    )
+}
+
+private fun parseHarnessTeamTask(task: JsonValue): AgentTeamTask? {
+    val id = task.nonBlankText("id") ?: return null
+    val subject = task.text("subject") ?: return null
+    val status = harnessTaskStatus(task.text("status")) ?: return null
+    return AgentTeamTask(
+        id = id,
+        subject = subject,
+        description = task.text("description"),
+        status = status,
+        ownerId = task.text("ownerId"),
+        blockedBy = task.array("blockedBy").orEmpty().mapNotNull(JsonValue::stringValue),
     )
 }
 
@@ -87,23 +100,10 @@ internal fun parseHarnessBackgroundJob(row: JsonValue, sessionId: String): Backg
     if (owner != null && owner != JsonValue.JNull && owner.stringValue() != sessionId) return null
     val id = row.nonBlankText("id") ?: return null
     val label = row.text("label") ?: return null
-    val status = when (row.text("status")) {
-        "running" -> BackgroundJobStatus.RUNNING
-        "stopping" -> BackgroundJobStatus.STOPPING
-        "completed" -> BackgroundJobStatus.COMPLETED
-        "killed" -> BackgroundJobStatus.KILLED
-        "failed" -> BackgroundJobStatus.FAILED
-        else -> return null
-    }
+    val status = harnessJobStatus(row.text("status")) ?: return null
     val rawProgress = row.at("progress")
     val progressText = rawProgress?.stringValue()
-    // 上游进度也可能是带百分比的展示文案，纯文本保留在可用的详情字段中。
-    val progress = when (rawProgress) {
-        is JsonValue.JNumber -> rawProgress.raw.toFloatOrNull()
-        is JsonValue.JString -> rawProgress.value.toFloatOrNull()
-            ?: harnessJobPercentage.find(rawProgress.value)?.groupValues?.get(1)?.toFloatOrNull()?.div(100f)
-        else -> null
-    }?.takeIf(Float::isFinite)
+    val progress = harnessJobProgress(rawProgress)
     return BackgroundJobItem(
         id = id,
         label = label,
@@ -113,11 +113,31 @@ internal fun parseHarnessBackgroundJob(row: JsonValue, sessionId: String): Backg
         startedAtMillis = row.harnessTimestamp("startedAt"),
         finishedAtMillis = row.harnessTimestamp("finishedAt"),
         progress = progress,
+        // 无法解析为进度的文本仍可作为详情展示。
         detail = row.text("detail") ?: progressText?.takeIf { progress == null },
-        outputMeta = (row.at("output") as? JsonValue.JObject)?.let {
-            BackgroundJobOutputMeta(it.harnessOffset("total"), it.harnessOffset("earliest"))
-        },
+        outputMeta = row.harnessJobOutputMeta(),
     )
+}
+
+private fun harnessJobStatus(status: String?): BackgroundJobStatus? = when (status) {
+    "running" -> BackgroundJobStatus.RUNNING
+    "stopping" -> BackgroundJobStatus.STOPPING
+    "completed" -> BackgroundJobStatus.COMPLETED
+    "killed" -> BackgroundJobStatus.KILLED
+    "failed" -> BackgroundJobStatus.FAILED
+    else -> null
+}
+
+private fun harnessJobProgress(value: JsonValue?): Float? = when (value) {
+    is JsonValue.JNumber -> value.raw.toFloatOrNull()
+    is JsonValue.JString -> value.value.toFloatOrNull()
+        ?: harnessJobPercentage.find(value.value)?.groupValues?.get(1)?.toFloatOrNull()?.div(100f)
+    else -> null
+}?.takeIf(Float::isFinite)
+
+private fun JsonValue.harnessJobOutputMeta(): BackgroundJobOutputMeta? {
+    val output = at("output") as? JsonValue.JObject ?: return null
+    return BackgroundJobOutputMeta(output.harnessOffset("total"), output.harnessOffset("earliest"))
 }
 
 internal fun parseHarnessJobLog(frame: JsonValue): RemoteBackgroundJobLogEvent? = when (frame.text("type")) {
@@ -136,14 +156,27 @@ internal fun parseHarnessJobLog(frame: JsonValue): RemoteBackgroundJobLogEvent? 
 }
 
 internal fun JsonValue.harnessTimestamp(key: String): Long? = harnessInteger(key)
-    ?: text(key)?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() }
+    ?: text(key)?.let(::parseHarnessTimestampText)
+
+private fun parseHarnessTimestampText(value: String): Long? = try {
+    Instant.parse(value).toEpochMilli()
+} catch (failure: DateTimeParseException) {
+    // 异常消息包含宿主原始文本，日志只记录解析失败的位置。
+    harnessQuickControlLogger.log(Level.FINE, "HARNESS_TIMESTAMP_INVALID_AT: {0}", failure.errorIndex)
+    null
+} catch (failure: ArithmeticException) {
+    harnessQuickControlLogger.log(Level.FINE, "HARNESS_TIMESTAMP_OVERFLOW", failure)
+    null
+}
 
 private fun JsonValue.harnessOffset(key: String): Long? = harnessInteger(key)?.takeIf { it >= 0 }
 
 private fun JsonValue.harnessInteger(key: String): Long? = try {
     number(key)
-} catch (_: ArithmeticException) {
+} catch (failure: ArithmeticException) {
+    harnessQuickControlLogger.log(Level.FINE, "HARNESS_INTEGER_INVALID", failure)
     null
 }
 
 private val harnessJobPercentage = Regex("""^\s*(\d+(?:\.\d+)?)\s*%""")
+private val harnessQuickControlLogger = Logger.getLogger("HarnessQuickControlParser")

@@ -2,24 +2,17 @@ package com.openandroidintelligence.mobile
 
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
-import com.openandroidintelligence.conversation.assistant.AssistantFileChangeDto
-import com.openandroidintelligence.conversation.assistant.AssistantStateDto
-import com.openandroidintelligence.conversation.assistant.decodeState
-import com.openandroidintelligence.conversation.assistant.decodeTimeline
-import com.openandroidintelligence.conversation.assistant.encodeState
-import com.openandroidintelligence.conversation.assistant.toDto
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.ExecutionTimelineStep
 import com.openandroidintelligence.conversation.model.FileChangeEntry
 import com.openandroidintelligence.conversation.model.FileChangeKind
+import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
-import com.openandroidintelligence.conversation.model.TurnFileChangeAggregator
+import com.openandroidintelligence.conversation.model.StreamHealth
+import com.openandroidintelligence.conversation.model.StreamHealthSource
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
-import com.openandroidintelligence.conversation.model.CatalogVersion
-import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
-import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
 import com.openandroidintelligence.conversation.ports.BatchAcceptance
 import com.openandroidintelligence.conversation.ports.CancelGenerationOutcome
 import com.openandroidintelligence.conversation.ports.CancelGenerationResult
@@ -39,26 +32,27 @@ import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
-import com.openandroidintelligence.conversation.model.GenerationState
-import com.openandroidintelligence.conversation.model.StreamHealth
-import com.openandroidintelligence.conversation.model.StreamHealthSource
 import com.openandroidintelligence.conversation.state.SavedComposerDraft
-import com.openandroidintelligence.conversation.state.TimelineEntry
 import com.openandroidintelligence.conversation.state.WorkbenchCheckpoint
-import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
 import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.mobile.TurnFileChangesMirrorFixture.conversationId
+import com.openandroidintelligence.mobile.TurnFileChangesMirrorFixture.files
+import com.openandroidintelligence.mobile.TurnFileChangesMirrorFixture.generationId
+import com.openandroidintelligence.mobile.TurnFileChangesMirrorFixture.historyPage
+import com.openandroidintelligence.mobile.TurnFileChangesMirrorFixture.legacyDocuments
+import com.openandroidintelligence.mobile.TurnFileChangesMirrorFixture.scope
+import com.openandroidintelligence.mobile.TurnFileChangesMirrorFixture.step
+import com.openandroidintelligence.mobile.TurnFileChangesMirrorFixture.timelineRepository
+import com.openandroidintelligence.mobile.TurnFileChangesMirrorFixture.toolStep
+import com.openandroidintelligence.mobile.TurnFileChangesMirrorFixture.withMirror
 import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
 import com.openandroidintelligence.mobile.conversations.MirroredConversationRepository
 import com.openandroidintelligence.mobile.conversations.OfflineMirrorRepository
 import com.openandroidintelligence.mobile.plugins.EncryptedDocuments
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
@@ -66,7 +60,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -78,38 +71,6 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class TurnFileChangesMirrorTest {
-    private val context get() = ApplicationProvider.getApplicationContext<Application>()
-    private val scope = ConversationScope("file_changes", "https://mirror.example", "account_a", "install_a")
-    private val key = object : AesGcmKeyProvider {
-        override fun getOrCreate() = SecretKeySpec(ByteArray(32) { 19 }, "AES")
-        override fun delete() = Unit
-    }
-    private val conversationId = ConversationId("conv_a")
-    private val generationId = "turn:1"
-    private val files = listOf(
-        FileChangeEntry(
-            path = "src/new.json",
-            oldPath = "src/old.json",
-            kind = FileChangeKind.RENAME,
-            addedLines = 2,
-            removedLines = 1,
-            unifiedDiff = "@@ -1 +1,2 @@\n-null\n+{\n+}\n",
-            oldText = "null",
-            newText = "{\n}\n",
-            sourceStepId = "patch_1",
-        ),
-        FileChangeEntry(path = "README.md", kind = FileChangeKind.MODIFY, addedLines = 0, newText = ""),
-    )
-    private val step = NativeExecutionStep(
-        stepId = "patch_1",
-        eventId = "evt_patch_1",
-        toolName = "apply_patch",
-        arguments = "{}",
-        status = NativeExecutionStatus.COMPLETED,
-        fileChanges = files,
-    )
-    private val toolStep = ExecutionTimelineStep.ToolCallStep(step = step, bodyOffset = 0, orderIndex = 0)
-
     @Test fun executionStepDiffsRoundTripAfterReopeningEncryptedMirror() = runBlocking {
         withMirror { mirror ->
             val row = TimelineMessage(
@@ -407,150 +368,6 @@ class TurnFileChangesMirrorTest {
         }
     }
 
-    @Test fun assistantStateRoundTripsFileChangesInBothStepRepresentations() {
-        val dto = TimelineEntry(
-            key = "assistant_reply",
-            sender = "assistant",
-            text = "Changes applied",
-            isUser = false,
-            timestamp = 1,
-            pendingAcceptance = false,
-            batchGroupId = null,
-            executionSteps = listOf(step),
-            timelineSteps = listOf(toolStep),
-        ).toDto()
-        val expected = listOf(
-            AssistantFileChangeDto(
-                path = "src/new.json",
-                oldPath = "src/old.json",
-                kind = "RENAME",
-                addedLines = 2,
-                removedLines = 1,
-                unifiedDiff = "@@ -1 +1,2 @@\n-null\n+{\n+}\n",
-                sourceStepId = "patch_1",
-            ),
-            AssistantFileChangeDto(path = "README.md", kind = "MODIFY", addedLines = 0, newText = ""),
-        )
-        val encoded = encodeState(AssistantStateDto(timeline = listOf(dto)))
-        val wireEntry = JSONObject(encoded).getJSONArray("timeline").getJSONObject(0)
-        val wireExecution = wireEntry.getJSONArray("executionSteps").getJSONObject(0)
-        val wireTool = wireEntry.getJSONArray("timelineSteps").getJSONObject(0).getJSONObject("tool")
-        listOf(wireExecution, wireTool).forEach { wireStep ->
-            val patch = wireStep.getJSONArray("fileChanges").getJSONObject(0)
-            assertEquals(expected.first().unifiedDiff, patch.getString("unifiedDiff"))
-            assertTrue(patch.isNull("oldText"))
-            assertTrue(patch.isNull("newText"))
-        }
-        val decoded = requireNotNull(decodeState(encoded))
-        val timelineStep = dto.timelineSteps.single()
-        val expectedDto = dto.copy(
-            executionSteps = listOf(dto.executionSteps.single().copy(fileChanges = expected)),
-            timelineSteps = listOf(timelineStep.copy(tool = requireNotNull(timelineStep.tool).copy(fileChanges = expected))),
-        )
-        assertEquals(listOf(expectedDto), decoded.timeline)
-        val expectedFiles = listOf(files.first().copy(oldText = null, newText = null), files.last())
-        val row = decodeTimeline(decoded).single()
-        assertEquals(expectedFiles, row.executionSteps.single().fileChanges)
-        assertEquals(expectedFiles, (row.timelineSteps.single() as ExecutionTimelineStep.ToolCallStep).step.fileChanges)
-    }
-
-    @Test fun oldAssistantJsonWithoutFileChangesStillDecodes() {
-        val decoded = requireNotNull(decodeState("""
-            {
-              "version": 2,
-              "timeline": [{
-                "id": "old_reply", "sender": "assistant", "text": "Legacy reply",
-                "executionSteps": [{"stepId": "old_step", "toolName": "edit", "status": "COMPLETED"}],
-                "timelineSteps": [{
-                  "kind": "tool_call", "stepId": "old_step", "bodyOffset": 0,
-                  "tool": {"stepId": "old_step", "toolName": "edit", "status": "COMPLETED"}
-                }]
-              }]
-            }
-        """.trimIndent()))
-        val row = decodeTimeline(decoded).single()
-        assertEquals("Legacy reply", row.text)
-        assertEquals("old_step", row.executionSteps.single().stepId)
-        assertTrue(row.executionSteps.single().fileChanges.isEmpty())
-        assertTrue((row.timelineSteps.single() as ExecutionTimelineStep.ToolCallStep).step.fileChanges.isEmpty())
-    }
-
-    @Test fun offlineColdStartAndRemoteHistoryHydrateWorkbenchTurnFileChanges() = runBlocking {
-        val summary = TurnFileChangeSummary(files, totalAddedLines = 2, totalRemovedLines = 1, authoritativeTurnDiff = true)
-        val expectedProjected = requireNotNull(
-            TurnFileChangeAggregator.aggregateEntries(files, authoritativeTurnDiff = true),
-        )
-        val reply = TimelineMessage(
-            id = "reply_turn_1",
-            sender = "assistant",
-            parts = listOf(MessagePart.Text("Applied diff")),
-            timestamp = 10,
-            conversationId = conversationId,
-            generationId = "turn:1",
-            bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE,
-        )
-        // 1) 在线拉历史时，远端 TimelinePage.turnFileChanges 经由 MirroredConversationRepository 落盘并投影到 WorkbenchController。
-        withMirror { mirror ->
-            val remoteDelegate = timelineRepository { _, _ ->
-                historyPage(summary).copy(messages = listOf(reply))
-            }
-            val mirroredRepo = MirroredConversationRepository(remoteDelegate, mirror)
-            val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-            val controller = WorkbenchController(
-                scope = controllerScope,
-                repository = mirroredRepo,
-                catalogRepository = object : AgentCommandCatalogRepository {
-                    override suspend fun get(gatewayId: String, languageCode: String) =
-                        AgentCommandCatalog(CatalogVersion("v1"), emptyList())
-                },
-                scopeFactory = { scope },
-                persistence = mirror,
-                persistenceDispatcher = Dispatchers.Unconfined,
-                mediaDispatcher = Dispatchers.Unconfined,
-                initialOnline = true,
-            )
-            try {
-                controller.openThread(conversationId.value)
-                val hydrated = withTimeout(5_000L) {
-                    controller.state.first { it.turnFileChangesByGeneration.containsKey("turn:1") }
-                }
-                assertEquals(expectedProjected, hydrated.turnFileChangesByGeneration["turn:1"])
-            } finally {
-                controller.close()
-                controllerScope.cancel()
-            }
-        }
-
-        // 2) 冷启动离线重开时，加密镜像的 readTurnFileChanges 自动回填至新 WorkbenchController.turnFileChangesByGeneration。
-        withMirror { reopened ->
-            assertEquals(mapOf("turn:1" to summary), reopened.readTurnFileChanges(conversationId.value))
-            val offlineControllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-            val offlineController = WorkbenchController(
-                scope = offlineControllerScope,
-                repository = OfflineMirrorRepository(reopened),
-                catalogRepository = object : AgentCommandCatalogRepository {
-                    override suspend fun get(gatewayId: String, languageCode: String) =
-                        AgentCommandCatalog(CatalogVersion("v1"), emptyList())
-                },
-                scopeFactory = { scope },
-                persistence = reopened,
-                persistenceDispatcher = Dispatchers.Unconfined,
-                mediaDispatcher = Dispatchers.Unconfined,
-                initialOnline = false,
-            )
-            try {
-                offlineController.openThread(conversationId.value)
-                val restored = withTimeout(5_000L) {
-                    offlineController.state.first { it.turnFileChangesByGeneration.containsKey("turn:1") }
-                }
-                assertEquals(expectedProjected, restored.turnFileChangesByGeneration["turn:1"])
-            } finally {
-                offlineController.close()
-                offlineControllerScope.cancel()
-            }
-        }
-    }
-
     private fun turnDiff(
         id: ConversationId,
         generationId: String,
@@ -564,11 +381,45 @@ class TurnFileChangesMirrorTest {
         totalRemovedLines = null,
         authoritativeTurnDiff = true,
     )
+}
 
-    private fun historyPage(summary: TurnFileChangeSummary, snapshotRevision: Long? = null, turnId: String = generationId) =
+internal object TurnFileChangesMirrorFixture {
+    private val context get() = ApplicationProvider.getApplicationContext<Application>()
+    val scope = ConversationScope("file_changes", "https://mirror.example", "account_a", "install_a")
+    private val key = object : AesGcmKeyProvider {
+        override fun getOrCreate() = SecretKeySpec(ByteArray(32) { 19 }, "AES")
+        override fun delete() = Unit
+    }
+    val conversationId = ConversationId("conv_a")
+    val generationId = "turn:1"
+    val files = listOf(
+        FileChangeEntry(
+            path = "src/new.json",
+            oldPath = "src/old.json",
+            kind = FileChangeKind.RENAME,
+            addedLines = 2,
+            removedLines = 1,
+            unifiedDiff = "@@ -1 +1,2 @@\n-null\n+{\n+}\n",
+            oldText = "null",
+            newText = "{\n}\n",
+            sourceStepId = "patch_1",
+        ),
+        FileChangeEntry(path = "README.md", kind = FileChangeKind.MODIFY, addedLines = 0, newText = ""),
+    )
+    val step = NativeExecutionStep(
+        stepId = "patch_1",
+        eventId = "evt_patch_1",
+        toolName = "apply_patch",
+        arguments = "{}",
+        status = NativeExecutionStatus.COMPLETED,
+        fileChanges = files,
+    )
+    val toolStep = ExecutionTimelineStep.ToolCallStep(step = step, bodyOffset = 0, orderIndex = 0)
+
+    fun historyPage(summary: TurnFileChangeSummary, snapshotRevision: Long? = null, turnId: String = generationId) =
         TimelinePage(emptyList(), null, snapshotRevision, turnFileChanges = mapOf(turnId to summary))
 
-    private fun timelineRepository(read: suspend (String, PageRequest) -> TimelinePage): ConversationRepository =
+    fun timelineRepository(read: suspend (String, PageRequest) -> TimelinePage): ConversationRepository =
         object : ConversationRepository, GenerationTracker, StreamHealthSource {
             override val generationId = MutableStateFlow<String?>(null)
             override val generationState = MutableStateFlow(GenerationState.IDLE)
@@ -585,14 +436,14 @@ class TurnFileChangesMirrorTest {
                 CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
         }
 
-    private fun legacyDocuments(): EncryptedDocuments {
+    fun legacyDocuments(): EncryptedDocuments {
         val documentScope = "conversation-mirror-v1:" + Json.canonical(Json.of(
             listOf(scope.profileId, scope.gatewayId, scope.accountId, scope.installId),
         ))
         return EncryptedDocuments(context, documentScope, key)
     }
 
-    private suspend fun <T> withMirror(block: suspend (EncryptedConversationMirror) -> T): T {
+    suspend fun <T> withMirror(block: suspend (EncryptedConversationMirror) -> T): T {
         val mirror = EncryptedConversationMirror(context, scope, key)
         return try {
             block(mirror)

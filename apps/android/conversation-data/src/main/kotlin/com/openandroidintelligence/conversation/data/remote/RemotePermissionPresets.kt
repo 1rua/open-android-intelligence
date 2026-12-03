@@ -30,14 +30,7 @@ internal fun codexPermissionPreset(value: JsonValue): String? {
 private fun inferCodexPermissionPreset(value: JsonValue, settings: JsonValue?): String? {
     val sandboxes = listOfNotNull(
         value.at("sandbox"), value.at("sandboxPolicy"), settings?.at("sandbox"), settings?.at("sandboxPolicy"),
-    ).filterNot(JsonValue::isAbsentPolicy).map { policy ->
-        when (policy.stringValue()?.trim() ?: policy.nonBlankText("type")) {
-            "readOnly", READ_ONLY_PRESET -> READ_ONLY_PRESET
-            "workspaceWrite", DEFAULT_REMOTE_PERMISSION_PRESET -> DEFAULT_REMOTE_PERMISSION_PRESET
-            "dangerFullAccess", FULL_ACCESS_PRESET -> FULL_ACCESS_PRESET
-            else -> null
-        }
-    }
+    ).filterNot(JsonValue::isAbsentPolicy).map(JsonValue::codexSandboxPreset)
     // 同时收到多个设置时，已知的、更严格的沙箱优先；有冲突时不能推断完全权限。
     if (READ_ONLY_PRESET in sandboxes) return READ_ONLY_PRESET
     if (DEFAULT_REMOTE_PERMISSION_PRESET in sandboxes) return DEFAULT_REMOTE_PERMISSION_PRESET
@@ -46,6 +39,13 @@ private fun inferCodexPermissionPreset(value: JsonValue, settings: JsonValue?): 
     val approvals = listOfNotNull(value.at("approvalPolicy"), settings?.at("approvalPolicy"))
         .filterNot(JsonValue::isAbsentPolicy)
     return FULL_ACCESS_PRESET.takeIf { approvals.isNotEmpty() && approvals.all { it.stringValue()?.trim() == "never" } }
+}
+
+private fun JsonValue.codexSandboxPreset(): String? = when (stringValue()?.trim() ?: nonBlankText("type")) {
+    "readOnly", READ_ONLY_PRESET -> READ_ONLY_PRESET
+    "workspaceWrite", DEFAULT_REMOTE_PERMISSION_PRESET -> DEFAULT_REMOTE_PERMISSION_PRESET
+    "dangerFullAccess", FULL_ACCESS_PRESET -> FULL_ACCESS_PRESET
+    else -> null
 }
 
 private fun JsonValue.isAbsentPolicy(): Boolean = this == JsonValue.JNull || stringValue()?.isBlank() == true

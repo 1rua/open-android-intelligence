@@ -685,55 +685,15 @@ suspend fun ConversationRepository.completeConversations(scope: ConversationScop
     error("CONVERSATIONS_RESYNC_FAILED")
 }
 
-/** Complete a snapshot before exposing it. A changing snapshot is restarted, never mixed. */
+/** 顺序读取完整时间轴，分页快照失效时从首页重读。 */
 suspend fun ConversationRepository.completeTimeline(conversationId: String): TimelinePage {
     repeat(3) { attempt ->
-        val messages = linkedMapOf<String, TimelineMessage>()
-        val deletedMessageIds = linkedSetOf<String>()
-        val projectionRetractions = linkedMapOf<String, Long>()
-        val turnFileChanges = linkedMapOf<String, TurnFileChangeSummary>()
-        val cursors = mutableSetOf<String>()
-        var cursor: String? = null
-        var revision: Long? = null
-        var idleGenerationRevision: Long? = null
-        var hasCompleteHistory = true
-        try {
-            do {
-                val page = timeline(conversationId, PageRequest(cursor, 100))
-                if (revision != null && page.snapshotRevision != revision) error("CURSOR_EXPIRED")
-                revision = page.snapshotRevision
-                idleGenerationRevision = page.idleGenerationRevision
-                hasCompleteHistory = hasCompleteHistory && page.hasCompleteHistory
-                page.messages.forEach { messages[it.id] = it }
-                deletedMessageIds.addAll(page.deletedMessageIds)
-                page.projectionRetractions.forEach { (id, hiddenRevision) ->
-                    projectionRetractions[id] = maxOf(projectionRetractions[id] ?: -1L, hiddenRevision)
-                }
-                page.turnFileChanges.forEach { (generationId, summary) ->
-                    if (summary.authoritativeTurnDiff || turnFileChanges[generationId]?.authoritativeTurnDiff != true) {
-                        turnFileChanges[generationId] = summary
-                    }
-                }
-                page.messages.filter { it.isDeleted }.forEach { deletedMessageIds.add(it.id) }
-                cursor = page.nextCursor
-                check(cursor == null || cursors.add(cursor)) { "TIMELINE_CURSOR_CYCLE" }
-            } while (cursor != null)
-            val idleReceiptIsCurrent = idleGenerationRevision?.let {
-                isIdleGenerationReceiptCurrent(conversationId, it)
-            } == true
-            val completeMessages = messages.values.map { message ->
-                if (idleReceiptIsCurrent && message.sender == "assistant" && message.state == "STREAMING")
-                    message.copy(state = "CONFIRMED") else message
-            }
-            return TimelinePage(completeMessages, null, revision, deletedMessageIds, idleGenerationRevision,
-                projectionRetractions.filter { (id, hiddenRevision) ->
-                    val row = messages[id]
-                    id !in deletedMessageIds && (row?.bodyVisibilityRevision ?: -1L) <= hiddenRevision
-                }, hasCompleteHistory = hasCompleteHistory, turnFileChanges = turnFileChanges)
-        } catch (cancelled: kotlinx.coroutines.CancellationException) {
-            throw cancelled
-        } catch (cause: Exception) {
-            if (attempt == 2 || !cause.message.orEmpty().contains("CURSOR_EXPIRED")) throw cause
+        val snapshot = runCatching { readTimelineSnapshot(conversationId) }
+        val cause = snapshot.exceptionOrNull() ?: return snapshot.getOrThrow()
+        if (cause is kotlinx.coroutines.CancellationException || cause !is Exception ||
+            attempt == 2 || !cause.message.orEmpty().contains("CURSOR_EXPIRED")
+        ) {
+            throw cause
         }
     }
     error("TIMELINE_RESYNC_FAILED")

@@ -230,19 +230,6 @@ class HarnessQuickControlTest {
     }
 
     @Test fun `主目录不混入子会话且团队快照使用完整目录对齐运行状态和归属`() = runTest {
-        val workspace = obj("workspaceId" to "work", "path" to "/work", "sessionIds" to listOf(
-            "parent", "child", "legacy", "fork", "orphan",
-        ))
-        val roster = sessionList(
-            obj("sessionId" to "parent", "title" to "Parent"),
-            obj("sessionId" to "child", "parentSessionId" to "parent", "origin" to "subagent", "title" to "Agent child",
-                "role" to "reviewer", "running" to true, "updatedAt" to 1234),
-            obj("sessionId" to "legacy", "parentSessionId" to "parent", "running" to false,
-                "projections" to obj("values" to obj("title" to "Legacy"))),
-            obj("sessionId" to "fork", "parentSessionId" to "parent", "origin" to "fork", "title" to "Fork"),
-            obj("sessionId" to "orphan", "origin" to "subagent", "title" to "Orphan"),
-            obj("sessionId" to "unrelated", "parentSessionId" to "somewhere", "origin" to "subagent"),
-        )
         val team = obj("id" to "team-1", "enabled" to true, "failure" to "Previous failure", "members" to listOf(
             obj("id" to "child", "name" to "Helper", "description" to "Review", "provider" to "local", "phase" to "active"),
             obj("id" to "setup", "phase" to "provisioning"),
@@ -253,28 +240,7 @@ class HarnessQuickControlTest {
             obj("id" to "t2", "subject" to "Removed", "status" to "deleted"),
         ))
         var parentTeam: JsonValue? = team
-        val channel = Channel(call = { endpoint, args -> when (endpoint) {
-            "session/list" -> {
-                assertEquals(obj("_request" to obj()), args)
-                roster
-            }
-            "session/projections" -> {
-                when (args) {
-                    routed("sessionId" to "parent") -> obj("values" to obj("agentTeam" to parentTeam))
-                    routed("sessionId" to "child") -> obj("values" to obj())
-                    else -> error("意外的会话投影 $args")
-                }
-            }
-            else -> error("意外的调用 $endpoint")
-        } }, stream = { endpoint, args ->
-            assertEquals(obj(), args)
-            when (endpoint) {
-                "workspace/follow" -> listOf(obj("type" to "baseline", "value" to obj("items" to listOf(workspace))))
-                "session/control" -> listOf(obj("type" to "projection", "sessionId" to "parent", "key" to "agentTeam", "value" to team))
-                else -> error("意外的订阅 $endpoint")
-            }
-        })
-        val carrier = HarnessSessionCarrier(channel)
+        val carrier = HarnessSessionCarrier(teamCatalogChannel(team) { parentTeam })
         assertEquals(listOf("parent"), carrier.sessions(carrier.workspaces().single(), PageRequest()).items.map { it.id })
         val children = listOf(
             SubagentSummary("child", "parent", "Agent child", "reviewer", running = true, updatedAtMillis = 1234, canFollow = true),
@@ -342,6 +308,41 @@ class HarnessQuickControlTest {
         }))
         val failure = assertFailsWith<RemoteRpcException> { carrier.setAgentTeamsEnabled("parent", true) }
         assertEquals("METHOD_NOT_ALLOWED", failure.code)
+    }
+
+    private fun teamCatalogChannel(team: JsonValue, readParentTeam: () -> JsonValue?): Channel {
+        val workspace = obj("workspaceId" to "work", "path" to "/work", "sessionIds" to listOf(
+            "parent", "child", "legacy", "fork", "orphan",
+        ))
+        val roster = sessionList(
+            obj("sessionId" to "parent", "title" to "Parent"),
+            obj("sessionId" to "child", "parentSessionId" to "parent", "origin" to "subagent", "title" to "Agent child",
+                "role" to "reviewer", "running" to true, "updatedAt" to 1234),
+            obj("sessionId" to "legacy", "parentSessionId" to "parent", "running" to false,
+                "projections" to obj("values" to obj("title" to "Legacy"))),
+            obj("sessionId" to "fork", "parentSessionId" to "parent", "origin" to "fork", "title" to "Fork"),
+            obj("sessionId" to "orphan", "origin" to "subagent", "title" to "Orphan"),
+            obj("sessionId" to "unrelated", "parentSessionId" to "somewhere", "origin" to "subagent"),
+        )
+        return Channel(call = { endpoint, args -> when (endpoint) {
+            "session/list" -> {
+                assertEquals(obj("_request" to obj()), args)
+                roster
+            }
+            "session/projections" -> when (args) {
+                routed("sessionId" to "parent") -> obj("values" to obj("agentTeam" to readParentTeam()))
+                routed("sessionId" to "child") -> obj("values" to obj())
+                else -> error("意外的会话投影 $args")
+            }
+            else -> error("意外的调用 $endpoint")
+        } }, stream = { endpoint, args ->
+            assertEquals(obj(), args)
+            when (endpoint) {
+                "workspace/follow" -> listOf(obj("type" to "baseline", "value" to obj("items" to listOf(workspace))))
+                "session/control" -> listOf(obj("type" to "projection", "sessionId" to "parent", "key" to "agentTeam", "value" to team))
+                else -> error("意外的订阅 $endpoint")
+            }
+        })
     }
 
     private fun routed(vararg args: Pair<String, Any?>) = obj("request" to obj(*args))

@@ -584,9 +584,7 @@ class RemoteAccountRuntime(
     }
 
     /** 带 ±20% 对称抖动的 1、2、4…30 秒退避；随机源可注入以保证测试确定性。 */
-    private fun nextClientRetryDelay(attempt: Int): Long {
-        return reconnectPolicy.delayMs(attempt, reconnectRandom)
-    }
+    private fun nextClientRetryDelay(attempt: Int): Long = reconnectPolicy.delayMs(attempt, reconnectRandom)
 
     private fun wakeClientReconnect(forceImmediate: Boolean) {
         if (forceImmediate || mutableState.value != RemoteAccountConnectionState.CONNECTED) {

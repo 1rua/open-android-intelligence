@@ -5,7 +5,10 @@ import com.openandroidintelligence.conversation.model.FileChangeKind
 import com.openandroidintelligence.conversation.model.LineDiffStats
 import com.openandroidintelligence.conversation.model.TurnFileChangeAggregator
 import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.gateway.schema.JsonError
 import com.openandroidintelligence.gateway.schema.JsonValue
+import java.util.logging.Level
+import java.util.logging.Logger
 
 /**
  * 将 ACP、DSH 与 Codex 的文件修改证据收敛为统一条目。
@@ -15,6 +18,7 @@ import com.openandroidintelligence.gateway.schema.JsonValue
  */
 internal object RemoteFileChangeExtractor {
     private const val CODEX_FILE_CHANGE_TOOL = "codex.filechange"
+    private val logger = Logger.getLogger("RemoteFileChangeExtractor")
 
     /** 任务书明确列出的文件修改工具名；比较前统一转为小写。 */
     private val fileToolNames = setOf(
@@ -51,17 +55,10 @@ internal object RemoteFileChangeExtractor {
     private val customToolNames = setOf("customtoolcall", "custom_tool_call")
 
     private val pathKeys = arrayOf("path", "file_path")
-    private val oldPathKeys = arrayOf("old_path")
-    private val newPathKeys = arrayOf("new_path")
     private const val MOVE_PATH_KEY = "move_path"
     private val oldTextKeys = arrayOf("oldText", "old_string", "old_str")
     private val newTextKeys = arrayOf("newText", "new_string", "new_str", "content")
     private val patchKeys = arrayOf("patch", "diff")
-
-    private val codexSectionHeader = Regex(
-        """^\*\*\* (Add File|Update File|Delete File):[ \t]*(.+?)[ \t]*$""",
-    )
-    private val codexMoveHeader = Regex("""^\*\*\* Move to:[ \t]*(.+?)[ \t]*$""")
 
     /** 解析 Codex `fileChange` 与历史 `codex.fileChange` 中的 `changes` 数组。 */
     fun codexChanges(changes: List<JsonValue>, stepId: String): List<FileChangeEntry> {
@@ -81,68 +78,75 @@ internal object RemoteFileChangeExtractor {
         rawInput: JsonValue?,
         stepId: String,
     ): List<FileChangeEntry> {
-        val normalizedTool = normalizeToolName(toolName)
-        val blockKind = fileChangeKind(stringField(block, "kind"))
+        val normalizedTool = toolName.trim().lowercase()
         if (normalizedTool in readToolNames) return emptyList()
 
         val inputValue = rawInput ?: inputField(block)
         val decodedInput = decodeJsonString(inputValue)
-
         if (normalizedTool == CODEX_FILE_CHANGE_TOOL) {
-            val changes = arrayField(decodedInput, "changes")
-                ?: arrayField(block, "changes")
-                ?: return emptyList()
+            val changes = decodedInput?.array("changes") ?: block.array("changes").orEmpty()
             return codexChanges(changes, stepId)
         }
 
-        val operationKind = blockKind ?: toolKind(normalizedTool)
-        val contentEntries = contentDiffEntries(block, stepId)
-        val patchEntries = patchText(inputValue, decodedInput, block, normalizedTool)
-            ?.let { parsePatchText(it, stepId) }
-            .orEmpty()
+        val blockKind = fileChangeKind(block.text("kind"))
+        val acceptsStructuredFields = normalizedTool in fileToolNames || blockKind != null
+        val diffEntries = toolDiffEntries(block, inputValue, decodedInput, normalizedTool, stepId)
+        if (!acceptsStructuredFields && diffEntries.isEmpty()) return emptyList()
+        if (acceptsBarePatch(normalizedTool)) return complete(diffEntries)
 
-        if (normalizedTool !in fileToolNames && blockKind == null &&
-            contentEntries.isEmpty() && patchEntries.isEmpty()
-        ) {
-            return emptyList()
-        }
-
-        val diffCoveredPaths = (contentEntries + patchEntries)
-            .filter(::hasLineEvidence)
-            .mapNotNull { TurnFileChangeAggregator.normalizePath(it.path) }
-            .toSet()
-        val structuredEntries = when {
-            normalizedTool in patchToolNames || normalizedTool in customToolNames -> emptyList()
-            normalizedTool in fileToolNames || blockKind != null -> structuredToolEntries(
+        return complete(
+            withToolFallbacks(
+                diffEntries = diffEntries,
                 block = block,
                 decodedInput = decodedInput,
-                kindHint = operationKind,
+                kindHint = blockKind ?: toolKind(normalizedTool),
+                acceptsStructuredFields = acceptsStructuredFields,
                 stepId = stepId,
-            ).filterNot { TurnFileChangeAggregator.normalizePath(it.path) in diffCoveredPaths }
-            else -> emptyList()
-        }
+            ),
+        )
+    }
 
-        val coveredPaths = (contentEntries + patchEntries + structuredEntries)
-            .mapNotNull { TurnFileChangeAggregator.normalizePath(it.path) }
-            .toSet()
-        val locationEntries = if (normalizedTool in patchToolNames || normalizedTool in customToolNames) {
-            emptyList()
+    private fun toolDiffEntries(
+        block: JsonValue,
+        input: JsonValue?,
+        decodedInput: JsonValue?,
+        normalizedTool: String,
+        stepId: String,
+    ): List<FileChangeEntry> {
+        val contentEntries = contentDiffEntries(block, stepId)
+        val patch = patchText(input, decodedInput, block, normalizedTool) ?: return contentEntries
+        return contentEntries + parsePatchText(patch, stepId)
+    }
+
+    private fun withToolFallbacks(
+        diffEntries: List<FileChangeEntry>,
+        block: JsonValue,
+        decodedInput: JsonValue?,
+        kindHint: FileChangeKind?,
+        acceptsStructuredFields: Boolean,
+        stepId: String,
+    ): List<FileChangeEntry> {
+        // 同路径出现行级证据时省略结构化条目，位置只补齐尚未覆盖的路径。
+        val entries = if (acceptsStructuredFields) {
+            val pathsWithDiff = normalizedPaths(diffEntries.filter(::hasLineEvidence))
+            diffEntries + structuredToolEntries(block, decodedInput, kindHint, stepId)
+                .filterNot { normalizePath(it.path) in pathsWithDiff }
         } else {
-            locationPaths(block, decodedInput)
-                .filterNot { it in coveredPaths }
-                .mapNotNull { path -> buildEntry(path, kindHint = operationKind, stepId = stepId) }
+            diffEntries
         }
-
-        return complete(contentEntries + patchEntries + structuredEntries + locationEntries)
+        val coveredPaths = normalizedPaths(entries)
+        val locations = locationPaths(block, decodedInput)
+            .filterNot { it in coveredPaths }
+            .mapNotNull { path -> buildEntry(path, kindHint = kindHint, stepId = stepId) }
+        return entries + locations
     }
 
     private fun codexChangeEntries(change: JsonValue, stepId: String): List<FileChangeEntry> {
         val path = nonBlankStringField(change, *pathKeys)
         val kindValue = change.at("kind")
         val kind = fileChangeKind((kindValue as? JsonValue.JString)?.value)
-            ?: fileChangeKind(stringField(kindValue, "type"))
-        val movePath = nonBlankStringField(kindValue, MOVE_PATH_KEY)
-            ?: nonBlankStringField(change, MOVE_PATH_KEY)
+            ?: fileChangeKind(kindValue?.text("type"))
+        val movePath = kindValue?.nonBlankText(MOVE_PATH_KEY) ?: change.nonBlankText(MOVE_PATH_KEY)
         val diff = nonBlankStringField(change, *patchKeys)
         val renamed = movePath != null
         val targetPath = movePath ?: path
@@ -150,7 +154,7 @@ internal object RemoteFileChangeExtractor {
         return listOfNotNull(
             buildEntry(
                 path = targetPath,
-                oldPath = if (renamed) path else nonBlankStringField(change, *oldPathKeys),
+                oldPath = if (renamed) path else change.nonBlankText("old_path"),
                 kindHint = if (renamed) FileChangeKind.RENAME else kind,
                 unifiedDiff = diff,
                 stepId = stepId,
@@ -160,7 +164,7 @@ internal object RemoteFileChangeExtractor {
 
     private fun contentDiffEntries(block: JsonValue, stepId: String): List<FileChangeEntry> {
         val contentArrays = listOfNotNull(
-            arrayField(block, "content"),
+            block.array("content"),
             block.at("toolCall")?.takeUnless { RemoteBodyVisibility.isHidden(it) }?.array("content"),
             block.at("tool_call")?.takeUnless { RemoteBodyVisibility.isHidden(it) }?.array("content"),
         )
@@ -176,12 +180,7 @@ internal object RemoteFileChangeExtractor {
         val oldText = stringField(node, *oldTextKeys)
         val newText = stringField(node, *newTextKeys)
         val diff = nonBlankStringField(node, *patchKeys)
-        val kind = when {
-            oldText == null && newText != null -> FileChangeKind.CREATE
-            oldText != null && newText == null -> FileChangeKind.DELETE
-            oldText != null && newText != null -> FileChangeKind.MODIFY
-            else -> fileChangeKind(stringField(node, "kind"))
-        }
+        val kind = textKind(oldText, newText) ?: fileChangeKind(node.text("kind"))
         if (path == null && diff != null) return parsePatchText(diff, stepId).firstOrNull()
         return buildEntry(
             path = path,
@@ -199,89 +198,70 @@ internal object RemoteFileChangeExtractor {
         kindHint: FileChangeKind?,
         stepId: String,
     ): List<FileChangeEntry> {
-        val inputObject = decodedInput as? JsonValue.JObject
-        val blockObject = block as? JsonValue.JObject
-        val parentPath = nonBlankStringField(inputObject, *pathKeys)
-            ?: nonBlankStringField(blockObject, *pathKeys)
-            ?: locationPaths(block, decodedInput).firstOrNull()
-        val parentOldPath = nonBlankStringField(inputObject, *oldPathKeys)
-            ?: nonBlankStringField(blockObject, *oldPathKeys)
-        val parentNewPath = nonBlankStringField(inputObject, *newPathKeys)
-            ?: nonBlankStringField(blockObject, *newPathKeys)
-            ?: nonBlankStringField(inputObject, MOVE_PATH_KEY)
-            ?: nonBlankStringField(blockObject, MOVE_PATH_KEY)
-        val edits = arrayField(inputObject, "edits")
-            ?: arrayField(blockObject, "edits")
+        val fallback = parentOperationPaths(block, decodedInput)
+        val edits = decodedInput?.array("edits")
+            ?: block.array("edits")
             ?: (decodedInput as? JsonValue.JArray)?.items
-
         if (!edits.isNullOrEmpty()) {
-            return edits.flatMap { edit ->
-                operationEntries(
-                    value = edit,
-                    fallbackPath = parentPath,
-                    fallbackOldPath = parentOldPath,
-                    fallbackNewPath = parentNewPath,
-                    kindHint = kindHint,
-                    stepId = stepId,
-                )
-            }
+            return edits.flatMap { operationEntries(it, fallback, kindHint, stepId) }
         }
-        return operationEntries(
-            value = inputObject ?: blockObject,
-            fallbackPath = parentPath,
-            fallbackOldPath = parentOldPath,
-            fallbackNewPath = parentNewPath,
-            kindHint = kindHint,
-            stepId = stepId,
-        )
+        return operationEntries(decodedInput as? JsonValue.JObject ?: block, fallback, kindHint, stepId)
     }
 
+    private fun parentOperationPaths(block: JsonValue, input: JsonValue?): OperationPaths = OperationPaths(
+        path = nonBlankStringField(input, *pathKeys)
+            ?: nonBlankStringField(block, *pathKeys)
+            ?: locationPaths(block, input).firstOrNull(),
+        oldPath = input?.nonBlankText("old_path") ?: block.nonBlankText("old_path"),
+        newPath = input?.nonBlankText("new_path")
+            ?: block.nonBlankText("new_path")
+            ?: input?.nonBlankText(MOVE_PATH_KEY)
+            ?: block.nonBlankText(MOVE_PATH_KEY),
+    )
+
     private fun operationEntries(
-        value: JsonValue?,
-        fallbackPath: String?,
-        fallbackOldPath: String?,
-        fallbackNewPath: String?,
+        value: JsonValue,
+        fallback: OperationPaths,
         kindHint: FileChangeKind?,
         stepId: String,
     ): List<FileChangeEntry> {
-        val objectValue = value as? JsonValue.JObject ?: return emptyList()
-        val currentPath = nonBlankStringField(objectValue, *pathKeys) ?: fallbackPath
-        val explicitOldPath = nonBlankStringField(objectValue, *oldPathKeys) ?: fallbackOldPath
-        val explicitNewPath = nonBlankStringField(objectValue, *newPathKeys) ?: fallbackNewPath
-        val movePath = nonBlankStringField(objectValue, MOVE_PATH_KEY)
-        val kind = fileChangeKind(stringField(objectValue, "kind"))
-            ?: kindHint
-            ?: when {
-                explicitOldPath != null || explicitNewPath != null || movePath != null -> FileChangeKind.RENAME
-                else -> null
-            }
-        val targetPath = explicitNewPath ?: movePath ?: currentPath ?: explicitOldPath
-        val sourcePath = when {
-            explicitOldPath != null -> explicitOldPath
-            kind == FileChangeKind.RENAME && currentPath != targetPath -> currentPath
-            else -> null
-        }
-        val oldText = stringField(objectValue, *oldTextKeys)
-        val newText = stringField(objectValue, *newTextKeys)
-        val diff = nonBlankStringField(objectValue, *patchKeys)
+        val operation = value as? JsonValue.JObject ?: return emptyList()
+        val paths = operationPaths(operation, fallback)
+        val movePath = operation.nonBlankText(MOVE_PATH_KEY)
+        val kind = fileChangeKind(operation.text("kind")) ?: kindHint ?: paths.renameKind(movePath)
+        val targetPath = paths.target(movePath)
+        val diff = nonBlankStringField(operation, *patchKeys)
         if (targetPath == null && diff != null) return parsePatchText(diff, stepId)
-        val inferredKind = kind ?: when {
-            oldText != null && newText != null -> FileChangeKind.MODIFY
-            oldText == null && newText != null -> FileChangeKind.CREATE
-            oldText != null && newText == null -> FileChangeKind.DELETE
-            else -> FileChangeKind.UNKNOWN
-        }
+
+        val oldText = stringField(operation, *oldTextKeys)
+        val newText = stringField(operation, *newTextKeys)
         return listOfNotNull(
             buildEntry(
                 path = targetPath,
-                oldPath = sourcePath,
-                kindHint = inferredKind,
+                oldPath = paths.source(targetPath, kind),
+                kindHint = kind ?: textKind(oldText, newText) ?: FileChangeKind.UNKNOWN,
                 oldText = oldText,
                 newText = newText,
                 unifiedDiff = diff,
                 stepId = stepId,
             ),
         )
+    }
+
+    private fun operationPaths(value: JsonValue.JObject, fallback: OperationPaths): OperationPaths = OperationPaths(
+        path = nonBlankStringField(value, *pathKeys) ?: fallback.path,
+        oldPath = value.nonBlankText("old_path") ?: fallback.oldPath,
+        newPath = value.nonBlankText("new_path") ?: fallback.newPath,
+    )
+
+    private data class OperationPaths(val path: String?, val oldPath: String?, val newPath: String?) {
+        fun target(movePath: String?): String? = newPath ?: movePath ?: path ?: oldPath
+
+        fun source(targetPath: String?, kind: FileChangeKind?): String? =
+            oldPath ?: path?.takeIf { kind == FileChangeKind.RENAME && it != targetPath }
+
+        fun renameKind(movePath: String?): FileChangeKind? =
+            FileChangeKind.RENAME.takeIf { oldPath != null || newPath != null || movePath != null }
     }
 
     private fun buildEntry(
@@ -295,22 +275,12 @@ internal object RemoteFileChangeExtractor {
         stepId: String,
     ): FileChangeEntry? {
         val normalizedPath = normalizePath(path) ?: return null
-        val normalizedOldPath = normalizePath(oldPath)?.takeUnless { it == normalizedPath }
         val diff = unifiedDiff?.takeIf { it.isNotBlank() }
-        val parsed = diff?.let { TurnFileChangeAggregator.parseUnifiedDiff(it) }.orEmpty()
-        val matching = parsed.singleOrNull()
-            ?: parsed.firstOrNull { normalizePath(it.path) == normalizedPath }
+        val matching = matchingDiffEntry(diff, normalizedPath)
         val kind = kindHint ?: matching?.kind ?: FileChangeKind.UNKNOWN
-        val resolvedOldPath = normalizedOldPath
+        val resolvedOldPath = normalizePath(oldPath)?.takeUnless { it == normalizedPath }
             ?: matching?.oldPath?.takeIf { kind == FileChangeKind.RENAME }
-        val stats = when {
-            statsHint != null -> statsHint
-            matching != null && (matching.addedLines != null || matching.removedLines != null) ->
-                LineDiffStats(matching.addedLines, matching.removedLines)
-            oldText != null || newText != null -> TurnFileChangeAggregator.computeLineDiffStats(oldText, newText, kind)
-            diff != null -> partialDiffStats(diff) ?: LineDiffStats(null, null)
-            else -> LineDiffStats(null, null)
-        }
+        val stats = statsHint ?: resolveLineStats(matching, oldText, newText, kind, diff)
         return FileChangeEntry(
             path = normalizedPath,
             oldPath = resolvedOldPath,
@@ -330,6 +300,25 @@ internal object RemoteFileChangeExtractor {
         )
     }
 
+    private fun matchingDiffEntry(diff: String?, path: String): FileChangeEntry? {
+        if (diff == null) return null
+        val parsed = TurnFileChangeAggregator.parseUnifiedDiff(diff)
+        return parsed.singleOrNull() ?: parsed.firstOrNull { normalizePath(it.path) == path }
+    }
+
+    private fun resolveLineStats(
+        matching: FileChangeEntry?,
+        oldText: String?,
+        newText: String?,
+        kind: FileChangeKind,
+        diff: String?,
+    ): LineDiffStats = when {
+        matching != null && (matching.addedLines != null || matching.removedLines != null) ->
+            LineDiffStats(matching.addedLines, matching.removedLines)
+        oldText != null || newText != null -> TurnFileChangeAggregator.computeLineDiffStats(oldText, newText, kind)
+        else -> diff?.let(::partialDiffStats) ?: LineDiffStats(null, null)
+    }
+
     private fun patchText(
         originalInput: JsonValue?,
         decodedInput: JsonValue?,
@@ -340,9 +329,9 @@ internal object RemoteFileChangeExtractor {
             nonBlankStringField(decodedInput, *patchKeys)?.let(::add)
             nonBlankStringField(originalInput, *patchKeys)?.let(::add)
             nonBlankStringField(block, *patchKeys)?.let(::add)
-            if (normalizedTool in patchToolNames || normalizedTool in customToolNames) {
-                nonBlankStringField(decodedInput, "input")?.let(::add)
-                nonBlankStringField(block, "input")?.let(::add)
+            if (acceptsBarePatch(normalizedTool)) {
+                decodedInput?.nonBlankText("input")?.let(::add)
+                block.nonBlankText("input")?.let(::add)
                 (originalInput as? JsonValue.JString)?.value?.takeIf { it.isNotBlank() }?.let(::add)
             }
         }
@@ -353,70 +342,17 @@ internal object RemoteFileChangeExtractor {
 
     private fun parsePatchText(text: String, stepId: String): List<FileChangeEntry> {
         val patch = text.trim('\r', '\n').takeIf { it.isNotBlank() } ?: return emptyList()
-        if (looksLikeCodexPatch(patch)) return parseCodexPatch(patch, stepId)
-        return TurnFileChangeAggregator.parseUnifiedDiff(patch).map { it.copy(sourceStepId = stepId) }
-    }
-
-    private fun parseCodexPatch(text: String, stepId: String): List<FileChangeEntry> {
-        val lines = text.lineSequence()
-        val body = if (lines.any { it == "*** Begin Patch" }) lines.dropWhile { it != "*** Begin Patch" }.drop(1) else lines
-        val sections = mutableListOf<CodexPatchSection>()
-        var current: CodexPatchSection? = null
-
-        fun finishCurrent() {
-            current?.let(sections::add)
-            current = null
+        if (!CodexPatchDiffParser.matches(patch)) {
+            return TurnFileChangeAggregator.parseUnifiedDiff(patch).map { it.copy(sourceStepId = stepId) }
         }
-
-        for (line in body) {
-            if (line == "*** End Patch") break
-            val header = codexSectionHeader.find(line)
-            if (header != null) {
-                finishCurrent()
-                current = CodexPatchSection(
-                    kind = when (header.groupValues[1]) {
-                        "Add File" -> FileChangeKind.CREATE
-                        "Delete File" -> FileChangeKind.DELETE
-                        else -> FileChangeKind.MODIFY
-                    },
-                    path = header.groupValues[2],
-                )
-                continue
-            }
-            val move = codexMoveHeader.find(line)
-            if (move != null) {
-                current?.movementTarget = move.groupValues[1]
-                continue
-            }
-            val section = current ?: continue
-            when {
-                line.startsWith("@@") -> section.hasHunk = true
-                line == "\\ No newline at end of file" -> Unit
-                section.kind == FileChangeKind.CREATE && line.startsWith("+") -> section.add(line, added = true)
-                section.kind == FileChangeKind.MODIFY && line.startsWith("+") -> section.add(line, added = true)
-                section.kind == FileChangeKind.MODIFY && line.startsWith("-") -> section.add(line, added = false)
-                section.kind == FileChangeKind.MODIFY && line.startsWith(" ") -> section.context(line)
-                section.kind == FileChangeKind.MODIFY && line.isEmpty() && section.hasHunk -> section.context(" ")
-            }
-        }
-        finishCurrent()
-
-        return sections.mapNotNull { section ->
-            val kind = if (section.movementTarget != null) FileChangeKind.RENAME else section.kind
-            val targetPath = section.movementTarget ?: section.path
-            val oldPath = section.path.takeIf { kind == FileChangeKind.RENAME }
-            val oldText = section.oldLines.joinToString("\n")
-                .takeIf { section.kind != FileChangeKind.CREATE && section.hasHunk }
-            val newText = section.newLines.joinToString("\n").takeIf { section.hasHunk }
+        return CodexPatchDiffParser.parse(patch).mapNotNull { change ->
             buildEntry(
-                path = targetPath,
-                oldPath = oldPath,
-                kindHint = kind,
-                oldText = oldText,
-                newText = newText,
-                statsHint = if (section.kind != FileChangeKind.DELETE && section.hasHunk) {
-                    LineDiffStats(section.addedCount, section.removedCount)
-                } else null,
+                path = change.path,
+                oldPath = change.oldPath,
+                kindHint = change.kind,
+                oldText = change.oldText,
+                newText = change.newText,
+                statsHint = change.stats,
                 stepId = stepId,
             )
         }
@@ -460,9 +396,12 @@ internal object RemoteFileChangeExtractor {
         entry.addedLines != null || entry.removedLines != null ||
             !entry.unifiedDiff.isNullOrBlank() || entry.oldText != null || entry.newText != null
 
+    private fun normalizedPaths(entries: List<FileChangeEntry>): Set<String> =
+        entries.mapNotNull { normalizePath(it.path) }.toSet()
+
     private fun locationPaths(block: JsonValue, decodedInput: JsonValue?): List<String> =
         listOf(decodedInput, block).flatMap { value ->
-            arrayField(value, "locations").orEmpty().mapNotNull { location ->
+            value?.array("locations").orEmpty().mapNotNull { location ->
                 when (location) {
                     is JsonValue.JString -> normalizePath(location.value)
                     is JsonValue.JObject -> nonBlankStringField(location, *pathKeys)
@@ -474,13 +413,23 @@ internal object RemoteFileChangeExtractor {
     private fun inputField(block: JsonValue): JsonValue? =
         block.at("rawInput") ?: block.at("raw_input") ?: block.at("arguments") ?: block.at("input")
 
-    private fun decodeJsonString(value: JsonValue?): JsonValue? = when (value) {
-        is JsonValue.JString -> value.value.trim().takeIf { it.isNotEmpty() }
-            ?.let { text -> runCatching { Json.parse(text) }.getOrNull() }
-        else -> value
+    private fun decodeJsonString(value: JsonValue?): JsonValue? {
+        if (value !is JsonValue.JString) return value
+        val text = value.value.trim()
+        if (text.isEmpty()) return null
+        return try {
+            Json.parse(text)
+        } catch (error: JsonError) {
+            logger.log(Level.FINE, "TOOL_INPUT_IS_NOT_JSON", error)
+            null
+        } catch (error: StringIndexOutOfBoundsException) {
+            // 当前 JSON 解码器在 Unicode 转义被截断时会直接报字符串越界。
+            logger.log(Level.FINE, "TRUNCATED_TOOL_INPUT_JSON", error)
+            null
+        }
     }
 
-    private fun normalizeToolName(raw: String): String = raw.trim().lowercase()
+    private fun acceptsBarePatch(tool: String): Boolean = tool in patchToolNames || tool in customToolNames
 
     private fun toolKind(normalized: String): FileChangeKind? = when (normalized) {
         in setOf("delete", "delete_file", "remove_file") -> FileChangeKind.DELETE
@@ -500,67 +449,27 @@ internal object RemoteFileChangeExtractor {
         else -> null
     }
 
-    private fun stringField(value: JsonValue?, vararg keys: String): String? {
-        val objectValue = value as? JsonValue.JObject ?: return null
-        for (key in keys) {
-            val candidate = objectValue.fields.firstOrNull { it.first == key }?.second
-            if (candidate is JsonValue.JString) return candidate.value
-        }
-        return null
+    private fun textKind(oldText: String?, newText: String?): FileChangeKind? = when {
+        oldText != null && newText != null -> FileChangeKind.MODIFY
+        oldText != null -> FileChangeKind.DELETE
+        newText != null -> FileChangeKind.CREATE
+        else -> null
     }
 
+    private fun stringField(value: JsonValue?, vararg keys: String): String? =
+        keys.firstNotNullOfOrNull { value?.text(it) }
+
+    // 同一来源按首个字符串字段取值，空串只触发来源回退。
     private fun nonBlankStringField(value: JsonValue?, vararg keys: String): String? =
         stringField(value, *keys)?.trim()?.takeIf { it.isNotEmpty() }
-
-    private fun arrayField(value: JsonValue?, vararg keys: String): List<JsonValue>? {
-        val objectValue = value as? JsonValue.JObject ?: return null
-        for (key in keys) {
-            val candidate = objectValue.fields.firstOrNull { it.first == key }?.second
-            if (candidate is JsonValue.JArray) return candidate.items
-        }
-        return null
-    }
 
     private fun normalizePath(raw: String?): String? = TurnFileChangeAggregator.normalizePath(raw)
 
     private fun looksLikePatch(text: String): Boolean =
-        looksLikeCodexPatch(text) ||
+        CodexPatchDiffParser.matches(text) ||
             text.contains("diff --git ") ||
             (text.lineSequence().any { it.startsWith("--- ") } &&
                 text.lineSequence().any { it.startsWith("+++ ") })
-
-    private fun looksLikeCodexPatch(text: String): Boolean =
-        text.lineSequence().any { it == "*** Begin Patch" || codexSectionHeader.matches(it) }
-
-    private data class CodexPatchSection(
-        val kind: FileChangeKind,
-        val path: String,
-        var movementTarget: String? = null,
-        var hasHunk: Boolean = false,
-        var addedCount: Int = 0,
-        var removedCount: Int = 0,
-        val oldLines: MutableList<String> = mutableListOf(),
-        val newLines: MutableList<String> = mutableListOf(),
-    ) {
-        fun add(line: String, added: Boolean) {
-            hasHunk = true
-            val content = line.removePrefix(if (added) "+" else "-")
-            if (added) {
-                addedCount += 1
-                newLines += content
-            } else {
-                removedCount += 1
-                oldLines += content
-            }
-        }
-
-        fun context(line: String) {
-            hasHunk = true
-            val content = line.removePrefix(" ")
-            oldLines += content
-            newLines += content
-        }
-    }
 }
 
 internal fun JsonValue.isToolDiffNode(): Boolean = text("type")?.equals("diff", ignoreCase = true) == true

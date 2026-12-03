@@ -24,16 +24,16 @@ internal class RemoteQuickControlProjection(private val nativeSessionId: String)
     fun harnessSnapshot(values: JsonValue, historical: Boolean) {
         val parsed = parseHarnessQuickControl(values)
         val previous = mutableSnapshot.value
-        val tasks = if (values.at("todos") != null && (!historical || !hasLiveTasks)) {
+        val tasks = if (canApplyHarnessField(values.at("todos"), historical, hasLiveTasks)) {
             hasHarnessTaskProjection = true
             if (!historical) hasLiveTasks = true
             parsed.tasks
         } else previous.tasks
-        val team = if (values.at("agentTeam") != null && (!historical || !hasLiveHarnessTeam)) {
+        val team = if (canApplyHarnessField(values.at("agentTeam"), historical, hasLiveHarnessTeam)) {
             if (!historical) hasLiveHarnessTeam = true
             parsed.agentTeam
         } else previous.agentTeam
-        val permission = if (values.at("permissions") != null && (!historical || !hasLivePermission)) {
+        val permission = if (canApplyHarnessField(values.at("permissions"), historical, hasLivePermission)) {
             if (!historical) hasLivePermission = true
             parsed.permission
         } else previous.permission
@@ -63,38 +63,31 @@ internal class RemoteQuickControlProjection(private val nativeSessionId: String)
     fun codexTeam(item: JsonValue, historical: Boolean) {
         if (item.nonBlankText("senderThreadId")?.let { it != nativeSessionId } == true) return
         val snapshot = mutableSnapshot.value
-        val byId = snapshot.agentTeam?.members.orEmpty().associateByTo(linkedMapOf(), AgentTeamMember::id)
+        val members = mergeCodexTeamMembers(item, snapshot.agentTeam?.members.orEmpty(), historical)
+        if (members.isNotEmpty()) {
+            mutableSnapshot.value = snapshot.copy(agentTeam = AgentTeamSnapshot(members = members, readOnlyOnly = true))
+        }
+    }
+
+    private fun mergeCodexTeamMembers(
+        item: JsonValue,
+        previous: List<AgentTeamMember>,
+        historical: Boolean,
+    ): List<AgentTeamMember> {
+        val byId = previous.associateByTo(linkedMapOf(), AgentTeamMember::id)
         val states = (item.at("agentsStates") as? JsonValue.JObject)?.fields.orEmpty().toMap()
         val activityId = item.nonBlankText("agentThreadId")
-        val receiverIds = item.array("receiverThreadIds").orEmpty().mapNotNull { it.stringValue()?.trim()?.takeIf(String::isNotEmpty) }
+        val receiverIds = item.array("receiverThreadIds").orEmpty().mapNotNull {
+            it.stringValue()?.trim()?.takeIf(String::isNotEmpty)
+        }
         val ids = (receiverIds + states.keys + listOfNotNull(activityId)).distinct()
         for (id in ids) {
             if (id.isBlank() || id == nativeSessionId || historical && id in liveCodexMembers) continue
             val activity = item.takeIf { id == activityId }
-            val state = states[id]
-            val known = byId[id]
-            // 协作工具的完成状态描述的是调用本身，不能据此停止子智能体。
-            val status = state?.nonBlankText("status") ?: activity?.nonBlankText("status")
-                ?: activity?.at("kind")?.nonBlankText("type") ?: activity?.nonBlankText("kind")
-            val lifecycle = codexMemberLifecycle(status)
-            byId[id] = AgentTeamMember(
-                id = id,
-                name = activity?.nonBlankText("agentPath") ?: state?.nonBlankText("name") ?: known?.name ?: id,
-                description = state?.nonBlankText("description") ?: known?.description,
-                provider = state?.nonBlankText("provider") ?: known?.provider,
-                phase = lifecycle?.first ?: known?.phase ?: AgentTeamMemberPhase.UNKNOWN,
-                running = lifecycle?.second ?: known?.running ?: false,
-                error = when (lifecycle?.first) {
-                    AgentTeamMemberPhase.FAILED -> state?.nonBlankText("message") ?: activity?.nonBlankText("error") ?: known?.error
-                    null -> known?.error
-                    else -> null
-                },
-            )
+            byId[id] = mergeCodexMember(id, states[id], activity, byId[id])
             if (!historical) liveCodexMembers += id
         }
-        if (byId.isNotEmpty()) {
-            mutableSnapshot.value = snapshot.copy(agentTeam = AgentTeamSnapshot(members = byId.values.toList(), readOnlyOnly = true))
-        }
+        return byId.values.toList()
     }
 
     private fun setTasks(tasks: List<SessionTaskItem>, historical: Boolean) {
@@ -102,6 +95,44 @@ internal class RemoteQuickControlProjection(private val nativeSessionId: String)
         if (!historical) hasLiveTasks = true
         mutableSnapshot.value = mutableSnapshot.value.copy(tasks = tasks)
     }
+}
+
+// 显式 null 可清空投影，字段缺失时沿用原值。
+private fun canApplyHarnessField(value: JsonValue?, historical: Boolean, hasLiveValue: Boolean): Boolean =
+    value != null && (!historical || !hasLiveValue)
+
+private fun mergeCodexMember(
+    id: String,
+    state: JsonValue?,
+    activity: JsonValue?,
+    known: AgentTeamMember?,
+): AgentTeamMember {
+    val lifecycle = codexMemberLifecycle(codexMemberStatus(state, activity))
+    return AgentTeamMember(
+        id = id,
+        name = activity?.nonBlankText("agentPath") ?: state?.nonBlankText("name") ?: known?.name ?: id,
+        description = state?.nonBlankText("description") ?: known?.description,
+        provider = state?.nonBlankText("provider") ?: known?.provider,
+        phase = lifecycle?.first ?: known?.phase ?: AgentTeamMemberPhase.UNKNOWN,
+        running = lifecycle?.second ?: known?.running ?: false,
+        error = codexMemberError(lifecycle?.first, state, activity, known?.error),
+    )
+}
+
+// 协作工具的完成状态描述的是调用本身，只有成员状态和该成员的活动可作为依据。
+private fun codexMemberStatus(state: JsonValue?, activity: JsonValue?): String? =
+    state?.nonBlankText("status") ?: activity?.nonBlankText("status")
+        ?: activity?.at("kind")?.nonBlankText("type") ?: activity?.nonBlankText("kind")
+
+private fun codexMemberError(
+    phase: AgentTeamMemberPhase?,
+    state: JsonValue?,
+    activity: JsonValue?,
+    previous: String?,
+): String? = when (phase) {
+    AgentTeamMemberPhase.FAILED -> state?.nonBlankText("message") ?: activity?.nonBlankText("error") ?: previous
+    null -> previous
+    else -> null
 }
 
 private fun taskItems(rows: List<JsonValue>, vararg contentKeys: String): List<SessionTaskItem> = rows.mapIndexedNotNull { index, row ->

@@ -19,6 +19,8 @@ RemoteDeviceNameSettingTest
 RemoteRootInteractionTest
 RemoteRuntimeTest
 RemoteRuntimeRedesignTest
+RemoteRuntimeRedesignBackgroundJobTest
+RemoteRuntimeRedesignQuickControlTest
 RemoteConnectionLifecycleTest
 RemoteNotificationHostBusTest
 RemoteWorkspaceUiDecouplingTest
@@ -114,6 +116,7 @@ SmsBackgroundConsentTest
 
 [conversations]
 TurnFileChangesMirrorTest
+TurnFileChangesProjectionTest
 EncryptedRemoteAttachmentRecoveryTest
 RemoteAttachmentMessageRecoveryTest
 RemoteHistoryMediaCacheTest

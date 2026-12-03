@@ -52,9 +52,20 @@ class SessionQuickControlModelsTest {
     }
 
     @Test
-    fun `任务后台任务与团队数据类保留默认值和完整构造字段`() {
+    fun `会话任务保留状态和可选优先级`() {
         val task = SessionTaskItem("task-1", "检查契约", SessionTaskStatus.IN_PROGRESS, priority = "high")
         val defaultTask = SessionTaskItem("task-2", "补充检查", SessionTaskStatus.PENDING)
+
+        assertEquals("task-1", task.id)
+        assertEquals("检查契约", task.content)
+        assertEquals(SessionTaskStatus.IN_PROGRESS, task.status)
+        assertEquals("high", task.priority)
+        assertEquals(SessionTaskStatus.PENDING, defaultTask.status)
+        assertNull(defaultTask.priority)
+    }
+
+    @Test
+    fun `后台任务保留构造字段和默认日志元数据`() {
         val emptyOutputMeta = BackgroundJobOutputMeta()
         val outputMeta = BackgroundJobOutputMeta(totalBytes = 4096L, earliestOffset = 128L)
         val job = BackgroundJobItem(
@@ -69,23 +80,7 @@ class SessionQuickControlModelsTest {
             detail = "正在执行",
             outputMeta = outputMeta,
         )
-        val log = BackgroundJobLogState(
-            jobId = "job-1",
-            content = "第一段日志",
-            truncatedBefore = true,
-            lossy = true,
-            loading = true,
-            nextOffset = 4096L,
-            error = "BACKGROUND_JOB_LOG_PARTIAL",
-        )
-        val defaultLog = BackgroundJobLogState("job-2")
 
-        assertEquals("task-1", task.id)
-        assertEquals("检查契约", task.content)
-        assertEquals(SessionTaskStatus.IN_PROGRESS, task.status)
-        assertEquals("high", task.priority)
-        assertEquals(SessionTaskStatus.PENDING, defaultTask.status)
-        assertNull(defaultTask.priority)
         assertNull(emptyOutputMeta.totalBytes)
         assertNull(emptyOutputMeta.earliestOffset)
         assertEquals(4096L, outputMeta.totalBytes)
@@ -100,6 +95,21 @@ class SessionQuickControlModelsTest {
         assertEquals(0.75f, job.progress)
         assertEquals("正在执行", job.detail)
         assertEquals(outputMeta, job.outputMeta)
+    }
+
+    @Test
+    fun `后台任务日志保留默认值及截断和续读状态`() {
+        val log = BackgroundJobLogState(
+            jobId = "job-1",
+            content = "第一段日志",
+            truncatedBefore = true,
+            lossy = true,
+            loading = true,
+            nextOffset = 4096L,
+            error = "BACKGROUND_JOB_LOG_PARTIAL",
+        )
+        val defaultLog = BackgroundJobLogState("job-2")
+
         assertEquals("第一段日志", log.content)
         assertTrue(log.truncatedBefore)
         assertTrue(log.lossy)
@@ -112,7 +122,10 @@ class SessionQuickControlModelsTest {
         assertFalse(defaultLog.loading)
         assertEquals(0L, defaultLog.nextOffset)
         assertNull(defaultLog.error)
+    }
 
+    @Test
+    fun `团队成员任务和子会话保留执行状态及关联身份`() {
         val member = AgentTeamMember(
             id = "member-1",
             name = "实现 Agent",
@@ -150,10 +163,31 @@ class SessionQuickControlModelsTest {
     }
 
     @Test
-    fun `团队与权限数据类同时支持默认空状态和宿主完整快照`() {
+    fun `团队权限和快捷控制快照默认为空`() {
         val emptyTeam = AgentTeamSnapshot()
         val emptyPermission = SessionPermissionState()
         val emptyQuickControl = SessionQuickControlSnapshot()
+
+        assertNull(emptyTeam.teamId)
+        assertNull(emptyTeam.enabled)
+        assertFalse(emptyTeam.canToggle)
+        assertTrue(emptyTeam.members.isEmpty())
+        assertTrue(emptyTeam.tasks.isEmpty())
+        assertTrue(emptyTeam.subagents.isEmpty())
+        assertFalse(emptyTeam.readOnlyOnly)
+        assertNull(emptyPermission.currentPreset)
+        assertTrue(emptyPermission.options.isEmpty())
+        assertFalse(emptyPermission.busy)
+        assertFalse(emptyPermission.supported)
+        assertNull(emptyPermission.error)
+        assertTrue(emptyQuickControl.tasks.isEmpty())
+        assertTrue(emptyQuickControl.jobs.isEmpty())
+        assertNull(emptyQuickControl.agentTeam)
+        assertNull(emptyQuickControl.permission)
+    }
+
+    @Test
+    fun `快捷控制保留宿主提供的完整团队与权限快照`() {
         val option = PermissionPresetOption(
             value = "ask",
             name = "询问",
@@ -182,23 +216,6 @@ class SessionQuickControlModelsTest {
             agentTeam = team,
             permission = permission,
         )
-
-        assertNull(emptyTeam.teamId)
-        assertNull(emptyTeam.enabled)
-        assertFalse(emptyTeam.canToggle)
-        assertTrue(emptyTeam.members.isEmpty())
-        assertTrue(emptyTeam.tasks.isEmpty())
-        assertTrue(emptyTeam.subagents.isEmpty())
-        assertFalse(emptyTeam.readOnlyOnly)
-        assertNull(emptyPermission.currentPreset)
-        assertTrue(emptyPermission.options.isEmpty())
-        assertFalse(emptyPermission.busy)
-        assertFalse(emptyPermission.supported)
-        assertNull(emptyPermission.error)
-        assertTrue(emptyQuickControl.tasks.isEmpty())
-        assertTrue(emptyQuickControl.jobs.isEmpty())
-        assertNull(emptyQuickControl.agentTeam)
-        assertNull(emptyQuickControl.permission)
 
         assertEquals("ask", option.value)
         assertEquals("询问", option.name)

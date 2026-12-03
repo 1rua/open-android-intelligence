@@ -2,15 +2,18 @@ package com.openandroidintelligence.gateway.remote.network
 
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteTransportType
+import java.io.IOException
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -30,14 +33,26 @@ internal class RtcTransportObserver(
     private val refreshRequests = Channel<Unit>(Channel.CONFLATED)
     private val statsRequest = Mutex()
     private val refreshJob = scope.launch(start = CoroutineStart.LAZY) {
-        for (request in refreshRequests) {
+        for (ignored in refreshRequests) {
             if (boundary.isClosed) break
-            try {
-                selectedTransport()
-            } catch (_: Exception) {
-                // 统计失败或超时保留上次确认值，外层取消仍正常结束观察任务。
-                currentCoroutineContext().ensureActive()
-            }
+            refreshTransport()
+        }
+    }
+
+    private suspend fun refreshTransport() {
+        try {
+            selectedTransport()
+        } catch (failure: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            logRtcFailure("RTC_ROUTE_REFRESH_TIMEOUT", failure)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: IllegalStateException) {
+            logRtcFailure("RTC_ROUTE_REFRESH_FAILED", failure)
+        } catch (failure: IllegalArgumentException) {
+            logRtcFailure("RTC_ROUTE_REFRESH_FAILED", failure)
+        } catch (failure: IOException) {
+            logRtcFailure("RTC_ROUTE_REFRESH_FAILED", failure)
         }
     }
 

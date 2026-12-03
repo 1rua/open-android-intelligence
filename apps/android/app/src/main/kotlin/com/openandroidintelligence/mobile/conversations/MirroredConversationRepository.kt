@@ -1,0 +1,115 @@
+package com.openandroidintelligence.mobile.conversations
+
+import com.openandroidintelligence.conversation.model.*
+import com.openandroidintelligence.conversation.ports.*
+import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+class MirroredConversationRepository(private val delegate: ConversationRepository, private val mirror: EncryptedConversationMirror,private val media:HistoricalMediaPort?=null,
+    /** 委托方的共享操作存储已在锁内提交回执。 */
+    private val managementCommittedByDelegate: Boolean = false,
+    /** 中间流式快照的落盘合并间隔；终态与非流式事件不受影响。 */
+    private val streamingPersistIntervalMillis: Long = 500L,
+    /** 可注入时钟：测试用假时钟验证合并不必真的等待。 */
+    private val clock: () -> Long = { System.nanoTime() },
+) : ConversationRepository by delegate, GenerationTracker, EventCommitBarrier, com.openandroidintelligence.conversation.model.StreamHealthSource, MessageOutcomeQuery {
+    private var lastStreamingPersistAtNanos: Long? = null
+    private val inFlightEventCommits = MutableStateFlow(0)
+    override val generationId get()=(delegate as GenerationTracker).generationId
+    override val generationState get()=(delegate as GenerationTracker).generationState
+    override val generationSnapshot get()=(delegate as GenerationTracker).generationSnapshot
+    override val streamHealth get()=(delegate as com.openandroidintelligence.conversation.model.StreamHealthSource).streamHealth
+    override val streamFailureDetail get()=(delegate as? StreamHealthSource)?.streamFailureDetail ?: emptyFlow()
+    override suspend fun awaitPendingEventCommits() {
+        val delegateBarrier = delegate as? EventCommitBarrier
+        do {
+            delegateBarrier?.awaitPendingEventCommits()
+            inFlightEventCommits.first { it == 0 }
+        } while (inFlightEventCommits.value > 0)
+    }
+    override suspend fun queryMessage(conversationId:String,clientMessageId:ClientMessageId):TimelineMessage? =
+        (delegate as? MessageOutcomeQuery)?.queryMessage(conversationId,clientMessageId)?.let {
+            val reconciled = mirror.reconcileQuery(conversationId,clientMessageId,it)
+            if (media != null) mirror.applyPendingMediaTransitions(media)
+            if (reconciled.isDeleted) reconciled else ContextInjectionFilter.projectMessage(reconciled)
+        }
+    override suspend fun listConversations(scope: ConversationScope, page: PageRequest): ConversationPage = try {
+        if (page.cursor == null) refreshCompleteHistory(scope)
+        else delegate.listConversations(scope,page).let { paged ->
+            paged.copy(conversations = paged.conversations.map {
+                it.copy(title = ContextInjectionFilter.sanitizeTitleText(it.title))
+            })
+        }
+    } catch (c: CancellationException) { throw c } catch (e: java.io.IOException) {
+        if (page.cursor == null) withContext(Dispatchers.IO) { mirror.threads()?.let { ConversationPage(it,null,mirror.threadsSnapshotRevision(),authoritative=false) } } ?: throw e else throw e
+    }
+    private suspend fun refreshCompleteHistory(scope: ConversationScope): ConversationPage {
+        repeat(2) { attempt ->
+            currentCoroutineContext().ensureActive()
+            val epoch=withContext(Dispatchers.IO) { mirror.beginHistoryRead() }
+            val page=delegate.completeConversations(scope)
+            val sanitizedPage = page.copy(conversations = page.conversations.map {
+                it.copy(title = ContextInjectionFilter.sanitizeTitleText(it.title))
+            })
+            if (!page.authoritative || page.nextCursor != null) return sanitizedPage
+            if (mirror.saveThreadsDurably(sanitizedPage.conversations,page.snapshotRevision,epoch) || attempt == 1) return sanitizedPage
+            // 操作恢复可能推进镜像，基于新状态重新读取一次。
+        }
+        error("CONVERSATIONS_RESYNC_FAILED")
+    }
+    override suspend fun readOrganization(): ConversationOrganization = try {
+        delegate.readOrganization().also { mirror.saveOrganizationDurably(it) }
+    } catch (c: CancellationException) { throw c } catch (e: java.io.IOException) {
+        android.util.Log.w(javaClass.simpleName, e.javaClass.simpleName, e)
+        withContext(Dispatchers.IO) { mirror.organization() }
+    }
+    override suspend fun updateOrganization(expectedRevision: Long,organization: ConversationOrganization): ConversationOrganization =
+        delegate.updateOrganization(expectedRevision,organization).also { mirror.saveOrganizationDurably(it) }
+    override suspend fun setArchived(conversationId: String,archived: Boolean) {
+        delegate.setArchived(conversationId,archived)
+        if (!managementCommittedByDelegate) mirror.archiveConversationDurably(conversationId,archived)
+    }
+    override suspend fun deleteConversation(conversationId: String) {
+        delegate.deleteConversation(conversationId)
+        if (!managementCommittedByDelegate) mirror.deleteConversationDurably(conversationId)
+        if (media != null) mirror.applyPendingMediaTransitions(media)
+    }
+    override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage =
+        mirror.readRemoteTimeline(delegate, conversationId, page, media)
+    override fun observeEvents(scope: ConversationScope) = flow {
+        if (media != null) mirror.applyPendingMediaTransitions(media)
+        delegate.observeEvents(scope).collect { event ->
+            inFlightEventCommits.update { it + 1 }
+            try {
+                val streaming = isStreamingAssistantEvent(event)
+                val now = clock()
+                val intervalNanos = streamingPersistIntervalMillis * 1_000_000L
+                // 中间流式快照不是最终事实：按间隔合并落盘，避免每帧一次加密事务把上游读流压成背压。
+                // 终态/用户消息/状态事件始终立即落盘，崩溃最多丢一个间隔内的中间文本。
+                val persist = !streaming || lastStreamingPersistAtNanos.let { last -> last == null || now - last >= intervalNanos }
+                if (persist) {
+                    if (streaming) lastStreamingPersistAtNanos = now
+                    mirror.applyAndCommit(event)
+                    if (media != null) mirror.applyPendingMediaTransitions(media)
+                }
+                mirror.projectEvent(event)?.let { emit(it) }
+            } finally {
+                inFlightEventCommits.update { (it - 1).coerceAtLeast(0) }
+            }
+        }
+    }
+}
+
+private fun isStreamingAssistantEvent(event: VerifiedConversationEvent): Boolean =
+    event is VerifiedConversationEvent.TimelineUpsert &&
+        ContextInjectionFilter.classifySender(event.message.sender) == ContextInjectionFilter.SenderRole.ASSISTANT &&
+        event.message.state == "STREAMING"
