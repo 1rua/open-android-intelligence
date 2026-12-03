@@ -31,6 +31,7 @@ class WorkbenchCheckpointNoticeRecoveryTest {
 
             health.value = StreamHealth.FAILED
             runCurrent()
+            fixture.storage.rejectAllCheckpoints = true
             fixture.failDraft("断流后的新保存错误")
             val checkpointFailure = fixture.controller.state.value.notice
             health.value = StreamHealth.LIVE
