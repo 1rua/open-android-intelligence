@@ -12,6 +12,7 @@
 退出码:
   0: 扫描通过 (无未豁免硬编码)
   1: 发现未豁免硬编码中文违规
+  2: 无法读取 Kotlin 源码
 """
 
 from __future__ import annotations
@@ -22,7 +23,15 @@ import os
 import re
 import sys
 from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
+
+# CLI 和按文件路径加载的调用者都从入口所在目录查找同级词法模块。
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from kotlin_lex import iter_string_literals, kotlin_delimiter_pairs, kotlin_non_code_spans, mask_kotlin_non_code
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SCAN_DIR = REPO_ROOT / "apps/android"
@@ -46,96 +55,8 @@ SYNTAX_DEPRECATED_PATTERN = re.compile(r"@Deprecated\s*\(")
 CONTINUATION_OPERATORS = (",", "=", "+", "-", "*", "/", "%", "&&", "||", "?:", "->", ".", "\\", "(")
 
 
-def kotlin_non_code_spans(text: str) -> list[tuple[str, int, int]]:
-    """记录注释和字面量区间，保留字符串模板中的真实 Kotlin 表达式。"""
-    spans: list[tuple[str, int, int]] = []
-    size = len(text)
-
-    def scan_string(start: int) -> int:
-        raw = text.startswith('"""', start)
-        delimiter = '"""' if raw else '"'
-        index = start + len(delimiter)
-        chunk_start = start
-        while index < size:
-            if text.startswith(delimiter, index):
-                end = index + len(delimiter)
-                spans.append(("string", chunk_start, end))
-                return end
-            if not raw and text[index] == "\\":
-                index += 2
-            elif text.startswith("${", index):
-                spans.append(("string", chunk_start, index + 2))
-                index = scan_code(index + 2, in_template=True)
-                if index > 0 and text[index - 1] == "}":
-                    spans.append(("string", index - 1, index))
-                chunk_start = index
-            elif not raw and text[index] == "\n":
-                break
-            else:
-                index += 1
-        spans.append(("string", chunk_start, min(index, size)))
-        return min(index, size)
-
-    def scan_code(index: int, in_template: bool = False) -> int:
-        brace_depth = 0
-        while index < size:
-            if text.startswith("//", index):
-                end = text.find("\n", index)
-                if end == -1:
-                    end = size
-                spans.append(("line_comment", index, end))
-                index = end
-            elif text.startswith("/*", index):
-                start = index
-                depth = 1
-                index += 2
-                while index < size and depth:
-                    if text.startswith("/*", index):
-                        depth += 1
-                        index += 2
-                    elif text.startswith("*/", index):
-                        depth -= 1
-                        index += 2
-                    else:
-                        index += 1
-                spans.append(("block_comment", start, index))
-            elif text[index] == '"':
-                index = scan_string(index)
-            elif text[index] == "'":
-                start = index
-                index += 1
-                while index < size and text[index] != "\n":
-                    if text[index] == "\\":
-                        index += 2
-                    elif text[index] == "'":
-                        index += 1
-                        break
-                    else:
-                        index += 1
-                spans.append(("char", start, min(index, size)))
-            elif in_template and text[index] == "}":
-                index += 1
-                if brace_depth == 0:
-                    return index
-                brace_depth -= 1
-            else:
-                if in_template and text[index] == "{":
-                    brace_depth += 1
-                index += 1
-        return index
-
-    scan_code(0)
-    return spans
-
-
-def mask_kotlin_non_code(text: str) -> str:
-    """将非代码字符替换为空格，保留字符偏移和换行供其他源码门禁复用。"""
-    masked = list(text)
-    for _, start, end in kotlin_non_code_spans(text):
-        for index in range(start, end):
-            if masked[index] not in "\r\n":
-                masked[index] = " "
-    return "".join(masked)
+class KotlinSourceReadError(RuntimeError):
+    """无法完成 Kotlin 源码扫描。"""
 
 
 class HardcodedFinding:
@@ -184,313 +105,150 @@ def compute_suppression_spans(text: str) -> list[tuple[int, int]] | str:
             for start, (kind, _) in lexical_spans.items()
         ):
             continue
-        index = declaration.start()
-        tail = ""
-        while index < len(code):
-            if index in lexical_spans:
-                kind, end = lexical_spans[index]
-                if kind in {"string", "char"}:
-                    tail += "字面量"
-                index = end
-                continue
-            char = code[index]
-            if char in ";}":
-                break
-            if char in "([{":
-                if index not in pairs:
-                    break
-                end = pairs[index] + 1
-                # 块函数和类的声明在主体结束时终止；表达式函数仍继续处理表达式。
-                if char == "{" and declaration.group() in {"fun", "class", "interface", "object"} and "=" not in tail:
-                    index = end
-                    break
-                tail += code[end - 1]
-                index = end
-                continue
-            if char == "\n":
-                next_code = code[index + 1 :].lstrip()
-                if tail.rstrip().endswith(CONTINUATION_OPERATORS) or next_code.startswith(("{", ".", "?.")):
-                    index += 1
-                    continue
-                break
-            tail += char
-            index += 1
-        suppressed.append((annotation.start(), index))
+        end = _declaration_end(code, declaration, pairs, lexical_spans)
+        suppressed.append((annotation.start(), end))
     return suppressed
 
 
-def kotlin_delimiter_pairs(code: str) -> dict[int, int]:
-    """按词法视图匹配括号，记录真实调用和 lambda 的结束位置。"""
-    stack: list[tuple[str, int]] = []
-    pairs: dict[int, int] = {}
-    closing_to_opening = {")": "(", "]": "[", "}": "{"}
-    for index, char in enumerate(code):
+def _declaration_end(
+    code: str, declaration: re.Match[str], pairs: dict[int, int], lexical_spans: dict[int, tuple[str, int]],
+) -> int:
+    index, tail = declaration.start(), ""
+    block_declaration = declaration.group() in {"fun", "class", "interface", "object"}
+    while index < len(code):
+        if index in lexical_spans:
+            kind, index = lexical_spans[index]
+            if kind in {"string", "char"}:
+                tail += "字面量"
+            continue
+        char = code[index]
+        if char in ";}":
+            break
         if char in "([{":
-            stack.append((char, index))
-        elif char in closing_to_opening and stack and stack[-1][0] == closing_to_opening[char]:
-            _, opening = stack.pop()
-            pairs[opening] = index
-    return pairs
+            if index not in pairs:
+                break
+            end = pairs[index] + 1
+            # 块声明在主体结束时终止，表达式声明继续扫描。
+            if char == "{" and block_declaration and "=" not in tail:
+                return end
+            tail += code[end - 1]
+            index = end
+            continue
+        if char == "\n":
+            next_code = code[index + 1:].lstrip()
+            if not (tail.rstrip().endswith(CONTINUATION_OPERATORS) or next_code.startswith(("{", ".", "?."))):
+                break
+            index += 1
+            continue
+        tail += char
+        index += 1
+    return index
+
+
+def _message_argument_spans(
+    code: str, pairs: dict[int, int], opening: int, function_name: str,
+) -> Iterator[tuple[int, int]]:
+    # 参数可以按名称换序，仅按真实归属豁免该参数。
+    message_name = "message" if function_name == "error" else "lazyMessage"
+    message_position = 0 if function_name == "error" else 1
+    closing, argument_start = pairs[opening], opening + 1
+    index, argument_index = argument_start, 0
+    while index <= closing:
+        if index == closing or code[index] == ",":
+            named = re.match(r"\s*([A-Za-z_]\w*)\s*=(?!=)", code[argument_start:index])
+            is_message = named.group(1) == message_name if named else argument_index == message_position
+            if is_message:
+                yield argument_start, index
+            argument_start = index + 1
+            argument_index += 1
+        index = pairs[index] + 1 if index in pairs else index + 1
+
+
+def _assertion_spans(code: str, pairs: dict[int, int]) -> Iterator[tuple[int, int, str]]:
+    reason = "check/require/assert/error"
+    for match in SYNTAX_CHECK_REQUIRE_PATTERN.finditer(code):
+        opening = match.end() - 1
+        if opening not in pairs:
+            continue
+        closing = pairs[opening]
+        if code[opening] == "{":
+            yield opening + 1, closing, reason
+            continue
+        function_name = match.group(0).split("(", 1)[0].strip()
+        for start, end in _message_argument_spans(code, pairs, opening, function_name):
+            yield start, end, reason
+        trailing = closing + 1
+        while trailing < len(code) and code[trailing].isspace():
+            trailing += 1
+        if function_name != "error" and trailing in pairs and code[trailing] == "{":
+            yield trailing + 1, pairs[trailing], reason
+
+
+def _call_spans(code: str, pairs: dict[int, int], patterns) -> Iterator[tuple[int, int, str]]:
+    for pattern, reason in patterns:
+        for match in pattern.finditer(code):
+            opening = match.end() - 1
+            if opening in pairs and code[opening] == "(":
+                yield opening + 1, pairs[opening], reason
 
 
 def syntax_exemption_spans(text: str) -> list[tuple[int, int, str]]:
     """只豁免实际调用参数或消息 lambda 内的文字，闭合后恢复界面文案检查。"""
     code = mask_kotlin_non_code(text)
     pairs = kotlin_delimiter_pairs(code)
-    spans: list[tuple[int, int, str]] = []
-
-    def add_span(opening: int, reason: str):
-        if opening in pairs:
-            spans.append((opening + 1, pairs[opening], reason))
-
-    for match in SYNTAX_LOG_PATTERN.finditer(code):
-        add_span(match.end() - 1, "Log.*")
-
-    for match in SYNTAX_CHECK_REQUIRE_PATTERN.finditer(code):
-        opening = match.end() - 1
-        if opening not in pairs:
-            continue
-        closing = pairs[opening]
-        function_name = match.group(0).split("(", 1)[0].split("{", 1)[0].strip()
-        if code[opening] == "{":
-            add_span(opening, "check/require/assert/error")
-        else:
-            # 参数可按名称换序；逐个参数确定归属，不能把首个逗号之后全部视为消息。
-            message_name = "message" if function_name == "error" else "lazyMessage"
-            message_position = 0 if function_name == "error" else 1
-            argument_start = opening + 1
-            argument_index = 0
-            index = opening + 1
-            while index <= closing:
-                if index == closing or code[index] == ",":
-                    named_argument = re.match(r"\s*([A-Za-z_]\w*)\s*=(?!=)", code[argument_start:index])
-                    is_message = (
-                        named_argument.group(1) == message_name
-                        if named_argument else argument_index == message_position
-                    )
-                    if is_message:
-                        spans.append((argument_start, index, "check/require/assert/error"))
-                    argument_start = index + 1
-                    argument_index += 1
-                index = pairs[index] + 1 if index in pairs else index + 1
-
-            trailing = closing + 1
-            while trailing < len(code) and code[trailing].isspace():
-                trailing += 1
-            if function_name != "error" and trailing < len(code) and code[trailing] == "{":
-                add_span(trailing, "check/require/assert/error")
-
-    for pattern, reason in ((SYNTAX_THROW_PATTERN, "throw"), (SYNTAX_DEPRECATED_PATTERN, "@Deprecated")):
-        for match in pattern.finditer(code):
-            if code[match.end() - 1] == "(":
-                add_span(match.end() - 1, reason)
+    spans = list(_call_spans(code, pairs, ((SYNTAX_LOG_PATTERN, "Log.*"),)))
+    spans.extend(_assertion_spans(code, pairs))
+    spans.extend(_call_spans(code, pairs, ((SYNTAX_THROW_PATTERN, "throw"), (SYNTAX_DEPRECATED_PATTERN, "@Deprecated"))))
     return spans
 
 
+def _inline_exempt_lines(text: str, spans: list[tuple[str, int, int]]) -> set[int]:
+    # URL 或字符串中的标记不算豁免，整行标记也作用于下一行。
+    lines = text.splitlines()
+    exempt = set()
+    for kind, start, end in spans:
+        if kind != "line_comment" or not INLINE_EXEMPT_PATTERN.search(text[start:end]):
+            continue
+        line = text.count("\n", 0, start) + 1
+        exempt.add(line)
+        if lines[line - 1].strip().startswith("//"):
+            exempt.add(line + 1)
+    return exempt
+
+
+def _exemption_reason(
+    position: int, lines: range, suppression: list[tuple[int, int]], inline: set[int],
+    syntax: list[tuple[int, int, str]],
+) -> str | None:
+    if any(start <= position < end for start, end in suppression):
+        return "suppress"
+    if any(line in inline for line in lines):
+        return "inline_comment"
+    return next((f"syntax_{reason}" for start, end, reason in syntax if start <= position < end), None)
+
+
 def extract_strings_from_kotlin_file(file_path: Path) -> list[HardcodedFinding]:
-    """深度解析单个 Kotlin 文件的字符串字面量并标记豁免状态。"""
+    """分析文件内的字面量和豁免，读取失败时报告具体文件。"""
     try:
         text = file_path.read_text(encoding="utf-8")
-    except Exception as e:
-        print(f"警告: 无法读取文件 {file_path}: {e}", file=sys.stderr)
-        return []
+    except (OSError, UnicodeError) as error:
+        raise KotlinSourceReadError(f"无法读取文件 {file_path}: {error}") from error
 
-    lines = text.splitlines(keepends=True)
-    clean_lines = [l.rstrip("\r\n") for l in lines]
-
-    # Level 2 作用域预计算
     suppression = compute_suppression_spans(text)
     if suppression == "ALL":
         return []
-
-    def is_suppressed_at(position: int) -> bool:
-        return any(start <= position < end for start, end in suppression)
-
     lexical_spans = kotlin_non_code_spans(text)
-    char_ends = {start: end for kind, start, end in lexical_spans if kind == "char"}
-    syntax_spans = syntax_exemption_spans(text)
-
-    def syntax_exemption_at(position: int) -> tuple[bool, str | None]:
-        reason = next((reason for start, end, reason in syntax_spans if start <= position < end), None)
-        return reason is not None, reason
-
-    # Level 1 只识别真实单行注释，URL 或示例字符串中的标记不构成豁免。
-    line_level1_exempt: dict[int, bool] = {}
-    for kind, start, end in lexical_spans:
-        if kind == "line_comment" and INLINE_EXEMPT_PATTERN.search(text[start:end]):
-            idx = text.count("\n", 0, start) + 1
-            line_level1_exempt[idx] = True
-            # 若整行均为注释，同时豁免下一行
-            if clean_lines[idx - 1].strip().startswith("//"):
-                line_level1_exempt[idx + 1] = True
-
-    findings: list[HardcodedFinding] = []
-    i = 0
-    n = len(text)
-    line = 1
-
-    in_block_comment = 0
-    in_line_comment = False
-
-    while i < n:
-        ch = text[i]
-
-        if ch == "\n":
-            line += 1
-            in_line_comment = False
-            i += 1
+    inline = _inline_exempt_lines(text, lexical_spans)
+    syntax = syntax_exemption_spans(text)
+    findings = []
+    for literal in iter_string_literals(text, lexical_spans):
+        if not CHINESE_CHAR_PATTERN.search(literal.text):
             continue
-
-        if in_line_comment:
-            i += 1
-            continue
-
-        # 单行注释起止
-        if in_block_comment == 0 and text[i : i + 2] == "//":
-            in_line_comment = True
-            i += 2
-            continue
-
-        # 多行块注释 (支持 Kotlin 嵌套块注释)
-        if text[i : i + 2] == "/*":
-            in_block_comment += 1
-            i += 2
-            continue
-        if in_block_comment > 0:
-            if text[i : i + 2] == "*/":
-                in_block_comment -= 1
-                i += 2
-            else:
-                i += 1
-            continue
-
-        if i in char_ends:
-            i = char_ends[i]
-            continue
-
-        # 多行原始字符串: """..."""
-        if text[i : i + 3] == '"""':
-            str_start_line = line
-            end_idx = text.find('"""', i + 3)
-            if end_idx == -1:
-                end_idx = n
-            content = text[i + 3 : end_idx]
-
-            if CHINESE_CHAR_PATTERN.search(content):
-                is_suppressed = is_suppressed_at(i)
-                is_l1 = any(line_level1_exempt.get(l, False) for l in range(str_start_line, line + content.count("\n") + 1))
-                is_l3, l3_reason = syntax_exemption_at(i)
-
-                is_exempt = is_suppressed or is_l1 or is_l3
-                reason = "suppress" if is_suppressed else ("inline_comment" if is_l1 else (f"syntax_{l3_reason}" if is_l3 else None))
-
-                clean_display = content.strip().replace("\n", " ")[:60]
-                findings.append(HardcodedFinding(file_path, str_start_line, clean_display, is_exempt, reason))
-
-            line += content.count("\n")
-            i = end_idx + 3
-            continue
-
-        # 普通单行字符串: "..." (感知模板插值与内部嵌套字符串)
-        if ch == '"':
-            str_start_line = line
-            j = i + 1
-            outer_chunks = []
-            curr_chunk = []
-            expr_depth = 0
-            nested_strings = []
-
-            while j < n:
-                if text[j] == "\n":
-                    break
-                if text[j] == "\\":
-                    if j + 1 < n:
-                        if expr_depth == 0:
-                            curr_chunk.append(text[j : j + 2])
-                        j += 2
-                        continue
-                if expr_depth == 0:
-                    if text[j] == '"':
-                        j += 1
-                        break
-                    elif text[j : j + 2] == "${":
-                        outer_chunks.append("".join(curr_chunk))
-                        curr_chunk = []
-                        expr_depth = 1
-                        j += 2
-                        continue
-                    else:
-                        curr_chunk.append(text[j])
-                        j += 1
-                        continue
-                else:
-                    # Inside template expression ${...}
-                    if text[j] == "{":
-                        expr_depth += 1
-                        j += 1
-                    elif text[j] == "}":
-                        expr_depth -= 1
-                        j += 1
-                    elif text[j] == '"':
-                        nested_start_line = line
-                        k = j + 1
-                        nested_chars = []
-                        while k < n and text[k] != "\n":
-                            if text[k] == "\\":
-                                if k + 1 < n:
-                                    nested_chars.append(text[k : k + 2])
-                                    k += 2
-                                    continue
-                            if text[k] == '"':
-                                k += 1
-                                break
-                            nested_chars.append(text[k])
-                            k += 1
-                        nested_content = "".join(nested_chars)
-                        if CHINESE_CHAR_PATTERN.search(nested_content):
-                            nested_strings.append((nested_start_line, nested_content, j))
-                        j = k
-                    elif text[j] == "'":
-                        k = j + 1
-                        while k < n and text[k] != "\n":
-                            if text[k] == "\\" and k + 1 < n:
-                                k += 2
-                                continue
-                            if text[k] == "'":
-                                k += 1
-                                break
-                            k += 1
-                        j = k
-                    else:
-                        j += 1
-
-            outer_chunks.append("".join(curr_chunk))
-            full_outer = text[i + 1 : j - 1]
-            outer_text_only = "".join(outer_chunks)
-
-            # 1. 记录嵌套在模板内的中文字符串
-            for nest_line, nest_text, nest_position in nested_strings:
-                is_suppressed = is_suppressed_at(nest_position)
-                is_l1 = line_level1_exempt.get(nest_line, False)
-                is_l3, l3_reason = syntax_exemption_at(nest_position)
-                is_exempt = is_suppressed or is_l1 or is_l3
-                reason = "suppress" if is_suppressed else ("inline_comment" if is_l1 else (f"syntax_{l3_reason}" if is_l3 else None))
-                findings.append(HardcodedFinding(file_path, nest_line, nest_text, is_exempt, reason))
-
-            # 2. 若外层字符串字面量自身包含中文，记录外层字符串
-            if CHINESE_CHAR_PATTERN.search(outer_text_only):
-                is_suppressed = is_suppressed_at(i)
-                is_l1 = line_level1_exempt.get(str_start_line, False)
-                is_l3, l3_reason = syntax_exemption_at(i)
-                is_exempt = is_suppressed or is_l1 or is_l3
-                reason = "suppress" if is_suppressed else ("inline_comment" if is_l1 else (f"syntax_{l3_reason}" if is_l3 else None))
-                findings.append(HardcodedFinding(file_path, str_start_line, full_outer, is_exempt, reason))
-
-            i = j
-            continue
-
-        i += 1
-
+        reason = _exemption_reason(literal.offset, literal.lines, suppression, inline, syntax)
+        display = literal.source_text
+        if literal.raw:
+            display = display.strip().replace("\n", " ")[:60]
+        findings.append(HardcodedFinding(file_path, literal.lines.start, display, reason is not None, reason))
     return findings
 
 
@@ -501,19 +259,21 @@ def load_baseline(baseline_file: Path) -> Counter[tuple[str, str]]:
 
     try:
         data = json.loads(baseline_file.read_text(encoding="utf-8"))
-        entries = data.get("entries", [])
+        if not isinstance(data, dict) or not isinstance(entries := data.get("entries", []), list):
+            raise ValueError("基线需包含 entries 列表")
         pool: Counter[tuple[str, str]] = Counter()
-        for e in entries:
-            f = e.get("file", "").strip()
-            # 统一相对路径
-            if f.startswith("./"):
-                f = f[2:]
-            t = e.get("text", "")
-            if f and t:
-                pool[(f, t)] += 1
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ValueError("基线条目必须是对象")
+            filename, text = entry.get("file", ""), entry.get("text", "")
+            if not isinstance(filename, str) or not isinstance(text, str):
+                raise ValueError("基线条目的 file 和 text 必须是字符串")
+            filename = filename.strip().removeprefix("./")
+            if filename and text:
+                pool[(filename, text)] += 1
         return pool
-    except Exception as e:
-        print(f"警告: 解析基线文件失败 ({e})，将不加载基线。", file=sys.stderr)
+    except (OSError, ValueError) as error:
+        print(f"警告: 解析基线文件失败 ({error})，将不加载基线。", file=sys.stderr)
         return Counter()
 
 
@@ -599,7 +359,14 @@ def main() -> int:
     parser.add_argument("--generate-baseline", help="根据当前扫描结果直接输出到指定基线 JSON 文件")
     parser.add_argument("--verbose", "-v", action="store_true", help="输出详细豁免信息")
     args = parser.parse_args()
+    try:
+        return _run_scan(args)
+    except KotlinSourceReadError as error:
+        print(f"扫描失败: {error}", file=sys.stderr)
+        return 2
 
+
+def _run_scan(args: argparse.Namespace) -> int:
     targets = [Path(p).resolve() for p in args.paths] if args.paths else None
     baseline_path = Path(args.baseline).resolve()
 

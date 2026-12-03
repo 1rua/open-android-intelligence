@@ -1,7 +1,11 @@
 package com.openandroidintelligence.gateway.remote.transport
 
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.gateway.remote.protocol.RemoteConnectionBinding
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
@@ -10,6 +14,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.IOException
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class RtcDataChannelTransportTest {
@@ -71,6 +76,83 @@ class RtcDataChannelTransportTest {
         assertEquals(1, port.closeCount)
         assertNull(port.listener)
         assertTrue(runCatching { carrier.sendCiphertext(byteArrayOf(1)) }.exceptionOrNull() is RtcTransportException)
+    }
+
+    @Test
+    fun closeReportsAndIsolatesCleanupFailures() = runTest {
+        val nativePort = FakeRtcPort(RtcChannelState.OPEN)
+        val port = object : RtcDataChannelPort by nativePort {
+            override fun observe(observer: RtcDataChannelPort.Observer?) {
+                // 保留旧监听，验证即使注销失败，迟到的回调也不会重新打开载体。
+                if (observer == null) throw IOException("模拟注销失败")
+                nativePort.observe(observer)
+            }
+
+            override fun close() {
+                nativePort.close()
+                throw IOException("模拟端口关闭失败")
+            }
+        }
+        val closeCodes = mutableListOf<String>()
+        val diagnostics = mutableListOf<String>()
+        val previousSink = GatewayLog.sink
+        GatewayLog.sink = { tag, message -> if (tag == "RtcTransport") diagnostics += message }
+        try {
+            val carrier = RtcDataChannelTransport(port.identity, port, backgroundScope)
+            carrier.onClose { error("模拟关闭回调失败") }
+            carrier.onClose { closeCodes += it }
+            carrier.close()
+            carrier.close()
+            nativePort.changeState(RtcChannelState.OPEN)
+
+            assertFalse(carrier.stats().connected)
+            assertEquals(1, nativePort.closeCount)
+            assertEquals(listOf("RTC_CLOSED"), closeCodes)
+            assertEquals(
+                listOf("RTC_PORT_UNREGISTER_FAILED", "RTC_PORT_CLOSE_FAILED", "RTC_CLOSE_CALLBACK_FAILED"),
+                diagnostics,
+            )
+        } finally {
+            GatewayLog.sink = previousSink
+        }
+    }
+
+    @Test
+    fun callbackCancellationPropagatesAfterRemainingCloseCallbacks() = runTest {
+        val port = FakeRtcPort(RtcChannelState.OPEN)
+        val carrier = RtcDataChannelTransport(port.identity, port, backgroundScope)
+        val closed = mutableListOf<String>()
+        val cancellation = CancellationException("模拟关闭回调取消")
+        carrier.onClose { throw cancellation }
+        carrier.onClose { closed += it }
+
+        assertSame(cancellation, assertThrows(CancellationException::class.java) { carrier.close() })
+        assertEquals(listOf("RTC_CLOSED"), closed)
+        assertEquals(1, port.closeCount)
+        assertFalse(carrier.stats().connected)
+    }
+
+    @Test
+    fun ownerCancellationClosesThePortAndEndsAnOpenWaiter() = runTest {
+        val owner = Job(backgroundScope.coroutineContext[Job])
+        val port = FakeRtcPort()
+        val scope = CoroutineScope(backgroundScope.coroutineContext + owner)
+        val carrier = RtcDataChannelTransport(port.identity, port, scope)
+        val closeCodes = mutableListOf<String>()
+        carrier.onClose { closeCodes += it }
+        val stale = checkNotNull(port.listener)
+        val waiting = async { runCatching { carrier.awaitOpen() }.exceptionOrNull() }
+        runCurrent()
+        assertFalse(waiting.isCompleted)
+
+        owner.cancelAndJoin()
+        stale.onStateChanged(port.identity, RtcChannelState.OPEN)
+
+        assertEquals("RTC_OWNER_CANCELLED", (waiting.await() as RtcTransportException).code)
+        assertEquals(listOf("RTC_OWNER_CANCELLED"), closeCodes)
+        assertEquals(1, port.closeCount)
+        assertNull(port.listener)
+        assertFalse(carrier.stats().connected)
     }
 
     @Test

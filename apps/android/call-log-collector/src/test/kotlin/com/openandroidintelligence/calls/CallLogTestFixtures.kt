@@ -11,7 +11,6 @@ import com.openandroidintelligence.capability.CallHistoryPolicy
 import com.openandroidintelligence.capability.CallLogSyncInterval
 import com.openandroidintelligence.capability.CallNumberPresentation
 import com.openandroidintelligence.capability.CapabilityAvailability
-import com.openandroidintelligence.capability.CapabilityFilter
 import com.openandroidintelligence.capability.CapabilityGrant
 import com.openandroidintelligence.capability.DataSyncMode
 import com.openandroidintelligence.capability.DefaultAgentRequestAuthorizer

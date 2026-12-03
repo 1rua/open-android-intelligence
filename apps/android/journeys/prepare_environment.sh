@@ -18,7 +18,8 @@ export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$TOOLCHAINS_ROOT/androi
 export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
 export ANDROID_USER_HOME="${ANDROID_USER_HOME:-/tmp/android-user-home}"
 ANDROID_CLI_BIN="${ANDROID_CLI_BIN:-$(command -v android || echo "$HOME/.local/bin/android")}"
-export PATH="${JAVA_HOME:+$JAVA_HOME/bin:}$(dirname "$ANDROID_CLI_BIN"):$HOME/.local/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+android_cli_dir=$(dirname -- "$ANDROID_CLI_BIN")
+export PATH="${JAVA_HOME:+$JAVA_HOME/bin:}$android_cli_dir:$HOME/.local/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
 mkdir -p "$ANDROID_USER_HOME"
 
 echo "=== [1/5] Checking Toolchain & Binaries ==="

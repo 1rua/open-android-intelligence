@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import argparse
 import os
+import subprocess
 import sys
 import time
 import traceback
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
 
 # 保证以 `python3 tools/e2e/run.py` 方式直接执行时能解析 `tools.e2e.*` 包
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -28,6 +30,25 @@ from tools.e2e.core import (
     write_html_report,
 )
 from tools.e2e.scenarios import SCENARIOS
+
+
+@dataclass(frozen=True)
+class ScenarioResult:
+    """场景结果，分别保留执行、清理和报告生成的异常。"""
+
+    scenario: str
+    step_count: int
+    duration_seconds: float
+    report_path: Path
+    report_size_bytes: int
+    execution_error: Exception | None
+    cleanup_error: Exception | None
+    report_error: Exception | None
+    error_summary: str
+
+    @property
+    def passed(self) -> bool:
+        return all(error is None for error in (self.execution_error, self.cleanup_error, self.report_error))
 
 
 def _parse_scenarios(raw_items: Sequence[str]) -> list[str]:
@@ -110,149 +131,155 @@ def _format_rel_path(path: Path, repo_root: Path) -> str:
         return path.as_posix()
 
 
-def _run_single_scenario(
-    scenario_name: str,
-    args: argparse.Namespace,
-    repo_root: Path,
-    report_dir: Path,
-) -> int:
-    """执行单个 E2E 场景，确保无论成败都在 finally 中写报告并释放隔离环境。"""
-    scenario_module = SCENARIOS[scenario_name]
-    driver = AdbAndroidDriver(serial=args.device, repo_root=repo_root)
-    wait = SmartWait(driver)
-    evidence = EvidenceRecorder(driver=driver)
-    auth_mgr = AuthEnvironmentManager(
-        mode=args.auth_mode,
+def _run_on_device(
+    scenario_name: str, args: argparse.Namespace, evidence: EvidenceRecorder,
+    driver: AdbAndroidDriver, auth: IsolatedAuthEndpoint, report_dir: Path,
+) -> None:
+    driver.ensure_device_connected()
+    evidence.driver = driver
+    clear_app_state = args.clear_app_state if args.clear_app_state is not None else auth.mode != "snapshot"
+    if args.verbose:
+        print(f"[E2E] 开始执行场景 {scenario_name} (auth_mode={auth.mode}, clear={clear_app_state}) ...", file=sys.stderr)
+    ctx = E2ERuntimeContext(
         driver=driver,
-        repo_root=repo_root,
-        snapshot_name=args.snapshot,
-        avd_name=args.avd,
+        wait=SmartWait(driver),
+        evidence=evidence,
+        auth=auth,
+        repo_root=driver.repo_root,
+        report_dir=report_dir,
+        expect_reply=args.expect_reply,
+        clear_app_state=clear_app_state,
+        verbose=args.verbose,
+    )
+    SCENARIOS[scenario_name].run(ctx)
+
+
+def _print_traceback(verbose: bool, evidence: EvidenceRecorder) -> None:
+    if verbose:
+        print(evidence.redact_text(traceback.format_exc()), file=sys.stderr, end="")
+
+
+def _close_environment(
+    auth_mgr: AuthEnvironmentManager, evidence: EvidenceRecorder, verbose: bool,
+) -> Exception | None:
+    try:
+        auth_mgr.close()
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        # 清理可能已断开设备，保留异常堆栈即可，避免再次等待 ADB。
+        evidence.driver = None
+        evidence.capture_failure_step("隔离环境清理失败", exc)
+        _print_traceback(verbose, evidence)
+        return exc
+    return None
+
+
+def _write_scenario_report(
+    scenario: str, args: argparse.Namespace, report_dir: Path,
+    evidence: EvidenceRecorder, auth: IsolatedAuthEndpoint | None,
+    device: str, passed: bool, duration_sec: float,
+) -> tuple[Path, int, Exception | None]:
+    metadata = {
+        "scenario": scenario,
+        "auth_mode": auth.mode if auth is not None else args.auth_mode,
+        "origin": auth.origin if auth is not None else "",
+        "host_name": auth.host_name if auth is not None else "",
+        "snapshot": args.snapshot,
+        "device": device,
+        "expect_reply": args.expect_reply,
+        "duration_seconds": round(duration_sec, 3),
+        "step_count": len(evidence.steps),
+        "max_report_bytes": MAX_REPORT_BYTES,
+    }
+    try:
+        path = write_html_report(report_dir, scenario, passed, evidence.steps, metadata=metadata, secrets=evidence.secrets)
+        return path, path.stat().st_size, None
+    except (OSError, RuntimeError, TypeError, ValueError) as report_exc:
+        _print_traceback(args.verbose, evidence)
+        return report_dir / "report.html", 0, report_exc
+
+
+def _summarize_errors(evidence: EvidenceRecorder, errors: Sequence[tuple[str, Exception | None]]) -> str:
+    return "；".join(
+        f"{label}：{' '.join(evidence.redact_text(str(error) or type(error).__name__).splitlines())[:160]}"
+        for label, error in errors
+        if error is not None
     )
 
-    started = time.monotonic()
-    auth: IsolatedAuthEndpoint | None = None
-    passed = False
-    failure_exc: Exception | None = None
-    report_path: Path | None = None
 
+def _run_single_scenario(
+    scenario_name: str, args: argparse.Namespace, repo_root: Path, report_dir: Path,
+) -> ScenarioResult:
+    driver = AdbAndroidDriver(serial=args.device, repo_root=repo_root)
+    evidence = EvidenceRecorder()
+    auth_mgr = AuthEnvironmentManager(
+        mode=args.auth_mode, driver=driver, repo_root=repo_root, snapshot_name=args.snapshot, avd_name=args.avd,
+    )
+    started = time.monotonic()
+    auth = None
+    execution_error = None
     try:
+        # 只有快照策略允许由明确指定的 AVD 冷启动设备。
+        if not args.avd or args.auth_mode == "local-sim":
+            driver.ensure_device_connected()
         if args.verbose:
             print(f"[E2E] 启动隔离认证环境 (mode={args.auth_mode}) ...", file=sys.stderr)
         auth = auth_mgr.start()
-        driver.ensure_device_connected()
-
-        clear_app_state = (
-            bool(args.clear_app_state)
-            if args.clear_app_state is not None
-            else (auth.mode != "snapshot")
-        )
-        ctx = E2ERuntimeContext(
-            driver=driver,
-            wait=wait,
-            evidence=evidence,
-            auth=auth,
-            repo_root=repo_root,
-            report_dir=report_dir,
-            expect_reply=args.expect_reply,
-            clear_app_state=clear_app_state,
-            verbose=args.verbose,
-        )
-        if args.verbose:
-            print(
-                f"[E2E] 开始执行场景 {scenario_name} (auth_mode={auth.mode}, clear={clear_app_state}) ...",
-                file=sys.stderr,
-            )
-        scenario_module.run(ctx)
-        passed = True
-    except Exception as exc:
-        failure_exc = exc
+        evidence.add_secret(auth.fixture_token)
+        _run_on_device(scenario_name, args, evidence, driver, auth, report_dir)
+    except (AssertionError, OSError, RuntimeError, subprocess.SubprocessError, ValueError) as exc:
+        execution_error = exc
         evidence.capture_failure_step(f"场景 {scenario_name} 执行失败", exc)
-        if args.verbose:
-            traceback.print_exc(file=sys.stderr)
+        _print_traceback(args.verbose, evidence)
     finally:
-        duration_sec = time.monotonic() - started
-        metadata = {
-            "scenario": scenario_name,
-            "auth_mode": auth.mode if auth is not None else args.auth_mode,
-            "origin": auth.origin if auth is not None else "",
-            "host_name": auth.host_name if auth is not None else "",
-            "snapshot": args.snapshot,
-            "device": getattr(driver, "serial", None) or args.device or "auto",
-            "expect_reply": args.expect_reply,
-            "duration_seconds": round(duration_sec, 3),
-            "step_count": len(evidence.steps),
-            "max_report_bytes": MAX_REPORT_BYTES,
-        }
-        try:
-            report_path = write_html_report(
-                report_dir,
-                scenario_name,
-                passed,
-                evidence.steps,
-                metadata=metadata,
-                secrets=evidence.secrets,
-            )
-        except Exception as report_exc:
-            if failure_exc is None:
-                failure_exc = report_exc
-                passed = False
-            if args.verbose:
-                traceback.print_exc(file=sys.stderr)
-        finally:
-            try:
-                auth_mgr.close()
-            except Exception:
-                if args.verbose:
-                    traceback.print_exc(file=sys.stderr)
+        cleanup_error = _close_environment(auth_mgr, evidence, args.verbose)
 
-    duration_sec = time.monotonic() - started
-    steps_count = len(evidence.steps)
-    if report_path is not None and report_path.is_file():
-        size_mb = report_path.stat().st_size / (1024 * 1024)
-        rel_report = _format_rel_path(report_path, repo_root)
-    else:
-        size_mb = 0.0
-        rel_report = _format_rel_path(report_dir / "report.html", repo_root)
-
-    if passed:
-        print(
-            f"PASS | scenario={scenario_name} | steps={steps_count} | "
-            f"duration={duration_sec:.2f}s | report_size={size_mb:.2f}MB | report={rel_report}"
-        )
-        return 0
-
-    err_summary = " ".join(str(failure_exc or "未知异常").splitlines())[:160]
-    print(
-        f"FAIL | scenario={scenario_name} | steps={steps_count} | "
-        f"duration={duration_sec:.2f}s | report_size={size_mb:.2f}MB | "
-        f"report={rel_report} | error={err_summary}"
+    report_path, report_size_bytes, report_error = _write_scenario_report(
+        scenario_name, args, report_dir, evidence, auth, driver.serial or "auto",
+        execution_error is None and cleanup_error is None, time.monotonic() - started,
     )
-    return 1
+    return ScenarioResult(
+        scenario_name, len(evidence.steps), time.monotonic() - started, report_path, report_size_bytes,
+        execution_error, cleanup_error, report_error,
+        _summarize_errors(evidence, (
+            ("执行失败", execution_error), ("隔离环境清理失败", cleanup_error), ("报告生成失败", report_error),
+        )),
+    )
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """CLI 主入口，执行指定场景并返回进程退出码。"""
+def _print_result(result: ScenarioResult, repo_root: Path) -> None:
+    status = "PASS" if result.passed else "FAIL"
+    error = "" if result.passed else f" | error={result.error_summary}"
+    size_mb = result.report_size_bytes / (1024 * 1024)
+    print(
+        f"{status} | scenario={result.scenario} | steps={result.step_count} | "
+        f"duration={result.duration_seconds:.2f}s | report_size={size_mb:.2f}MB | "
+        f"report={_format_rel_path(result.report_path, repo_root)}{error}"
+    )
+
+
+def run_scenarios(argv: Sequence[str] | None = None) -> Iterator[ScenarioResult]:
+    """按 CLI 参数逐个执行场景，返回结构化结果且不向标准输出打印摘要。"""
     parser = _build_parser()
     args = parser.parse_args(argv)
     scenario_names = _parse_scenarios(args.scenario)
 
     repo_root = resolve_repo_root()
-    raw_report_dir = Path(args.report_dir)
-    base_report_dir = (
-        raw_report_dir if raw_report_dir.is_absolute() else (repo_root / raw_report_dir)
-    )
-
-    overall_exit = 0
+    base_report_dir = repo_root / args.report_dir
     for scenario_name in scenario_names:
         target_dir = (
-            base_report_dir
-            if len(scenario_names) == 1
-            else (base_report_dir / scenario_name)
+            base_report_dir if len(scenario_names) == 1 else base_report_dir / scenario_name
         )
-        rc = _run_single_scenario(scenario_name, args, repo_root, target_dir)
-        if rc != 0:
-            overall_exit = rc
-    return overall_exit
+        yield _run_single_scenario(scenario_name, args, repo_root, target_dir)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI 主入口，执行指定场景并返回进程退出码。"""
+    repo_root = resolve_repo_root()
+    passed = True
+    for result in run_scenarios(argv):
+        _print_result(result, repo_root)
+        passed = passed and result.passed
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

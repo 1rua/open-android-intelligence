@@ -12,7 +12,6 @@ import com.openandroidintelligence.mobile.settings.SectionLabel
 import com.openandroidintelligence.mobile.settings.SettingsPageColumn
 import com.openandroidintelligence.mobile.settings.SettingsPageScaffold
 import com.openandroidintelligence.mobile.updates.InstalledAppBuild
-import com.openandroidintelligence.mobile.updates.appBuildChannelLabel
 import com.openandroidintelligence.mobile.updates.installedAppBuild
 
 @Composable

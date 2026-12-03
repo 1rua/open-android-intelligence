@@ -6,14 +6,8 @@ import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.kernel.*
 import com.openandroidintelligence.mobile.BuildConfig
-import com.openandroidintelligence.mobile.TestDocumentKeys
 import java.io.File
-import java.io.IOException
-import java.time.Instant
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue

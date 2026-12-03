@@ -16,6 +16,7 @@ import android.view.accessibility.AccessibilityWindowInfo
 import java.lang.ref.WeakReference
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import com.openandroidintelligence.control.ScreenBounds
 import com.openandroidintelligence.control.ScreenHostRegistry
 import com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry
@@ -409,11 +410,19 @@ private fun ScreenWindowState.isCompatibleOwnOverlay(ownPackage: String): Boolea
         (packageName == null || packageName == ownPackage)
 
 @Suppress("DEPRECATION")
-private fun recycleWindowInfo(value: AccessibilityWindowInfo) {
-    try { value.recycle() } catch (_: RuntimeException) { }
-}
+private fun recycleWindowInfo(value: AccessibilityWindowInfo) =
+    recycleAccessibilityResource("SCREEN_WINDOW_RECYCLE_FAILED", value::recycle)
 
 @Suppress("DEPRECATION")
-private fun recycleWindowInfo(value: AccessibilityNodeInfo) {
-    try { value.recycle() } catch (_: RuntimeException) { }
+private fun recycleWindowInfo(value: AccessibilityNodeInfo) =
+    recycleAccessibilityResource("SCREEN_NODE_RECYCLE_FAILED", value::recycle)
+
+/** 兼容旧版 Android 对重复回收抛出的状态异常，诊断只记录固定分类。 */
+private inline fun recycleAccessibilityResource(failureCode: String, recycle: () -> Unit) {
+    try {
+        recycle()
+    } catch (failure: IllegalStateException) {
+        if (failure is CancellationException) throw failure
+        Log.w("ScreenAccessibility", failureCode)
+    }
 }

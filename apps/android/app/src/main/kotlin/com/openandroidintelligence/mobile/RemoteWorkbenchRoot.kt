@@ -11,8 +11,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -42,7 +40,6 @@ import com.openandroidintelligence.conversation.voice.*
 import com.openandroidintelligence.conversation.workbench.WorkbenchScreen
 import com.openandroidintelligence.conversation.workbench.WorkspaceConversationGroup
 import com.openandroidintelligence.conversation.workbench.WorkspaceMenuState
-import com.openandroidintelligence.mobile.settings.appearance.AppearanceSettingsScreen
 import com.openandroidintelligence.ui.resources.R as UiR
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicBoolean

@@ -12,6 +12,8 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
+import itertools
 import os
 import subprocess
 import sys
@@ -20,48 +22,27 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+def _load_ci_tool(name: str):
+    path = Path(__file__).resolve().with_name("ci") / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"ci_{name}", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def get_git_diff_files(since_ref: str | None) -> list[str]:
-    cmd = ["git", "-C", str(REPO_ROOT), "diff", "--name-only"]
-    if since_ref:
-        cmd.append(since_ref)
-    else:
-        # 尝试对比 origin/dev，如果不存在则对比 HEAD~1，最后对比工作区
-        try:
-            res = subprocess.run(["git", "-C", str(REPO_ROOT), "merge-base", "origin/dev", "HEAD"], capture_output=True, text=True, check=True)
-            base = res.stdout.strip()
-            cmd.append(f"{base}...HEAD")
-        except Exception:
-            try:
-                subprocess.run(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD~1"], capture_output=True, check=True)
-                cmd.append("HEAD~1")
-            except Exception:
-                pass
-    
+    classifier = _load_ci_tool("impact")
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        files = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-        # 同时检查未跟踪和当前暂存/未暂存的文件
-        status_res = subprocess.run(["git", "-C", str(REPO_ROOT), "status", "--porcelain"], capture_output=True, text=True, check=True)
-        for line in status_res.stdout.splitlines():
-            if len(line) > 3:
-                f = line[3:].strip()
-                if " -> " in f:
-                    f = f.split(" -> ")[1].strip()
-                if f and f not in files:
-                    files.append(f)
-        return sorted(list(set(files)))
-    except Exception as e:
-        print(f"警告: 无法获取 git diff ({e})，将回退为全量范围。", file=sys.stderr)
+        return sorted({path for _, path in classifier.local_changed_paths(REPO_ROOT, since_ref)})
+    except classifier.GitInspectionError as error:
+        print(f"警告: {error}，将回退为全量范围。", file=sys.stderr)
         return []
+
 
 def analyze_impact(changed_files: list[str]) -> dict[str, bool]:
     """本地与 CI 使用同一影响图，未知改动扩大范围且不再启动旧服务。"""
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("ci_impact", REPO_ROOT / "tools/ci/impact.py")
-    classifier = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(classifier)
+    classifier = _load_ci_tool("impact")
     plan = classifier.classify(
         [("M", path) for path in changed_files],
         allow_app_regressions=True,
@@ -94,17 +75,6 @@ def run_command(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | N
     return res.returncode
 
 
-def load_android_planner():
-    """Load the shared Android task planner used by CI."""
-    import importlib.util
-
-    path = REPO_ROOT / "tools/ci/android_tasks.py"
-    spec = importlib.util.spec_from_file_location("ci_android_tasks", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 # 旧的布尔影响标记到 CI lane 的映射。保留这层映射是为了不改变
 # analyze_impact 的既有语义（以及据此写成的回归测试），同时让真正的
 # 任务清单只存在一份。
@@ -124,13 +94,7 @@ def android_app_sections(changed_files: list[str]) -> list[str] | None:
     the change is full-scope or cannot be classified — the local runner must not
     be more optimistic than CI.
     """
-    import importlib.util
-
-    path = REPO_ROOT / "tools/ci/impact.py"
-    spec = importlib.util.spec_from_file_location("ci_impact", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    result = module.classify(
+    result = _load_ci_tool("impact").classify(
         [("M", changed) for changed in changed_files],
         allow_app_regressions=True,
     )
@@ -154,7 +118,7 @@ def android_test_invocations(
     safety check and must not disappear just because a change happened to be
     app-only or module-only.
     """
-    planner = load_android_planner()
+    planner = _load_ci_tool("android_tasks")
     invocations: list[list[str]] = []
 
     if level == "full":
@@ -192,87 +156,72 @@ def android_test_invocations(
     return invocations
 
 
+def _static_checks(level: str, impact: dict[str, bool]):
+    yield "阶段 1: 静态安全与契约门禁", ["npm", "run", "lock:check"]
+    has_android_impact = impact.get("is_full_required") or any(
+        value for key, value in impact.items() if key.startswith("affects_android_")
+    )
+    if not has_android_impact and level != "full":
+        return
+    yield "阶段 1.1: 源码级硬编码中文扫描", [sys.executable, "tools/check_hardcoded_chinese.py"]
+    if level in ("pr", "full"):
+        yield "阶段 1.2: XML 资源完整性校验", [sys.executable, "tools/test_string_resources_integrity.py"]
+
+
+def _component_checks(level: str, impact: dict[str, bool]):
+    if impact["affects_plugins"] or level == "full":
+        yield "插件工具与清单回归", ["npm", "test", "--prefix", "plugin-tooling"]
+    if impact.get("affects_phone_mcp") or level == "full":
+        # 快速反馈不编译 Android，PR 和全量验证包含 Kotlin 门面互通。
+        phone_mcp_task = "test:phone-mcp:unit" if level == "fast" else "test:phone-mcp"
+        yield "手机 MCP 官方 SDK 与桥接回归", ["npm", "run", phone_mcp_task]
+    if impact.get("affects_configuration") or level == "full":
+        yield "CI 规划与门禁自身回归", [
+            sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+            "tools/test_smart_test.py", "tools/test_ci_planning.py", "tools/test_ci_android_planning.py",
+            "tools/test_ci_workflow_wiring.py", "tools/test_android_jvm_reuse.py",
+            "tools/test_android_app_performance.py", "tools/test_check_hardcoded_chinese.py",
+            "tools/test_check_hardcoded_chinese_assertions.py", "tools/test_check_hardcoded_chinese_syntax.py",
+            "tools/test_test_string_resources_integrity.py", "tools/test_verify_pr_source.py",
+        ]
+    if impact.get("affects_remote") or level == "full":
+        # 固定 ACP 投影观察独立于旧 Core，不作为后台委派放行门禁。
+        yield "固定 ACP 投影关闭风险观察", ["npm", "run", "test:remote"]
+        yield "固定 Remote 服务端回归", ["npm", "test", "--prefix", "tools/remote-server"]
+
+
+def _run_android_checks(level: str, impact: dict[str, bool], app_sections: list[str] | None) -> int:
+    android_dir = REPO_ROOT / "apps/android"
+    invocations = android_test_invocations(level, impact, app_sections)
+    if not (android_dir / "gradlew").is_file():
+        print("验证失败: 找不到 apps/android/gradlew，无法执行 Android 门禁。", file=sys.stderr)
+        return 1
+    for android_tasks in invocations:
+        print(f"\n--- 阶段 4: Android 增量测试 [{len(android_tasks)} 个参数] ---")
+        return_code = run_command(["./gradlew", *android_tasks], cwd=android_dir)
+        if return_code != 0:
+            return return_code
+    return 0
+
+
 def execute_strategy(
     level: str, impact: dict[str, bool], app_sections: list[str] | None = None
 ) -> int:
     print(f"=== 智能测试验证计划 [Level: {level.upper()}] ===")
     print(f"影响范围评估: {impact}")
 
-    # 1. 基础门禁 (任何代码修改必跑)
-    print("\n--- 阶段 1: 静态安全与契约门禁 ---")
-    ret = run_command(["npm", "run", "lock:check"])
-    if ret != 0:
-        return ret
+    for heading, command in itertools.chain(_static_checks(level, impact), _component_checks(level, impact)):
+        print(f"\n--- {heading} ---")
+        return_code = run_command(command)
+        if return_code != 0:
+            return return_code
 
-    has_android_impact = impact.get("is_full_required") or any(
-        value for key, value in impact.items() if key.startswith("affects_android_")
-    )
-
-    if has_android_impact or level == "full":
-        # 1.1 源码级硬编码中文扫描 (fast / pr / full 均强制执行)
-        print("\n--- 阶段 1.1: 源码级硬编码中文扫描 (check_hardcoded_chinese) ---")
-        ret = run_command([sys.executable, "tools/check_hardcoded_chinese.py"])
-        if ret != 0:
-            return ret
-
-        # 1.2 XML 资源完整性与命名冲突校验 (PR 准入与全量回归强制执行)
-        if level in ("pr", "full"):
-            print("\n--- 阶段 1.2: XML 资源完整性校验 (test_string_resources_integrity) ---")
-            ret = run_command([sys.executable, "tools/test_string_resources_integrity.py"])
-            if ret != 0:
-                return ret
-
-    # Plugin tooling tests cover plugin source, manifests, schemas, and packaging policy.
-    if impact["affects_plugins"] or level == "full":
-        print("\n--- 插件工具与清单回归 ---")
-        ret = run_command(["npm", "test", "--prefix", "plugin-tooling"])
-        if ret != 0:
-            return ret
-
-    if impact.get("affects_phone_mcp") or level == "full":
-        print("\n--- 手机 MCP 官方 SDK 与桥接回归 ---")
-        # 快速反馈不编译 Android；PR/Full 必须包含真实 Kotlin 门面互通。
-        ret = run_command(["npm", "run", "test:phone-mcp:unit" if level == "fast" else "test:phone-mcp"])
-        if ret != 0:
-            return ret
-
-    if impact.get("affects_configuration") or level == "full":
-        print("\n--- CI 规划与门禁自身回归 ---")
-        ret = run_command([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
-            "tools/test_smart_test.py", "tools/test_ci_planning.py", "tools/test_android_jvm_reuse.py",
-            "tools/test_android_app_performance.py", "tools/test_check_hardcoded_chinese.py",
-            "tools/test_test_string_resources_integrity.py", "tools/test_verify_pr_source.py"])
-        if ret != 0:
-            return ret
-
-    # 固定 ACP 投影观察独立于旧 Core，不作为后台委派放行门禁。
-    if impact.get("affects_remote") or level == "full":
-        print("\n--- 固定 ACP 投影关闭风险观察 ---")
-        ret = run_command(["npm", "run", "test:remote"])
-        if ret != 0:
-            return ret
-        ret = run_command(["npm", "test", "--prefix", "tools/remote-server"])
-        if ret != 0:
-            return ret
-
-    # 4. Android 模块化精准测试
-    #
-    # 任务选择由 tools/ci/android_tasks.py 统一提供，CI 与本地取同一份分组，
-    # 避免“本地跑一套、流水线跑另一套”造成的漏测。
-    android_dir = REPO_ROOT / "apps/android"
-    invocations = android_test_invocations(level, impact, app_sections)
-
-    if (android_dir / "gradlew").exists():
-        for android_tasks in invocations:
-            print(f"\n--- 阶段 4: Android 增量测试 [{len(android_tasks)} 个参数] ---")
-            # 让 Gradle 用满本机核数；--max-workers=2 是 CI 串行时代的遗留，
-            # 在本地只会让独立模块的测试任务排队等待。
-            ret = run_command(["./gradlew"] + android_tasks, cwd=android_dir)
-            if ret != 0:
-                return ret
-
+    return_code = _run_android_checks(level, impact, app_sections)
+    if return_code != 0:
+        return return_code
     print("\n✅ 所有阶段验证通过！")
     return 0
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="智能增量测试与多级验证运行器")
@@ -291,6 +240,7 @@ def main() -> int:
     # PR 级与 CI 取同一份域选择：CI 收窄到什么范围，本地就复现什么范围。
     sections = android_app_sections(changed_files) if args.level == "pr" else None
     return execute_strategy(args.level, impact, sections)
+
 
 if __name__ == "__main__":
     sys.exit(main())

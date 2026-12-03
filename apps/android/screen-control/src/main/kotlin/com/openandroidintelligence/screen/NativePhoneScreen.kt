@@ -4,10 +4,8 @@ import android.app.KeyguardManager
 import android.content.Context
 import android.graphics.*
 import android.os.Build
-import com.openandroidintelligence.capability.ScreenCaptureOutcome
 import com.openandroidintelligence.control.*
 import com.openandroidintelligence.control.remote.*
-import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap

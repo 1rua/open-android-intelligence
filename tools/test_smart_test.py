@@ -1,5 +1,6 @@
 """验证 Remote、手机和 Android 的测试选路与失败传播。"""
 import importlib.util
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,48 @@ def load_runner():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize("since", [None, "HEAD"])
+def test_worktree_diff_keeps_both_rename_paths_and_untracked_paths(tmp_path, monkeypatch, since):
+    runner = load_runner()
+    monkeypatch.setattr(runner, "REPO_ROOT", tmp_path)
+
+    def git(*args):
+        subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    git("init", "--quiet")
+    git("config", "user.name", "增量测试")
+    git("config", "user.email", "smart-test@example.invalid")
+    old_path = "apps/android/gradle/mvp-forbidden-surfaces.gradle.kts"
+    new_path = "docs/ 安全门禁\n说明.md"
+    extra_path = "docs/ 未跟踪\r说明.md"
+    source, target = tmp_path / old_path, tmp_path / new_path
+    source.parent.mkdir(parents=True)
+    target.parent.mkdir()
+    source.write_text("原有门禁内容\n", encoding="utf-8")
+    git("add", "--", old_path)
+    git("commit", "--quiet", "-m", "测试: 保留门禁重命名前的归属")
+    git("update-ref", "refs/remotes/origin/dev", "HEAD")
+    source.rename(target)
+    git("add", "--all")
+    (tmp_path / extra_path).write_text("新文档\n", encoding="utf-8")
+
+    paths = runner.get_git_diff_files(since)
+
+    assert paths == sorted([old_path, new_path, extra_path])
+
+
+def test_missing_gradle_wrapper_reports_unverified_gate(tmp_path, monkeypatch, capsys):
+    runner = load_runner()
+    monkeypatch.setattr(runner, "REPO_ROOT", tmp_path)
+    # 仅替换外部命令，验证调度器自身不会把缺失的任务当成成功。
+    monkeypatch.setattr(runner, "run_command", lambda *args, **kwargs: 0)
+
+    assert runner.execute_strategy("fast", runner.analyze_impact(["README.md"])) != 0
+    output = capsys.readouterr()
+    assert "gradlew" in output.err
+    assert "所有阶段验证通过" not in output.out
 
 
 @pytest.mark.parametrize("changed_file", [

@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
 import shutil
 import subprocess
 import threading
 import urllib.parse
+from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .device_driver import (
-    E2EDeviceError,
+from .device_driver import E2EDeviceError
+from .project_paths import (
     resolve_main_repo_root,
     resolve_repo_root,
     resolve_toolchains_root,
@@ -23,6 +26,7 @@ from .device_driver import (
 # 与 tools/remote-server/fixed-server.mjs 对齐的固定本地测试凭据
 DEFAULT_SIM_HOST_NAME = "E2E Sim Host"
 DEFAULT_SNAPSHOT_NAME = "oai_authenticated"
+_LOGGER = logging.getLogger(__name__)
 
 
 class E2EAuthEnvironmentError(RuntimeError):
@@ -54,62 +58,38 @@ def _resolve_node_binary(repo_root: Path) -> str:
 
 
 def _discover_fallback_node_modules(repo_root: Path) -> list[Path]:
-    """按相对结构与运行时已安装工具链发现备选 `node_modules` 目录（零硬编码绝对路径）。"""
-    candidates: list[Path] = [
-        repo_root / "tools/remote-server/node_modules",
-        repo_root / "tools/remote-interop/node_modules",
-        repo_root / "integrations/oai-android-mcp/node_modules",
-        repo_root / "node_modules",
-    ]
-    # 若当前位于 git worktree，同时检查主仓库根目录对应的 node_modules
-    main_root = resolve_main_repo_root(repo_root)
-    if main_root is not None:
-        candidates.extend(
-            [
-                main_root / "tools/remote-server/node_modules",
-                main_root / "tools/remote-interop/node_modules",
-                main_root / "integrations/oai-android-mcp/node_modules",
-                main_root / "node_modules",
-            ]
-        )
-
-    # 若子目录尚未跑 npm ci，探测全局 npm root 或已安装 CLI 伴随的依赖目录（不写入任何锁定目录）
-    npm_bin = shutil.which("npm")
-    if npm_bin:
-        try:
-            res = subprocess.run(
-                [npm_bin, "root", "-g"],
-                capture_output=True,
-                text=True,
-                timeout=3.0,
-                check=False,
-            )
-            global_root = Path(res.stdout.strip())
-            if res.returncode == 0 and global_root.is_dir():
-                candidates.append(global_root)
-                dsh_nm = global_root / "@deepseek-ai/dsh/node_modules"
-                if dsh_nm.is_dir():
-                    candidates.append(dsh_nm)
-        except (OSError, subprocess.SubprocessError):
-            pass
-
+    """按仓库结构、全局 npm 和已安装 CLI 查找备选模块。"""
+    paths = (
+        "tools/remote-server/node_modules", "tools/remote-interop/node_modules",
+        "integrations/oai-android-mcp/node_modules", "node_modules",
+    )
+    roots = [repo_root, resolve_main_repo_root(repo_root)]
+    candidates = [root / path for root in roots if root is not None for path in paths]
+    candidates.extend(_global_node_modules())
     dsh_bin = shutil.which("dsh")
     if dsh_bin:
-        dsh_real = Path(dsh_bin).resolve()
-        for parent in dsh_real.parents:
-            nm = parent / "node_modules"
-            if nm.is_dir():
-                candidates.append(nm)
-                break
+        parents = Path(dsh_bin).resolve().parents
+        dsh_modules = next((p / "node_modules" for p in parents if (p / "node_modules").is_dir()), None)
+        if dsh_modules is not None:
+            candidates.append(dsh_modules)
+    return list(dict.fromkeys(path.resolve() for path in candidates if path.is_dir()))
 
-    seen: set[Path] = set()
-    existing: list[Path] = []
-    for path in candidates:
-        resolved = path.resolve()
-        if resolved.is_dir() and resolved not in seen:
-            seen.add(resolved)
-            existing.append(resolved)
-    return existing
+
+def _global_node_modules() -> list[Path]:
+    npm_bin = shutil.which("npm")
+    if not npm_bin:
+        return []
+    try:
+        result = subprocess.run([npm_bin, "root", "-g"], capture_output=True, text=True, timeout=3.0, check=True)
+    except (OSError, subprocess.SubprocessError):
+        # 本地或主工作树依赖仍可使用，全局查询失败仅记录调试信息。
+        _LOGGER.debug("无法查询全局 npm 模块，继续使用其他依赖路径", exc_info=True)
+        return []
+    stdout = result.stdout.strip()
+    if not stdout:
+        return []
+    global_root = Path(stdout)
+    return [global_root, global_root / "@deepseek-ai/dsh/node_modules"]
 
 
 def _build_esm_fallback_import_arg() -> str:
@@ -281,103 +261,96 @@ class AuthEnvironmentManager:
             raise E2EAuthEnvironmentError(f"加载黄金快照 {self.snapshot_name!r} 失败: {exc}") from exc
 
     def _start_local_sim(self) -> IsolatedAuthEndpoint:
-        """拉起 fixed-server.mjs 与 sim_remote_host.mjs，并按需建立 adb reverse 本地回环。"""
-        node_bin = _resolve_node_binary(self.repo_root)
-        fixed_server_script = self.repo_root / "tools/remote-server/fixed-server.mjs"
-        sim_host_script = self.repo_root / "tools/e2e/core/sim_remote_host.mjs"
-        if not fixed_server_script.is_file():
-            raise E2EAuthEnvironmentError(f"缺少 fixed-server.mjs: {fixed_server_script}")
-        if not sim_host_script.is_file():
-            raise E2EAuthEnvironmentError(f"缺少 sim_remote_host.mjs: {sim_host_script}")
-
-        fallback_dirs = _discover_fallback_node_modules(self.repo_root)
+        """启动固定服务与仿真 Host，并在设备在线时建立反向映射。"""
+        node = _resolve_node_binary(self.repo_root)
+        server = self.repo_root / "tools/remote-server/fixed-server.mjs"
+        host = self.repo_root / "tools/e2e/core/sim_remote_host.mjs"
+        for script in (server, host):
+            if not script.is_file():
+                # 缺少脚本时拒绝启动不完整的鉴权环境。
+                raise E2EAuthEnvironmentError(f"缺少启动脚本：{script}")
+        fallback = _discover_fallback_node_modules(self.repo_root)
         env = os.environ.copy()
-        if fallback_dirs:
-            env["OAI_NODE_FALLBACK_MODULES"] = os.pathsep.join(
-                str(p) for p in fallback_dirs
-            )
-
-        server_nm = self.repo_root / "tools/remote-server/node_modules"
-        server_cmd = [node_bin, "--experimental-vm-modules"]
-        if not server_nm.is_dir() and fallback_dirs:
-            server_cmd.extend(["--import", _build_esm_fallback_import_arg()])
-        server_cmd.append(str(fixed_server_script))
-
-        self._fixed_server_proc = subprocess.Popen(
-            server_cmd,
-            cwd=str(self.repo_root),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=env,
-        )
-        server_info = _read_first_json_line(
-            self._fixed_server_proc,
-            timeout=self.startup_timeout,
-            label="fixed-server.mjs",
-        )
-        origin = str(server_info.get("origin") or "").rstrip("/")
-        account = str(server_info.get("account") or "")
-        password = str(server_info.get("password") or "")
-        if not origin or not account or not password:
-            raise E2EAuthEnvironmentError(f"fixed-server.mjs 返回信息不完整: {server_info}")
-
-        parsed = urllib.parse.urlparse(origin)
-        if parsed.port is None:
-            raise E2EAuthEnvironmentError(f"无法从 origin 解析端口: {origin}")
-
-        # 若连接了真实设备/模拟器，映射同端口反向隧道使手机 http://127.0.0.1:<port> 直连宿主机
-        if self.driver is not None and hasattr(self.driver, "reverse_tcp"):
-            try:
-                devices = self.driver.list_connected_devices()
-                if devices:
-                    self.driver.reverse_tcp(parsed.port, parsed.port)
-                    self._reversed_port = parsed.port
-            except Exception as exc:
-                self.close()
-                raise E2EAuthEnvironmentError(f"建立 adb reverse 隧道失败: {exc}") from exc
-
+        if fallback:
+            env["OAI_NODE_FALLBACK_MODULES"] = os.pathsep.join(str(path) for path in fallback)
+        origin, account, password = self._start_fixed_server(node, server, env, bool(fallback))
+        self._reverse_local_port(origin)
         host_cmd = [
-            node_bin,
-            "--experimental-vm-modules",
-            str(sim_host_script),
-            "--origin",
-            origin,
-            "--account",
-            account,
-            "--password",
-            password,
-            "--host-name",
-            self.host_name,
+            node, "--experimental-vm-modules", str(host), "--origin", origin,
+            "--account", account, "--password", password, "--host-name", self.host_name,
         ]
-        self._sim_host_proc = subprocess.Popen(
-            host_cmd,
-            cwd=str(self.repo_root),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=env,
-        )
-        host_info = _read_first_json_line(
-            self._sim_host_proc,
-            timeout=self.startup_timeout,
-            label="sim_remote_host.mjs",
-        )
+        self._sim_host_proc = self._spawn_node(host_cmd, env)
+        host_info = _read_first_json_line(self._sim_host_proc, timeout=self.startup_timeout, label=host.name)
         if host_info.get("status") != "READY":
-            raise E2EAuthEnvironmentError(f"sim_remote_host.mjs 状态异常: {host_info}")
-
-        endpoint = IsolatedAuthEndpoint(
-            mode="local-sim",
-            origin=origin,
-            fixture_account=account,
-            fixture_token=password,
-            host_name=str(host_info.get("hostName") or self.host_name),
-            host_id=str(host_info.get("hostId") or ""),
+            # 启动失败只回报状态，避免把仿真凭据写入报告。
+            raise E2EAuthEnvironmentError("sim_remote_host.mjs 未进入 READY 状态")
+        self.endpoint = IsolatedAuthEndpoint(
+            mode="local-sim", origin=origin, fixture_account=account, fixture_token=password,
+            host_name=str(host_info.get("hostName") or self.host_name), host_id=str(host_info.get("hostId") or ""),
         )
-        self.endpoint = endpoint
-        return endpoint
+        return self.endpoint
+
+    def _spawn_node(self, command: list[str], env: dict[str, str]) -> subprocess.Popen[str]:
+        return subprocess.Popen(
+            command, cwd=self.repo_root, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+        )
+
+    def _start_fixed_server(
+        self, node: str, script: Path, env: dict[str, str], use_fallback: bool,
+    ) -> tuple[str, str, str]:
+        command = [node, "--experimental-vm-modules"]
+        if use_fallback and not (script.parent / "node_modules").is_dir():
+            command.extend(["--import", _build_esm_fallback_import_arg()])
+        self._fixed_server_proc = self._spawn_node([*command, str(script)], env)
+        info = _read_first_json_line(self._fixed_server_proc, timeout=self.startup_timeout, label=script.name)
+        origin = str(info.get("origin") or "").rstrip("/")
+        account = str(info.get("account") or "")
+        password = str(info.get("password") or "")
+        if not origin or not account or not password:
+            # 禁止打印可能包含令牌的返回体。
+            raise E2EAuthEnvironmentError("fixed-server.mjs 返回的地址或账号信息不完整")
+        return origin, account, password
+
+    def _reverse_local_port(self, origin: str) -> None:
+        port = urllib.parse.urlparse(origin).port
+        if port is None:
+            # 仿真服务器必须提供显式回环端口。
+            raise E2EAuthEnvironmentError("无法从仿真服务地址解析端口")
+        if self.driver is None or not hasattr(self.driver, "reverse_tcp"):
+            return
+        try:
+            if self.driver.list_connected_devices():
+                self.driver.reverse_tcp(port, port)
+                self._reversed_port = port
+        except (E2EDeviceError, OSError) as error:
+            # 反向映射失败需报告设备操作失败并回滚已启动的服务。
+            raise E2EAuthEnvironmentError(f"建立 adb reverse 隧道失败: {error}") from error
+
+    def _try_auto_snapshot(self) -> bool:
+        """自动模式优先使用可用快照，捕获可以回退的快照启动错误。"""
+        online = self._has_online_device()
+        try:
+            if online and self._has_avd_snapshot():
+                self._load_avd_snapshot()
+            elif not online and self.avd_name and hasattr(self.driver, "start_emulator_snapshot"):
+                self._cold_start_avd_snapshot()
+            else:
+                return False
+        except E2EAuthEnvironmentError as exc:
+            _LOGGER.debug("快照不可用，回退到本地仿真：%s", exc)
+            return False
+        return True
+
+    def _start_local_sim_with_rollback(self) -> IsolatedAuthEndpoint:
+        try:
+            return self._start_local_sim()
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as start_exc:
+            try:
+                self.close()
+            except (OSError, RuntimeError, subprocess.SubprocessError) as cleanup_exc:
+                start_exc.add_note(f"启动回滚失败：{cleanup_exc}")
+            raise
 
     def start(self) -> IsolatedAuthEndpoint:
         """按既定模式启动并返回隔离认证端点信息。"""
@@ -391,105 +364,58 @@ class AuthEnvironmentManager:
                 self._cold_start_avd_snapshot()
             else:
                 self._load_avd_snapshot()
-            self.endpoint = IsolatedAuthEndpoint(
-                mode="snapshot",
-                origin="",
-                fixture_account="",
-                fixture_token="",
-                host_name=self.host_name,
-            )
-            return self.endpoint
+        elif self.mode != "auto" or not self._try_auto_snapshot():
+            return self._start_local_sim_with_rollback()
 
-        if self.mode == "auto":
-            if self._has_online_device() and self._has_avd_snapshot():
-                try:
-                    self._load_avd_snapshot()
-                    self.endpoint = IsolatedAuthEndpoint(
-                        mode="snapshot",
-                        origin="",
-                        fixture_account="",
-                        fixture_token="",
-                        host_name=self.host_name,
-                    )
-                    return self.endpoint
-                except E2EAuthEnvironmentError:
-                    pass
-            elif (
-                not self._has_online_device()
-                and self.avd_name
-                and self.driver is not None
-                and hasattr(self.driver, "start_emulator_snapshot")
-            ):
-                try:
-                    self._cold_start_avd_snapshot()
-                    self.endpoint = IsolatedAuthEndpoint(
-                        mode="snapshot",
-                        origin="",
-                        fixture_account="",
-                        fixture_token="",
-                        host_name=self.host_name,
-                    )
-                    return self.endpoint
-                except E2EAuthEnvironmentError:
-                    pass
-
-        try:
-            return self._start_local_sim()
-        except Exception:
-            self.close()
-            raise
+        self.endpoint = IsolatedAuthEndpoint(
+            mode="snapshot", origin="", fixture_account="", fixture_token="", host_name=self.host_name,
+        )
+        return self.endpoint
 
     @staticmethod
-    def _shutdown_process(proc: subprocess.Popen[str] | None, timeout: float = 5.0) -> None:
-        """通过关闭 stdin 通知子进程安全退出，超时后再温和终止。"""
-        if proc is None:
+    def _wait_for_shutdown(proc: subprocess.Popen[str], timeout: float) -> None:
+        """等待子进程退出，超时后逐级终止。"""
+        if proc.poll() is not None:
             return
         try:
-            if proc.stdin is not None and not proc.stdin.closed:
-                proc.stdin.close()
-        except OSError:
-            pass
-        if proc.poll() is None:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
             try:
-                proc.wait(timeout=timeout)
+                proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=2.0)
-        for stream in (proc.stdout, proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
+                proc.kill()
+                proc.wait(timeout=2.0)
+
+    @staticmethod
+    def _shutdown_process(proc: subprocess.Popen[str], timeout: float = 5.0) -> None:
+        """通过关闭 stdin 通知子进程安全退出，超时后再温和终止。"""
+        with ExitStack() as cleanup:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    cleanup.callback(stream.close)
+            cleanup.callback(AuthEnvironmentManager._wait_for_shutdown, proc, timeout)
+            try:
+                if proc.stdin is not None and not proc.stdin.closed:
+                    proc.stdin.close()
+            except BrokenPipeError:
+                _LOGGER.debug("子进程已关闭输入管道，继续等待退出", exc_info=True)
 
     def close(self) -> None:
         """安全关闭全部子进程、移除端口映射，并关闭由本管理器冷启的模拟器。"""
-        if self._reversed_port is not None and self.driver is not None:
-            try:
-                self.driver.remove_reverse_tcp(self._reversed_port)
-            except Exception:
-                pass
-            self._reversed_port = None
-
-        self._shutdown_process(self._sim_host_proc)
-        self._sim_host_proc = None
-
-        self._shutdown_process(self._fixed_server_proc)
-        self._fixed_server_proc = None
-
-        if (
-            self._emulator_proc is not None
-            and self.driver is not None
-            and hasattr(self.driver, "stop_emulator")
-        ):
-            try:
-                self.driver.stop_emulator(self._emulator_proc)
-            except Exception:
-                pass
-            self._emulator_proc = None
-
         self.endpoint = None
+
+        def release(name: str, cleanup: Callable[[Any], None]) -> None:
+            resource = getattr(self, name)
+            if resource is not None:
+                cleanup(resource)
+                setattr(self, name, None)
+
+        # 即使某个清理操作失败，也要尝试释放其余资源，并保留失败的句柄供重试。
+        with ExitStack() as cleanup:
+            if self._emulator_proc is not None:
+                cleanup.callback(release, "_emulator_proc", self.driver.stop_emulator)
+            cleanup.callback(release, "_fixed_server_proc", self._shutdown_process)
+            cleanup.callback(release, "_sim_host_proc", self._shutdown_process)
+            if self._reversed_port is not None:
+                cleanup.callback(release, "_reversed_port", self.driver.remove_reverse_tcp)

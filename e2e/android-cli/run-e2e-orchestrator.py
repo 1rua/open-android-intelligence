@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import shlex
 from concurrent.futures import ThreadPoolExecutor
 import dataclasses
 import datetime
@@ -34,6 +33,8 @@ import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+from hermes_checkout import ensure_plugin_importable, hermes_account_cli
 
 # 路径常量定义（一律基于相对路径基准，保持环境可移植）
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -117,48 +118,6 @@ class WorktreePriority(int, enum.Enum):
     GATEWAY = 2      # 网关适配层 (hermes-gateway-plugin 与 openclaw-plugin-pin.json)
     CLIENT = 3       # 客户端与内核 (apps/android/)
     TESTS = 4        # 测试资产与自动化套件 (apps/android/journeys/, e2e/)
-
-
-def ensure_plugin_importable() -> None:
-    """让网关插件包可导入。
-
-    插件已拆为独立仓库，主仓不再持有其源码。优先使用已安装的包；只有在未
-    安装时才回退到 HERMES_PLUGIN_ROOT 指向的 checkout，方便本地开发。两者都
-    不可用时明确报错，不让"缺少插件"伪装成后续步骤的其它失败。
-    """
-    try:
-        import open_android_intelligence_gateway  # noqa: F401
-        return
-    except ModuleNotFoundError:
-        pass
-    root = os.environ.get("HERMES_PLUGIN_ROOT", "").strip()
-    if root and root not in sys.path:
-        sys.path.insert(0, root)
-        try:
-            import open_android_intelligence_gateway  # noqa: F401
-            return
-        except ModuleNotFoundError:
-            sys.path.remove(root)
-    raise RuntimeError(
-        "无法导入 Hermes 网关插件包。请安装它"
-        "（pip install open-android-intelligence-hermes-gateway），"
-        "或设置 HERMES_PLUGIN_ROOT 指向 hermes-gateway-plugin 仓库的本地检出。"
-    )
-
-
-def hermes_account_cli() -> str:
-    """插件仓中的账号管理 CLI 命令。
-
-    网关插件已拆为独立仓库，脚本不再位于主仓根。未提供插件仓路径时直接
-    抛错，而不是让命令落空后把"网关就绪"判成通过。
-    """
-    root = os.environ.get("HERMES_PLUGIN_ROOT", "").strip()
-    if not root:
-        raise RuntimeError(
-            "需要 HERMES_PLUGIN_ROOT 指向 hermes-gateway-plugin 仓库，"
-            "其中提供 tools/hermes-account.py"
-        )
-    return f'python3 "{root}/tools/hermes-account.py"'
 
 
 def module_to_priority(module: str) -> int:

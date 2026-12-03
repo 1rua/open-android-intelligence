@@ -263,7 +263,7 @@ export async function apply(ctx, config) {
     let guardedRuntime;
     const authority = createRuntimeAuthority(() => {
       if (guardedRuntime) invalidatePhoneToolAuthority(guardedRuntime);
-      if (registration) void registration.revoke().catch(() => {});
+      void registration?.revoke().catch(() => console.warn('[oai-android-mcp] BRIDGE_ROUTE_DISPOSE_FAILED：旧授权已吊销，移除本机路由失败。'));
     });
     const bridge = new PhoneMcpBridge(() => ctx.get('dshRemoteClient'), authority);
     try {

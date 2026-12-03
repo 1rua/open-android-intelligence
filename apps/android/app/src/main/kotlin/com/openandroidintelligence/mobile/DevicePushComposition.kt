@@ -1,13 +1,11 @@
 package com.openandroidintelligence.mobile
 
 import android.Manifest
-import android.content.Context
 import android.content.pm.PackageManager
 import android.database.ContentObserver
 import android.os.Handler
 import android.os.Looper
 import android.provider.Telephony
-import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import android.app.job.JobInfo
 import android.app.job.JobParameters
@@ -24,7 +22,6 @@ import com.openandroidintelligence.kernel.SmsScopeMode
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock

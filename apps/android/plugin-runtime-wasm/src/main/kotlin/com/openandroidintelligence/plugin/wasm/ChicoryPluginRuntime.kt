@@ -4,7 +4,6 @@ import com.openandroidintelligence.kernel.PluginRuntime
 import com.openandroidintelligence.kernel.ResourceBudget
 import com.openandroidintelligence.plugin.pkg.PluginIdentity
 import com.dylibso.chicory.runtime.ExecutionListener
-import com.dylibso.chicory.runtime.ExportFunction
 import com.dylibso.chicory.runtime.HostFunction
 import com.dylibso.chicory.runtime.ImportValues
 import com.dylibso.chicory.runtime.Instance

@@ -153,10 +153,9 @@ class BubbleAttachmentDraftCoordinatorTest {
         yield()
         bubble.close(this).join()
         uploads.prepared!!.complete(Unit)
-        try {
-            preparing.await()
-            fail("a closed bubble must reject the late selection")
-        } catch (_: CancellationException) { }
+        val failure = runCatching { preparing.await() }.exceptionOrNull()
+        assertTrue(failure is CancellationException)
+        assertEquals("BUBBLE_ATTACHMENTS_CLOSED", failure?.message)
         assertEquals(1, uploads.discarded.size)
         assertTrue(uploads.restoredDrafts().isEmpty())
     }

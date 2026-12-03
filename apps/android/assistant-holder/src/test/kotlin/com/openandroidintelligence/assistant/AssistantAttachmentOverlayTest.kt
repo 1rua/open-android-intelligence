@@ -15,7 +15,6 @@ import com.openandroidintelligence.conversation.workbench.ComposerAttachmentOver
 import com.openandroidintelligence.conversation.workbench.ComposerAttachmentSheetTags
 import com.openandroidintelligence.conversation.workbench.ComposerAttachmentSource
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith

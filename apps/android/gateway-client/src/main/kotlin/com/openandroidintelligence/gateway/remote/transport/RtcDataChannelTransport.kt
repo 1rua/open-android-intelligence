@@ -1,5 +1,8 @@
 package com.openandroidintelligence.gateway.remote.transport
 
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
+import com.openandroidintelligence.gateway.remote.rpc.closeRemoteConnectionResources
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -207,13 +210,28 @@ class RtcDataChannelTransport(
         }
         sends.close()
         // native 清理不在载体锁内进行，注销 observer 后再关闭并释放 native channel。
-        try { port.observe(null) } catch (_: Exception) { }
-        try { port.close() } catch (_: Exception) { }
-        job.cancel()
-        callbacks.forEach { callback -> try { callback(code) } catch (_: Exception) { } }
+        val notifications = callbacks.map { callback ->
+            { runRtcCloseStep("RTC_CLOSE_CALLBACK_FAILED") { callback(code) } }
+        }
+        closeRemoteConnectionResources(
+            { runRtcCloseStep("RTC_PORT_UNREGISTER_FAILED") { port.observe(null) } },
+            { runRtcCloseStep("RTC_PORT_CLOSE_FAILED") { port.close() } },
+            { job.cancel() },
+            *notifications.toTypedArray(),
+        )
     }
 
     companion object { const val CHANNEL_LABEL = "dsh" }
+}
+
+/** 连接清理器为同步端口和回调提供固定失败分类，RTC 再按步骤记录诊断。 */
+internal fun runRtcCloseStep(failureCode: String, action: () -> Unit) {
+    try {
+        closeRemoteConnectionResources(action)
+    } catch (failure: RemoteRpcException) {
+        if (failure.code != "CONNECTION_CLEANUP_FAILED") throw failure
+        GatewayLog.w("RtcTransport", failureCode)
+    }
 }
 
 data class RtcCarrierStats(val state: RtcChannelState, val connected: Boolean, val bytesSent: Long, val wireBytesReceived: Long)

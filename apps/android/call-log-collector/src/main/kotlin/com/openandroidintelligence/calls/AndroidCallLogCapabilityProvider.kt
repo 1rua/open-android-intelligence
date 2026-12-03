@@ -3,7 +3,6 @@ package com.openandroidintelligence.calls
 import com.openandroidintelligence.capability.AuthorizedAutoSendScope
 import com.openandroidintelligence.capability.AuthorizedReadScope
 import com.openandroidintelligence.capability.CallDirection
-import com.openandroidintelligence.capability.CallNumberPresentation
 import com.openandroidintelligence.capability.CapabilityAvailability
 import com.openandroidintelligence.capability.CapabilityEvent
 import com.openandroidintelligence.capability.CapabilityFilter

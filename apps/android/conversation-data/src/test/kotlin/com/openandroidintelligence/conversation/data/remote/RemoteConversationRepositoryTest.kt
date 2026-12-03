@@ -5,6 +5,7 @@ import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.gateway.schema.JsonValue
+import kotlin.test.assertFailsWith
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.test.*
@@ -55,8 +56,7 @@ class RemoteConversationRepositoryTest {
         val second = RemoteConversationRepository(secondCarrier, secondWorkspace, backgroundScope, { local })
         assertEquals(local, first.listConversations(scope, PageRequest()).conversations.single().id.value)
         first.timeline(local, PageRequest())
-        try { second.queryMessage(local, ClientMessageId("unknown")); fail("投影缺失不是权威未执行") }
-        catch (failure: java.io.IOException) { assertEquals("REMOTE_MESSAGE_QUERY_UNAVAILABLE", failure.message) }
+        assertEquals("REMOTE_MESSAGE_QUERY_UNAVAILABLE", assertFailsWith<java.io.IOException> { second.queryMessage(local, ClientMessageId("unknown")) }.message)
         assertNotEquals(first.workspace.endpoint.key, second.workspace.endpoint.key)
         assertEquals("hermes:相同/session", RemoteLocalIds.decode(local))
         first.close(); second.close()
@@ -71,7 +71,7 @@ class RemoteConversationRepositoryTest {
         carrier.frames.emit(obj("method" to "session/update", "params" to obj("sessionId" to "hermes:相同/session",
             "update" to obj("sessionUpdate" to "agent_message_chunk", "content" to obj("type" to "text", "text" to "迟到")))))
         assertTrue(observed.isEmpty())
-        try { repo.timeline(local, PageRequest()); fail("旧实例不能继续读取") } catch (_: IllegalStateException) { }
+        assertEquals("REMOTE_CONNECTION_REPLACED", assertFailsWith<IllegalStateException> { repo.timeline(local, PageRequest()) }.message)
     }
     @Test fun `prompt受理后未知响应保留原身份且不自动重发`() = runTest {
         val workspace = RemoteWorkspace(AgentEndpoint(key("first"), "一"), "/first")

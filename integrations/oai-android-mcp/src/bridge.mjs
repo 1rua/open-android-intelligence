@@ -1,62 +1,11 @@
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { z } from 'zod';
+import { createHash, randomUUID } from 'node:crypto';
+import { MAX_RESULT_ARTIFACT_BYTES, inputs, receiptWithoutOldContent, scopedFileChunk, scopedFileIdentity } from './bridge-protocol.mjs';
 import { runPhoneSessionTool, selectedPhoneToolConnection, wasBlockedBeforeSend } from './phone-tool-connection.mjs';
 
-export const BRIDGE_PREFIX = '/oai-android-mcp/v1';
-const MAX_RESULT_ARTIFACT_BYTES = 50 * 1024 * 1024;
+export { BRIDGE_PREFIX, parseLoopbackHttpOrigin, registerPhoneMcpRoute } from './bridge-route.mjs';
 const RESULT_ARTIFACT_CHUNK_BYTES = 256 * 1024;
-const id = z.string().min(1).max(256);
-const requestId = z.string().regex(/^[A-Za-z0-9_-]{16,128}$/u);
-const target = z.object({ hostId: id, backend: z.literal('harness'), workspaceId: z.literal('phone-capabilities') }).strict();
-const binding = target.extend({ taskSessionId: id });
-const envelope = z.object({ request_id: requestId, op: z.string(), args: z.record(z.string(), z.unknown()) }).strict();
-const scopedFileIdentity = z.object({
-  absolutePath: z.string().min(1),
-  version: z.string().min(1),
-  bytes: z.number().int().min(0).max(MAX_RESULT_ARTIFACT_BYTES),
-});
-const scopedFileChunk = scopedFileIdentity.extend({
-  offset: z.number().int().min(0),
-  data: z.instanceof(Uint8Array),
-  eof: z.boolean(),
-});
-const completedReceipt = z.object({
-  request_id: requestId,
-  taskSessionId: id,
-  state: z.literal('completed'),
-  execution: z.object({ status: z.literal('succeeded') }).strict(),
-  error: z.null().optional(),
-}).strict();
-const receiptWithoutOldContent = z.discriminatedUnion('resultAvailable', [
-  completedReceipt.extend({ resultAvailable: z.literal(false) }),
-  completedReceipt.extend({
-    resultAvailable: z.literal(true),
-    result: z.object({ performed: z.boolean() }).strict(),
-    ui: z.object({
-      snapshotId: z.null(), nodes: z.tuple([]).optional(), packageName: z.null().optional(), foregroundPackage: z.null().optional(),
-      observationError: z.literal('LOCAL_AUTHORIZATION_CHANGED'),
-      settled: z.boolean().optional(), reason: z.enum(['quiet', 'timeout']).optional(),
-    }).strict(),
-    artifacts: z.tuple([]),
-  }),
-]);
-const inputs = {
-  status: z.object({}).strict(),
-  list_devices: z.object({}).strict(),
-  capabilities: target,
-  start: target.extend({ taskSessionId: id.optional(), request: envelope }),
-  request_status: binding.extend({ targetRequestId: requestId, request_id: requestId }),
-  cancel: binding.extend({ targetRequestId: requestId, request_id: requestId }),
-  read_artifact: binding.extend({ artifactId: z.string().regex(/^[A-Za-z0-9_-]+$/u) }),
-  request_result: binding.extend({ targetRequestId: requestId }),
-  delivery: target.extend({ taskSessionId: id.optional(), resume: z.boolean().optional(), request_id: requestId, deliveryId: z.string().regex(/^delivery_[0-9a-f]{32}$/u), eventId: z.string().regex(/^push_[0-9a-f]{64}$/u), payloadDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/u), acknowledge: z.boolean() }),
-};
 const operations = new Set(['ui.dump_tree', 'ui.capture_som', 'ui.tap', 'ui.long_press', 'ui.swipe', 'ui.input_text',
   'ui.global_action', 'ui.scroll', 'ui.drag', 'ui.launch_app', 'plugin.invoke']);
-const diagnosticOperations = new Set(['status', 'list_devices', 'capabilities', 'request_status', 'request_result', 'read_artifact']);
-const loopbackAddresses = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
-const loopbackHosts = new Set(['127.0.0.1', '::1', '[::1]']);
-const LOOPBACK_HTTP_ORIGIN_PATTERN = /^http:\/\/(127\.0\.0\.1|\[::1\])(?::([1-9]\d{0,4}))?\/?$/u;
 const PASSTHROUGH_BRIDGE_ERRORS = new Set([
   'BRIDGE_AUTHORITY_CHANGED',
   'BRIDGE_AUTHORITY_UNAVAILABLE',
@@ -64,29 +13,6 @@ const PASSTHROUGH_BRIDGE_ERRORS = new Set([
   'BRIDGE_RUNTIME_UNAVAILABLE',
   'DSH_AUTHORIZATION_CONTROL_REQUIRED',
 ]);
-
-/** 解析并严格校验本机回环 HTTP origin；http 默认端口 80 在 WHATWG URL 中规范化为空串。 */
-export function parseLoopbackHttpOrigin(origin) {
-  if (typeof origin !== 'string' || !origin) return undefined;
-  const match = LOOPBACK_HTTP_ORIGIN_PATTERN.exec(origin);
-  if (!match || match[0] !== origin) return undefined;
-  const [, urlHost, explicitPort] = match;
-  let parsed;
-  try { parsed = new URL(origin); } catch { return undefined; }
-  if (parsed.protocol !== 'http:' || parsed.hostname !== urlHost
-    || parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) {
-    return undefined;
-  }
-  const port = parsed.port === '' ? 80 : Number(parsed.port);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) return undefined;
-  if (explicitPort !== undefined && Number(explicitPort) !== port) return undefined;
-  return {
-    url: parsed,
-    host: urlHost === '[::1]' ? '::1' : urlHost,
-    urlHost,
-    port,
-  };
-}
 
 function isSessionNotInWorkspaceError(error) {
   return error instanceof Error && (error.code ?? error.message) === 'SESSION_NOT_IN_WORKSPACE';
@@ -193,7 +119,7 @@ export class PhoneMcpBridge {
     }
   }
   async call(operation, input, signal = new AbortController().signal) {
-    if (!(operation in inputs)) throw new Error('BRIDGE_OPERATION_UNSUPPORTED');
+    if (!Object.hasOwn(inputs, operation)) throw new Error('BRIDGE_OPERATION_UNSUPPORTED');
     const args = inputs[operation].parse(input);
     const runtime = await this.#current(signal);
     const fence = connectionSnapshot(runtime);
@@ -523,107 +449,4 @@ export class PhoneMcpBridge {
     return { ...fixed, taskSessionId, ...nested, resultAvailable: nested.resultAvailable === true };
   }
   close() { this.#closed = true; }
-}
-
-function headerValue(req, name) {
-  const value = req.headers[name];
-  return typeof value === 'string' ? value : Array.isArray(value) ? value[0] : undefined;
-}
-
-function writeJson(res, status, payload) {
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-  res.end(JSON.stringify(payload));
-}
-
-function failureCode(error) {
-  if (error instanceof z.ZodError) return 'BRIDGE_INPUT_INVALID';
-  if (error instanceof Error) {
-    const code = error.code ?? error.message;
-    if (typeof code === 'string' && /^[A-Z0-9_]+$/u.test(code)) return code;
-  }
-  return 'BRIDGE_CALL_FAILED';
-}
-
-function bridgeFailure(res, status, error) {
-  const code = failureCode(error);
-  writeJson(res, status, { ok: false, error: { code, message: '手机工具调用失败，请核对授权与原请求状态。', ...(typeof error?.taskSessionId === 'string' ? { taskSessionId: error.taskSessionId } : {}) } });
-}
-
-/** 注册到 DSH 已有 WebServer；该模块不创建 HTTP/WS 监听器。 */
-export function registerPhoneMcpRoute({ webServer, connection, bridge, bearer = randomBytes(32).toString('base64url') }) {
-  if (typeof connection.requestRejection !== 'function') throw new Error('DSH_LOCAL_REQUEST_VALIDATOR_REQUIRED');
-  if (typeof webServer.register !== 'function' || typeof webServer.getOrigin !== 'function') throw new Error('DSH_WEB_SERVER_REQUIRED');
-  if (!Number.isInteger(webServer.port) || webServer.port < 1 || webServer.port > 65535 || !loopbackHosts.has(webServer.host)) throw new Error('DSH_WEB_SERVER_LOOPBACK_REQUIRED');
-  if (typeof bearer !== 'string' || !/^[A-Za-z0-9._~-]{16,256}$/u.test(bearer)) throw new Error('BRIDGE_BEARER_INVALID');
-  const origin = webServer.getOrigin();
-  const parsedOrigin = parseLoopbackHttpOrigin(origin);
-  const expectedServerHost = webServer.host === '[::1]' ? '::1' : webServer.host;
-  if (!parsedOrigin || parsedOrigin.url.protocol !== webServer.protocol
-    || parsedOrigin.host !== expectedServerHost || parsedOrigin.port !== webServer.port) {
-    throw new Error('DSH_WEB_SERVER_ORIGIN_INVALID');
-  }
-  const normalizedUrlHost = parsedOrigin.urlHost.toLowerCase();
-  const allowedHosts = parsedOrigin.port === 80
-    ? new Set([normalizedUrlHost, `${normalizedUrlHost}:80`])
-    : new Set([`${normalizedUrlHost}:${parsedOrigin.port}`]);
-  const token = Buffer.from(bearer, 'utf8');
-  let closed = false;
-  let revoked = false;
-  let disposed = false;
-  const disposeOnce = async () => {
-    if (disposed) return;
-    disposed = true;
-    await dispose();
-  };
-  const dispose = webServer.register({ kind: 'prefix', path: BRIDGE_PREFIX, async handler(req, res) {
-    // 本路由服务 OAI 自己的本机 Stdio，而不是浏览器；不能把 DSH 的 Cookie/API Peer
-    // 校验结果当作本通道认证。DSH 通用/Remote 路由的 requestRejection 保持不变。
-    const host = headerValue(req, 'host');
-    const supplied = headerValue(req, 'authorization');
-    const webOrigin = headerValue(req, 'origin');
-    const fetchSite = headerValue(req, 'sec-fetch-site');
-    const local = loopbackAddresses.has(req.socket?.remoteAddress);
-    if (!local) { bridgeFailure(res, 403, new Error('BRIDGE_LOOPBACK_REQUIRED')); return; }
-    if (host === undefined || !allowedHosts.has(host.toLowerCase())) { bridgeFailure(res, 403, new Error('BRIDGE_HOST_REJECTED')); return; }
-    if (webOrigin !== undefined || fetchSite !== undefined) { bridgeFailure(res, 403, new Error('BRIDGE_WEB_ORIGIN_REJECTED')); return; }
-    if (closed) { bridgeFailure(res, 410, new Error('BRIDGE_CLOSED')); return; }
-    if (revoked) { bridgeFailure(res, 409, new Error('BRIDGE_AUTHORITY_CHANGED')); return; }
-    if (supplied === undefined || !/^Bearer [A-Za-z0-9._~-]+$/u.test(supplied)) { bridgeFailure(res, 401, new Error('BRIDGE_AUTHORIZATION_REJECTED')); return; }
-    const actual = Buffer.from(supplied.slice(7), 'utf8');
-    if (actual.length !== token.length || !timingSafeEqual(actual, token)) { bridgeFailure(res, 401, new Error('BRIDGE_AUTHORIZATION_REJECTED')); return; }
-    const rawUrl = req.url;
-    const operationPrefix = `${BRIDGE_PREFIX}/`;
-    const operation = typeof rawUrl === 'string' && rawUrl.startsWith(operationPrefix) ? rawUrl.slice(operationPrefix.length) : undefined;
-    if (req.method !== 'POST' || !operation || operation.includes('/') || operation.includes('?') || operation.includes('#') || !Object.hasOwn(inputs, operation)) { bridgeFailure(res, 404, new Error('BRIDGE_ROUTE_NOT_FOUND')); return; }
-    if (headerValue(req, 'content-type')?.split(';', 1)[0]?.trim().toLowerCase() !== 'application/json') { bridgeFailure(res, 415, new Error('BRIDGE_CONTENT_TYPE_REQUIRED')); return; }
-    const abort = new AbortController(); req.on('close', () => { if (!req.complete) abort.abort(); });
-    const parts = []; let size = 0;
-    try {
-      for await (const part of req) {
-        const chunk = Buffer.from(part); size += chunk.length;
-        if (size > 2 * 1024 * 1024) { bridgeFailure(res, 413, new Error('BRIDGE_MESSAGE_TOO_LARGE')); abort.abort(); return; }
-        parts.push(chunk);
-      }
-      let input; try { input = JSON.parse(Buffer.concat(parts).toString('utf8')); } catch { bridgeFailure(res, 400, new Error('BRIDGE_BODY_INVALID')); return; }
-      const value = await bridge.call(operation, input, abort.signal);
-      if (revoked) throw new Error('BRIDGE_AUTHORITY_CHANGED');
-      if (closed) throw new Error('BRIDGE_CLOSED');
-      writeJson(res, 200, { ok: true, value });
-    } catch (error) {
-      if (abort.signal.aborted && !res.headersSent) return;
-      const code = failureCode(error);
-      // 诊断保留真实安全 HTTP 状态；固定工具操作维持既有 200 + ok:false 结果映射。
-      const status = diagnosticOperations.has(operation)
-        ? code === 'BRIDGE_AUTHORIZATION_REJECTED' ? 401 : ['BRIDGE_HOST_REJECTED', 'BRIDGE_WEB_ORIGIN_REJECTED', 'BRIDGE_LOOPBACK_REQUIRED'].includes(code) ? 403
-          : ['BRIDGE_RUNTIME_UNAVAILABLE', 'BRIDGE_AUTHORITY_UNAVAILABLE', 'BRIDGE_AUTHORITY_CHANGED'].includes(code) ? 409 : code === 'BRIDGE_CLOSED' ? 410 : 200
-        : 200;
-      bridgeFailure(res, status, error);
-    }
-  } });
-  return {
-    bearer,
-    origin,
-    close: async () => { closed = true; bridge.close(); token.fill(0); await disposeOnce(); },
-    revoke: async () => { revoked = true; bridge.close(); token.fill(0); await disposeOnce(); },
-  };
 }

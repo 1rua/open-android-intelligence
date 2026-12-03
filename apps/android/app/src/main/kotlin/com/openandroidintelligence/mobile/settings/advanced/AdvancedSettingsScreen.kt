@@ -25,7 +25,6 @@ import com.openandroidintelligence.mobile.settings.SettingsPageColumn
 import com.openandroidintelligence.mobile.settings.SettingsPageScaffold
 import androidx.compose.ui.res.stringResource
 import com.openandroidintelligence.ui.resources.R as UiR
-import com.openandroidintelligence.mobile.updates.appBuildChannelLabel
 import com.openandroidintelligence.mobile.updates.installedAppBuild
 
 private const val PROJECT_URL = "https://github.com/1rua/open-android-intelligence"

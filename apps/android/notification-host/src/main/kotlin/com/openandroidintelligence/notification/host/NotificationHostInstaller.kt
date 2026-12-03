@@ -3,7 +3,6 @@ package com.openandroidintelligence.notification.host
 import android.content.Context
 import com.openandroidintelligence.core.model.NotificationOutbox
 import com.openandroidintelligence.core.model.PairedBridgeTransport
-import com.openandroidintelligence.core.model.VerifiedPairingTransportBinding
 import com.openandroidintelligence.encrypted.store.FileEncryptedOutboxPersistence
 import com.openandroidintelligence.encrypted.store.NotificationOutboxStore
 import com.openandroidintelligence.notification.control.NotificationBindingPort
@@ -21,10 +20,8 @@ import com.openandroidintelligence.policy.PersistentNotificationPolicyAuthority
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
 import java.security.KeyStore
-import java.security.SecureRandom
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
-import javax.crypto.spec.SecretKeySpec
 
 /**
  * 一次完整的宿主装配：策略权威（文件持久化）+ 两个端口 + 可选的

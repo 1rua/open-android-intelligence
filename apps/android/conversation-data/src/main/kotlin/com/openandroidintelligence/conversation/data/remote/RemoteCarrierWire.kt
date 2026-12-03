@@ -8,7 +8,6 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import kotlinx.coroutines.CancellationException
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
-import java.io.ByteArrayOutputStream
 import java.util.Base64
 import java.util.UUID
 import kotlinx.coroutines.CoroutineStart

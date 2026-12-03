@@ -1,6 +1,5 @@
 package com.openandroidintelligence.mobile.push
 
-import com.openandroidintelligence.gateway.schema.Json
 import kotlinx.coroutines.CancellationException
 
 /** 当前选中的明确会话主动接收通知；其他白名单目标留在原加密队列，绝不自动切换。 */

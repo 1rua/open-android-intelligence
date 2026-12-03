@@ -15,6 +15,7 @@ from .layout_pruner import (
     prune_android_cli_json,
     prune_layout_xml,
 )
+from .project_paths import resolve_repo_root, resolve_toolchains_root
 
 # Android 应用默认包名与主启动入口（见 AndroidManifest.xml）
 DEFAULT_APP_PACKAGE = "com.openandroidintelligence.mobile"
@@ -26,62 +27,6 @@ DEFAULT_APK_REL_PATH = Path(
 
 class E2EDeviceError(RuntimeError):
     """设备连接、ADB 命令执行或超时错误。"""
-
-
-def resolve_repo_root() -> Path:
-    """从当前脚本路径相对向上推导出当前工作区仓库根目录。"""
-    current = Path(__file__).resolve()
-    for parent in current.parents:
-        if (parent / ".git").exists() and (parent / "apps/android").is_dir():
-            return parent
-    # 默认 `tools/e2e/core/device_driver.py` 的上三级即为仓库根
-    return current.parents[3]
-
-
-def resolve_main_repo_root(repo_root: Path | None = None) -> Path | None:
-    """通过 `git rev-parse --git-common-dir` 推导主仓库根目录（适配 git worktree）。"""
-    root = (repo_root or resolve_repo_root()).resolve()
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--git-common-dir"],
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-            check=True,
-        )
-        common_raw = proc.stdout.strip()
-        if not common_raw:
-            return None
-        common_path = Path(common_raw)
-        if not common_path.is_absolute():
-            common_path = (root / common_path).resolve()
-        return common_path.resolve().parent
-    except (OSError, subprocess.SubprocessError):
-        return None
-
-
-def resolve_toolchains_root(repo_root: Path | None = None) -> Path:
-    """按环境变量 -> 当前工作区 -> 主仓库共有目录顺序解析 `.toolchains` 根目录。"""
-    root = (repo_root or resolve_repo_root()).resolve()
-
-    env_val = os.environ.get("OAI_TOOLCHAINS_ROOT", "").strip()
-    if env_val:
-        candidate = Path(env_val)
-        if not candidate.is_absolute():
-            candidate = (root / candidate).resolve()
-        return candidate
-
-    local_tc = root / ".toolchains"
-    if local_tc.is_dir():
-        return local_tc
-
-    main_root = resolve_main_repo_root(root)
-    if main_root is not None:
-        main_tc = main_root / ".toolchains"
-        if main_tc.is_dir():
-            return main_tc
-
-    return local_tc
 
 
 def _encode_adb_input_text(text: str) -> str:
@@ -699,12 +644,8 @@ class AdbAndroidDriver:
         """移除指定或全部 ADB 反向端口转发规则。"""
         if not self.serial and not self.list_connected_devices():
             return
-        if remote_port is None:
-            self._run(["reverse", "--remove-all"], check=False)
-        else:
-            self._run(
-                ["reverse", "--remove", f"tcp:{int(remote_port)}"], check=False
-            )
+        args = ["--remove-all"] if remote_port is None else ["--remove", f"tcp:{int(remote_port)}"]
+        self._run(["reverse", *args])
 
     @staticmethod
     def _terminate_process(
@@ -715,10 +656,10 @@ class AdbAndroidDriver:
             return
         try:
             proc.wait(timeout=timeout)
-            return
         except subprocess.TimeoutExpired:
-            pass
-        proc.terminate()
+            proc.terminate()
+        else:
+            return
         try:
             proc.wait(timeout=3.0)
         except subprocess.TimeoutExpired:

@@ -15,8 +15,8 @@ fail() {
 [ "$(uname -s)" = "Linux" ] || fail "only Linux is supported"
 [ "$(uname -m)" = "x86_64" ] || fail "only x64 is supported"
 
-script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-workspace_dir=$(CDPATH= cd -- "${script_dir}/.." && pwd)
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+workspace_dir=$(CDPATH='' cd -- "${script_dir}/.." && pwd)
 toolchains_dir="${workspace_dir}/.toolchains"
 archive_path="${toolchains_dir}/${NODE_ARCHIVE}"
 node_dir="${toolchains_dir}/node-v24.18.0-linux-x64"

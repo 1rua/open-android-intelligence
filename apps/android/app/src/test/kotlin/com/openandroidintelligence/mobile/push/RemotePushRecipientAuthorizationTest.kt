@@ -3,7 +3,6 @@ package com.openandroidintelligence.mobile.push
 import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.encrypted.store.EncryptedOutboxPersistence
 import com.openandroidintelligence.encrypted.store.InMemoryOutboxPersistence
-import com.openandroidintelligence.gateway.schema.Json
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async

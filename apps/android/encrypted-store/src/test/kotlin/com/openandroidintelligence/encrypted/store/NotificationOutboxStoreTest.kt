@@ -3,7 +3,6 @@ package com.openandroidintelligence.encrypted.store
 import com.openandroidintelligence.core.model.NotificationContent
 import com.openandroidintelligence.core.model.NotificationMetadata
 import com.openandroidintelligence.core.model.NotificationRecordV1
-import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue

@@ -29,6 +29,25 @@ class CompiledReferencePluginTest {
             assertArrayEquals(records,runtime.invoke(identity,budget,input));assertEquals(1,calls)
         }
     }
+    @Test fun smsQueryTreatsFieldNamesInSenderValuesAsData() {
+        val identity = PluginIdentity("org.example.sms", "author", "1.0.0")
+        val input = """{"operation":"query","senders":["subscriptionId","recipient","text"]}""".toByteArray()
+        val response = """{"records":[]}""".toByteArray()
+        val calls = mutableListOf<String>()
+        val runtime = ChicoryPluginRuntime(
+            InvocationBudget(5000, 16L * 1024 * 1024, 65536),
+            { module("sms") },
+            mediatedCall = { _, primitive, request ->
+                calls.add(primitive)
+                assertArrayEquals(input, request)
+                response
+            },
+        )
+
+        assertArrayEquals(response, runtime.invoke(identity, budget, input))
+        assertEquals(listOf("kernel.sms.read"), calls)
+    }
+
     @Test fun smsScheduleStatusAndCancellationReachTheirRespectiveKernelPorts() {
         val identity=PluginIdentity("org.example.sms","author","1.0.0")
         for((operation,primitive) in listOf("schedule" to "kernel.scheduler.set","job-status" to "kernel.scheduler.read","cancel" to "kernel.scheduler.cancel")) {
