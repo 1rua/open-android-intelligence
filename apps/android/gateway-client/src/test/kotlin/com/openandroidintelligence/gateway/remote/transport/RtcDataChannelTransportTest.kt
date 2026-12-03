@@ -134,6 +134,21 @@ class RtcDataChannelTransportTest {
     }
 
     @Test
+    fun 主动关闭完成后续清理再抛出注销取消异常() = runTest {
+        val cancellation = CancellationException("模拟端口注销失败")
+        val port = FakeRtcPort(RtcChannelState.OPEN).apply { unregisterFailure = cancellation }
+        val carrier = RtcDataChannelTransport(port.identity, port, backgroundScope)
+        val closeCodes = mutableListOf<String>()
+        carrier.onClose { closeCodes += it }
+
+        assertSame(cancellation, assertThrows(CancellationException::class.java) { carrier.close() })
+        assertEquals(listOf("RTC_CLOSED"), closeCodes)
+        assertNull(port.listener)
+        assertEquals(1, port.closeCount)
+        assertFalse(carrier.stats().connected)
+    }
+
+    @Test
     fun ownerCancellationClosesThePortAndEndsAnOpenWaiter() = runTest {
         val owner = Job(backgroundScope.coroutineContext[Job])
         val port = FakeRtcPort()
@@ -180,9 +195,38 @@ class RtcDataChannelTransportTest {
     }
 
     @Test
-    fun ownerCancellationKeepsItsCauseWhenCloseObserverThrowsCancellation() = runTest {
+    fun 注销监听抛取消异常时发送方仍收到发送拒绝() = runTest {
+        val port = FakeRtcPort(RtcChannelState.OPEN).apply {
+            acceptSend = false
+            unregisterFailure = CancellationException("模拟端口注销失败")
+        }
+        val carrier = RtcDataChannelTransport(port.identity, port, backgroundScope)
+        val closeCodes = mutableListOf<String>()
+        carrier.onClose { closeCodes += it }
+        val diagnostics = mutableListOf<String>()
+        val previousSink = GatewayLog.sink
+        GatewayLog.sink = { tag, message -> if (tag == "RtcTransport") diagnostics += message }
+        try {
+            val failure = runCatching { carrier.sendCiphertext(byteArrayOf(1)) }.exceptionOrNull()
+
+            assertEquals(1, port.closeCount)
+            assertNull(port.listener)
+            assertFalse(carrier.stats().connected)
+            assertEquals(listOf("RTC_SEND_FAILED"), closeCodes)
+            assertEquals(RtcTransportException::class.java, failure?.javaClass)
+            assertEquals("RTC_SEND_REJECTED", (failure as RtcTransportException).code)
+            assertEquals(listOf("RTC_PORT_UNREGISTER_FAILED"), diagnostics)
+        } finally {
+            GatewayLog.sink = previousSink
+        }
+    }
+
+    @Test
+    fun ownerCancellationKeepsItsCauseWhenCleanupThrowsCancellation() = runTest {
         val owner = Job()
-        val port = FakeRtcPort(RtcChannelState.OPEN)
+        val port = FakeRtcPort(RtcChannelState.OPEN).apply {
+            unregisterFailure = CancellationException("模拟端口注销失败")
+        }
         val scope = CoroutineScope(backgroundScope.coroutineContext + owner)
         val carrier = RtcDataChannelTransport(port.identity, port, scope)
         val closeCodes = mutableListOf<String>()
@@ -201,8 +245,10 @@ class RtcDataChannelTransportTest {
     }
 
     @Test
-    fun callerCancellationKeepsItsCauseWhenCloseObserverThrowsCancellation() = runTest {
-        val port = FakeRtcPort(RtcChannelState.OPEN)
+    fun callerCancellationKeepsItsCauseWhenCleanupThrowsCancellation() = runTest {
+        val port = FakeRtcPort(RtcChannelState.OPEN).apply {
+            unregisterFailure = CancellationException("模拟端口注销失败")
+        }
         val carrier = RtcDataChannelTransport(port.identity, port, backgroundScope)
         val closeCodes = mutableListOf<String>()
         carrier.onClose { throw CancellationException("close observer cancelled") }
@@ -331,7 +377,11 @@ internal class FakeRtcPort(initialState: RtcChannelState = RtcChannelState.CONNE
     var closeCount = 0
     var acceptSend = true
     var duringSend: (() -> Unit)? = null
-    override fun observe(observer: RtcDataChannelPort.Observer?) { listener = observer }
+    var unregisterFailure: CancellationException? = null
+    override fun observe(observer: RtcDataChannelPort.Observer?) {
+        listener = observer
+        if (observer == null) unregisterFailure?.let { throw it }
+    }
     override fun sendBinary(bytes: ByteArray): Boolean {
         duringSend?.invoke()
         if (!acceptSend || state != RtcChannelState.OPEN) return false

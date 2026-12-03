@@ -1,6 +1,7 @@
 """验证 GitHub Actions 如何消费任务计划并保留发布门禁。"""
 
 import shlex
+import subprocess
 
 import pytest
 from ci_planning_test_support import REPO_ROOT
@@ -57,6 +58,34 @@ def test_android_preflight_executes_i18n_gates_and_fast_tests_the_checkers():
     fast_arguments = shlex.split("\n".join(step.get("run", "") for step in jobs["fast"]["steps"]))
     assert "tools/test_check_hardcoded_chinese.py" in fast_arguments
     assert "tools/test_test_string_resources_integrity.py" in fast_arguments
+
+
+def test_clippy_policy_change_prepares_rust_before_lint(tmp_path):
+    import yaml
+
+    workflow = REPO_ROOT / ".github/workflows/remote-client.yml"
+    quality = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]["quality"]
+    check = next(step["run"] for step in quality["steps"] if "QUALITY_BASE" in step.get("env", {}))
+    policy = tmp_path / "tools/quality/clippy.toml"
+    policy.parent.mkdir(parents=True)
+    subprocess.run(["git", "init", "--quiet"], cwd=tmp_path, check=True)
+    for limit in (4, 3):
+        policy.write_text(f"excessive-nesting-threshold = {limit}\n", encoding="utf-8")
+        subprocess.run(["git", "add", "--", str(policy.relative_to(tmp_path))], cwd=tmp_path, check=True)
+        # 两个提交之间只有 Clippy 配置发生变化。
+        commit = [
+            "git", "-c", "user.name=CI Test", "-c", "user.email=ci@example.invalid", "-c", "core.hooksPath=.githooks",
+            "commit", "--quiet", "-m", "测试: 调整 Clippy 规则",
+        ]
+        subprocess.run(commit, cwd=tmp_path, check=True)
+    python = tmp_path / ".toolchains/code-quality/venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    python.chmod(0o755)
+    # 真实 Git 提交驱动工作流，仅替换工具安装与 lint 这两个外部步骤。
+    setup = 'QUALITY_BASE=HEAD^\nrustup() { touch rust-ready; }\nnpm() { test -f rust-ready; }\n'
+    result = subprocess.run(["bash", "-e", "-c", setup + check], cwd=tmp_path, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_artifact_consumers_cannot_outlive_their_producer():

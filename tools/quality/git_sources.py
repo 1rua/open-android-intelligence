@@ -92,7 +92,8 @@ def tracked_blobs(ref):
 
 
 def context_files(targets, blobs):
-    languages = {language_of(path) for path in targets} & {"rust", "javascript"}
+    # 基线中独有的 Python 模块仍参与导入解析，例如遮蔽同名的命名空间包。
+    languages = {language_of(path) for path in targets} & {"rust", "javascript", "python"}
     if not languages:
         return set()
     candidates = blobs if blobs is not None else all_sources()
@@ -150,8 +151,10 @@ def snapshot(paths, target, ref, pinned):
     blobs = tracked_blobs(ref) if ref else None
     result = {}
     targets = set(paths) - pinned
-    context = context_files(targets, blobs)
-    paths = sorted((targets | context) - pinned)
+    context = context_files(targets, blobs) - pinned
+    # 循环分析按源码列表识别脚本入口，因此基线独有的入口也要纳入分析。
+    targets.update(path for path in context if language_of(path) == "python")
+    paths = sorted(targets | context)
     for path, contents in snapshot_contents(paths, blobs):
         write_snapshot(target, path, contents)
         if path in targets:

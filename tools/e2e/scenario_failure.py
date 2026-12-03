@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import sys
 import traceback
-from concurrent.futures import CancelledError
 from contextlib import AbstractContextManager
 from types import TracebackType
 
@@ -20,7 +19,8 @@ class ScenarioFailure(AbstractContextManager["ScenarioFailure"]):
     def __exit__(
         self, _exc_type: type[BaseException] | None, error: BaseException | None, _traceback: TracebackType | None,
     ) -> bool:
-        if not isinstance(error, Exception) or isinstance(error, CancelledError):
+        # 同步任务取消属于普通异常，协程取消等控制信号继续传播。
+        if not isinstance(error, Exception):
             return False
         self.error = error
         return True
@@ -53,14 +53,14 @@ def _redacted_traceback(evidence: EvidenceRecorder, error: BaseException, *, cha
     return evidence.redact_text("".join(traceback.format_exception(error, chain=chain)))
 
 
-def print_failure_traceback(evidence: EvidenceRecorder, error: Exception, verbose: bool) -> None:
+def print_failure_traceback(evidence: EvidenceRecorder, error: BaseException, verbose: bool) -> None:
     """按 CLI 详细输出开关写入脱敏的异常堆栈。"""
     if verbose:
         print(_redacted_traceback(evidence, error), file=sys.stderr, end="")
 
 
 def record_failure(
-    evidence: EvidenceRecorder, label: str, error: Exception | None, verbose: bool,
+    evidence: EvidenceRecorder, label: str, error: BaseException | None, verbose: bool,
 ) -> None:
     """把场景失败连同原始堆栈送入 HTML 和 JSON 共用的证据流。"""
     if error is None:

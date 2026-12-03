@@ -1,17 +1,25 @@
+import io.gitlab.arturbosch.detekt.core.config.YamlConfig;
+import io.gitlab.arturbosch.detekt.rules.complexity.LongMethod;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Map;
 import java.util.Set;
 import org.jetbrains.kotlin.cli.jvm.compiler.EnvironmentConfigFiles;
 import org.jetbrains.kotlin.cli.jvm.compiler.KotlinCoreEnvironment;
 import org.jetbrains.kotlin.com.intellij.openapi.editor.Document;
 import org.jetbrains.kotlin.com.intellij.openapi.util.Disposer;
 import org.jetbrains.kotlin.com.intellij.openapi.util.text.StringUtil;
+import org.jetbrains.kotlin.com.intellij.psi.PsiErrorElement;
+import org.jetbrains.kotlin.com.intellij.psi.util.PsiTreeUtil;
 import org.jetbrains.kotlin.config.CompilerConfiguration;
 import org.jetbrains.kotlin.lexer.KtTokens;
+import org.jetbrains.kotlin.psi.KtAnnotationEntry;
 import org.jetbrains.kotlin.psi.KtCallExpression;
 import org.jetbrains.kotlin.psi.KtConstantExpression;
 import org.jetbrains.kotlin.psi.KtExpression;
+import org.jetbrains.kotlin.psi.KtFile;
 import org.jetbrains.kotlin.psi.KtLambdaExpression;
 import org.jetbrains.kotlin.psi.KtNameReferenceExpression;
 import org.jetbrains.kotlin.psi.KtPsiFactory;
@@ -20,11 +28,17 @@ import org.jetbrains.kotlin.psi.KtQualifiedExpression;
 import org.jetbrains.kotlin.psi.KtStringTemplateExpression;
 import org.jetbrains.kotlin.psi.KtTreeVisitorVoid;
 import org.jetbrains.kotlin.psi.KtUnaryExpression;
+import org.jetbrains.kotlin.resolve.BindingContext;
 
 class KotlinFallbacks {
     private static final Set<String> EMPTY_FACTORIES = Set.of("emptyList", "emptyMap", "emptySet");
+    private static final Set<String> SUPPRESSION_ANNOTATIONS = Set.of("Suppress", "SuppressWarnings");
 
-    public static void main(String[] paths) throws IOException {
+    public static void main(String[] args) throws IOException {
+        var paths = new String(System.in.readAllBytes(), StandardCharsets.UTF_8).split("\0");
+        int threshold = Integer.parseInt(args[0]);
+        var config = new YamlConfig(Map.of("LongMethod", Map.of("active", true, "threshold", threshold)), "complexity");
+        var lengthRule = new LongMethod(config);
         var lifetime = Disposer.newDisposable();
         try {
             // 使用 Detekt 已携带的编译器语法树，无需编译项目或加载项目依赖。
@@ -33,17 +47,29 @@ class KotlinFallbacks {
             );
             var factory = new KtPsiFactory(environment.getProject(), false);
             for (int index = 0; index < paths.length; index++) {
-                inspect(factory, Path.of(paths[index]), index);
+                inspect(factory, lengthRule, Path.of(paths[index]), index);
             }
         } finally {
             Disposer.dispose(lifetime);
         }
     }
 
-    private static void inspect(KtPsiFactory factory, Path path, int index) throws IOException {
+    private static void inspect(KtPsiFactory factory, LongMethod lengthRule, Path path, int index) throws IOException {
         // 统一换行供解析器计算行号，不修改源码快照。
         var source = StringUtil.convertLineSeparators(Files.readString(path));
         var file = factory.createFile(path.getFileName().toString(), source);
+        if (reportSyntax(file, index)) {
+            return;
+        }
+        // 只有包含豁免注解名字的源码才需要检查长度用的内存副本。
+        var lengthFile = source.contains("Suppress") ? lengthSource(factory, file) : file;
+        reportLength(lengthRule, lengthFile, index);
+        if (source.contains("getOrDefault") || source.contains("getOrElse")) {
+            reportFallbacks(file, index);
+        }
+    }
+
+    private static void reportFallbacks(KtFile file, int index) {
         var document = file.getViewProvider().getDocument();
         file.accept(new KtTreeVisitorVoid() {
             @Override
@@ -54,6 +80,45 @@ class KotlinFallbacks {
         });
     }
 
+    private static boolean reportSyntax(KtFile file, int index) {
+        var document = file.getViewProvider().getDocument();
+        var errors = PsiTreeUtil.findChildrenOfType(file, PsiErrorElement.class);
+        for (var error : errors) {
+            int line = document.getLineNumber(error.getTextOffset()) + 1;
+            report(index, "syntax", line, 0, error.getErrorDescription());
+        }
+        return !errors.isEmpty();
+    }
+
+    private static void reportLength(LongMethod rule, KtFile file, int index) {
+        rule.visitFile(file, BindingContext.EMPTY, null);
+        for (var finding : rule.getFindings()) {
+            int line = finding.getEntity().getLocation().getSource().getLine();
+            report(index, finding.getId(), line, 0, finding.getMessage());
+        }
+    }
+
+    private static KtFile lengthSource(KtPsiFactory factory, KtFile file) {
+        StringBuilder source = null;
+        for (var annotation : PsiTreeUtil.findChildrenOfType(file, KtAnnotationEntry.class)) {
+            var type = annotation.getTypeReference();
+            if (type != null && SUPPRESSION_ANNOTATIONS.contains(type.getText())) {
+                if (source == null) {
+                    source = new StringBuilder(file.getText());
+                }
+                // 仅在长度检查的内存副本中改名，保留每个字符的行列位置和 Detekt 的计数口径。
+                source.setCharAt(type.getTextRange().getStartOffset(), '_');
+            }
+        }
+        return source == null ? file : factory.createFile(file.getName(), source.toString());
+    }
+
+    private static void report(int index, String rule, int start, int end, String message) {
+        // 文件按入参顺序编号，路径中的字符不进入诊断分隔协议。
+        var text = StringUtil.convertLineSeparators(message).replace('\n', ' ');
+        System.out.printf("%d\t%s\t%d\t%d\t%s%n", index, rule, start, end, text);
+    }
+
     private static void reportFallback(KtQualifiedExpression expression, Document document, int index) {
         var call = expression.getSelectorExpression();
         if (!(call instanceof KtCallExpression fallback)) {
@@ -62,10 +127,9 @@ class KotlinFallbacks {
         if (!usesPlainDefault(fallback) || !isUnhandledResult(expression.getReceiverExpression())) {
             return;
         }
-        // 文件按入参顺序编号，避免诊断分隔符与路径中的字符冲突。
         int start = document.getLineNumber(fallback.getTextOffset()) + 1;
         int end = document.getLineNumber(fallback.getTextRange().getEndOffset() - 1) + 1;
-        System.out.printf("%d %d %d%n", index, start, end);
+        report(index, "silent-except", start, end, "异常结果直接转换为默认值会丢失失败原因");
     }
 
     private static boolean isUnhandledResult(KtExpression expression) {

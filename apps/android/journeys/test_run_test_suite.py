@@ -40,6 +40,9 @@ if name == "android":
 if args == ["devices"]:
     print("List of devices attached")
     print(config["devices"])
+elif config.get("expected_serial") and os.environ.get("ANDROID_SERIAL") != config["expected_serial"]:
+    print("adb operation is not pinned to the selected device", file=sys.stderr)
+    sys.exit(2)
 elif args == ["get-devpath"]:
     print(config.get("devpath", "usb:1-1"))
 elif args[:3] == ["shell", "am", "start"]:
@@ -330,6 +333,30 @@ class JourneyCliTest(JourneyCliFixture):
         self.assertEqual(metadata["unverified"], 1)
         self.assertEqual(self.calls(), [["adb", "devices"]])
         self.assertNotEqual(completed.returncode, 0)
+
+    def test_single_online_device_runs_and_pins_all_commands_without_an_explicit_serial(self):
+        # 唯一在线设备具备所需控件，离线设备不能成为候选。
+        case = self.write_journey("MOD-02", ['Verify that the "发送" button is visible'])
+        completed = self.run_suite(
+            [case], serial="", devices="offline-serial\toffline\ntest-serial\tdevice",
+            expected_serial="test-serial", layout=json.dumps([{"text": "发送"}]),
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertEqual(self.case_result("MOD-02")["status"], "PASSED")
+        self.assertEqual(self.json_result("metadata.json")["device"], "test-serial")
+        self.assertIn(["android", "layout", "--pretty", "--device=test-serial"], self.calls())
+
+    def test_explicit_serial_selects_the_requested_online_device(self):
+        # 多台设备在线时，调用方指定的设备用于所有后续动作。
+        case = self.write_journey("MOD-02", ['Verify that the "发送" button is visible'])
+        completed = self.run_suite(
+            [case], serial="serial-b", devices="serial-a\tdevice\nserial-b\tdevice",
+            expected_serial="serial-b", layout=json.dumps([{"text": "发送"}]),
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertEqual(self.json_result("metadata.json")["device"], "serial-b")
 
     def test_empty_journey_fails_without_running_device_actions(self):
         case = self.write_journey("MOD-02", [])

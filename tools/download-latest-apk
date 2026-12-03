@@ -57,6 +57,18 @@ publish_apk() (
   mv -fT -- "$staging/$apk" "$OUT_DIR/$apk"
 )
 
+recycle_staging() {
+  local staging=$1 trash_dir
+  local trash_root="${TRASH_DIR:-$REPO_ROOT/.worktrees/trash/apk-download}"
+  if mkdir -p -- "$trash_root" &&
+    trash_dir="$(mktemp -d "$trash_root/download.XXXXXXXX")" &&
+    mv -- "$staging" "$trash_dir/"; then
+    return 0
+  fi
+  # 产物已发布，回收失败时保留暂存目录供人工处理。
+  printf '警告：无法回收暂存目录，已保留在：%s\n' "$staging" >&2
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --run)
@@ -186,10 +198,7 @@ apk="$(select_apk "$staging")"
 apk_size="$(du -h -- "$staging/$apk" | cut -f1)"
 apk_sha256="$(sha256sum -- "$staging/$apk" | cut -d' ' -f1)"
 publish_apk "$staging" "$apk"
-trash_root="${TRASH_DIR:-$REPO_ROOT/.worktrees/trash/apk-download}"
-mkdir -p -- "$trash_root"
-trash_dir="$(mktemp -d "$trash_root/download.XXXXXXXX")"
-mv -- "$staging" "$trash_dir/"
+recycle_staging "$staging"
 apk_path="$OUT_DIR/$apk"
 echo "已下载：${apk_path}"
 echo "大小：${apk_size}"

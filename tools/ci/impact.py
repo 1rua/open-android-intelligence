@@ -63,6 +63,7 @@ SECURITY_OR_CONTRACT_PATHS = {
     "tools/ci_planning_test_support.py",
     "tools/ci/android_tasks.py",
     "tools/ci/android_app_performance.py",
+    "tools/ci/android_performance_sampler.py",
     "tools/test_android_app_performance.py",
     "tools/test_android_jvm_reuse.py",
     "tools/test_ci_android_planning.py",

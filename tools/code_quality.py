@@ -4,12 +4,14 @@ import subprocess
 import sys
 from collections import defaultdict
 from dataclasses import asdict
+from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from quality.checks import collect_findings
 from quality.findings import added_findings, file_length
 from quality.git_sources import compared_configs, git, snapshot, snapshot_config, snapshot_pins, source_paths
+from quality.ruff_policy import required_ruff_findings, ruff_policy_findings
 
 
 def parse_args():
@@ -27,7 +29,9 @@ def findings_by_path(root, config, target, sources):
     findings = defaultdict(list)
     for path, lines in sources.items():
         findings[path].extend(file_length(path, lines))
-    for finding in collect_findings(root, config, target, sources):
+    required = set(required_ruff_findings(target, sources))
+    configured = collect_findings(root, config, target, sources)
+    for finding in chain(required, (item for item in configured if item not in required)):
         if finding.path not in sources:
             # 上下文文件中的编译错误需阻止检查并显示实际位置。
             raise RuntimeError(f"{finding.path}:{finding.line}: {finding.message}")
@@ -52,25 +56,26 @@ def inspect_sources(options):
     current_pins = snapshot_pins(ref)
     previous_pins = set() if options.all else snapshot_pins(base)
     paths = source_paths(ref, base, options.all, current_pins, previous_pins - current_pins)
-    if not paths:
-        return []
     with TemporaryDirectory(prefix="oai-quality-") as directory:
         scratch = Path(directory)
         after_dir = scratch / "after"
         config = snapshot_config(root, scratch / "config", ref)
+        policy_findings = ruff_policy_findings(root, config, scratch / "ruff-probe")
+        if not paths:
+            return policy_findings
         after = snapshot(paths, after_dir, ref, current_pins)
         if options.all:
             current = findings_by_path(root, config, after_dir, after)
-            return [finding for group in current.values() for finding in group]
+            return policy_findings.union(*current.values())
         before_dir = scratch / "before"
         before = snapshot(after, before_dir, base, previous_pins)
         previous_config = snapshot_config(root, scratch / "previous-config", base)
         # 规则变化时也以基线规则检查本次改动，防止放宽规则掩盖新增违规。
-        return {
+        return policy_findings.union(
             item
             for policy in compared_configs(config, previous_config)
             for item in compare_sources(root, policy, before_dir, before, after_dir, after)
-        }
+        )
 
 
 def report(findings, as_json):

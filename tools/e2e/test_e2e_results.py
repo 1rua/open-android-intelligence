@@ -1,12 +1,14 @@
-"""通过 CLI、公开场景结果和按需 pytest 入口验证 Android E2E 的反馈。"""
+"""验证 Android E2E 的 CLI 报告、场景结果及 ADB 清理。"""
 
+import base64
+import io
 import json
 import runpy
 import signal
 import subprocess
 import sys
 from asyncio import CancelledError as AsyncCancelledError
-from concurrent.futures import CancelledError as FutureCancelledError
+from concurrent.futures import Future
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +22,7 @@ from tools.e2e.core import (
     E2EDeviceError,
     E2ERuntimeContext,
     SemanticNode,
+    auth_env,
     resolve_toolchains_root,
     smart_wait,
 )
@@ -124,14 +127,26 @@ def _unexpected_execution_and_cleanup_errors(ctx: E2ERuntimeContext) -> None:
     _unexpected_scenario_error(ctx)
 
 
-def _interrupt_with_cleanup_error(ctx: E2ERuntimeContext) -> None:
-    ctx.driver.stop_error = AttributeError("emulator cleanup lost process info")
+def _interrupt_scenario(ctx: E2ERuntimeContext) -> None:
+    # 模拟中断前已有的报告步骤。
+    ctx.evidence.record_assertion("收到中断前完成的步骤", passed=True)
     signal.raise_signal(signal.SIGINT)
 
 
-def _cancel_with_cleanup_error(ctx: E2ERuntimeContext, cancellation: type[BaseException]) -> None:
+def _interrupt_with_cleanup_error(ctx: E2ERuntimeContext) -> None:
     ctx.driver.stop_error = AttributeError("emulator cleanup lost process info")
-    raise cancellation("scenario cancelled")
+    _interrupt_scenario(ctx)
+
+
+def _raise_control_signal_with_cleanup_error(ctx: E2ERuntimeContext, error: BaseException) -> None:
+    ctx.driver.stop_error = AttributeError("emulator cleanup lost process info")
+    raise error
+
+
+def _cancelled_dependency_scenario(_ctx: E2ERuntimeContext) -> None:
+    dependency: Future[None] = Future()
+    dependency.cancel()
+    dependency.result()
 
 
 def _unexpected_scenario_and_screenshot_errors(ctx: E2ERuntimeContext) -> None:
@@ -152,7 +167,9 @@ def _fixture_cli() -> None:
         broken=SimpleNamespace(run=_unexpected_scenario_error),
         broken_with_cleanup=SimpleNamespace(run=_unexpected_execution_and_cleanup_errors),
         broken_with_screenshot=SimpleNamespace(run=_unexpected_scenario_and_screenshot_errors),
-        interrupted=SimpleNamespace(run=_interrupt_with_cleanup_error),
+        cancelled_dependency=SimpleNamespace(run=_cancelled_dependency_scenario),
+        interrupted=SimpleNamespace(run=_interrupt_scenario),
+        interrupted_with_cleanup=SimpleNamespace(run=_interrupt_with_cleanup_error),
         passing=SimpleNamespace(run=_passing_scenario),
     )
     runpy.run_path("tools/e2e/run.py", run_name="__main__")
@@ -221,28 +238,70 @@ def test_cli_writes_reports_when_failure_screenshot_raises(tmp_path: Path) -> No
     assert _read_report(tmp_path / "passing")["passed"] is True
 
 
-def test_cli_propagates_user_interrupt_even_if_cleanup_raises(tmp_path: Path) -> None:
-    result = _run_cli_process(tmp_path, "interrupted", "passing")
+@pytest.mark.parametrize("scenario", ["interrupted", "interrupted_with_cleanup"])
+def test_cli_writes_reports_and_propagates_user_interrupt(tmp_path: Path, scenario: str) -> None:
+    result = _run_cli_process(tmp_path, scenario, "passing")
 
     assert result.returncode in (-signal.SIGINT, 130), result.stderr
     assert "KeyboardInterrupt" in result.stderr
-    assert "emulator cleanup lost process info" in result.stderr
     assert result.stdout == ""
     assert not (tmp_path / "passing/report.json").exists()
+    report_dir = tmp_path / scenario
+    report = _read_report(report_dir)
+    assert report["passed"] is False
+    progress, interrupted, *cleanup = report["steps"]
+    assert progress["status"] == "PASS" and "收到中断前完成的步骤" in progress["name"]
+    assert "KeyboardInterrupt" in interrupted["error_summary"]
+    html = (report_dir / "report.html").read_text(encoding="utf-8")
+    assert "收到中断前完成的步骤" in html and "KeyboardInterrupt" in html
+    if scenario == "interrupted_with_cleanup":
+        (failure,) = cleanup
+        detail = "emulator cleanup lost process info"
+        assert detail in failure["error_summary"] and detail in html and detail in result.stderr
+    else:
+        assert not cleanup
 
 
-@pytest.mark.parametrize("cancellation", [AsyncCancelledError, FutureCancelledError])
-def test_cli_propagates_cancellation_even_if_cleanup_raises(
-    device: _SnapshotDevice, monkeypatch: pytest.MonkeyPatch, cancellation: type[BaseException],
+def test_cli_reports_cancelled_dependency_and_continues_batch(tmp_path: Path) -> None:
+    result = _run_cli_process(tmp_path, "cancelled_dependency", "passing")
+
+    assert result.returncode == 1, result.stderr
+    summaries = result.stdout.splitlines()
+    assert len(summaries) == 2, result.stderr
+    failed, passed = summaries
+    assert failed.startswith("FAIL | scenario=cancelled_dependency | ") and "CancelledError" in failed
+    assert passed.startswith("PASS | scenario=passing | ")
+    report_dir = tmp_path / "cancelled_dependency"
+    report = _read_report(report_dir)
+    (failure,) = report["steps"]
+    assert report["passed"] is False and "CancelledError" in failure["error_summary"]
+    assert "CancelledError" in (report_dir / "report.html").read_text(encoding="utf-8")
+    assert _read_report(tmp_path / "passing")["passed"] is True
+
+
+@pytest.mark.parametrize("error", [AsyncCancelledError("scenario cancelled"), SystemExit(17)])
+def test_cli_reports_and_propagates_control_signal(
+    device: _SnapshotDevice, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error: BaseException,
 ) -> None:
     device.online = False
-    cancelled = SimpleNamespace(run=partial(_cancel_with_cleanup_error, cancellation=cancellation))
-    monkeypatch.setitem(SCENARIOS, "cancelled", cancelled)
+    scenario = SimpleNamespace(run=partial(_raise_control_signal_with_cleanup_error, error=error))
+    monkeypatch.setitem(SCENARIOS, "stopped", scenario)
+    monkeypatch.setitem(SCENARIOS, "passing", SimpleNamespace(run=_passing_scenario))
 
-    with pytest.raises(cancellation, match="scenario cancelled") as raised:
-        cli.main(["--scenario", "cancelled", "--auth-mode", "snapshot", "--avd", "test-avd"])
+    with pytest.raises(type(error)) as raised:
+        cli.main([
+            "--scenario", "stopped", "passing", "--auth-mode", "snapshot", "--avd", "test-avd", "--report-dir", "report",
+        ])
 
+    assert raised.value is error
     assert any("emulator cleanup lost process info" in note for note in raised.value.__notes__)
+    report_dir = tmp_path / "report/stopped"
+    report = _read_report(report_dir)
+    interrupted, cleanup = report["steps"]
+    assert report["passed"] is False and type(error).__name__ in interrupted["error_summary"]
+    assert "emulator cleanup lost process info" in cleanup["error_summary"]
+    assert type(error).__name__ in (report_dir / "report.html").read_text(encoding="utf-8")
+    assert not (tmp_path / "report/passing/report.json").exists()
 
 
 def test_cli_reports_cleanup_failure(
@@ -287,6 +346,86 @@ def test_cli_local_sim_still_requires_device(
     assert exit_code == 1 and summary.startswith("FAIL | scenario=failure_drill | ")
     assert "未发现可用在线 Android 设备" in summary
     assert _read_report(tmp_path / "report")["passed"] is False
+
+
+def test_cli_keeps_device_evidence_when_auth_reverse_fails(
+    device: _SnapshotDevice, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for relative in ("tools/remote-server/fixed-server.mjs", "tools/e2e/core/sim_remote_host.mjs"):
+        script = tmp_path / relative
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.touch()
+    ready = {"origin": "http://127.0.0.1:18765", "account": "fixture@example.test", "password": "fixture-pass"}
+    server = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO(json.dumps(ready) + "\n"), stderr=None, poll=lambda: 0)
+
+    def fake_node(command: list[str], **_kwargs) -> SimpleNamespace:
+        assert Path(command[-1]).name == "fixed-server.mjs"
+        return server
+
+    def fake_adb(command: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+        assert command[1:] == ["-s", "emulator-5554", "reverse", "tcp:18765", "tcp:18765"]
+        return subprocess.CompletedProcess(command, 1, stdout="", stderr="error: cannot bind listener")
+
+    # 使用固定的 1×1 PNG 模拟在线设备截图。
+    screenshot = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
+    )
+    monkeypatch.setattr(device, "capture_screenshot_bytes", lambda: screenshot)
+    monkeypatch.setattr(auth_env, "_resolve_node_binary", lambda _: "fixture-node")
+    monkeypatch.setattr(auth_env, "_discover_fallback_node_modules", lambda _: [])
+    monkeypatch.setattr(subprocess, "Popen", fake_node)
+    monkeypatch.setattr(subprocess, "run", fake_adb)
+
+    assert cli.main(["--scenario", "failure_drill", "--auth-mode", "local-sim", "--report-dir", "report"]) == 1
+
+    report_dir = tmp_path / "report"
+    report = _read_report(report_dir)
+    (failure,) = report["steps"]
+    assert report["passed"] is False and "cannot bind listener" in failure["error_summary"]
+    assert failure["has_after_image"] and "chat-workbench-root" in failure["pruned_layout"]
+    html = (report_dir / "report.html").read_text(encoding="utf-8")
+    assert 'src="data:image/' in html and "chat-workbench-root" in html
+
+
+@pytest.mark.parametrize("prefix", ["adb: ", ""])
+def test_device_reverse_removal_is_idempotent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix: str) -> None:
+    driver = AdbAndroidDriver(serial="emulator-5554", repo_root=tmp_path)
+    responses = iter([(0, ""), (1, f"{prefix}error: listener 'tcp:18765' not found\n")])
+
+    def fake_adb(command: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+        assert command[1:] == ["-s", "emulator-5554", "reverse", "--remove", "tcp:18765"]
+        code, stderr = next(responses)
+        return subprocess.CompletedProcess(command, code, stdout="", stderr=stderr)
+
+    monkeypatch.setattr(subprocess, "run", fake_adb)
+    driver.remove_reverse_tcp(18765)
+    driver.remove_reverse_tcp(18765)
+
+
+@pytest.mark.parametrize(
+    ("remote_port", "code", "stderr"),
+    [
+        (18765, 1, "adb: error: device offline"),
+        (18765, 1, "adb: error: listener 'tcp:18766' not found"),
+        (18765, 1, "error: listener 'tcp:18765' not found\nerror: device offline"),
+        (18765, -signal.SIGTERM, "error: listener 'tcp:18765' not found"),
+        (None, 1, "error: listener 'tcp:18765' not found"),
+    ],
+)
+def test_device_reverse_removal_retains_other_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, remote_port: int | None, code: int, stderr: str,
+) -> None:
+    driver = AdbAndroidDriver(serial="emulator-5554", repo_root=tmp_path)
+    args = ["--remove-all"] if remote_port is None else ["--remove", "tcp:18765"]
+
+    def fake_adb(command: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+        assert command[1:] == ["-s", "emulator-5554", "reverse", *args]
+        return subprocess.CompletedProcess(command, code, stdout="", stderr=stderr)
+
+    monkeypatch.setattr(subprocess, "run", fake_adb)
+    with pytest.raises(E2EDeviceError) as raised:
+        driver.remove_reverse_tcp(remote_port)
+    assert stderr in str(raised.value)
 
 
 def test_intentional_timeout_is_failed_cli_evidence_and_successful_live_drill(

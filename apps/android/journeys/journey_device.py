@@ -63,9 +63,11 @@ class AndroidDevice:
             raise DeviceUnavailableError(f"指定设备 {requested} 不在线")
         if not online:
             raise DeviceUnavailableError("未发现在线 Android 设备或模拟器")
-        if not requested:
+        if not requested and len(online) != 1:
+            # 有多个候选时需要调用方明确选择测试设备。
             raise DeviceUnavailableError("请使用 ANDROID_SERIAL 明确指定在线测试设备")
-        self.serial = requested
+        self.serial = requested or online[0]
+        self.env["ANDROID_SERIAL"] = self.serial
 
     def reset_app(self, target, commands):
         package = target["applicationId"]

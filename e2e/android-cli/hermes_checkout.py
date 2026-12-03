@@ -2,41 +2,47 @@ import importlib
 import os
 import sys
 
+PACKAGE = "open_android_intelligence_gateway"
+
 
 def ensure_plugin_importable() -> None:
     """让网关插件包可导入。
 
-    插件已拆为独立仓库，主仓不再持有其源码。优先使用已安装的包；只有在未
-    安装时才回退到 HERMES_PLUGIN_ROOT 指向的 checkout，方便本地开发。两者都
-    不可用时明确报错，不让"缺少插件"伪装成后续步骤的其它失败。
+    优先使用已安装的包，缺少包或依赖时尝试 HERMES_PLUGIN_ROOT 指向的检出。
     """
-    package = "open_android_intelligence_gateway"
+    previous_modules = set(sys.modules)
     try:
-        importlib.import_module(package)
-        return
-    except ModuleNotFoundError as error:
-        if error.name != package:
-            raise
-        _add_plugin_checkout(package, error)
+        importlib.import_module(PACKAGE)
+    except ModuleNotFoundError as installed_error:
+        _clear_incomplete_plugin(previous_modules)
+        _load_plugin_checkout(installed_error, previous_modules)
 
 
-def _add_plugin_checkout(package: str, missing: ModuleNotFoundError) -> None:
+def _clear_incomplete_plugin(previous_modules: set[str]) -> None:
+    # Python 会保留首次导入时已经加载成功的子模块，回退前清理本次新增的插件子模块。
+    for module in sys.modules.keys() - previous_modules:
+        if module.startswith(f"{PACKAGE}."):
+            del sys.modules[module]
+
+
+def _load_plugin_checkout(installed_error: ModuleNotFoundError, previous_modules: set[str]) -> None:
     root = os.environ.get("HERMES_PLUGIN_ROOT", "").strip()
-    if root and root not in sys.path:
-        sys.path.insert(0, root)
-        try:
-            importlib.import_module(package)
-            return
-        except ModuleNotFoundError as error:
-            sys.path.remove(root)
-            if error.name != package:
-                raise
-    # 提示已知的两种插件安装途径，并保留原始导入失败。
-    raise RuntimeError(
-        "无法导入 Hermes 网关插件包。请安装它"
-        "（pip install open-android-intelligence-hermes-gateway），"
-        "或设置 HERMES_PLUGIN_ROOT 指向 hermes-gateway-plugin 仓库的本地检出。"
-    ) from missing
+    if not root:
+        # 在环境未指定检出时保留安装包的原始错误和配置说明。
+        raise RuntimeError(
+            "无法导入 Hermes 网关插件包。请安装 open-android-intelligence-hermes-gateway，"
+            "或设置 HERMES_PLUGIN_ROOT 指向本地检出。"
+        ) from installed_error
+    previous_path = sys.path.copy()
+    sys.path[:] = [root, *(path for path in previous_path if path != root)]
+    loaded = False
+    try:
+        importlib.import_module(PACKAGE)
+        loaded = True
+    finally:
+        if not loaded:
+            sys.path[:] = previous_path
+            _clear_incomplete_plugin(previous_modules)
 
 
 def hermes_account_cli() -> str:

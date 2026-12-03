@@ -1,6 +1,7 @@
 package com.openandroidintelligence.gateway.remote.transport
 
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import kotlinx.coroutines.CancellationException
 import org.junit.Assert.*
 import org.junit.Test
 import java.nio.ByteBuffer
@@ -64,6 +65,26 @@ class NativeDataChannelPortTest {
 
         port.close()
 
+        assertEquals(RtcChannelState.CLOSED, port.state)
+        assertEquals(listOf("observe", "unregister", "close", "dispose"), handle.steps)
+    }
+
+    @Test
+    fun 主动关闭等待释放后抛出通知的原取消异常() {
+        val handle = Handle()
+        val port = NativeDataChannelPort(handle, FakeRtcPort().identity, Executor { it.run() })
+        val cancellation = CancellationException("模拟关闭通知取消")
+        port.observe(object : RtcDataChannelPort.Observer {
+            override fun onStateChanged(identity: RtcChannelIdentity, state: RtcChannelState) {
+                throw cancellation
+            }
+            override fun onMessage(identity: RtcChannelIdentity, bytes: ByteArray) = Unit
+            override fun onBufferedAmountChanged(identity: RtcChannelIdentity) = Unit
+        })
+
+        val failure = assertThrows(CancellationException::class.java) { port.closeAndAwaitRelease() }
+
+        assertSame(cancellation, failure)
         assertEquals(RtcChannelState.CLOSED, port.state)
         assertEquals(listOf("observe", "unregister", "close", "dispose"), handle.steps)
     }
@@ -188,6 +209,40 @@ class NativeDataChannelPortTest {
             assertEquals(listOf(RtcChannelState.CLOSED), states)
             assertEquals(listOf("observe", "unregister", "close", "dispose"), handle.steps)
             assertEquals(listOf("RTC_TEXT_DECODE_FAILED"), diagnostics)
+        } finally {
+            GatewayLog.sink = previousSink
+        }
+    }
+
+    @Test
+    fun 非法UTF8关闭通知的取消异常不会中断原生回调() {
+        val handle = Handle()
+        val port = NativeDataChannelPort(handle, FakeRtcPort().identity, Executor { it.run() })
+        val closeStates = mutableListOf<RtcChannelState>()
+        var received = 0
+        port.observe(object : RtcDataChannelPort.Observer {
+            override fun onStateChanged(identity: RtcChannelIdentity, state: RtcChannelState) {
+                closeStates += state
+                throw CancellationException("模拟关闭通知取消")
+            }
+            override fun onMessage(identity: RtcChannelIdentity, bytes: ByteArray) { received++ }
+            override fun onBufferedAmountChanged(identity: RtcChannelIdentity) = Unit
+        })
+        val observer = checkNotNull(handle.listener)
+        val diagnostics = mutableListOf<String>()
+        val previousSink = GatewayLog.sink
+        GatewayLog.sink = { tag, message -> if (tag == "RtcTransport") diagnostics += message }
+        try {
+            val failure = runCatching {
+                observer.onMessage(ByteBuffer.wrap(byteArrayOf(0xc3.toByte(), 0x28)), false)
+            }.exceptionOrNull()
+
+            assertEquals(listOf("observe", "unregister", "close", "dispose"), handle.steps)
+            assertEquals(RtcChannelState.CLOSED, port.state)
+            assertEquals(listOf(RtcChannelState.CLOSED), closeStates)
+            assertEquals(0, received)
+            assertNull(failure)
+            assertEquals(listOf("RTC_TEXT_DECODE_FAILED", "RTC_CLOSE_NOTIFICATION_FAILED"), diagnostics)
         } finally {
             GatewayLog.sink = previousSink
         }

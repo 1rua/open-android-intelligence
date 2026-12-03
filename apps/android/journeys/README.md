@@ -73,3 +73,8 @@ apps/android/journeys/
    cd apps/android && ./gradlew :app:assembleFullDebug
    ```
    产物位于：`apps/android/app/build/outputs/apk/full/debug/app-full-debug.apk`
+4. **执行用例**：
+   ```bash
+   python3 apps/android/journeys/run_test_suite.py
+   ```
+   只有一台设备在线时使用该设备。多台设备在线时，通过 `ANDROID_SERIAL` 选择目标。后续操作都固定到选中的设备。

@@ -229,6 +229,18 @@ def test_executable_manifests_are_not_documentation(impact):
         assert result["full_required"] is True, path
 
 
+def test_android_performance_sampler_keeps_its_consumer_lanes(impact):
+    changes = [("M", "tools/ci/android_performance_sampler.py")]
+    pull_request = impact.classify(changes, allow_app_regressions=False)
+    assert pull_request["full_required"] is True
+    outputs = impact.to_github_output(pull_request)
+    assert "runs_android_preflight=true" in outputs
+    assert "runs_android_app_compile=true" in outputs
+
+    full = impact.classify(changes, allow_app_regressions=True)
+    assert {"android-app", "android-play"} <= active_lanes(full)
+
+
 def test_gateway_change_runs_consumer_lanes(impact):
     """改动网关模块时，同时选择消费模块的回归。"""
     lanes = impact.classify([

@@ -57,10 +57,13 @@ class NativeDataChannelPort internal constructor(
                     if (closed.get()) return
                     // 原生文档明确：回调退出后 buffer 内存释放，不能把原 buffer 交给异步代码。
                     val view = data.asReadOnlyBuffer()
-                    if (view.remaining() > RtcChunkCodec.MAX_MESSAGE_BYTES) { close(); return }
+                    if (view.remaining() > RtcChunkCodec.MAX_MESSAGE_BYTES) {
+                        closeAndNotify(propagateCancellation = false)
+                        return
+                    }
                     // 上游接受 ArrayBuffer 或 JS string；原生 text 先验证 UTF-8，合法编码即其 TextEncoder 结果。
                     if (!binary && !isValidUtf8(view.asReadOnlyBuffer())) {
-                        close()
+                        closeAndNotify(propagateCancellation = false)
                         return
                     }
                     val bytes = ByteArray(view.remaining())
@@ -92,11 +95,15 @@ class NativeDataChannelPort internal constructor(
     }
 
     override fun close() {
+        closeAndNotify(propagateCancellation = true)
+    }
+
+    private fun closeAndNotify(propagateCancellation: Boolean) {
         if (!closed.compareAndSet(false, true)) return
         val observer = listener.getAndSet(null)
         // 输入校验等端口自身失败也必须让载体离线，不能只释放 native 而留下 OPEN 投影。
         try {
-            runRtcCloseStep("RTC_CLOSE_NOTIFICATION_FAILED") {
+            runRtcCloseStep("RTC_CLOSE_NOTIFICATION_FAILED", propagateCancellation) {
                 observer?.onStateChanged(identity, RtcChannelState.CLOSED)
             }
         } finally {
@@ -152,7 +159,7 @@ class NativeDataChannelPort internal constructor(
                 if (!closed.get()) listener.get()?.let(action)
             }
         } catch (_: Exception) {
-            close()
+            closeAndNotify(propagateCancellation = false)
         }
     }
 

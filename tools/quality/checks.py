@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -7,7 +8,7 @@ from collections import defaultdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from quality.findings import Finding
+from quality.findings import MAX_FUNCTION_LINES, Finding
 from quality.git_sources import language_of
 from quality.python_cycles import python_cycle_scopes, reachable_modules
 from quality.rust_checks import rust_findings
@@ -16,8 +17,8 @@ from quality.shape import bash_shape, java_shape, lizard_shape, python_shape
 RUFF_SYNTAX = "invalid-syntax"
 
 
-def run(command, target, issue_code=1, env=None):
-    completed = subprocess.run(command, cwd=target, env=env, capture_output=True, text=True, check=False)
+def run(command, target, issue_code=1, env=None, input_text=None):
+    completed = subprocess.run(command, cwd=target, env=env, input=input_text, capture_output=True, text=True, check=False)
     if completed.returncode not in {0, issue_code}:
         # 报告命令名称、退出码和工具故障原因。
         details = completed.stderr.strip() or completed.stdout.strip()
@@ -130,6 +131,27 @@ def eslint(root, config_dir, target, paths):
 
 def detekt(root, config_dir, target, paths):
     jar = root / ".toolchains/code-quality/detekt-1.23.8.jar"
+    syntax_errors = set()
+    for finding in kotlin_parser_findings(jar, target, paths):
+        if finding.rule == "syntax":
+            syntax_errors.add(finding.path)
+        yield finding
+    if not syntax_errors:
+        yield from detekt_report(jar, config_dir, target, paths)
+        return
+    valid_paths = [path for path in paths if path not in syntax_errors]
+    if valid_paths:
+        # Detekt 只检查已解析的文件，避免语法恢复产生噪声或掩盖同批诊断。
+        with TemporaryDirectory(prefix="detekt-valid-", dir=target.parent) as directory:
+            valid = Path(directory)
+            for path in valid_paths:
+                destination = valid / path
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(target / path, destination)
+            yield from detekt_report(jar, config_dir, valid, valid_paths)
+
+
+def detekt_report(jar, config_dir, target, paths):
     config = config_dir / "tools/quality/detekt.yml"
     # Kotlin 文件已按需复制，传入根目录即可保持命令行长度稳定。
     report = f"detekt-{config_dir.name}.xml"
@@ -137,26 +159,21 @@ def detekt(root, config_dir, target, paths):
         "java", "-jar", str(jar), "--config", str(config), "--language-version", "2.1",
         "--base-path", str(target), "--input", ".", "--report", f"xml:{report}",
     ], target, issue_code=2)
+    # 历史配置仍可能启用 LongMethod，统一采用语法检查输出的长度诊断。
     selected = set(paths)
-    yield from (item for item in xml_findings(target, ET.parse(target / report)) if item.path in selected)
-    yield from kotlin_exception_fallbacks(jar, target, paths)
+    for item in xml_findings(target, ET.parse(target / report)):
+        if item.path in selected and item.rule != "LongMethod":
+            yield item
 
 
-def kotlin_exception_fallbacks(jar, target, paths):
-    candidates = []
-    for path in paths:
-        source = (target / path).read_bytes()
-        if b"getOrDefault" in source or b"getOrElse" in source:
-            candidates.append(path)
-    if not candidates:
-        return
+def kotlin_parser_findings(jar, target, paths):
     helper = Path(__file__).with_name("KotlinFallbacks.java")
-    output = run(["java", "-cp", str(jar), str(helper), *candidates], target, issue_code=0)
+    command = ["java", "-cp", str(jar), str(helper), str(MAX_FUNCTION_LINES + 1)]
+    # 路径通过标准输入传递，保持全仓扫描时的命令行长度稳定。
+    output = run(command, target, issue_code=0, input_text="\0".join(paths))
     for line in output.splitlines():
-        index, start, end = map(int, line.split())
-        # 指明失败被普通默认值替代的位置。
-        message = "异常结果直接转换为默认值会丢失失败原因"
-        yield Finding(candidates[index], start, "silent-except", message, end)
+        index, rule, start, end, message = line.split("\t", 4)
+        yield Finding(paths[int(index)], int(start), rule, message, int(end))
 
 
 def checkstyle_error(result, reason):

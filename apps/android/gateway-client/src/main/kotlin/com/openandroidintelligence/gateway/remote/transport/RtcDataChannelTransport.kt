@@ -141,7 +141,9 @@ class RtcDataChannelTransport(
         RtcCarrierStats(currentState, !closed && currentState == RtcChannelState.OPEN, sentBytes, receivedBytes)
     }
 
-    override fun close() { closeWithCode("RTC_CLOSED", propagateObserverCancellation = true) }
+    override fun close() {
+        closeWithCode("RTC_CLOSED", propagateCancellation = true)
+    }
 
     private suspend fun sendFrames(ciphertexts: List<ByteArray>) {
         try {
@@ -194,7 +196,7 @@ class RtcDataChannelTransport(
 
     private fun isClosed(): Boolean = synchronized(lock) { closed }
 
-    private fun closeWithCode(code: String, propagateObserverCancellation: Boolean = false) {
+    private fun closeWithCode(code: String, propagateCancellation: Boolean = false) {
         val callbacks = synchronized(lock) {
             if (closed) return
             closed = true
@@ -211,38 +213,30 @@ class RtcDataChannelTransport(
         sends.close()
         // native 清理不在载体锁内进行，注销 observer 后再关闭并释放 native channel。
         val notifications = callbacks.map { callback ->
-            { notifyCloseObserver(callback, code, propagateObserverCancellation) }
+            { runRtcCloseStep("RTC_CLOSE_CALLBACK_FAILED", propagateCancellation) { callback(code) } }
         }
         closeRemoteConnectionResources(
-            { runRtcCloseStep("RTC_PORT_UNREGISTER_FAILED") { port.observe(null) } },
-            { runRtcCloseStep("RTC_PORT_CLOSE_FAILED") { port.close() } },
+            { runRtcCloseStep("RTC_PORT_UNREGISTER_FAILED", propagateCancellation) { port.observe(null) } },
+            { runRtcCloseStep("RTC_PORT_CLOSE_FAILED", propagateCancellation, port::close) },
             { job.cancel() },
             *notifications.toTypedArray(),
         )
     }
 
-    private fun notifyCloseObserver(
-        callback: (String) -> Unit,
-        code: String,
-        propagateCancellation: Boolean,
-    ) {
-        val failureCode = "RTC_CLOSE_CALLBACK_FAILED"
-        try {
-            runRtcCloseStep(failureCode) { callback(code) }
-        } catch (failure: CancellationException) {
-            // 自动关闭的同步通知独立于触发关闭的发送结果和所属任务的取消原因。
-            if (propagateCancellation) throw failure
-            GatewayLog.w("RtcTransport", failureCode)
-        }
-    }
-
     companion object { const val CHANNEL_LABEL = "dsh" }
 }
 
-/** 连接清理器为同步端口和回调提供固定失败分类，RTC 再按步骤记录诊断。 */
-internal fun runRtcCloseStep(failureCode: String, action: () -> Unit) {
+/** 自动关闭将同步清理异常记为固定诊断，保留触发关闭的错误或任务取消原因。 */
+internal fun runRtcCloseStep(
+    failureCode: String,
+    propagateCancellation: Boolean = true,
+    action: () -> Unit,
+) {
     try {
         closeRemoteConnectionResources(action)
+    } catch (failure: CancellationException) {
+        if (propagateCancellation) throw failure
+        GatewayLog.w("RtcTransport", failureCode)
     } catch (failure: RemoteRpcException) {
         if (failure.code != "CONNECTION_CLEANUP_FAILED") throw failure
         GatewayLog.w("RtcTransport", failureCode)

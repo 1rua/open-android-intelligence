@@ -3,15 +3,12 @@ config:
   validation: true
   warningsAsErrors: true
 
-# Detekt 1.23.8 在达到 threshold 时报告。允许的最大值为 10、50、4。
+# Detekt 1.23.8 在达到 threshold 时报告。函数长度单独检查，源码注解不豁免 50 行上限。
 complexity:
   active: true
   CyclomaticComplexMethod:
     active: true
     threshold: 11
-  LongMethod:
-    active: true
-    threshold: 51
   NestedBlockDepth:
     active: true
     threshold: 5

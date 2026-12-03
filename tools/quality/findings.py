@@ -3,7 +3,7 @@ from collections import Counter
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 
-from quality.declaration_lines import previous_declarations
+from quality.declaration_lines import previous_declarations, source_layout
 
 FILE_LENGTH = "file-length"
 MAX_FILE_LINES = 500
@@ -97,12 +97,25 @@ def function_lines(findings):
     return {finding.line for finding in findings if finding.rule in FUNCTION_LENGTH}
 
 
+def baseline_locations(current, previous, old_lines, new_lines):
+    if old_lines == new_lines:
+        positions = {row: row for row in range(1, len(new_lines) + 1)}
+        return positions, positions
+    path = current[0].path
+    old, new = source_layout(path, old_lines), source_layout(path, new_lines)
+    # 行内容相同且外层作用域一致时，通用诊断才能沿用历史基线。
+    line_map = matching_lines(
+        list(zip(old_lines, old.scopes, strict=True)),
+        list(zip(new_lines, new.scopes, strict=True)),
+    )
+    declarations = previous_declarations(old, new, function_lines(previous), function_lines(current))
+    return line_map, declarations
+
+
 def added_findings(current, previous, old_lines, new_lines):
     if not current or not previous:
         return current
-    line_map = matching_lines(old_lines, new_lines)
-    # 长度基线按声明及外层上下文定位，避免整段相同的函数体跨作用域借用旧额度。
-    declarations = previous_declarations(current[0].path, old_lines, new_lines, function_lines(previous), function_lines(current))
+    line_map, declarations = baseline_locations(current, previous, old_lines, new_lines)
     seen = Counter((f.line, f.end, f.rule, f.message) for f in previous)
     result = []
     for finding in current:

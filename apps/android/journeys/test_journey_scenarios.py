@@ -40,9 +40,9 @@ class JourneyScenarioTest(JourneyCliFixture):
         self.assertEqual(taps, [["10", "10"], ["20", "100"]])
         self.assertNotEqual(completed.returncode, 0)
 
-    def test_online_device_without_explicit_serial_does_not_mutate(self):
+    def test_multiple_online_devices_without_a_target_do_not_change_network(self):
         case = self.real_journey("EXC-01")
-        completed = self.run_suite([case], serial="")
+        completed = self.run_suite([case], serial="", devices="serial-a\tdevice\nserial-b\tdevice")
         self.assertEqual(self.case_result("EXC-01")["status"], "UNVERIFIED")
         self.assertEqual(self.calls(), [["adb", "devices"]])
         self.assertNotEqual(completed.returncode, 0)

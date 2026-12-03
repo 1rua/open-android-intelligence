@@ -91,6 +91,7 @@ class AdbAndroidDriver:
         with_serial: bool = True,
         binary: bool = False,
         check: bool = True,
+        accepted_error: str | None = None,
     ) -> subprocess.CompletedProcess[Any]:
         """执行带严格超时的 adb 子进程命令。"""
         effective_timeout = self.command_timeout if timeout is None else float(timeout)
@@ -111,20 +112,15 @@ class AdbAndroidDriver:
             raise E2EDeviceError(f"无法启动 ADB 命令 {' '.join(cmd)}: {exc}") from exc
 
         if check and proc.returncode != 0:
-            stderr = (
-                proc.stderr.decode("utf-8", errors="replace")
-                if binary and isinstance(proc.stderr, (bytes, bytearray))
-                else str(proc.stderr or "")
-            )
-            stdout = (
-                proc.stdout.decode("utf-8", errors="replace")
-                if binary and isinstance(proc.stdout, (bytes, bytearray))
-                else str(proc.stdout or "")
-            )
-            detail = (stderr or stdout).strip()
-            raise E2EDeviceError(
-                f"ADB 命令失败 (code={proc.returncode}): {' '.join(cmd)} -> {detail}"
-            )
+            output = proc.stderr or proc.stdout or ""
+            if isinstance(output, (bytes, bytearray)):
+                output = output.decode("utf-8", errors="replace")
+            detail = output.strip()
+            # ADB 客户端会在错误前加上可执行文件名。
+            prefix = f"{Path(cmd[0]).name}: "
+            if proc.returncode == 1 and detail.removeprefix(prefix) == accepted_error:
+                return proc
+            raise E2EDeviceError(f"ADB 命令失败 (code={proc.returncode}): {' '.join(cmd)} -> {detail}")
         return proc
 
     def list_connected_devices(self) -> list[str]:
@@ -641,11 +637,15 @@ class AdbAndroidDriver:
         )
 
     def remove_reverse_tcp(self, remote_port: int | None = None) -> None:
-        """移除指定或全部 ADB 反向端口转发规则。"""
+        """移除指定或全部 ADB 反向转发规则，指定映射已不存在时视为已清理。"""
         if not self.serial and not self.list_connected_devices():
             return
-        args = ["--remove-all"] if remote_port is None else ["--remove", f"tcp:{int(remote_port)}"]
-        self._run(["reverse", *args])
+        if remote_port is None:
+            self._run(["reverse", "--remove-all"])
+            return
+        target = f"tcp:{int(remote_port)}"
+        # ADB 仅在指定监听器缺失时返回这条诊断。
+        self._run(["reverse", "--remove", target], accepted_error=f"error: listener '{target}' not found")
 
     @staticmethod
     def _terminate_process(

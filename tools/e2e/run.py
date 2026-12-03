@@ -7,6 +7,7 @@ import argparse
 import os
 import sys
 import time
+from asyncio import CancelledError as AsyncCancelledError
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -135,7 +136,6 @@ def _run_on_device(
     driver: AdbAndroidDriver, auth: IsolatedAuthEndpoint, report_dir: Path,
 ) -> None:
     driver.ensure_device_connected()
-    evidence.driver = driver
     clear_app_state = args.clear_app_state if args.clear_app_state is not None else auth.mode != "snapshot"
     if args.verbose:
         print(f"[E2E] 开始执行场景 {scenario_name} (auth_mode={auth.mode}, clear={clear_app_state}) ...", file=sys.stderr)
@@ -186,6 +186,23 @@ def _summarize_errors(evidence: EvidenceRecorder, errors: Sequence[tuple[str, Ex
     )
 
 
+def _start_auth_environment(
+    args: argparse.Namespace, driver: AdbAndroidDriver, evidence: EvidenceRecorder, cleanup: ScenarioCleanup,
+) -> IsolatedAuthEndpoint:
+    cleanup.environment = AuthEnvironmentManager(
+        mode=args.auth_mode, driver=driver, repo_root=driver.repo_root, snapshot_name=args.snapshot, avd_name=args.avd,
+    )
+    # 只有快照策略允许由明确指定的 AVD 冷启动设备。
+    if not args.avd or args.auth_mode == "local-sim":
+        driver.ensure_device_connected()
+    # 认证启动失败时也需要保留在线设备的现场。
+    evidence.driver = driver
+    if args.verbose:
+        # 提示即将启动的认证模式。
+        print(f"[E2E] 启动隔离认证环境 (mode={args.auth_mode}) ...", file=sys.stderr)
+    return cleanup.environment.start()
+
+
 def _run_single_scenario(
     scenario_name: str, args: argparse.Namespace, repo_root: Path, report_dir: Path,
 ) -> ScenarioResult:
@@ -193,33 +210,36 @@ def _run_single_scenario(
     started = time.monotonic()
     driver = None
     auth = None
-    with ScenarioCleanup(evidence) as cleanup:
-        with ScenarioFailure() as execution:
-            driver = AdbAndroidDriver(serial=args.device, repo_root=repo_root)
-            cleanup.environment = AuthEnvironmentManager(
-                mode=args.auth_mode, driver=driver, repo_root=repo_root, snapshot_name=args.snapshot, avd_name=args.avd,
-            )
-            # 只有快照策略允许由明确指定的 AVD 冷启动设备。
-            if not args.avd or args.auth_mode == "local-sim":
-                driver.ensure_device_connected()
-            if args.verbose:
-                # 提示即将启动的认证模式。
-                print(f"[E2E] 启动隔离认证环境 (mode={args.auth_mode}) ...", file=sys.stderr)
-            auth = cleanup.environment.start()
-            evidence.add_secret(auth.fixture_token)
-            _run_on_device(scenario_name, args, evidence, driver, auth, report_dir)
-        # 先记录执行失败和现场，再退出认证环境。
-        record_failure(evidence, f"场景 {scenario_name} 执行失败", execution.error, args.verbose)
-    # 认证环境可能已断开设备，清理失败只记录错误和堆栈。
-    evidence.driver = None
-    record_failure(evidence, "隔离环境清理失败", cleanup.error, args.verbose)
-
-    device = driver.serial if driver is not None else args.device
-    duration = time.monotonic() - started
-    report_path, report_size_bytes, report_error = _write_scenario_report(
-        scenario_name, args, report_dir, evidence, auth, device or "auto",
-        execution.error is None and cleanup.error is None, duration,
-    )
+    interruption: KeyboardInterrupt | SystemExit | AsyncCancelledError | None = None
+    passed = False
+    cleanup = ScenarioCleanup(evidence)
+    execution = ScenarioFailure()
+    try:
+        with cleanup:
+            with execution:
+                driver = AdbAndroidDriver(serial=args.device, repo_root=repo_root)
+                auth = _start_auth_environment(args, driver, evidence, cleanup)
+                evidence.add_secret(auth.fixture_token)
+                _run_on_device(scenario_name, args, evidence, driver, auth, report_dir)
+            # 先记录执行失败和现场，再退出认证环境。
+            record_failure(evidence, f"场景 {scenario_name} 执行失败", execution.error, args.verbose)
+        passed = execution.error is None and cleanup.error is None
+    except (KeyboardInterrupt, SystemExit, AsyncCancelledError) as signal_error:
+        # 为 CLI 中断和协程取消留痕，保留调用方原有的退出语义。
+        interruption = signal_error
+        raise
+    finally:
+        # 认证环境可能已断开设备，中断和清理失败只记录错误和堆栈。
+        evidence.driver = None
+        record_failure(evidence, f"场景 {scenario_name} 执行中断", interruption, False)
+        record_failure(evidence, "隔离环境清理失败", cleanup.error, args.verbose)
+        device = driver.serial if driver is not None else args.device
+        report_path, report_size_bytes, report_error = _write_scenario_report(
+            scenario_name, args, report_dir, evidence, auth, device or "auto", passed, time.monotonic() - started,
+        )
+        if interruption is not None and report_error is not None:
+            # 报告不可写时，在原中断上附加脱敏诊断。
+            interruption.add_note(evidence.redact_text(f"报告生成失败：{report_error}"))
     # 单行摘要按阶段标出执行、清理和报告写入错误。
     error_summary = _summarize_errors(evidence, (
         ("执行失败", execution.error), ("隔离环境清理失败", cleanup.error), ("报告生成失败", report_error),
