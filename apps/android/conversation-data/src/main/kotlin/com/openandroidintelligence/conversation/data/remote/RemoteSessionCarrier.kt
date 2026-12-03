@@ -72,7 +72,7 @@ interface RemoteSessionCarrier {
 
 class RemoteSessionFollows(
     val open: (String) -> Flow<RemoteFollowFrame>,
-    val restoreSharedEvents: (() -> Unit)? = null,
+    val restoreSharedSubscriptions: (() -> Unit)? = null,
 )
 
 data class RemoteWorkspace(val endpoint: AgentEndpoint, val path: String, val sessionIds: Set<String>? = null)

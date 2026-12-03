@@ -450,7 +450,7 @@ class RemoteConversationRepository(
     }
 
     private suspend fun ensureFollow(id: String) {
-        sessionFollows.restoreSharedEvents?.invoke()
+        sessionFollows.restoreSharedSubscriptions?.invoke()
         val binding = follows.computeIfAbsent(id) {
             val follow = SessionFollow()
             val opened = follow.ready
@@ -581,6 +581,10 @@ class RemoteConversationRepository(
                         }
                         // 队列跟随原生任务状态，不依赖该轮是否由本机提交。
                         retryPendingDeliveries(id)
+                    }
+                    if (carrier.supportsAgentQuestions) {
+                        // 正常关闭通知也会停止接收待答和终态，需要保留时间线的重试入口。
+                        throw RemoteSessionException("REMOTE_STREAM_CLOSED")
                     }
                 } catch (cancelled: CancellationException) {
                     openFailure = cancelled

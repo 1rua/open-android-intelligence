@@ -8,6 +8,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -100,7 +101,10 @@ class AssistantDragHandleTest {
         var handoffs = 0
         render(enabled = false, onRequestHandoff = { handoffs++ })
 
-        compose.onNodeWithTag(AssistantCompactBarTags.HANDLE).performTouchInput {
+        val handle = compose.onNodeWithTag(AssistantCompactBarTags.HANDLE)
+        handle.assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithContentDescription("向上滑动在 App 中打开").assertDoesNotExist()
+        handle.performTouchInput {
             val start = center
             swipe(start = start, end = Offset(start.x, start.y - 600f), durationMillis = 400)
         }

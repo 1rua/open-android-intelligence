@@ -389,9 +389,16 @@ class AssistantBridgeClientTest {
 
         publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":4,"sessionId":"session-a","connected":true,"bridgeComposerOmitted":true}""")
         assertEquals(listOf("已回显的原稿"), draftEdits())
+        assertFalse(target.state.value.canHandoff)
+        assertFalse(target.requestHandoff("handoff-before-recovery"))
         publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":5,"sessionId":"session-a","connected":true}""")
         assertEquals("已回显的原稿", target.state.value.draft)
+        assertTrue(target.state.value.canHandoff)
+        assertTrue(target.requestHandoff("handoff-after-recovery"))
+        shadowOf(Looper.getMainLooper()).idle()
         assertEquals(listOf("已回显的原稿", "已回显的原稿"), draftEdits())
+        assertEquals(listOf("connect", "draft", "draft", "handoff"), sent.map { it.getString("command") })
+        assertEquals("handoff-after-recovery", sent.last().getString("handoffId"))
     }
 
     @Test fun `重连精简帧之后的完整新稿不会被旧回显覆盖`() {
@@ -399,10 +406,28 @@ class AssistantBridgeClientTest {
         publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"connected":false}""")
         publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":3,"sessionId":"session-a","connected":true,"bridgeComposerOmitted":true}""")
         assertTrue(draftEdits().isEmpty())
-        assertTrue(target.requestHandoff("handoff-with-server-draft"))
+        assertFalse(target.requestHandoff("handoff-before-server-draft"))
 
         publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":4,"sessionId":"session-a","connected":true,"draft":"主进程新稿"}""")
         assertEquals("主进程新稿", target.state.value.draft)
+        assertTrue(target.requestHandoff("handoff-with-server-draft"))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf("connect", "handoff"), sent.map { it.getString("command") })
+        assertEquals("handoff-with-server-draft", sent.last().getString("handoffId"))
+    }
+
+    @Test fun `精简帧明确回显缓存草稿后可以直接交接`() {
+        val target = connect("""{"version":2,"revision":1,"sessionId":"session-a","connected":true,"draft":"已回显的原稿"}""")
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"connected":false}""")
+        publish(
+            ASSISTANT_BRIDGE_VERSION,
+            """{"version":2,"revision":3,"sessionId":"session-a","connected":true,"bridgeComposerOmitted":true,"draft":"已回显的原稿"}""",
+        )
+
+        assertEquals("已回显的原稿", target.state.value.draft)
+        assertTrue(target.state.value.canHandoff)
+        assertTrue(target.requestHandoff("handoff-with-echoed-draft"))
+        shadowOf(Looper.getMainLooper()).idle()
         assertEquals(listOf("connect", "handoff"), sent.map { it.getString("command") })
     }
 
@@ -532,15 +557,24 @@ class AssistantBridgeClientTest {
         val target = connect("""{"version":2,"revision":1,"sessionId":"session-a","connected":true,"draft":"旧会话的原稿"}""")
         publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"connected":false}""")
         publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":3,"sessionId":"session-a","connected":true,"bridgeComposerOmitted":true}""")
+        assertFalse(target.requestHandoff("handoff-old-session"))
         publish(
             ASSISTANT_BRIDGE_VERSION,
-            """{"version":2,"revision":4,"sessionId":"session-b","connected":true,"draft":""}""",
+            """{"version":2,"revision":4,"sessionId":"session-b","connected":true,"bridgeComposerOmitted":true}""",
             bridgeToken = "bridge-token-b",
         )
 
         assertEquals("session-b", target.state.value.sessionId)
         assertEquals("", target.state.value.draft)
-        assertTrue(draftEdits().isEmpty())
+        assertTrue(target.requestHandoff("handoff-new-session"))
+        publish(
+            ASSISTANT_BRIDGE_VERSION,
+            """{"version":2,"revision":5,"sessionId":"session-b","connected":true,"draft":""}""",
+            bridgeToken = "bridge-token-b",
+        )
+        assertEquals("", target.state.value.draft)
+        assertEquals(listOf("connect", "handoff"), sent.map { it.getString("command") })
+        assertEquals("bridge-token-b", sent.last().getString("token"))
     }
 
     @Test fun sameSessionWaitsForTheOriginalSendReceiptBeforeReplayingAnEdit() {

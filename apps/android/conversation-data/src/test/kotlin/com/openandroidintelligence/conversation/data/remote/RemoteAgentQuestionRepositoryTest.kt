@@ -277,7 +277,8 @@ class RemoteAgentQuestionRepositoryTest {
 
     @Test fun `Cursor 接管后新轮仅有问卷也能结算并忽略旧终态重放`() = runTest {
         val channel = Channel()
-        val repository = repository(AcpSessionCarrier(channel, "cursor"))
+        val events = mutableListOf<VerifiedConversationEvent>()
+        val repository = repository(AcpSessionCarrier(channel, "cursor"), onEvent = { _, event -> events += event })
         try {
             repository.timeline(threadId, PageRequest())
             channel.cursorUpdate("prompt_completed", "turnId" to "previous-turn", "stopReason" to "end_turn")
@@ -287,9 +288,11 @@ class RemoteAgentQuestionRepositoryTest {
             assertEquals(AgentQuestionState.PENDING, repository.cards().value.single().state)
             channel.removeCursorQuestion("无正文的新题", revision = 2)
             runCurrent()
-            channel.cursorUpdate("prompt_completed", "turnId" to "previous-turn", "stopReason" to "end_turn")
+            channel.cursorUpdate("prompt_completed", "turnId" to "previous-turn", "stopReason" to "end_turn",
+                "catchUp" to listOf(cursorFrame("agent_message_chunk", "content" to obj("type" to "text", "text" to "上一轮补帧"))))
             runCurrent()
             assertEquals(AgentQuestionState.CLOSED, repository.cards().value.single().state)
+            assertTrue(events.none { it is VerifiedConversationEvent.TimelineUpsert })
             channel.cursorUpdate("prompt_completed", "turnId" to "new-turn", "stopReason" to "cancelled")
             runCurrent()
             assertEquals(AgentQuestionState.CANCELLED, repository.cards().value.single().state)
@@ -311,10 +314,13 @@ class RemoteAgentQuestionRepositoryTest {
     }
 
     private suspend fun Channel.cursorUpdate(type: String, vararg fields: Pair<String, Any?>) {
-        frame(obj("method" to "session/update", "params" to obj(
-            "sessionId" to sessionId, "update" to obj("sessionUpdate" to type, *fields),
-        )), "agent.acp", null)
+        frame(cursorFrame(type, *fields), "agent.acp", null)
     }
+
+    private fun cursorFrame(type: String, vararg fields: Pair<String, Any?>) =
+        obj("method" to "session/update", "params" to obj(
+            "sessionId" to sessionId, "update" to obj("sessionUpdate" to type, *fields),
+        ))
 
     @Test fun `多个 DSH 会话共用一个全局控制订阅`() = runTest {
         val channel = Channel()
@@ -389,9 +395,11 @@ class RemoteAgentQuestionRepositoryTest {
             channel.closeHarnessStream("session/follow")
             runCurrent()
             assertEquals(AgentQuestionState.CLOSED, repository.cards().value.single().state)
+            assertTrue(repository.streamFailureDetail.first()?.canRetry == true)
 
             repository.timeline(threadId, PageRequest())
             assertNotEquals(oldFollow, channel.streamId("harness.remote", "session/follow"))
+            assertEquals(null, repository.streamFailureDetail.first())
             channel.frame(harnessSnapshot(21, emptyList(), listOf(settledQuestion(callId), settledQuestion("未见过的历史题"))))
             runCurrent()
             val settled = repository.cards().value.single()

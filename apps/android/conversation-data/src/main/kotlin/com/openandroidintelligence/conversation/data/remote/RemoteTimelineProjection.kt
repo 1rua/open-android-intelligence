@@ -1744,6 +1744,9 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                         return listOf(VerifiedConversationEvent.TitleUpdated(source.id("title:${nextRevision()}"), source.time, ConversationId(sessionId), cleanTitle))
                     }
                     "prompt_completed", "prompt_failed" -> {
+                        val explicitId = update.nonBlankText("turnId") ?: params.nonBlankText("turnId")
+                        // 已结算的 Cursor 终态重放时，补帧仍属于旧轮正文，不能交给当前投影。
+                        if (backend == "cursor" && !source.historical && explicitId?.let(::terminal) != null) return emptyList()
                         val recovered = recoverAcpCatchUp(update.array("catchUp").orEmpty(), source)
                         val stopReason = update.text("stopReason")
                         val state = when {
@@ -1753,7 +1756,6 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                             else -> GenerationState.OUTCOME_UNKNOWN
                         }
                         val failure = if (state == GenerationState.FAILED) remoteConversationFailure(update) else null
-                        val explicitId = update.nonBlankText("turnId") ?: params.nonBlankText("turnId")
                         if (source.historical) {
                             val ended = explicitId ?: acpMessageId ?: historicalTurnId
                             return recovered + finalizeStreaming("turn-end:${++liveSequence}", source) +

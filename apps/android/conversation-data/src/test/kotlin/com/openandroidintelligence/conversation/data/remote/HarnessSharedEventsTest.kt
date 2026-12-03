@@ -325,7 +325,7 @@ class HarnessSharedEventsTest {
         assertEquals(opened.filterValues { it != CONTROL }, channel.activeStreams)
         assertTrue(approval.isOpen)
 
-        repeat(3) { follows.restoreSharedEvents?.invoke() }
+        repeat(3) { follows.restoreSharedSubscriptions?.invoke() }
         runCurrent()
         assertEquals(mapOf(CONTROL to 2, "session/follow" to 2, EVENTS to 1),
             channel.opens.groupingBy { it.requiredText("endpoint") }.eachCount())
@@ -364,7 +364,7 @@ class HarnessSharedEventsTest {
         runCurrent()
         assertEquals("HARNESS_EVENTS_UNAVAILABLE", (received.last().sharedEventsStatus as? RemoteSharedEventsStatus.Failed)?.failure?.code)
 
-        follows.restoreSharedEvents?.invoke()
+        follows.restoreSharedSubscriptions?.invoke()
         runCurrent()
         channel.frame(EVENTS, obj("type" to "ready", "clientId" to "新客户端"))
         runCurrent()
@@ -399,7 +399,7 @@ class HarnessSharedEventsTest {
         originalFollow.cancel()
         runCurrent()
 
-        follows.restoreSharedEvents?.invoke()
+        follows.restoreSharedSubscriptions?.invoke()
         runCurrent()
         channel.frame(CONTROL, controlBaseline(2, emptyList()))
         runCurrent()

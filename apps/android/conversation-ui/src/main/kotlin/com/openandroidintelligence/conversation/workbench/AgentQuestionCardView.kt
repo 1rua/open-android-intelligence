@@ -15,6 +15,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
@@ -57,6 +58,7 @@ typealias AgentQuestionActionHandler = (conversationId: String, questionId: Agen
 internal object AgentQuestionCardTags {
     const val ROOT = "agent_question_card"
     const val STATUS = "agent_question_status"
+    const val PROGRESS = "agent_question_progress"
     const val SUBMIT = "agent_question_submit"
     const val CANCEL = "agent_question_cancel"
     fun customChoice(questionId: String) = "agent_question_custom_choice:$questionId"
@@ -128,6 +130,9 @@ internal fun AgentQuestionCardView(
                 color = if (pending && card.retryableError && (editable || cancellable)) MaterialTheme.colorScheme.error
                     else MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (card.state == AgentQuestionState.SUBMITTING) {
+                LinearProgressIndicator(Modifier.fillMaxWidth().testTag(AgentQuestionCardTags.PROGRESS))
+            }
             if (showForm) {
                 QuestionForm(card, drafts, editable) { answer -> drafts = drafts + (answer.questionId to answer) }
             }

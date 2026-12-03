@@ -22,7 +22,7 @@ import com.openandroidintelligence.conversation.state.TimelineEntry
  *
  * 以下状态由本进程维护：
  * - [bridgeAvailable]：`bindService` 是否成功、连接是否仍在；
- * - [draftReplayPending]：本地草稿仍需同步；
+ * - [draftReplayPending]：本地草稿仍需确认或同步；
  * - [advisory]：系统是否提供了截图、附件编码是否失败等一次性提示。
  *
  * 没有任何字段是"演示数据"：未连接时 [timeline] 就是空列表，界面必须如实渲染
@@ -83,7 +83,7 @@ internal data class AssistantState(
     /** 主进程只在「桥接可用且已连接当前账号」时才允许读写对话内容。 */
     val canInteract: Boolean get() = bridgeAvailable && connected && sessionReady
 
-    /** 本地草稿仍需同步时延后交接，主进程已有的草稿可通过精简帧交接。 */
+    /** 本地草稿仍需确认或同步时延后交接，主进程已有的草稿可通过精简帧交接。 */
     val canHandoff: Boolean get() = bridgeAvailable && !draftReplayPending
 
     val isGenerating: Boolean

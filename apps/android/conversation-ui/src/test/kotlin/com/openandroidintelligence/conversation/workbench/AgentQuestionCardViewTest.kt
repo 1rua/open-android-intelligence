@@ -8,6 +8,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
@@ -89,6 +90,7 @@ class AgentQuestionCardViewTest {
         val custom = compose.onNodeWithTag(AgentQuestionCardTags.customInput("multi"))
         val submit = compose.onNodeWithTag(AgentQuestionCardTags.SUBMIT)
         val status = compose.onNodeWithTag(AgentQuestionCardTags.STATUS)
+        val progress = compose.onNodeWithTag(AgentQuestionCardTags.PROGRESS)
         first.assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Checkbox))
             .assertIsOff().performClick().assertIsOn()
         second.performClick().assertIsOn()
@@ -96,8 +98,10 @@ class AgentQuestionCardViewTest {
         submit.performScrollTo().performClick()
         compose.runOnIdle { current = pending.copy(state = AgentQuestionState.SUBMITTING, canSubmit = false) }
         status.assertTextContains("正在提交…")
+        progress.assert(SemanticsMatcher.expectValue(SemanticsProperties.ProgressBarRangeInfo, ProgressBarRangeInfo.Indeterminate))
         compose.runOnIdle { current = pending.copy(state = AgentQuestionState.CONFIRMING, canSubmit = false) }
         status.assertTextContains("提交结果待确认")
+        progress.assertDoesNotExist()
         submit.assertDoesNotExist()
         compose.runOnIdle { current = pending.copy(retryableError = true) }
         status.assertTextContains("上次操作未完成，可重试")

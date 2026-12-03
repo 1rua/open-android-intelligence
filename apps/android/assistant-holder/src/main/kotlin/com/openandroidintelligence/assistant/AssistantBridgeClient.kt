@@ -154,7 +154,10 @@ internal class AssistantBridgeClient(
         } else if (hasDraftProjection && pendingSend == null && localDraft == parsed.draft) {
             localDraft = null
         }
-        if (localDraft == null) draftReplayPending = false
+        if (localDraft == null) {
+            // 草稿被省略时，仍需确认主进程是否保留了断线前回显的稿件。
+            draftReplayPending = lastEchoedDraft != null
+        }
 
         // 身份未知时不发布会话数据。只允许显示用户在这段时间刚输入的文字。
         val projection = if (sessionUnavailable) {
@@ -590,7 +593,7 @@ internal class AssistantBridgeClient(
             agentQuestionsTruncated = false,
             bridgeContentOmitted = false,
             bridgeComposerOmitted = false,
-            draftReplayPending = localDraft != null,
+            draftReplayPending = localDraft != null || lastEchoedDraft != null,
             acceptedSendRequestId = null,
             notice = message,
         )

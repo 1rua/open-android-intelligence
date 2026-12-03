@@ -31,9 +31,11 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
+import com.openandroidintelligence.conversation.components.M3MorphingButtonDefaults
 import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
@@ -131,6 +133,11 @@ internal fun AssistantDragHandle(
     }
 
     val translationY = if (settling) rebound.value else dragOffset
+    val handleColor = if (enabled) {
+        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = AssistantHandleAlpha)
+    } else {
+        M3MorphingButtonDefaults.tonalColors().disabledContainerColor
+    }
 
     Box(
         modifier = modifier
@@ -138,7 +145,11 @@ internal fun AssistantDragHandle(
             .height(Dimensions.MinimumTouchTarget)
             .testTag(AssistantCompactBarTags.HANDLE)
             .semantics {
-                contentDescription = handleDescription
+                if (enabled) {
+                    contentDescription = handleDescription
+                } else {
+                    disabled()
+                }
                 this.stateDescription = stateDescription
             }
             .graphicsLayer {
@@ -193,9 +204,7 @@ internal fun AssistantDragHandle(
                 .width(AssistantHandleWidth)
                 .height(AssistantHandleHeight)
                 .clip(CircleShape)
-                .background(
-                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = AssistantHandleAlpha),
-                ),
+                .background(handleColor),
         )
     }
 }

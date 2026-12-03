@@ -111,7 +111,7 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         val events = eventSubscriptions(scope)
         return RemoteSessionFollows(
             open = { sessionId -> followSession(sessionId, controls.subscribe(), events) },
-            restoreSharedEvents = {
+            restoreSharedSubscriptions = {
                 events.restore()
                 controls.restore()
             },
