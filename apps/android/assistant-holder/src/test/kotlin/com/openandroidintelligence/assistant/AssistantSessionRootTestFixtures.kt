@@ -5,7 +5,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.ComposeContentTestRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.ApprovalId
@@ -20,6 +24,8 @@ import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.state.ApprovalCardState
 import com.openandroidintelligence.conversation.state.TimelineEntry
+import com.openandroidintelligence.conversation.workbench.FileDiffSheetTags
+import com.openandroidintelligence.conversation.workbench.TurnFileChangesCardTags
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.MotionPolicy
 import org.robolectric.RuntimeEnvironment
@@ -179,3 +185,26 @@ internal fun assistantTurnEntryWithStepFileChange(generationId: String, path: St
         ),
     ),
 )
+
+internal fun assertAssistantPureDiffTurnOpensOverlayWithoutEmptyBubble(
+    compose: ComposeContentTestRule,
+    generationId: String,
+    path: String,
+) {
+    val state = AssistantState(
+        connected = true,
+        sessionId = "session-pure-diff",
+        activeThread = "thread-pure-diff",
+        generation = AssistantGeneration.IDLE,
+        timeline = listOf(assistantUserEntry("u-pure-diff", "只输出文件改动").copy(generationId = generationId)),
+        turnFileChangesByGeneration = mapOf(generationId to assistantAuthoritativeTurnSummary(path)),
+    )
+    withRenderedAssistantSessionContent(compose, state) {
+        compose.onNodeWithTag("message-bubble:turn-file-changes:$generationId").assertDoesNotExist()
+        compose.onNodeWithTag(TurnFileChangesCardTags.CARD).assertIsDisplayed()
+        compose.onNodeWithTag(TurnFileChangesCardTags.fileRow(0)).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag(FileDiffSheetTags.OVERLAY_SHEET).assertIsDisplayed()
+        compose.onNodeWithTag(FileDiffSheetTags.SELECTED_PATH).assertTextContains(path)
+    }
+}

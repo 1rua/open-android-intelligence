@@ -806,4 +806,10 @@ class WorkbenchLayoutRegressionTest {
         compose.onNodeWithTag("phone-fullscreen-settings-container").assertIsDisplayed()
         compose.onNodeWithText("设置子页状态").assertIsDisplayed()
     }
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun narrowTopBarEllipsizesLongHostWhileKeepingTransportRouteFullyVisible() {
+        assertNarrowTopBarKeepsTransportRouteVisible(compose, sidebarController())
+    }
 }

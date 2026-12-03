@@ -25,9 +25,25 @@ private data class TurnDisplayTargets(
     val lastVisibleIndexByTurn: Map<TurnFileBucket, Int>,
 )
 
+private data class TurnFileAttachContext(
+    val items: List<TimelineDisplayItem>,
+    val entries: List<TimelineEntry>,
+    val collected: CollectedTurnEntries,
+    val genStepsByTurn: Map<TurnFileBucket.ByGeneration, List<NativeExecutionStep>>,
+    val targets: TurnDisplayTargets,
+    val resolveTurnGen: (String?) -> String?,
+    val generation: GenerationState?,
+    val activeGenerationId: String?,
+    val currentTurnKeys: Set<String>,
+    val turnFileChangesByGeneration: Map<String, TurnFileChangeSummary>,
+    val aliasesByResolvedGen: Map<String, Set<String>>,
+)
+
 /**
- * 轮次文件变动后处理：在不增删列表项、不改动已有 item key 的前提下，
- * 按轮次聚合原生步骤与权威轮次 Diff，并仅在该轮结束后挂载到最后一个可见助手项。
+ * 轮次文件变动后处理：
+ * - 当 `turnFileChangesByGeneration` 为空时，不增删列表项、不改动已有 item key；
+ * - 按轮次聚合原生步骤与权威轮次 Diff，仅在轮次结束后挂载到最后一个可见助手项；
+ * - 对无可见助手正文/工具行的已结束纯 Diff 轮次，在合理时间顺序位置插入仅含变动卡的展示项。
  */
 internal fun attachTurnFileChanges(
     items: List<TimelineDisplayItem>,
@@ -38,36 +54,175 @@ internal fun attachTurnFileChanges(
     generation: GenerationState?,
     currentTurnKeys: Set<String>,
     turnFileChangesByGeneration: Map<String, TurnFileChangeSummary>,
+    activeGenerationId: String? = null,
 ): List<TimelineDisplayItem> {
-    if (items.isEmpty()) return items
+    val hasNonEmptyTurnDiff = turnFileChangesByGeneration.values.any { it.files.isNotEmpty() }
+    if (items.isEmpty() && !hasNonEmptyTurnDiff) return items
     if (!hasAnyTurnFileChangeCandidate(entries, latestNativeSteps, turnFileChangesByGeneration)) return items
 
     val provisionalToAuthoritative = resolveProvisionalGenerations(items)
     val resolveTurnGen: (String?) -> String? = { raw ->
         effectiveGenerationId(raw)?.let { provisionalToAuthoritative[it] ?: it }
     }
-    val aliasesByResolvedGen = buildGenerationAliases(rawGenerationAliases, provisionalToAuthoritative)
-    val collected = collectTurnEntriesAndSteps(entries, resolveTurnGen)
-    val genStepsByTurn = collectGenerationSteps(latestNativeSteps, resolveTurnGen)
-    val targets = locateTurnDisplayTargets(items, resolveTurnGen)
-    if (targets.lastVisibleIndexByTurn.isEmpty()) return items
-
-    val summaryByTargetIndex = mutableMapOf<Int, TurnFileChangeSummary>()
-    targets.lastVisibleIndexByTurn.forEach { (bucket, targetIndex) ->
-        val summary = resolveTurnFileChangeSummary(
-            bucket = bucket,
-            items = items,
-            collected = collected,
-            genStepsByTurn = genStepsByTurn,
-            turnItemIndices = targets.itemIndicesByTurn[bucket].orEmpty(),
-            generation = generation,
-            currentTurnKeys = currentTurnKeys,
-            turnFileChangesByGeneration = turnFileChangesByGeneration,
-            aliasesByResolvedGen = aliasesByResolvedGen,
-        )
-        if (summary != null) summaryByTargetIndex[targetIndex] = summary
+    val context = TurnFileAttachContext(
+        items = items,
+        entries = entries,
+        collected = collectTurnEntriesAndSteps(entries, resolveTurnGen),
+        genStepsByTurn = collectGenerationSteps(latestNativeSteps, resolveTurnGen),
+        targets = locateTurnDisplayTargets(items, resolveTurnGen),
+        resolveTurnGen = resolveTurnGen,
+        generation = generation,
+        activeGenerationId = activeGenerationId,
+        currentTurnKeys = currentTurnKeys,
+        turnFileChangesByGeneration = turnFileChangesByGeneration,
+        aliasesByResolvedGen = buildGenerationAliases(rawGenerationAliases, provisionalToAuthoritative),
+    )
+    val summaryByTargetIndex = collectAnchoredTurnSummaries(context)
+    val handledGenerations = collectHandledGenerations(context.targets, context.aliasesByResolvedGen)
+    val insertionsBySlot = if (hasNonEmptyTurnDiff) {
+        collectStandalonePureDiffInsertions(context, handledGenerations)
+    } else {
+        emptyMap()
     }
-    return applyTurnFileSummaries(items, summaryByTargetIndex)
+    return applyTurnFileSummariesAndInsertions(items, summaryByTargetIndex, insertionsBySlot)
+}
+
+private fun collectAnchoredTurnSummaries(context: TurnFileAttachContext): Map<Int, TurnFileChangeSummary> {
+    val summaryByTargetIndex = mutableMapOf<Int, TurnFileChangeSummary>()
+    context.targets.lastVisibleIndexByTurn.forEach { (bucket, targetIndex) ->
+        resolveAnchoredSummary(context, bucket)?.let { summaryByTargetIndex[targetIndex] = it }
+    }
+    context.targets.itemIndicesByTurn.forEach { (bucket, indices) ->
+        if (bucket !is TurnFileBucket.ByGeneration || bucket in context.targets.lastVisibleIndexByTurn) return@forEach
+        val auth = lookupAuthoritativeSummary(bucket, context.turnFileChangesByGeneration, context.aliasesByResolvedGen)
+        if (auth == null || auth.files.isEmpty()) return@forEach
+        val targetIndex = indices.lastOrNull() ?: return@forEach
+        resolveAnchoredSummary(context, bucket)?.let { summaryByTargetIndex[targetIndex] = it }
+    }
+    return summaryByTargetIndex
+}
+
+private fun resolveAnchoredSummary(
+    context: TurnFileAttachContext,
+    bucket: TurnFileBucket,
+): TurnFileChangeSummary? = resolveTurnFileChangeSummary(
+    bucket = bucket,
+    items = context.items,
+    collected = context.collected,
+    genStepsByTurn = context.genStepsByTurn,
+    turnItemIndices = context.targets.itemIndicesByTurn[bucket].orEmpty(),
+    generation = context.generation,
+    currentTurnKeys = context.currentTurnKeys,
+    turnFileChangesByGeneration = context.turnFileChangesByGeneration,
+    aliasesByResolvedGen = context.aliasesByResolvedGen,
+)
+
+private fun collectHandledGenerations(
+    targets: TurnDisplayTargets,
+    aliasesByResolvedGen: Map<String, Set<String>>,
+): Set<String> = buildSet {
+    targets.itemIndicesByTurn.keys.forEach { bucket ->
+        if (bucket !is TurnFileBucket.ByGeneration) return@forEach
+        add(bucket.resolvedGenerationId)
+        addAll(aliasesByResolvedGen[bucket.resolvedGenerationId].orEmpty())
+    }
+}
+
+private fun collectStandalonePureDiffInsertions(
+    context: TurnFileAttachContext,
+    handledGenerations: Set<String>,
+): Map<Int, List<TimelineDisplayItem>> {
+    val activeResolvedGen = resolveActiveStandaloneGeneration(context)
+    val activeAliases = activeResolvedGen?.let { context.aliasesByResolvedGen[it].orEmpty() + it }.orEmpty()
+    val lastItemIndexByGen = indexLastItemByGeneration(context.items, context.resolveTurnGen)
+    val emitted = handledGenerations.toMutableSet()
+    val insertionsBySlot = linkedMapOf<Int, MutableList<TimelineDisplayItem>>()
+    context.turnFileChangesByGeneration.forEach { (rawGenId, summary) ->
+        if (summary.files.isEmpty()) return@forEach
+        val resolvedGen = context.resolveTurnGen(rawGenId) ?: rawGenId.takeIf(String::isNotBlank) ?: return@forEach
+        if (resolvedGen in emitted || rawGenId in emitted) return@forEach
+        val allGenKeys = context.aliasesByResolvedGen[resolvedGen].orEmpty() + resolvedGen + rawGenId
+        val slot = resolveStandaloneInsertionSlot(allGenKeys, lastItemIndexByGen, context.items.size)
+        if (!isStandaloneTurnReady(context, resolvedGen, allGenKeys, activeResolvedGen, activeAliases, slot)) {
+            return@forEach
+        }
+        emitted.addAll(allGenKeys)
+        insertionsBySlot.getOrPut(slot) { mutableListOf() }.add(createStandaloneTurnFileChangesItem(resolvedGen, summary))
+    }
+    return insertionsBySlot
+}
+
+private fun resolveActiveStandaloneGeneration(context: TurnFileAttachContext): String? {
+    val latestTurnGen = context.entries.lastOrNull { it.isUser || isExecutionEligible(it) }?.generationId
+    val activeRaw = context.activeGenerationId?.takeIf(String::isNotBlank) ?: latestTurnGen
+    return activeRaw?.let { context.resolveTurnGen(it) ?: it }
+}
+
+private fun indexLastItemByGeneration(
+    items: List<TimelineDisplayItem>,
+    resolveTurnGen: (String?) -> String?,
+): Map<String, Int> {
+    val result = mutableMapOf<String, Int>()
+    items.forEachIndexed { index, item ->
+        val rawGen = when (item) {
+            is TimelineDisplayItem.Single -> item.entry.generationId
+            is TimelineDisplayItem.Execution -> item.run.generationId
+        }?.takeIf(String::isNotBlank) ?: return@forEachIndexed
+        result[rawGen] = index
+        resolveTurnGen(rawGen)?.let { result[it] = index }
+    }
+    return result
+}
+
+private fun resolveStandaloneInsertionSlot(
+    allGenKeys: Set<String>,
+    lastItemIndexByGen: Map<String, Int>,
+    itemCount: Int,
+): Int {
+    val anchorIndex = allGenKeys.mapNotNull { lastItemIndexByGen[it] }.maxOrNull()
+    return if (anchorIndex != null) anchorIndex + 1 else itemCount
+}
+
+private fun isStandaloneTurnReady(
+    context: TurnFileAttachContext,
+    resolvedGen: String,
+    allGenKeys: Set<String>,
+    activeResolvedGen: String?,
+    activeAliases: Set<String>,
+    insertionSlot: Int,
+): Boolean {
+    val bucket = TurnFileBucket.ByGeneration(resolvedGen)
+    if (bucket in context.collected.waitingApprovalTurns) return false
+    val turnEntries = context.collected.entriesByTurn[bucket].orEmpty()
+    if (turnEntries.any { it.localPlaceholder || it.pendingAcceptance || it.isStreaming }) return false
+    val explicitState = turnEntries.lastOrNull { it.executionGenerationState != null }?.executionGenerationState
+    if (isUnfinishedGenerationState(explicitState)) return false
+    if (explicitState?.isTerminal() == true) return true
+    if (!isUnfinishedGenerationState(context.generation)) return true
+    if (activeResolvedGen != null) return allGenKeys.none { it in activeAliases }
+    return insertionSlot < context.items.size
+}
+
+private fun createStandaloneTurnFileChangesItem(
+    resolvedGen: String,
+    summary: TurnFileChangeSummary,
+): TimelineDisplayItem.Single {
+    val key = "turn-file-changes:$resolvedGen"
+    return TimelineDisplayItem.Single(
+        entry = TimelineEntry(
+            key = key,
+            sender = "assistant",
+            text = "",
+            isUser = false,
+            timestamp = 0L,
+            pendingAcceptance = false,
+            batchGroupId = null,
+            generationId = resolvedGen,
+            executionGenerationState = GenerationState.COMPLETED,
+        ),
+        key = key,
+        turnFileChanges = summary,
+    )
 }
 
 private fun hasAnyTurnFileChangeCandidate(
@@ -297,18 +452,25 @@ private fun lookupAuthoritativeSummary(
     is TurnFileBucket.Unbound -> null
 }
 
-private fun applyTurnFileSummaries(
+private fun applyTurnFileSummariesAndInsertions(
     items: List<TimelineDisplayItem>,
     summaryByTargetIndex: Map<Int, TurnFileChangeSummary>,
+    insertionsBySlot: Map<Int, List<TimelineDisplayItem>>,
 ): List<TimelineDisplayItem> {
-    if (summaryByTargetIndex.isEmpty()) return items
-    return items.mapIndexed { index, item ->
-        val summary = summaryByTargetIndex[index] ?: return@mapIndexed item
-        when (item) {
-            is TimelineDisplayItem.Execution -> item.copy(run = item.run.copy(turnFileChanges = summary))
-            is TimelineDisplayItem.Single -> item.copy(turnFileChanges = summary)
+    if (summaryByTargetIndex.isEmpty() && insertionsBySlot.isEmpty()) return items
+    return buildList(items.size + insertionsBySlot.values.sumOf { it.size }) {
+        items.forEachIndexed { index, item ->
+            insertionsBySlot[index]?.let(::addAll)
+            val summary = summaryByTargetIndex[index]
+            add(if (summary == null) item else item.withTurnFileChanges(summary))
         }
+        insertionsBySlot[items.size]?.let(::addAll)
     }
+}
+
+private fun TimelineDisplayItem.withTurnFileChanges(summary: TurnFileChangeSummary): TimelineDisplayItem = when (this) {
+    is TimelineDisplayItem.Execution -> copy(run = run.copy(turnFileChanges = summary))
+    is TimelineDisplayItem.Single -> copy(turnFileChanges = summary)
 }
 
 private fun resolveTurnBucket(resolvedGen: String?, unboundOrdinal: Int): TurnFileBucket =

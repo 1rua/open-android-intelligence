@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
@@ -48,6 +49,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -415,6 +417,58 @@ internal fun WorkspaceRenameDeleteDialogs(
                 }
             },
             dismissButton = { TextButton(onClick = onDismissDelete) { Text(stringResource(UiR.string.common_action_cancel)) } },
+        )
+    }
+}
+
+/** 展开后的空工作区占位行：非当前工作区允许直接点击切换（含离线态），且不创建新会话。 */
+@Composable
+internal fun WorkspaceEmptyGroupRow(
+    group: WorkspaceConversationGroup,
+    query: String,
+    filter: String,
+    onSelectWorkspace: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val emptyText = when {
+        query.isNotBlank() -> stringResource(UiR.string.conv_browser_empty_search)
+        filter == WORKSPACE_FILTER_ARCHIVED -> stringResource(UiR.string.conv_browser_empty_archived)
+        else -> stringResource(UiR.string.conv_workspace_no_sessions)
+    }
+    if (group.isActive || onSelectWorkspace == null) {
+        Text(
+            text = emptyText,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = modifier.padding(start = 28.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+        )
+        return
+    }
+    val switchLabel = stringResource(UiR.string.conv_workspace_switch_cd, group.title)
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(start = 10.dp, top = 2.dp)
+            .clip(RoundedCornerShape(AppRadius.Card))
+            .bouncyClickable(role = Role.Button, onClickLabel = switchLabel, onClick = onSelectWorkspace)
+            .testTag("workspace-empty-select:${group.workspaceKey}")
+            .padding(start = 18.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(emptyText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                text = stringResource(UiR.string.conv_workspace_empty_switch_hint),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+        Icon(
+            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(Dimensions.SmallIcon),
         )
     }
 }

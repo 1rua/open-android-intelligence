@@ -21,10 +21,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.*
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.window.*
 import com.openandroidintelligence.conversation.components.*
 import com.openandroidintelligence.conversation.theme.*
 import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.gateway.schema.JsonError
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import com.openandroidintelligence.mobile.OperationNoticeBanner
 import com.openandroidintelligence.mobile.SettingsPresentation
@@ -32,6 +34,7 @@ import com.openandroidintelligence.mobile.settings.*
 import com.openandroidintelligence.mobile.settings.capabilities.isBuiltInPlugin
 import com.openandroidintelligence.plugin.pkg.PackageRejected
 import com.openandroidintelligence.plugin.ui.*
+import com.openandroidintelligence.ui.resources.R as UiR
 import java.io.IOException
 import java.net.URISyntaxException
 import java.security.GeneralSecurityException
@@ -168,10 +171,11 @@ private class PluginManagementController(
             runPluginIoAction("PLUGIN_CAPABILITY_INVOKE_FAILED") {
                 val activeHost = host ?: error("PLUGIN_HOST_UNAVAILABLE")
                 val entry = activeHost.entries(id).firstOrNull { it.key == selected } ?: error("CAPABILITY_NOT_DECLARED")
+                val parsed = runInterruptible(Dispatchers.IO) { Json.parse(parameters) }
                 val accountId = app?.remoteRuntime?.connectedAccountId ?: error("PAIRING_REQUIRED")
-                runInterruptible(Dispatchers.IO) { activeHost.invoke(entry.identity, accountId, selected, Json.parse(parameters), "ui_${UUID.randomUUID()}") }
+                runInterruptible(Dispatchers.IO) { activeHost.invoke(entry.identity, accountId, selected, parsed, "ui_${UUID.randomUUID()}") }
             }.onSuccess { result -> notice = result.decodeToString().take(4096) }
-                .onFailure { notice = "调用被拒绝或失败，请检查设备连接、本机能力开关、系统权限和参数。" }
+                .onFailure { notice = context.getString(UiR.string.settings_plugin_invoke_failed_notice) }
         }
     }
 
@@ -197,15 +201,21 @@ private fun pluginSettingValue(value: PluginUiActionValue): Any = when (value) {
     else -> error("UI_ACTION_INVALID")
 }
 
-private suspend fun <T> runPluginIoAction(operation: String, block: suspend () -> T): Result<T> = try { Result.success(block()) }
+/** 安全执行插件 IO 与解析操作：继续传播协程取消，按具体异常类型记录告警并返回失败结果。 */
+internal suspend fun <T> runPluginIoAction(operation: String, block: suspend () -> T): Result<T> = try { runPluginParseOrStateAction(operation, block) }
 catch (cancelled: CancellationException) { throw cancelled }
-catch (cause: IllegalArgumentException) { logPluginFailure(operation, cause) }
-catch (cause: IllegalStateException) { logPluginFailure(operation, cause) }
 catch (cause: IOException) { logPluginFailure(operation, cause) }
 catch (cause: SecurityException) { logPluginFailure(operation, cause) }
 catch (cause: GeneralSecurityException) { logPluginFailure(operation, cause) }
 catch (cause: InterruptedException) { logPluginFailure(operation, cause) }
 catch (cause: URISyntaxException) { logPluginFailure(operation, cause) }
+
+private suspend fun <T> runPluginParseOrStateAction(operation: String, block: suspend () -> T): Result<T> = try { Result.success(block()) }
+catch (cancelled: CancellationException) { throw cancelled }
+catch (cause: JsonError) { logPluginFailure(operation, cause) }
+catch (cause: IllegalArgumentException) { logPluginFailure(operation, cause) }
+catch (cause: StringIndexOutOfBoundsException) { logPluginFailure(operation, cause) }
+catch (cause: IllegalStateException) { logPluginFailure(operation, cause) }
 
 private fun <T> logPluginFailure(operation: String, cause: Throwable): Result<T> { Log.w(PLUGIN_MGMT_LOG_TAG, operation, cause); return Result.failure(cause) }
 
@@ -274,22 +284,31 @@ fun PluginManagementScreen(
 @Composable
 private fun PluginApprovalAndRemovalDialogs(controller: PluginManagementController) {
     controller.pendingApproval?.let { candidate ->
-        AlertDialog(onDismissRequest = { controller.pendingApproval = null }, shape = RoundedCornerShape(AppRadius.Card), title = { Text("确认插件更新") },
-            text = { Text("该更新扩大了系统调用、联网、后台或资源范围。批准后，本机能力开关、系统权限和后台设置仍分别生效；作者和签名将再次核验。") },
-            confirmButton = { TextButton(onClick = { controller.installBytes(candidate, true) }, enabled = !controller.installing) { Text("批准更新") } },
-            dismissButton = { TextButton(onClick = { controller.pendingApproval = null }) { Text("取消") } })
+        AlertDialog(
+            onDismissRequest = { controller.pendingApproval = null }, shape = RoundedCornerShape(AppRadius.Card),
+            title = { Text(stringResource(UiR.string.settings_plugin_update_dialog_title)) },
+            text = { Text(stringResource(UiR.string.settings_plugin_update_dialog_message)) },
+            confirmButton = { TextButton(onClick = { controller.installBytes(candidate, true) }, enabled = !controller.installing) { Text(stringResource(UiR.string.settings_plugin_update_dialog_confirm)) } },
+            dismissButton = { TextButton(onClick = { controller.pendingApproval = null }) { Text(stringResource(UiR.string.settings_plugin_dialog_cancel)) } },
+        )
     }
     controller.removeDamagedPlugin?.let { directoryName ->
-        AlertDialog(onDismissRequest = { controller.removeDamagedPlugin = null }, shape = RoundedCornerShape(AppRadius.Card), title = { Text("卸载损坏包") },
-            text = { Text("将删除插件目录 $directoryName 的损坏包及其本机设置。重新安装后需要重新启用插件，并重新检查系统权限与通知读取范围。") },
-            confirmButton = { TextButton(onClick = { uninstallDamagedPlugin(controller, directoryName) }, modifier = Modifier.testTag("damaged-plugin-delete-confirm")) { Text("确认卸载") } },
-            dismissButton = { TextButton(onClick = { controller.removeDamagedPlugin = null }) { Text("取消") } })
+        AlertDialog(
+            onDismissRequest = { controller.removeDamagedPlugin = null }, shape = RoundedCornerShape(AppRadius.Card),
+            title = { Text(stringResource(UiR.string.settings_plugin_remove_damaged_dialog_title)) },
+            text = { Text(stringResource(UiR.string.settings_plugin_remove_damaged_dialog_message, directoryName)) },
+            confirmButton = { TextButton(onClick = { uninstallDamagedPlugin(controller, directoryName) }, modifier = Modifier.testTag("damaged-plugin-delete-confirm")) { Text(stringResource(UiR.string.settings_plugin_remove_dialog_confirm)) } },
+            dismissButton = { TextButton(onClick = { controller.removeDamagedPlugin = null }) { Text(stringResource(UiR.string.settings_plugin_dialog_cancel)) } },
+        )
     }
     controller.saved.removePlugin?.let { id ->
-        AlertDialog(onDismissRequest = { controller.saved.removePlugin = null }, shape = RoundedCornerShape(AppRadius.Card), title = { Text("确认卸载插件") },
-            text = { Text("将停用并卸载插件 $id，清理其插件私有数据、已保存的插件专属授权和后台任务。重新安装后需要重新启用并检查相关权限。") },
-            confirmButton = { TextButton(onClick = { uninstallInstalledPlugin(controller, id) }, modifier = Modifier.testTag("plugin-uninstall-confirm")) { Text("确认卸载") } },
-            dismissButton = { TextButton(onClick = { controller.saved.removePlugin = null }) { Text("取消") } })
+        AlertDialog(
+            onDismissRequest = { controller.saved.removePlugin = null }, shape = RoundedCornerShape(AppRadius.Card),
+            title = { Text(stringResource(UiR.string.settings_plugin_uninstall_dialog_title)) },
+            text = { Text(stringResource(UiR.string.settings_plugin_uninstall_dialog_message, id)) },
+            confirmButton = { TextButton(onClick = { uninstallInstalledPlugin(controller, id) }, modifier = Modifier.testTag("plugin-uninstall-confirm")) { Text(stringResource(UiR.string.settings_plugin_remove_dialog_confirm)) } },
+            dismissButton = { TextButton(onClick = { controller.saved.removePlugin = null }) { Text(stringResource(UiR.string.settings_plugin_dialog_cancel)) } },
+        )
     }
 }
 
@@ -330,15 +349,19 @@ private fun PluginGrantCapabilitiesDialog(controller: PluginManagementController
 @Composable
 private fun PluginInvokeCapabilityDialog(controller: PluginManagementController) {
     val id = controller.saved.invokePlugin ?: return
-    AlertDialog(onDismissRequest = { controller.saved.invokePlugin = null }, shape = RoundedCornerShape(AppRadius.Card), title = { Text("调用插件能力") },
+    AlertDialog(
+        onDismissRequest = { controller.saved.invokePlugin = null }, shape = RoundedCornerShape(AppRadius.Card),
+        title = { Text(stringResource(UiR.string.settings_plugin_invoke_dialog_title)) },
         text = {
             Column(Modifier.imePadding().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
                 Text(controller.host?.entries(id).orEmpty().joinToString("\n") { it.key })
-                OutlinedTextField(controller.saved.invokeCapability, { controller.saved.invokeCapability = it }, label = { Text("能力 ID@版本") }, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(controller.invokeParameters, { controller.invokeParameters = it }, label = { Text("JSON 参数") }, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(controller.saved.invokeCapability, { controller.saved.invokeCapability = it }, label = { Text(stringResource(UiR.string.settings_plugin_invoke_capability_label)) }, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(controller.invokeParameters, { controller.invokeParameters = it }, label = { Text(stringResource(UiR.string.settings_plugin_invoke_params_label)) }, modifier = Modifier.fillMaxWidth())
             }
-        }, confirmButton = { TextButton(onClick = { controller.invokeSelectedCapability(id) }) { Text("执行") } },
-        dismissButton = { TextButton(onClick = { controller.saved.invokePlugin = null }) { Text("取消") } })
+        },
+        confirmButton = { TextButton(onClick = { controller.invokeSelectedCapability(id) }) { Text(stringResource(UiR.string.settings_plugin_invoke_dialog_confirm)) } },
+        dismissButton = { TextButton(onClick = { controller.saved.invokePlugin = null }) { Text(stringResource(UiR.string.settings_plugin_dialog_cancel)) } },
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

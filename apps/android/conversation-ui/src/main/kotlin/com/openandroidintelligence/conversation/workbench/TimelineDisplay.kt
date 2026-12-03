@@ -225,10 +225,12 @@ class TimelineDisplayModel(
         generationId: String? = null,
         turnFileChangesByGeneration: Map<String, TurnFileChangeSummary> = emptyMap(),
     ): List<TimelineDisplayItem> {
-        if (entries.isEmpty()) {
+        val hasStandaloneTurnDiff = turnFileChangesByGeneration.values.any { it.files.isNotEmpty() }
+        if (entries.isEmpty() && !hasStandaloneTurnDiff) {
             resetTrackingState()
             return emptyList()
         }
+        if (entries.isEmpty()) resetTrackingState()
         val stepIndex = collectTimelineNativeStepIndex(entries)
         val currentTurnKeys = resolveCurrentTurnKeys(entries, generation, generationId, stepIndex)
         val lastMessageIndexByTurn = computeLastMessageIndexByTurn(entries, stepIndex)
@@ -246,6 +248,7 @@ class TimelineDisplayModel(
             generation = generation,
             currentTurnKeys = currentTurnKeys,
             turnFileChangesByGeneration = turnFileChangesByGeneration,
+            activeGenerationId = generationId,
         )
         return retainToolTimingKeys(retainUserItemKeys(retainProcessKeys(withTurnFileChanges)))
     }

@@ -93,10 +93,12 @@ fun MessageTimeline(
     ready: Boolean = true,
     turnFileChangesByGeneration: Map<String, TurnFileChangeSummary> = emptyMap(),
     onOpenFileDiff: ((TurnFileChangeSummary, Int) -> Unit)? = null,
+    generationId: String? = null,
 ) {
     val displayItems = rememberTimelineDisplayItems(
         entries = entries,
         generation = generation,
+        generationId = generationId,
         turnFileChangesByGeneration = turnFileChangesByGeneration,
     )
     val timing = rememberExecutionTimingStore(threadId = null)

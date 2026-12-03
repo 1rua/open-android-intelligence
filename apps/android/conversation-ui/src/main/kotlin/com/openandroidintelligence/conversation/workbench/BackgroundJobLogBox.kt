@@ -80,7 +80,7 @@ private fun BackgroundJobLogViewport(
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(AppRadius.Compact),
+        shape = RoundedCornerShape(AppRadius.Card),
         color = MaterialTheme.colorScheme.surfaceContainerLowest,
         border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
     ) {

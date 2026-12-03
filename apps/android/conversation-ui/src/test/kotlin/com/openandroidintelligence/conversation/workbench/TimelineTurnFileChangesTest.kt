@@ -354,4 +354,89 @@ class TimelineTurnFileChangesTest {
         val summary = assertNotNull(exec.run.turnFileChanges)
         assertEquals(listOf("legacy.kt"), summary.files.map { it.path })
     }
+
+    @Test
+    fun insertsStandalonePureDiffItemInChronologicalOrderAndHidesWhileStreaming() {
+        val diffOne = TurnFileChangeSummary(
+            files = listOf(FileChangeEntry(path = "src/PureOne.kt", kind = FileChangeKind.MODIFY, addedLines = 3, removedLines = 1)),
+            totalAddedLines = 3,
+            totalRemovedLines = 1,
+            authoritativeTurnDiff = true,
+        )
+        val diffTwo = TurnFileChangeSummary(
+            files = listOf(FileChangeEntry(path = "src/PureTwo.kt", kind = FileChangeKind.CREATE, addedLines = 5, removedLines = 0)),
+            totalAddedLines = 5,
+            totalRemovedLines = 0,
+            authoritativeTurnDiff = true,
+        )
+        val entries = listOf(
+            userEntry("u1", "apply first patch", generationId = "gen-pure-1"),
+            userEntry("u2", "apply second patch", generationId = "gen-pure-2"),
+        )
+
+        // 第二轮仍在流式生成时，已结束的第一轮纯 Diff 应插入在 u1 与 u2 之间，第二轮暂不显示
+        val whileSecondActive = TimelineDisplayModel().build(
+            entries = entries,
+            generation = GenerationState.RUNNING,
+            generationId = "gen-pure-2",
+            turnFileChangesByGeneration = linkedMapOf("gen-pure-1" to diffOne, "gen-pure-2" to diffTwo),
+        )
+        assertEquals(listOf("u1", "turn-file-changes:gen-pure-1", "u2"), whileSecondActive.map { it.key })
+        val firstStandalone = whileSecondActive[1] as TimelineDisplayItem.Single
+        assertEquals("", firstStandalone.entry.text)
+        assertEquals(listOf("src/PureOne.kt"), assertNotNull(firstStandalone.turnFileChanges).files.map { it.path })
+
+        // 第二轮完成后，两轮纯 Diff 均按时间顺序落位
+        val afterSecondCompleted = TimelineDisplayModel().build(
+            entries = entries,
+            generation = GenerationState.COMPLETED,
+            generationId = "gen-pure-2",
+            turnFileChangesByGeneration = linkedMapOf("gen-pure-1" to diffOne, "gen-pure-2" to diffTwo),
+        )
+        assertEquals(
+            listOf("u1", "turn-file-changes:gen-pure-1", "u2", "turn-file-changes:gen-pure-2"),
+            afterSecondCompleted.map { it.key },
+        )
+        val secondStandalone = afterSecondCompleted[3] as TimelineDisplayItem.Single
+        assertEquals(listOf("src/PureTwo.kt"), assertNotNull(secondStandalone.turnFileChanges).files.map { it.path })
+    }
+
+    @Test
+    fun pureDiffTurnAttachesToBlankAssistantEntryAndSupportsEmptyEntriesList() {
+        val diff = TurnFileChangeSummary(
+            files = listOf(FileChangeEntry(path = "src/Silent.kt", kind = FileChangeKind.MODIFY, addedLines = 2, removedLines = 0)),
+            totalAddedLines = 2,
+            totalRemovedLines = 0,
+            authoritativeTurnDiff = true,
+        )
+        val blankEntryItems = TimelineDisplayModel().build(
+            entries = listOf(
+                userEntry("u1", "edit silently", generationId = "gen-blank"),
+                assistantEntry("a-blank", text = "", generationId = "gen-blank", executionGenerationState = GenerationState.COMPLETED),
+            ),
+            generation = GenerationState.COMPLETED,
+            generationId = "gen-blank",
+            turnFileChangesByGeneration = mapOf("gen-blank" to diff),
+        )
+        assertEquals(listOf("u1", "a-blank"), blankEntryItems.map { it.key })
+        assertEquals(listOf("src/Silent.kt"), assertNotNull((blankEntryItems[1] as TimelineDisplayItem.Single).turnFileChanges).files.map { it.path })
+
+        // 即使 entries 为空，已结束的纯 Diff 轮次仍应展示，活跃流式轮次不提前展示
+        val activeOnly = TimelineDisplayModel().build(
+            entries = emptyList(),
+            generation = GenerationState.RUNNING,
+            generationId = "gen-only",
+            turnFileChangesByGeneration = mapOf("gen-only" to diff),
+        )
+        assertTrue(activeOnly.isEmpty())
+
+        val finishedOnly = TimelineDisplayModel().build(
+            entries = emptyList(),
+            generation = GenerationState.COMPLETED,
+            generationId = "gen-only",
+            turnFileChangesByGeneration = mapOf("gen-only" to diff),
+        )
+        assertEquals(listOf("turn-file-changes:gen-only"), finishedOnly.map { it.key })
+        assertEquals(listOf("src/Silent.kt"), assertNotNull((finishedOnly.single() as TimelineDisplayItem.Single).turnFileChanges).files.map { it.path })
+    }
 }

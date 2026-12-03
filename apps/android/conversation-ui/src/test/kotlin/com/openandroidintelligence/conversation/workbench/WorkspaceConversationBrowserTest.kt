@@ -301,14 +301,16 @@ class WorkspaceConversationBrowserTest {
         val activeSwitchLabel = resources.getString(UiR.string.conv_workspace_switch_cd, activeWorkspace.title)
         val emptySwitchLabel = resources.getString(UiR.string.conv_workspace_switch_cd, emptyWorkspace.title)
         val emptyNotice = resources.getString(UiR.string.conv_workspace_no_sessions)
+        val emptySwitchHint = resources.getString(UiR.string.conv_workspace_empty_switch_hint)
 
         compose.onNodeWithContentDescription(activeSwitchLabel).assertDoesNotExist()
         compose.onNodeWithContentDescription(emptySwitchLabel).assertDoesNotExist()
         compose.onNodeWithText(emptyNotice).assertIsDisplayed()
+        compose.onNodeWithText(emptySwitchHint).assertIsDisplayed()
         compose.onNodeWithTag("workspace-group-create:ws-empty").assertIsDisplayed().assertIsNotEnabled()
-        compose.runOnIdle {
-            assertTrue(events.isEmpty())
-        }
+        compose.onNodeWithTag("workspace-empty-select:ws-one").assertDoesNotExist()
+        compose.onNodeWithTag("workspace-empty-select:ws-empty").assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals(listOf("切换:ws-empty", "关闭抽屉"), events) }
     }
 
     @Test

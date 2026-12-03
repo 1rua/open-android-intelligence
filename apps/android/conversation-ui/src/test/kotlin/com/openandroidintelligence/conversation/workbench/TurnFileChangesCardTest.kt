@@ -16,7 +16,9 @@ import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTouchInput
 import com.openandroidintelligence.conversation.model.FileChangeEntry
 import com.openandroidintelligence.conversation.model.FileChangeKind
+import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
+import com.openandroidintelligence.conversation.state.TimelineEntry
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.MotionPolicy
 import kotlin.test.assertEquals
@@ -246,5 +248,45 @@ class TurnFileChangesCardTest {
         compose.onNodeWithText("View changes").assertIsDisplayed()
         compose.onNodeWithTag(TurnFileChangesCardTags.MORE_COUNT, useUnmergedTree = true)
             .assertTextContains("2 more files")
+    }
+
+    @Test
+    fun messageTimelineRendersPureDiffTurnCardWithoutEmptyBubbleAndOpensDiffSheet() {
+        val pureDiff = TurnFileChangeSummary(
+            files = listOf(sampleFiveFilesSummary().files.first()),
+            totalAddedLines = 5,
+            totalRemovedLines = 0,
+            authoritativeTurnDiff = true,
+        )
+        val user = TimelineEntry(
+            key = "u-pure",
+            sender = "user",
+            text = "直接帮我改代码",
+            isUser = true,
+            timestamp = 1L,
+            pendingAcceptance = false,
+            batchGroupId = null,
+            generationId = "gen-pure",
+        )
+        compose.setContent {
+            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = true)) {
+                MaterialTheme {
+                    MessageTimeline(
+                        entries = listOf(user),
+                        generation = GenerationState.COMPLETED,
+                        generationId = "gen-pure",
+                        turnFileChangesByGeneration = mapOf("gen-pure" to pureDiff),
+                    )
+                }
+            }
+        }
+
+        compose.onNodeWithText("直接帮我改代码").assertIsDisplayed()
+        compose.onNodeWithTag("message-bubble:turn-file-changes:gen-pure").assertDoesNotExist()
+        compose.onNodeWithTag(TurnFileChangesCardTags.CARD).assertIsDisplayed()
+        compose.onNodeWithTag(TurnFileChangesCardTags.fileRow(0)).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag(FileDiffSheetTags.MODAL_SHEET).assertIsDisplayed()
+        compose.onNodeWithTag(FileDiffSheetTags.SELECTED_PATH).assertTextContains("apps/android/Main.kt")
     }
 }

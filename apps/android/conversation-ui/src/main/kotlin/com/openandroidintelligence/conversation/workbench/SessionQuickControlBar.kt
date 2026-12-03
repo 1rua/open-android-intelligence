@@ -12,6 +12,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -130,8 +131,6 @@ fun SessionQuickControlBar(
     modifier: Modifier = Modifier,
 ) {
     val visibility = state.snapshot.computeVisibility()
-    if (!visibility.anyVisible) return
-
     var tasksExpanded by rememberSaveable { mutableStateOf(false) }
     var activeSheet by remember { mutableStateOf<QuickControlSheet?>(null) }
 
@@ -144,6 +143,8 @@ fun SessionQuickControlBar(
         onCollapseTasks = { tasksExpanded = false },
         onCloseSheet = { activeSheet = null },
     )
+
+    if (!visibility.anyVisible) return
 
     Column(
         modifier = modifier
@@ -188,10 +189,20 @@ private fun SyncQuickControlSheetVisibility(
     onCollapseTasks: () -> Unit,
     onCloseSheet: () -> Unit,
 ) {
-    LaunchedEffect(visibility) {
+    val latestState by rememberUpdatedState(state)
+    val latestCallbacks by rememberUpdatedState(callbacks)
+    val hasJobs = visibility.jobs
+    // 须在 4 项全隐藏提前 return 之前同步：列表清空时立即关闭残留后台日志订阅并收起弹层。
+    LaunchedEffect(hasJobs, state.activeJobLog?.jobId, activeSheet) {
+        if (!hasJobs && (latestState.activeJobLog != null || activeSheet == QuickControlSheet.JOBS)) {
+            cleanupJobsSheetState(latestState, latestCallbacks)
+            if (activeSheet == QuickControlSheet.JOBS) onCloseSheet()
+        }
+    }
+    LaunchedEffect(visibility, activeSheet) {
         if (!visibility.tasks && tasksExpanded) onCollapseTasks()
-        if (shouldCloseSheet(activeSheet, visibility)) {
-            cleanupSheetOnAutoClose(activeSheet, state, callbacks)
+        if (activeSheet != QuickControlSheet.JOBS && shouldCloseSheet(activeSheet, visibility)) {
+            cleanupSheetOnAutoClose(activeSheet, latestState, latestCallbacks)
             onCloseSheet()
         }
     }

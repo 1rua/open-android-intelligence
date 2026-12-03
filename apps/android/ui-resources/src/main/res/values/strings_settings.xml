@@ -85,4 +85,20 @@
 
     <string name="settings_push_title">主动推送</string>
     <string name="settings_push_unavailable">本机加密队列暂不可用，请检查设备存储和密钥状态。</string>
+
+    <!-- 插件管理弹窗与调用提示 -->
+    <string name="settings_plugin_dialog_cancel">取消</string>
+    <string name="settings_plugin_update_dialog_title">确认插件更新</string>
+    <string name="settings_plugin_update_dialog_message">该更新扩大了系统调用、联网、后台或资源范围。批准后，本机能力开关、系统权限和后台设置仍分别生效；作者和签名将再次核验。</string>
+    <string name="settings_plugin_update_dialog_confirm">批准更新</string>
+    <string name="settings_plugin_remove_damaged_dialog_title">卸载损坏包</string>
+    <string name="settings_plugin_remove_damaged_dialog_message">将删除插件目录 %1$s 的损坏包及其本机设置。重新安装后需要重新启用插件，并重新检查系统权限与通知读取范围。</string>
+    <string name="settings_plugin_remove_dialog_confirm">确认卸载</string>
+    <string name="settings_plugin_uninstall_dialog_title">确认卸载插件</string>
+    <string name="settings_plugin_uninstall_dialog_message">将停用并卸载插件 %1$s，清理其插件私有数据、已保存的插件专属授权和后台任务。重新安装后需要重新启用并检查相关权限。</string>
+    <string name="settings_plugin_invoke_dialog_title">调用插件能力</string>
+    <string name="settings_plugin_invoke_capability_label">能力 ID@版本</string>
+    <string name="settings_plugin_invoke_params_label">JSON 参数</string>
+    <string name="settings_plugin_invoke_dialog_confirm">执行</string>
+    <string name="settings_plugin_invoke_failed_notice">调用被拒绝或失败，请检查设备连接、本机能力开关、系统权限和参数。</string>
 </resources>

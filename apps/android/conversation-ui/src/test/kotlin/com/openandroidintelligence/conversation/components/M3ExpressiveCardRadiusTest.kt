@@ -29,15 +29,22 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
-/** 验证 Expressive 卡片默认圆角与统一 20dp 卡片令牌保持一致。 */
+/**
+ * 验证 Expressive 卡片默认圆角与统一 20dp 卡片令牌保持一致。
+ *
+ * 45° 对角线上的圆弧交点为 `d = R * (1 - 1 / sqrt(2))`：
+ * - 12dp → 3.51dp，16dp → 4.69dp，20dp → 5.86dp，24dp → 7.03dp。
+ * 因此在 480dpi（1dp = 3px）下取样外侧 `(5.2.dp, 5.2.dp)` 与内侧 `(6.4.dp, 6.4.dp)`，
+ * 能够严格区分 20dp 与 12dp / 16dp / 24dp，并远离抗锯齿边缘。
+ */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
+@Config(sdk = [34], qualifiers = "w411dp-h891dp-480dpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class M3ExpressiveCardRadiusTest {
     @get:Rule val compose = createComposeRule()
 
     @Test
-    fun expressiveCardsDefaultToUnifiedCardCornerRadius() {
+    fun expressiveCardsDefaultToUnified20DpCornerRadiusDistinguishedFrom16DpAnd24Dp() {
         val scheme = lightColorScheme()
         lateinit var rootView: View
 
@@ -57,6 +64,16 @@ class M3ExpressiveCardRadiusTest {
                         header = { Text("Default Expandable", modifier = Modifier.padding(12.dp)) },
                         expandedContent = { Text("Body") },
                     )
+                    M3ExpressiveCard(
+                        modifier = Modifier.fillMaxWidth().testTag("control-16dp-card"),
+                        containerColor = scheme.primary,
+                        restingCornerRadius = 16.dp,
+                    ) { Text("Control 16dp") }
+                    M3ExpressiveCard(
+                        modifier = Modifier.fillMaxWidth().testTag("control-24dp-card"),
+                        containerColor = scheme.primary,
+                        restingCornerRadius = 24.dp,
+                    ) { Text("Control 24dp") }
                 }
             }
         }
@@ -64,9 +81,28 @@ class M3ExpressiveCardRadiusTest {
 
         assertEquals(20.dp, AppRadius.Card)
         assertEquals(AppRadius.Bubble, AppRadius.Card)
-        // 20dp 圆角下，卡片左上角 (2, 2) 像素位于圆角弧外，露出宿主背景色。
-        assertColor("Default M3ExpressiveCard uses 20dp AppRadius.Card", scheme.background, capturePixelAt("default-radius-card", rootView, 2, 2))
-        assertColor("Default M3ExpandableExpressiveCard uses 20dp AppRadius.Card", scheme.background, capturePixelAt("default-radius-expandable", rootView, 2, 2))
+        val outerPx = with(compose.density) { 5.2.dp.roundToPx() }
+        val innerPx = with(compose.density) { 6.4.dp.roundToPx() }
+
+        // 对照组自证采样点几何区分力：16dp 在外侧点已填充，24dp 在内侧点仍露背景。
+        assertColor("16dp control card must be filled at 5.2dp probe", scheme.primary, capturePixelAt("control-16dp-card", rootView, outerPx, outerPx))
+        assertColor("24dp control card must expose background at 6.4dp probe", scheme.background, capturePixelAt("control-24dp-card", rootView, innerPx, innerPx))
+
+        // 默认 M3ExpressiveCard 与 M3ExpandableExpressiveCard 必须精确落入 20dp 圆弧区间。
+        assertCornerRadius20Dp("default-radius-card", rootView, scheme.background, scheme.primary, outerPx, innerPx)
+        assertCornerRadius20Dp("default-radius-expandable", rootView, scheme.background, scheme.primary, outerPx, innerPx)
+    }
+
+    private fun assertCornerRadius20Dp(
+        tag: String,
+        rootView: View,
+        background: Color,
+        fill: Color,
+        outerPx: Int,
+        innerPx: Int,
+    ) {
+        assertColor("$tag must expose background outside 20dp arc (rules out 12dp/16dp)", background, capturePixelAt(tag, rootView, outerPx, outerPx))
+        assertColor("$tag must be filled inside 20dp arc (rules out 24dp)", fill, capturePixelAt(tag, rootView, innerPx, innerPx))
     }
 
     private fun capturePixelAt(tag: String, rootView: View, x: Int, y: Int): Color {

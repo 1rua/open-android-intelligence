@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.workbench
 
+import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.VisibilityThreshold
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.CircularProgressIndicator
@@ -151,38 +153,71 @@ fun WorkspaceConversationBrowser(
     actions: ConversationBrowserActions = ConversationBrowserActions(),
 ) {
     LocalWorkbenchCompositionObserver.current?.invoke("workspace_browser")
+    var renameTarget by remember { mutableStateOf<ConversationSummary?>(null) }
+    var deleteTarget by remember { mutableStateOf<ConversationSummary?>(null) }
+    val capabilities = WorkspaceBrowserCapabilities(
+        canManage = managementSupported && online && !managing,
+        workspaceReorderAvailable = !managing && workspaceMenu.onReorderWorkspaceThreads != null,
+        managementSupported = managementSupported, deleteSupported = deleteSupported,
+        archiveSupported = archiveSupported, unarchiveSupported = unarchiveSupported,
+        renameSupported = renameSupported, organizationStoredLocally = organizationStoredLocally,
+        managing = managing, online = online, busyThreadIds = busyThreadIds,
+    )
+    val listState = rememberLazyListState()
+    val config = rememberWorkspaceBrowserRenderConfig(
+        listState = listState, workspaceMenu = workspaceMenu, activeThreadId = activeThreadId,
+        organization = organization, capabilities = capabilities, onOpenThread = onOpenThread,
+        onCreateThread = onCreateThread, onRefresh = onRefresh, actions = actions,
+        onRenameTarget = { renameTarget = it }, onDeleteTarget = { deleteTarget = it },
+    )
+    WorkspaceBrowserList(modifier = modifier, listState = listState, config = config)
+    WorkspaceRenameDeleteDialogs(
+        renameTarget, deleteTarget, { renameTarget = null }, { deleteTarget = null },
+        { id, value -> actions.rename(id, value) }, { id -> actions.delete(id) },
+    )
+}
+
+@Composable
+private fun rememberWorkspaceBrowserRenderConfig(
+    listState: LazyListState,
+    workspaceMenu: WorkspaceMenuState,
+    activeThreadId: String?,
+    organization: ConversationOrganization,
+    capabilities: WorkspaceBrowserCapabilities,
+    onOpenThread: (String) -> Unit,
+    onCreateThread: () -> Unit,
+    onRefresh: () -> Unit,
+    actions: ConversationBrowserActions,
+    onRenameTarget: (ConversationSummary) -> Unit,
+    onDeleteTarget: (ConversationSummary) -> Unit,
+): WorkspaceBrowserRenderConfig {
     var query by rememberSaveable { mutableStateOf("") }
     var filter by rememberSaveable { mutableStateOf(WORKSPACE_FILTER_ALL) }
     var collapsedKeys by rememberSaveable { mutableStateOf(emptyList<String>()) }
-    var renameTarget by remember { mutableStateOf<ConversationSummary?>(null) }
-    var deleteTarget by remember { mutableStateOf<ConversationSummary?>(null) }
-    val canManage = managementSupported && online && !managing
-    val workspaceReorderAvailable = !managing && workspaceMenu.onReorderWorkspaceThreads != null
-    val listState = rememberLazyListState()
     val data = rememberWorkspaceBrowserData(workspaceMenu.groups, organization, query, filter)
     val dragController = rememberWorkspaceDragController(
-        listState, data, collapsedKeys, query, filter, canManage, managing, managementSupported,
-        organizationStoredLocally, workspaceMenu.onReorderWorkspaceThreads, actions.reorder,
+        listState, data, collapsedKeys, query, filter, capabilities.canManage, capabilities.managing,
+        capabilities.managementSupported, capabilities.organizationStoredLocally,
+        workspaceMenu.onReorderWorkspaceThreads, actions.reorder,
     )
-    val now = rememberBrowserClock()
-    val reduceMotion = LocalMotionPolicy.current.isReduced
-    val moveUpLabel = stringResource(UiR.string.conv_browser_action_move_up)
-    val moveDownLabel = stringResource(UiR.string.conv_browser_action_move_down)
-
-    WorkspaceBrowserList(
-        modifier, listState, workspaceMenu, data, activeThreadId, query, filter, collapsedKeys, organization,
-        canManage, workspaceReorderAvailable, managementSupported, deleteSupported, archiveSupported, unarchiveSupported,
-        renameSupported, organizationStoredLocally, managing, online, busyThreadIds, dragController, now, reduceMotion,
-        moveUpLabel, moveDownLabel, { query = it }, { filter = it },
+    val callbacks = WorkspaceBrowserListCallbacks(
+        onQueryChange = { query = it },
+        onFilterChange = { filter = it },
         onToggleCollapse = { key ->
             collapsedKeys = if (key in collapsedKeys) collapsedKeys - key
             else { dragController.cancelIfWorkspace(key); collapsedKeys + key }
         },
-        onOpenThread, onCreateThread, onRefresh, actions, { renameTarget = it }, { deleteTarget = it },
+        onOpenThread = onOpenThread, onCreateThread = onCreateThread, onRefresh = onRefresh,
+        actions = actions, onRenameTarget = onRenameTarget, onDeleteTarget = onDeleteTarget,
     )
-    WorkspaceRenameDeleteDialogs(
-        renameTarget, deleteTarget, { renameTarget = null }, { deleteTarget = null },
-        { id, value -> actions.rename(id, value) }, { id -> actions.delete(id) },
+    return WorkspaceBrowserRenderConfig(
+        workspaceMenu = workspaceMenu, data = data, activeThreadId = activeThreadId,
+        query = query, filter = filter, collapsedKeys = collapsedKeys, organization = organization,
+        capabilities = capabilities, dragController = dragController, now = rememberBrowserClock(),
+        motion = rememberWorkspaceListMotion(LocalMotionPolicy.current.isReduced),
+        moveUpLabel = stringResource(UiR.string.conv_browser_action_move_up),
+        moveDownLabel = stringResource(UiR.string.conv_browser_action_move_down),
+        callbacks = callbacks,
     )
 }
 
@@ -198,75 +233,74 @@ private fun rememberBrowserClock(): Long {
     return now
 }
 
+private data class WorkspaceBrowserCapabilities(
+    val canManage: Boolean, val workspaceReorderAvailable: Boolean, val managementSupported: Boolean,
+    val deleteSupported: Boolean, val archiveSupported: Boolean, val unarchiveSupported: Boolean,
+    val renameSupported: Boolean, val organizationStoredLocally: Boolean, val managing: Boolean,
+    val online: Boolean, val busyThreadIds: Set<String>,
+)
+
+private data class WorkspaceBrowserListCallbacks(
+    val onQueryChange: (String) -> Unit, val onFilterChange: (String) -> Unit, val onToggleCollapse: (String) -> Unit,
+    val onOpenThread: (String) -> Unit, val onCreateThread: () -> Unit, val onRefresh: () -> Unit,
+    val actions: ConversationBrowserActions, val onRenameTarget: (ConversationSummary) -> Unit,
+    val onDeleteTarget: (ConversationSummary) -> Unit,
+)
+
+private data class WorkspaceListMotion(
+    val reduceMotion: Boolean,
+    val fadeSpec: FiniteAnimationSpec<Float>,
+    val placementSpec: FiniteAnimationSpec<IntOffset>?,
+)
+
+private data class WorkspaceBrowserRenderConfig(
+    val workspaceMenu: WorkspaceMenuState, val data: WorkspaceBrowserData, val activeThreadId: String?,
+    val query: String, val filter: String, val collapsedKeys: List<String>, val organization: ConversationOrganization,
+    val capabilities: WorkspaceBrowserCapabilities, val dragController: WorkspaceDragController, val now: Long,
+    val motion: WorkspaceListMotion, val moveUpLabel: String, val moveDownLabel: String,
+    val callbacks: WorkspaceBrowserListCallbacks,
+)
+
 @Composable
-private fun WorkspaceBrowserList(
-    modifier: Modifier,
-    listState: androidx.compose.foundation.lazy.LazyListState,
-    workspaceMenu: WorkspaceMenuState,
-    data: WorkspaceBrowserData,
-    activeThreadId: String?,
-    query: String,
-    filter: String,
-    collapsedKeys: List<String>,
-    organization: ConversationOrganization,
-    canManage: Boolean,
-    workspaceReorderAvailable: Boolean,
-    managementSupported: Boolean,
-    deleteSupported: Boolean,
-    archiveSupported: Boolean,
-    unarchiveSupported: Boolean,
-    renameSupported: Boolean,
-    organizationStoredLocally: Boolean,
-    managing: Boolean,
-    online: Boolean,
-    busyThreadIds: Set<String>,
-    dragController: WorkspaceDragController,
-    now: Long,
-    reduceMotion: Boolean,
-    moveUpLabel: String,
-    moveDownLabel: String,
-    onQueryChange: (String) -> Unit,
-    onFilterChange: (String) -> Unit,
-    onToggleCollapse: (String) -> Unit,
-    onOpenThread: (String) -> Unit,
-    onCreateThread: () -> Unit,
-    onRefresh: () -> Unit,
-    actions: ConversationBrowserActions,
-    onRenameTarget: (ConversationSummary) -> Unit,
-    onDeleteTarget: (ConversationSummary) -> Unit,
-) {
+private fun rememberWorkspaceListMotion(reduceMotion: Boolean): WorkspaceListMotion {
     val fadeSpec = remember(reduceMotion) { MotionSpecs.disclosureFade<Float>(reduced = reduceMotion) }
     val placementSpec = remember(reduceMotion) {
         if (reduceMotion) null else MotionSpecs.disclosureSize(reduced = false, visibilityThreshold = IntOffset.VisibilityThreshold)
     }
+    return remember(reduceMotion, fadeSpec, placementSpec) {
+        WorkspaceListMotion(reduceMotion, fadeSpec, placementSpec)
+    }
+}
+
+@Composable
+private fun WorkspaceBrowserList(
+    modifier: Modifier,
+    listState: LazyListState,
+    config: WorkspaceBrowserRenderConfig,
+) {
+    val cap = config.capabilities
+    val cb = config.callbacks
     LazyColumn(
         modifier = modifier.fillMaxSize().testTag("workspace-conversation-browser"),
         state = listState,
         contentPadding = PaddingValues(start = Dimensions.SpaceCompact, top = Dimensions.SpaceSmall, end = Dimensions.SpaceCompact, bottom = 24.dp),
     ) {
-        item(key = "ws-browser-search") { WorkspaceBrowserSearchField(query = query, onQueryChange = onQueryChange) }
+        item(key = "ws-browser-search") { WorkspaceBrowserSearchField(query = config.query, onQueryChange = cb.onQueryChange) }
         item(key = "ws-browser-controls") {
             WorkspaceBrowserToolbar(
-                filter, organization.sortMode, canManage, online, onFilterChange, actions.sort,
-                { workspaceMenu.onForceRefresh?.invoke() ?: run { workspaceMenu.onRefreshCatalog(); onRefresh() } },
-                onCreateThread,
+                config.filter, config.organization.sortMode, cap.canManage, cap.online, cb.onFilterChange, cb.actions.sort,
+                { config.workspaceMenu.onForceRefresh?.invoke() ?: run { config.workspaceMenu.onRefreshCatalog(); cb.onRefresh() } },
+                cb.onCreateThread,
             )
         }
         item(key = "ws-browser-hint") {
             WorkspaceBrowserHint(
-                workspaceMenu.agentTitle, managing, workspaceReorderAvailable,
-                managementSupported, online, organizationStoredLocally,
+                config.workspaceMenu.agentTitle, cap.managing, cap.workspaceReorderAvailable,
+                cap.managementSupported, cap.online, cap.organizationStoredLocally,
             )
         }
-        workspaceCatalogStatusItems(workspaceMenu, data.groups.isEmpty())
-        data.groups.forEach { group ->
-            workspaceGroupItems(
-                group, data, workspaceMenu, activeThreadId, query, filter, group.workspaceKey in collapsedKeys,
-                canManage, deleteSupported, archiveSupported, unarchiveSupported, renameSupported, online,
-                busyThreadIds, dragController, now, reduceMotion, fadeSpec, placementSpec, moveUpLabel, moveDownLabel,
-                { onToggleCollapse(group.workspaceKey) }, onOpenThread, onRefresh, actions, onRenameTarget, onDeleteTarget,
-            )
-        }
+        workspaceCatalogStatusItems(config.workspaceMenu, config.data.groups.isEmpty())
+        config.data.groups.forEach { group -> workspaceGroupItems(group = group, config = config) }
     }
 }
 
@@ -300,140 +334,119 @@ private fun LazyListScope.workspaceCatalogStatusItems(
 
 private fun LazyListScope.workspaceGroupItems(
     group: WorkspaceConversationGroup,
-    data: WorkspaceBrowserData,
-    workspaceMenu: WorkspaceMenuState,
-    activeThreadId: String?,
-    query: String,
-    filter: String,
-    collapsed: Boolean,
-    canManage: Boolean,
-    deleteSupported: Boolean,
-    archiveSupported: Boolean,
-    unarchiveSupported: Boolean,
-    renameSupported: Boolean,
-    online: Boolean,
-    busyThreadIds: Set<String>,
-    dragController: WorkspaceDragController,
-    now: Long,
-    reduceMotion: Boolean,
-    fadeSpec: androidx.compose.animation.core.FiniteAnimationSpec<Float>,
-    placementSpec: androidx.compose.animation.core.FiniteAnimationSpec<IntOffset>?,
-    moveUpLabel: String,
-    moveDownLabel: String,
-    onToggleCollapse: () -> Unit,
-    onOpenThread: (String) -> Unit,
-    onRefresh: () -> Unit,
-    actions: ConversationBrowserActions,
-    onRenameTarget: (ConversationSummary) -> Unit,
-    onDeleteTarget: (ConversationSummary) -> Unit,
+    config: WorkspaceBrowserRenderConfig,
 ) {
     val workspaceKey = group.workspaceKey
-    val visibleRows = data.visibleRowsByWorkspace[workspaceKey].orEmpty()
+    val collapsed = workspaceKey in config.collapsedKeys
+    val visibleRows = config.data.visibleRowsByWorkspace[workspaceKey].orEmpty()
     item(key = "ws-header:$workspaceKey") {
         WorkspaceGroupHeader(
             group = group,
             visibleCount = visibleRows.size,
             collapsed = collapsed,
-            online = online,
-            reduceMotion = reduceMotion,
-            onToggleCollapse = onToggleCollapse,
-            onCreateInWorkspace = { workspaceMenu.onCreateWorkspaceThread(workspaceKey) },
-            modifier = Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null, placementSpec = placementSpec),
+            online = config.capabilities.online,
+            reduceMotion = config.motion.reduceMotion,
+            onToggleCollapse = { config.callbacks.onToggleCollapse(workspaceKey) },
+            onCreateInWorkspace = { config.workspaceMenu.onCreateWorkspaceThread(workspaceKey) },
+            modifier = Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null, placementSpec = config.motion.placementSpec),
         )
     }
     if (collapsed) return
-    val displayedRows = dragController.displayedRows(workspaceKey, visibleRows, data.rowsByIdByWorkspace[workspaceKey].orEmpty())
+    val displayedRows = config.dragController.displayedRows(
+        workspaceKey, visibleRows, config.data.rowsByIdByWorkspace[workspaceKey].orEmpty(),
+    )
     when (group.threads) {
-        Loadable.Idle, Loadable.Loading -> item(key = "ws-loading:$workspaceKey") {
-            Box(
-                Modifier.animateItem(fadeSpec, placementSpec, fadeSpec).fillMaxWidth().padding(top = Dimensions.SpaceTiny).padding(12.dp),
-                contentAlignment = Alignment.Center,
-            ) { CircularProgressIndicator(Modifier.size(Dimensions.SmallIcon), strokeWidth = Dimensions.StrokeStitch) }
-        }
-        is Loadable.Failed -> item(key = "ws-failed:$workspaceKey") {
-            Row(
-                Modifier.animateItem(fadeSpec, placementSpec, fadeSpec).fillMaxWidth().padding(top = Dimensions.SpaceTiny).padding(horizontal = 8.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(stringResource(UiR.string.conv_browser_load_failed), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.weight(1f))
-                TextButton(onClick = { if (group.isActive) onRefresh() else workspaceMenu.onRefreshCatalog() }) {
-                    Text(stringResource(UiR.string.common_action_retry))
-                }
+        Loadable.Idle, Loadable.Loading -> workspaceGroupLoadingItem(workspaceKey, config.motion)
+        is Loadable.Failed -> workspaceGroupFailedItem(group, config)
+        else -> workspaceThreadRowItems(group = group, displayedRows = displayedRows, config = config)
+    }
+}
+
+private fun LazyListScope.workspaceGroupLoadingItem(
+    workspaceKey: String,
+    motion: WorkspaceListMotion,
+) {
+    item(key = "ws-loading:$workspaceKey") {
+        Box(
+            Modifier.animateItem(motion.fadeSpec, motion.placementSpec, motion.fadeSpec)
+                .fillMaxWidth().padding(top = Dimensions.SpaceTiny).padding(12.dp),
+            contentAlignment = Alignment.Center,
+        ) { CircularProgressIndicator(Modifier.size(Dimensions.SmallIcon), strokeWidth = Dimensions.StrokeStitch) }
+    }
+}
+
+private fun LazyListScope.workspaceGroupFailedItem(
+    group: WorkspaceConversationGroup,
+    config: WorkspaceBrowserRenderConfig,
+) {
+    val motion = config.motion
+    item(key = "ws-failed:${group.workspaceKey}") {
+        Row(
+            Modifier.animateItem(motion.fadeSpec, motion.placementSpec, motion.fadeSpec)
+                .fillMaxWidth().padding(top = Dimensions.SpaceTiny).padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(stringResource(UiR.string.conv_browser_load_failed), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.weight(1f))
+            TextButton(onClick = { if (group.isActive) config.callbacks.onRefresh() else config.workspaceMenu.onRefreshCatalog() }) {
+                Text(stringResource(UiR.string.common_action_retry))
             }
         }
-        else -> workspaceThreadRowItems(
-            group, displayedRows, workspaceMenu, activeThreadId, query, filter, canManage,
-            deleteSupported, archiveSupported, unarchiveSupported, renameSupported, busyThreadIds,
-            dragController, now, fadeSpec, placementSpec, moveUpLabel, moveDownLabel,
-            onOpenThread, actions, onRenameTarget, onDeleteTarget,
-        )
     }
 }
 
 private fun LazyListScope.workspaceThreadRowItems(
     group: WorkspaceConversationGroup,
     displayedRows: List<ConversationSummary>,
-    workspaceMenu: WorkspaceMenuState,
-    activeThreadId: String?,
-    query: String,
-    filter: String,
-    canManage: Boolean,
-    deleteSupported: Boolean,
-    archiveSupported: Boolean,
-    unarchiveSupported: Boolean,
-    renameSupported: Boolean,
-    busyThreadIds: Set<String>,
-    dragController: WorkspaceDragController,
-    now: Long,
-    fadeSpec: androidx.compose.animation.core.FiniteAnimationSpec<Float>,
-    placementSpec: androidx.compose.animation.core.FiniteAnimationSpec<IntOffset>?,
-    moveUpLabel: String,
-    moveDownLabel: String,
-    onOpenThread: (String) -> Unit,
-    actions: ConversationBrowserActions,
-    onRenameTarget: (ConversationSummary) -> Unit,
-    onDeleteTarget: (ConversationSummary) -> Unit,
+    config: WorkspaceBrowserRenderConfig,
 ) {
     val workspaceKey = group.workspaceKey
     if (displayedRows.isEmpty()) {
-        workspaceEmptyGroupItem(workspaceKey, query, filter, fadeSpec, placementSpec)
+        workspaceEmptyGroupItem(group = group, config = config)
         return
     }
-    val canReorder = dragController.canReorderGroup(group)
-    val showManageMenu = group.isActive && canManage
-    val permissions = WorkspaceRowPermissions(
-        showManageMenu = showManageMenu,
-        canReorder = canReorder,
-        canRename = showManageMenu && renameSupported,
-        archiveSupported = archiveSupported,
-        unarchiveSupported = unarchiveSupported,
-        deleteSupported = deleteSupported,
-    )
+    val permissions = resolveWorkspaceRowPermissions(group, config)
     items(items = displayedRows, key = { thread -> workspaceThreadRowKey(workspaceKey, thread.id.value) }) { thread ->
         val id = thread.id.value
         val itemKey = workspaceThreadRowKey(workspaceKey, id)
-        val isDragged = dragController.isDragged(workspaceKey, id)
+        val isDragged = config.dragController.isDragged(workspaceKey, id)
+        val motion = config.motion
         val rowModifier = Modifier
-            .animateItem(fadeSpec, if (isDragged) null else placementSpec, fadeSpec)
-            .then(dragController.rowModifier(workspaceKey, group.isActive, id, itemKey, canReorder, moveUpLabel, moveDownLabel))
+            .animateItem(motion.fadeSpec, if (isDragged) null else motion.placementSpec, motion.fadeSpec)
+            .then(config.dragController.rowModifier(workspaceKey, group.isActive, id, itemKey, permissions.canReorder, config.moveUpLabel, config.moveDownLabel))
         WorkspaceThreadRow(
             thread = thread,
-            selected = group.isActive && id == activeThreadId,
-            busy = group.isActive && id in busyThreadIds,
+            selected = group.isActive && id == config.activeThreadId,
+            busy = group.isActive && id in config.capabilities.busyThreadIds,
             showManageMenu = permissions.showManageMenu,
             canReorder = permissions.canReorder,
             canRename = permissions.canRename,
             canArchive = permissions.canArchive(thread),
             canDelete = permissions.canDelete,
             deleteSupported = permissions.deleteSupported,
-            relativeTime = relativeThreadTime(thread.updatedAt, now),
-            onOpen = { openWorkspaceOrActiveThread(group.isActive, workspaceKey, id, onOpenThread, workspaceMenu) },
-            onRename = { onRenameTarget(thread) },
-            onArchive = { actions.archive(id, !thread.archived) },
-            onDelete = { onDeleteTarget(thread) },
+            relativeTime = relativeThreadTime(thread.updatedAt, config.now),
+            onOpen = { openWorkspaceOrActiveThread(group.isActive, workspaceKey, id, config.callbacks.onOpenThread, config.workspaceMenu) },
+            onRename = { config.callbacks.onRenameTarget(thread) },
+            onArchive = { config.callbacks.actions.archive(id, !thread.archived) },
+            onDelete = { config.callbacks.onDeleteTarget(thread) },
             modifier = rowModifier,
         )
     }
+}
+
+private fun resolveWorkspaceRowPermissions(
+    group: WorkspaceConversationGroup,
+    config: WorkspaceBrowserRenderConfig,
+): WorkspaceRowPermissions {
+    val cap = config.capabilities
+    val showManageMenu = group.isActive && cap.canManage
+    return WorkspaceRowPermissions(
+        showManageMenu = showManageMenu,
+        canReorder = config.dragController.canReorderGroup(group),
+        canRename = showManageMenu && cap.renameSupported,
+        archiveSupported = cap.archiveSupported,
+        unarchiveSupported = cap.unarchiveSupported,
+        deleteSupported = cap.deleteSupported,
+    )
 }
 
 private data class WorkspaceRowPermissions(
@@ -450,23 +463,18 @@ private data class WorkspaceRowPermissions(
 }
 
 private fun LazyListScope.workspaceEmptyGroupItem(
-    workspaceKey: String,
-    query: String,
-    filter: String,
-    fadeSpec: androidx.compose.animation.core.FiniteAnimationSpec<Float>,
-    placementSpec: androidx.compose.animation.core.FiniteAnimationSpec<IntOffset>?,
+    group: WorkspaceConversationGroup,
+    config: WorkspaceBrowserRenderConfig,
 ) {
-    item(key = "ws-empty:$workspaceKey") {
-        val emptyText = when {
-            query.isNotBlank() -> stringResource(UiR.string.conv_browser_empty_search)
-            filter == WORKSPACE_FILTER_ARCHIVED -> stringResource(UiR.string.conv_browser_empty_archived)
-            else -> stringResource(UiR.string.conv_workspace_no_sessions)
-        }
-        Text(
-            text = emptyText,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.animateItem(fadeSpec, placementSpec, fadeSpec).padding(start = 28.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+    val motion = config.motion
+    val onSelect = config.workspaceMenu.onSelectWorkspace?.let { select -> { select(group.workspaceKey) } }
+    item(key = "ws-empty:${group.workspaceKey}") {
+        WorkspaceEmptyGroupRow(
+            group = group,
+            query = config.query,
+            filter = config.filter,
+            onSelectWorkspace = onSelect,
+            modifier = Modifier.animateItem(motion.fadeSpec, motion.placementSpec, motion.fadeSpec),
         )
     }
 }

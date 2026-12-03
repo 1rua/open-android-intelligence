@@ -301,6 +301,46 @@ class SessionQuickControlBarTest {
         compose.onNodeWithTag(SessionQuickControlTags.permissionOption("workspace-write")).assertIsSelected()
     }
 
+    @Test
+    fun clearingOnlyVisibleJobsListClosesJobLogSubscriptionAndSheet() {
+        var closedLogCount = 0
+        val clearedErrors = mutableListOf<String?>()
+        var jobs by mutableStateOf(sampleJobs())
+        var activeLog by mutableStateOf<BackgroundJobLogState?>(null)
+        var jobError by mutableStateOf<String?>("STALE_JOB_ERROR")
+        mountQuickControl(
+            stateProvider = {
+                SessionQuickControlUiState(SessionQuickControlSnapshot(jobs = jobs), activeJobLog = activeLog, jobError = jobError)
+            },
+            callbacks = SessionQuickControlCallbacks(
+                onOpenJobLog = { id -> activeLog = BackgroundJobLogState(id, "stream line 1", loading = false) },
+                onCloseJobLog = { closedLogCount++; activeLog = null },
+                onClearJobError = { id -> clearedErrors += id; jobError = null },
+            ),
+        )
+
+        compose.onNodeWithTag(SessionQuickControlTags.JOBS_PILL).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag(SessionQuickControlTags.jobLogButton("job-run")).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("stream line 1").assertIsDisplayed()
+
+        // 仅后台任务入口可见时清空任务列表（4 项全隐藏），必须关闭日志订阅、清理错误并收起面板
+        compose.runOnIdle { jobs = emptyList() }
+        compose.waitForIdle()
+        compose.onNodeWithTag(SessionQuickControlTags.BAR).assertDoesNotExist()
+        compose.onNodeWithTag(SessionQuickControlTags.JOBS_SHEET).assertDoesNotExist()
+        assertEquals(1, closedLogCount)
+        assertNull(activeLog)
+        assertEquals(listOf<String?>(null), clearedErrors)
+
+        // 后续再次推送新任务时，旧的后台任务面板不得自动重新弹出
+        compose.runOnIdle { jobs = sampleJobs() }
+        compose.waitForIdle()
+        compose.onNodeWithTag(SessionQuickControlTags.JOBS_PILL).assertIsDisplayed()
+        compose.onNodeWithTag(SessionQuickControlTags.JOBS_SHEET).assertDoesNotExist()
+    }
+
     private fun sampleTasks(allCompleted: Boolean) = listOf(
         SessionTaskItem("t1", "整理时间线数据结构", SessionTaskStatus.COMPLETED),
         SessionTaskItem(

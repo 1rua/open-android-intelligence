@@ -67,10 +67,10 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.constrainWidth
@@ -562,21 +562,49 @@ internal fun WorkbenchContextLine(
     modifier: Modifier = Modifier,
 ) {
     val host = gatewayLabel.removePrefix("https://").removePrefix("http://").trimEnd('/')
-    Text(
-        text = buildAnnotatedString {
-            if (host.isNotEmpty()) {
-                withStyle(SpanStyle(fontFamily = AppTextStyles.MonoSmall.fontFamily)) { append(host) }
-                append(" · ")
-            }
-            append(connectionLabel(streamHealth, transportRoute))
-        },
-        style = MaterialTheme.typography.labelMedium,
-        fontSize = 11.sp,
-        color = if (streamHealth == StreamHealth.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-        modifier = modifier,
-    )
+    val statusLabel = connectionLabel(streamHealth, transportRoute)
+    val fullLabel = if (host.isNotEmpty()) "$host · $statusLabel" else statusLabel
+    val textColor = if (streamHealth == StreamHealth.FAILED) {
+        MaterialTheme.colorScheme.error
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Row(
+        modifier = modifier.clearAndSetSemantics { text = AnnotatedString(fullLabel) },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (host.isNotEmpty()) {
+            Text(
+                text = host,
+                style = MaterialTheme.typography.labelMedium,
+                fontFamily = AppTextStyles.MonoSmall.fontFamily,
+                fontSize = 11.sp,
+                color = textColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .testTag("workbench-context-host"),
+            )
+            Text(
+                text = " · ",
+                style = MaterialTheme.typography.labelMedium,
+                fontSize = 11.sp,
+                color = textColor,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+        Text(
+            text = statusLabel,
+            style = MaterialTheme.typography.labelMedium,
+            fontSize = 11.sp,
+            color = textColor,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.testTag("workbench-context-status"),
+        )
+    }
 }
 
 @Composable

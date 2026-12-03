@@ -733,4 +733,9 @@ class AssistantSessionRootTest {
             compose.onNodeWithTag(TurnFileChangesCardTags.CARD).assertDoesNotExist()
         }
     }
+
+    @Test
+    fun pureDiffTurnWithoutAssistantTextOrToolsRendersCardAndOpensOverlay() {
+        assertAssistantPureDiffTurnOpensOverlayWithoutEmptyBubble(compose, "gen-pure-assistant", "src/PureDiffOnly.kt")
+    }
 }

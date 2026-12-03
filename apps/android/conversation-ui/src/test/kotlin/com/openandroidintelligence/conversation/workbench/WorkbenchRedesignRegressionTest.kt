@@ -7,13 +7,19 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.junit4.ComposeContentTestRule
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.batch.DebouncePolicy
 import com.openandroidintelligence.conversation.composer.ComposerEffortOption
@@ -373,5 +379,51 @@ class WorkbenchRedesignRegressionTest {
             null,
         )
         override fun observeEvents(scope: ConversationScope) = events
+    }
+}
+
+/** 验证窄屏与超长域名下主机名优先省略、真实路由标签永不被截断。 */
+internal fun assertNarrowTopBarKeepsTransportRouteVisible(
+    compose: ComposeContentTestRule,
+    controller: WorkbenchController,
+) {
+    val longGateway = "https://very-long-workspace-gateway-host.internal.region.example.com:8443"
+    var route by mutableStateOf(RemoteTransportRoute.LAN)
+    compose.setContent {
+        MaterialTheme {
+            Box(Modifier.size(280.dp, 640.dp).testTag("narrow-topbar-container")) {
+                WorkbenchScreen(
+                    controller = controller, gatewayLabel = longGateway,
+                    onOpenSettings = {}, onPickCamera = {}, onPickGallery = {}, onPickDocument = {},
+                    onVoiceInput = {}, onLogout = {}, connectionHealth = StreamHealth.LIVE, transportRoute = route,
+                )
+            }
+        }
+    }
+    val containerRight = compose.onNodeWithTag("narrow-topbar-container").fetchSemanticsNode().boundsInRoot.right
+    listOf(
+        RemoteTransportRoute.LAN to "LAN",
+        RemoteTransportRoute.P2P to "P2P",
+        RemoteTransportRoute.TURN to "TURN",
+        RemoteTransportRoute.RELAY to "Relay",
+    ).forEach { (nextRoute, expectedLabel) ->
+        compose.runOnIdle { route = nextRoute }
+        compose.waitForIdle()
+        val hostNode = compose.onNodeWithTag("workbench-context-host", useUnmergedTree = true)
+        val statusNode = compose.onNodeWithTag("workbench-context-status", useUnmergedTree = true)
+        statusNode.assertIsDisplayed().assertTextEquals(expectedLabel)
+        val hostLayouts = mutableListOf<TextLayoutResult>()
+        hostNode.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(hostLayouts) }
+        val hostLayout = hostLayouts.single()
+        assertTrue("长域名应在窄屏下优先省略: route=$expectedLabel", hostLayout.hasVisualOverflow && hostLayout.isLineEllipsized(0))
+        val statusLayouts = mutableListOf<TextLayoutResult>()
+        statusNode.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(statusLayouts) }
+        val statusLayout = statusLayouts.single()
+        val statusBounds = statusNode.fetchSemanticsNode().boundsInRoot
+        assertEquals("路由标签必须单行完整展示: route=$expectedLabel", 1, statusLayout.lineCount)
+        assertFalse("路由标签不得出现省略号: route=$expectedLabel", statusLayout.isLineEllipsized(0))
+        assertEquals("路由标签字符必须全部可见: route=$expectedLabel", expectedLabel.length, statusLayout.getLineEnd(0, visibleEnd = true))
+        assertTrue("路由标签文本不得超出自身绘制宽: route=$expectedLabel", statusLayout.getLineRight(0) <= statusLayout.size.width + 1f)
+        assertTrue("路由标签右边界必须在窄屏容器内: route=$expectedLabel", statusBounds.right <= containerRight + 1f)
     }
 }
