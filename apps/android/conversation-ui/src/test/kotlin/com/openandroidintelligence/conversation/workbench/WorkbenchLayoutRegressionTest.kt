@@ -32,10 +32,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
+import com.openandroidintelligence.conversation.batch.DebouncePolicy
+import com.openandroidintelligence.conversation.composer.ComposerEffortOption
+import com.openandroidintelligence.conversation.composer.ComposerModelOption
+import com.openandroidintelligence.conversation.composer.ComposerModelSelectorState
+import com.openandroidintelligence.conversation.composer.UnifiedComposerTags
 import com.openandroidintelligence.conversation.model.CatalogVersion
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
+import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.conversation.components.noticeText
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchController
@@ -83,7 +89,12 @@ class WorkbenchLayoutRegressionTest {
         compose.onNodeWithText("有什么想聊的？").assertIsDisplayed()
         compose.onNodeWithText("正在连接…", substring = true).assertIsDisplayed()
         compose.onNodeWithText("该网关不支持审批卡片，请用 /approve 文本命令回复。").assertDoesNotExist()
-        compose.onNodeWithContentDescription("发送").assertIsNotEnabled()
+        // 空白草稿下右侧为单一动态主按钮（语音输入），不再永久挂载禁用发送按钮
+        compose.onNodeWithContentDescription("语音输入").assertIsDisplayed()
+        compose.onNodeWithContentDescription("发送").assertDoesNotExist()
+        // 填入草稿后切换为发送按钮，且在 allowSending = false 时保持禁用
+        compose.runOnIdle { controller.editDraft("待发送测试") }
+        compose.onNodeWithContentDescription("发送").assertIsDisplayed().assertIsNotEnabled()
     }
 
     @Test fun liveCorePreservesNativeConnectionFailuresAndNormalIdleInTheTopBar() {
@@ -201,8 +212,9 @@ class WorkbenchLayoutRegressionTest {
         assertTrue("点击设置项必须触发 onOpenSettings", settingsOpened)
         assertFalse("切换到设置时不能关闭并重新打开抽屉", drawerClosed)
 
-        // 页脚同级的退出登录也必须常驻可见
-        compose.onNodeWithText("退出登录").assertIsDisplayed()
+        // 抽屉页脚重构后已移除退出登录与附件库，仅保留右侧设置常驻可见
+        compose.onNodeWithText("退出登录").assertDoesNotExist()
+        compose.onNodeWithText("附件库").assertDoesNotExist()
     }
 
     @Test
@@ -256,7 +268,9 @@ class WorkbenchLayoutRegressionTest {
 
         compose.onNode(hasText("返回会话") and hasClickAction())
             .performSemanticsAction(SemanticsActions.OnClick) { it() }
-        compose.onNodeWithText("退出登录").assertIsDisplayed()
+        compose.onNode(hasText("设置") and hasClickAction()).assertIsDisplayed()
+        compose.onNodeWithText("退出登录").assertDoesNotExist()
+        compose.onNodeWithText("附件库").assertDoesNotExist()
         compose.runOnIdle { assertFalse("返回会话列表时应退出设置", settingsOpen) }
     }
 
@@ -361,7 +375,9 @@ class WorkbenchLayoutRegressionTest {
             assertEquals("设置切换不能销毁会话内容", 0, mainDisposals)
         }
         compose.onNodeWithText("返回会话").performClick()
-        compose.onNodeWithText("退出登录").assertIsDisplayed()
+        compose.onNode(hasText("设置") and hasClickAction()).assertIsDisplayed()
+        compose.onNodeWithText("退出登录").assertDoesNotExist()
+        compose.onNodeWithText("附件库").assertDoesNotExist()
     }
 
     @Test
@@ -811,5 +827,377 @@ class WorkbenchLayoutRegressionTest {
         compose.waitForIdle()
         compose.onNodeWithTag("phone-fullscreen-settings-container").assertIsDisplayed()
         compose.onNodeWithText("设置子页状态").assertIsDisplayed()
+    }
+
+    @Test
+    fun transportRouteDisplaysRealRouteAndFallsBackCleanlyInTopBarAndDrawer() {
+        val controller = sidebarController()
+        var route by mutableStateOf<RemoteTransportRoute?>(RemoteTransportRoute.LAN)
+        compose.setContent {
+            MaterialTheme {
+                WorkbenchScreen(
+                    controller = controller,
+                    gatewayLabel = "gateway",
+                    onOpenSettings = {},
+                    onPickCamera = {},
+                    onPickGallery = {},
+                    onPickDocument = {},
+                    onVoiceInput = {},
+                    onLogout = {},
+                    connectionHealth = StreamHealth.LIVE,
+                    transportRoute = route,
+                )
+            }
+        }
+
+        // 顶栏依次展示 LAN / P2P / TURN / Relay，null 时回退“已连接”
+        listOf(
+            RemoteTransportRoute.LAN to "LAN",
+            RemoteTransportRoute.P2P to "P2P",
+            RemoteTransportRoute.TURN to "TURN",
+            RemoteTransportRoute.RELAY to "Relay",
+            null to "已连接",
+        ).forEach { (nextRoute, expectedLabel) ->
+            compose.runOnIdle { route = nextRoute }
+            compose.onNodeWithText("gateway · $expectedLabel").assertIsDisplayed()
+        }
+
+        // 打开抽屉校验真实连接方式与兜底“在线”
+        compose.onNodeWithContentDescription("打开会话抽屉").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("在线").assertIsDisplayed()
+        listOf(
+            RemoteTransportRoute.LAN to "LAN",
+            RemoteTransportRoute.P2P to "P2P",
+            RemoteTransportRoute.TURN to "TURN",
+            RemoteTransportRoute.RELAY to "Relay",
+        ).forEach { (nextRoute, expectedLabel) ->
+            compose.runOnIdle { route = nextRoute }
+            compose.onNodeWithText(expectedLabel).assertIsDisplayed()
+        }
+        compose.runOnIdle { route = null }
+        compose.onNodeWithText("在线").assertIsDisplayed()
+        controller.close()
+    }
+
+    @Test
+    fun modelSelectorMountsInExpandedComposerAndPendingBatchStripIsRemoved() {
+        val selectedModels = mutableListOf<String>()
+        val selectedEfforts = mutableListOf<String>()
+        val submitGate = CompletableDeferred<Unit>()
+        val heldGateway = object : ConversationRepository by EmptyGateway() {
+            override suspend fun submitMessage(message: OutgoingMessage): MessageAcceptance {
+                submitGate.await()
+                return MessageAcceptance("msg_srv", message.clientMessageId.value)
+            }
+            override suspend fun submitMessage(conversationId: String, message: OutgoingMessage): MessageAcceptance =
+                submitMessage(message)
+            override suspend fun submitBatch(batch: MessageBatch): BatchAcceptance {
+                submitGate.await()
+                return BatchAcceptance(batch.batchId)
+            }
+        }
+        val controller = WorkbenchController(
+            scope = scope,
+            repository = heldGateway,
+            catalogRepository = object : AgentCommandCatalogRepository {
+                override suspend fun get(gatewayId: String, languageCode: String) =
+                    AgentCommandCatalog(CatalogVersion("v1"), emptyList())
+            },
+            scopeFactory = { ConversationScope("p", "g", "a", "i") },
+            debouncePolicy = DebouncePolicy(delay = kotlin.time.Duration.parse("3s")),
+        )
+        compose.setContent {
+            MaterialTheme {
+                WorkbenchScreen(
+                    controller = controller,
+                    gatewayLabel = "gateway",
+                    onOpenSettings = {},
+                    onPickCamera = {},
+                    onPickGallery = {},
+                    onPickDocument = {},
+                    onVoiceInput = {},
+                    onLogout = {},
+                    modelSelector = ComposerModelSelectorState(
+                        currentModelLabel = "GPT-5.4",
+                        models = listOf(
+                            ComposerModelOption("gpt-5.4", "GPT-5.4"),
+                            ComposerModelOption("o4-mini", "o4-mini"),
+                        ),
+                        currentEffortLabel = "高",
+                        efforts = listOf(
+                            ComposerEffortOption("medium", "中"),
+                            ComposerEffortOption("high", "高"),
+                        ),
+                        onSelectModel = { selectedModels += it },
+                        onSelectEffort = { selectedEfforts += it },
+                    ),
+                )
+            }
+        }
+
+        // 防抖收集批次时保留 pendingBatch 逻辑，但不再渲染“等待合并”提示条
+        compose.runOnIdle { controller.openThread("conv_batch") }
+        compose.waitForIdle()
+        compose.runOnIdle {
+            controller.editDraft("第一句")
+            controller.sendDraft()
+        }
+        compose.waitForIdle()
+        assertTrue("核心防抖批次收集应保持工作", controller.state.value.pendingBatch.isNotEmpty())
+        compose.onNodeWithText("条待合并", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("等待合并", substring = true).assertDoesNotExist()
+
+        // 获焦展开底部输入栏后，模型与思考强度选择器挂载于底部工具栏并响应切换
+        compose.onNodeWithTag("chat-composer-input").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag(UnifiedComposerTags.MODEL_SELECTOR).assertIsDisplayed().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("o4-mini").assertIsDisplayed().performClick()
+        assertEquals(listOf("o4-mini"), selectedModels)
+
+        compose.onNodeWithTag(UnifiedComposerTags.EFFORT_SELECTOR).assertIsDisplayed().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("中").assertIsDisplayed().performClick()
+        assertEquals(listOf("medium"), selectedEfforts)
+        submitGate.cancel()
+        controller.close()
+    }
+
+    @Test
+    fun quickControlBarMountsAboveComposerWithoutObstructingSlashCommandMenu() {
+        val controller = WorkbenchController(
+            scope = scope,
+            repository = EmptyGateway(),
+            catalogRepository = object : AgentCommandCatalogRepository {
+                override suspend fun get(gatewayId: String, languageCode: String) =
+                    AgentCommandCatalog(
+                        CatalogVersion("v1"),
+                        listOf(
+                            AgentCommand("help", "查看帮助", ""),
+                            AgentCommand("new", "新建会话", ""),
+                        ),
+                    )
+            },
+            scopeFactory = { ConversationScope("p", "g", "a", "i") },
+        )
+        val quickState = SessionQuickControlUiState(
+            snapshot = SessionQuickControlSnapshot(
+                tasks = listOf(
+                    SessionTaskItem("t1", "编译检查", SessionTaskStatus.IN_PROGRESS),
+                    SessionTaskItem("t2", "单元测试", SessionTaskStatus.PENDING),
+                ),
+                jobs = listOf(
+                    BackgroundJobItem(id = "j1", label = "gradle test", status = BackgroundJobStatus.RUNNING),
+                ),
+                permission = SessionPermissionState(
+                    supported = true,
+                    currentPreset = "ask",
+                    options = listOf(
+                        PermissionPresetOption("ask", "每次询问"),
+                        PermissionPresetOption("auto", "自动批准"),
+                    ),
+                ),
+            ),
+        )
+        compose.setContent {
+            MaterialTheme {
+                Box(Modifier.size(411.dp, 891.dp)) {
+                    WorkbenchScreen(
+                        controller = controller,
+                        gatewayLabel = "gateway",
+                        onOpenSettings = {},
+                        onPickCamera = {},
+                        onPickGallery = {},
+                        onPickDocument = {},
+                        onVoiceInput = {},
+                        onLogout = {},
+                        quickControlState = quickState,
+                    )
+                }
+            }
+        }
+
+        compose.runOnIdle {
+            controller.openThread("conv_quick")
+            controller.editDraft("/")
+        }
+        compose.waitForIdle()
+
+        val quickBarBounds = compose.onNodeWithTag(SessionQuickControlTags.BAR)
+            .assertIsDisplayed()
+            .fetchSemanticsNode().boundsInRoot
+        val commandItemBounds = compose.onNodeWithText("/help")
+            .assertIsDisplayed()
+            .fetchSemanticsNode().boundsInRoot
+        val composerBounds = compose.onNodeWithTag("chat-composer-input")
+            .assertIsDisplayed()
+            .fetchSemanticsNode().boundsInRoot
+
+        assertTrue(
+            "快捷状态栏应位于输入框上方：quickBottom=${quickBarBounds.bottom}, composerTop=${composerBounds.top}",
+            quickBarBounds.bottom <= composerBounds.top + 2f,
+        )
+        assertTrue(
+            "斜杠命令浮层应位于快捷状态栏上方且不被遮挡：commandBottom=${commandItemBounds.bottom}, quickTop=${quickBarBounds.top}",
+            commandItemBounds.bottom <= quickBarBounds.top + 2f,
+        )
+        controller.close()
+    }
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun turnFileChangesUpdatedEventConvergesProvisionalGenerationOpensDiffAndIsolatesThreads() {
+        val eventFlow = MutableSharedFlow<VerifiedConversationEvent>(extraBufferCapacity = 32)
+        val convA = ConversationId("conv_diff_a")
+        val convB = ConversationId("conv_diff_b")
+        val gateway = object : ConversationRepository by EmptyGateway() {
+            override suspend fun listConversations(scope: ConversationScope, page: PageRequest) =
+                ConversationPage(
+                    listOf(
+                        ConversationSummary(convA, "会话 A", 2000L),
+                        ConversationSummary(convB, "会话 B", 1000L),
+                    ),
+                    null,
+                )
+            override fun observeEvents(scope: ConversationScope) = eventFlow
+        }
+        val controller = WorkbenchController(
+            scope = scope,
+            repository = gateway,
+            catalogRepository = object : AgentCommandCatalogRepository {
+                override suspend fun get(gatewayId: String, languageCode: String) =
+                    AgentCommandCatalog(CatalogVersion("v1"), emptyList())
+            },
+            scopeFactory = { ConversationScope("p", "g", "a", "i") },
+        )
+
+        compose.setContent {
+            MaterialTheme {
+                WorkbenchScreen(
+                    controller = controller,
+                    gatewayLabel = "gateway",
+                    onOpenSettings = {},
+                    onPickCamera = {},
+                    onPickGallery = {},
+                    onPickDocument = {},
+                    onVoiceInput = {},
+                    onLogout = {},
+                )
+            }
+        }
+
+        compose.runOnIdle { controller.openThread(convA.value) }
+        compose.waitForIdle()
+
+        val authoritativeSummary = TurnFileChangeSummary(
+            files = listOf(
+                FileChangeEntry(
+                    path = "src/Main.kt",
+                    kind = FileChangeKind.MODIFY,
+                    addedLines = 3,
+                    removedLines = 1,
+                    unifiedDiff = "--- a/src/Main.kt\n+++ b/src/Main.kt\n@@ -1,2 +1,4 @@\n-old()\n+new1()\n+new2()\n+new3()",
+                    sourceStepId = "call_1",
+                ),
+            ),
+            totalAddedLines = 3,
+            totalRemovedLines = 1,
+            authoritativeTurnDiff = true,
+        )
+        compose.runOnIdle {
+            // 先推临时 generation 的工具执行与文件变动，再升级到真实 generation
+            assertTrue(
+                eventFlow.tryEmit(
+                    VerifiedConversationEvent.ExecutionStepsUpdated(
+                        eventId = "evt_step_prov",
+                        occurredAt = 100L,
+                        conversationId = convA,
+                        generationId = "request:prov_1",
+                        executionRevision = 1L,
+                        steps = listOf(
+                            NativeExecutionStep(
+                                stepId = "call_1",
+                                eventId = "step_evt_1",
+                                toolName = "edit_file",
+                                arguments = """{"path":"src/Main.kt"}""",
+                                output = "ok",
+                                status = NativeExecutionStatus.COMPLETED,
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            assertTrue(
+                eventFlow.tryEmit(
+                    VerifiedConversationEvent.TurnFileChangesUpdated(
+                        eventId = "evt_diff_prov",
+                        occurredAt = 105L,
+                        conversationId = convA,
+                        generationId = "request:prov_1",
+                        summary = authoritativeSummary,
+                    ),
+                ),
+            )
+            assertTrue(
+                eventFlow.tryEmit(
+                    VerifiedConversationEvent.ExecutionStepsUpdated(
+                        eventId = "evt_step_real",
+                        occurredAt = 110L,
+                        conversationId = convA,
+                        generationId = "gen_real_1",
+                        executionRevision = 2L,
+                        steps = listOf(
+                            NativeExecutionStep(
+                                stepId = "call_1",
+                                eventId = "step_evt_2",
+                                toolName = "edit_file",
+                                arguments = """{"path":"src/Main.kt"}""",
+                                output = "ok",
+                                status = NativeExecutionStatus.COMPLETED,
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            assertTrue(
+                eventFlow.tryEmit(
+                    VerifiedConversationEvent.TimelineUpsert(
+                        eventId = "evt_reply_1",
+                        occurredAt = 120L,
+                        revision = 1L,
+                        message = TimelineMessage(
+                            id = "msg_reply_1",
+                            sender = "assistant",
+                            parts = listOf(MessagePart.Text("已完成代码更新。")),
+                            timestamp = 120L,
+                            state = "CONFIRMED",
+                            conversationId = convA,
+                            generationId = "gen_real_1",
+                        ),
+                    ),
+                ),
+            )
+        }
+        compose.waitForIdle()
+
+        // 临时 generationId 应已收敛到真实 generationId
+        val projected = controller.state.value.turnFileChangesByGeneration
+        assertTrue("应收敛到真实 generationId：$projected", projected.containsKey("gen_real_1"))
+        assertFalse("旧临时 generationId 应已迁移清理：$projected", projected.containsKey("request:prov_1"))
+
+        // 时间线中展示 TurnFileChangesCard，点击打开 ModalBottomSheet Diff 查看器
+        compose.onNodeWithTag(TurnFileChangesCardTags.CARD).assertIsDisplayed()
+        compose.onNodeWithTag(TurnFileChangesCardTags.fileRow(0)).assertIsDisplayed().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag(FileDiffSheetTags.MODAL_SHEET).assertIsDisplayed()
+        compose.onNodeWithTag(FileDiffSheetTags.SELECTED_PATH).assertTextContains("src/Main.kt")
+
+        // 切换到会话 B：状态投影隔离清空，Diff 面板自动收起
+        compose.runOnIdle { controller.openThread(convB.value) }
+        compose.waitForIdle()
+        assertTrue("切换会话后当前轮次文件变动映射应隔离为空", controller.state.value.turnFileChangesByGeneration.isEmpty())
+        compose.onNodeWithTag(FileDiffSheetTags.MODAL_SHEET).assertDoesNotExist()
+        controller.close()
     }
 }

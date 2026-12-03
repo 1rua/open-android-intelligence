@@ -26,12 +26,15 @@ import androidx.compose.ui.platform.testTag
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.AttachmentLocalState
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.workbench.AttachmentPreviewHost
+import com.openandroidintelligence.conversation.workbench.FileDiffSheetHost
 import com.openandroidintelligence.conversation.workbench.ScrollToLatestButton as WorkbenchScrollToLatestButton
 import com.openandroidintelligence.conversation.workbench.ThinkingIndicator
 import com.openandroidintelligence.conversation.workbench.TimelineDisplayItem
+import com.openandroidintelligence.conversation.workbench.rememberFileDiffSheetState
 import com.openandroidintelligence.conversation.workbench.rememberStreamingPresentations
 import com.openandroidintelligence.conversation.workbench.TimelineDisplayRow
 import com.openandroidintelligence.conversation.workbench.rememberExecutionTimingStore
@@ -76,6 +79,7 @@ internal fun rememberAssistantTimelineContent(
     threadId: String?,
     generation: GenerationState?,
     generationId: String? = null,
+    turnFileChangesByGeneration: Map<String, TurnFileChangeSummary> = emptyMap(),
 ): AssistantTimelineContent {
     // 本地缩略图/时长是 Compose 状态：写入后读取它的组合会重新解析附件投影。
     // previews 本身也在 key 里：换会话会换掉整个存储实例，即使修订号恰好相同。
@@ -83,7 +87,13 @@ internal fun rememberAssistantTimelineContent(
     val resolvedEntries = remember(entries, previews, previewsRevision) {
         entries.withLocalPreviews(previews)
     }
-    val displayItems = rememberTimelineDisplayItems(resolvedEntries, threadId, generation, generationId)
+    val displayItems = rememberTimelineDisplayItems(
+        entries = resolvedEntries,
+        threadId = threadId,
+        generation = generation,
+        generationId = generationId,
+        turnFileChangesByGeneration = turnFileChangesByGeneration,
+    )
     return remember(resolvedEntries, displayItems) { AssistantTimelineContent(resolvedEntries, displayItems) }
 }
 
@@ -129,9 +139,12 @@ internal fun AssistantTimelineView(
     modifier: Modifier = Modifier,
     threadId: String? = null,
     generation: GenerationState? = null,
+    generationId: String? = null,
+    turnFileChangesByGeneration: Map<String, TurnFileChangeSummary> = emptyMap(),
     onDecide: (approvalId: String, choice: ApprovalChoice) -> Unit = { _, _ -> },
     onDownloadAttachment: ((String) -> Unit)? = null,
     onRequestOriginalAttachment: ((String) -> Unit)? = null,
+    onOpenFileDiff: ((TurnFileChangeSummary, Int) -> Unit)? = null,
     listState: LazyListState? = null,
     emptyContent: (@Composable () -> Unit)? = null,
     ready: Boolean = true,
@@ -144,6 +157,8 @@ internal fun AssistantTimelineView(
         previews = previews,
         threadId = threadId,
         generation = generation,
+        generationId = generationId,
+        turnFileChangesByGeneration = turnFileChangesByGeneration,
     )
     val resolvedEntries = content.entries
     val displayItems = content.displayItems
@@ -196,77 +211,90 @@ internal fun AssistantTimelineView(
         if (reduceMotion) state.scrollToItem(0) else state.animateScrollToItem(0)
     }
 
+    val fileDiffSheetState = rememberFileDiffSheetState()
+    LaunchedEffect(threadId) {
+        fileDiffSheetState.dismiss()
+    }
+
     AttachmentPreviewHost(
         attachments = resolvedEntries.flatMap { it.attachments },
         onDownload = onDownloadAttachment,
         onRequestOriginal = onRequestOriginalAttachment,
         modifier = modifier.fillMaxSize().testTag(AssistantTimelineTags.ROOT),
     ) { openPreview ->
-        Box(modifier = Modifier.fillMaxSize()) {
-            if (displayItems.isEmpty() && !isThinking) {
-                emptyContent?.invoke()
-            } else {
-                LazyColumn(
-                    state = state,
-                    // 反向布局：索引 0 是最新一条，永远贴着输入栏；
-                    // 追加新消息时不需要整段跳转就可见（规格 M12）。
-                    reverseLayout = true,
-                    contentPadding = PaddingValues(
-                        start = Dimensions.TimelineHorizontal,
-                        end = Dimensions.TimelineHorizontal,
-                        top = Dimensions.SpaceSmall,
-                        bottom = Dimensions.SpaceSmall,
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(Dimensions.TimelineSpacing),
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .testTag(AssistantTimelineTags.LIST),
-                ) {
-                    if (isThinking) {
-                        // 还没有任何流式正文时，用真实的生成状态说明"在等什么"；
-                        // 不是一条消息，因此没有时间线条目身份。
-                        item(key = AssistantTimelineTags.THINKING) {
-                            ThinkingIndicator(
-                                modifier = Modifier
-                                    .testTag(AssistantTimelineTags.THINKING)
-                                    .padding(vertical = Dimensions.SpaceSmall),
+        FileDiffSheetHost(
+            state = fileDiffSheetState,
+            useModalBottomSheet = false,
+            modifier = Modifier.fillMaxSize(),
+        ) { openHostFileDiff ->
+            val resolvedOpenFileDiff = onOpenFileDiff ?: openHostFileDiff
+            Box(modifier = Modifier.fillMaxSize()) {
+                if (displayItems.isEmpty() && !isThinking) {
+                    emptyContent?.invoke()
+                } else {
+                    LazyColumn(
+                        state = state,
+                        // 反向布局：索引 0 是最新一条，永远贴着输入栏；
+                        // 追加新消息时不需要整段跳转就可见（规格 M12）。
+                        reverseLayout = true,
+                        contentPadding = PaddingValues(
+                            start = Dimensions.TimelineHorizontal,
+                            end = Dimensions.TimelineHorizontal,
+                            top = Dimensions.SpaceSmall,
+                            bottom = Dimensions.SpaceSmall,
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(Dimensions.TimelineSpacing),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag(AssistantTimelineTags.LIST),
+                    ) {
+                        if (isThinking) {
+                            // 还没有任何流式正文时，用真实的生成状态说明"在等什么"；
+                            // 不是一条消息，因此没有时间线条目身份。
+                            item(key = AssistantTimelineTags.THINKING) {
+                                ThinkingIndicator(
+                                    modifier = Modifier
+                                        .testTag(AssistantTimelineTags.THINKING)
+                                        .padding(vertical = Dimensions.SpaceSmall),
+                                )
+                            }
+                        }
+                        items(
+                            // 反向布局的索引 0 必须是最新一条。
+                            items = displayItems.asReversed(),
+                            key = { it.key },
+                            contentType = { it.contentType },
+                        ) { item ->
+                            TimelineDisplayRow(
+                                item = item,
+                                presentations = presentations,
+                                toolCardRevealTracker = toolCardRevealTracker,
+                                // 助理会话与工作台共用同一套审批语义：被按下的那张卡片
+                                // 就是被回答的那张审批，宿主拿到的是它的 approvalId。
+                                onDecide = onDecide,
+                                timing = timing,
+                                onDownloadAttachment = onDownloadAttachment,
+                                onRequestOriginalAttachment = onRequestOriginalAttachment,
+                                onOpenAttachmentPreview = openPreview,
+                                onOpenFileDiff = resolvedOpenFileDiff,
+                                evidenceOwner = threadId,
+                                modifier = Modifier.fillMaxWidth(),
                             )
                         }
                     }
-                    items(
-                        // 反向布局的索引 0 必须是最新一条。
-                        items = displayItems.asReversed(),
-                        key = { it.key },
-                        contentType = { it.contentType },
-                    ) { item ->
-                        TimelineDisplayRow(
-                            item = item,
-                            presentations = presentations,
-                            toolCardRevealTracker = toolCardRevealTracker,
-                            // 助理会话与工作台共用同一套审批语义：被按下的那张卡片
-                            // 就是被回答的那张审批，宿主拿到的是它的 approvalId。
-                            onDecide = onDecide,
-                            timing = timing,
-                            onDownloadAttachment = onDownloadAttachment,
-                            onRequestOriginalAttachment = onRequestOriginalAttachment,
-                            onOpenAttachmentPreview = openPreview,
-                            evidenceOwner = threadId,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
                 }
-            }
 
-            WorkbenchScrollToLatestButton(
-                visible = !atLatest && (displayItems.isNotEmpty() || isThinking),
-                onClick = {
-                    followLatest = true
-                    scope.launch {
-                        if (reduceMotion) state.scrollToItem(0) else state.animateScrollToItem(0)
-                    }
-                },
-                modifier = Modifier.align(Alignment.BottomCenter),
-            )
+                WorkbenchScrollToLatestButton(
+                    visible = !atLatest && (displayItems.isNotEmpty() || isThinking),
+                    onClick = {
+                        followLatest = true
+                        scope.launch {
+                            if (reduceMotion) state.scrollToItem(0) else state.animateScrollToItem(0)
+                        }
+                    },
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                )
+            }
         }
     }
 }

@@ -16,6 +16,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -738,5 +739,62 @@ class AssistantSessionRootTest {
         compose.onNodeWithText("bar.kt").assertDoesNotExist()
         compose.onNodeWithText("[read_file]").performClick()
         compose.onNodeWithText("bar.kt").assertIsDisplayed()
+    }
+
+    @Test
+    fun expandedConversationOpensFileDiffInSameWindowOverlayWithoutModalBottomSheet() {
+        val editStep = NativeExecutionStep(
+            stepId = "step-edit-1",
+            eventId = "evt-edit-1",
+            toolName = "edit_file",
+            arguments = """{"path":"src/Demo.kt"}""",
+            output = "ok",
+            status = NativeExecutionStatus.COMPLETED,
+            fileChanges = listOf(
+                com.openandroidintelligence.conversation.model.FileChangeEntry(
+                    path = "src/Demo.kt",
+                    kind = com.openandroidintelligence.conversation.model.FileChangeKind.MODIFY,
+                    addedLines = 2,
+                    removedLines = 1,
+                    unifiedDiff = "--- a/src/Demo.kt\n+++ b/src/Demo.kt\n@@ -1 +1,2 @@\n-old\n+new1\n+new2",
+                ),
+            ),
+        )
+        val controller = render(
+            timeline = listOf(
+                TimelineEntry(
+                    key = "assistant-diff-turn",
+                    sender = "assistant",
+                    text = "已修改 Demo.kt。",
+                    isUser = false,
+                    timestamp = 10L,
+                    pendingAcceptance = false,
+                    batchGroupId = null,
+                    generationId = "gen-assistant-diff",
+                    executionGenerationState = GenerationState.COMPLETED,
+                    executionSteps = listOf(editStep),
+                ),
+            ),
+            onSend = { true },
+        )
+
+        compose.runOnIdle {
+            controller.dispatch(AssistantUiEvent.SendRequested(accepted = true))
+        }
+        compose.waitForIdle()
+
+        compose.onNodeWithTag(com.openandroidintelligence.conversation.workbench.TurnFileChangesCardTags.CARD)
+            .assertIsDisplayed()
+        compose.onNodeWithTag(com.openandroidintelligence.conversation.workbench.TurnFileChangesCardTags.fileRow(0))
+            .performClick()
+        compose.waitForIdle()
+
+        // VoiceInteractionSession 专用：必须使用同窗口 Overlay，严禁弹出 ModalBottomSheet
+        compose.onNodeWithTag(com.openandroidintelligence.conversation.workbench.FileDiffSheetTags.OVERLAY_SHEET)
+            .assertIsDisplayed()
+        compose.onNodeWithTag(com.openandroidintelligence.conversation.workbench.FileDiffSheetTags.MODAL_SHEET)
+            .assertDoesNotExist()
+        compose.onNodeWithTag(com.openandroidintelligence.conversation.workbench.FileDiffSheetTags.SELECTED_PATH)
+            .assertTextContains("src/Demo.kt")
     }
 }

@@ -5,6 +5,7 @@ import com.openandroidintelligence.conversation.model.ComposerState
 import com.openandroidintelligence.conversation.model.ConversationFailure
 import com.openandroidintelligence.conversation.model.ConversationStreamFailure
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.ConversationOrganization
 import com.openandroidintelligence.conversation.ports.ConversationSummary
@@ -140,6 +141,8 @@ data class WorkbenchUiState(
     val generationSnapshot: GenerationSnapshot? = null,
     /** 历史尚未就绪时，仍可呈现本次打开后主动发起的本地发送。 */
     val openingSubmissionRows: List<TimelineEntry> = emptyList(),
+    /** 当前会话各轮次（按 generationId 索引）的文件变动汇总，供时间线后处理挂载。 */
+    val turnFileChangesByGeneration: Map<String, TurnFileChangeSummary> = emptyMap(),
 ) {
     val displayedTimeline: Loadable<List<TimelineEntry>> get() =
         if (openingSubmissionRows.isEmpty()) timeline else Loadable.Ready(openingSubmissionRows)

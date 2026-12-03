@@ -176,7 +176,7 @@ fun FileDiffSheetHost(
         ModalBottomSheet(
             onDismissRequest = state::dismiss,
             sheetState = sheetState,
-            shape = RoundedCornerShape(topStart = AppRadius.Bubble, topEnd = AppRadius.Bubble),
+            shape = RoundedCornerShape(topStart = AppRadius.Card, topEnd = AppRadius.Card),
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
             contentColor = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.testTag(FileDiffSheetTags.MODAL_SHEET),
@@ -233,7 +233,7 @@ private fun FileDiffOverlaySheet(
                 .testTag(FileDiffSheetTags.OVERLAY_SCRIM),
         )
         Surface(
-            shape = RoundedCornerShape(topStart = AppRadius.Bubble, topEnd = AppRadius.Bubble),
+            shape = RoundedCornerShape(topStart = AppRadius.Card, topEnd = AppRadius.Card),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
             contentColor = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier

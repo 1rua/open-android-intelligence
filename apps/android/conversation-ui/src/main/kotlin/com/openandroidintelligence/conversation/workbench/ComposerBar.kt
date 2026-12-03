@@ -8,18 +8,12 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -55,7 +49,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -78,7 +71,6 @@ import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.ports.PendingDelivery
 import com.openandroidintelligence.conversation.ports.PendingDeliveryState
-import com.openandroidintelligence.conversation.state.TimelineEntry
 import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.LocalAppStateColors
@@ -642,57 +634,8 @@ fun PendingDeliveryStrip(
     }
 }
 
-/**
- * 同一批次的待合并消息条：待集成器移除 `WorkbenchScreen` 调用处后一并清理。
- */
-@Deprecated("防抖提示条将由集成器随 WorkbenchScreen 调用处一并移除")
-@Composable
-fun PendingBatchStrip(
-    members: List<TimelineEntry>,
-    modifier: Modifier = Modifier,
-) {
-    if (members.isEmpty()) return
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(IntrinsicSize.Min)
-            .padding(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceTiny),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-    ) {
-        Box(
-            modifier = Modifier
-                .width(PendingBatchIndicatorWidth)
-                .fillMaxHeight()
-                .clip(RoundedCornerShape(AppRadius.ExtraSmall))
-                .background(MaterialTheme.colorScheme.primary),
-        )
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
-        ) {
-            members.forEach { member ->
-                Text(
-                    text = member.text.ifBlank { stringResource(UiR.string.conv_composer_batch_empty_msg) },
-                    style = MaterialTheme.typography.bodySmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-        Text(
-            text = stringResource(UiR.string.conv_composer_batch_waiting, members.size),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
-}
-
 /** 附件卡片文件名区域的最大宽度，避免长文件名把操作按钮挤出屏幕。 */
 private val AttachmentNameWidth = 150.dp
 
 /** 附件卡片上传中的不定进度直径。 */
 private val AttachmentProgressSize = 14.dp
-
-/** 批次条左侧指示条宽度。 */
-private val PendingBatchIndicatorWidth = 3.dp

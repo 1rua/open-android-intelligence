@@ -58,7 +58,7 @@ private const val MAX_PREVIEW_FILES = 3
 
 /**
  * 轮次结束“文件变动列表”汇总卡片：
- * 统一使用 20dp（[AppRadius.Bubble]）圆角并与加宽后助手气泡/工具卡左右严格齐平，
+ * 统一使用 20dp（[AppRadius.Card]）圆角并与加宽后助手气泡/工具卡左右严格齐平，
  * 最多预览前 3 个文件，点击任意文件行或底栏即可在 [FileDiffSheetHost] 中查看完整 Diff。
  */
 @Composable
@@ -77,7 +77,7 @@ fun TurnFileChangesCard(
         modifier = modifier
             .fillMaxWidth()
             .testTag(TurnFileChangesCardTags.CARD),
-        shape = RoundedCornerShape(AppRadius.Bubble),
+        shape = RoundedCornerShape(AppRadius.Card),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         contentColor = MaterialTheme.colorScheme.onSurface,
         border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),

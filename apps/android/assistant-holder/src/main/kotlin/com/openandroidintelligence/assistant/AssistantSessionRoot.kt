@@ -1,7 +1,6 @@
 package com.openandroidintelligence.assistant
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutout
@@ -38,12 +37,15 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.voice.ActiveVoiceRecording
 import com.openandroidintelligence.conversation.workbench.AttachmentPreviewHost
+import com.openandroidintelligence.conversation.workbench.FileDiffSheetHost
 import com.openandroidintelligence.conversation.workbench.ThinkingIndicator
+import com.openandroidintelligence.conversation.workbench.rememberFileDiffSheetState
 import com.openandroidintelligence.conversation.workbench.rememberStreamingPresentations
 import com.openandroidintelligence.conversation.workbench.TimelineDisplayRow
 import com.openandroidintelligence.conversation.workbench.rememberExecutionTimingStore
@@ -150,6 +152,8 @@ internal fun AssistantSessionRoot(
     /** 当前生成状态；用于执行段终态折叠与流式光标，缺省表示尚未拿到。 */
     generation: GenerationState? = null,
     generationId: String? = null,
+    /** 当前会话各轮次文件变动汇总；未传入时单步 fileChanges 仍由时间线自动聚合。 */
+    turnFileChangesByGeneration: Map<String, TurnFileChangeSummary> = emptyMap(),
     notice: String? = null,
     onDismissNotice: (() -> Unit)? = null,
     previews: AssistantLocalPreviews? = null,
@@ -237,12 +241,25 @@ internal fun AssistantSessionRoot(
     // 位移/透明度只作用于 graphicsLayer，不参与测量，因此窗口高度不会跟着抖。
     var handoffProgress by remember { mutableStateOf(0f) }
     val handoffShiftPx = with(density) { handoffLiftDistance.toPx() }
+    val fileDiffSheetState = rememberFileDiffSheetState()
+    LaunchedEffect(expanded, threadId) {
+        if (!expanded) fileDiffSheetState.dismiss()
+    }
+    LaunchedEffect(threadId) {
+        fileDiffSheetState.dismiss()
+    }
     // 根节点必须**离开窗口高度约束测量**：窗口高度正是本层上报的结果，若内容被当前
     // 窗口高度（EXACTLY 约束）卡住，内容就永远长不高，展开会话永远停在输入栏高度。
     // `wrapContentHeight(unbounded = true)` 让内容以无限最大高度测量，再把测量结果
     // 上报给宿主；宿主据此把窗口调到刚好包住内容。inset / IME padding 放在测量节点
     // 内侧，上报的高度因此包含导航栏与键盘留白 —— 窗口贴底时输入栏才会出现在键盘上方。
-    Box(modifier = modifier.fillMaxWidth()) {
+    // 同窗口 FileDiffSheetHost(useModalBottomSheet = false) 位于外层有界窗口容器内，
+    // 绝不弹出 ModalBottomSheet，避免 VoiceInteractionSession 窗口类型不匹配崩溃。
+    FileDiffSheetHost(
+        state = fileDiffSheetState,
+        useModalBottomSheet = false,
+        modifier = modifier.fillMaxWidth(),
+    ) { openFileDiff ->
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -320,11 +337,13 @@ internal fun AssistantSessionRoot(
                     threadId = threadId,
                     generation = generation,
                     generationId = generationId,
+                    turnFileChangesByGeneration = turnFileChangesByGeneration,
                     isGenerating = isGenerating,
                     availableHeightPx = availableHeightPx,
                     enabled = enabled,
                     onOpenApp = onOpenApp,
                     onDecide = onDecide,
+                    onOpenFileDiff = openFileDiff,
                     composer = { composer(false) },
                 )
             } else {
@@ -347,11 +366,13 @@ private fun ExpandedConversation(
     threadId: String?,
     generation: GenerationState?,
     generationId: String?,
+    turnFileChangesByGeneration: Map<String, TurnFileChangeSummary>,
     isGenerating: Boolean,
     availableHeightPx: Int,
     enabled: Boolean,
     onOpenApp: () -> Unit,
     onDecide: (approvalId: String, choice: ApprovalChoice) -> Unit,
+    onOpenFileDiff: (TurnFileChangeSummary, Int) -> Unit,
     composer: @Composable () -> Unit,
 ) {
     val content = rememberAssistantTimelineContent(
@@ -360,6 +381,7 @@ private fun ExpandedConversation(
         threadId = threadId,
         generation = generation,
         generationId = generationId,
+        turnFileChangesByGeneration = turnFileChangesByGeneration,
     )
     val timing = rememberExecutionTimingStore(threadId = threadId)
     val presentations = rememberStreamingPresentations(content.entries, threadId, generation = generation)
@@ -399,6 +421,7 @@ private fun ExpandedConversation(
                     onDecide = onDecide,
                     timing = timing,
                     onOpenAttachmentPreview = openPreview,
+                    onOpenFileDiff = onOpenFileDiff,
                     evidenceOwner = threadId,
                     modifier = Modifier.fillMaxWidth(),
                 )

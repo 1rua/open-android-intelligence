@@ -138,7 +138,7 @@ fun BackgroundJobsBottomSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        shape = RoundedCornerShape(topStart = AppRadius.Bubble, topEnd = AppRadius.Bubble),
+        shape = RoundedCornerShape(topStart = AppRadius.Card, topEnd = AppRadius.Card),
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         contentColor = MaterialTheme.colorScheme.onSurface,
         modifier = modifier.testTag(SessionQuickControlTags.JOBS_SHEET),
@@ -494,7 +494,7 @@ fun AgentTeamBottomSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        shape = RoundedCornerShape(topStart = AppRadius.Bubble, topEnd = AppRadius.Bubble),
+        shape = RoundedCornerShape(topStart = AppRadius.Card, topEnd = AppRadius.Card),
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         contentColor = MaterialTheme.colorScheme.onSurface,
         modifier = modifier.testTag(SessionQuickControlTags.TEAM_SHEET),
@@ -1049,7 +1049,7 @@ fun PermissionPresetBottomSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        shape = RoundedCornerShape(topStart = AppRadius.Bubble, topEnd = AppRadius.Bubble),
+        shape = RoundedCornerShape(topStart = AppRadius.Card, topEnd = AppRadius.Card),
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         contentColor = MaterialTheme.colorScheme.onSurface,
         modifier = modifier.testTag(SessionQuickControlTags.PERMISSION_SHEET),

@@ -360,7 +360,7 @@ private fun SessionTasksInlineCard(
         modifier = modifier
             .fillMaxWidth()
             .testTag(SessionQuickControlTags.TASKS_CARD),
-        shape = RoundedCornerShape(AppRadius.Bubble),
+        shape = RoundedCornerShape(AppRadius.Card),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         contentColor = MaterialTheme.colorScheme.onSurface,
         border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),

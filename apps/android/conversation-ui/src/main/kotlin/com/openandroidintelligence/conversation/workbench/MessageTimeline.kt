@@ -55,6 +55,7 @@ import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.model.TimelineAttachment
+import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.ports.AgentMessageErrorCode
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
@@ -94,8 +95,14 @@ fun MessageTimeline(
     onRequestOriginalAttachment: ((String) -> Unit)? = null,
     generation: GenerationState? = null,
     ready: Boolean = true,
+    turnFileChangesByGeneration: Map<String, TurnFileChangeSummary> = emptyMap(),
+    onOpenFileDiff: ((TurnFileChangeSummary, Int) -> Unit)? = null,
 ) {
-    val displayItems = rememberTimelineDisplayItems(entries, generation = generation)
+    val displayItems = rememberTimelineDisplayItems(
+        entries = entries,
+        generation = generation,
+        turnFileChangesByGeneration = turnFileChangesByGeneration,
+    )
     val timing = rememberExecutionTimingStore(threadId = null)
     val presentations = rememberStreamingPresentations(entries, owner = null, generation = generation)
     val toolCardRevealTracker = LocalToolCardRevealTracker.current ?: rememberToolCardRevealTracker(
@@ -109,22 +116,29 @@ fun MessageTimeline(
         onRequestOriginal = onRequestOriginalAttachment,
         modifier = modifier.fillMaxWidth(),
     ) { openPreview ->
-        Column(
+        FileDiffSheetHost(
+            useModalBottomSheet = true,
             modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(Dimensions.TimelineSpacing),
-        ) {
-            displayItems.forEach { item ->
-                key(item.key) {
-                    TimelineDisplayRow(
-                        item = item,
-                        onDecide = onDecide,
-                        timing = timing,
-                        presentations = presentations,
-                        toolCardRevealTracker = toolCardRevealTracker,
-                        onDownloadAttachment = onDownloadAttachment,
-                        onRequestOriginalAttachment = onRequestOriginalAttachment,
-                        onOpenAttachmentPreview = openPreview,
-                    )
+        ) { openHostFileDiff ->
+            val resolvedOpenFileDiff = onOpenFileDiff ?: openHostFileDiff
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(Dimensions.TimelineSpacing),
+            ) {
+                displayItems.forEach { item ->
+                    key(item.key) {
+                        TimelineDisplayRow(
+                            item = item,
+                            onDecide = onDecide,
+                            timing = timing,
+                            presentations = presentations,
+                            toolCardRevealTracker = toolCardRevealTracker,
+                            onDownloadAttachment = onDownloadAttachment,
+                            onRequestOriginalAttachment = onRequestOriginalAttachment,
+                            onOpenAttachmentPreview = openPreview,
+                            onOpenFileDiff = resolvedOpenFileDiff,
+                        )
+                    }
                 }
             }
         }
@@ -146,6 +160,8 @@ fun TimelineRow(
     onDownloadAttachment: ((String) -> Unit)? = null,
     onRequestOriginalAttachment: ((String) -> Unit)? = null,
     onOpenAttachmentPreview: ((String) -> Unit)? = null,
+    turnFileChanges: TurnFileChangeSummary? = null,
+    onOpenFileDiff: ((TurnFileChangeSummary, Int) -> Unit)? = null,
 ) {
     if (entry.failureDiagnostic) {
         ConversationFailureRow(entry.key, entry.failure, modifier, entry.messageStatusErrorCode)
@@ -179,6 +195,8 @@ fun TimelineRow(
             onDownloadAttachment = onDownloadAttachment,
             onRequestOriginalAttachment = onRequestOriginalAttachment,
             onOpenAttachmentPreview = onOpenAttachmentPreview,
+            turnFileChanges = turnFileChanges,
+            onOpenFileDiff = onOpenFileDiff,
             modifier = modifier.semantics {
                 contentDescription = "OaiMessage:${entry.key}:${if (entry.isStreaming) "streaming" else "completed"}"
             },
@@ -821,6 +839,8 @@ private fun AssistantMessageRow(
     onDownloadAttachment: ((String) -> Unit)? = null,
     onRequestOriginalAttachment: ((String) -> Unit)? = null,
     onOpenAttachmentPreview: ((String) -> Unit)? = null,
+    turnFileChanges: TurnFileChangeSummary? = null,
+    onOpenFileDiff: ((TurnFileChangeSummary, Int) -> Unit)? = null,
 ) {
     val failed = entry.messageStatus == AgentMessageStatus.FAILED || entry.submissionFailureCode != null
     val fileMetadataVisible = entry.attachments.any { !it.isImage }
@@ -858,7 +878,16 @@ private fun AssistantMessageRow(
             )
         }
 
-        if (!fileMetadataVisible && (hasVisibleContent || entry.isStreaming || entry.attachments.isNotEmpty() || failed)) {
+        val visibleTurnFileChanges = turnFileChanges?.takeIf { it.files.isNotEmpty() }
+        if (visibleTurnFileChanges != null && onOpenFileDiff != null) {
+            TurnFileChangesCard(
+                summary = visibleTurnFileChanges,
+                onOpenDiff = onOpenFileDiff,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        if (!fileMetadataVisible && (hasVisibleContent || visibleTurnFileChanges != null || entry.isStreaming || entry.attachments.isNotEmpty() || failed)) {
             MessageMetadata(entry = entry, failed = failed)
         }
 
@@ -886,6 +915,7 @@ fun TimelineDisplayRow(
     evidenceOwner: Any? = null,
     presentations: StreamingPresentationRegistry? = null,
     toolCardRevealTracker: ToolCardRevealTracker? = LocalToolCardRevealTracker.current,
+    onOpenFileDiff: ((TurnFileChangeSummary, Int) -> Unit)? = null,
 ) {
     val inheritedPreviewScope = LocalImagePreviewScope.current
     if (GatewayLog.protocolEvidenceEnabled) {
@@ -960,6 +990,8 @@ fun TimelineDisplayRow(
                     onDownloadAttachment = onDownloadAttachment,
                     onRequestOriginalAttachment = onRequestOriginalAttachment,
                     onOpenAttachmentPreview = onOpenAttachmentPreview,
+                    turnFileChanges = item.turnFileChanges,
+                    onOpenFileDiff = onOpenFileDiff,
                 )
 
                 is TimelineDisplayItem.Execution -> ExecutionTurnRow(
@@ -969,6 +1001,7 @@ fun TimelineDisplayRow(
                     onDownloadAttachment = onDownloadAttachment,
                     onRequestOriginalAttachment = onRequestOriginalAttachment,
                     onOpenAttachmentPreview = onOpenAttachmentPreview,
+                    onOpenFileDiff = onOpenFileDiff,
                 )
             }
         }
@@ -989,6 +1022,7 @@ private fun ExecutionTurnRow(
     onDownloadAttachment: ((String) -> Unit)?,
     onRequestOriginalAttachment: ((String) -> Unit)?,
     onOpenAttachmentPreview: ((String) -> Unit)?,
+    onOpenFileDiff: ((TurnFileChangeSummary, Int) -> Unit)? = null,
 ) {
     val failed = run.finalEntry.messageStatus == AgentMessageStatus.FAILED ||
         run.finalEntry.submissionFailureCode != null
@@ -1034,9 +1068,19 @@ private fun ExecutionTurnRow(
             },
         )
 
+        val visibleTurnFileChanges = run.turnFileChanges?.takeIf { it.files.isNotEmpty() }
+        if (visibleTurnFileChanges != null && onOpenFileDiff != null) {
+            TurnFileChangesCard(
+                summary = visibleTurnFileChanges,
+                onOpenDiff = onOpenFileDiff,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
         val hasVisibleTurnContent = run.steps.isNotEmpty() ||
             (run.hasFinalAnswer && run.finalBlocks.isNotEmpty()) ||
             run.finalEntry.attachments.isNotEmpty() ||
+            visibleTurnFileChanges != null ||
             run.isStreaming
         if (!fileMetadataVisible && (hasVisibleTurnContent || failed)) {
             MessageMetadata(entry = run.finalEntry, failed = failed)

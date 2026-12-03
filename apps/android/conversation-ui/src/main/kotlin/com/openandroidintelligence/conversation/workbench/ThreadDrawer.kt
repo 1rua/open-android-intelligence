@@ -281,7 +281,7 @@ fun ThreadDrawer(
 
                 TextButton(
                     onClick = onOpenSettings,
-                    shape = RoundedCornerShape(AppRadius.Bubble),
+                    shape = RoundedCornerShape(AppRadius.Card),
                     contentPadding = PaddingValues(horizontal = Dimensions.SpaceSmall, vertical = Dimensions.SpaceTiny),
                     modifier = Modifier
                         .wrapContentWidth(unbounded = false)
@@ -483,7 +483,7 @@ private fun DrawerAccountRow(
             if (hostMenu != null) {
                 val hostSwitcherCd = stringResource(UiR.string.drawer_host_switcher_cd, hostButtonText)
                 Surface(
-                    shape = RoundedCornerShape(AppRadius.Bubble),
+                    shape = RoundedCornerShape(AppRadius.Card),
                     color = when {
                         hostExpanded -> MaterialTheme.colorScheme.secondaryContainer
                         canExpandHosts || isSwitchingHost -> MaterialTheme.colorScheme.surfaceContainerHigh
@@ -491,7 +491,7 @@ private fun DrawerAccountRow(
                     },
                     modifier = Modifier
                         .padding(top = Dimensions.SpaceTiny, end = Dimensions.SpaceCompact)
-                        .clip(RoundedCornerShape(AppRadius.Bubble))
+                        .clip(RoundedCornerShape(AppRadius.Card))
                         .clickable(
                             enabled = canExpandHosts && !isSwitchingHost,
                             role = Role.Button,
@@ -605,7 +605,7 @@ private fun DrawerHostMenuCard(
     val stateColors = LocalAppStateColors.current
     val isSwitchingHost = hostMenu.switchingHostId != null
     Surface(
-        shape = RoundedCornerShape(AppRadius.Bubble),
+        shape = RoundedCornerShape(AppRadius.Card),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         modifier = modifier
             .fillMaxWidth()
@@ -673,7 +673,7 @@ private fun DrawerHostMenuCard(
                         val itemSwitching = hostMenu.switchingHostId == host.id
                         val clickable = host.online && !isSwitchingHost
                         Surface(
-                            shape = RoundedCornerShape(AppRadius.Bubble),
+                            shape = RoundedCornerShape(AppRadius.Card),
                             color = if (host.selected) {
                                 MaterialTheme.colorScheme.secondaryContainer
                             } else {
@@ -681,7 +681,7 @@ private fun DrawerHostMenuCard(
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(AppRadius.Bubble))
+                                .clip(RoundedCornerShape(AppRadius.Card))
                                 .clickable(
                                     enabled = clickable,
                                     role = Role.Button,
@@ -813,10 +813,10 @@ private fun DrawerAgentSwitcherTrigger(
     }
 
     Surface(
-        shape = RoundedCornerShape(AppRadius.Bubble),
+        shape = RoundedCornerShape(AppRadius.Card),
         color = containerColor,
         modifier = modifier
-            .clip(RoundedCornerShape(AppRadius.Bubble))
+            .clip(RoundedCornerShape(AppRadius.Card))
             .clickable(
                 enabled = canExpand,
                 role = Role.Button,
@@ -884,7 +884,7 @@ private fun DrawerAgentMenuCard(
     val stateColors = LocalAppStateColors.current
     val isSwitching = switchingAgentId != null
     Surface(
-        shape = RoundedCornerShape(AppRadius.Bubble),
+        shape = RoundedCornerShape(AppRadius.Card),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         modifier = modifier.testTag("drawer-agent-menu"),
     ) {
@@ -910,7 +910,7 @@ private fun DrawerAgentMenuCard(
                 agents.forEach { agent ->
                     val clickable = agent.online && !isSwitching
                     Surface(
-                        shape = RoundedCornerShape(AppRadius.Bubble),
+                        shape = RoundedCornerShape(AppRadius.Card),
                         color = if (agent.selected) {
                             MaterialTheme.colorScheme.secondaryContainer
                         } else {
@@ -918,7 +918,7 @@ private fun DrawerAgentMenuCard(
                         },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(AppRadius.Bubble))
+                            .clip(RoundedCornerShape(AppRadius.Card))
                             .clickable(
                                 enabled = clickable,
                                 role = Role.Button,

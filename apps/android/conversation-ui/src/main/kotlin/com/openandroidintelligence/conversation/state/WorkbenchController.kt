@@ -45,6 +45,9 @@ import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.model.ExecutionTimelineStep
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
+import com.openandroidintelligence.conversation.model.ToolCallPairing
+import com.openandroidintelligence.conversation.model.TurnFileChangeAggregator
+import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.model.toOutcome
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
@@ -330,6 +333,8 @@ class WorkbenchController(
     // Native tool observations are view facts, not Assistant messages. They must
     // never enter mirrored history or its message/content revision domain.
     private val executionFacts = LinkedHashMap<Pair<String, String>, NativeExecutionFacts>()
+    private val turnFileChanges = LinkedHashMap<Pair<String, String>, TurnFileChangeSummary>()
+    private val provisionalGenerationAliases = LinkedHashMap<Pair<String, String>, String>()
     private val executionStepArrivalOrder = LinkedHashMap<Triple<String, String, String>, Long>()
     private val mirroredArrivalOrder = LinkedHashMap<Pair<String, String>, Long>()
     private var nextArrivalOrder = 0L
@@ -521,7 +526,10 @@ class WorkbenchController(
                         presentationOrigins = provFacts.presentationOrigins.filterKeys { it !in incomingStepIds },
                     )
                 }
+                rememberProvisionalGenerationAlias(event.conversationId.value, provKey.second, targetKey.second)
             }
+        } else if (targetKey != key) {
+            rememberProvisionalGenerationAlias(event.conversationId.value, event.generationId, targetKey.second)
         }
         targetPrevious?.steps?.forEach { rawPrev ->
             val cleanId = canonicalStepId(rawPrev.stepId)
@@ -544,6 +552,121 @@ class WorkbenchController(
         val nextRevision = maxOf(targetPrevious?.revision ?: 0L, event.executionRevision)
         executionFacts[targetKey] = NativeExecutionFacts(nextRevision, mergedOccurredAt,
             steps.values.toList(), origins, mergedClientId, mergedUserId)
+    }
+
+    private fun rememberProvisionalGenerationAlias(
+        conversationId: String,
+        provisionalGenId: String,
+        authoritativeGenId: String,
+    ) {
+        if (provisionalGenId.isBlank() || authoritativeGenId.isBlank() || provisionalGenId == authoritativeGenId) return
+        if (!ToolCallPairing.isProvisionalGenerationId(provisionalGenId)) return
+        if (ToolCallPairing.isProvisionalGenerationId(authoritativeGenId)) return
+        provisionalGenerationAliases[conversationId to provisionalGenId] = authoritativeGenId
+        while (provisionalGenerationAliases.size > MAX_PROVISIONAL_GENERATION_ALIASES) {
+            provisionalGenerationAliases.remove(provisionalGenerationAliases.keys.first())
+        }
+        migrateTurnFileChangesAlias(conversationId, provisionalGenId, authoritativeGenId)
+    }
+
+    private fun migrateTurnFileChangesAlias(
+        conversationId: String,
+        provisionalGenId: String,
+        authoritativeGenId: String,
+    ) {
+        val provSummary = turnFileChanges.remove(conversationId to provisionalGenId) ?: return
+        val targetKey = conversationId to authoritativeGenId
+        mergeTurnFileChangeSummary(turnFileChanges[targetKey], provSummary)?.let { merged ->
+            turnFileChanges[targetKey] = merged
+        }
+    }
+
+    private fun mergeTurnFileChangeSummary(
+        existing: TurnFileChangeSummary?,
+        incoming: TurnFileChangeSummary,
+    ): TurnFileChangeSummary? {
+        if (incoming.authoritativeTurnDiff) {
+            return if (incoming.files.isEmpty()) {
+                incoming
+            } else {
+                TurnFileChangeAggregator.aggregateEntries(
+                    incoming.files,
+                    authoritativeTurnDiff = true,
+                ) ?: incoming
+            }
+        }
+        if (existing?.authoritativeTurnDiff == true) return existing
+        val normalizedIncoming = TurnFileChangeAggregator.aggregateEntries(
+            incoming.files,
+            authoritativeTurnDiff = false,
+        ) ?: return existing
+        if (existing == null || existing.files.isEmpty()) return normalizedIncoming
+        return TurnFileChangeAggregator.aggregateEntries(
+            existing.files + normalizedIncoming.files,
+            authoritativeTurnDiff = false,
+        ) ?: normalizedIncoming
+    }
+
+    private fun recordTurnFileChanges(event: VerifiedConversationEvent.TurnFileChangesUpdated) {
+        val conversationId = event.conversationId.value
+        val rawGenId = event.generationId.takeIf { it.isNotBlank() } ?: return
+        val incomingStepIds = event.summary.files.mapNotNullTo(hashSetOf()) { entry ->
+            entry.sourceStepId?.takeIf { it.isNotBlank() }?.let(::canonicalStepId)
+        }
+        val incomingIsProvisional = ToolCallPairing.isProvisionalGenerationId(rawGenId)
+        var targetGenId = provisionalGenerationAliases[conversationId to rawGenId] ?: rawGenId
+        if (incomingIsProvisional && targetGenId == rawGenId && incomingStepIds.isNotEmpty()) {
+            val matchedAuthoritative = executionFacts.entries.firstOrNull { (factKey, facts) ->
+                factKey.first == conversationId &&
+                    !ToolCallPairing.isProvisionalGenerationId(factKey.second) &&
+                    facts.steps.any { canonicalStepId(it.stepId) in incomingStepIds }
+            }?.key?.second
+            if (matchedAuthoritative != null) {
+                targetGenId = matchedAuthoritative
+                rememberProvisionalGenerationAlias(conversationId, rawGenId, matchedAuthoritative)
+            }
+        } else if (!incomingIsProvisional) {
+            val aliasKeysToMerge = linkedSetOf<String>()
+            provisionalGenerationAliases.forEach { (aliasKey, mappedGen) ->
+                if (aliasKey.first == conversationId && mappedGen == rawGenId) {
+                    aliasKeysToMerge += aliasKey.second
+                }
+            }
+            if (incomingStepIds.isNotEmpty()) {
+                turnFileChanges.forEach { (otherKey, otherSummary) ->
+                    if (otherKey.first == conversationId &&
+                        otherKey.second != rawGenId &&
+                        ToolCallPairing.isProvisionalGenerationId(otherKey.second) &&
+                        otherSummary.files.any { entry ->
+                            entry.sourceStepId?.takeIf { it.isNotBlank() }?.let(::canonicalStepId) in incomingStepIds
+                        }
+                    ) {
+                        aliasKeysToMerge += otherKey.second
+                    }
+                }
+            }
+            aliasKeysToMerge.forEach { provGen ->
+                rememberProvisionalGenerationAlias(conversationId, provGen, rawGenId)
+            }
+        }
+        val targetKey = conversationId to targetGenId
+        val merged = mergeTurnFileChangeSummary(turnFileChanges[targetKey], event.summary) ?: return
+        turnFileChanges[targetKey] = merged
+        while (turnFileChanges.size > MAX_TURN_FILE_CHANGES) {
+            turnFileChanges.remove(turnFileChanges.keys.first())
+        }
+    }
+
+    private fun projectTurnFileChanges(threadId: String?): Map<String, TurnFileChangeSummary> {
+        if (threadId == null || turnFileChanges.isEmpty()) return emptyMap()
+        var projected: LinkedHashMap<String, TurnFileChangeSummary>? = null
+        turnFileChanges.forEach { (key, summary) ->
+            if (key.first == threadId) {
+                val target = projected ?: LinkedHashMap<String, TurnFileChangeSummary>().also { projected = it }
+                target[key.second] = summary
+            }
+        }
+        return projected ?: emptyMap()
     }
 
     private fun rememberExecutionTerminal(threadId: String, generationId: String,
@@ -700,6 +823,7 @@ class WorkbenchController(
     private suspend fun applySendEvent(event: VerifiedConversationEvent) {
         when (event) {
             is VerifiedConversationEvent.ExecutionStepsUpdated -> recordExecutionFacts(event)
+            is VerifiedConversationEvent.TurnFileChangesUpdated -> recordTurnFileChanges(event)
             is VerifiedConversationEvent.MessageStatus -> {
                 val steering = atomsFor(event.conversationId.value)[event.clientMessageId.value]?.delivery == MessageDeliveryMode.STEER
                 event.generationId?.let { generationId ->
@@ -1646,6 +1770,8 @@ class WorkbenchController(
         userRenamedThreads.remove(threadId)
         creationReceipts.remove(threadId)
         executionFacts.keys.removeAll { it.first == threadId }
+        turnFileChanges.keys.removeAll { it.first == threadId }
+        provisionalGenerationAliases.keys.removeAll { it.first == threadId }
         executionStepArrivalOrder.keys.removeAll { it.first == threadId }
         mirroredArrivalOrder.keys.removeAll { it.first == threadId }
         synchronized(approvalLock) {
@@ -1800,6 +1926,8 @@ class WorkbenchController(
         attachmentPreviews.clear()
         timelineSnapshots.clear()
         executionFacts.clear()
+        turnFileChanges.clear()
+        provisionalGenerationAliases.clear()
         executionStepArrivalOrder.clear()
         mirroredArrivalOrder.clear()
         waitingAttachmentSubmissions.clear()
@@ -5296,6 +5424,8 @@ class WorkbenchController(
                 sendAtomsByThread.remove(id)
                 turnFailureRows.keys.removeAll { it.first == id }
                 executionFacts.keys.removeAll { it.first == id }
+                turnFileChanges.keys.removeAll { it.first == id }
+                provisionalGenerationAliases.keys.removeAll { it.first == id }
                 executionStepArrivalOrder.keys.removeAll { it.first == id }
                 mirroredArrivalOrder.keys.removeAll { it.first == id }
                 if (activeThreadId == id) leaveManagedThread(id)
@@ -5309,6 +5439,7 @@ class WorkbenchController(
             is VerifiedConversationEvent.TimelineTombstoned -> event.conversationId?.value
             is VerifiedConversationEvent.MessageStatus -> event.conversationId.value
             is VerifiedConversationEvent.ExecutionStepsUpdated -> event.conversationId.value
+            is VerifiedConversationEvent.TurnFileChangesUpdated -> event.conversationId.value
             is VerifiedConversationEvent.TitleUpdated -> event.conversationId.value
             is VerifiedConversationEvent.MessageAccepted -> event.conversationId?.value
             is VerifiedConversationEvent.PendingDeliveryUpdated -> event.delivery.conversationId.value
@@ -5366,7 +5497,18 @@ class WorkbenchController(
                     state.copy(timeline = Loadable.Ready(renderTimeline(state.pendingBatch)))
                 }
             }
-            is VerifiedConversationEvent.TurnFileChangesUpdated -> Unit // 阶段 1 正式接入状态记录
+            is VerifiedConversationEvent.TurnFileChangesUpdated -> {
+                if (event.conversationId.value == currentActiveId && openingHistoryEpoch != threadEpoch) {
+                    update { state ->
+                        state.copy(
+                            timeline = if (state.timeline is Loadable.Ready) {
+                                Loadable.Ready(renderTimeline(state.pendingBatch, state.pendingDeliveries))
+                            } else state.timeline,
+                            turnFileChangesByGeneration = projectTurnFileChanges(currentActiveId),
+                        )
+                    }
+                }
+            }
             is com.openandroidintelligence.conversation.ports.VerifiedConversationEvent.MessageAccepted -> {
                 val eventConvId = event.conversationId?.value
                 val correlationId = event.correlationId
@@ -7243,7 +7385,7 @@ class WorkbenchController(
         openingSubmissionClients.clear()
         openingLiveFailureMessageIds.clear()
         openingLiveFailureReceiptIds.clear()
-        handledEventIds.clear(); mirrored.clear(); mirroredArrivalOrder.clear(); streamPresentations.clear(); executionFacts.clear(); executionStepArrivalOrder.clear(); renderedEntryCache.clear(); mirroredRevisions.clear(); sendAtomsByThread.clear(); turnFailureRows.clear()
+        handledEventIds.clear(); mirrored.clear(); mirroredArrivalOrder.clear(); streamPresentations.clear(); executionFacts.clear(); turnFileChanges.clear(); provisionalGenerationAliases.clear(); executionStepArrivalOrder.clear(); renderedEntryCache.clear(); mirroredRevisions.clear(); sendAtomsByThread.clear(); turnFailureRows.clear()
         update { it.copy(historyHydrated=activeThreadId==null,timeline=if(activeThreadId==null) it.timeline else Loadable.Loading) }
         refreshThreads(); activeThreadId?.let(::reloadTimeline)
     }
@@ -7300,8 +7442,13 @@ class WorkbenchController(
                 current.busyThreadIds,
                 managementBusyThreadIds(transformed) + externalBusyThreadIds(),
             )
+            val stableTurnFileChanges = reuseIfEqual(
+                current.turnFileChangesByGeneration,
+                projectTurnFileChanges(transformed.activeThreadId),
+            )
             val next = transformed.copy(draftEpoch=nextDraftEpoch,draftVersion=nextDraftVersion,catalog=catalog,
                 openingSubmissionRows = reuseIfEqual(current.openingSubmissionRows, openingRows),
+                turnFileChangesByGeneration = stableTurnFileChanges,
                 timelineDataSource=transformed.timelineDataSource ?: if (transformed.timelineOpenedAtNs > 0 &&
                     (transformed.timeline is Loadable.Ready || transformed.timeline is Loadable.Empty)) "remote" else null,
                 isOnline=allowSending && remoteConversationOnline, sendSupported=remoteSendSupported,
@@ -7432,6 +7579,8 @@ class WorkbenchController(
          * many approvals cannot grow without bound.
          */
         const val MAX_APPROVAL_CARDS = 32
+        const val MAX_TURN_FILE_CHANGES = 512
+        const val MAX_PROVISIONAL_GENERATION_ALIASES = 512
     }
 }
 

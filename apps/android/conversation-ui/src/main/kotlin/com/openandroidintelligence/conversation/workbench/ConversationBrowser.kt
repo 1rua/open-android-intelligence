@@ -278,7 +278,7 @@ fun ConversationBrowser(
                     null
                 },
                 singleLine = true,
-                shape = RoundedCornerShape(AppRadius.Bubble),
+                shape = RoundedCornerShape(AppRadius.Card),
                 modifier = Modifier.fillMaxWidth(),
             )
         }
@@ -657,7 +657,7 @@ private fun ConversationBrowserRow(
         ),
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(AppRadius.Bubble))
+            .clip(RoundedCornerShape(AppRadius.Card))
             .bouncyClickable(
                 // 列表项不声明 Role.Button：它已经带有 onClick 语义与 onClickLabel，
                 // 再叠加 button 角色会让 TalkBack 把「会话行」读成按钮，也会和抽屉里

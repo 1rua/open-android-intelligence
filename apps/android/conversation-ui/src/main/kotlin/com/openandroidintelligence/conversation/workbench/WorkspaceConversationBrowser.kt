@@ -361,7 +361,7 @@ fun WorkspaceConversationBrowser(
                     }
                 } else null,
                 singleLine = true,
-                shape = RoundedCornerShape(AppRadius.Bubble),
+                shape = RoundedCornerShape(AppRadius.Card),
                 modifier = Modifier.fillMaxWidth(),
             )
         }
@@ -803,11 +803,11 @@ private fun WorkspaceGroupHeader(
     Surface(
         color = if (group.isActive) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
         else MaterialTheme.colorScheme.surfaceContainer,
-        shape = RoundedCornerShape(AppRadius.Bubble),
+        shape = RoundedCornerShape(AppRadius.Card),
         modifier = modifier
             .fillMaxWidth()
             .padding(top = Dimensions.SpaceSmall)
-            .clip(RoundedCornerShape(AppRadius.Bubble)),
+            .clip(RoundedCornerShape(AppRadius.Card)),
     ) {
         Row(
             modifier = Modifier
@@ -1026,7 +1026,7 @@ private fun WorkspaceThreadRow(
         modifier = modifier
             .fillMaxWidth()
             .padding(start = 10.dp)
-            .clip(RoundedCornerShape(AppRadius.Bubble))
+            .clip(RoundedCornerShape(AppRadius.Card))
             .bouncyClickable(
                 onClickLabel = stringResource(UiR.string.conv_browser_action_open_thread),
                 onClick = onOpen,

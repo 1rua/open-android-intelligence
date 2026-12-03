@@ -49,7 +49,9 @@ import com.openandroidintelligence.conversation.components.M3MorphingIconButton
 import com.openandroidintelligence.conversation.components.SignalStitch
 import com.openandroidintelligence.conversation.components.connectionLabel
 import com.openandroidintelligence.conversation.components.noticeText
+import com.openandroidintelligence.conversation.composer.ComposerModelSelectorState
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.RemoteTransportRoute
 import com.openandroidintelligence.conversation.model.StreamHealth
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.motion.AppTransitions
@@ -175,6 +177,20 @@ fun WorkbenchScreen(
      * 为 null 时组件自行测量自身约束宽度，不盲目信任外层环境。
      */
     availableWidthOverride: Dp? = null,
+    /** 底部输入框展开工具栏中的模型与思考强度选择器；为 null 时不渲染。 */
+    modelSelector: ComposerModelSelectorState? = null,
+    /** 侧边抽屉顶部账号区的 Host 快捷切换菜单状态。 */
+    hostMenu: DrawerHostMenuState? = null,
+    /** 侧边抽屉底部页脚的后端 Agent 选择菜单状态。 */
+    agentMenu: DrawerAgentMenuState? = null,
+    /** 当前实时连接的真实传输路由（LAN / P2P / TURN / Relay）；为 null 时兜底既有连接文案。 */
+    transportRoute: RemoteTransportRoute? = null,
+    /** 输入框上方快捷状态与控制栏 UI 状态；为 null 时不占位。 */
+    quickControlState: SessionQuickControlUiState? = null,
+    /** 输入框上方快捷状态与控制栏操作回调。 */
+    quickControlCallbacks: SessionQuickControlCallbacks = SessionQuickControlCallbacks(),
+    /** 宿主显式声明会话目录与自定义排序持久化于手机本机。 */
+    organizationStoredLocally: Boolean = false,
 ) {
     LocalWorkbenchCompositionObserver.current?.invoke("workbench")
     val state by controller.state.collectAsState()
@@ -195,7 +211,13 @@ fun WorkbenchScreen(
     val displayedTimeline = state.displayedTimeline
     val entries = (displayedTimeline as? Loadable.Ready)?.value.orEmpty()
     // 时间线按“展示项”渲染：普通消息逐条呈现，执行段按真实发生时序平铺步骤并在底部呈现最终回答。
-    val displayItems = rememberTimelineDisplayItems(entries, state.activeThreadId, state.generation, state.generationId)
+    val displayItems = rememberTimelineDisplayItems(
+        entries = entries,
+        threadId = state.activeThreadId,
+        generation = state.generation,
+        generationId = state.generationId,
+        turnFileChangesByGeneration = state.turnFileChangesByGeneration,
+    )
     val presentations = rememberStreamingPresentations(
         entries, controller to state.activeThreadId, enabled = !settingsOpen, generation = state.generation,
     )
@@ -237,6 +259,10 @@ fun WorkbenchScreen(
         }
     }
     val executionTiming = rememberExecutionTimingStore(state.activeThreadId)
+    val fileDiffSheetState = rememberFileDiffSheetState()
+    LaunchedEffect(state.activeThreadId) {
+        fileDiffSheetState.dismiss()
+    }
     var showAttachmentLibrary by remember { mutableStateOf(false) }
     var commandPopupDismissed by remember(state.activeThreadId) { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
@@ -497,7 +523,7 @@ fun WorkbenchScreen(
                     archiveSupported = state.conversationArchiveSupported,
                     unarchiveSupported = state.conversationUnarchiveSupported,
                     renameSupported = state.conversationRenameSupported,
-                    organizationStoredLocally = state.organizationStoredLocally,
+                    organizationStoredLocally = organizationStoredLocally || state.organizationStoredLocally,
                     managing = state.managingThreads,
                     online = state.isOnline,
                     busyThreadIds = state.busyThreadIds,
@@ -511,6 +537,9 @@ fun WorkbenchScreen(
                     onOpenAttachments = onDrawerOpenAttachments,
                     onLogout = onDrawerLogout,
                     workspaceMenu = workspaceMenu,
+                    hostMenu = hostMenu,
+                    agentMenu = agentMenu,
+                    transportRoute = transportRoute,
                 )
             }
 
@@ -554,6 +583,7 @@ fun WorkbenchScreen(
                                 threadTitle = state.activeThreadTitle,
                                 gatewayLabel = gatewayLabel,
                                 streamHealth = displayStreamHealth,
+                                transportRoute = transportRoute,
                                 expanded = expanded,
                                 canRename = state.activeThreadId != null,
                                 creatingThread = state.creatingThread,
@@ -576,6 +606,7 @@ fun WorkbenchScreen(
                                 WorkbenchContextLine(
                                     gatewayLabel = gatewayLabel,
                                     streamHealth = displayStreamHealth,
+                                    transportRoute = transportRoute,
                                     modifier = Modifier.padding(
                                         start = Dimensions.SpaceMedium,
                                         end = Dimensions.SpaceMedium,
@@ -645,6 +676,11 @@ fun WorkbenchScreen(
                                                     onRequestOriginal = controller::requestOriginalImage,
                                                     modifier = Modifier.fillMaxSize(),
                                                 ) { openPreview ->
+                                                FileDiffSheetHost(
+                                                    state = fileDiffSheetState,
+                                                    useModalBottomSheet = true,
+                                                    modifier = Modifier.fillMaxSize(),
+                                                ) { openFileDiff ->
                                                 LazyColumn(
                                                     state = listState,
                                                     modifier = Modifier
@@ -722,6 +758,7 @@ fun WorkbenchScreen(
                                                                 onDownloadAttachment = downloadAction,
                                                                 onRequestOriginalAttachment = controller::requestOriginalImage,
                                                                 onOpenAttachmentPreview = openPreview,
+                                                                onOpenFileDiff = openFileDiff,
                                                                 modifier = rowModifier,
                                                             )
                                                         }
@@ -756,6 +793,7 @@ fun WorkbenchScreen(
                                                             )
                                                         }
                                                     }
+                                                }
                                                 }
                                                 }
                                             },
@@ -801,12 +839,17 @@ fun WorkbenchScreen(
                                             subscription = true,
                                         )
                                     }
-                                    PendingBatchStrip(state.pendingBatch)
                                     // Honest degradation: a Gateway that cannot take
                                     // a decision gets no card at all, and the user is
                                     // told the text command is the way to answer.
                                     if (state.isOnline && !state.approvalCardsSupported && !approvalHintDismissed) {
                                         ApprovalUnsupportedHint(onDismiss = { approvalHintDismissed = true })
+                                    }
+                                    if (quickControlState != null) {
+                                        SessionQuickControlBar(
+                                            state = quickControlState,
+                                            callbacks = quickControlCallbacks,
+                                        )
                                     }
                                     ComposerBar(
                                         editorKey = controller to state.activeThreadId,
@@ -854,6 +897,7 @@ fun WorkbenchScreen(
                                         onRetryPendingDelivery = controller::retryPendingDeliveries,
                                         onRemoveAttachment = controller::removeAttachment,
                                         onRetryAttachment = controller::retryAttachment,
+                                        modelSelector = modelSelector,
                                         modifier = Modifier.padding(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceSmall),
                                     )
                                 }
@@ -1005,6 +1049,7 @@ fun WorkbenchScreen(
                 ModalBottomSheet(
                     onDismissRequest = { showAttachmentLibrary = false },
                     sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+                    shape = RoundedCornerShape(topStart = AppRadius.Card, topEnd = AppRadius.Card),
                     containerColor = MaterialTheme.colorScheme.surface,
                 ) {
                     AttachmentLibraryScreen(
@@ -1025,6 +1070,7 @@ fun WorkbenchScreen(
             if (showRenameDialog) {
                 AlertDialog(
                     onDismissRequest = { showRenameDialog = false },
+                    shape = RoundedCornerShape(AppRadius.Card),
                     title = { Text(stringResource(UiR.string.conv_workbench_title_rename_dialog)) },
                     text = {
                         OutlinedTextField(
@@ -1092,6 +1138,7 @@ private fun WorkbenchTopBar(
     threadTitle: String,
     gatewayLabel: String,
     streamHealth: StreamHealth,
+    transportRoute: RemoteTransportRoute?,
     expanded: Boolean,
     canRename: Boolean,
     creatingThread: Boolean,
@@ -1122,6 +1169,7 @@ private fun WorkbenchTopBar(
                         WorkbenchContextLine(
                             gatewayLabel = gatewayLabel,
                             streamHealth = streamHealth,
+                            transportRoute = transportRoute,
                         )
                     }
                 }
@@ -1209,6 +1257,7 @@ internal fun workbenchDisplayStreamHealth(coreHealth: StreamHealth?, nativeHealt
 private fun WorkbenchContextLine(
     gatewayLabel: String,
     streamHealth: StreamHealth,
+    transportRoute: RemoteTransportRoute? = null,
     modifier: Modifier = Modifier,
 ) {
     val host = gatewayLabel.removePrefix("https://").removePrefix("http://").trimEnd('/')
@@ -1220,7 +1269,7 @@ private fun WorkbenchContextLine(
                 }
                 append(" · ")
             }
-            append(connectionLabel(streamHealth))
+            append(connectionLabel(streamHealth, transportRoute))
         },
         style = MaterialTheme.typography.labelMedium,
         fontSize = 11.sp,
@@ -1314,7 +1363,7 @@ private fun CreatedThreadJumpRow(
         onClick = onClick,
         modifier = modifier.fillMaxWidth(),
         containerColor = MaterialTheme.colorScheme.surfaceContainer,
-        restingCornerRadius = AppRadius.Medium,
+        restingCornerRadius = AppRadius.Card,
         pressedCornerRadius = AppRadius.Large,
         contentPadding = PaddingValues(Dimensions.SpaceMedium),
     ) {
@@ -1354,7 +1403,7 @@ private fun CreatedThreadJumpRow(
 @Composable
 private fun CreatingThreadRow(onCancel: () -> Unit, modifier: Modifier = Modifier) {
     Surface(
-        shape = RoundedCornerShape(AppRadius.Medium),
+        shape = RoundedCornerShape(AppRadius.Card),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         modifier = modifier.fillMaxWidth(),
     ) {
