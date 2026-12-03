@@ -12,8 +12,6 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.SocketPolicy
 import okhttp3.mockwebserver.RecordedRequest
-import java.net.InetSocketAddress
-import java.util.concurrent.Executors
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*

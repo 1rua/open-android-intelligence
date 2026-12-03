@@ -6,7 +6,6 @@ import com.openandroidintelligence.conversation.workbench.attachmentStateLabel
 import com.openandroidintelligence.conversation.workbench.formatAttachmentSize
 import com.openandroidintelligence.conversation.workbench.generationLabel
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test

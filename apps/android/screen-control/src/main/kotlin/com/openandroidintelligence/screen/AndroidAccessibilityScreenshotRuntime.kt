@@ -7,7 +7,6 @@ import android.content.ComponentName
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.Build
-import android.provider.Settings
 import android.view.Display
 import android.view.WindowManager
 import com.openandroidintelligence.control.*

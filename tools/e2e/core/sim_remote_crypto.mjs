@@ -1,171 +1,10 @@
-// E2E 仿真主机只读夹具校验、依赖解析与 Noise IK / DSHF 加密模块
-import {
-  createCipheriv,
-  createDecipheriv,
-  createHash,
-  createHmac,
-  createPrivateKey,
-  createPublicKey,
-  diffieHellman,
-  generateKeyPairSync,
-} from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
-import { execFileSync } from 'node:child_process';
-import { createRequire, stripTypeScriptTypes } from 'node:module';
-import { delimiter, dirname, join, posix, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+// 仿真加密入口，提供 Noise IK 与 DSHF 的原生后备实现。
+import { createCipheriv, createDecipheriv, createHash, createHmac } from 'node:crypto';
+import { fromBase64Url, nativeGenerateX25519Pair, x25519Dh } from './sim_remote_keys.mjs';
+import { discoverRuntimeDependencies } from './sim_remote_runtime.mjs';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
-const repoRoot = resolve(__dirname, '../../..');
-
-/**
- * 按相对路径与主仓库通用目录收集候选 node_modules 路径（绝不硬编码本机路径）。
- */
-export function collectNodeModulesDirs() {
-  const candidates = [
-    resolve(__dirname, '../../remote-server/node_modules'),
-    resolve(__dirname, '../../remote-interop/node_modules'),
-    resolve(__dirname, '../../../integrations/oai-android-mcp/node_modules'),
-    resolve(__dirname, '../../../node_modules'),
-  ];
-  try {
-    const commonGit = execFileSync('git', ['-C', repoRoot, 'rev-parse', '--git-common-dir'], {
-      encoding: 'utf8',
-      timeout: 3000,
-    }).trim();
-    if (commonGit) {
-      const mainRepo = resolve(repoRoot, commonGit, '..');
-      candidates.push(
-        join(mainRepo, 'tools/remote-server/node_modules'),
-        join(mainRepo, 'tools/remote-interop/node_modules'),
-        join(mainRepo, 'integrations/oai-android-mcp/node_modules'),
-        join(mainRepo, 'node_modules'),
-      );
-    }
-  } catch {
-    // 非 git 环境或无父仓库时忽略
-  }
-  const envExtra = (process.env.OAI_NODE_FALLBACK_MODULES || '').split(delimiter).filter(Boolean);
-  candidates.push(...envExtra);
-  return [...new Set(candidates.filter((dir) => existsSync(dir)))];
-}
-
-const requireFromHere = createRequire(import.meta.url);
-
-function getNodeModulesDirs() {
-  return collectNodeModulesDirs();
-}
-
-function tryResolvePackageEntry(specifier) {
-  for (const dir of getNodeModulesDirs()) {
-    try {
-      return requireFromHere.resolve(specifier, { paths: [dir] });
-    } catch {
-      // 继续尝试下一个候选目录
-    }
-  }
-  try {
-    return requireFromHere.resolve(specifier);
-  } catch {
-    return undefined;
-  }
-}
-
-async function tryImportOptionalPackage(specifier) {
-  const resolved = tryResolvePackageEntry(specifier);
-  if (resolved) {
-    return import(pathToFileURL(resolved).href);
-  }
-  try {
-    return await import(specifier);
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * 只读校验固定上游夹具目录的 source.json SHA-256，不修改锁定目录任何文件。
- */
-export async function verifyFixtureCatalog(fixtureUrl) {
-  const manifest = JSON.parse(await readFile(new URL('source.json', fixtureUrl), 'utf8'));
-  const sources = new Map();
-  for (const entry of manifest.files) {
-    const relPath = entry.path ?? entry.fixture;
-    if (!relPath) continue;
-    const bytes = await readFile(new URL(relPath, fixtureUrl));
-    const digest = createHash('sha256').update(bytes).digest('hex');
-    if (digest !== entry.sha256) {
-      throw new Error(`固定上游文件摘要不匹配: ${relPath}`);
-    }
-    if (relPath.endsWith('.ts')) {
-      sources.set(relPath, bytes.toString('utf8'));
-    }
-  }
-  return { manifest, sources };
-}
-
-// ---------- Base64URL（无填充）与 X25519 密钥辅助 ----------
-
-export function toBase64Url(bytes) {
-  return Buffer.from(bytes).toString('base64url');
-}
-
-export function fromBase64Url(value) {
-  return new Uint8Array(Buffer.from(value, 'base64url'));
-}
-
-// X25519 PKCS8 / SPKI DER 固定头部（RFC 8410）
-const X25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex');
-const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex');
-
-function createX25519KeyObjectPrivate(rawPriv) {
-  return createPrivateKey({
-    key: Buffer.concat([X25519_PKCS8_PREFIX, Buffer.from(rawPriv)]),
-    format: 'der',
-    type: 'pkcs8',
-  });
-}
-
-function createX25519KeyObjectPublic(rawPub) {
-  return createPublicKey({
-    key: Buffer.concat([X25519_SPKI_PREFIX, Buffer.from(rawPub)]),
-    format: 'der',
-    type: 'spki',
-  });
-}
-
-export function nativeGenerateX25519Pair(fixedPrivBytes) {
-  if (fixedPrivBytes) {
-    const privKeyObj = createX25519KeyObjectPrivate(fixedPrivBytes);
-    const pubDer = createPublicKey(privKeyObj).export({ format: 'der', type: 'spki' });
-    const pubRaw = pubDer.subarray(X25519_SPKI_PREFIX.length);
-    return {
-      privateBytes: new Uint8Array(fixedPrivBytes),
-      publicBytes: new Uint8Array(pubRaw),
-      privateKey: toBase64Url(fixedPrivBytes),
-      publicKey: toBase64Url(pubRaw),
-    };
-  }
-  const { publicKey, privateKey } = generateKeyPairSync('x25519');
-  const privDer = privateKey.export({ format: 'der', type: 'pkcs8' });
-  const pubDer = publicKey.export({ format: 'der', type: 'spki' });
-  const privRaw = new Uint8Array(privDer.subarray(X25519_PKCS8_PREFIX.length));
-  const pubRaw = new Uint8Array(pubDer.subarray(X25519_SPKI_PREFIX.length));
-  return {
-    privateBytes: privRaw,
-    publicBytes: pubRaw,
-    privateKey: toBase64Url(privRaw),
-    publicKey: toBase64Url(pubRaw),
-  };
-}
-
-function x25519Dh(privRaw, pubRaw) {
-  const privObj = createX25519KeyObjectPrivate(privRaw);
-  const pubObj = createX25519KeyObjectPublic(pubRaw);
-  return new Uint8Array(diffieHellman({ privateKey: privObj, publicKey: pubObj }));
-}
+export { fromBase64Url, nativeGenerateX25519Pair, toBase64Url } from './sim_remote_keys.mjs';
+export { collectNodeModulesDirs, verifyFixtureCatalog } from './sim_remote_runtime.mjs';
 
 // ---------- Noise_IK_25519_ChaChaPoly_SHA256 纯 Node 原生兜底实现 ----------
 
@@ -420,6 +259,11 @@ const SECURE_FRAGMENT_HEADER_BYTES = 17;
 const SECURE_FRAGMENT_CHUNK_BYTES = 48 * 1024;
 const MAX_SECURE_MESSAGE_BYTES = 4 * 1024 * 1024;
 
+function isSecureFragment(frame) {
+  if (frame.byteLength < SECURE_FRAGMENT_MAGIC.byteLength) return false;
+  return SECURE_FRAGMENT_MAGIC.every((byte, index) => frame[index] === byte);
+}
+
 export class NativeSecureMessageCodec {
   constructor() {
     this.nextMessageId = 1;
@@ -458,15 +302,7 @@ export class NativeSecureMessageCodec {
   }
 
   decode(frame) {
-    if (
-      frame.byteLength < SECURE_FRAGMENT_MAGIC.byteLength ||
-      frame[0] !== 0x44 ||
-      frame[1] !== 0x53 ||
-      frame[2] !== 0x48 ||
-      frame[3] !== 0x46
-    ) {
-      return frame;
-    }
+    if (!isSecureFragment(frame)) return frame;
     if (frame.byteLength < SECURE_FRAGMENT_HEADER_BYTES || frame[4] !== SECURE_FRAGMENT_VERSION) {
       throw new Error('SECURE_FRAGMENT_HEADER_INVALID');
     }
@@ -503,130 +339,12 @@ export class NativeSecureMessageCodec {
 }
 
 /**
- * 加载并校验固定上游 protocol 与可选加密模块；当子包尚未安装时自动启用原生等价实现。
+ * 优先使用固定上游实现，缺少可选依赖时继续使用原生仿真实现。
  */
 export async function loadRuntimeDependencies() {
-  const serverFixtureUrl = new URL('../../remote-server/fixtures/', import.meta.url);
-  const interopFixtureUrl = new URL('../../remote-interop/fixtures/', import.meta.url);
-
-  const [{ sources: serverSources }, { sources: interopSources }] = await Promise.all([
-    verifyFixtureCatalog(serverFixtureUrl),
-    verifyFixtureCatalog(interopFixtureUrl),
-  ]);
-
-  const wsMod = await tryImportOptionalPackage('ws');
-  const WsCtor = wsMod?.WebSocket || wsMod?.default || globalThis.WebSocket;
-  if (!WsCtor) {
-    throw new Error('未找到可用的 WebSocket 客户端实现');
-  }
-
-  const zodMod = await tryImportOptionalPackage('zod');
-  const clatterMod = await tryImportOptionalPackage('@lukeburns/clatterjs');
-  const nobleCiphers = await tryImportOptionalPackage('@noble/ciphers/chacha');
-  const nobleWebCrypto = await tryImportOptionalPackage('@noble/ciphers/webcrypto');
-  const nobleCurves = await tryImportOptionalPackage('@noble/curves/ed25519');
-  const nobleHashesSha = await tryImportOptionalPackage('@noble/hashes/sha256');
-  const nobleHashesHkdf = await tryImportOptionalPackage('@noble/hashes/hkdf');
-
-  const vmMod = await import('node:vm');
-  const { SourceTextModule, SyntheticModule } = vmMod;
-  const hasVmModules =
-    typeof SourceTextModule === 'function' && typeof SyntheticModule === 'function';
-
-  let upstreamCrypto = null;
-  if (
-    hasVmModules &&
-    clatterMod &&
-    nobleCiphers &&
-    nobleWebCrypto &&
-    nobleCurves &&
-    nobleHashesSha &&
-    nobleHashesHkdf
-  ) {
-    const ext = new Map([
-      ['@lukeburns/clatterjs', clatterMod],
-      ['@noble/ciphers/chacha', nobleCiphers],
-      ['@noble/ciphers/webcrypto', nobleWebCrypto],
-      ['@noble/curves/ed25519', nobleCurves],
-      ['@noble/hashes/sha256', nobleHashesSha],
-      ['@noble/hashes/hkdf', nobleHashesHkdf],
-    ]);
-    const compiled = new Map();
-    for (const [id, code] of interopSources.entries()) {
-      if (id.startsWith('packages/crypto/src/')) {
-        compiled.set(
-          id,
-          new SourceTextModule(stripTypeScriptTypes(code, { mode: 'transform' }), {
-            identifier: id,
-          }),
-        );
-      }
-    }
-    const synths = new Map();
-    const entry = compiled.get('packages/crypto/src/index.ts');
-    await entry.link((specifier, referencing) => {
-      if (specifier.startsWith('.')) {
-        const target = posix.normalize(
-          posix.join(posix.dirname(referencing.identifier), specifier.replace(/\.js$/, '.ts')),
-        );
-        return compiled.get(target);
-      }
-      if (!synths.has(specifier)) {
-        const values = ext.get(specifier);
-        synths.set(
-          specifier,
-          new SyntheticModule(
-            Object.keys(values),
-            function () {
-              for (const [k, v] of Object.entries(values)) this.setExport(k, v);
-            },
-            { identifier: specifier },
-          ),
-        );
-      }
-      return synths.get(specifier);
-    });
-    await entry.evaluate();
-    upstreamCrypto = entry.namespace;
-  }
-
-  let upstreamProtocol = null;
-  if (hasVmModules && zodMod?.z) {
-    const compiled = new Map();
-    for (const [id, code] of serverSources.entries()) {
-      if (id.startsWith('packages/protocol/src/')) {
-        compiled.set(
-          id,
-          new SourceTextModule(stripTypeScriptTypes(code, { mode: 'transform' }), {
-            identifier: id,
-          }),
-        );
-      }
-    }
-    const zodSynth = new SyntheticModule(
-      ['z'],
-      function () {
-        this.setExport('z', zodMod.z);
-      },
-      { identifier: 'zod' },
-    );
-    const entry = compiled.get('packages/protocol/src/index.ts');
-    await entry.link((specifier, referencing) => {
-      if (specifier === 'zod') return zodSynth;
-      if (specifier.startsWith('.')) {
-        const target = posix.normalize(
-          posix.join(posix.dirname(referencing.identifier), specifier.replace(/\.js$/, '.ts')),
-        );
-        return compiled.get(target);
-      }
-      throw new Error(`protocol 未登记依赖: ${specifier}`);
-    });
-    await entry.evaluate();
-    upstreamProtocol = entry.namespace;
-  }
-
+  const { WebSocket, upstreamCrypto, upstreamProtocol } = await discoverRuntimeDependencies();
   return {
-    WebSocket: WsCtor,
+    WebSocket,
     NoiseIkSession: upstreamCrypto?.NoiseIkSession || NativeNoiseIkSession,
     createNoisePrologue: upstreamCrypto?.createNoisePrologue || createNoisePrologue,
     generateKeyPair: upstreamCrypto?.generateKeyPair || (() => {

@@ -2,7 +2,6 @@ package com.openandroidintelligence.mobile
 
 import android.Manifest
 import android.app.Application
-import android.app.NotificationManager
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.test.core.app.ApplicationProvider

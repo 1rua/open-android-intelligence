@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { basename, join, normalize, posix } from "node:path";
+import { readdir, readFile } from "node:fs/promises";
+import { join, normalize, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import JSZip from "jszip";
 import canonicalize from "canonicalize";
@@ -147,8 +147,6 @@ function addStoredFile(zip: JSZip, path: string, bytes: Uint8Array): void {
 
 async function listFiles(root: string): Promise<string[]> {
   const entries: string[] = [];
-  const { readdir } = await import("node:fs/promises");
-  const { join } = await import("node:path");
   async function walk(dir: string): Promise<void> {
     const items = await readdir(dir, { withFileTypes: true });
     for (const item of items) {
@@ -156,7 +154,7 @@ async function listFiles(root: string): Promise<string[]> {
       if (item.isDirectory()) {
         await walk(full);
       } else if (item.isFile()) {
-        entries.push(posix.normalize(full.slice(root.length + 1)));
+        entries.push(relative(root, full));
       } else {
         throw new Error("NON_REGULAR_FILE:" + full);
       }

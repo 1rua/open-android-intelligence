@@ -1,0 +1,51 @@
+# Detekt 1.23.8 通过 --config 读取本文件，仅运行显式启用的内置规则。
+config:
+  validation: true
+  warningsAsErrors: true
+
+# Detekt 1.23.8 在达到 threshold 时报告。函数长度单独检查，源码注解不豁免 50 行上限。
+complexity:
+  active: true
+  CyclomaticComplexMethod:
+    active: true
+    threshold: 11
+  NestedBlockDepth:
+    active: true
+    threshold: 5
+
+naming:
+  active: true
+  ClassNaming:
+    active: true
+  FunctionNaming:
+    active: true
+    # Compose 允许大写开头的组件名，测试使用描述性名称。
+    ignoreAnnotated: ['Composable']
+    excludes: ['**/test/**', '**/androidTest/**']
+  PackageNaming:
+    active: true
+  VariableNaming:
+    active: true
+
+style:
+  active: true
+  UnusedImports:
+    active: true
+
+# 捕获参数的命名不会豁免过宽、吞噬或空捕获检查。
+exceptions:
+  active: true
+  TooGenericExceptionCaught:
+    active: true
+    allowedExceptionNameRegex: '(?!)'
+  TooGenericExceptionThrown:
+    active: true
+  SwallowedException:
+    active: true
+    allowedExceptionNameRegex: '(?!)'
+
+empty-blocks:
+  active: true
+  EmptyCatchBlock:
+    active: true
+    allowedExceptionNameRegex: '(?!)'

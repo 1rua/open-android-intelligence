@@ -1,7 +1,6 @@
 package com.openandroidintelligence.conversation.workbench
 
 import androidx.compose.ui.unit.Density
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue

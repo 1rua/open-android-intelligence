@@ -28,6 +28,47 @@ usage() {
   sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
+select_apk() (
+  local staging=$1 candidate selected=""
+  shopt -s nullglob dotglob
+  for candidate in "$staging"/*.apk; do
+    [[ -f "$candidate" && ! -L "$candidate" ]] || continue
+    [[ -n "$selected" ]] || selected="${candidate##*/}"
+    if [[ "${candidate##*/}" == "${ARTIFACT}.apk" ]]; then
+      selected="${candidate##*/}"
+      break
+    fi
+  done
+  if [[ -z "$selected" ]]; then
+    echo "本次产物中未找到 APK 文件，暂存目录：${staging}" >&2
+    return 1
+  fi
+  printf '%s\n' "$selected"
+)
+
+publish_apk() (
+  local staging=$1 apk=$2 entry
+  shopt -s nullglob dotglob
+  for entry in "$staging"/*; do
+    [[ "${entry##*/}" != "$apk" ]] || continue
+    mv -fT -- "$entry" "$OUT_DIR/${entry##*/}"
+  done
+  # 最后发布选定的 APK，且禁止移动到同名目录内部。
+  mv -fT -- "$staging/$apk" "$OUT_DIR/$apk"
+)
+
+recycle_staging() {
+  local staging=$1 trash_dir
+  local trash_root="${TRASH_DIR:-$REPO_ROOT/.worktrees/trash/apk-download}"
+  if mkdir -p -- "$trash_root" &&
+    trash_dir="$(mktemp -d "$trash_root/download.XXXXXXXX")" &&
+    mv -- "$staging" "$trash_dir/"; then
+    return 0
+  fi
+  # 产物已发布，回收失败时保留暂存目录供人工处理。
+  printf '警告：无法回收暂存目录，已保留在：%s\n' "$staging" >&2
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --run)
@@ -93,8 +134,8 @@ if [ -z "$RUN_ID" ]; then
       --workflow "$WORKFLOW" \
       --branch "$BRANCH" \
       --limit 30 \
-      --json databaseId,status,conclusion,headSha,url \
-      --jq "(first(.[] | select(.headSha == \"${SHA}\")) // empty) | [.databaseId, .status, .conclusion, .url] | @tsv")"
+      --json databaseId,status,headSha,url \
+      --jq "(first(.[] | select(.headSha == \"${SHA}\")) // empty) | [.databaseId, .status, .url] | @tsv")"
 
     if [ -n "$run_line" ]; then
       break
@@ -110,11 +151,10 @@ if [ -z "$RUN_ID" ]; then
     sleep "$POLL_SECONDS"
   done
 
-  IFS=$'\t' read -r RUN_ID status _conclusion run_url <<<"$run_line"
+  IFS=$'\t' read -r RUN_ID status run_url <<<"$run_line"
 else
-  IFS=$'\t' read -r status _conclusion run_url <<<"$(
-    gh run view "$RUN_ID" --json status,conclusion,url --jq '[.status, .conclusion, .url] | @tsv'
-  )"
+  run_line="$(gh run view "$RUN_ID" --json status,url --jq '[.status, .url] | @tsv')"
+  IFS=$'\t' read -r status run_url <<<"$run_line"
 fi
 
 echo "运行地址：${run_url}"
@@ -145,34 +185,24 @@ if [ "$artifact_count" = "0" ]; then
   exit 1
 fi
 
-mkdir -p "$OUT_DIR"
 echo "构建成功，正在下载产物 ${ARTIFACT} ……"
-
-# gh run download 遇到同名文件会报错，先下到暂存目录，再覆盖到下载目录。
-STAGING="${OUT_DIR}/.staging"
-if [ -d "$STAGING" ] && [ -n "$(ls -A "$STAGING" 2>/dev/null || true)" ]; then
-  trash_root="${TRASH_DIR:-/tmp/open-android-intelligence-trash/apk-download}"
-  mkdir -p "$trash_root"
-  mv -f "$STAGING" "${trash_root}/staging-$(date +%Y%m%d-%H%M%S)"
-fi
-mkdir -p "$STAGING"
-gh run download "$RUN_ID" --name "$ARTIFACT" --dir "$STAGING"
-find "$STAGING" -mindepth 1 -maxdepth 1 -exec mv -f {} "$OUT_DIR/" \;
-
-downloaded="$(find "$OUT_DIR" -maxdepth 1 -name '*.apk' -newermt '-10 minutes' -print -quit)"
-if [ -z "$downloaded" ]; then
-  downloaded="$(find "$OUT_DIR" -maxdepth 1 -name '*.apk' -print -quit)"
-fi
-
-if [ -z "$downloaded" ]; then
-  echo "产物中未找到 APK 文件，请检查下载目录：${OUT_DIR}" >&2
+# 每次运行使用独立暂存目录，验证产物后才移动到输出目录。
+mkdir -p -- "$OUT_DIR"
+OUT_DIR="$(cd -- "$OUT_DIR" && pwd)"
+staging="$(mktemp -d "$OUT_DIR/.staging.XXXXXXXX")"
+if ! gh run download "$RUN_ID" --name "$ARTIFACT" --dir "$staging"; then
+  echo "产物下载失败，暂存目录：${staging}" >&2
   exit 1
 fi
-
-apk_path="$(cd "$(dirname "$downloaded")" && pwd)/$(basename "$downloaded")"
+apk="$(select_apk "$staging")"
+apk_size="$(du -h -- "$staging/$apk" | cut -f1)"
+apk_sha256="$(sha256sum -- "$staging/$apk" | cut -d' ' -f1)"
+publish_apk "$staging" "$apk"
+recycle_staging "$staging"
+apk_path="$OUT_DIR/$apk"
 echo "已下载：${apk_path}"
-echo "大小：$(du -h "$apk_path" | cut -f1)"
-echo "SHA256：$(sha256sum "$apk_path" | cut -d' ' -f1)"
+echo "大小：${apk_size}"
+echo "SHA256：${apk_sha256}"
 
 # 调试签名校验：签名与仓库固定密钥不一致的包，覆盖安装会报
 # INSTALL_FAILED_UPDATE_INCOMPATIBLE，先提示再让用户决定。

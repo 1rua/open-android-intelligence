@@ -4,10 +4,8 @@ import android.app.Activity
 import com.openandroidintelligence.capability.SmsSendRequest
 import com.openandroidintelligence.capability.SmsSendStatus
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
-import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test

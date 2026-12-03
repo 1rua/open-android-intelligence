@@ -1,6 +1,5 @@
 package com.openandroidintelligence.gateway.remote.network
 
-import android.content.Context
 import org.robolectric.RuntimeEnvironment
 import com.openandroidintelligence.gateway.remote.crypto.*
 import com.openandroidintelligence.gateway.remote.identity.*

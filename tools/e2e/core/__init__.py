@@ -14,9 +14,6 @@ from .device_driver import (
     DEFAULT_APP_PACKAGE,
     AdbAndroidDriver,
     E2EDeviceError,
-    resolve_main_repo_root,
-    resolve_repo_root,
-    resolve_toolchains_root,
 )
 from .evidence import EvidenceRecorder, StepEvidence
 from .layout_pruner import (
@@ -28,6 +25,7 @@ from .layout_pruner import (
     prune_layout_xml,
     strip_resource_id_prefix,
 )
+from .project_paths import resolve_main_repo_root, resolve_repo_root, resolve_toolchains_root
 from .reporter import MAX_REPORT_BYTES, write_html_report
 from .smart_wait import SmartWait, SmartWaitTimeoutError
 

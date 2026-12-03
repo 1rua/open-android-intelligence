@@ -30,11 +30,9 @@ from run_e2e_orchestrator import (
     E2EOrchestrator,
     E2EStage,
     MultiAgentWorktreeManager,
-    StageResult,
     TestStatus,
     WorktreePriority,
     detect_gateway_port,
-    is_port_listening,
     module_to_priority,
 )
 

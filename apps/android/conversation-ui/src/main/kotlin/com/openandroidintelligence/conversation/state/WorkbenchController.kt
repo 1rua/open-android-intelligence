@@ -73,7 +73,6 @@ import com.openandroidintelligence.conversation.ports.ConversationSortMode
 import com.openandroidintelligence.conversation.ports.completeConversations
 import com.openandroidintelligence.conversation.ports.sort
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
-import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.ports.completeTimeline
@@ -6094,25 +6093,11 @@ class WorkbenchController(
         return latestUserTimestamp > 0L && timestamp >= latestUserTimestamp - 5_000L
     }
 
-    /** 原生模式或明确关联到提交的消息以真实行 ID 为准；同轮也可有多条相同正文。 */
-    private fun haveDistinctNativeAssistantIds(
-        firstId: String, firstClientId: ClientMessageId?, firstLocal: Boolean,
-        secondId: String, secondClientId: ClientMessageId?, secondLocal: Boolean,
-    ): Boolean {
-        if (authoritativeMessageIds) return firstId != secondId && !firstLocal && !secondLocal
-        // 旧 Gateway 的无身份行继续沿用兼容规则；原生真实 ID 从不按前缀分类。
-        fun isTemporary(id: String) = id.startsWith("local_") || id.startsWith("stream_") || id.startsWith("asst_")
-        return (firstClientId != null || secondClientId != null) && firstId != secondId &&
-            !firstLocal && !secondLocal && !isTemporary(firstId) && !isTemporary(secondId)
-    }
-
     private fun haveDistinctNativeAssistantIds(first: TimelineMessage, second: TimelineMessage): Boolean =
-        haveDistinctNativeAssistantIds(first.id, first.clientMessageId, first.localPlaceholder,
-            second.id, second.clientMessageId, second.localPlaceholder)
-
-    private fun haveDistinctNativeAssistantIds(first: TimelineEntry, second: TimelineEntry): Boolean =
-        haveDistinctNativeAssistantIds(first.key, first.clientMessageId, first.localPlaceholder,
-            second.key, second.clientMessageId, second.localPlaceholder)
+        distinctAssistantIdentity(
+            authoritativeMessageIds, first.id, first.clientMessageId, first.localPlaceholder,
+            second.id, second.clientMessageId, second.localPlaceholder,
+        )
 
     private fun messageTextOf(message: TimelineMessage): String =
         message.parts.filterIsInstance<com.openandroidintelligence.conversation.model.MessagePart.Text>()
@@ -6587,7 +6572,7 @@ class WorkbenchController(
             ),
         )
         // 诊断不参加正文去重或助手执行段合并。
-        val bodyRows = deduplicateTimelineEntries(rawList.filterNot { it.failureDiagnostic })
+        val bodyRows = deduplicateTimelineEntries(rawList.filterNot { it.failureDiagnostic }, authoritativeMessageIds)
         val rendered = activeThreadId?.let { threadId ->
             withTurnFailures(threadId, bodyRows + rawList.filter { it.failureDiagnostic }, submissionClients)
         } ?: bodyRows
@@ -6980,184 +6965,6 @@ class WorkbenchController(
             if (index < 0) result.add(card) else result.add(index, card)
         }
         return result
-    }
-
-    private fun normalizeEntryKey(key: String): String =
-        key.removePrefix("local_")
-            .removePrefix("stream_")
-            .removePrefix("asst_")
-            .removePrefix("msg_")
-            .removePrefix("cconv_")
-
-    private fun deduplicateTimelineEntries(entries: List<TimelineEntry>): List<TimelineEntry> {
-        if (entries.size <= 1) return entries
-
-        val result = mutableListOf<TimelineEntry>()
-        var i = 0
-        while (i < entries.size) {
-            val entry = entries[i]
-            if (entry.isUser) {
-                val lastEntry = result.lastOrNull()
-                val sameClientIdentity = entry.clientMessageId != null && entry.clientMessageId == lastEntry?.clientMessageId
-                val differentClientIdentities = entry.clientMessageId != null && lastEntry?.clientMessageId != null &&
-                    entry.clientMessageId != lastEntry.clientMessageId
-                val distinctNativeIds = authoritativeMessageIds && lastEntry != null &&
-                    !entry.localPlaceholder && !lastEntry.localPlaceholder && entry.key != lastEntry.key
-                val isDuplicateUser = lastEntry != null && lastEntry.isUser &&
-                    !differentClientIdentities && !distinctNativeIds &&
-                    if (authoritativeMessageIds) {
-                        // Native history owns identity. A prefix, body or nearby
-                        // timestamp cannot turn two real user messages into one.
-                        sameClientIdentity || entry.key == lastEntry.key
-                    } else {
-                        sameClientIdentity || normalizeEntryKey(entry.key) == normalizeEntryKey(lastEntry.key) ||
-                            (entry.text == lastEntry.text && entry.attachments == lastEntry.attachments &&
-                                Math.abs(entry.timestamp - lastEntry.timestamp) <= 10_000L)
-                    }
-                if (isDuplicateUser) {
-                    if (preferUserRow(entry, requireNotNull(lastEntry))) {
-                        result[result.size - 1] = entry
-                    }
-                } else {
-                    result.add(entry)
-                }
-                i++
-            } else {
-                val assistantGroup = mutableListOf<TimelineEntry>()
-                while (i < entries.size && !entries[i].isUser) {
-                    assistantGroup.add(entries[i])
-                    i++
-                }
-                val deduplicatedAssistant = deduplicateAssistantGroup(assistantGroup)
-                result.addAll(deduplicatedAssistant)
-            }
-        }
-        return deduplicateUserIdentities(result)
-    }
-
-    /**
-     * 同一 clientMessageId 只允许一条用户行。
-     *
-     * 实时状态里可能同时存在"受理占位行"和"服务端镜像行"：两者 id 不同、时间戳可能为 0，
-     * 而且中间隔着一条助手回复，旧的相邻去重覆盖不到，于是会在回复下方多出一条上一轮消息。
-     * 切会话会从仓库重载整条时间线，所以这个重复只在实时状态下可见。
-     */
-    private fun deduplicateUserIdentities(entries: List<TimelineEntry>): List<TimelineEntry> {
-        if (entries.size <= 1) return entries
-
-        val keep = BooleanArray(entries.size) { true }
-        val indexByIdentity = HashMap<String, Int>()
-        val nativeIdsByClient = if (authoritativeMessageIds) entries.asSequence()
-            .filter { it.isUser && !it.localPlaceholder && it.clientMessageId != null }
-            .groupBy { requireNotNull(it.clientMessageId).value }
-            .mapValues { (_, rows) -> rows.map { it.key }.distinct() } else emptyMap()
-        entries.forEachIndexed { index, entry ->
-            if (!entry.isUser) return@forEachIndexed
-            val clientId = entry.clientMessageId?.value?.takeIf { it.isNotBlank() }
-            val identity = if (authoritativeMessageIds) {
-                when {
-                    // One explicit client can replace its local placeholder,
-                    // but cannot collapse several distinct native message IDs.
-                    clientId != null && nativeIdsByClient[clientId].orEmpty().size <= 1 -> "client:$clientId"
-                    entry.key.isNotBlank() -> "message:${entry.key}"
-                    else -> return@forEachIndexed
-                }
-            } else {
-                clientId ?: normalizeEntryKey(entry.key).takeIf { it.isNotBlank() } ?: return@forEachIndexed
-            }
-            val previous = indexByIdentity[identity]
-            if (previous == null) {
-                indexByIdentity[identity] = index
-            } else if (preferUserRow(entry, entries[previous])) {
-                keep[previous] = false
-                indexByIdentity[identity] = index
-            } else {
-                keep[index] = false
-            }
-        }
-        return if (keep.all { it }) entries else entries.filterIndexed { index, _ -> keep[index] }
-    }
-
-    /** 保留"已确认、有真实时间戳、内容更完整"的那一行。 */
-    private fun preferUserRow(candidate: TimelineEntry, current: TimelineEntry): Boolean {
-        if (candidate.localPlaceholder != current.localPlaceholder) return current.localPlaceholder
-        if (current.pendingAcceptance != candidate.pendingAcceptance) return current.pendingAcceptance
-        val candidateTimed = candidate.timestamp > 0L
-        val currentTimed = current.timestamp > 0L
-        if (candidateTimed != currentTimed) return candidateTimed
-        if (candidateTimed && currentTimed && candidate.timestamp != current.timestamp) {
-            return candidate.timestamp < current.timestamp
-        }
-        return candidate.text.length > current.text.length
-    }
-
-    private fun deduplicateAssistantGroup(group: List<TimelineEntry>): List<TimelineEntry> {
-        if (group.size <= 1) return group
-
-        val confirmed = group.filter { !it.isStreaming }
-        val streaming = group.filter { it.isStreaming }
-
-        val keptStreaming = if (confirmed.isNotEmpty()) {
-            streaming.filter { s ->
-                confirmed.none { c ->
-                    val sameNormalizedKey = normalizeEntryKey(s.key).isNotBlank() &&
-                        normalizeEntryKey(s.key) == normalizeEntryKey(c.key)
-                    // Same group means no user message between them, so this is
-                    // the same turn by construction: no clock window needed.
-                    val sameClientIdentity = s.clientMessageId != null && s.clientMessageId == c.clientMessageId
-                    val differentClientIdentities = s.clientMessageId != null && c.clientMessageId != null &&
-                        s.clientMessageId != c.clientMessageId
-                    val timeDiff = c.timestamp - s.timestamp
-                    val isSameTurn = !differentClientIdentities && timeDiff >= -5_000L
-                    val isCoveredByConfirmed = (s.text.isNotBlank() && (c.text == s.text || c.text.startsWith(s.text))) ||
-                        (s.attachments.isNotEmpty() && s.attachments == c.attachments)
-                    val isStaleEmpty = s.text.isBlank() && s.attachments.isEmpty() && c.timestamp >= s.timestamp
-                    !haveDistinctNativeAssistantIds(s, c) &&
-                        (sameNormalizedKey || sameClientIdentity || (isSameTurn && (isCoveredByConfirmed || isStaleEmpty)))
-                }
-            }
-        } else {
-            val deduplicatedStreaming = mutableListOf<TimelineEntry>()
-            for (s in streaming) {
-                val duplicateIndex = deduplicatedStreaming.indexOfFirst { existing ->
-                    !haveDistinctNativeAssistantIds(s, existing) &&
-                        ((normalizeEntryKey(s.key).isNotBlank() && normalizeEntryKey(s.key) == normalizeEntryKey(existing.key)) ||
-                            (existing.text.startsWith(s.text) || s.text.startsWith(existing.text)))
-                }
-                if (duplicateIndex != -1) {
-                    val existing = deduplicatedStreaming[duplicateIndex]
-                    if (s.text.length > existing.text.length) {
-                        deduplicatedStreaming[duplicateIndex] = s
-                    }
-                } else {
-                    deduplicatedStreaming.add(s)
-                }
-            }
-            deduplicatedStreaming
-        }
-
-        val keptConfirmed = mutableListOf<TimelineEntry>()
-        for (c in confirmed) {
-            // Within one group there is no user message between the entries, so
-            // identical content is the same reply published twice — which is what
-            // a host that mints a new message id per publish produces. The turn
-            // boundary, not a time window, decides whether two identical replies
-            // are one message or two.
-            val isDuplicate = keptConfirmed.any { existing ->
-                !haveDistinctNativeAssistantIds(c, existing) &&
-                    ((normalizeEntryKey(c.key).isNotBlank() && normalizeEntryKey(c.key) == normalizeEntryKey(existing.key)) ||
-                        ((c.clientMessageId == null || existing.clientMessageId == null || c.clientMessageId == existing.clientMessageId) &&
-                            (c.text.isNotEmpty() || c.attachments.isNotEmpty()) &&
-                            c.text == existing.text && c.attachments == existing.attachments))
-            }
-            if (!isDuplicate) {
-                keptConfirmed.add(c)
-            }
-        }
-
-        // 筛掉重复项即可；同时间戳的原生顺序不能因“已确认/流式”分类而改变。
-        val kept = (keptConfirmed + keptStreaming).toSet()
-        return group.filter { it in kept }
     }
 
     private fun appendLocal(

@@ -1,9 +1,11 @@
 package com.openandroidintelligence.gateway.remote.transport
 
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import kotlinx.coroutines.CancellationException
 import org.webrtc.DataChannel
 import org.webrtc.PeerConnection
 import java.nio.ByteBuffer
-import java.nio.charset.CodingErrorAction
+import java.nio.CharBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.CountDownLatch
@@ -54,12 +56,15 @@ class NativeDataChannelPort internal constructor(
                     if (closed.get()) return
                     // 原生文档明确：回调退出后 buffer 内存释放，不能把原 buffer 交给异步代码。
                     val view = data.asReadOnlyBuffer()
-                    if (view.remaining() > RtcChunkCodec.MAX_MESSAGE_BYTES) { close(); return }
+                    if (view.remaining() > RtcChunkCodec.MAX_MESSAGE_BYTES) {
+                        closeAndNotify(propagateCancellation = false)
+                        return
+                    }
                     // 上游接受 ArrayBuffer 或 JS string；原生 text 先验证 UTF-8，合法编码即其 TextEncoder 结果。
-                    if (!binary) try {
-                        Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
-                            .onUnmappableCharacter(CodingErrorAction.REPORT).decode(view.asReadOnlyBuffer())
-                    } catch (_: Exception) { close(); return }
+                    if (!binary && !isValidUtf8(view.asReadOnlyBuffer())) {
+                        closeAndNotify(propagateCancellation = false)
+                        return
+                    }
                     val bytes = ByteArray(view.remaining())
                     view.get(bytes)
                     dispatch { it.onMessage(identity, bytes) }
@@ -72,34 +77,77 @@ class NativeDataChannelPort internal constructor(
         }
     }
 
+    /** 校验失败只记录固定错误码，回调方负责关闭端口。 */
+    private fun isValidUtf8(data: ByteBuffer): Boolean {
+        val decoder = Charsets.UTF_8.newDecoder()
+        // 每个 UTF-8 字节最多产生一个 UTF-16 代码单元，空缓冲区和截断输入也由解码器校验。
+        val decoded = CharBuffer.allocate(data.remaining())
+        if (decoder.decode(data, decoded, true).isUnderflow && decoder.flush(decoded).isUnderflow) return true
+        GatewayLog.w("RtcTransport", "RTC_TEXT_DECODE_FAILED")
+        return false
+    }
+
     override fun sendBinary(bytes: ByteArray): Boolean = synchronized(nativeLock) {
         if (closed.get() || handle.state != RtcChannelState.OPEN) return false
         try { handle.send(ByteBuffer.wrap(bytes)) } catch (_: Exception) { false }
     }
 
     override fun close() {
+        closeAndNotify(propagateCancellation = true)
+    }
+
+    private fun closeAndNotify(propagateCancellation: Boolean) {
         if (!closed.compareAndSet(false, true)) return
         val observer = listener.getAndSet(null)
         // 输入校验等端口自身失败也必须让载体离线，不能只释放 native 而留下 OPEN 投影。
-        try { observer?.onStateChanged(identity, RtcChannelState.CLOSED) } catch (_: Exception) { }
-        callbacks.execute {
-            try {
-                synchronized(nativeLock) {
-                    try { handle.observe(null) } finally {
-                        try { handle.close() } finally { handle.dispose() }
+        try {
+            runRtcCloseStep("RTC_CLOSE_NOTIFICATION_FAILED", propagateCancellation) {
+                observer?.onStateChanged(identity, RtcChannelState.CLOSED)
+            }
+        } finally {
+            callbacks.execute(::releaseNativeHandle)
+        }
+    }
+
+    private fun releaseNativeHandle() {
+        try {
+            synchronized(nativeLock) {
+                try {
+                    releaseNativeStep("RTC_PORT_UNREGISTER_FAILED") { handle.observe(null) }
+                } finally {
+                    try {
+                        releaseNativeStep("RTC_PORT_CLOSE_FAILED", handle::close)
+                    } finally {
+                        releaseNativeStep("RTC_PORT_DISPOSE_FAILED", handle::dispose)
                     }
                 }
-            } finally {
-                released.countDown()
-                (callbacks as? ExecutorService)?.shutdown()
             }
+        } finally {
+            released.countDown()
+            (callbacks as? ExecutorService)?.shutdown()
+        }
+    }
+
+    /** WebRTC 的 DataChannel 已释放时，注销、关闭和销毁会抛状态异常。 */
+    private fun releaseNativeStep(failureCode: String, release: () -> Unit) {
+        try {
+            release()
+        } catch (failure: IllegalStateException) {
+            if (failure is CancellationException) throw failure
+            GatewayLog.w("RtcTransport", failureCode)
         }
     }
 
     /** 只由 Peer 清理线程调用，确保工厂的原生线程晚于数据通道释放。 */
     internal fun closeAndAwaitRelease() {
-        close()
+        val cancelled = try {
+            close()
+            null
+        } catch (failure: CancellationException) {
+            failure
+        }
         released.await()
+        cancelled?.let { throw it }
     }
 
     private fun dispatch(action: (RtcDataChannelPort.Observer) -> Unit) {
@@ -109,7 +157,7 @@ class NativeDataChannelPort internal constructor(
                 if (!closed.get()) listener.get()?.let(action)
             }
         } catch (_: Exception) {
-            close()
+            closeAndNotify(propagateCancellation = false)
         }
     }
 

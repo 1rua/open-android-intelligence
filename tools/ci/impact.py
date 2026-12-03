@@ -1,53 +1,38 @@
 #!/usr/bin/env python3
-"""
-CI change-impact analysis (GitHub Actions job gating).
+"""为 GitHub Actions 与本地增量测试选择回归通道。
 
-This is the single source of truth for "which CI lanes must run for this diff".
-`tools/smart-test.py` uses the same module for its local fast/pr/full strategy,
-so a change classified here cannot be tested differently on a workstation and
-on CI.
-
-Usage (CI):
-    python3 tools/ci/impact.py --base origin/dev --head HEAD --github-output
-
-Outputs `runs_*` booleans plus `runs_android_preflight`, `runs_android_app_compile`,
-`app_regressions_allowed`, `full_required`, `unknown_diff`, and `any_lane`. Unknown
-or security-sensitive paths expand the matrix instead of narrowing it: a diff we
-cannot classify must never silently skip a lane.
-
-Tiered App/Play regression policy:
-  * To keep daily feature/fix PR feedback within 5 minutes, heavy Robolectric
-    `android-app` and `android-play` suites only run when `should_run_app_regressions`
-    allows them (pushes to `main`/`dev`/`release*` or tags, release PRs targeting
-    `main`/`release*` or from `release*`, explicit full-CI PR labels, or
-    `workflow_dispatch`).
-  * Even when `full_required=True` or `unknown=True` on a daily PR, all fast,
-    remote, safety-preflight, and Android module lanes PLUS lightweight `:app`
-    Kotlin production/test compilation (`runs_android_app_compile=true`) still run;
-    only the heavy Robolectric App/Play suites are deferred until merge into `dev`
-    (pre-canary verification) / `main` or explicit opt-in via PR label.
-
-Design rules:
-  * Deletions, renames and additions are classified by their old *and* new path
-    (`git diff --name-status -M`), so deleting a security test still triggers the
-    lane that owns it.
-  * A path that no rule recognises sets `unknown=true`; callers then run the
-    full eligible matrix. Conservative by construction.
-  * Empty diff (shallow clone, missing base) also sets `unknown=true`.
+使用 `--base origin/dev --head HEAD --github-output` 输出通道及 App 预检标记。
+保留新增、删除与重命名两侧的路径。无法读取或分类的差异扩大至所有可运行的通道。
+日常 PR 推迟耗时的 App/Play 回归，仍保留其他相关通道与 App 主代码及测试编译。
 """
 
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
-import os
-import re
-import subprocess
 import sys
 from pathlib import Path
 
+# 直接执行和 importlib 按路径加载都能定位同目录的职责模块。
+_CI_DIR = str(Path(__file__).resolve().parent)
+if _CI_DIR not in sys.path:
+    sys.path.insert(0, _CI_DIR)
+
+import impact_android
+import impact_git
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# 保留 Python 调用者使用的影响图常量和函数。
+ALL_APP_SECTIONS = impact_android.ALL_APP_SECTIONS
+ANDROID_MODULE_LANES = impact_android.ANDROID_MODULE_LANES
+APP_FEATURE_HINTS = impact_android.APP_FEATURE_HINTS
+APP_SECTIONS = impact_android.APP_SECTIONS
+MODULE_DEPENDENTS = impact_android.MODULE_DEPENDENTS
+MODULE_LANE_TO_APP_SECTION = impact_android.MODULE_LANE_TO_APP_SECTION
+app_section = impact_android.app_section
+GitInspectionError = impact_git.GitInspectionError
+local_changed_paths = impact_git.local_changed_paths
 
 # Contract, protocol, auth, build-config and safety-gate paths.
 # A match here widens the matrix to everything: these changes can invalidate any
@@ -73,11 +58,17 @@ SECURITY_OR_CONTRACT_PATHS = {
     "apps/android/gateway-client/src/main/assets/licenses/remote/sources.json",
     "tools/smart-test.py",
     "tools/ci/impact.py",
+    "tools/ci/impact_android.py",
+    "tools/ci/impact_git.py",
+    "tools/ci_planning_test_support.py",
     "tools/ci/android_tasks.py",
     "tools/ci/android_app_performance.py",
+    "tools/ci/android_performance_sampler.py",
     "tools/test_android_app_performance.py",
     "tools/test_android_jvm_reuse.py",
+    "tools/test_ci_android_planning.py",
     "tools/test_ci_planning.py",
+    "tools/test_ci_workflow_wiring.py",
     "tools/test_smart_test.py",
     ".github/workflows/remote-client.yml",
     ".github/workflows/ci.yml",
@@ -99,58 +90,6 @@ FULL_CI_LABELS = frozenset({
 })
 RELEASE_BRANCH_PREFIXES = ("release/", "release-")
 
-# Module lane -> app-test section. Modules without an entry are cross-cutting and
-# widen the app suite to every section (they are compiled into every screen).
-MODULE_LANE_TO_APP_SECTION = {
-    "notifications": "settings",
-    "conversation": "conversations",
-    "plugins": "plugins",
-}
-
-# Reverse dependencies: changing a library must also run the lanes whose tests
-# exercise it. Derived from `implementation(project(":x"))` in each module's
-# build script (verified by tools/test_ci_planning.py against the real files).
-MODULE_DEPENDENTS = {
-    "gateway-client": ("device", "conversation", "plugins"),
-    "control-ports": ("gateway", "conversation", "plugins", "notifications"),
-    "capability-ports": ("plugins", "notifications"),
-    "platform-kernel": ("conversation", "plugins", "notifications", "device"),
-    "plugin-package": ("plugins",),
-    "plugin-runtime-wasm": ("plugins",),
-    "encrypted-store": ("notifications", "conversation"),
-    "policy-engine": ("notifications", "plugins"),
-    "device-primitives": ("device", "plugins"),
-    "conversation-domain": ("conversation", "plugins"),
-    "ui-resources": ("conversation", "device"),
-}
-
-ANDROID_MODULE_LANES = {
-    "control-ports": "device",
-    "capability-ports": "device",
-    "screen-control": "device",
-    "device-primitives": "device",
-    "platform-kernel": "platform",
-    "plugin-package": "plugins",
-    "plugin-runtime-wasm": "plugins",
-    "plugin-ui": "plugins",
-    "core-model": "platform",
-    "capability-sync-runtime": "platform",
-    "artifact-ports": "platform",
-    "assistant-holder": "platform",
-    "ui-resources": "platform",
-    "notification-control": "notifications",
-    "notification-host": "notifications",
-    "notification-collector": "notifications",
-    "sms-collector": "notifications",
-    "call-log-collector": "notifications",
-    "policy-engine": "notifications",
-    "encrypted-store": "notifications",
-    "conversation-domain": "conversation",
-    "conversation-data": "conversation",
-    "conversation-ui": "conversation",
-    "gateway-client": "gateway",
-}
-
 # Lanes are the unit of CI scheduling. Each maps to one or more GitHub jobs.
 LANES = (
     "fast",          # protocol/JS/plugin-tooling static + unit gates
@@ -164,16 +103,6 @@ LANES = (
     "android-app",            # full app unit tests (heaviest lane)
     "android-play",           # Play variant integration
 )
-
-
-def _run_git(args: list[str]) -> str:
-    result = subprocess.run(
-        ["git", "-C", str(REPO_ROOT), *args], capture_output=True
-    )
-    if result.returncode != 0:
-        raise RuntimeError(os.fsdecode(result.stderr).strip() or "git failed")
-    # 文本模式会把文件名内的回车转成换行，直接解码字节才能保留文件系统路径。
-    return os.fsdecode(result.stdout)
 
 
 def _normalize_branch_name(ref_or_branch: str | None) -> str:
@@ -278,59 +207,7 @@ def _apply_app_regression_gate(
 
 
 def changed_paths(base: str | None, head: str | None, staged: bool = False) -> list[tuple[str, str]]:
-    """Return (status, path) pairs, expanding renames to both sides."""
-    if base == "0" * 40:
-        return []
-    args = ["diff", "--name-status", "-z", "-M", "--find-renames"]
-    if staged:
-        args.append("--cached")
-    if base:
-        args.append(f"{base}...{head or 'HEAD'}")
-    elif head:
-        args.append(head)
-    else:
-        # No base: compare worktree to HEAD so local runs stay honest.
-        args.append("HEAD")
-
-    pairs: list[tuple[str, str]] = []
-    try:
-        output = _run_git(args)
-    except RuntimeError:
-        return pairs
-
-    # Git 的换行输出会转义中文、制表符和换行；以 NUL 分隔才能保留原始路径。
-    fields = iter(output.split("\0"))
-    for field in fields:
-        if not field:
-            continue
-        status = field[:1]
-        try:
-            path = next(fields)
-            if status in {"R", "C"}:
-                pairs.append(("D", path))
-                pairs.append(("A", next(fields)))
-            else:
-                pairs.append((status, path))
-        except StopIteration:
-            # 无法完整解析时交回空差异，让调用方按现有规则退到全量。
-            return []
-
-    # Untracked files are part of the change even before they are added.
-    try:
-        untracked = _run_git(["ls-files", "-z", "--others", "--exclude-standard"])
-    except RuntimeError:
-        untracked = ""
-    for path in untracked.split("\0"):
-        if path:
-            pairs.append(("A", path))
-
-    seen: set[tuple[str, str]] = set()
-    unique: list[tuple[str, str]] = []
-    for pair in pairs:
-        if pair not in seen:
-            seen.add(pair)
-            unique.append(pair)
-    return unique
+    return impact_git.changed_paths(REPO_ROOT, base, head, staged)
 
 
 def empty_lanes() -> dict[str, bool]:
@@ -387,23 +264,28 @@ def classify(
     return _apply_app_regression_gate(result, allow_app_regressions)
 
 
-# Sections of apps/android/ci/app-regression.txt. "core" is always run.
-APP_SECTIONS = ("core", "settings", "conversations", "plugins", "push-notifications")
-ALL_APP_SECTIONS = set(APP_SECTIONS)
+def _is_document_path(path: str) -> bool:
+    return path.startswith(("docs/", "tmp/")) or (
+        path.endswith((".md", ".txt")) and not path.startswith("apps/android/app/src/test/")
+    )
 
 
-def classify_path(
-    status: str, path: str, lanes: dict[str, bool], sections: set[str]
-) -> bool:
-    """Mark the lanes a single path affects. Returns True when it was classified."""
+def _classify_remote_path(path: str, lanes: dict[str, bool]) -> bool:
+    if path.startswith("tools/remote-interop/"):
+        lanes["android-gateway"] = True
+    elif not path.startswith(("integrations/oai-android-mcp/", "tools/remote/", "tools/remote-server/")):
+        return False
+    lanes["remote"] = True
+    return True
+
+
+def classify_path(status: str, path: str, lanes: dict[str, bool], sections: set[str]) -> bool:
+    """标记单个路径影响的通道，返回是否找到归属。"""
     # 许可和固定上游原文虽有 .txt/.md 扩展名，仍是必须逐字节验证的输入。
     if path.startswith("apps/android/gateway-client/src/main/assets/licenses/remote/"):
         lanes["fast"] = True
         return True
-    # Documentation and review artefacts never gate code lanes.
-    if path.startswith(("docs/", "tmp/")) or (
-        path.endswith((".md", ".txt")) and not path.startswith("apps/android/app/src/test/")
-    ):
+    if _is_document_path(path):
         return True
 
     if path.startswith(("plugins/", "plugin-tooling/")):
@@ -416,18 +298,7 @@ def classify_path(
         sections.add("plugins")
         return True
 
-    if path.startswith("integrations/oai-android-mcp/"):
-        lanes["remote"] = True
-        return True
-
-    if path.startswith("tools/remote-interop/"):
-        lanes["remote"] = True
-        lanes["android-gateway"] = True
-        return True
-
-    if path.startswith(("tools/remote/", "tools/remote-server/")):
-        # 固定 ACP 投影观察独立于旧 DSH Session Adapter lane。
-        lanes["remote"] = True
+    if _classify_remote_path(path, lanes):
         return True
 
     if path.startswith("apps/android/"):
@@ -458,141 +329,12 @@ def classify_path(
     return False
 
 
-def classify_android(
-    status: str, path: str, lanes: dict[str, bool], sections: set[str]
-) -> bool:
-    rest = path[len("apps/android/"):]
-    module = rest.split("/", 1)[0]
-
-    # Gradle wiring itself is already full-scope via SECURITY_OR_CONTRACT_PATHS.
-    lane = ANDROID_MODULE_LANES.get(module)
-    if lane:
-        lanes[f"android-{lane}"] = True
-        # Consumers' tests do not run in the producer's module task.
-        for dependent in MODULE_DEPENDENTS.get(module, ()):
-            lanes[f"android-{dependent}"] = True
-        # Modules are compiled into the app; the app/play lanes are activated only
-        # when the trigger context allows full app regressions (main/dev/release*
-        # push, Git tag, release PR, explicit label, or workflow_dispatch).
-        # Daily PRs still compile :app via `runs_android_app_compile`.
-        lanes["android-app"] = True
-        lanes["android-play"] = True
-        section = MODULE_LANE_TO_APP_SECTION.get(lane)
-        if section:
-            sections.add(section)
-        else:
-            # device/platform/gateway modules are cross-cutting for the app suite.
-            sections.update(ALL_APP_SECTIONS)
-        return True
-
-    if rest.startswith("app/"):
-        # Daily PRs run Android Safety Gate, Fast Gate (wired in workflow), :app
-        # Kotlin compilation (`runs_android_app_compile`), and any matched feature
-        # module lane; heavy Robolectric app/play suites are gated by
-        # `allow_app_regressions` without polluting `lanes["fast"]` for local
-        # `smart-test.py` runs.
-        lanes["android-app"] = True
-        lanes["android-play"] = True
-        if rest.startswith("app/src/test/"):
-            # 新测试漏登清单必须被快速门禁发现；文件名提示不能代替真实所属组。
-            lanes["fast"] = True
-            sections.update(app_test_sections(path))
-        if rest.startswith("app/src/main/"):
-            # 这些源码的真实回归位于独立分组，额外补组而不替换原有任务选择。
-            if "/onboarding/" in rest or "/updates/" in rest:
-                sections.add("settings")
-            if "/screen/" in rest:
-                sections.add("push-notifications")
-                if rest.endswith("/AccessibilityServiceState.kt"):
-                    # 能力设置页面读取此状态，需覆盖该页面的授权恢复回归。
-                    sections.add("settings")
-                if rest.endswith("/TemporaryApprovalCopy.kt"):
-                    # ProductionPluginHost.approveRequest 调用这里生成授权摘要。
-                    sections.add("plugins")
-        for section, lane, hints in APP_FEATURE_HINTS:
-            if any(hint in rest for hint in hints):
-                lanes[lane] = True
-                sections.add(section)
-                break
-        return True
-
-    if rest in {"tools/sync_release_tag.py", "tools/test_sync_release_tag.py"}:
-        lanes["fast"] = True
-        return True
-
-    if rest.startswith(("tools/", "keystore/")):
-        # Release tooling is exercised by the release workflows, not the PR gate.
-        return True
-
-    return False
+def classify_android(status: str, path: str, lanes: dict[str, bool], sections: set[str]) -> bool:
+    return impact_android.classify_android(path, lanes, sections, REPO_ROOT)
 
 
 def app_test_sections(path: str) -> set[str]:
-    """测试改动按共享清单归组；新类、辅助文件和无法确认的路径覆盖全部组。"""
-    planner_path = Path(__file__).with_name("android_tasks.py")
-    spec = importlib.util.spec_from_file_location("ci_android_tasks", planner_path)
-    planner = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(planner)
-    owners = {
-        name: section
-        for section, names in planner.read_regression_sections().items()
-        for name in names
-    }
-
-    try:
-        source = (REPO_ROOT / path).read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
-        # 删除后仅凭文件名无法还原文件内的其他类，必须覆盖所有可能的所属组。
-        return set(ALL_APP_SECTIONS)
-    else:
-        # 一个 Kotlin 文件可以有多个测试类，必须合并它们各自的所属组。
-        names = set(re.findall(
-            r"^\s*(?:(?:internal|abstract|open)\s+)*class\s+(\w+Test)\b",
-            source,
-            re.MULTILINE,
-        )) or {Path(path).stem}
-    if names - owners.keys():
-        return set(ALL_APP_SECTIONS)
-    return {owners[name] for name in names}
-
-
-# Package/directory hints inside apps/android/app. Order matters: the first
-# match wins, so put the narrow capabilities before the broad ones.
-#
-# Each hint maps to both a module lane and an app-test section
-# (apps/android/ci/app-regression.txt). The section is what lets a UI copy
-# change run only its own app tests instead of the whole app regression set.
-APP_FEATURE_HINTS = (
-    # Narrower sections first: `/push/` and `/notifications/` also live under the
-    # broad "settings" umbrella, and first match wins.
-    ("push-notifications", "android-notifications", (
-        "/push/", "/notifications/",
-    )),
-    ("settings", "android-notifications", (
-        "/settings/", "SettingsScreen", "SettingsNavHost", "SettingsViewModel",
-    )),
-    ("conversations", "android-conversation", (
-        "/conversations/", "/conversation/", "Conversation",
-    )),
-    ("plugins", "android-device", (
-        "/plugins/", "Plugin",
-    )),
-    ("core", "android-gateway", (
-        "/gateway/", "/connection/", "/auth/", "Gateway",
-    )),
-    ("core", "android-device", (
-        "/screen/", "/onboarding/", "Screen",
-    )),
-)
-
-
-def app_section(rest: str) -> str | None:
-    """Which app-test section a file under apps/android/app belongs to."""
-    for section, _lane, hints in APP_FEATURE_HINTS:
-        if any(hint in rest for hint in hints):
-            return section
-    return None
+    return impact_android.app_test_sections(path, REPO_ROOT)
 
 
 def to_serializable(result: dict[str, object]) -> dict[str, object]:
@@ -637,7 +379,7 @@ def to_github_output(result: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
-def main(argv: list[str] | None = None) -> int:
+def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Classify a diff into CI test lanes.")
     parser.add_argument("--base", default=None, help="Base ref/SHA (merge base used)")
     parser.add_argument("--head", default="HEAD", help="Head ref/SHA")
@@ -666,8 +408,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--github-output", action="store_true", help="Emit GITHUB_OUTPUT lines")
     parser.add_argument("--json", action="store_true", help="Emit the raw classification")
     parser.add_argument("--json-out", default=None, help="Also write the classification to this path")
-    args = parser.parse_args(argv)
+    return parser.parse_args(argv)
 
+
+def _classify_arguments(args: argparse.Namespace) -> tuple[int, dict[str, object]]:
     labels = _parse_labels_json(args.labels_json)
     allow_app_regressions = should_run_app_regressions(
         event_name=args.event,
@@ -677,8 +421,28 @@ def main(argv: list[str] | None = None) -> int:
         labels=labels,
     )
     pairs = [] if args.unknown_diff else changed_paths(args.base, args.head)
-    result = classify(pairs, allow_app_regressions=allow_app_regressions)
+    return len(pairs), classify(pairs, allow_app_regressions=allow_app_regressions)
 
+
+def _print_summary(count: int, result: dict[str, object]) -> None:
+    lanes = result["lanes"]
+    assert isinstance(lanes, dict)
+    print(f"changed files: {count}")
+    for path in result["paths"]:
+        print(f"  {path}")
+    print("lanes:")
+    for lane, value in lanes.items():
+        print(f"  {lane}: {'yes' if value else 'no'}")
+    print(f"app/play regressions allowed: {'yes' if result['app_regressions_allowed'] else 'no'}")
+    if result["full_required"]:
+        print("full matrix required: yes")
+    if result["unknown"]:
+        print("unclassified diff: yes (conservative full run)")
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    count, result = _classify_arguments(args)
     if args.json_out:
         Path(args.json_out).write_text(
             json.dumps(to_serializable(result), indent=2, sort_keys=True), encoding="utf-8"
@@ -689,21 +453,7 @@ def main(argv: list[str] | None = None) -> int:
         print(to_github_output(result))
 
     if not args.json and not args.github_output:
-        lanes = result["lanes"]
-        assert isinstance(lanes, dict)
-        print(f"changed files: {len(pairs)}")
-        for path in result["paths"]:
-            print(f"  {path}")
-        print("lanes:")
-        for lane, value in lanes.items():
-            print(f"  {lane}: {'yes' if value else 'no'}")
-        print(
-            f"app/play regressions allowed: {'yes' if result['app_regressions_allowed'] else 'no'}"
-        )
-        if result["full_required"]:
-            print("full matrix required: yes")
-        if result["unknown"]:
-            print("unclassified diff: yes (conservative full run)")
+        _print_summary(count, result)
     return 0
 
 

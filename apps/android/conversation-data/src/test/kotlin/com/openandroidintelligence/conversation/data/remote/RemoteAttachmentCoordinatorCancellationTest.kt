@@ -6,6 +6,8 @@ import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.io.ByteArrayInputStream
+import java.io.IOException
+import kotlin.test.assertFailsWith
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.test.*
@@ -107,7 +109,9 @@ class RemoteAttachmentCoordinatorCancellationTest {
         val recovery = Recovery()
         val coordinator = RemoteAttachmentCoordinator(HarnessSessionCarrier(channel), backgroundScope, Staging(), recovery)
         val session = RemoteLocalIds.encode("same")
-        try { coordinator.promptContent(session, "draft"); fail("回执丢失必须未知") } catch (_: java.io.IOException) { }
+        assertEquals("REMOTE_ATTACHMENT_OUTCOME_UNKNOWN", assertFailsWith<IOException> {
+            coordinator.promptContent(session, "draft")
+        }.message)
         val original = recovery.records.single().remoteUpload!!
         assertEquals(RemoteAttachmentUploadPhase.COMMIT_UNKNOWN, original.phase)
         assertEquals(AttachmentState.OUTCOME_UNKNOWN, coordinator.restoredDrafts().single().state)
@@ -123,7 +127,9 @@ class RemoteAttachmentCoordinatorCancellationTest {
         val restarted = RemoteAttachmentCoordinator(HarnessSessionCarrier(channel), backgroundScope, Staging(), recovery)
         restarted.promptContent(session, "draft")
         assertEquals(2, channel.calls.count { it == "workspace.upload.commit" })
-        try { restarted.promptContent(RemoteLocalIds.encode("other"), "draft"); fail("不能跨会话复用") } catch (_: java.io.IOException) { }
+        assertEquals("REMOTE_ATTACHMENT_SCOPE_MISMATCH", assertFailsWith<IOException> {
+            restarted.promptContent(RemoteLocalIds.encode("other"), "draft")
+        }.message)
         assertEquals(1, channel.publications)
     }
 
@@ -140,7 +146,9 @@ class RemoteAttachmentCoordinatorCancellationTest {
         assertFalse(channel.calls.contains("workspace.upload.abort"))
         val restarted = RemoteAttachmentCoordinator(HarnessSessionCarrier(channel), backgroundScope, Staging(), recovery)
         assertEquals(AttachmentState.OUTCOME_UNKNOWN, restarted.restoredDrafts().single().state)
-        try { restarted.promptContent(session, "draft"); fail("重启不能重放旧 peer 的 commit") } catch (_: java.io.IOException) { }
+        assertEquals("REMOTE_ATTACHMENT_OUTCOME_UNKNOWN", assertFailsWith<IOException> {
+            restarted.promptContent(session, "draft")
+        }.message)
         restarted.retry("draft"); runCurrent()
         assertEquals(AttachmentState.OUTCOME_UNKNOWN, restarted.restoredDrafts().single().state)
         assertEquals(original, recovery.records.single().remoteUpload)
@@ -157,10 +165,14 @@ class RemoteAttachmentCoordinatorCancellationTest {
         val staging = Staging()
         val old = RemoteAttachmentCoordinator(HarnessSessionCarrier(oldChannel), backgroundScope, staging, recovery, draftState = shared)
         val session = RemoteLocalIds.encode("same")
-        try { old.promptContent(session, "draft"); fail("丢失回执必须报告未知") } catch (_: java.io.IOException) { }
+        assertEquals("REMOTE_ATTACHMENT_OUTCOME_UNKNOWN", assertFailsWith<IOException> {
+            old.promptContent(session, "draft")
+        }.message)
         val next = RemoteAttachmentCoordinator(HarnessSessionCarrier(nextChannel), backgroundScope, staging, recovery, draftState = shared)
         assertEquals(AttachmentState.OUTCOME_UNKNOWN, next.restoredDrafts().single().state)
-        try { next.promptContent(session, "draft"); fail("新连接不能重放旧上传") } catch (_: java.io.IOException) { }
+        assertEquals("REMOTE_ATTACHMENT_OUTCOME_UNKNOWN", assertFailsWith<IOException> {
+            next.promptContent(session, "draft")
+        }.message)
         assertTrue(nextChannel.calls.isEmpty())
         assertEquals(1, oldChannel.publications)
     }

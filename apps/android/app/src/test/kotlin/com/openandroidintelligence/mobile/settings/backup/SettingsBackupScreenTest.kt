@@ -11,7 +11,6 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.mobile.SettingsPresentation
-import com.openandroidintelligence.mobile.settings.backup.ImportConfirmationDialogForTest
 import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Rule

@@ -518,17 +518,17 @@ function waitEvent(predicate) {
 function businessTerminal(records, requestId) {
   for (const item of records) {
     if (item.type !== 'assistant/message') continue;
-    let content;
-    try { content = JSON.parse(item.json)?.event?.data?.message?.content; } catch { continue; }
-    if (!Array.isArray(content)) continue;
-    const text = content.find(part => part?.type === 'text')?.text;
-    if (typeof text !== 'string') continue;
     try {
-      const value = JSON.parse(text);
+      const content = JSON.parse(item.json)?.event?.data?.message?.content;
+      if (!Array.isArray(content)) continue;
+      const text = content.find(part => part?.type === 'text')?.text;
+      const value = typeof text === 'string' ? JSON.parse(text) : null;
       if (value?.request_id === requestId) return value;
-    } catch { /* 非终态正文不是业务回执。 */ }
+    } catch (error) {
+      // 普通正文不是业务回执，调用方会校验是否找到了目标请求的终态。
+      if (!(error instanceof SyntaxError)) throw error;
+    }
   }
-  return undefined;
 }
 try {
   await client.connect();

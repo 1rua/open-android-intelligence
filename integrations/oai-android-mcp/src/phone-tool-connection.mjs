@@ -14,19 +14,30 @@ const noSendMessages = {
 };
 const MAX_NOT_DISPATCHED_RECEIPTS = 512;
 
+function parseMetadataEnvelope(text) {
+  const cli = /^(phone\.capabilities|request\.status)[ \t]+--request-id[ \t]+([A-Za-z0-9_-]{16,128})[ \t]+(\{[\s\S]*\})$/u.exec(text);
+  try {
+    return cli ? { request_id: cli[2], op: cli[1], args: JSON.parse(cli[3]) } : JSON.parse(text);
+  } catch (error) {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  }
+}
+
+function isMetadataArgs(op, args) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return false;
+  const keys = Object.keys(args);
+  return (op === 'phone.capabilities' && keys.length === 0)
+    || (op === 'request.status' && keys.length === 2 && typeof args.targetRequestId === 'string' && typeof args.targetTaskSessionId === 'string');
+}
+
 function metadataPrompt(message) {
   if (typeof message !== 'string') return false;
-  const text = message.trim();
-  try {
-    const cli = /^(phone\.capabilities|request\.status)[ \t]+--request-id[ \t]+([A-Za-z0-9_-]{16,128})[ \t]+(\{[\s\S]*\})$/u.exec(text);
-    const envelope = cli ? { request_id: cli[2], op: cli[1], args: JSON.parse(cli[3]) } : JSON.parse(text);
-    if (!envelope || Object.keys(envelope).length !== 3) return false;
-    const { request_id, op, args } = envelope;
-    if (typeof request_id !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/u.test(request_id) || !args || typeof args !== 'object' || Array.isArray(args)) return false;
-    const keys = Object.keys(args);
-    return (op === 'phone.capabilities' && keys.length === 0)
-      || (op === 'request.status' && keys.length === 2 && typeof args.targetRequestId === 'string' && typeof args.targetTaskSessionId === 'string');
-  } catch { return false; }
+  const envelope = parseMetadataEnvelope(message.trim());
+  // 解析失败时仍由原连接门禁裁决，不能进入允许临时连接的只读路径。
+  if (!envelope || Object.keys(envelope).length !== 3) return false;
+  const { request_id: requestId, op, args } = envelope;
+  return typeof requestId === 'string' && /^[A-Za-z0-9_-]{16,128}$/u.test(requestId) && isMetadataArgs(op, args);
 }
 
 function protectedEndpoint(operation, input) {

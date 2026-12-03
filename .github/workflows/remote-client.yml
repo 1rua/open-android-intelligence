@@ -178,10 +178,61 @@ jobs:
       - name: CI planning helpers
         run: |
           python3 -m pytest -q -p no:cacheprovider tools/test_ci_planning.py tools/test_smart_test.py \
+            tools/test_ci_android_planning.py tools/test_ci_workflow_wiring.py \
             tools/test_android_jvm_reuse.py tools/test_android_app_performance.py \
-            tools/test_check_hardcoded_chinese.py tools/test_test_string_resources_integrity.py \
-            tools/test_verify_pr_source.py
+            tools/test_download_latest_apk.py \
+            tools/test_check_hardcoded_chinese.py tools/test_check_hardcoded_chinese_assertions.py \
+            tools/test_check_hardcoded_chinese_syntax.py tools/test_test_string_resources_integrity.py \
+            tools/test_verify_pr_source.py tools/e2e/test_e2e_results.py tools/e2e/test_adb_command.py \
+            e2e/android-cli/test_hermes_checkout.py \
+            apps/android/journeys/test_run_test_suite.py apps/android/journeys/test_journey_scenarios.py
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s apps/android/tools -p 'test_sync_release_tag.py'
+
+  quality:
+    name: 代码质量检查
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.18.0'
+          cache: npm
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/cache@v4
+        with:
+          path: .toolchains/code-quality/*.jar
+          key: quality-java-${{ runner.os }}-${{ hashFiles('tools/quality/install.sh') }}
+      - name: 安装固定版本的检查工具
+        run: |
+          npm ci --prefer-offline --no-audit --fund=false
+          make quality-tools
+      - name: 检查提交范围与门禁行为
+        env:
+          QUALITY_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          case "$QUALITY_BASE" in
+            ''|0000000000000000000000000000000000000000)
+              # 手动运行和新分支缺少 before，回查门禁加入前的提交，覆盖完整改动。
+              introduction=$(git log -1 --format=%H --diff-filter=A -- tools/quality/lint.sh)
+              QUALITY_BASE=$(git rev-parse --verify "${introduction:?没有质量门禁引入提交}^")
+              ;;
+          esac
+          if ! git diff --quiet "$QUALITY_BASE" HEAD -- plugins/ tools/quality/clippy.toml; then
+            rustup toolchain install 1.90.0 --profile minimal --component clippy --target wasm32-unknown-unknown
+          fi
+          npm run lint -- --base "$QUALITY_BASE"
+          .toolchains/code-quality/venv/bin/python -m unittest discover -s tools -p 'test_*quality*.py'
 
   remote-sources:
     name: Remote Fixed Source Integrity
@@ -521,6 +572,7 @@ jobs:
     needs:
       - changes
       - fast
+      - quality
       - remote-sources
       - remote
       # android-setup 必须在 gate 的依赖里：它失败时所有 android lane 都会

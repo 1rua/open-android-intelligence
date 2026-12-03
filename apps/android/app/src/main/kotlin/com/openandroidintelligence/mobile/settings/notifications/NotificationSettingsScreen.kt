@@ -1,6 +1,5 @@
 package com.openandroidintelligence.mobile.settings.notifications
 
-import android.app.NotificationManager
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.provider.Settings

@@ -1,7 +1,7 @@
 import { mkdir, writeFile, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildPackage, bytesToBase64url, sha256Hex } from "./build-package.js";
+import { buildPackage, bytesToBase64url } from "./build-package.js";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import type { PluginManifest } from "./manifest.js";
 import { referenceSigningKey, validateReferenceWasm } from "./reference-build-policy.js";
