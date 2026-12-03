@@ -2,6 +2,7 @@ package com.openandroidintelligence.mobile
 
 import android.content.Context
 import android.os.SystemClock
+import android.util.Log
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_HANDOFF_ATTACHMENT_WAIT_MILLIS
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_HANDOFF_RESULT_TIMEOUT_MILLIS
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
@@ -36,7 +37,10 @@ import com.openandroidintelligence.mobile.plugins.DeviceCapabilitySyncState
 import com.openandroidintelligence.mobile.plugins.ProductionPluginHost
 import com.openandroidintelligence.mobile.plugins.RemotePhoneControlComposition
 import java.io.File
+import java.io.IOException
+import java.security.GeneralSecurityException
 import java.security.MessageDigest
+import java.security.ProviderException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -1625,117 +1629,110 @@ class RemoteRuntime(
      * - 同一 Agent 下切换：严禁断开/重建底层连接或认证会话，复用现有通道与 Carrier，仅切换工作区上下文；
      * - 跨 Agent 切换：在锁内委托给 [selectAgentLocked]。
      */
-    fun selectWorkspace(workspace: RemoteWorkspace, initialThreadId: String? = null): Job {
+    fun selectWorkspace(workspace: RemoteWorkspace, initialThreadId: String? = null): Job =
+        launchWorkspaceSelection { ticket, lossEpochAtStart ->
+            selectWorkspaceLocked(workspace, initialThreadId, ticket, lossEpochAtStart)
+        }
+
+    private suspend fun selectWorkspaceLocked(
+        workspace: RemoteWorkspace,
+        initialThreadId: String?,
+        ticket: Long,
+        lossEpochAtStart: Long,
+    ) {
         val targetAgent = AgentKey.fromEndpointKey(workspace.endpoint.key)
-        return launchWorkspaceSelection { ticket, lossEpochAtStart ->
-            val currentAgent = agentConnection.value.activeAgent
-            if (currentAgent != targetAgent) {
-                selectAgentLocked(targetAgent, preferredWorkspace = workspace, initialThreadId = initialThreadId, ticket = ticket)
-                return@launchWorkspaceSelection
-            }
+        if (agentConnection.value.activeAgent != targetAgent) {
+            selectAgentLocked(targetAgent, preferredWorkspace = workspace, initialThreadId = initialThreadId, ticket = ticket)
+            return
+        }
+        val account = agentConnection.value.account ?: accountRuntime.account.value
+        if (account == null) {
+            fail(RemoteRpcException("ACCOUNT_AUTH_REQUIRED"))
+            return
+        }
+        if (resumeCurrentWorkspaceLocked(account, workspace, initialThreadId, ticket, lossEpochAtStart)) return
+        switchSameAgentWorkspaceLocked(account, workspace, initialThreadId, ticket, lossEpochAtStart)
+    }
 
-            val activeAccount = agentConnection.value.account ?: accountRuntime.account.value ?: run {
-                fail(RemoteRpcException("ACCOUNT_AUTH_REQUIRED"))
-                return@launchWorkspaceSelection
-            }
-            val currentChannel = channel
-            val currentOnlineCarrier = activeCarriers.firstOrNull { it.backend == targetAgent.backendId.value }
+    private suspend fun resumeCurrentWorkspaceLocked(
+        account: RemoteActiveAccount,
+        workspace: RemoteWorkspace,
+        initialThreadId: String?,
+        ticket: Long,
+        lossEpochAtStart: Long,
+    ): Boolean {
+        if (workspaceContext.value.activeWorkspace != workspace.endpoint.key) return false
+        val activeController = controller.value ?: return false
+        if (hotRepository?.isOnline == true) {
+            updateLayerStates(agentTransform = { it.withConnectedWorkspace() })
+            initialThreadId?.let(activeController::openThread)
+        } else {
+            launchInPlaceReconnectUnderLock(account, workspace, ticket, lossEpochAtStart, forceClientControl = false)
+        }
+        return true
+    }
 
-            // 若就是当前工作区：在线时先清空滞留错误态并打开目标会话，离线时就地重连
-            if (workspaceContext.value.activeWorkspace == workspace.endpoint.key) {
-                val activeCtrl = controller.value
-                if (activeCtrl != null && hotRepository?.isOnline == true) {
-                    updateLayerStates(
-                        agentTransform = {
-                            it.copy(
-                                phase = AgentConnectionPhase.CONNECTED,
-                                offlineConfirmed = false,
-                                reconnectingInPlace = false,
-                                errorCode = null,
-                            )
-                        },
-                    )
-                    initialThreadId?.let(activeCtrl::openThread)
-                    return@launchWorkspaceSelection
-                }
-                if (activeCtrl != null) {
-                    launchInPlaceReconnectUnderLock(activeAccount, workspace, ticket, lossEpochAtStart, forceClientControl = false)
-                    return@launchWorkspaceSelection
-                }
-            }
-
-            updateLayerStates(
-                agentTransform = { it.copy(busy = true, reconnectingInPlace = false, errorCode = null) },
-                workspaceTransform = { it.copy(models = null, modelBusy = false) },
-            )
-
-            try {
-                val reusableChannel = currentChannel?.takeIf {
-                    it.scope.hostDeviceId == targetAgent.hostId &&
-                        it.scope.accountId == activeAccount.accountId &&
-                        (hotRepository?.isOnline == true || agentConnection.value.phase == AgentConnectionPhase.CONNECTED)
-                }
-                val reusableCarrier = if (reusableChannel != null) {
-                    currentOnlineCarrier ?: carriers(reusableChannel).firstOrNull { it.backend == targetAgent.backendId.value }
-                } else null
-
-                if (reusableChannel != null && reusableCarrier != null) {
-                    // 在线复用底层通道与 Carrier！只更换工作区上下文与控制器
-                    val resolvedWorkspace = workspaceContext.value.workspaces
-                        .firstOrNull { it.endpoint.key == workspace.endpoint.key } ?: workspace
-                    switchWorkspaceControllerLocked(
-                        account = activeAccount,
-                        channel = reusableChannel,
-                        carrier = reusableCarrier,
-                        workspace = resolvedWorkspace,
-                        initialThreadId = initialThreadId,
-                    )
-                    updateLayerStates(
-                        agentTransform = {
-                            it.copy(
-                                phase = AgentConnectionPhase.CONNECTED,
-                                offlineConfirmed = false,
-                                reconnectingInPlace = false,
-                                busy = false,
-                                errorCode = null,
-                            )
-                        },
-                        workspaceTransform = { current ->
-                            val list = if (current.workspaces.any { it.endpoint.key == resolvedWorkspace.endpoint.key }) {
-                                current.workspaces
-                            } else {
-                                current.workspaces + resolvedWorkspace
-                            }
-                            current.copy(
-                                agentKey = targetAgent,
-                                workspaces = list,
-                                activeWorkspace = resolvedWorkspace.endpoint.key,
-                            )
-                        },
-                    )
-                    controller.value?.let { ctrl ->
-                        refreshModels(ctrl.state.value.activeThreadId)
-                    }
-                    hydrateWorkspaces(force = false)
-                } else {
-                    // 同 Agent 处于离线状态时切换工作区：先就地切换本地镜像视图，再后台静默建链
-                    switchOfflineWorkspaceOnlyLocked(workspace, initialThreadId)
-                    launchInPlaceReconnectUnderLock(activeAccount, workspace, ticket, lossEpochAtStart, forceClientControl = false)
-                }
-            } catch (failure: Exception) {
-                if (failure.isTrueCancellation()) throw failure
-                if (switchGeneration.get() != ticket) return@launchWorkspaceSelection
+    private suspend fun switchSameAgentWorkspaceLocked(
+        account: RemoteActiveAccount,
+        workspace: RemoteWorkspace,
+        initialThreadId: String?,
+        ticket: Long,
+        lossEpochAtStart: Long,
+    ) {
+        updateLayerStates(
+            agentTransform = { it.copy(busy = true, reconnectingInPlace = false, errorCode = null) },
+            workspaceTransform = { it.copy(models = null, modelBusy = false) },
+        )
+        try {
+            runWorkspaceOperation(onFailure = { failure ->
+                if (switchGeneration.get() != ticket) return
                 val terminal = workspaceAuthorizationFailure(errorCodeOf(failure))
                 if (terminal != null) handleAuthRevoked(terminal) else fail(failure)
-            } finally {
-                withContext(NonCancellable) {
-                    if (switchGeneration.get() == ticket) {
-                        updateLayerStates(agentTransform = { it.copy(busy = false) })
-                    }
-                }
+            }) {
+                if (reuseOnlineWorkspaceLocked(account, workspace, initialThreadId)) return
+                switchOfflineWorkspaceOnlyLocked(workspace, initialThreadId)
+                launchInPlaceReconnectUnderLock(account, workspace, ticket, lossEpochAtStart, forceClientControl = false)
+            }
+        } finally {
+            withContext(NonCancellable) {
+                if (switchGeneration.get() == ticket) updateLayerStates(agentTransform = { it.copy(busy = false) })
             }
         }
     }
+
+    private suspend fun reuseOnlineWorkspaceLocked(
+        account: RemoteActiveAccount,
+        workspace: RemoteWorkspace,
+        initialThreadId: String?,
+    ): Boolean {
+        val key = workspace.endpoint.key
+        val reusableChannel = channel?.takeIf {
+            it.scope.hostDeviceId == key.hostId && it.scope.accountId == account.accountId &&
+                (hotRepository?.isOnline == true || agentConnection.value.phase == AgentConnectionPhase.CONNECTED)
+        } ?: return false
+        val reusableCarrier = activeCarriers.firstOrNull { it.backend == key.backendId.value }
+            ?: carriers(reusableChannel).firstOrNull { it.backend == key.backendId.value } ?: return false
+        val resolved = workspaceContext.value.workspaces.firstOrNull { it.endpoint.key == key } ?: workspace
+        switchWorkspaceControllerLocked(account, reusableChannel, reusableCarrier, resolved, initialThreadId)
+        updateLayerStates(
+            agentTransform = { it.withConnectedWorkspace(busy = false) },
+            workspaceTransform = { current ->
+                val workspaces = if (current.containsWorkspace(key)) current.workspaces else current.workspaces + resolved
+                current.copy(agentKey = AgentKey.fromEndpointKey(key), workspaces = workspaces, activeWorkspace = key)
+            },
+        )
+        controller.value?.let { refreshModels(it.state.value.activeThreadId) }
+        hydrateWorkspaces(force = false)
+        return true
+    }
+
+    private fun AgentConnectionState.withConnectedWorkspace(busy: Boolean = this.busy): AgentConnectionState = copy(
+        phase = AgentConnectionPhase.CONNECTED,
+        offlineConfirmed = false,
+        reconnectingInPlace = false,
+        busy = busy,
+        errorCode = null,
+    )
 
     /** 自动拉取当前 Agent 下的工作区与会话列表。 */
     fun hydrateWorkspaces(force: Boolean = false): Job = workspaceHydration.hydrate(force)
@@ -3304,12 +3301,33 @@ class RemoteRuntime(
     private fun readWorkspaceOrganizationsSnapshot(workspaces: List<RemoteWorkspace>): Map<EndpointKey, ConversationOrganization> =
         workspaces.associate { workspace ->
             val key = workspace.endpoint.key
-            val stored = runCatching { readLocalOrganization(conversationScope(key)) }.getOrElse {
-                android.util.Log.w("RemoteRuntime", "WORKSPACE_ORGANIZATION_READ_FAILED")
-                ConversationOrganization()
-            }
-            key to stored
+            key to readWorkspaceOrganizationOrDefault(key)
         }
+
+    private fun readWorkspaceOrganizationOrDefault(key: EndpointKey): ConversationOrganization = try {
+        readLocalOrganization(conversationScope(key))
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: IOException) {
+        defaultWorkspaceOrganization(failure)
+    } catch (failure: GeneralSecurityException) {
+        defaultWorkspaceOrganization(failure)
+    } catch (failure: ProviderException) {
+        defaultWorkspaceOrganization(failure)
+    } catch (failure: SecurityException) {
+        defaultWorkspaceOrganization(failure)
+    } catch (failure: ClassCastException) {
+        defaultWorkspaceOrganization(failure)
+    } catch (failure: IllegalArgumentException) {
+        defaultWorkspaceOrganization(failure)
+    } catch (failure: IllegalStateException) {
+        defaultWorkspaceOrganization(failure)
+    }
+
+    private fun defaultWorkspaceOrganization(failure: Throwable): ConversationOrganization {
+        Log.w("RemoteRuntime", "WORKSPACE_ORGANIZATION_READ_FAILED", failure)
+        return ConversationOrganization()
+    }
 
     /** 按工作区保存会话顺序，允许当前工作区以外的排序直接落到本地。 */
     fun reorderWorkspaceThreads(workspaceKey: String, orderedIds: List<String>): Job =

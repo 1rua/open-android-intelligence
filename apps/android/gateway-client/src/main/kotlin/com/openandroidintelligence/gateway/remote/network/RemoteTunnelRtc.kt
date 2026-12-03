@@ -16,6 +16,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -157,6 +158,26 @@ internal data class HostRtcOpen(
     val carrier: RtcDataChannelTransport,
     val measuredTransport: RemoteTransportType?,
 )
+
+/** 数据通道已打开时，统计暂不可用只影响路由观测。 */
+internal suspend fun RemoteRtcPeerSession.readInitialRtcTransport(): RemoteTransportType? = try {
+    RemoteTransportType.fromWireValue(selectedTransport())?.takeUnless { it == RemoteTransportType.RELAY }
+} catch (failure: TimeoutCancellationException) {
+    currentCoroutineContext().ensureActive()
+    logRtcFailure("RTC_INITIAL_ROUTE_TIMEOUT", failure)
+    null
+} catch (failure: RemoteRpcException) {
+    if (failure.code != "RTC_SELECTED_PAIR_UNAVAILABLE") throw failure
+    logRtcFailure("RTC_INITIAL_ROUTE_UNAVAILABLE", failure)
+    null
+}
+
+internal fun negotiatedRtcWireValue(measured: RemoteTransportType?, allowed: List<String>): String? = when {
+    measured == null -> null
+    measured.wireValue in allowed -> measured.wireValue
+    measured == RemoteTransportType.LAN && "p2p" in allowed -> "p2p"
+    else -> null
+}
 
 internal suspend fun RemoteRtcPeerSession.acceptRtcSignal(type: String, payload: JsonValue.JObject) {
     when (type) {

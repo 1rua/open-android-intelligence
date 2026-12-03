@@ -605,6 +605,7 @@ class AssistantBridgeService : Service() {
             token = client.token,
             turnFileChanges = state?.turnFileChangesByGeneration.orEmpty(),
             send = client.reply::send,
+            protectedMessageId = client.protectedReplyId,
         ) {
             if (clients.remove(client.reply.binder, client)) releaseClient(client)
         }
@@ -626,8 +627,8 @@ class AssistantBridgeService : Service() {
         visibleEntries.lastOrNull { !it.isUser && !it.executionFact &&
             (it.isStreaming || it.presentation?.origin == com.openandroidintelligence.conversation.model.StreamPresentationOrigin.LIVE)
         }?.let { client.protectedReplyId = it.key }
-        val (budgeted, truncated) = AssistantWireBudget.applyBudget(trimmed, client.protectedReplyId)
-        return budgeted to (truncated || trimmed.size < visibleEntries.size)
+        val prepared = AssistantWireBudget.prepareTimeline(trimmed, client.protectedReplyId)
+        return prepared to (trimmed.size < visibleEntries.size)
     }
 
     private fun buildAssistantState(

@@ -19,4 +19,18 @@ class NeutralJsonTest {
         for (text in listOf("""{"limit":0}""", """{"limit":1.5}""", """{"limit":3,"private":true}"""))
             assertFalse(CapabilitySchemaValidator.accepts(schema, Json.parse(text)))
     }
+
+    @Test
+    fun unicodeEscapeRequiresFourHexDigits() {
+        for (digits in listOf("", "1", "12", "123")) {
+            val truncated = "\"\\u$digits"
+            val failure = assertThrows(JsonError::class.java) { Json.parse(truncated) }
+            assertEquals("Truncated unicode escape at offset 3", failure.message)
+            assertThrows(JsonError::class.java) { Json.parse("$truncated\"") }
+        }
+        for (digits in listOf("00x0", "+001", "-001", "\uFF21001")) {
+            assertThrows(JsonError::class.java) { Json.parse("\"\\u$digits\"") }
+        }
+        assertEquals(JsonValue.JString("aJ"), Json.parse("\"\\u0061\\u004a\""))
+    }
 }

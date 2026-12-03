@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.onCompletion
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -32,7 +33,8 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     private data class PermissionPreset(val value: String, val order: Long)
     private data class PermissionEvidence(
         val methodRejected: Boolean = false,
-        val presets: Map<String, PermissionPreset> = emptyMap(),
+        // 空值表示本连接创建成功，权限先使用默认预设。
+        val sessions: Map<String, PermissionPreset?> = emptyMap(),
     )
 
     private val sessionPreparations = ConcurrentHashMap<String, SessionPreparation>()
@@ -53,9 +55,13 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         }
     }
     override val capabilities: Set<SessionCapability>
-        get() = if (baseCapabilities.isNotEmpty() && permissionAdvertised && !permissionEvidence.value.methodRejected) {
-            baseCapabilities + SessionCapability.PERMISSION_PRESETS
-        } else baseCapabilities
+        get() {
+            val evidence = permissionEvidence.value
+            val supportsPermissions = permissionAdvertised || evidence.sessions.isNotEmpty()
+            return if (baseCapabilities.isNotEmpty() && supportsPermissions && !evidence.methodRejected) {
+                baseCapabilities + SessionCapability.PERMISSION_PRESETS
+            } else baseCapabilities
+        }
 
     private suspend fun call(
         method: String, params: JsonValue.JObject, transfer: Boolean = false, beforeDispatch: (suspend () -> Unit)? = null,
@@ -99,6 +105,12 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         val result = call("session/new", obj("cwd" to workspace.path, "backend" to backend, "mcpServers" to emptyList<Any>()))
         val sessionId = result.requiredText("sessionId")
         sessionPreparations[sessionId] = SessionPreparation(loaded = true)
+        if (baseCapabilities.isNotEmpty() && !permissionAdvertised) {
+            permissionEvidence.update { current ->
+                if (current.methodRejected || sessionId in current.sessions) current
+                else current.copy(sessions = current.sessions + (sessionId to null))
+            }
+        }
         return RemoteSessionRow(sessionId, "", 0, 0)
     }
 
@@ -156,15 +168,16 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
 
     private fun PermissionEvidence.permissionFor(sessionId: String): SessionPermissionState {
         if (methodRejected) return unsupportedAcpPermission
-        val preset = presets[sessionId]?.value
-        return if (permissionAdvertised || preset != null) standardPermissionState(preset) else unsupportedAcpPermission
+        return if (permissionAdvertised || sessionId in sessions) {
+            standardPermissionState(sessions[sessionId]?.value)
+        } else unsupportedAcpPermission
     }
 
     private fun recordPermissionPreset(sessionId: String, preset: String, order: Long): PermissionEvidence =
         permissionEvidence.updateAndGet { current ->
-            val previous = current.presets[sessionId]
+            val previous = current.sessions[sessionId]
             if (current.methodRejected || (previous != null && previous.order >= order)) current
-            else current.copy(presets = current.presets + (sessionId to PermissionPreset(preset, order)))
+            else current.copy(sessions = current.sessions + (sessionId to PermissionPreset(preset, order)))
         }
 
     override fun follow(sessionId: String): Flow<JsonValue> = wire.stream(

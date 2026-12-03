@@ -126,6 +126,93 @@ class AssistantBridgeProtocolFileChangesTest {
         assertTrue(decodeTurnFileChanges(requireNotNull(decodeState("""{"version":2,"connected":true}"""))).isEmpty())
     }
 
+    @Test
+    fun oversizedMetadataKeepsRecentTurnsAndExplicitEmptyAuthoritativeDiff() {
+        val changes = (0 until 100).associate { turn -> "turn-$turn" to longPathSummary(turn) } +
+            ("turn-empty" to AssistantTurnFileChangeSummaryDto(authoritativeTurnDiff = true))
+        val timeline = changes.map { (generation, summary) ->
+            val tool = AssistantExecutionStepDto(fileChanges = summary.files)
+            AssistantTimelineEntryDto(
+                id = generation, generationId = generation,
+                executionSteps = listOf(tool), timelineSteps = listOf(AssistantTimelineStepDto("tool_call", "edit", tool = tool)),
+            )
+        }
+        val state = AssistantStateDto(generationId = "turn-empty", timeline = timeline, turnFileChangesByGeneration = changes)
+
+        val payload = encodeState(state)
+        val decoded = requireNotNull(decodeState(payload))
+
+        assertEquals(payload, encodeState(state))
+        assertTrue(payload.length * Char.SIZE_BYTES < 512 * 1024)
+        assertTrue(decoded.timelineTruncated)
+        assertEquals("turn-empty", decoded.timeline.last().generationId)
+        assertEquals(changes.getValue("turn-empty"), decoded.turnFileChangesByGeneration["turn-empty"])
+        assertEquals(changes.getValue("turn-99").files.map { it.withoutBodies() },
+            decoded.turnFileChangesByGeneration.getValue("turn-99").files)
+        assertFalse(decoded.turnFileChangesByGeneration.containsKey("turn-0"))
+        assertFalse(decoded.timeline.any { it.generationId == "turn-0" })
+        assertTrue(files(decoded).all { it == it.withoutBodies() })
+    }
+
+    @Test
+    fun wholeFrameRemovesDiffBodiesBeforeDroppingHistoryThatStillFits() {
+        val summary = AssistantTurnFileChangeSummaryDto((0 until 8).map { file("$it") }, 192, 8, true)
+        val timeline = listOf(
+            AssistantTimelineEntryDto(id = "older", text = "a".repeat(245_000)),
+            AssistantTimelineEntryDto(id = "latest", generationId = "turn"),
+        )
+        val state = AssistantStateDto(timeline = timeline, turnFileChangesByGeneration = mapOf("turn" to summary))
+
+        val decoded = requireNotNull(decodeState(encodeState(state)))
+
+        assertEquals(timeline, decoded.timeline)
+        assertFalse(decoded.timelineTruncated)
+        assertEquals(summary.copy(files = summary.files.map { it.withoutBodies() }),
+            decoded.turnFileChangesByGeneration.getValue("turn"))
+    }
+
+    @Test
+    fun aSingleOversizedTurnCanKeepAPartialNonAuthoritativeSummary() {
+        val summary = longPathSummary(0).copy(files = (0 until 40).map { index ->
+            AssistantFileChangeDto(path = "$index/" + "\\".repeat(6_000), addedLines = 1, removedLines = 0)
+        })
+        val state = AssistantStateDto(generationId = "turn", turnFileChangesByGeneration = mapOf("turn" to summary))
+
+        val payload = encodeState(state)
+        val preview = requireNotNull(decodeState(payload)).turnFileChangesByGeneration.getValue("turn")
+
+        assertTrue(payload.length * Char.SIZE_BYTES < 512 * 1024)
+        assertTrue(preview.files.size in 1 until summary.files.size)
+        assertFalse(preview.authoritativeTurnDiff)
+        assertEquals(summary.files.take(preview.files.size), preview.files)
+    }
+
+    @Test
+    fun wholeFrameCountsEscapedTextOutsideFileChanges() {
+        val state = AssistantStateDto(
+            sessionId = "session",
+            timeline = listOf(AssistantTimelineEntryDto(id = "latest", text = "hello")),
+            notice = AssistantNoticeDto("TEST", "\n".repeat(200_000)),
+        )
+
+        val payload = encodeState(state)
+        val decoded = requireNotNull(decodeState(payload))
+
+        assertTrue(payload.length * Char.SIZE_BYTES < 512 * 1024)
+        assertEquals(state.sessionId, decoded.sessionId)
+        assertEquals(state.timeline, decoded.timeline)
+    }
+
+    private fun longPathSummary(turn: Int) = AssistantTurnFileChangeSummaryDto(
+        files = (0 until 40).map { index ->
+            file("$turn/$index").copy(
+                path = "$turn/$index/" + "a".repeat(160), oldPath = "$turn/$index/" + "b".repeat(160),
+                unifiedDiff = "@@ -1 +1 @@\n-old\n+new\n",
+            )
+        },
+        totalAddedLines = 40, totalRemovedLines = 40, authoritativeTurnDiff = true,
+    )
+
     private fun file(id: String) = AssistantFileChangeDto(
         path = "src/$id.txt",
         oldPath = "old/$id.txt",

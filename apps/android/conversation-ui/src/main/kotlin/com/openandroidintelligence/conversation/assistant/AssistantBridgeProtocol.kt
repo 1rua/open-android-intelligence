@@ -323,11 +323,11 @@ data class AssistantStateDto(
 // 序列化
 // ---------------------------------------------------------------------------
 
-/** 把状态编码为 JSON；失败时抛出，由调用方决定是否重试。 */
-fun encodeState(state: AssistantStateDto): String =
-    stateToJson(AssistantWireBudget.applyFileChangesBudget(state)).toString()
+/** 把状态编码为有整帧预算的 JSON。重试使用更小的预算并省略补丁正文。 */
+fun encodeState(state: AssistantStateDto, protectedMessageId: String? = null, retry: Boolean = false): String =
+    AssistantBridgeFrameBudget(retry, protectedMessageId).encode(state)
 
-private fun stateToJson(state: AssistantStateDto): JSONObject = JSONObject().apply {
+internal fun stateToJson(state: AssistantStateDto): JSONObject = JSONObject().apply {
     put("version", state.version)
     put("revision", state.revision)
     put("connected", state.connected)
@@ -627,6 +627,8 @@ object AssistantWireBudget {
     const val MAX_TEXT_CHARS = 32_000
     const val MAX_ENTRIES = 200
     const val MAX_PAYLOAD_BYTES = 512 * 1024
+    const val MAX_STATE_FRAME_BYTES = 512 * 1024
+    const val MAX_RETRY_STATE_FRAME_BYTES = 128 * 1024
     const val MAX_FILE_CHANGE_DIFF_BYTES = 8 * 1024
     const val MAX_FRAME_FILE_CHANGES_BYTES = 48 * 1024
 
@@ -636,34 +638,7 @@ object AssistantWireBudget {
     fun applyBudget(entries: List<TimelineEntry>, protectedMessageId: String? = null): Pair<List<TimelineEntry>, Boolean> {
         if (entries.isEmpty()) return emptyList<TimelineEntry>() to false
         val lastIndex = entries.lastIndex
-        val adjusted = entries.mapIndexed { index, entry ->
-            // 流式尾条是仍在增长的增量，截掉中段会隐藏最新内容；尾条正文必须完整送达。
-            val streamingTail = (index == lastIndex && entry.isStreaming) || entry.key == protectedMessageId
-            if (streamingTail) entry else {
-                val originalText = entry.text
-                entry.copy(
-                    text = truncateText(originalText),
-                    presentation = entry.presentation?.let { presentation ->
-                        presentation.copy(snapshotTextLength = rebaseTruncatedOffset(presentation.snapshotTextLength, originalText))
-                    },
-                    reasoning = entry.reasoning.map {
-                        it.copy(
-                            text = truncateText(it.text),
-                            bodyOffset = rebaseTruncatedOffset(it.bodyOffset, originalText),
-                        )
-                    },
-                    timelineSteps = entry.timelineSteps.map { step ->
-                        val rebasedOffset = rebaseTruncatedOffset(step.bodyOffset, originalText)
-                        when (step) {
-                            is com.openandroidintelligence.conversation.model.ExecutionTimelineStep.ThinkingStep ->
-                                step.copy(text = truncateText(step.text), bodyOffset = rebasedOffset)
-                            is com.openandroidintelligence.conversation.model.ExecutionTimelineStep.ToolCallStep ->
-                                step.withBodyOffset(rebasedOffset)
-                        }
-                    },
-                )
-            }
-        }
+        val adjusted = prepareTimeline(entries, protectedMessageId)
 
         // 先按条数封顶；保留最新条目，因此流式尾条必然留下。
         val protectedIndex = adjusted.indexOfFirst { it.key == protectedMessageId }.takeIf { it >= 0 } ?: lastIndex
@@ -691,6 +666,35 @@ object AssistantWireBudget {
         }
 
         return adjusted.subList(start, adjusted.size).toList() to dropped
+    }
+
+    /** 只整理条目正文，实际发送时再和文件变更、会话状态共用整帧预算。 */
+    fun prepareTimeline(entries: List<TimelineEntry>, protectedMessageId: String?): List<TimelineEntry> =
+        entries.mapIndexed { index, entry ->
+            val streamingTail = index == entries.lastIndex && entry.isStreaming
+            if (streamingTail || entry.key == protectedMessageId) entry else truncateTimelineEntry(entry)
+        }
+
+    private fun truncateTimelineEntry(entry: TimelineEntry): TimelineEntry {
+        val original = entry.text
+        return entry.copy(
+            text = truncateText(original),
+            presentation = entry.presentation?.let {
+                it.copy(snapshotTextLength = rebaseTruncatedOffset(it.snapshotTextLength, original))
+            },
+            reasoning = entry.reasoning.map {
+                it.copy(text = truncateText(it.text), bodyOffset = rebaseTruncatedOffset(it.bodyOffset, original))
+            },
+            timelineSteps = entry.timelineSteps.map { step ->
+                val offset = rebaseTruncatedOffset(step.bodyOffset, original)
+                when (step) {
+                    is com.openandroidintelligence.conversation.model.ExecutionTimelineStep.ThinkingStep ->
+                        step.copy(text = truncateText(step.text), bodyOffset = offset)
+                    is com.openandroidintelligence.conversation.model.ExecutionTimelineStep.ToolCallStep ->
+                        step.withBodyOffset(offset)
+                }
+            },
+        )
     }
 
     /** 测量一组条目编码成时间线 JSON 的实际字节数；与 [applyBudget] 共用同一编码。 */

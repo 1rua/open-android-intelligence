@@ -333,7 +333,7 @@ class WorkbenchController(
     // Native tool observations are view facts, not Assistant messages. They must
     // never enter mirrored history or its message/content revision domain.
     private val executionFacts = LinkedHashMap<Pair<String, String>, NativeExecutionFacts>()
-    private val turnFileChanges = LinkedHashMap<Pair<String, String>, TurnFileChangeSummary>()
+    private val turnFileChanges = WorkbenchTurnFileChanges(MAX_TURN_FILE_CHANGES)
     private val provisionalGenerationAliases = LinkedHashMap<Pair<String, String>, String>()
     private val executionStepArrivalOrder = LinkedHashMap<Triple<String, String, String>, Long>()
     private val mirroredArrivalOrder = LinkedHashMap<Pair<String, String>, Long>()
@@ -573,25 +573,8 @@ class WorkbenchController(
         while (provisionalGenerationAliases.size > MAX_PROVISIONAL_GENERATION_ALIASES) {
             provisionalGenerationAliases.remove(provisionalGenerationAliases.keys.first())
         }
-        migrateTurnFileChangesAlias(conversationId, provisionalGenId, authoritativeGenId)
+        turnFileChanges.migrateAlias(conversationId, provisionalGenId, authoritativeGenId)
     }
-
-    private fun migrateTurnFileChangesAlias(
-        conversationId: String,
-        provisionalGenId: String,
-        authoritativeGenId: String,
-    ) {
-        val provSummary = turnFileChanges.remove(conversationId to provisionalGenId) ?: return
-        val targetKey = conversationId to authoritativeGenId
-        mergeTurnFileChangeSummary(turnFileChanges[targetKey], provSummary)?.let { merged ->
-            turnFileChanges[targetKey] = merged
-        }
-    }
-
-    private fun mergeTurnFileChangeSummary(
-        existing: TurnFileChangeSummary?,
-        incoming: TurnFileChangeSummary,
-    ): TurnFileChangeSummary? = workbenchMergeTurnFileChangeSummary(existing, incoming)
 
     private fun recordTurnFileChanges(event: VerifiedConversationEvent.TurnFileChangesUpdated) {
         recordTurnFileChanges(
@@ -604,14 +587,10 @@ class WorkbenchController(
     private fun recordTurnFileChangesSnapshot(
         conversationId: String,
         snapshots: Map<String, TurnFileChangeSummary>,
+        snapshotBaseVersion: Long,
     ) {
-        if (snapshots.isEmpty()) return
         snapshots.forEach { (generationId, summary) ->
-            recordTurnFileChanges(
-                conversationId = conversationId,
-                rawGenId = generationId,
-                summary = summary,
-            )
+            recordTurnFileChanges(conversationId, generationId, summary, snapshotBaseVersion)
         }
     }
 
@@ -619,22 +598,18 @@ class WorkbenchController(
         conversationId: String,
         rawGenId: String,
         summary: TurnFileChangeSummary,
+        snapshotBaseVersion: Long? = null,
     ) {
         if (rawGenId.isBlank()) return
         val incomingStepIds = workbenchFileChangeStepIds(summary)
         val targetGenId = fileChangeTargetGeneration(conversationId, rawGenId, incomingStepIds)
         if (!ToolCallPairing.isProvisionalGenerationId(rawGenId)) {
-            val aliases = workbenchFileChangeAliases(
-                conversationId, rawGenId, incomingStepIds, provisionalGenerationAliases, turnFileChanges,
+            val aliases = turnFileChanges.aliases(
+                conversationId, rawGenId, incomingStepIds, provisionalGenerationAliases,
             )
             aliases.forEach { rememberProvisionalGenerationAlias(conversationId, it, rawGenId) }
         }
-        val targetKey = conversationId to targetGenId
-        val merged = mergeTurnFileChangeSummary(turnFileChanges[targetKey], summary) ?: return
-        turnFileChanges[targetKey] = merged
-        while (turnFileChanges.size > MAX_TURN_FILE_CHANGES) {
-            turnFileChanges.remove(turnFileChanges.keys.first())
-        }
+        turnFileChanges.record(conversationId to targetGenId, summary, snapshotBaseVersion)
     }
 
     private fun fileChangeTargetGeneration(
@@ -655,7 +630,7 @@ class WorkbenchController(
     }
 
     private fun projectTurnFileChanges(threadId: String?): Map<String, TurnFileChangeSummary> =
-        workbenchProjectTurnFileChanges(threadId, turnFileChanges)
+        turnFileChanges.project(threadId)
 
     private fun rememberExecutionTerminal(threadId: String, generationId: String,
         terminal: GenerationState = GenerationState.COMPLETED): Boolean {
@@ -1719,7 +1694,7 @@ class WorkbenchController(
         userRenamedThreads.remove(threadId)
         creationReceipts.remove(threadId)
         executionFacts.keys.removeAll { it.first == threadId }
-        turnFileChanges.keys.removeAll { it.first == threadId }
+        turnFileChanges.removeThread(threadId)
         provisionalGenerationAliases.keys.removeAll { it.first == threadId }
         executionStepArrivalOrder.keys.removeAll { it.first == threadId }
         mirroredArrivalOrder.keys.removeAll { it.first == threadId }
@@ -2606,27 +2581,25 @@ class WorkbenchController(
         isActive && activeThreadId == threadId && threadEpoch == epoch
 
     private suspend fun CoroutineScope.syncOpenedHistory(threadId: String, openEpoch: Long) {
-        val result = readLoggedRemoteHistory(threadId, openEpoch)
-        if (!isCurrentTimelineRequest(threadId, openEpoch)) return
-        result.fold(
-            onSuccess = { page ->
-                if (!isCurrentTimelineRequest(threadId, openEpoch)) return
-                applyOpenedHistory(threadId, openEpoch, page)
-            },
-            onFailure = { cause ->
-                if (!isCurrentTimelineRequest(threadId, openEpoch)) return
-                publishHistoryFailure(threadId, openEpoch, cause)
-            },
-        )
+        turnFileChanges.withHistoryRead(threadId) { snapshotBaseVersion ->
+            val result = readLoggedRemoteHistory(threadId, openEpoch)
+            if (!isCurrentTimelineRequest(threadId, openEpoch)) return@withHistoryRead
+            result.fold(
+                onSuccess = { page -> applyOpenedHistory(threadId, openEpoch, page, snapshotBaseVersion) },
+                onFailure = { cause -> publishHistoryFailure(threadId, openEpoch, cause) },
+            )
+        }
     }
 
-    private fun CoroutineScope.applyOpenedHistory(threadId: String, openEpoch: Long, page: TimelinePage) {
+    private fun CoroutineScope.applyOpenedHistory(
+        threadId: String, openEpoch: Long, page: TimelinePage, snapshotBaseVersion: Long,
+    ) {
         val rows = snapshotProjectionRows(threadId,page)
         scheduleHistoricalMedia(threadId,rows)
         rows.sortedWith(timelineMessageOrderComparator).forEach { rawMessage ->
             applyOpenedHistoryMessage(threadId, rawMessage)
         }
-        recordTurnFileChangesSnapshot(threadId, page.turnFileChanges)
+        recordTurnFileChangesSnapshot(threadId, page.turnFileChanges, snapshotBaseVersion)
         maybeArmCreationGraceFromTimeline(threadId)
         if (openingHistoryEpoch == openEpoch) openingHistoryEpoch = null
         incompleteHistoryEpoch = openEpoch.takeUnless { page.hasCompleteHistory }
@@ -5451,7 +5424,7 @@ class WorkbenchController(
         sendAtomsByThread.remove(id)
         turnFailureRows.keys.removeAll { it.first == id }
         executionFacts.keys.removeAll { it.first == id }
-        turnFileChanges.keys.removeAll { it.first == id }
+        turnFileChanges.removeThread(id)
         provisionalGenerationAliases.keys.removeAll { it.first == id }
         executionStepArrivalOrder.keys.removeAll { it.first == id }
         mirroredArrivalOrder.keys.removeAll { it.first == id }
@@ -5912,14 +5885,22 @@ class WorkbenchController(
         timelineJob?.cancel()
         timelineJob = workScope.launch {
             if (!restoreLocalTimeline(threadId) || !canContinueRemoteHistory(remoteEpoch)) return@launch
+            reloadRemoteHistory(threadId, remoteEpoch)
+        }
+    }
+
+    private suspend fun CoroutineScope.reloadRemoteHistory(threadId: String, remoteEpoch: Long) {
+        turnFileChanges.withHistoryRead(threadId) { snapshotBaseVersion ->
             val result = readLoggedRemoteHistory(threadId, remoteEpoch)
-            if (!isCurrentTimelineRequest(threadId, remoteEpoch)) return@launch
-            result.onSuccess { page ->
-                if (!isCurrentTimelineRequest(threadId, remoteEpoch)) return@launch
-                val deletedIds = prepareReloadDeletions(threadId, page)
-                if (!isCurrentTimelineRequest(threadId, remoteEpoch)) return@launch
-                applyReloadedHistory(threadId, remoteEpoch, page, deletedIds)
-            }.onFailure { cause -> publishHistoryFailure(threadId, remoteEpoch, cause) }
+            if (!isCurrentTimelineRequest(threadId, remoteEpoch)) return@withHistoryRead
+            result.fold(
+                onSuccess = { page ->
+                    val deletedIds = prepareReloadDeletions(threadId, page)
+                    if (!isCurrentTimelineRequest(threadId, remoteEpoch)) return@fold
+                    applyReloadedHistory(threadId, remoteEpoch, page, deletedIds, snapshotBaseVersion)
+                },
+                onFailure = { cause -> publishHistoryFailure(threadId, remoteEpoch, cause) },
+            )
         }
     }
 
@@ -5944,7 +5925,7 @@ class WorkbenchController(
     }
 
     private fun CoroutineScope.applyReloadedHistory(
-        threadId: String, remoteEpoch: Long, page: TimelinePage, deletedIds: Set<String>,
+        threadId: String, remoteEpoch: Long, page: TimelinePage, deletedIds: Set<String>, snapshotBaseVersion: Long,
     ) {
         reconcileDeletedRecoveryUnits(threadId)
         deletedIds.forEach { id -> mirrored.remove(id); mirroredRevisions.remove(id); messageStatusesById.remove(id) }
@@ -5955,7 +5936,7 @@ class WorkbenchController(
         rows.sortedWith(timelineMessageOrderComparator).forEach { rawMessage ->
             if (applyReloadedHistoryMessage(threadId, rawMessage)) receivedConfirmedAssistantForCurrentTurn = true
         }
-        recordTurnFileChangesSnapshot(threadId, page.turnFileChanges)
+        recordTurnFileChangesSnapshot(threadId, page.turnFileChanges, snapshotBaseVersion)
         maybeArmCreationGraceFromTimeline(threadId)
         if (openingHistoryEpoch == remoteEpoch) openingHistoryEpoch = null
         incompleteHistoryEpoch = remoteEpoch.takeUnless { page.hasCompleteHistory }
@@ -6043,20 +6024,21 @@ class WorkbenchController(
     }
 
     /** 本地完整历史可先显示。在线冷切换时，部分缓存先并入时间线，等待远端历史。 */
-    private suspend fun restoreLocalTimeline(threadId: String): Boolean {
-        val expectedEpoch = threadEpoch
-        return timelineLoadResult {
-            val cached = readLocalTimeline(threadId, expectedEpoch)
-            currentCoroutineContext().ensureActive()
-            if (closed || activeThreadId != threadId || threadEpoch != expectedEpoch) return false
-            cached?.let { applyLocalHistory(threadId, it) }
-            publishLocalHistory(threadId, expectedEpoch, cached)
-            true
-        }.getOrElse { failure ->
-            reportLocalHistoryFailure(threadId, expectedEpoch, failure)
-            false
+    private suspend fun restoreLocalTimeline(threadId: String): Boolean =
+        turnFileChanges.withHistoryRead(threadId) { snapshotBaseVersion ->
+            val expectedEpoch = threadEpoch
+            timelineLoadResult {
+                val cached = readLocalTimeline(threadId, expectedEpoch)
+                currentCoroutineContext().ensureActive()
+                if (closed || activeThreadId != threadId || threadEpoch != expectedEpoch) return@withHistoryRead false
+                cached?.let { applyLocalHistory(threadId, it, snapshotBaseVersion) }
+                publishLocalHistory(threadId, expectedEpoch, cached)
+                true
+            }.getOrElse { failure ->
+                reportLocalHistoryFailure(threadId, expectedEpoch, failure)
+                false
+            }
         }
-    }
 
     private fun reportLocalHistoryFailure(threadId: String, epoch: Long, failure: Throwable) {
         if (closed || activeThreadId != threadId || threadEpoch != epoch) return
@@ -6079,7 +6061,7 @@ class WorkbenchController(
         return cached
     }
 
-    private fun applyLocalHistory(threadId: String, page: TimelinePage) {
+    private fun applyLocalHistory(threadId: String, page: TimelinePage, snapshotBaseVersion: Long) {
         val deleted = page.deletedTimelineIds()
         snapshotDeletedIdsByThread.getOrPut(threadId) { linkedSetOf() }.addAll(deleted)
         deleted.forEach { mirrored.remove(it); mirroredRevisions.remove(it) }
@@ -6091,7 +6073,7 @@ class WorkbenchController(
                 ingestMirroredMessage(threadId, message, revisionOverride = revision, presentationOrigin = StreamPresentationOrigin.SNAPSHOT)
             }
         }
-        recordTurnFileChangesSnapshot(threadId, page.turnFileChanges)
+        recordTurnFileChangesSnapshot(threadId, page.turnFileChanges, snapshotBaseVersion)
         scheduleHistoricalMedia(threadId,rows)
     }
 

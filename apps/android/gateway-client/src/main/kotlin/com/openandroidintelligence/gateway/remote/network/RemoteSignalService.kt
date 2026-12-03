@@ -66,7 +66,7 @@ internal class RemoteSignalService(
     @Volatile private var negotiated = emptySet<String>()
     @Volatile private var lastReceived = SystemClock.elapsedRealtime()
     private var heartbeatObserved = false
-    private val offered = setOf("transport.lan", "transport.p2p", "transport.turn", "transport.relay", "transport.relay.attach")
+    private val offered = transportPreference.map { "transport.$it" }.toSet() + "transport.relay.attach"
 
     suspend fun startHost() { check(identityScope.role == RemoteRole.HOST); startControl() }
     suspend fun startClient() { check(identityScope.role == RemoteRole.CLIENT); startControl() }
@@ -75,6 +75,9 @@ internal class RemoteSignalService(
         if (withTimeoutOrNull(15_000) { ready.await() } == null) throw RemoteRpcException("HELLO_TIMEOUT")
     }
     val connected: Boolean get() = ready.isCompleted && !ready.isCancelled && !closed
+    /** 连接仍存在时，返回该隧道的实测路由流。 */
+    internal fun activeTransport(connectionId: String): StateFlow<RemoteTransportType?>? = tunnels[connectionId]?.activeTransport
+    private fun negotiatedTransports() = transportPreference.filter { "transport.$it" in negotiated }
     fun cancelPendingSelection() {
         if (target != null && !clientResult.isCompleted) close()
     }
@@ -89,8 +92,7 @@ internal class RemoteSignalService(
             target = peer
             CompletableDeferred<RemoteRpcChannel>().also { clientResult = it }
         }
-        sendControl("connect.request", obj("hostDeviceId" to peer.device.deviceId,
-            "preferredTransports" to listOf("lan", "p2p", "turn", "relay").filter { "transport.$it" in negotiated }))
+        sendControl("connect.request", obj("hostDeviceId" to peer.device.deviceId, "preferredTransports" to negotiatedTransports()))
         try { withTimeout(60_000) { result.await() } }
         catch (failure: Exception) {
             // accepted 不含 Host 身份；取消未完成选择后必须换控制连接，拒绝迟到回包借用新目标。
@@ -135,73 +137,86 @@ internal class RemoteSignalService(
     private suspend fun handle(frame: RemoteControlFrame) {
         val payload = frame.payload
         when (frame.type) {
-            "hello.ack" -> {
-                if (ready.isCompleted) throw RemoteRpcException("INVALID_MESSAGE")
-                negotiated = (payload.fields.firstOrNull { it.first == "capabilities" }?.second as? JsonValue.JArray)?.items
-                    ?.map { (it as? JsonValue.JString)?.value ?: throw RemoteRpcException("INVALID_MESSAGE") }?.toSet() ?: setOf("transport.relay")
-                if (!offered.containsAll(negotiated) || "transport.relay" !in negotiated) throw RemoteRpcException("UNSUPPORTED_VERSION")
-                limits = RemoteFrameLimits(payload.longValue("maxControlFrameBytes").toInt(), payload.longValue("maxRelayFrameBytes").toInt())
-                socket?.limits = limits; ready.complete(Unit)
-                val heartbeatInterval = payload.longValue("heartbeatIntervalMs")
-                worker.launch {
-                    try {
-                        while (isActive && !closed) {
-                            delay(heartbeatInterval)
-                            if (SystemClock.elapsedRealtime() - lastReceived >= maxOf(15_000L, heartbeatInterval * 3)) {
-                                fail("HEARTBEAT_TIMEOUT")
-                                break
-                            }
-                            sendControl("ping", obj("nonce" to UUID.randomUUID().toString()))
-                            onHeartbeat()
-                        }
-                    } catch (cancelled: CancellationException) { throw cancelled }
-                    catch (failure: RemoteRpcException) { fail(failure.code) }
-                    catch (_: Exception) { fail("TRANSPORT_CLOSED") }
-                }
+            "hello.ack" -> handleHelloAck(payload)
+            "connect.accepted" -> handleConnectAccepted(payload)
+            "connect.incoming" -> handleConnectIncoming(payload)
+            "connect.rejected", "error" -> handleConnectionError(frame)
+            "ping" -> { sendControl("pong", payload); observeHeartbeat() }
+            "pong" -> observeHeartbeat()
+            else -> handleTunnelControl(frame)
+        }
+    }
+    private fun handleHelloAck(payload: JsonValue.JObject) {
+        if (ready.isCompleted) throw RemoteRpcException("INVALID_MESSAGE")
+        negotiated = readSignalCapabilities(payload, offered)
+        limits = RemoteFrameLimits(payload.longValue("maxControlFrameBytes").toInt(), payload.longValue("maxRelayFrameBytes").toInt())
+        socket?.limits = limits; ready.complete(Unit)
+        val heartbeatInterval = payload.longValue("heartbeatIntervalMs")
+        worker.launch {
+            runSignalHeartbeat(heartbeatInterval, { lastReceived }, { !closed }, ::fail) {
+                sendControl("ping", obj("nonce" to UUID.randomUUID().toString()))
+                onHeartbeat()
             }
-            "connect.accepted" -> {
-                if (identityScope.role != RemoteRole.CLIENT || !ready.isCompleted) throw RemoteRpcException("INVALID_MESSAGE")
-                val tunnel = newTunnel(payload.requiredText("connectionId"), target ?: throw RemoteRpcException("CONNECTION_BINDING_MISMATCH"), payload)
-                worker.launch {
-                    try {
-                        tunnel.selectClientTransport()
-                        tunnel.sendHandshake()
-                    } catch (_: Exception) { tunnel.fail("CONNECTION_FAILED") }
-                }
+        }
+    }
+    private fun handleConnectAccepted(payload: JsonValue.JObject) {
+        if (identityScope.role != RemoteRole.CLIENT || !ready.isCompleted) throw RemoteRpcException("INVALID_MESSAGE")
+        val peer = target ?: throw RemoteRpcException("CONNECTION_BINDING_MISMATCH")
+        val tunnel = newTunnel(payload.requiredText("connectionId"), peer, payload)
+        launchTunnelControl(tunnel, "CONNECTION_FAILED") {
+            selectClientTransport()
+            sendHandshake()
+        }
+    }
+    private suspend fun handleConnectIncoming(payload: JsonValue.JObject) {
+        if (identityScope.role != RemoteRole.HOST || hostHandler == null) throw RemoteRpcException("METHOD_NOT_ALLOWED")
+        val connectionId = payload.requiredText("connectionId")
+        runSignalOperation(onFailure = { rejectIncoming(connectionId, it) }) {
+            val peer = authorizePeer(payload.requiredText("clientDeviceId"), RemoteRole.CLIENT)
+            if (payload.requiredText("authorization") != "account" || !peer.publicKey.contentEquals(RemoteBase64Url.decode(payload.requiredText("clientIdentityKey")))) {
+                throw RemoteRpcException("PEER_IDENTITY_MISMATCH")
             }
-            "connect.incoming" -> {
-                if (identityScope.role != RemoteRole.HOST || hostHandler == null) throw RemoteRpcException("METHOD_NOT_ALLOWED")
-                val connectionId = payload.requiredText("connectionId")
-                try {
-                    val peer = authorizePeer(payload.requiredText("clientDeviceId"), RemoteRole.CLIENT)
-                    if (payload.requiredText("authorization") != "account" || !peer.publicKey.contentEquals(RemoteBase64Url.decode(payload.requiredText("clientIdentityKey")))) {
-                        throw RemoteRpcException("PEER_IDENTITY_MISMATCH")
-                    }
-                    tunnels.values.filter { it.peer.device.deviceId == peer.device.deviceId }.forEach { it.fail("CONNECTION_REPLACED") }
-                    newTunnel(connectionId, peer, payload)
-                    sendControl("connect.accepted", obj("connectionId" to connectionId))
-                } catch (cancelled: CancellationException) { throw cancelled }
-                catch (failure: Exception) {
-                    val code = (failure as? RemoteRpcException)?.let { safeRoleErrorCode(it.code, "PEER_AUTHORIZATION_FAILED") }
-                        ?: "PEER_AUTHORIZATION_FAILED"
-                    Log.w(RemoteHostControl.TAG, "PEER_AUTHORIZATION $code")
-                    // 对端只接收可采取行动的固定分类，手机的凭据错误不离开本机。
-                    val rejection = when (code) {
-                        "PEER_IDENTITY_MISMATCH", "MEMBERSHIP_REQUIRED" -> code
-                        "DEVICE_NOT_FOUND", "PERMISSION_DENIED", "DEVICE_OWNERSHIP_REQUIRED" -> "MEMBERSHIP_REQUIRED"
-                        else -> "CONNECTION_FAILED"
-                    }
-                    sendControl("connect.rejected", obj("connectionId" to connectionId, "code" to rejection))
-                }
-            }
-            "secure.handshake" -> {
-                val tunnel = requireTunnel(payload)
-                worker.launch { try { tunnel.receiveHandshake(frame) } catch (_: Exception) { tunnel.fail("SECURE_CHANNEL_FAILED") } }
-            }
+            tunnels.values.filter { it.peer.device.deviceId == peer.device.deviceId }.forEach { it.fail("CONNECTION_REPLACED") }
+            newTunnel(connectionId, peer, payload)
+            sendControl("connect.accepted", obj("connectionId" to connectionId))
+        }
+    }
+    private fun rejectIncoming(connectionId: String, failure: Exception) {
+        val code = (failure as? RemoteRpcException)?.let { safeRoleErrorCode(it.code, "PEER_AUTHORIZATION_FAILED") }
+            ?: "PEER_AUTHORIZATION_FAILED"
+        Log.w(RemoteHostControl.TAG, "PEER_AUTHORIZATION $code")
+        // 对端只接收可采取行动的固定分类，手机的凭据错误不离开本机。
+        val rejection = when (code) {
+            "PEER_IDENTITY_MISMATCH", "MEMBERSHIP_REQUIRED" -> code
+            "DEVICE_NOT_FOUND", "PERMISSION_DENIED", "DEVICE_OWNERSHIP_REQUIRED" -> "MEMBERSHIP_REQUIRED"
+            else -> "CONNECTION_FAILED"
+        }
+        sendControl("connect.rejected", obj("connectionId" to connectionId, "code" to rejection))
+    }
+    private fun handleConnectionError(frame: RemoteControlFrame) {
+        val payload = frame.payload
+        val code = payload.optionalText("code") ?: "CONNECTION_FAILED"
+        val connectionId = payload.optionalText("connectionId")
+        val pendingSelection = identityScope.role == RemoteRole.CLIENT && !clientResult.isCompleted
+        if (connectionId != null) {
+            val tunnel = tunnels[connectionId]
+            if (tunnel != null) tunnel.fail(code)
+            else if (pendingSelection && frame.type == "connect.rejected") clientResult.completeExceptionally(RemoteRpcException(code))
+            return
+        }
+        if (!pendingSelection || code !in setOf("HOST_OFFLINE", "MEMBERSHIP_REQUIRED", "CAPABILITY_NOT_SUPPORTED")) {
+            throw RemoteRpcException(code)
+        }
+        clientResult.completeExceptionally(RemoteRpcException(code))
+    }
+    private fun handleTunnelControl(frame: RemoteControlFrame) {
+        val payload = frame.payload
+        when (frame.type) {
+            "secure.handshake" -> launchTunnelControl(requireTunnel(payload), "SECURE_CHANNEL_FAILED") { receiveHandshake(frame) }
             "transport.selected" -> {
                 val tunnel = requireTunnel(payload)
-                if (identityScope.role == RemoteRole.HOST) worker.launch {
-                    try { tunnel.selectHostTransport(payload.requiredText("transport")) } catch (_: Exception) { tunnel.fail("CONNECTION_FAILED") }
+                if (identityScope.role == RemoteRole.HOST) launchTunnelControl(tunnel, "CONNECTION_FAILED") {
+                    selectHostTransport(payload.requiredText("transport"))
                 }
             }
             "signal.offer", "signal.answer", "signal.ice" -> {
@@ -209,20 +224,15 @@ internal class RemoteSignalService(
                 worker.launch { tunnel.signal(frame.type, payload) }
             }
             "relay" -> requireTunnel(payload).receiveRelay(payload)
-            "ping" -> { sendControl("pong", payload); observeHeartbeat() }
-            "pong" -> observeHeartbeat()
-            "connect.rejected", "error" -> {
-                val code = payload.optionalText("code") ?: "CONNECTION_FAILED"
-                val connectionId = payload.optionalText("connectionId")
-                if (connectionId != null) tunnels[connectionId]?.fail(code)
-                    ?: if (frame.type == "connect.rejected" && identityScope.role == RemoteRole.CLIENT && !clientResult.isCompleted) {
-                        clientResult.completeExceptionally(RemoteRpcException(code))
-                    } else Unit
-                else if (identityScope.role == RemoteRole.CLIENT && !clientResult.isCompleted && code in setOf("HOST_OFFLINE", "MEMBERSHIP_REQUIRED", "CAPABILITY_NOT_SUPPORTED")) {
-                    clientResult.completeExceptionally(RemoteRpcException(code))
-                } else throw RemoteRpcException(code)
-            }
             else -> throw RemoteRpcException("INVALID_MESSAGE")
+        }
+    }
+    private fun launchTunnelControl(tunnel: Tunnel, code: String, action: suspend Tunnel.() -> Unit) {
+        worker.launch {
+            runSignalOperation(onFailure = { failure ->
+                logRtcFailure(code, failure)
+                tunnel.fail(code)
+            }) { tunnel.action() }
         }
     }
     private fun observeHeartbeat() {
@@ -303,14 +313,14 @@ internal class RemoteSignalService(
         @Volatile private var relaySocket: RemoteSocket? = null
         private var outgoingCounter = 0L; private var incomingCounter = 0L
         @Volatile private var terminal: String? = null
-        @Volatile private var selected: String? = null
+        @Volatile private var selectedOnWire: String? = null
         private val mutableActiveTransport = MutableStateFlow<RemoteTransportType?>(null)
         override val activeTransport: StateFlow<RemoteTransportType?> = mutableActiveTransport.asStateFlow()
         private var rpc: RemoteRpcSession? = null
         private val rtcState = RemoteTunnelRtc(
             worker = worker,
             stateLock = rtcStateLock,
-            canUseRtc = { terminal == null && selected != "relay" },
+            canUseRtc = { terminal == null && selectedOnWire != "relay" },
             isRtcDisabled = { rtcDisabled },
             disableRtc = { rtcDisabled = true },
             createPeer = ::createRtc,
@@ -339,33 +349,29 @@ internal class RemoteSignalService(
         }
         private fun observeRtcTransport(generation: Long, peerRtc: RemoteRtcPeerSession) {
             rtcState.observeTransport(generation, peerRtc, hasCarrier = { rtc != null }) { updated ->
-                selected = updated.wireValue
                 mutableActiveTransport.value = updated
             }
         }
         suspend fun selectClientTransport() {
-            val webRtcEnabled = negotiated.any { it in setOf("transport.lan", "transport.p2p", "transport.turn") }
-            val rtcSelection = if (webRtcEnabled) selectClientRtc() else null
+            val rtcChoices = negotiatedTransports().filterNot { it == "relay" }
+            val rtcSelection = if (rtcChoices.isNotEmpty()) selectClientRtc(rtcChoices) else null
             val activeRtc = synchronized(rtcStateLock) { rtc }
             if (activeRtc == null) selectRelay()
             activeRtc?.let { carrier -> carrier.onMessage(::receiveCiphertext); carrier.onClose { fail(it) } }
             carrierReady.complete(Unit)
-            sendControl("transport.selected", obj("connectionId" to id, "targetDeviceId" to peer.device.deviceId, "transport" to selected))
+            sendControl("transport.selected", obj("connectionId" to id, "targetDeviceId" to peer.device.deviceId, "transport" to selectedOnWire))
             // 首次选路帧发出后才接收动态观测，避免把 ICE 切换当作初始协商结果。
             rtcSelection?.let { (generation, peerRtc) -> observeRtcTransport(generation, peerRtc) }
         }
-        private suspend fun selectClientRtc(): Pair<Long, RemoteRtcPeerSession>? = try {
+        private suspend fun selectClientRtc(choices: List<String>): Pair<Long, RemoteRtcPeerSession>? = try {
             val owner = rtcState.ensurePeer() ?: throw RemoteRpcException("RTC_UNAVAILABLE")
             val (generation, peerRtc) = owner
             val carrier = peerRtc.initiate()
-            val transport = peerRtc.selectedTransport()
-            synchronized(rtcStateLock) {
-                requireCurrentSelection()
-                if (!rtcState.owns(generation, peerRtc)) throw RemoteRpcException("RTC_CLOSED")
-                rtc = carrier
-                selected = transport
-                mutableActiveTransport.value = RemoteTransportType.fromWireValue(transport)
-            }
+            val measured = peerRtc.readInitialRtcTransport()
+            // 统计未就绪时，控制帧仍需要一个已协商的 RTC 值。
+            val wire = if (measured == null) choices.first()
+                else negotiatedRtcWireValue(measured, choices) ?: throw RemoteRpcException("TRANSPORT_NOT_NEGOTIATED")
+            adoptRtc(generation, peerRtc, carrier, wire, measured)
             owner
         } catch (failure: TimeoutCancellationException) {
             rtcFallback(failure)
@@ -378,11 +384,25 @@ internal class RemoteSignalService(
         } catch (failure: IOException) {
             rtcFallback(failure)
         }
+        private fun adoptRtc(
+            generation: Long,
+            owner: RemoteRtcPeerSession,
+            carrier: RtcDataChannelTransport,
+            wire: String,
+            measured: RemoteTransportType?,
+        ) = synchronized(rtcStateLock) {
+            requireCurrentSelection()
+            if (!rtcState.owns(generation, owner) || !carrier.stats().connected) throw RemoteRpcException("RTC_CLOSED")
+            rtc = carrier
+            selectedOnWire = wire
+            mutableActiveTransport.value = measured
+        }
         private suspend fun selectRelay() {
+            if ("transport.relay" !in negotiated) throw RemoteRpcException("TRANSPORT_NOT_NEGOTIATED")
             hostRtcNotice.withLock {
                 synchronized(rtcStateLock) {
                     requireCurrentSelection()
-                    selected = "relay"
+                    selectedOnWire = "relay"
                     mutableActiveTransport.value = RemoteTransportType.RELAY
                 }
             }
@@ -398,7 +418,7 @@ internal class RemoteSignalService(
             }
         }
         suspend fun selectHostTransport(transport: String) = transportSelection.withLock {
-            if (selected != null) {
+            if (selectedOnWire != null) {
                 // 固定 v0.6.5 Host 在已认证隧道上忽略迟到重复 transport.selected，不切换数据面也不撕毁连接。
                 if (secure.complete) return@withLock
                 throw RemoteRpcException("CONNECTION_REPLACED")
@@ -413,20 +433,11 @@ internal class RemoteSignalService(
             val generation = synchronized(rtcStateLock) {
                 requireCurrentSelection()
                 // 对端选路用于完成协议协商，本地路由由接管通道时的实测值或后续 ICE 观测发布。
-                selected = transport
+                selectedOnWire = transport
                 rtcState.generation
             }
             val (peerRtc, opened, measuredTransport) = withTimeout(15_000) { hostRtcReady.await() }
-            synchronized(rtcStateLock) {
-                requireCurrentSelection()
-                if (!rtcState.owns(generation, peerRtc)) throw RemoteRpcException("RTC_CLOSED")
-                rtc = opened
-                // 接管通道时先发布本机确认的实际路径，再由监听接收更新的观测值。
-                if (measuredTransport != null) {
-                    selected = measuredTransport.wireValue
-                    mutableActiveTransport.value = measuredTransport
-                }
-            }
+            adoptRtc(generation, peerRtc, opened, transport, measuredTransport)
             opened.onMessage(::receiveCiphertext); opened.onClose { fail(it) }
             hostRtcNotice.withLock {
                 requireCurrentSelection()
@@ -437,23 +448,14 @@ internal class RemoteSignalService(
         }
         private fun preferredTransports(): List<String> =
             (assignment.fields.firstOrNull { it.first == "preferredTransports" }?.second as? JsonValue.JArray)
-                ?.items?.mapNotNull { (it as? JsonValue.JString)?.value } ?: listOf("lan", "p2p", "turn", "relay")
+                ?.items?.mapNotNull { (it as? JsonValue.JString)?.value } ?: transportPreference
 
         private suspend fun announceHostRtcOpen(epoch: Long, peerRtc: RemoteRtcPeerSession) {
             try {
                 val carrier = peerRtc.awaitOpen()
                 if (!rtcState.isActive(epoch)) return
-                val path = try { peerRtc.selectedTransport() }
-                catch (_: TimeoutCancellationException) { null }
-                catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: RemoteRpcException) { null }
-                val announced = when {
-                    path != null && "transport.$path" in negotiated -> path
-                    path == "lan" && "transport.p2p" in negotiated -> "p2p"
-                    else -> null
-                }
-                val measuredTransport = RemoteTransportType.fromWireValue(path)
-                    ?.takeUnless { it == RemoteTransportType.RELAY }
+                val measuredTransport = peerRtc.readInitialRtcTransport()
+                val announced = negotiatedRtcWireValue(measuredTransport, negotiatedTransports())
                 hostRtcNotice.withLock {
                     if (!rtcState.isActive(epoch)) return
                     requireCurrentSelection()
@@ -466,7 +468,11 @@ internal class RemoteSignalService(
             } catch (cancelled: CancellationException) {
                 hostRtcReady.completeExceptionally(cancelled)
                 throw cancelled
-            } catch (failure: Exception) {
+            } catch (failure: IllegalStateException) {
+                hostRtcReady.completeExceptionally(failure)
+            } catch (failure: IllegalArgumentException) {
+                hostRtcReady.completeExceptionally(failure)
+            } catch (failure: IOException) {
                 hostRtcReady.completeExceptionally(failure)
             }
         }
@@ -521,7 +527,7 @@ internal class RemoteSignalService(
             if (identityScope.role == RemoteRole.HOST && failure is RemoteRpcException &&
                 failure.code in setOf("RTC_UNAVAILABLE", "RTC_SDP_FAILED", "RTC_CLOSED")) {
                 val discarded = synchronized(rtcStateLock) {
-                    if (rtcState.isActive(epoch) && selected == null) invalidateRtc() else null
+                    if (rtcState.isActive(epoch) && selectedOnWire == null) invalidateRtc() else null
                 }
                 if (discarded != null) {
                     // Host 本地候选不可用时等待桌面选择 Relay。
@@ -621,7 +627,7 @@ internal class RemoteSignalService(
             requireCurrent()
         }
         fun receiveRelay(payload: JsonValue.JObject) {
-            if (payload.requiredText("connectionId") != id || payload.requiredText("targetDeviceId") != credential.identity.deviceId.value || selected != "relay") {
+            if (payload.requiredText("connectionId") != id || payload.requiredText("targetDeviceId") != credential.identity.deviceId.value || selectedOnWire != "relay") {
                 throw RemoteRpcException("RELAY_BINDING_MISMATCH")
             }
             if (payload.longValue("counter") != incomingCounter++) throw RemoteRpcException("RELAY_COUNTER_INVALID")

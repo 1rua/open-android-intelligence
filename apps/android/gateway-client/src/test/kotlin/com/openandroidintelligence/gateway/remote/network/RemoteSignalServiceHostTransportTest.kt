@@ -208,7 +208,6 @@ private class HostRouteFixture {
                 ControllableRtcPeer(
                     carrier = testRtcCarrier(rtcBinding, generation, parent),
                     selectedPath = "p2p",
-                    selectionFailure = TestRtcSelectionFailure.NONE,
                     observedInitial = RemoteTransportType.P2P,
                 ).also { peerCreated.complete(it) }
             },
@@ -217,7 +216,7 @@ private class HostRouteFixture {
 
     suspend fun start() = service.startHost()
 
-    fun activeTransport() = tunnelActiveTransport(service, binding.connectionId)
+    fun activeTransport() = requireNotNull(service.activeTransport(binding.connectionId))
 
     fun shutdown() {
         try {
@@ -317,7 +316,7 @@ private class HostRtcAnnouncementFixture(scope: CoroutineScope, private val meas
         }
     }
 
-    fun activeTransport() = tunnelActiveTransport(service, binding.connectionId)
+    fun activeTransport() = requireNotNull(service.activeTransport(binding.connectionId))
 
     suspend fun assertWaitingForClientChoice() {
         withTimeout(5_000) { statsRequested.await() }
@@ -330,7 +329,7 @@ private class HostRtcAnnouncementFixture(scope: CoroutineScope, private val meas
         send(secure.writeHandshakeFrame(UUID.randomUUID().toString(), System.currentTimeMillis()))
     }
 
-    suspend fun assertWaitingForLocalChannel(activeTransport: StateFlow<*>) {
+    suspend fun assertWaitingForLocalChannel(activeTransport: StateFlow<RemoteTransportType?>) {
         // 首次往返确认客户端帧已投递，第二次检查挂起期间的 Host 输出。
         expectPong("client-frames-received")
         expectPong("data-channel-still-connecting")

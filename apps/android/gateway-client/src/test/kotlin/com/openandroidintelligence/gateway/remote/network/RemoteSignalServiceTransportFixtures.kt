@@ -44,56 +44,51 @@ internal object RemoteSignalTestFrames {
 }
 
 internal suspend fun awaitTransport(
-    activeTransport: StateFlow<*>,
+    activeTransport: StateFlow<RemoteTransportType?>,
     expected: RemoteTransportType,
 ) {
     assertEquals(expected, withTimeout(5_000) { activeTransport.first { it == expected } })
-}
-
-internal fun tunnelActiveTransport(
-    service: RemoteSignalService,
-    connectionId: String,
-): StateFlow<*> {
-    val tunnels = RemoteSignalService::class.java.getDeclaredField("tunnels").apply { isAccessible = true }
-    val tunnel = requireNotNull((tunnels.get(service) as Map<*, *>)[connectionId]) { "测试隧道尚未创建" }
-    val getter = requireNotNull(tunnel.javaClass.methods.firstOrNull {
-        it.name == "getActiveTransport" && it.parameterCount == 0
-    }) { "测试隧道未暴露 activeTransport" }
-    return getter.invoke(tunnel) as StateFlow<*>
 }
 
 internal fun testRtcCarrier(
     binding: RemoteConnectionBinding,
     generation: Long,
     parent: CoroutineScope,
+    opened: Boolean = true,
+    onBinary: (ByteArray) -> Boolean = { error("本用例仅读写控制信令") },
 ): RtcDataChannelTransport {
     val identity = RtcChannelIdentity(binding, generation)
-    val port = ControllableRtcPort(identity)
+    val port = ControllableRtcPort(identity, onBinary)
     val carrier = RtcDataChannelTransport(identity, port, parent)
-    port.open()
+    if (opened) port.open()
     return carrier
 }
 
-internal enum class TestRtcSelectionFailure { NONE, ERROR, TIMEOUT }
+internal enum class TestRtcFailure { ERROR, TIMEOUT }
 
 internal class ControllableRtcPeer(
     private val carrier: RtcDataChannelTransport,
     private val selectedPath: String?,
-    private val selectionFailure: TestRtcSelectionFailure,
-    observedInitial: RemoteTransportType?,
+    private val statsFailure: TestRtcFailure? = null,
+    private val openFailure: TestRtcFailure? = null,
+    observedInitial: RemoteTransportType? = null,
 ) : RemoteRtcPeerSession {
     private val mutableObserved = MutableStateFlow(observedInitial)
     override val observedTransport: StateFlow<RemoteTransportType?> = mutableObserved.asStateFlow()
 
-    override suspend fun initiate(): RtcDataChannelTransport = carrier
+    override suspend fun initiate(): RtcDataChannelTransport = when (openFailure) {
+        null -> carrier
+        TestRtcFailure.ERROR -> throw RemoteRpcException("RTC_UNAVAILABLE")
+        TestRtcFailure.TIMEOUT -> withTimeout(1) { awaitCancellation() }
+    }
     override suspend fun acceptOffer(sdp: String) = Unit
     override suspend fun acceptAnswer(sdp: String) = Unit
     override fun acceptIce(value: JsonValue.JObject) = Unit
 
-    override suspend fun selectedTransport(): String = when (selectionFailure) {
-        TestRtcSelectionFailure.NONE -> checkNotNull(selectedPath) { "测试夹具缺少选路结果" }
-        TestRtcSelectionFailure.ERROR -> throw RemoteRpcException("RTC_SELECTED_PAIR_UNAVAILABLE")
-        TestRtcSelectionFailure.TIMEOUT -> withTimeout(1) { awaitCancellation() }
+    override suspend fun selectedTransport(): String = when (statsFailure) {
+        null -> checkNotNull(selectedPath) { "测试夹具缺少选路结果" }
+        TestRtcFailure.ERROR -> throw RemoteRpcException("RTC_SELECTED_PAIR_UNAVAILABLE")
+        TestRtcFailure.TIMEOUT -> withTimeout(1) { awaitCancellation() }
     }
 
     override suspend fun awaitOpen(): RtcDataChannelTransport = carrier
@@ -101,14 +96,17 @@ internal class ControllableRtcPeer(
     fun emit(transport: RemoteTransportType?) { mutableObserved.value = transport }
 }
 
-internal class ControllableRtcPort(override val identity: RtcChannelIdentity) : RtcDataChannelPort {
+internal class ControllableRtcPort(
+    override val identity: RtcChannelIdentity,
+    private val onBinary: (ByteArray) -> Boolean = { error("本用例仅读写控制信令") },
+) : RtcDataChannelPort {
     override val label = "dsh"
     override var state = RtcChannelState.CONNECTING
         private set
     override val bufferedAmount = 0L
     private var observer: RtcDataChannelPort.Observer? = null
     override fun observe(observer: RtcDataChannelPort.Observer?) { this.observer = observer }
-    override fun sendBinary(bytes: ByteArray) = error("本用例仅读写控制信令")
+    override fun sendBinary(bytes: ByteArray) = onBinary(bytes)
     override fun close() { state = RtcChannelState.CLOSED }
     fun open() {
         state = RtcChannelState.OPEN

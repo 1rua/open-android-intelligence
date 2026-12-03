@@ -2,6 +2,7 @@ package com.openandroidintelligence.mobile.assistant
 
 import android.app.Application
 import android.os.Message
+import android.os.Parcel
 import android.os.RemoteException
 import android.os.TransactionTooLargeException
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSION
@@ -188,6 +189,46 @@ class AssistantBridgeServiceTest {
         assertTrue(payload.toByteArray().size < 32 * 1024)
     }
 
+    @Test fun 路径元数据过多时原帧和重试帧均适合发送并保留最新轮次() {
+        val changes = (0 until 100).associate { turn ->
+            val files = (0 until 40).map { index ->
+                changedFile.copy(path = "$turn/$index/" + "a".repeat(160), oldPath = "$turn/$index/" + "b".repeat(160))
+            }
+            "turn-$turn" to TurnFileChangeSummary(files, 80, 40, true)
+        } + ("turn-empty" to turnChanges.getValue("turn-empty"))
+        val dto = AssistantStateDto(revision = 42L, sessionReady = true, generationId = "turn-empty")
+        val frames = mutableListOf<Message>()
+        publishAssistantStateFrame(dto, "b3f3d35f-3138-4fb9-bf73-e8115d612859", changes, send = { frame ->
+            frames.add(frame)
+            if (frames.size == 1) throw TransactionTooLargeException()
+        }) { error("容量受限不能移除客户端") }
+
+        val (first, retry) = frames
+        assertEquals(2, frames.size)
+        assertTrue(first.parcelBytes() < 512 * 1024)
+        assertTrue(retry.parcelBytes() < 128 * 1024)
+        val firstState = first.decodeStateFrame()
+        val retryState = retry.decodeStateFrame()
+        assertEquals(dto.revision, retryState.revision)
+        assertTrue(retryState.turnFileChangesByGeneration.size < firstState.turnFileChangesByGeneration.size)
+        listOf(firstState, retryState).forEach { state ->
+            assertFalse(state.turnFileChangesByGeneration.containsKey("turn-0"))
+            assertEquals(40, state.turnFileChangesByGeneration.getValue("turn-99").files.size)
+            val empty = state.turnFileChangesByGeneration.getValue("turn-empty")
+            assertTrue(empty.files.isEmpty() && empty.authoritativeTurnDiff)
+        }
+    }
+
+    private fun Message.parcelBytes(): Int {
+        val parcel = Parcel.obtain()
+        return try {
+            writeToParcel(parcel, 0)
+            parcel.dataSize()
+        } finally {
+            parcel.recycle()
+        }
+    }
+
     @Test fun 未共享时不发布轮次补丁即使连接仍在线() {
         val frames = mutableListOf<Message>()
         publishAssistantStateFrame(
@@ -197,7 +238,7 @@ class AssistantBridgeServiceTest {
         assertTrue(frames.single().decodeStateFrame().turnFileChangesByGeneration.isEmpty())
     }
 
-    @Test fun 超限后仅清空文件正文并使用原身份版本和回执重发() {
+    @Test fun 仅有正文需要腾出空间时保留原身份版本和回执重发() {
         val dto = retryState()
         val frames = mutableListOf<Message>()
         var sendFailures = 0
@@ -260,14 +301,14 @@ class AssistantBridgeServiceTest {
     }
 
     @Test fun 普通发送异常不重发并触发现有清理() {
-        assertSendFailure(attemptsExpected = 1) { RemoteException() }
+        assertSendFailure(attemptsExpected = 1, failuresExpected = 1) { RemoteException() }
     }
 
-    @Test fun 两次超限只重发一次并触发现有清理() {
-        assertSendFailure(attemptsExpected = 2) { TransactionTooLargeException() }
+    @Test fun 两次超限只重发一次并保留客户端() {
+        assertSendFailure(attemptsExpected = 2, failuresExpected = 0) { TransactionTooLargeException() }
     }
 
-    private fun assertSendFailure(attemptsExpected: Int, failure: () -> RemoteException) {
+    private fun assertSendFailure(attemptsExpected: Int, failuresExpected: Int, failure: () -> RemoteException) {
         var attempts = 0
         var sendFailures = 0
         publishAssistantStateFrame(AssistantStateDto(sessionReady = true), "token", turnChanges, send = {
@@ -275,7 +316,7 @@ class AssistantBridgeServiceTest {
             throw failure()
         }) { sendFailures++ }
         assertEquals(attemptsExpected, attempts)
-        assertEquals(1, sendFailures)
+        assertEquals(failuresExpected, sendFailures)
     }
 
     private fun Message.decodeStateFrame() = requireNotNull(decodeState(requireNotNull(data.getString("state"))))

@@ -233,6 +233,61 @@ class RemotePermissionPresetsTest {
         assertEquals(listOf("dsh/sessionHistory"), channel.requests.map { it.first })
     }
 
+    @Test fun `固定版ACP新会话空历史仍可首次切换权限`() = runTest {
+        val channel = Channel(ACP, acpReleaseCapabilities("hermes")).apply {
+            reply = { method, params ->
+                when (method) {
+                    "dsh/sessionHistory" -> obj("events" to emptyList<JsonValue>())
+                    "dsh/selectPermission" -> {
+                        assertEquals(obj("sessionId" to "fresh", "backend" to "hermes", "preset" to FULL_ACCESS), params)
+                        obj("preset" to FULL_ACCESS)
+                    }
+                    else -> acpCreateReply(method, "fresh")
+                }
+            }
+        }
+        val carrier = AcpSessionCarrier(channel, "hermes")
+        assertEquals(unsupportedPermission, carrier.readQuickControlSnapshot("fresh").permission)
+        val sessionId = carrier.create(carrier.workspaces().single()).id
+        assertEquals("fresh", sessionId)
+        assertTrue(SessionCapability.PERMISSION_PRESETS in carrier.capabilities)
+        val baseline = RemoteQuickControlUpdate.PermissionUpdated(standardPermissionState())
+        assertEquals(baseline, carrier.observeQuickControl(sessionId).first())
+        assertTrue(carrier.history(sessionId, PageRequest()).records.isEmpty())
+        assertEquals(standardPermissionState(), carrier.readQuickControlSnapshot(sessionId).permission)
+
+        val selected = RemoteQuickControlUpdate.PermissionUpdated(standardPermissionState(FULL_ACCESS))
+        val update = async { carrier.observeQuickControl(sessionId).first { it == selected } }
+        runCurrent()
+        assertEquals(standardPermissionState(FULL_ACCESS), carrier.selectPermissionPreset(sessionId, FULL_ACCESS))
+        assertEquals(selected, update.await())
+        assertEquals(unsupportedPermission, carrier.readQuickControlSnapshot("other").permission)
+    }
+
+    @Test fun `旧版ACP空历史和非空历史都不提供权限证据`() = runTest {
+        val historyEvent = obj("type" to "event", "event" to obj("type" to "turn/start", "seq" to 0,
+            "time" to 1L, "data" to obj("turn" to 1)))
+        val capabilities = acpReleaseCapabilities("antigravity") + setOf(
+            "agent.acp.antigravity.models.v1", "agent.acp.antigravity.model-load.v1",
+        )
+        val channel = Channel(ACP, capabilities).apply {
+            reply = { method, params ->
+                assertEquals("dsh/sessionHistory", method)
+                val events = if (params.text("sessionId") == "nonempty") listOf(historyEvent) else emptyList()
+                obj("events" to events)
+            }
+        }
+        val carrier = AcpSessionCarrier(channel, "antigravity")
+        assertTrue(carrier.history("empty", PageRequest()).records.isEmpty())
+        assertEquals(listOf(historyEvent), carrier.history("nonempty", PageRequest()).records)
+        for (sessionId in listOf("empty", "nonempty")) {
+            assertEquals(unsupportedPermission, carrier.readQuickControlSnapshot(sessionId).permission)
+            assertEquals(unsupportedPermission, carrier.selectPermissionPreset(sessionId, FULL_ACCESS))
+        }
+        assertTrue(SessionCapability.PERMISSION_PRESETS !in carrier.capabilities)
+        assertEquals(listOf("dsh/sessionHistory", "dsh/sessionHistory"), channel.requests.map { it.first })
+    }
+
     @Test fun `ACP历史确认权限并推送更新 缺字段不覆盖缓存`() = runTest {
         var historyHasPreset = true
         var selectionHasPreset = true
@@ -276,31 +331,39 @@ class RemotePermissionPresetsTest {
 
     @Test fun `ACP方法被永久拒绝时隐藏权限并停止重复探测`() = runTest {
         for ((code, wrapped) in listOf("METHOD_NOT_ALLOWED" to false, "METHOD_NOT_FOUND" to true)) {
-            val capabilities = if (wrapped) acpCapabilities else acpCapabilities + ACP_PERMISSION_CAPABILITY
-            val channel = Channel(ACP, capabilities).apply {
+            var sessionToCreate = "first"
+            val channel = Channel(ACP, acpReleaseCapabilities("hermes")).apply {
                 reply = { method, _ ->
                     when (method) {
-                        "dsh/sessionHistory" -> obj("events" to emptyList<Any>(), "permissionPreset" to WORKSPACE_WRITE)
+                        "dsh/sessionHistory" -> obj("events" to emptyList<JsonValue>(), "permissionPreset" to WORKSPACE_WRITE)
                         "dsh/selectPermission" -> {
                             if (!wrapped) throw RemoteRpcException(code, origin = RemoteRpcFailureOrigin.REMOTE)
                             obj("jsonrpc" to "2.0", "id" to 1, "error" to obj("code" to code))
                         }
-                        else -> error("意外的 Host 方法 $method")
+                        else -> acpCreateReply(method, sessionToCreate)
                     }
                 }
             }
             val carrier = AcpSessionCarrier(channel, "hermes")
-            if (wrapped) carrier.history("first", PageRequest())
+            val workspace = carrier.workspaces().single()
+            carrier.create(workspace)
+            carrier.history("existing", PageRequest())
             assertEquals(standardPermissionState(), carrier.readQuickControlSnapshot("first").permission)
+            assertEquals(standardPermissionState(), carrier.readQuickControlSnapshot("existing").permission)
             val update = async {
                 carrier.observeQuickControl("first").first { it == RemoteQuickControlUpdate.PermissionUpdated(unsupportedPermission) }
             }
             runCurrent()
             assertEquals(unsupportedPermission, carrier.selectPermissionPreset("first", FULL_ACCESS))
             assertEquals(RemoteQuickControlUpdate.PermissionUpdated(unsupportedPermission), update.await())
+            assertEquals(unsupportedPermission, carrier.readQuickControlSnapshot("existing").permission)
             carrier.history("first", PageRequest())
             assertEquals(unsupportedPermission, carrier.readQuickControlSnapshot("first").permission)
-            assertEquals(unsupportedPermission, carrier.selectPermissionPreset("second", FULL_ACCESS))
+            sessionToCreate = "second"
+            val newSession = carrier.create(workspace).id
+            assertEquals(unsupportedPermission, carrier.readQuickControlSnapshot(newSession).permission)
+            assertEquals(unsupportedPermission, carrier.selectPermissionPreset(newSession, FULL_ACCESS))
+            assertTrue(SessionCapability.PERMISSION_PRESETS !in carrier.capabilities)
             assertEquals(1, channel.requests.count { it.first == "dsh/selectPermission" })
         }
     }
@@ -317,6 +380,16 @@ class RemotePermissionPresetsTest {
 
     private suspend fun RemoteSessionCarrier.currentPreset(sessionId: String): String? =
         readQuickControlSnapshot(sessionId).permission?.currentPreset
+
+    private fun acpReleaseCapabilities(backend: String): Set<String> = setOf(
+        "agent.acp.v1", "agent.acp.$backend.v1", "agent.acp.transfer.v1", "agent.acp.workspace-files.v1",
+    )
+
+    private fun acpCreateReply(method: String, sessionId: String): JsonValue = when (method) {
+        "dsh/workspaceList" -> JsonValue.JArray(listOf(obj("path" to "/workspace")))
+        "session/new" -> obj("sessionId" to sessionId)
+        else -> error("UNEXPECTED_ACP_METHOD: $method")
+    }
 
     private class Channel(private val prefix: String, override val capabilities: Set<String> = emptySet()) : RemoteRpcChannel {
         override val scope = RemoteRpcConnectionScope("https://remote.example", "account", "host", "client", "connection", 1)

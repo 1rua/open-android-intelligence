@@ -8,7 +8,6 @@ import android.util.Log
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSION
 import com.openandroidintelligence.conversation.assistant.AssistantNoticeDto
 import com.openandroidintelligence.conversation.assistant.AssistantStateDto
-import com.openandroidintelligence.conversation.assistant.AssistantWireBudget
 import com.openandroidintelligence.conversation.assistant.encodeState
 import com.openandroidintelligence.conversation.assistant.toAssistantDto
 import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
@@ -17,12 +16,13 @@ import org.json.JSONException
 
 private const val BRIDGE_LOG_TAG = "AssistantBridgeService"
 
-/** 发送同一会话的状态投影，Binder 超限时仅剥离文件正文并重发同一修订。 */
+/** 发送同一会话的状态投影，Binder 超限时用更小的整帧预算重发同一修订。 */
 internal fun publishAssistantStateFrame(
     dto: AssistantStateDto,
     token: String,
     turnFileChanges: Map<String, TurnFileChangeSummary>,
     send: (Message) -> Unit,
+    protectedMessageId: String? = null,
     onSendFailure: () -> Unit,
 ) {
     val state = dto.copy(
@@ -30,34 +30,27 @@ internal fun publishAssistantStateFrame(
             turnFileChanges.mapValues { (_, summary) -> summary.toAssistantDto() }
         } else emptyMap(),
     )
-    val budgeted = AssistantWireBudget.applyFileChangesBudget(state)
-    val payload = try {
-        encodeState(budgeted)
-    } catch (failure: JSONException) {
-        Log.w(BRIDGE_LOG_TAG, "ASSISTANT_STATE_ENCODE_FAILED", failure)
-        return
-    }
     try {
-        sendWithMetadataFallback(budgeted, token, payload, send)
+        sendWithBudgetFallback(state, token, protectedMessageId, send)
+    } catch (failure: TransactionTooLargeException) {
+        // Binder 缓冲区跨事务共享，等待下一次发布即可，客户端仍有效。
+        Log.w(BRIDGE_LOG_TAG, "ASSISTANT_STATE_RETRY_TOO_LARGE", failure)
     } catch (failure: RemoteException) {
         Log.w(BRIDGE_LOG_TAG, "ASSISTANT_STATE_SEND_FAILED", failure)
         onSendFailure()
     } catch (failure: JSONException) {
-        Log.w(BRIDGE_LOG_TAG, "ASSISTANT_STATE_RETRY_ENCODE_FAILED", failure)
-        onSendFailure()
+        Log.w(BRIDGE_LOG_TAG, "ASSISTANT_STATE_ENCODE_FAILED", failure)
     }
 }
 
-private fun sendWithMetadataFallback(
-    state: AssistantStateDto, token: String, payload: String, send: (Message) -> Unit,
+private fun sendWithBudgetFallback(
+    state: AssistantStateDto, token: String, protectedMessageId: String?, send: (Message) -> Unit,
 ) {
-    val firstFrame = stateFrame(token, payload)
     try {
-        send(firstFrame)
+        send(stateFrame(token, encodeState(state, protectedMessageId)))
     } catch (failure: TransactionTooLargeException) {
         Log.w(BRIDGE_LOG_TAG, "ASSISTANT_STATE_TRANSACTION_TOO_LARGE", failure)
-        val metadataOnly = AssistantWireBudget.applyFileChangesBudget(state, metadataOnly = true)
-        send(stateFrame(token, encodeState(metadataOnly)))
+        send(stateFrame(token, encodeState(state, protectedMessageId, retry = true)))
     }
 }
 

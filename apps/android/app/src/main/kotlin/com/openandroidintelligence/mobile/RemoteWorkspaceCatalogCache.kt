@@ -10,6 +10,7 @@ import com.openandroidintelligence.conversation.remote.EndpointKey
 import com.openandroidintelligence.conversation.remote.RemoteServiceOrigin
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.gateway.schema.JsonError
 import com.openandroidintelligence.gateway.schema.JsonValue
 
 /** 保存按账号和 Agent 隔离的发现目录与上次选择。 */
@@ -43,17 +44,14 @@ internal class RemoteWorkspaceCatalogCache(
             ?: endpointById(account, endpointId(key))
 
     private fun decodeWorkspaceArray(account: RemoteActiveAccount, encoded: String): RemoteWorkspace? {
-        val fields = parseArray(encoded) ?: return null
-        val values = fields.items.map { (it as? JsonValue.JString)?.value ?: return null }
-        if (values.size != 5) return null
-        val key = EndpointKey(
-            RemoteServiceOrigin.fromCanonicalOrigin(account.origin),
-            account.accountId,
-            values[0],
-            BackendId(values[1]),
-            values[2],
-        )
-        return RemoteWorkspace(AgentEndpoint(key, values[3], EndpointAvailability.UNKNOWN), values[4])
+        val row = parseArray(encoded) ?: return null
+        return decodeWorkspaceRow(RemoteServiceOrigin.fromCanonicalOrigin(account.origin), account.accountId, row)
+    }
+
+    private fun decodeWorkspaceRow(origin: RemoteServiceOrigin, accountId: String, row: JsonValue): RemoteWorkspace? = decodeCacheValue {
+        val values = readRow(row)
+        val key = EndpointKey(origin, accountId, values[0], BackendId(values[1]), values[2])
+        RemoteWorkspace(AgentEndpoint(key, values[3], EndpointAvailability.UNKNOWN), values[4])
     }
 
     fun saveSelection(workspace: RemoteWorkspace) {
@@ -140,14 +138,8 @@ internal class RemoteWorkspaceCatalogCache(
         return workspaces.distinctBy { it.endpoint.key }
     }
 
-    private fun decodeAgentWorkspace(agent: AgentKey, item: JsonValue): RemoteWorkspace? {
-        val fields = item as? JsonValue.JArray ?: return null
-        val values = fields.items.mapNotNull { (it as? JsonValue.JString)?.value }
-        if (values.size != 5) return null
-        val key = EndpointKey(agent.origin, agent.accountId, values[0], BackendId(values[1]), values[2])
-        if (!agent.matches(key)) return null
-        return RemoteWorkspace(AgentEndpoint(key, values[3], EndpointAvailability.UNKNOWN), values[4])
-    }
+    private fun decodeAgentWorkspace(agent: AgentKey, item: JsonValue): RemoteWorkspace? =
+        decodeWorkspaceRow(agent.origin, agent.accountId, item)?.takeIf { agent.matches(it.endpoint.key) }
 
     private fun readLegacyAgentWorkspaces(agent: AgentKey, profile: String): List<RemoteWorkspace> {
         val prefix = "endpoint:$profile:${agent.accountId}:"
@@ -158,8 +150,18 @@ internal class RemoteWorkspaceCatalogCache(
         }
     }
 
-    private fun parseArray(encoded: String): JsonValue.JArray? = try {
-        Json.parse(encoded) as? JsonValue.JArray
+    private fun parseArray(encoded: String): JsonValue.JArray? = decodeCacheValue {
+        Json.parse(encoded) as? JsonValue.JArray ?: throw JsonError("Expected a workspace catalog array")
+    }
+
+    private fun readRow(item: JsonValue): List<String> {
+        val fields = (item as? JsonValue.JArray)?.items ?: throw JsonError("Expected a workspace catalog row")
+        if (fields.size != 5) throw JsonError("Expected five workspace catalog fields")
+        return fields.map { (it as? JsonValue.JString)?.value ?: throw JsonError("Expected a workspace catalog string") }
+    }
+
+    private inline fun <T> decodeCacheValue(decode: () -> T): T? = try {
+        decode()
     } catch (failure: IllegalArgumentException) {
         Log.w("RemoteRuntime", "WORKSPACE_CATALOG_CACHE_INVALID", failure)
         null
@@ -182,16 +184,18 @@ internal class RemoteWorkspaceCatalogCache(
         val encoded = preferences.getString("agents:$profile:${account.accountId}", null) ?: return emptyList()
         val array = parseArray(encoded) ?: return emptyList()
         val origin = RemoteServiceOrigin.fromCanonicalOrigin(account.origin)
-        return array.items.mapNotNull { item ->
-            val values = (item as? JsonValue.JArray)?.items?.mapNotNull { (it as? JsonValue.JString)?.value } ?: return@mapNotNull null
-            if (values.size != 5) return@mapNotNull null
-            DiscoveredAgent(
-                key = AgentKey(origin, account.accountId, values[0], BackendId(values[1])),
-                hostName = values[2],
-                backendName = values[3],
-                displayName = values[4],
-            )
-        }
+        return array.items.mapNotNull { decodeAgentRow(origin, account.accountId, it) }
+    }
+
+    private fun decodeAgentRow(origin: RemoteServiceOrigin, accountId: String, item: JsonValue): DiscoveredAgent? = decodeCacheValue {
+        val values = readRow(item)
+        require(values[0].isNotEmpty()) { "Missing workspace catalog host ID" }
+        DiscoveredAgent(
+            key = AgentKey(origin, accountId, values[0], BackendId(values[1])),
+            hostName = values[2],
+            backendName = values[3],
+            displayName = values[4],
+        )
     }
 
     fun endpointById(account: RemoteActiveAccount, id: String): RemoteWorkspace? {
