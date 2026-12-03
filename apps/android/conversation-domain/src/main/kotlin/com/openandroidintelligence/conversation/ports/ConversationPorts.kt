@@ -35,6 +35,8 @@ data class TimelinePage(
     val projectionRetractions: Map<String, Long> = emptyMap(),
     /** 仅由本地镜像标记为 false，表示返回的缓存缺少一次完整的历史读取。 */
     val hasCompleteHistory: Boolean = true,
+    /** 轮次级文件变动权威快照（键为 generationId），供冷启动、离线镜像与历史同步回填。 */
+    val turnFileChanges: Map<String, TurnFileChangeSummary> = emptyMap(),
 )
 
 /** 正文来源由 Android 的构造入口或加密镜像确定，与消息身份和修订号独立。 */
@@ -689,6 +691,7 @@ suspend fun ConversationRepository.completeTimeline(conversationId: String): Tim
         val messages = linkedMapOf<String, TimelineMessage>()
         val deletedMessageIds = linkedSetOf<String>()
         val projectionRetractions = linkedMapOf<String, Long>()
+        val turnFileChanges = linkedMapOf<String, TurnFileChangeSummary>()
         val cursors = mutableSetOf<String>()
         var cursor: String? = null
         var revision: Long? = null
@@ -706,6 +709,11 @@ suspend fun ConversationRepository.completeTimeline(conversationId: String): Tim
                 page.projectionRetractions.forEach { (id, hiddenRevision) ->
                     projectionRetractions[id] = maxOf(projectionRetractions[id] ?: -1L, hiddenRevision)
                 }
+                page.turnFileChanges.forEach { (generationId, summary) ->
+                    if (summary.authoritativeTurnDiff || turnFileChanges[generationId]?.authoritativeTurnDiff != true) {
+                        turnFileChanges[generationId] = summary
+                    }
+                }
                 page.messages.filter { it.isDeleted }.forEach { deletedMessageIds.add(it.id) }
                 cursor = page.nextCursor
                 check(cursor == null || cursors.add(cursor)) { "TIMELINE_CURSOR_CYCLE" }
@@ -721,7 +729,7 @@ suspend fun ConversationRepository.completeTimeline(conversationId: String): Tim
                 projectionRetractions.filter { (id, hiddenRevision) ->
                     val row = messages[id]
                     id !in deletedMessageIds && (row?.bodyVisibilityRevision ?: -1L) <= hiddenRevision
-                }, hasCompleteHistory = hasCompleteHistory)
+                }, hasCompleteHistory = hasCompleteHistory, turnFileChanges = turnFileChanges)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (cause: Exception) {

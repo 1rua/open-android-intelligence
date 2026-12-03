@@ -608,14 +608,39 @@ class WorkbenchController(
     }
 
     private fun recordTurnFileChanges(event: VerifiedConversationEvent.TurnFileChangesUpdated) {
-        val conversationId = event.conversationId.value
-        val rawGenId = event.generationId.takeIf { it.isNotBlank() } ?: return
-        val incomingStepIds = event.summary.files.mapNotNullTo(hashSetOf()) { entry ->
+        recordTurnFileChanges(
+            conversationId = event.conversationId.value,
+            rawGenId = event.generationId,
+            summary = event.summary,
+        )
+    }
+
+    private fun recordTurnFileChangesSnapshot(
+        conversationId: String,
+        snapshots: Map<String, TurnFileChangeSummary>,
+    ) {
+        if (snapshots.isEmpty()) return
+        snapshots.forEach { (generationId, summary) ->
+            recordTurnFileChanges(
+                conversationId = conversationId,
+                rawGenId = generationId,
+                summary = summary,
+            )
+        }
+    }
+
+    private fun recordTurnFileChanges(
+        conversationId: String,
+        rawGenId: String,
+        summary: TurnFileChangeSummary,
+    ) {
+        val trimmedGenId = rawGenId.takeIf { it.isNotBlank() } ?: return
+        val incomingStepIds = summary.files.mapNotNullTo(hashSetOf()) { entry ->
             entry.sourceStepId?.takeIf { it.isNotBlank() }?.let(::canonicalStepId)
         }
-        val incomingIsProvisional = ToolCallPairing.isProvisionalGenerationId(rawGenId)
-        var targetGenId = provisionalGenerationAliases[conversationId to rawGenId] ?: rawGenId
-        if (incomingIsProvisional && targetGenId == rawGenId && incomingStepIds.isNotEmpty()) {
+        val incomingIsProvisional = ToolCallPairing.isProvisionalGenerationId(trimmedGenId)
+        var targetGenId = provisionalGenerationAliases[conversationId to trimmedGenId] ?: trimmedGenId
+        if (incomingIsProvisional && targetGenId == trimmedGenId && incomingStepIds.isNotEmpty()) {
             val matchedAuthoritative = executionFacts.entries.firstOrNull { (factKey, facts) ->
                 factKey.first == conversationId &&
                     !ToolCallPairing.isProvisionalGenerationId(factKey.second) &&
@@ -623,19 +648,19 @@ class WorkbenchController(
             }?.key?.second
             if (matchedAuthoritative != null) {
                 targetGenId = matchedAuthoritative
-                rememberProvisionalGenerationAlias(conversationId, rawGenId, matchedAuthoritative)
+                rememberProvisionalGenerationAlias(conversationId, trimmedGenId, matchedAuthoritative)
             }
         } else if (!incomingIsProvisional) {
             val aliasKeysToMerge = linkedSetOf<String>()
             provisionalGenerationAliases.forEach { (aliasKey, mappedGen) ->
-                if (aliasKey.first == conversationId && mappedGen == rawGenId) {
+                if (aliasKey.first == conversationId && mappedGen == trimmedGenId) {
                     aliasKeysToMerge += aliasKey.second
                 }
             }
             if (incomingStepIds.isNotEmpty()) {
                 turnFileChanges.forEach { (otherKey, otherSummary) ->
                     if (otherKey.first == conversationId &&
-                        otherKey.second != rawGenId &&
+                        otherKey.second != trimmedGenId &&
                         ToolCallPairing.isProvisionalGenerationId(otherKey.second) &&
                         otherSummary.files.any { entry ->
                             entry.sourceStepId?.takeIf { it.isNotBlank() }?.let(::canonicalStepId) in incomingStepIds
@@ -646,11 +671,11 @@ class WorkbenchController(
                 }
             }
             aliasKeysToMerge.forEach { provGen ->
-                rememberProvisionalGenerationAlias(conversationId, provGen, rawGenId)
+                rememberProvisionalGenerationAlias(conversationId, provGen, trimmedGenId)
             }
         }
         val targetKey = conversationId to targetGenId
-        val merged = mergeTurnFileChangeSummary(turnFileChanges[targetKey], event.summary) ?: return
+        val merged = mergeTurnFileChangeSummary(turnFileChanges[targetKey], summary) ?: return
         turnFileChanges[targetKey] = merged
         while (turnFileChanges.size > MAX_TURN_FILE_CHANGES) {
             turnFileChanges.remove(turnFileChanges.keys.first())
@@ -2649,6 +2674,7 @@ class WorkbenchController(
                             ingestMirroredMessage(threadId, message, presentationOrigin = StreamPresentationOrigin.SNAPSHOT)
                         }
                     }
+                    recordTurnFileChangesSnapshot(threadId, page.turnFileChanges)
                     maybeArmCreationGraceFromTimeline(threadId)
                     if (openingHistoryEpoch == openEpoch) openingHistoryEpoch = null
                     incompleteHistoryEpoch = openEpoch.takeUnless { page.hasCompleteHistory }
@@ -6026,6 +6052,7 @@ class WorkbenchController(
                         )
                     }
                 }
+                recordTurnFileChangesSnapshot(threadId, page.turnFileChanges)
                 maybeArmCreationGraceFromTimeline(threadId)
                 if (openingHistoryEpoch == remoteEpoch) openingHistoryEpoch = null
                 incompleteHistoryEpoch = remoteEpoch.takeUnless { page.hasCompleteHistory }
@@ -6105,6 +6132,7 @@ class WorkbenchController(
                     ingestMirroredMessage(threadId, message, revisionOverride = revision, presentationOrigin = StreamPresentationOrigin.SNAPSHOT)
                 }
             }
+            recordTurnFileChangesSnapshot(threadId, page.turnFileChanges)
             scheduleHistoricalMedia(threadId,rows)
         }
         val rows = renderTimeline()

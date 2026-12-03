@@ -11,38 +11,46 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
-import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
-import com.openandroidintelligence.mobile.assistant.clearAssistantHandoff
+import com.openandroidintelligence.conversation.composer.ComposerEffortOption
+import com.openandroidintelligence.conversation.composer.ComposerModelOption
+import com.openandroidintelligence.conversation.composer.ComposerModelSelectorState
+import com.openandroidintelligence.conversation.data.remote.RemoteModelCatalog
 import com.openandroidintelligence.conversation.data.remote.RemoteModelSelection
+import com.openandroidintelligence.conversation.model.StreamHealth
 import com.openandroidintelligence.conversation.motion.AppSharedTransitionHost
 import com.openandroidintelligence.conversation.motion.AppTransitions
 import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.motion.ProvideSharedVisibilityScope
-import com.openandroidintelligence.ui.design.LocalMotionPolicy
-import com.openandroidintelligence.ui.design.isReduced
-import com.openandroidintelligence.conversation.model.StreamHealth
+import com.openandroidintelligence.conversation.ports.ConversationOrganization
+import com.openandroidintelligence.conversation.remote.EndpointAvailability
+import com.openandroidintelligence.conversation.remote.ModelKey
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchController
-import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.LocalWindowMaxWidth
+import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.conversation.voice.*
+import com.openandroidintelligence.conversation.workbench.DrawerAgentMenuState
+import com.openandroidintelligence.conversation.workbench.DrawerAgentOption
+import com.openandroidintelligence.conversation.workbench.DrawerHostMenuState
+import com.openandroidintelligence.conversation.workbench.DrawerHostOption
+import com.openandroidintelligence.conversation.workbench.SessionQuickControlCallbacks
+import com.openandroidintelligence.conversation.workbench.SessionQuickControlUiState
 import com.openandroidintelligence.conversation.workbench.WorkbenchScreen
 import com.openandroidintelligence.conversation.workbench.WorkspaceConversationGroup
 import com.openandroidintelligence.conversation.workbench.WorkspaceMenuState
-import com.openandroidintelligence.mobile.settings.appearance.AppearanceSettingsScreen
+import com.openandroidintelligence.mobile.assistant.clearAssistantHandoff
+import com.openandroidintelligence.ui.design.LocalMotionPolicy
+import com.openandroidintelligence.ui.design.isReduced
 import com.openandroidintelligence.ui.resources.R as UiR
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicBoolean
@@ -322,6 +330,136 @@ internal fun RemoteWorkbenchRoot(app: OpenAndroidIntelligenceApplication, shared
                                         val workbenchThreads by remember(current) {
                                             current.state.map { it.threads }.distinctUntilChanged()
                                         }.collectAsState(initial = Loadable.Idle)
+                                        val workbenchOrganization by remember(current) {
+                                            current.state.map { it.browserOrganization }.distinctUntilChanged()
+                                        }.collectAsState(initial = current.state.value.browserOrganization)
+                                        val quickControl by runtime.quickControlState.collectAsState()
+                                        val quickControlUiState = remember(quickControl) {
+                                            val snapshot = if (quickControl.permissionError != null &&
+                                                quickControl.snapshot.permission?.error == null
+                                            ) {
+                                                quickControl.snapshot.copy(
+                                                    permission = quickControl.snapshot.permission?.copy(
+                                                        error = quickControl.permissionError,
+                                                    ),
+                                                )
+                                            } else {
+                                                quickControl.snapshot
+                                            }
+                                            SessionQuickControlUiState(
+                                                snapshot = snapshot,
+                                                activeJobLog = quickControl.activeJobLog,
+                                                subagentPreviewTitle = quickControl.subagentPreviewTitle,
+                                                subagentPreviewLines = quickControl.subagentPreviewLines,
+                                                subagentPreviewLoading = quickControl.subagentPreviewLoading,
+                                            )
+                                        }
+                                        val quickControlCallbacks = remember(runtime) {
+                                            SessionQuickControlCallbacks(
+                                                onOpenJobLog = { jobId -> runtime.followBackgroundJob(jobId) },
+                                                onCloseJobLog = { runtime.stopFollowingBackgroundJob() },
+                                                onKillJob = { jobId -> runtime.killBackgroundJob(jobId) },
+                                                onToggleAgentTeams = { enabled -> runtime.setAgentTeamsEnabled(enabled) },
+                                                onOpenSubagent = { childSessionId -> runtime.openSubagentPreview(childSessionId) },
+                                                onCloseSubagent = { runtime.closeSubagentPreview() },
+                                                onSelectPermissionPreset = { preset -> runtime.selectPermissionPreset(preset) },
+                                            )
+                                        }
+                                        val composerModelSelector = remember(workspaceCtx.models, workspaceCtx.modelBusy, runtime) {
+                                            buildComposerModelSelectorState(
+                                                catalog = workspaceCtx.models,
+                                                busy = workspaceCtx.modelBusy,
+                                                onSelect = { selection -> runtime.selectModel(selection) },
+                                            )
+                                        }
+                                        var hostRefreshing by remember(runtime) { mutableStateOf(false) }
+                                        val activeHostId = agentConn.activeAgent?.hostId ?: agentConn.selectedHostId
+                                        val activeHostName = agentConn.activeHostName?.takeIf(String::isNotBlank)
+                                            ?: activeHostId?.let { id ->
+                                                agentConn.hosts.firstOrNull { it.deviceId == id }?.name?.takeIf(String::isNotBlank)
+                                            }
+                                        val hostMenu = remember(
+                                            agentConn.hosts,
+                                            activeHostId,
+                                            activeHostName,
+                                            agentConn.switchingHostId,
+                                            hostRefreshing,
+                                            runtime,
+                                        ) {
+                                            DrawerHostMenuState(
+                                                activeHostName = activeHostName,
+                                                hosts = agentConn.hosts.map { host ->
+                                                    DrawerHostOption(
+                                                        id = host.deviceId,
+                                                        name = host.name.ifBlank { host.deviceId },
+                                                        online = host.online,
+                                                        selected = host.deviceId == activeHostId,
+                                                    )
+                                                },
+                                                switchingHostId = agentConn.switchingHostId,
+                                                refreshing = hostRefreshing,
+                                                onRefreshHosts = {
+                                                    if (!hostRefreshing) {
+                                                        uiScope.launch {
+                                                            hostRefreshing = true
+                                                            try {
+                                                                runtime.refreshHosts().join()
+                                                            } finally {
+                                                                hostRefreshing = false
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                onSelectHost = { hostId -> runtime.switchHost(hostId) },
+                                            )
+                                        }
+                                        val hostAgents = remember(agentConn, activeHostId) {
+                                            agentConn.agentsForHost(activeHostId)
+                                        }
+                                        val hostAgentsByBackendId = remember(hostAgents) {
+                                            hostAgents.associateBy { it.key.backendId.value }
+                                        }
+                                        val agentMenu = remember(
+                                            hostAgents,
+                                            hostAgentsByBackendId,
+                                            agentConn.activeAgent,
+                                            agentConn.activeAgentName,
+                                            agentConn.switchingAgent,
+                                            agentConn.switchingHostId,
+                                            activeHostId,
+                                            runtime,
+                                        ) {
+                                            val activeAgentLabel = hostAgents.firstOrNull { it.key == agentConn.activeAgent }
+                                                ?.let { it.backendName.ifBlank { it.displayName } }
+                                                ?: agentConn.activeAgentName?.substringAfterLast(" · ")?.takeIf(String::isNotBlank)
+                                                ?: agentConn.activeAgentName?.takeIf(String::isNotBlank)
+                                            val switchingId = agentConn.switchingAgent?.let { target ->
+                                                if (activeHostId == null || target.hostId == activeHostId) {
+                                                    target.backendId.value
+                                                } else {
+                                                    "${target.hostId}:${target.backendId.value}"
+                                                }
+                                            }
+                                            DrawerAgentMenuState(
+                                                activeAgentLabel = activeAgentLabel,
+                                                agents = hostAgents.map { agent ->
+                                                    DrawerAgentOption(
+                                                        id = agent.key.backendId.value,
+                                                        label = agent.backendName.ifBlank {
+                                                            agent.displayName.ifBlank { agent.key.backendId.value }
+                                                        },
+                                                        online = agent.hostOnline &&
+                                                            agent.availability != EndpointAvailability.UNAVAILABLE,
+                                                        selected = agent.key == agentConn.activeAgent,
+                                                    )
+                                                },
+                                                switchingAgentId = switchingId,
+                                                enabled = agentConn.switchingHostId == null,
+                                                onSelectAgent = { backendId ->
+                                                    hostAgentsByBackendId[backendId]?.let { runtime.selectAgent(it) }
+                                                },
+                                            )
+                                        }
                                         val workspacesByMenuKey = remember(workspaceCtx.workspaces) {
                                             workspaceCtx.workspaces.associateBy { runtime.endpointId(it.endpoint.key) }
                                         }
@@ -329,6 +467,7 @@ internal fun RemoteWorkbenchRoot(app: OpenAndroidIntelligenceApplication, shared
                                             agentConn.activeAgentName,
                                             workspaceCtx,
                                             workbenchThreads,
+                                            workbenchOrganization,
                                             workspacesByMenuKey,
                                         ) {
                                             WorkspaceMenuState(
@@ -343,12 +482,19 @@ internal fun RemoteWorkbenchRoot(app: OpenAndroidIntelligenceApplication, shared
                                                     } else {
                                                         workspaceCtx.sessionsByWorkspace[ws.endpoint.key] ?: Loadable.Idle
                                                     }
+                                                    val organization = if (isActive) {
+                                                        workbenchOrganization
+                                                    } else {
+                                                        workspaceCtx.organizationsByWorkspace[ws.endpoint.key]
+                                                            ?: ConversationOrganization()
+                                                    }
                                                     WorkspaceConversationGroup(
                                                         workspaceKey = menuKey,
                                                         title = shortTitle,
                                                         subtitle = ws.path.takeIf { it.isNotBlank() },
                                                         isActive = isActive,
                                                         threads = threads,
+                                                        organization = organization,
                                                     )
                                                 },
                                                 catalogLoading = workspaceCtx.catalogPhase == WorkspaceCatalogPhase.LOADING,
@@ -364,6 +510,9 @@ internal fun RemoteWorkbenchRoot(app: OpenAndroidIntelligenceApplication, shared
                                                 },
                                                 onSelectWorkspace = { wsKey ->
                                                     workspacesByMenuKey[wsKey]?.let { runtime.selectWorkspace(it) }
+                                                },
+                                                onReorderWorkspaceThreads = { wsKey, ids ->
+                                                    runtime.reorderWorkspaceThreads(wsKey, ids)
                                                 },
                                             )
                                         }
@@ -407,6 +556,13 @@ internal fun RemoteWorkbenchRoot(app: OpenAndroidIntelligenceApplication, shared
                                             settingsPanel = { close -> RemoteSettings(app, requestScreenCaptureAuthorization, presentation, close, hostOpen = workbenchSettingsOpen) },
                                             workspaceMenu = workspaceMenu,
                                             availableWidthOverride = LocalWindowMaxWidth.current,
+                                            modelSelector = composerModelSelector,
+                                            hostMenu = hostMenu,
+                                            agentMenu = agentMenu,
+                                            transportRoute = agentConn.activeTransport,
+                                            quickControlState = quickControlUiState,
+                                            quickControlCallbacks = quickControlCallbacks,
+                                            organizationStoredLocally = true,
                                             header = {
                                                 RemoteWorkbenchNotices(
                                                     offline = offlineBannerVisible,
@@ -420,7 +576,6 @@ internal fun RemoteWorkbenchRoot(app: OpenAndroidIntelligenceApplication, shared
                                                     phase = agentConn.phase,
                                                     sessionReady = sessionReady,
                                                 )
-                                                RemoteModelSelector(runtime)
                                             })
                                     }
                                 }
@@ -437,35 +592,62 @@ internal fun RemoteWorkbenchRoot(app: OpenAndroidIntelligenceApplication, shared
     }
 }
 
-@Composable
-private fun RemoteModelSelector(runtime: RemoteRuntime) {
-    val workspace by runtime.workspaceContext.collectAsState()
-    val models = workspace.models ?: return
-    var expanded by remember { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-        Box {
-            TextButton(onClick = { expanded = true }, enabled = !workspace.modelBusy) {
-                Text(models.models.firstOrNull { it.key == models.selected?.key }?.displayName ?: stringResource(UiR.string.remote_select_model))
-            }
-            DropdownMenu(expanded, { expanded = false }) {
-                models.models.forEach { model -> DropdownMenuItem(text = { Text(model.displayName) }, onClick = {
-                    expanded = false; runtime.selectModel(RemoteModelSelection(model.key))
-                }) }
-            }
-        }
-        val selected = models.selected
-        if (selected != null) {
-            var efforts by remember { mutableStateOf(false) }
-            Box {
-                TextButton(onClick = { efforts = true }, enabled = !workspace.modelBusy) { Text(selected.effortId ?: stringResource(UiR.string.remote_select_effort)) }
-                DropdownMenu(efforts, { efforts = false }) {
-                    models.efforts[selected.key].orEmpty().forEach { effort -> DropdownMenuItem(text = { Text(effort.displayName) }, onClick = {
-                        efforts = false; runtime.selectModel(selected.copy(effortId = effort.id))
-                    }) }
-                }
-            }
-        }
+private fun encodeComposerModelKey(key: ModelKey): String =
+    "${key.providerId.orEmpty()}\u0000${key.modelId}"
+
+/** 将远端模型目录与当前选择映射为底部输入框的模型/思考强度选择状态。 */
+internal fun buildComposerModelSelectorState(
+    catalog: RemoteModelCatalog?,
+    busy: Boolean,
+    onSelect: (RemoteModelSelection) -> Unit,
+): ComposerModelSelectorState? {
+    if (catalog == null) return null
+    val selected = catalog.selected
+    val modelEntries = if (catalog.models.isNotEmpty()) {
+        catalog.models.map { option -> encodeComposerModelKey(option.key) to option }
+    } else {
+        emptyList()
     }
+    val modelByEncodedKey = modelEntries.toMap()
+    val modelOptions = modelEntries.map { (encodedKey, option) ->
+        ComposerModelOption(
+            key = encodedKey,
+            label = option.displayName.ifBlank { option.key.modelId },
+        )
+    }
+    val currentModelLabel = selected?.let { current ->
+        catalog.models.firstOrNull { it.key == current.key }?.displayName?.takeIf(String::isNotBlank)
+            ?: current.key.modelId.takeIf(String::isNotBlank)
+    }
+    val activeEfforts = selected?.let { catalog.efforts[it.key].orEmpty() }.orEmpty()
+    val effortOptions = activeEfforts.map { effort ->
+        ComposerEffortOption(
+            id = effort.id,
+            label = effort.displayName.ifBlank { effort.id },
+        )
+    }
+    val currentEffortLabel = selected?.effortId?.let { effortId ->
+        activeEfforts.firstOrNull { it.id == effortId }?.displayName?.takeIf(String::isNotBlank)
+            ?: effortId.takeIf(String::isNotBlank)
+    }
+    if (modelOptions.isEmpty() && effortOptions.isEmpty()) return null
+    return ComposerModelSelectorState(
+        currentModelLabel = currentModelLabel,
+        models = modelOptions,
+        currentEffortLabel = currentEffortLabel,
+        efforts = effortOptions,
+        busy = busy,
+        onSelectModel = { encodedKey ->
+            modelByEncodedKey[encodedKey]?.let { option ->
+                onSelect(RemoteModelSelection(option.key))
+            }
+        },
+        onSelectEffort = { effortId ->
+            selected?.let { current ->
+                onSelect(current.copy(effortId = effortId))
+            }
+        },
+    )
 }
 
 @Composable

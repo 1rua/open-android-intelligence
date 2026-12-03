@@ -15,27 +15,55 @@ import com.openandroidintelligence.conversation.model.FileChangeKind
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
+import com.openandroidintelligence.conversation.model.TurnFileChangeAggregator
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
+import com.openandroidintelligence.conversation.model.CatalogVersion
+import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
+import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
+import com.openandroidintelligence.conversation.ports.BatchAcceptance
+import com.openandroidintelligence.conversation.ports.CancelGenerationOutcome
+import com.openandroidintelligence.conversation.ports.CancelGenerationResult
+import com.openandroidintelligence.conversation.ports.Conversation
 import com.openandroidintelligence.conversation.ports.ConversationOrganization
+import com.openandroidintelligence.conversation.ports.ConversationPage
+import com.openandroidintelligence.conversation.ports.ConversationRepository
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.ConversationSortMode
 import com.openandroidintelligence.conversation.ports.ConversationSummary
+import com.openandroidintelligence.conversation.ports.GenerationTracker
+import com.openandroidintelligence.conversation.ports.MessageAcceptance
 import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
+import com.openandroidintelligence.conversation.ports.OutgoingMessage
+import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
+import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.StreamHealth
+import com.openandroidintelligence.conversation.model.StreamHealthSource
 import com.openandroidintelligence.conversation.state.SavedComposerDraft
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import com.openandroidintelligence.conversation.state.WorkbenchCheckpoint
+import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
+import com.openandroidintelligence.mobile.conversations.MirroredConversationRepository
 import com.openandroidintelligence.mobile.conversations.OfflineMirrorRepository
 import com.openandroidintelligence.mobile.plugins.EncryptedDocuments
 import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -280,6 +308,100 @@ class TurnFileChangesMirrorTest {
         assertEquals("old_step", row.executionSteps.single().stepId)
         assertTrue(row.executionSteps.single().fileChanges.isEmpty())
         assertTrue((row.timelineSteps.single() as ExecutionTimelineStep.ToolCallStep).step.fileChanges.isEmpty())
+    }
+
+    @Test fun offlineColdStartAndRemoteHistoryHydrateWorkbenchTurnFileChanges() = runBlocking {
+        val summary = TurnFileChangeSummary(files, totalAddedLines = 2, totalRemovedLines = 1, authoritativeTurnDiff = true)
+        val expectedProjected = requireNotNull(
+            TurnFileChangeAggregator.aggregateEntries(files, authoritativeTurnDiff = true),
+        )
+        val reply = TimelineMessage(
+            id = "reply_turn_1",
+            sender = "assistant",
+            parts = listOf(MessagePart.Text("Applied diff")),
+            timestamp = 10,
+            conversationId = conversationId,
+            generationId = "turn:1",
+            bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE,
+        )
+        // 1) 在线拉历史时，远端 TimelinePage.turnFileChanges 经由 MirroredConversationRepository 落盘并投影到 WorkbenchController。
+        withMirror { mirror ->
+            val remoteDelegate = object : ConversationRepository, GenerationTracker, StreamHealthSource {
+                override val generationId = MutableStateFlow<String?>(null)
+                override val generationState = MutableStateFlow(GenerationState.IDLE)
+                override val streamHealth = flowOf(StreamHealth.LIVE)
+                override suspend fun listConversations(scope: ConversationScope, page: PageRequest) =
+                    ConversationPage(listOf(ConversationSummary(conversationId, "Diff Thread", 10)), null)
+                override suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation =
+                    error("unused")
+                override suspend fun timeline(conversationId: String, page: PageRequest) =
+                    TimelinePage(
+                        messages = listOf(reply),
+                        nextCursor = null,
+                        turnFileChanges = mapOf("turn:1" to summary),
+                    )
+                override suspend fun submitBatch(batch: com.openandroidintelligence.conversation.ports.MessageBatch): BatchAcceptance =
+                    error("unused")
+                override suspend fun submitMessage(message: OutgoingMessage): MessageAcceptance = error("unused")
+                override fun observeEvents(scope: ConversationScope) = emptyFlow<VerifiedConversationEvent>()
+                override suspend fun cancelGeneration(generationId: String, requestId: String) =
+                    CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
+            }
+            val mirroredRepo = MirroredConversationRepository(remoteDelegate, mirror)
+            val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+            val controller = WorkbenchController(
+                scope = controllerScope,
+                repository = mirroredRepo,
+                catalogRepository = object : AgentCommandCatalogRepository {
+                    override suspend fun get(gatewayId: String, languageCode: String) =
+                        AgentCommandCatalog(CatalogVersion("v1"), emptyList())
+                },
+                scopeFactory = { scope },
+                persistence = mirror,
+                persistenceDispatcher = Dispatchers.Unconfined,
+                mediaDispatcher = Dispatchers.Unconfined,
+                initialOnline = true,
+            )
+            try {
+                controller.openThread(conversationId.value)
+                val hydrated = withTimeout(5_000L) {
+                    controller.state.first { it.turnFileChangesByGeneration.containsKey("turn:1") }
+                }
+                assertEquals(expectedProjected, hydrated.turnFileChangesByGeneration["turn:1"])
+            } finally {
+                controller.close()
+                controllerScope.cancel()
+            }
+        }
+
+        // 2) 冷启动离线重开时，加密镜像的 readTurnFileChanges 自动回填至新 WorkbenchController.turnFileChangesByGeneration。
+        withMirror { reopened ->
+            assertEquals(mapOf("turn:1" to summary), reopened.readTurnFileChanges(conversationId.value))
+            val offlineControllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+            val offlineController = WorkbenchController(
+                scope = offlineControllerScope,
+                repository = OfflineMirrorRepository(reopened),
+                catalogRepository = object : AgentCommandCatalogRepository {
+                    override suspend fun get(gatewayId: String, languageCode: String) =
+                        AgentCommandCatalog(CatalogVersion("v1"), emptyList())
+                },
+                scopeFactory = { scope },
+                persistence = reopened,
+                persistenceDispatcher = Dispatchers.Unconfined,
+                mediaDispatcher = Dispatchers.Unconfined,
+                initialOnline = false,
+            )
+            try {
+                offlineController.openThread(conversationId.value)
+                val restored = withTimeout(5_000L) {
+                    offlineController.state.first { it.turnFileChangesByGeneration.containsKey("turn:1") }
+                }
+                assertEquals(expectedProjected, restored.turnFileChangesByGeneration["turn:1"])
+            } finally {
+                offlineController.close()
+                offlineControllerScope.cancel()
+            }
+        }
     }
 
     private fun turnDiff(

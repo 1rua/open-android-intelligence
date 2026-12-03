@@ -34,6 +34,7 @@ import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.conversation.workbench.AttachmentPreviewHost
+import com.openandroidintelligence.conversation.workbench.FileDiffSheetHost
 import com.openandroidintelligence.conversation.workbench.TimelineDisplayRow
 import com.openandroidintelligence.conversation.workbench.rememberExecutionTimingStore
 import com.openandroidintelligence.conversation.workbench.rememberTimelineDisplayItems
@@ -226,7 +227,13 @@ internal fun BubbleChat(
     val state by controller.state.collectAsState()
     val displayedTimeline = state.displayedTimeline
     val entries = (displayedTimeline as? Loadable.Ready)?.value.orEmpty()
-    val displayItems = rememberTimelineDisplayItems(entries, state.activeThreadId, state.generation, state.generationId)
+    val displayItems = rememberTimelineDisplayItems(
+        entries = entries,
+        threadId = state.activeThreadId,
+        generation = state.generation,
+        generationId = state.generationId,
+        turnFileChangesByGeneration = state.turnFileChangesByGeneration,
+    )
     val presentations = rememberStreamingPresentations(entries, controller to state.activeThreadId, generation = state.generation)
     val executionTiming = rememberExecutionTimingStore(state.activeThreadId)
     val toolCardRevealTracker = rememberToolCardRevealTracker(
@@ -279,38 +286,44 @@ internal fun BubbleChat(
                 Text(readableFailure(timeline.code))
                 TextButton(onClick = controller::retryTimeline) { Text("重试") }
             }
-            else -> AttachmentPreviewHost(
-                attachments = entries.flatMap { it.attachments },
-                onDownload = downloadAction,
-                onRequestOriginal = controller::requestOriginalImage,
+            else -> FileDiffSheetHost(
+                useModalBottomSheet = true,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
-            ) { openPreview ->
-                LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(Dimensions.SpaceCompact), verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact)) {
-                    if (displayItems.isEmpty()) item { Text("此会话暂无消息") }
-                    items(displayItems, key = { it.key }) { item ->
-                        TimelineDisplayRow(
-                            item = item,
-                            presentations = presentations,
-                            toolCardRevealTracker = toolCardRevealTracker,
-                            onDecide = controller::decideApproval,
-                            timing = executionTiming,
-                            onDownloadAttachment = downloadAction,
-                            onRequestOriginalAttachment = controller::requestOriginalImage,
-                            onOpenAttachmentPreview = openPreview,
-                            modifier = Modifier.onSizeChanged { measured ->
-                                if (item.key == displayItems.lastOrNull()?.key) {
-                                    val previous = if (tailKey == item.key) tailHeight else measured.height
-                                    tailKey = item.key
-                                    tailHeight = measured.height
-                                    val growth = measured.height - previous
-                                    // 后续吐字只改变真实行高，不改变 receivedText；贴底跟随必须消费布局增长。
-                                    if (growth > 0 && followLatest && !dragging) scope.launch { list.scrollBy(growth.toFloat()) }
-                                }
-                            }.animateItem(
-                                fadeInSpec = null,
-                                placementSpec = MotionSpecs.morph(reduceMotion),
-                            ),
-                        )
+            ) { openFileDiff ->
+                AttachmentPreviewHost(
+                    attachments = entries.flatMap { it.attachments },
+                    onDownload = downloadAction,
+                    onRequestOriginal = controller::requestOriginalImage,
+                    modifier = Modifier.fillMaxSize(),
+                ) { openPreview ->
+                    LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(Dimensions.SpaceCompact), verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact)) {
+                        if (displayItems.isEmpty()) item { Text("此会话暂无消息") }
+                        items(displayItems, key = { it.key }) { item ->
+                            TimelineDisplayRow(
+                                item = item,
+                                presentations = presentations,
+                                toolCardRevealTracker = toolCardRevealTracker,
+                                onDecide = controller::decideApproval,
+                                timing = executionTiming,
+                                onDownloadAttachment = downloadAction,
+                                onRequestOriginalAttachment = controller::requestOriginalImage,
+                                onOpenAttachmentPreview = openPreview,
+                                onOpenFileDiff = openFileDiff,
+                                modifier = Modifier.onSizeChanged { measured ->
+                                    if (item.key == displayItems.lastOrNull()?.key) {
+                                        val previous = if (tailKey == item.key) tailHeight else measured.height
+                                        tailKey = item.key
+                                        tailHeight = measured.height
+                                        val growth = measured.height - previous
+                                        // 后续吐字只改变真实行高，不改变 receivedText；贴底跟随必须消费布局增长。
+                                        if (growth > 0 && followLatest && !dragging) scope.launch { list.scrollBy(growth.toFloat()) }
+                                    }
+                                }.animateItem(
+                                    fadeInSpec = null,
+                                    placementSpec = MotionSpecs.morph(reduceMotion),
+                                ),
+                            )
+                        }
                     }
                 }
             }

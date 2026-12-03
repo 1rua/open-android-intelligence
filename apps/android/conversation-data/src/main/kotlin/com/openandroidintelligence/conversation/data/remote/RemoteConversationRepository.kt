@@ -345,7 +345,7 @@ class RemoteConversationRepository(
         val target = projection(conversationId)
         val acceptedPageIds = linkedSetOf<String>()
         val projectionRetractions = linkedMapOf<String, Long>()
-        val (snapshotRows, snapshotMessages) = withSessionLock(conversationId) {
+        val (snapshotRows, snapshotMessages, snapshotTurnFileChanges) = withSessionLock(conversationId) {
             val rows = synchronized(target) {
                 result.records.forEach { record ->
                     target.accept(record, history = true, historyRead = mediaRead, historyOrigin = result.origin,
@@ -389,7 +389,7 @@ class RemoteConversationRepository(
                     target.rows[id]?.let { it.bodyVisibilityRevision > hiddenRevision } == true
                 }
                 val visibleRows = target.rows.values.filterNot { it.id in projectionRetractions }
-                visibleRows.filter { it.id in pageIds } to visibleRows
+                Triple(visibleRows.filter { it.id in pageIds }, visibleRows, target.authoritativeTurnFileChanges())
             }
             activeConversationChanged()
             rows
@@ -407,7 +407,13 @@ class RemoteConversationRepository(
                 }
             }
         }
-        return TimelinePage(snapshotRows, result.nextCursor, result.revision, projectionRetractions = projectionRetractions) to snapshot
+        return TimelinePage(
+            snapshotRows,
+            result.nextCursor,
+            result.revision,
+            projectionRetractions = projectionRetractions,
+            turnFileChanges = snapshotTurnFileChanges,
+        ) to snapshot
     }
     private fun JsonValue.isAcpTurnUpdate(): Boolean {
         if (isAcpTaskUpdate()) return true

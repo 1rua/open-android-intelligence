@@ -1114,9 +1114,23 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
             (it.id in retractions && it.bodyOrigin != MessageBodyOrigin.LOCAL_SUBMISSION) }
             .map { settleFailedStreamingRow(conversationId,withDurableStatus(conversationId,it)) }
         val merged = mergeLocalSendAtoms(visible,loadSendAtoms(conversationId).map { withDeletionBarrier(conversationId,it) })
+        val storedTurnFileChanges = readTurnFileChanges(conversationId)
+        val mergedTurnFileChanges = when {
+            storedTurnFileChanges.isEmpty() -> canonical.turnFileChanges
+            canonical.turnFileChanges.isEmpty() -> storedTurnFileChanges
+            else -> linkedMapOf<String, TurnFileChangeSummary>().apply {
+                putAll(storedTurnFileChanges)
+                canonical.turnFileChanges.forEach { (generationId, summary) ->
+                    if (summary.authoritativeTurnDiff || this[generationId]?.authoritativeTurnDiff != true) {
+                        this[generationId] = summary
+                    }
+                }
+            }
+        }
         // 原始只读镜像完整保留在磁盘，在输出投影出口执行确定性过滤与信封剥离
         canonical.copy(messages=ContextInjectionFilter.projectTimeline(merged),
-            deletedMessageIds=deletedIds,projectionRetractions=retractions)
+            deletedMessageIds=deletedIds,projectionRetractions=retractions,
+            turnFileChanges=mergedTurnFileChanges)
     }
 
     /** 只比较明确单条正文版本。Remote 回声和缺少正文的快照不能删除本机附件。 */
@@ -1218,7 +1232,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
     override suspend fun loadTimeline(conversationId: String): TimelinePage? = withContext(ioDispatcher) {
         val page = timeline(conversationId)
         if (page == null && loadSendAtoms(conversationId).isEmpty() && legacySent(conversationId).isEmpty() &&
-            projectionRetractionIds(conversationId).isEmpty()) null
+            projectionRetractionIds(conversationId).isEmpty() && readTurnFileChanges(conversationId).isEmpty()) null
         else mergeTimeline(conversationId, page ?: TimelinePage(emptyList(), null, hasCompleteHistory = false))
     }
     /** 已保存的附件引用就是可恢复的保存意图，不扫描尚未读过的服务器会话。 */
@@ -1331,18 +1345,24 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
     }
 
     private fun saveTurnFileChanges(event: VerifiedConversationEvent.TurnFileChangesUpdated) {
-        val summary = event.summary
-        if (!summary.authoritativeTurnDiff) return
-        val conversationId = event.conversationId.value
+        saveTurnFileChangeEntry(event.conversationId.value, event.generationId, event.summary)
+    }
+
+    private fun saveTurnFileChangeEntry(
+        conversationId: String,
+        generationId: String,
+        summary: TurnFileChangeSummary,
+    ) {
+        if (!summary.authoritativeTurnDiff || generationId.isBlank()) return
         val ids = turnFileChangeIds(conversationId)
         // 独立保存每轮补丁，只在出现新轮次时更新索引。
-        documents.write(turnFileChangeKey(conversationId, event.generationId), encode(mapOf(
+        documents.write(turnFileChangeKey(conversationId, generationId), encode(mapOf(
             "files" to summary.files.map(::encodeFileChange),
             "totalAddedLines" to summary.totalAddedLines,
             "totalRemovedLines" to summary.totalRemovedLines,
         )))
-        if (event.generationId !in ids) {
-            documents.write(turnFileChangeIndexKey(conversationId), encode(mapOf("generationIds" to ids + event.generationId)))
+        if (generationId !in ids) {
+            documents.write(turnFileChangeIndexKey(conversationId), encode(mapOf("generationIds" to ids + generationId)))
         }
     }
 
@@ -1399,6 +1419,9 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         retained.filter(::isVerifiedTurnFailure).forEach { rememberFailedGeneration(id,it.generationId) }
         writeTimeline(id,canonical.copy(messages=retained.map { settleFailedStreamingRow(id,it) }.sortedWith(timelineOrderComparator),
             deletedMessageIds=canonical.deletedMessageIds + previous?.deletedMessageIds.orEmpty() + canonical.messages.filter { it.isDeleted }.map { it.id }))
+        page.turnFileChanges.forEach { (generationId, summary) ->
+            saveTurnFileChangeEntry(id, generationId, summary)
+        }
     }
     @Synchronized fun timeline(id: String): TimelinePage? =
         if (isConversationDeleted(id)) null else read("timeline:$id")?.let { document ->
