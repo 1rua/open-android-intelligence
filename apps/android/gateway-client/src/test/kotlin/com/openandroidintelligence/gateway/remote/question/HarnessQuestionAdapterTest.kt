@@ -324,6 +324,42 @@ class HarnessQuestionAdapterTest {
         assertEquals(RemoteQuestionUpdate.Ended(restored.key, AgentQuestionState.CLOSED), test.updates.last())
     }
 
+    @Test fun `重开 follow 的首个快照可结算旧卡，后续投影不会撤回已知答案`() = runTest {
+        val previous = Fixture(backgroundScope)
+        previous.adapter.acceptProjection(snapshot(1, active("continued")))
+        val originalKey = previous.present().key
+        val reopened = Fixture(backgroundScope)
+        val answer = AgentQuestionAnswer("q1", listOf("第二项"))
+        val settled = listOf(obj("callId" to CALL, "answers" to listOf(obj("id" to "q1", "selected" to answer.selectedOptionIds))))
+
+        reopened.adapter.acceptProjection(snapshot(3, emptyList(), settled))
+        reopened.adapter.acceptProjection(snapshot(3, emptyList(), settled))
+        reopened.adapter.acceptProjection(snapshot(2, active("continued")))
+        reopened.adapter.acceptProjection(snapshot(4, active("continued")))
+        reopened.ready()
+        reopened.adapter.acceptEvent(waterfall(timed = true))
+
+        assertEquals(listOf(RemoteQuestionUpdate.Ended(originalKey, AgentQuestionState.ANSWERED, listOf(answer))), reopened.updates)
+        assertTrue(reopened.attachArguments.isEmpty())
+    }
+
+    @Test fun `无本地题目的 control 基线仅发出同会话的权威结算`() = runTest {
+        val previous = Fixture(backgroundScope)
+        previous.adapter.acceptProjection(snapshot(1, active("continued")))
+        val reopened = Fixture(backgroundScope)
+        val answer = AgentQuestionAnswer("q1", emptyList(), "自定义答案")
+        val settled = listOf(obj("callId" to CALL, "answers" to listOf(obj("id" to "q1", "selected" to emptyList<String>(),
+            "custom" to answer.customText))))
+        val block = projectionBlock(2, emptyList(), settled)
+        reopened.adapter.acceptProjection(obj("type" to "baseline", "value" to obj("projections" to obj("其他会话" to block))))
+        assertTrue(reopened.updates.isEmpty())
+
+        reopened.adapter.acceptProjection(obj("type" to "baseline", "value" to obj("projections" to obj(SESSION to block))))
+
+        assertEquals(RemoteQuestionUpdate.Ended(previous.present().key, AgentQuestionState.ANSWERED, listOf(answer)),
+            reopened.updates.single())
+    }
+
     @Test fun `迟答只在用户主动提交时再次发出且由 Host 拒绝重复入队`() = runTest {
         val test = Fixture(backgroundScope)
         test.adapter.acceptProjection(snapshot(1, active("continued")))
@@ -423,7 +459,7 @@ class HarnessQuestionAdapterTest {
             "values" to obj("userQuestions" to obj("active" to active, "settled" to settled)))
 
         fun snapshot(seq: Int, active: List<JsonValue>, settled: List<JsonValue> = emptyList()) =
-            obj("type" to "snapshot", "projections" to projectionBlock(seq, active, settled))
+            obj("type" to "snapshot", "header" to obj("id" to SESSION), "projections" to projectionBlock(seq, active, settled))
 
         fun controlChange(seq: Int, active: List<JsonValue>) = obj("type" to "projection", "sessionId" to SESSION, "seq" to seq,
             "changes" to listOf(obj("key" to "userQuestions", "val" to obj("active" to active, "settled" to emptyList<Any>()))))

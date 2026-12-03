@@ -1,7 +1,6 @@
 package com.openandroidintelligence.gateway.remote.question
 
 import com.openandroidintelligence.conversation.model.AgentQuestionAction
-import com.openandroidintelligence.conversation.model.AgentQuestionAnswer
 import com.openandroidintelligence.conversation.model.AgentQuestionForm
 import com.openandroidintelligence.conversation.model.AgentQuestionState
 import com.openandroidintelligence.gateway.remote.runtime.obj
@@ -144,16 +143,19 @@ class HarnessQuestionAdapter(
         publish(question)
     }
 
-    suspend fun acceptProjection(frame: JsonValue) = mutex.withLock {
+    suspend fun acceptProjection(frame: JsonValue, fromSessionFollow: Boolean = false) = mutex.withLock {
         if (!scope.isActive) return@withLock
         when (frame.text("type")) {
             "snapshot" -> {
-                if (frame.text("sessionId")?.let { it != sessionId } == true) return@withLock
+                val sessions = listOfNotNull(frame.text("sessionId"), frame.field("header").text("id"))
+                if (sessions.any { it != sessionId } || (sessions.isEmpty() && !fromSessionFollow)) return@withLock
                 applyBaseline(frame.field("projections"))
             }
             "baseline" -> applyBaseline(frame.field("value").field("projections").field(sessionId))
             "projection" -> {
-                if (frame.text("sessionId") != sessionId) return@withLock
+                // Host 对缓存快照的投影补帧可省略会话标识，此时使用跟随流绑定的会话。
+                val scopedByFollow = fromSessionFollow && frame.field("sessionId") == null
+                if (!scopedByFollow && frame.text("sessionId") != sessionId) return@withLock
                 val changes = frame.rows("changes")
                 val view = if (changes != null) changes.lastOrNull { it.text("key") == PROJECTION_KEY }.field("val")
                     else if (frame.text("key") == PROJECTION_KEY) frame.field("value") else null
@@ -178,10 +180,11 @@ class HarnessQuestionAdapter(
         if (sequence != null) projectionSequence = sequence
         for (row in settled) {
             val callId = row.text("callId") ?: continue
-            val question = questions[timedKey(callId)]
-            if (settledCalls.add(callId) && question != null) {
-                end(question, AgentQuestionState.ANSWERED, decodeHarnessAnswers(row))
-            }
+            if (!settledCalls.add(callId)) continue
+            val key = timedKey(callId)
+            questions[key]?.let { retire(it, AgentQuestionState.ANSWERED) }
+            // 重开订阅后适配器可能没有旧问题，仓储仍可用同会话的调用标识结算原卡。
+            emit(RemoteQuestionUpdate.Ended(key, AgentQuestionState.ANSWERED, decodeHarnessAnswers(row)))
         }
         for ((callId, row) in activeByCall) {
             if (callId in settledCalls) continue
@@ -369,13 +372,16 @@ class HarnessQuestionAdapter(
     private suspend fun end(
         question: Question,
         state: AgentQuestionState,
-        answers: List<AgentQuestionAnswer> = emptyList(),
         recoverable: Boolean = false,
     ) {
+        retire(question, state, retireEvent = !recoverable)
+        if (question.presentation != null) emit(RemoteQuestionUpdate.Ended(question.key, state, recoverable = recoverable))
+    }
+
+    private fun retire(question: Question, state: AgentQuestionState, retireEvent: Boolean = true) {
         questions.remove(question.key)
-        revokeEvent(question, retire = !recoverable)
+        revokeEvent(question, retire = retireEvent)
         question.ended = state
-        if (question.presentation != null) emit(RemoteQuestionUpdate.Ended(question.key, state, answers, recoverable))
     }
 
     private fun revokeEvent(question: Question, retire: Boolean = true) {

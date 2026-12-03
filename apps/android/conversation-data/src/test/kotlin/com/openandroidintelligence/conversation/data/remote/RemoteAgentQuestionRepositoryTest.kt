@@ -4,8 +4,11 @@ import com.openandroidintelligence.conversation.model.AgentQuestionAction
 import com.openandroidintelligence.conversation.model.AgentQuestionAnswer
 import com.openandroidintelligence.conversation.model.AgentQuestionCard
 import com.openandroidintelligence.conversation.model.AgentQuestionState
+import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.PageRequest
+import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.remote.AgentEndpoint
 import com.openandroidintelligence.conversation.remote.BackendId
 import com.openandroidintelligence.conversation.remote.EndpointKey
@@ -15,9 +18,11 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
 import com.openandroidintelligence.gateway.schema.JsonValue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -34,6 +39,7 @@ class RemoteAgentQuestionRepositoryTest {
         override val capabilities = setOf("harness.remote.v3", "agent.acp.v1", "agent.acp.cursor.v1", "attention.inbox.v1")
         override val events = MutableSharedFlow<RemoteRpcEvent>()
         val calls = mutableListOf<Pair<String, JsonValue.JObject>>()
+        var promptReceipt: CompletableDeferred<JsonValue>? = null
 
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
             calls += method to params
@@ -45,6 +51,7 @@ class RemoteAgentQuestionRepositoryTest {
                 "attention.follow" -> obj("revision" to 1, "items" to emptyList<JsonValue>())
                 "userQuestions/answer" -> obj("ok" to true, "value" to true)
                 "agent.acp.respond" -> obj("resolved" to true)
+                "session/prompt" -> promptReceipt?.await() ?: obj("ok" to true)
                 else -> obj("ok" to true)
             }
         }
@@ -72,11 +79,13 @@ class RemoteAgentQuestionRepositoryTest {
         carrier: RemoteSessionCarrier,
         active: () -> String? = { threadId },
         workspace: String = "workspace",
+        onEvent: suspend (EndpointKey, VerifiedConversationEvent) -> Unit = { _, _ -> },
     ): RemoteConversationRepository {
         val scope = carrier.channel.scope
         val key = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(scope.origin), scope.accountId,
             scope.hostDeviceId, BackendId(carrier.backend), workspace)
-        return RemoteConversationRepository(carrier, RemoteWorkspace(AgentEndpoint(key, "工作区"), "/workspace"), backgroundScope, active)
+        return RemoteConversationRepository(carrier, RemoteWorkspace(AgentEndpoint(key, "工作区"), "/workspace"), backgroundScope, active,
+            onEvent = onEvent)
     }
 
     private fun RemoteConversationRepository.cards() = observeAgentQuestions(threadId) as StateFlow<List<AgentQuestionCard>>
@@ -84,6 +93,17 @@ class RemoteAgentQuestionRepositoryTest {
     private fun harnessSnapshot(seq: Long, active: List<JsonValue>, settled: List<JsonValue> = emptyList()) =
         obj("type" to "snapshot", "cursor" to seq, "records" to emptyList<JsonValue>(), "projections" to obj("asOfSeq" to seq,
             "values" to obj("userQuestions" to obj("active" to active, "settled" to settled))))
+
+    private fun continuedQuestion(callId: String) = obj("callId" to callId, "state" to "continued", "questions" to listOf(question))
+
+    private fun settledQuestion(callId: String) = obj("callId" to callId,
+        "answers" to listOf(obj("id" to "food", "selected" to listOf("面条"))))
+
+    private suspend fun Channel.closeHarnessStream(endpoint: String) {
+        events.emit(RemoteRpcEvent("harness.remote.stream.closed", obj(
+            "streamId" to streamId("harness.remote", endpoint), "reason" to "cancelled",
+        )))
+    }
 
     @Test fun `DSH 重连按快照恢复迟答且新连接无法使用旧卡片`() = runTest {
         val pending = obj("callId" to "工具调用", "state" to "continued", "questions" to listOf(question))
@@ -202,6 +222,94 @@ class RemoteAgentQuestionRepositoryTest {
         }
     }
 
+    @Test fun `Cursor 本机问卷使用已受理轮次处理随后到达的取消`() = runTest {
+        verifyCursorCancelledSubmission(terminalBeforeReceipt = false)
+    }
+
+    @Test fun `Cursor 本机问卷的取消早于受理回执也可在关联后结算`() = runTest {
+        verifyCursorCancelledSubmission(terminalBeforeReceipt = true)
+    }
+
+    private suspend fun TestScope.verifyCursorCancelledSubmission(terminalBeforeReceipt: Boolean) {
+        val receipt = CompletableDeferred<JsonValue>()
+        val channel = Channel().apply { promptReceipt = receipt }
+        val events = mutableListOf<VerifiedConversationEvent>()
+        val repository = repository(AcpSessionCarrier(channel, "cursor"), onEvent = { _, event -> events += event })
+        val hostTurn = "cursor-host-turn"
+        val request = ClientMessageId("cursor-local-request")
+        try {
+            repository.timeline(threadId, PageRequest())
+            val acceptance = repository.submitMessage(threadId, OutgoingMessage(request, "先询问我的偏好"))
+            val provisionalTurn = requireNotNull(acceptance.generationId)
+            runCurrent()
+            channel.cursorUpdate("agent_message_chunk", "content" to obj("type" to "text", "text" to "正在整理选项"))
+            channel.cursorQuestion("本机发起的题")
+            runCurrent()
+            assertEquals(AgentQuestionState.PENDING, repository.cards().value.single().state)
+            val streamed = events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>()
+                .single { it.message.sender == "assistant" }.message
+            assertEquals("STREAMING", streamed.state)
+
+            val acceptedFrame = obj("accepted" to true, "stopReason" to "in_progress", "turnId" to hostTurn)
+            if (!terminalBeforeReceipt) {
+                receipt.complete(acceptedFrame)
+                runCurrent()
+            }
+            repository.cancelGeneration(threadId, provisionalTurn, "取消当前轮次")
+            assertTrue(channel.calls.any { it.second.text("method") == "session/cancel" })
+            channel.removeCursorQuestion("本机发起的题", revision = 2)
+            channel.cursorUpdate("prompt_completed", "turnId" to hostTurn, "stopReason" to "cancelled")
+            runCurrent()
+            if (terminalBeforeReceipt) {
+                receipt.complete(acceptedFrame)
+                runCurrent()
+            }
+            assertEquals(GenerationState.CANCELLED, repository.generationState.value)
+            assertEquals(hostTurn, repository.generationId.value)
+            assertEquals(AgentQuestionState.CANCELLED, repository.cards().value.single().state)
+            val terminalRow = events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>()
+                .last { it.message.id == streamed.id }.message
+            assertNotEquals("STREAMING", terminalRow.state)
+        } finally {
+            repository.close()
+        }
+    }
+
+    @Test fun `Cursor 接管后新轮仅有问卷也能结算并忽略旧终态重放`() = runTest {
+        val channel = Channel()
+        val repository = repository(AcpSessionCarrier(channel, "cursor"))
+        try {
+            repository.timeline(threadId, PageRequest())
+            channel.cursorUpdate("prompt_completed", "turnId" to "previous-turn", "stopReason" to "end_turn")
+            runCurrent()
+            channel.cursorQuestion("无正文的新题")
+            runCurrent()
+            assertEquals(AgentQuestionState.PENDING, repository.cards().value.single().state)
+            channel.removeCursorQuestion("无正文的新题", revision = 2)
+            runCurrent()
+            channel.cursorUpdate("prompt_completed", "turnId" to "previous-turn", "stopReason" to "end_turn")
+            runCurrent()
+            assertEquals(AgentQuestionState.CLOSED, repository.cards().value.single().state)
+            channel.cursorUpdate("prompt_completed", "turnId" to "new-turn", "stopReason" to "cancelled")
+            runCurrent()
+            assertEquals(AgentQuestionState.CANCELLED, repository.cards().value.single().state)
+            assertEquals(GenerationState.CANCELLED, repository.generationState.value)
+        } finally {
+            repository.close()
+        }
+    }
+
+    private suspend fun Channel.cursorQuestion(handle: String) {
+        frame(obj("method" to "cursor/ask_question", "params" to obj(
+            "sessionId" to sessionId, "requestHandle" to handle, "questions" to listOf(question),
+        )), "agent.acp", null)
+    }
+
+    private suspend fun Channel.removeCursorQuestion(handle: String, revision: Int) {
+        events.emit(RemoteRpcEvent("attention.follow.event", obj("type" to "remove", "revision" to revision,
+            "itemId" to "acp:cursor:approval:$handle")))
+    }
+
     private suspend fun Channel.cursorUpdate(type: String, vararg fields: Pair<String, Any?>) {
         frame(obj("method" to "session/update", "params" to obj(
             "sessionId" to sessionId, "update" to obj("sessionUpdate" to type, *fields),
@@ -220,6 +328,76 @@ class RemoteAgentQuestionRepositoryTest {
             assertEquals(6, channel.calls.count { (method, params) ->
                 method == "harness.remote.stream.open" && params.text("endpoint") == "session/follow"
             })
+        } finally {
+            repository.close()
+        }
+    }
+
+    @Test fun `DSH 控制流独立中断后重试以新基线结算已入队的迟答`() = runTest {
+        val channel = Channel()
+        val repository = repository(HarnessSessionCarrier(channel))
+        val callId = "断流前入队的题"
+        try {
+            repository.timeline(threadId, PageRequest())
+            channel.frame(harnessSnapshot(15, listOf(continuedQuestion(callId))))
+            runCurrent()
+            val original = repository.cards().value.single()
+            assertTrue(repository.submitQuestionAction(threadId, original.id, answer))
+            assertEquals(AgentQuestionState.QUEUED, repository.cards().value.single().state)
+            repository.timeline(RemoteLocalIds.encode("session-2"), PageRequest())
+            runCurrent()
+            val oldControl = channel.streamId("harness.remote", "session/control")
+            val sameFollow = channel.streamId("harness.remote", "session/follow")
+            val sameEvents = channel.streamId("harness.remote", "\$events")
+
+            channel.closeHarnessStream("session/control")
+            runCurrent()
+            assertTrue(repository.streamFailureDetail.first()?.canRetry == true)
+            repository.timeline(threadId, PageRequest())
+            runCurrent()
+            assertNotEquals(oldControl, channel.streamId("harness.remote", "session/control"))
+            assertEquals(sameFollow, channel.streamId("harness.remote", "session/follow"))
+            assertEquals(sameEvents, channel.streamId("harness.remote", "\$events"))
+            assertEquals(2, channel.calls.count { (method, params) ->
+                method == "harness.remote.stream.open" && params.text("endpoint") == "session/control"
+            })
+
+            val projection = harnessSnapshot(16, emptyList(), listOf(settledQuestion(callId))).at("projections")
+            channel.frame(obj("type" to "baseline", "value" to obj("projections" to obj(sessionId to projection))),
+                endpoint = "session/control")
+            runCurrent()
+            val settled = repository.cards().value.single()
+            assertEquals(original.id, settled.id)
+            assertEquals(AgentQuestionState.ANSWERED, settled.state)
+            assertEquals(answers, settled.answers)
+            assertEquals(null, repository.streamFailureDetail.first())
+        } finally {
+            repository.close()
+        }
+    }
+
+    @Test fun `DSH 重开会话流时权威快照的跨端答案回填关闭的原卡`() = runTest {
+        val channel = Channel()
+        val repository = repository(HarnessSessionCarrier(channel))
+        val callId = "另一端回答的题"
+        try {
+            repository.timeline(threadId, PageRequest())
+            channel.frame(harnessSnapshot(20, listOf(continuedQuestion(callId))))
+            runCurrent()
+            val original = repository.cards().value.single()
+            val oldFollow = channel.streamId("harness.remote", "session/follow")
+            channel.closeHarnessStream("session/follow")
+            runCurrent()
+            assertEquals(AgentQuestionState.CLOSED, repository.cards().value.single().state)
+
+            repository.timeline(threadId, PageRequest())
+            assertNotEquals(oldFollow, channel.streamId("harness.remote", "session/follow"))
+            channel.frame(harnessSnapshot(21, emptyList(), listOf(settledQuestion(callId), settledQuestion("未见过的历史题"))))
+            runCurrent()
+            val settled = repository.cards().value.single()
+            assertEquals(original.id, settled.id)
+            assertEquals(AgentQuestionState.ANSWERED, settled.state)
+            assertEquals(answers, settled.answers)
         } finally {
             repository.close()
         }

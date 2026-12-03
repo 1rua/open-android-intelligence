@@ -44,13 +44,23 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         private set
     fun resolveGeneration(id: String): String = generationAliases[id] ?: id
     fun isUnconfirmedGeneration(id: String): Boolean = generationAliases[id] == id
-    fun bindSubmittedGeneration(localId: String, nativeId: String) {
+    private fun bindSubmittedGeneration(localId: String, nativeId: String) {
         val previous = generationAliases[localId]
         check(previous == null || previous == localId || previous == nativeId) { "REMOTE_GENERATION_MISMATCH" }
         generationAliases[localId] = nativeId
         terminals[localId]?.let { receipt -> terminals.putIfAbsent(nativeId, receipt.copy(generationId = nativeId)) }
         failureRowIds[localId]?.let { failureRowIds.putIfAbsent(nativeId, it) }
         if (generationId == localId) confirmGeneration(nativeId)
+    }
+
+    fun acceptPromptGeneration(localId: String, nativeId: String): Pair<List<VerifiedConversationEvent>, TerminalReceipt?> {
+        // 先到且未附本地请求 ID 的终态已记录，直到受理回执建立同轮身份才完成正文投影。
+        val earlyTerminal = terminal(nativeId)?.takeIf { generationId == localId && terminal(localId) == null }
+        bindSubmittedGeneration(localId, nativeId)
+        if (earlyTerminal == null) return emptyList<VerifiedConversationEvent>() to null
+        unclaimedAcpResults.clear()
+        val events = finalizeStreaming("turn-end:${++liveSequence}", Source(false, earlyTerminal.occurredAt), localId)
+        return events to earlyTerminal
     }
     fun cancellationGeneration(expectedId: String): String? {
         val resolved = resolveGeneration(expectedId)
@@ -713,6 +723,17 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val active = generationId
         if (active != null && terminal(active) == null) return active
         return nextAcpId("acp-turn").also { generationId = it }
+    }
+
+    fun markAcpQuestionRequested(): String {
+        val previous = generationId
+        val turn = ensureAcpLiveGeneration()
+        if (turn != previous) {
+            submittedGenerationId = null
+            resetAcpTurnContent()
+        }
+        generationState = GenerationState.RUNNING
+        return turn
     }
 
     fun beginTurn(localRequestId: String) {
@@ -1991,7 +2012,8 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     ): List<VerifiedConversationEvent> {
         resetAcpTurnContent()
         return rows.values.filter {
-            it.state == "STREAMING" && (it.generationId == generationId || it.generationId == previousGeneration)
+            it.state == "STREAMING" &&
+                (it.generationId?.let(::resolveGeneration) == generationId || it.generationId == previousGeneration)
         }.mapNotNull { message ->
             val content = liveContent.remove(message.id)
             val completed = generationState == GenerationState.COMPLETED

@@ -399,10 +399,133 @@ class AssistantBridgeClientTest {
         publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"connected":false}""")
         publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":3,"sessionId":"session-a","connected":true,"bridgeComposerOmitted":true}""")
         assertTrue(draftEdits().isEmpty())
+        assertTrue(target.requestHandoff("handoff-with-server-draft"))
 
         publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":4,"sessionId":"session-a","connected":true,"draft":"主进程新稿"}""")
         assertEquals("主进程新稿", target.state.value.draft)
-        assertTrue(draftEdits().isEmpty())
+        assertEquals(listOf("connect", "handoff"), sent.map { it.getString("command") })
+    }
+
+    @Test fun `同一会话重连的精简帧要等清空草稿补发后才能交接`() {
+        val target = connect("""{"version":2,"revision":1,"sessionId":"session-a","connected":true,"draft":"主进程旧稿"}""")
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"connected":false}""")
+        target.updateDraft("")
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":3,"sessionId":"session-a","connected":true,"bridgeComposerOmitted":true}""")
+
+        assertFalse(target.requestHandoff("handoff-too-early"))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf("connect"), sent.map { it.getString("command") })
+
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":4,"sessionId":"session-a","connected":true,"draft":"主进程旧稿"}""")
+        assertEquals("", target.state.value.draft)
+        assertTrue(target.requestHandoff("handoff-after-replay"))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf("connect", "draft", "handoff"), sent.map { it.getString("command") })
+        assertEquals(listOf(""), draftEdits())
+        assertEquals("handoff-after-replay", sent.last().getString("handoffId"))
+    }
+
+    @Test fun `完整帧已回显离线编辑时交接不重复同步`() {
+        val target = connect()
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"connected":false}""")
+        target.updateDraft("离线新稿")
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":3,"sessionId":"session-a","connected":true,"bridgeComposerOmitted":true}""")
+        assertFalse(target.requestHandoff("handoff-before-echo"))
+
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":4,"sessionId":"session-a","connected":true,"draft":"离线新稿"}""")
+        assertTrue(target.requestHandoff("handoff-after-echo"))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf("connect", "handoff"), sent.map { it.getString("command") })
+    }
+
+    @Test fun `精简帧仍携带主进程最新草稿时可以直接交接`() {
+        val target = connect("""{"version":2,"revision":1,"sessionId":"session-a","connected":true,"draft":"已回显的原稿"}""")
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"connected":false}""")
+        target.updateDraft("离线新稿")
+        publish(
+            ASSISTANT_BRIDGE_VERSION,
+            """{"version":2,"revision":3,"sessionId":"session-a","connected":true,"bridgeComposerOmitted":true,"draft":"离线新稿"}""",
+        )
+
+        assertTrue(target.requestHandoff("handoff-with-draft-projection"))
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":4,"sessionId":"session-a","connected":true,"draft":""}""")
+        assertEquals("", target.state.value.draft)
+        assertEquals(listOf("connect", "handoff"), sent.map { it.getString("command") })
+    }
+
+    @Test fun `只省略附件的精简帧可以先补发草稿再交接`() {
+        val target = connect()
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"connected":false}""")
+        target.updateDraft("尚未送达的新稿")
+        publish(ASSISTANT_BRIDGE_VERSION,
+            """{"version":2,"revision":3,"sessionId":"session-a","connected":true,"bridgeComposerOmitted":true,"draft":"主进程旧稿"}""")
+
+        assertTrue(target.requestHandoff("handoff-after-draft-replay"))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf("connect", "draft", "handoff"), sent.map { it.getString("command") })
+        assertEquals(listOf("尚未送达的新稿"), draftEdits())
+    }
+
+    @Test fun `同一 Messenger 已排队的编辑先于交接且无需等回显`() {
+        val target = connect()
+        target.updateDraft("刚输入的新稿")
+        assertTrue(target.requestHandoff("handoff-after-edit"))
+        assertEquals(listOf("connect"), sent.map { it.getString("command") })
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf("connect", "draft", "handoff"), sent.map { it.getString("command") })
+        assertEquals(listOf("刚输入的新稿"), draftEdits())
+
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"sessionId":"session-a","connected":true,"bridgeComposerOmitted":true}""")
+        assertTrue(target.requestHandoff("handoff-with-omitted-composer"))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf("connect", "draft", "handoff", "handoff"), sent.map { it.getString("command") })
+    }
+
+    @Test fun `桥接凭据换代后旧通道的入队结果不能放行交接`() {
+        val target = connect()
+        target.updateDraft("尚未回显的编辑")
+        publish(
+            ASSISTANT_BRIDGE_VERSION,
+            """{"version":2,"revision":2,"sessionId":"session-a","connected":true,"bridgeComposerOmitted":true}""",
+            bridgeToken = "replacement-token",
+        )
+        assertFalse(target.requestHandoff("handoff-with-old-draft-command"))
+
+        publish(
+            ASSISTANT_BRIDGE_VERSION,
+            """{"version":2,"revision":3,"sessionId":"session-a","connected":true}""",
+            bridgeToken = "replacement-token",
+        )
+        assertTrue(target.requestHandoff("handoff-with-new-draft-command"))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf("connect", "draft", "draft", "handoff"), sent.map { it.getString("command") })
+        assertEquals(listOf("test-session", "replacement-token", "replacement-token"), sent.drop(1).map { it.getString("token") })
+        assertEquals(listOf("尚未回显的编辑", "尚未回显的编辑"), draftEdits())
+    }
+
+    @Test fun `等待补发期间切换会话后只交接新会话`() {
+        val target = connect()
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":2,"connected":false}""")
+        target.updateDraft("旧会话的离线编辑")
+        publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":3,"sessionId":"session-a","connected":true,"bridgeComposerOmitted":true}""")
+        assertFalse(target.requestHandoff("handoff-old-session"))
+
+        publish(
+            ASSISTANT_BRIDGE_VERSION,
+            """{"version":2,"revision":4,"sessionId":"session-b","connected":true,"bridgeComposerOmitted":true}""",
+            bridgeToken = "bridge-token-b",
+        )
+        assertEquals("", target.state.value.draft)
+        assertTrue(target.requestHandoff("handoff-new-session"))
+        publish(
+            ASSISTANT_BRIDGE_VERSION,
+            """{"version":2,"revision":5,"sessionId":"session-b","connected":true,"draft":"新会话草稿"}""",
+            bridgeToken = "bridge-token-b",
+        )
+        assertEquals("新会话草稿", target.state.value.draft)
+        assertEquals(listOf("connect", "handoff"), sent.map { it.getString("command") })
+        assertEquals("bridge-token-b", sent.last().getString("token"))
+        assertEquals("handoff-new-session", sent.last().getString("handoffId"))
     }
 
     @Test fun `等待完整帧时轮换会话和令牌不会补写旧回显`() {
@@ -431,12 +554,16 @@ class AssistantBridgeClientTest {
         assertEquals("发送后的编辑", target.state.value.draft)
         assertEquals(listOf("已提交的原稿", "发送后的编辑"), draftEdits())
         assertFalse(target.send("发送后的编辑", "request-b"))
+        assertFalse(target.requestHandoff("handoff-before-receipt"))
 
         publish(ASSISTANT_BRIDGE_VERSION, """{"version":2,"revision":4,"sessionId":"session-a","connected":true,"sendReceipt":{"requestId":"request-a","clientMessageId":"m"}}""")
         assertEquals("request-a", target.state.value.acceptedSendRequestId)
         assertEquals("发送后的编辑", target.state.value.draft)
         assertEquals(listOf("已提交的原稿", "发送后的编辑", "发送后的编辑"), draftEdits())
         assertEquals("request-a", sent.single { it.getString("command") == "send" }.getString("sendRequestId"))
+        assertTrue(target.requestHandoff("handoff-after-receipt"))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("handoff-after-receipt", sent.single { it.getString("command") == "handoff" }.getString("handoffId"))
     }
 
     private fun draftEdits() = sent.filter { it.getString("command") == "draft" }.map { it.getString("text") }

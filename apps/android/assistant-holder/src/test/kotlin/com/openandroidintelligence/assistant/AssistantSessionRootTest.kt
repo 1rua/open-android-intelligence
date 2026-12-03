@@ -561,7 +561,7 @@ class AssistantSessionRootTest {
     }
 
     @Test
-    fun `精简通信帧禁用本地编辑但保留上滑交接`() {
+    fun `精简通信帧禁用本地编辑且仅在没有待同步草稿时允许上滑交接`() {
         val client = AssistantBridgeClient(RuntimeEnvironment.getApplication())
         @Suppress("UNCHECKED_CAST")
         val bridgeState = client.javaClass.getDeclaredField("current").apply { isAccessible = true }
@@ -585,18 +585,27 @@ class AssistantSessionRootTest {
                 sessionId = "session-a",
                 activeThread = "thread-a",
                 draft = "主进程完整草稿",
+                draftReplayPending = true,
                 bridgeComposerOmitted = true,
             )
         }
         compose.waitForIdle()
 
-        compose.onNodeWithTag(AssistantCompactBarTags.INPUT).assertIsNotEnabled()
-        compose.onNodeWithTag(AssistantCompactBarTags.HANDLE).performTouchInput {
-            val start = center
-            swipe(start = start, end = Offset(start.x, start.y - 600f), durationMillis = 400)
+        fun swipeUp() {
+            compose.onNodeWithTag(AssistantCompactBarTags.HANDLE).performTouchInput {
+                val start = center
+                swipe(start = start, end = Offset(start.x, start.y - 600f), durationMillis = 400)
+            }
+            compose.waitForIdle()
         }
-        compose.waitForIdle()
 
+        compose.onNodeWithTag(AssistantCompactBarTags.INPUT).assertIsNotEnabled()
+        swipeUp()
+        assertEquals(0, handoffs)
+
+        compose.runOnIdle { bridgeState.value = bridgeState.value.copy(draftReplayPending = false) }
+        compose.onNodeWithTag(AssistantCompactBarTags.INPUT).assertIsNotEnabled()
+        swipeUp()
         assertEquals(1, handoffs)
         client.dispose()
         previews.close()

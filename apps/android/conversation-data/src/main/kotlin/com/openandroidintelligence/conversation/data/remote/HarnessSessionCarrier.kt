@@ -20,13 +20,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.sync.withLock
 
 /** Harness 只走官方 Session V3；不经过 Codex 或 ACP 的虚拟 Harness。 */
@@ -91,7 +89,9 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
     }
 
     override fun follow(sessionId: String): Flow<JsonValue> =
-        followWithApprovalSource(sessionId).filter { it.questionUpdate == null && it.sharedEventsStatus == null }.map { it.value }
+        followWithApprovalSource(sessionId).filter {
+            it.questionUpdate == null && it.sharedEventsStatus == null && it.questionControlStatus == null
+        }.map { it.value }
 
     override fun questionControlFrames(): Flow<JsonValue> = flow {
         questionConnectionLocks(channel).harnessControl.withLock {
@@ -107,16 +107,19 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
     }
 
     override fun sessionFollows(scope: CoroutineScope): RemoteSessionFollows {
-        val controls = questionControlFrames().shareIn(scope, SharingStarted.Lazily)
+        val controls = HarnessControlSubscriptions(scope, ::questionControlFrames)
         val events = eventSubscriptions(scope)
         return RemoteSessionFollows(
-            open = { sessionId -> followSession(sessionId, controls, events) },
-            restoreSharedEvents = events::restore,
+            open = { sessionId -> followSession(sessionId, controls.subscribe(), events) },
+            restoreSharedEvents = {
+                events.restore()
+                controls.restore()
+            },
         )
     }
 
     override fun followWithApprovalSource(sessionId: String, questionControls: Flow<JsonValue>?): Flow<RemoteFollowFrame> =
-        followSession(sessionId, questionControls)
+        followSession(sessionId, questionControls?.map { RemoteFollowFrame(it) })
 
     private fun eventSubscriptions(scope: CoroutineScope) = HarnessEventSubscriptions(
         scope, channel, frames = { stream("\$events", obj()) },
@@ -127,7 +130,7 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
 
     private fun followSession(
         sessionId: String,
-        questionControls: Flow<JsonValue>?,
+        questionControls: Flow<RemoteFollowFrame>?,
         sharedEvents: HarnessEventSubscriptions? = null,
     ): Flow<RemoteFollowFrame> = channelFlow {
         val questionLifetime = SupervisorJob(coroutineContext[Job])
@@ -145,7 +148,12 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
             emit = { send(RemoteFollowFrame(JsonValue.JNull, questionUpdate = it)) },
         )
         val control = questionControls?.let { controls ->
-            launch(start = CoroutineStart.UNDISPATCHED) { controls.collect(questions::acceptProjection) }
+            launch(start = CoroutineStart.UNDISPATCHED) {
+                controls.collect { frame ->
+                    questions.acceptProjection(frame.value)
+                    frame.questionControlStatus?.let { send(RemoteFollowFrame(JsonValue.JNull, questionControlStatus = it)) }
+                }
+            }
         }
         val events = launch(start = CoroutineStart.UNDISPATCHED) {
             subscriptions.forSession(sessionId).collect { frame ->
@@ -157,7 +165,7 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         try {
             stream("session/follow", obj("request" to obj("address" to obj("kind" to "session", "sessionId" to sessionId),
                 "assistantStream" to true))).collect { value ->
-                questions.acceptProjection(value)
+                questions.acceptProjection(value, fromSessionFollow = true)
                 send(RemoteFollowFrame(value, approvalJournal = true))
             }
         } finally {

@@ -18,6 +18,7 @@ class RemoteFollowFrame internal constructor(
     internal val approvalJournal: Boolean = false,
     internal val questionUpdate: RemoteQuestionUpdate? = null,
     internal val sharedEventsStatus: RemoteSharedEventsStatus? = null,
+    internal val questionControlStatus: RemoteSharedEventsStatus? = null,
 )
 
 internal sealed interface RemoteSharedEventsStatus {

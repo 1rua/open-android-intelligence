@@ -20,8 +20,9 @@ import com.openandroidintelligence.conversation.state.TimelineEntry
  * 不回写、不扩字段。线上 JSON 的解码与时间线还原交给 conversation-ui 的
  * `AssistantBridgeProtocol`：版本不符或坏帧返回 null，调用方保留上一帧。
  *
- * [bridgeAvailable] 与 [advisory] 是本进程内的真实事实，不来自主进程：
+ * 以下状态由本进程维护：
  * - [bridgeAvailable]：`bindService` 是否成功、连接是否仍在；
+ * - [draftReplayPending]：本地草稿仍需同步；
  * - [advisory]：系统是否提供了截图、附件编码是否失败等一次性提示。
  *
  * 没有任何字段是"演示数据"：未连接时 [timeline] 就是空列表，界面必须如实渲染
@@ -43,6 +44,7 @@ internal data class AssistantState(
     val generation: String = AssistantGeneration.IDLE,
     val generationId: String? = null,
     val draft: String = "",
+    val draftReplayPending: Boolean = false,
     /** 当前活动对话的身份；时间线缓存与执行耗时按它隔离。 */
     val activeThread: String? = null,
     /** 当前活动会话的时间线投影（旧 → 新）。 */
@@ -80,6 +82,9 @@ internal data class AssistantState(
 
     /** 主进程只在「桥接可用且已连接当前账号」时才允许读写对话内容。 */
     val canInteract: Boolean get() = bridgeAvailable && connected && sessionReady
+
+    /** 本地草稿仍需同步时延后交接，主进程已有的草稿可通过精简帧交接。 */
+    val canHandoff: Boolean get() = bridgeAvailable && !draftReplayPending
 
     val isGenerating: Boolean
         get() = generation == AssistantGeneration.QUEUED ||

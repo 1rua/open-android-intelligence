@@ -48,14 +48,15 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
     fun observe(conversationId: String): StateFlow<List<AgentQuestionCard>> =
         (if (closed) Session() else sessions.getOrPut(conversationId, ::Session)).cards.asStateFlow()
 
+    /** 返回值表示是否采纳了 Host 发来的待答邀请。 */
     @Synchronized
-    fun accept(conversationId: String, update: RemoteQuestionUpdate, turnId: String?) {
-        if (closed) return
+    fun accept(conversationId: String, update: RemoteQuestionUpdate, turnId: String?): Boolean {
+        if (closed) return false
         val session = sessions.getOrPut(conversationId, ::Session)
         val previous = session.entries[update.key]
         when (update) {
             is RemoteQuestionUpdate.Present -> {
-                if (update.key in removedKeys) return
+                if (update.key in removedKeys) return false
                 if (previous == null || previous.streamClosed) {
                     session.entries[update.key] = Entry(
                         AgentQuestionCard(AgentQuestionId(UUID.randomUUID().toString()), conversationId, update.form, clock())
@@ -67,7 +68,7 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
                     val previousState = previous.card.state
                     val continued = update.nextTurn && !previous.card.nextTurn
                     val reoffered = previous.withdrawn || (previousState == AgentQuestionState.CLOSED && continued)
-                    if (previousState in terminalStates && !reoffered) return
+                    if (previousState in terminalStates && !reoffered) return false
                     previous.withdrawn = false
                     previous.offer = update
                     if (previous.turnId == null) previous.turnId = turnId
@@ -85,10 +86,10 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
                 }
             }
             is RemoteQuestionUpdate.Ended -> {
-                if (previous == null) return
-                if (previous.card.state in terminalStates && previous.card.state != AgentQuestionState.CLOSED) return
+                if (previous == null) return false
+                if (previous.card.state in terminalStates && previous.card.state != AgentQuestionState.CLOSED) return false
                 if (update.recoverable) {
-                    if (previous.card.state == AgentQuestionState.CLOSED && !previous.withdrawn) return
+                    if (previous.card.state == AgentQuestionState.CLOSED && !previous.withdrawn) return false
                     previous.attempt = null
                 }
                 previous.streamClosed = false
@@ -96,6 +97,7 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
             }
         }
         session.publish()
+        return update is RemoteQuestionUpdate.Present
     }
 
     @Synchronized

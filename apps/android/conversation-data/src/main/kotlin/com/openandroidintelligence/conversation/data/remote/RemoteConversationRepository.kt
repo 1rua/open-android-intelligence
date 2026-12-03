@@ -127,6 +127,7 @@ class RemoteConversationRepository(
     private val sharedStreamHealth = MutableStateFlow(StreamHealth.IDLE)
     private val streamFailures = ConcurrentHashMap<String, ConversationStreamFailure>()
     private val sharedEventFailures = ConcurrentHashMap<String, ConversationStreamFailure>()
+    private val questionControlFailures = ConcurrentHashMap<String, ConversationStreamFailure>()
     private val activeStreamFailure = MutableStateFlow<ConversationStreamFailure?>(null)
     override val streamFailureDetail: Flow<ConversationStreamFailure?> = activeStreamFailure
     override val streamHealth: Flow<StreamHealth> = streamHealthFor(activeStreamFailure)
@@ -210,7 +211,20 @@ class RemoteConversationRepository(
 
     private fun streamFailureFor(id: String): ConversationStreamFailure? {
         val failure = streamFailures[id]
-        return failure?.takeUnless { it.sessionNotice } ?: sharedEventFailures[id] ?: failure
+        return failure?.takeUnless { it.sessionNotice } ?: sharedEventFailures[id] ?: questionControlFailures[id] ?: failure
+    }
+
+    private fun updateSharedFailure(
+        id: String,
+        status: RemoteSharedEventsStatus,
+        failures: MutableMap<String, ConversationStreamFailure>,
+    ) {
+        when (status) {
+            RemoteSharedEventsStatus.Ready -> failures.remove(id)
+            is RemoteSharedEventsStatus.Failed -> failures[id] =
+                ConversationStreamFailure(id, status.failure, sessionNotice = true, canRetry = true)
+        }
+        activeConversationChanged()
     }
 
     fun activeConversationChanged() {
@@ -450,23 +464,28 @@ class RemoteConversationRepository(
                     sessionFollows.open(sessionId).collect { frame ->
                         current()
                         frame.sharedEventsStatus?.let { status ->
-                            when (status) {
-                                RemoteSharedEventsStatus.Ready -> sharedEventFailures.remove(id)
-                                is RemoteSharedEventsStatus.Failed -> sharedEventFailures[id] =
-                                    ConversationStreamFailure(id, status.failure, sessionNotice = true, canRetry = true)
-                            }
-                            activeConversationChanged()
+                            updateSharedFailure(id, status, sharedEventFailures)
+                            return@collect
+                        }
+                        frame.questionControlStatus?.let { status ->
+                            updateSharedFailure(id, status, questionControlFailures)
                             return@collect
                         }
                         frame.questionUpdate?.let { update ->
-                            val turn = projection(id).let { target ->
+                            val target = projection(id)
+                            val started = withSessionLock(id) {
                                 synchronized(target) {
-                                    target.generationId?.takeIf {
+                                    val turn = target.generationId?.takeIf {
                                         target.generationState in setOf(GenerationState.RUNNING, GenerationState.QUEUED)
+                                    }
+                                    val offered = questions.accept(id, update, turn)
+                                    // 接管时问卷可能是当前轮次的第一帧，后续终态才能认领此轮。
+                                    (offered && turn == null && carrier.backend == "cursor").also { started ->
+                                        if (started) questions.bindTurn(id, target.markAcpQuestionRequested())
                                     }
                                 }
                             }
-                            questions.accept(id, update, turn)
+                            if (started) activeConversationChanged()
                             return@collect
                         }
                         if (frame.value.text("type") == "remote-stream-closed") questions.disconnect(id)
@@ -722,7 +741,7 @@ class RemoteConversationRepository(
                 }
                 current()
                 val nativeTurn = result.at("turn")
-                val explicitGeneration = nativeTurn?.text("id") ?: result.text("generationId")
+                val explicitGeneration = nativeTurn?.nonBlankText("id") ?: result.nonBlankText("generationId") ?: result.nonBlankText("turnId")
                 val stopReason = result.text("stopReason")
                 if (result.flag("accepted") == false && stopReason != "cancelled") {
                     throw RemoteSessionException("REMOTE_PROMPT_NOT_ACCEPTED", remoteConversationFailure(result), RemoteDeliveryOutcome.REJECTED)
@@ -733,13 +752,16 @@ class RemoteConversationRepository(
                     }
                     turn.generation = nativeGeneration
                     val identified = synchronized(target) {
-                        target.bindSubmittedGeneration(localGeneration, nativeGeneration)
+                        val (earlyEvents, earlyTerminal) = target.acceptPromptGeneration(localGeneration, nativeGeneration)
+                        if (carrier.supportsAgentQuestions && earlyTerminal != null) {
+                            questions.endTurn(conversationId, nativeGeneration, earlyTerminal.state == GenerationState.CANCELLED, localGeneration)
+                        }
                         val userItem = if (carrier.backend == "codex" && result.at("turn")?.text("id") != null) {
                             result.at("turn")?.array("items").orEmpty().filter {
                                 it.text("type") == "userMessage" && !RemoteBodyVisibility.isHidden(it)
                             }.singleOrNull()?.nonBlankText("id")
                         } else null
-                        if (userItem != null) target.bindUserRequest(userItem, message.clientMessageId) else emptyList()
+                        earlyEvents + (userItem?.let { target.bindUserRequest(it, message.clientMessageId) } ?: emptyList())
                     }
                     identified.forEach { publish(conversationId, it) }
                     turn.identityReady.complete(IdentityResolution.PROMPT_FINISHED)
@@ -1058,6 +1080,7 @@ class RemoteConversationRepository(
         lifetime.cancelAndJoin()
         streamFailures.clear()
         sharedEventFailures.clear()
+        questionControlFailures.clear()
         synchronized(commandLock) {
             commandCreations.clear()
             announcedCommands.value = emptyMap()

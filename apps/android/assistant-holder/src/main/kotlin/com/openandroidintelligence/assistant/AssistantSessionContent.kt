@@ -286,8 +286,7 @@ internal fun AssistantSessionContent(
                     onQuestionAction = onQuestionAction,
                     onStartScreenSelection = onStartSelection,
                     onOpenApp = onOpenApp,
-                    // 主进程持有完整草稿，交接不依赖本帧携带草稿或附件。
-                    handoffEnabled = state.bridgeAvailable,
+                    handoffEnabled = state.canHandoff,
                     onRequestHandoff = onRequestHandoff,
                     onDragWindowExpanded = onDragWindowExpanded,
                     onAddAttachment = onAddAttachment,
@@ -334,7 +333,7 @@ internal fun AssistantSessionContent(
                     onCancelRecording = { recorder.cancel() },
                     onFinishRecording = { recorder.send { state.sessionId } },
                     onAddAttachment = onAddAttachment,
-                    handoffEnabled = state.bridgeAvailable,
+                    handoffEnabled = state.canHandoff,
                     onRequestHandoff = onRequestHandoff,
                     onSelectionReady = { result ->
                         // 与既有圈选路径一致：先登记临时键，主进程回传权威草稿 ID 后再改挂。
