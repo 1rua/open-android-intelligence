@@ -2,6 +2,9 @@ package com.openandroidintelligence.conversation.state
 
 import com.openandroidintelligence.conversation.batch.DebounceBatcher
 import com.openandroidintelligence.conversation.batch.DebouncePolicy
+import com.openandroidintelligence.conversation.model.AgentQuestionAction
+import com.openandroidintelligence.conversation.model.AgentQuestionId
+import com.openandroidintelligence.conversation.model.AgentQuestionState
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.ApprovalId
 import com.openandroidintelligence.conversation.model.ApprovalOutcome
@@ -28,13 +31,18 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.retryWhen
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.ConversationFailure
@@ -1792,7 +1800,7 @@ class WorkbenchController(
         closingJobs=controllerJob.children.toList()
         closed = true
         activeWork.clear()
-        _state.update { it.copy(isOnline=false) }
+        _state.update { it.copy(isOnline=false, agentQuestions=emptyList()) }
         controllerJob.cancel()
         timelineJob?.cancel()
         attachmentJobs.values.forEach { it.cancel() }
@@ -1993,6 +2001,7 @@ class WorkbenchController(
         refreshThreads()
         if (supportsConversationManagement) observeThreadEvents()
         workScope.launch { activeWork.ids.collect { update { it } } }
+        observeAgentQuestions()
         loadCatalog()
         observeStreamHealth()
         recoverKnownMedia()
@@ -2117,7 +2126,12 @@ class WorkbenchController(
             }
             source.streamHealth.collect { health ->
                 val previous = _state.value.streamHealth
-                update { it.copy(streamHealth = health) }
+                update { state -> state.copy(
+                    streamHealth = health,
+                    notice = state.notice?.takeUnless {
+                        health == com.openandroidintelligence.conversation.model.StreamHealth.LIVE && it == STREAM_FAILED_NOTICE
+                    },
+                ) }
                 if (previous == com.openandroidintelligence.conversation.model.StreamHealth.LIVE &&
                     health != com.openandroidintelligence.conversation.model.StreamHealth.LIVE
                 ) {
@@ -2129,7 +2143,7 @@ class WorkbenchController(
                 }
                 if (health == com.openandroidintelligence.conversation.model.StreamHealth.FAILED) {
                     update { it.copy(notice = it.notice?.takeIf { notice -> notice.startsWith("EVENTS_FAILED:NATIVE_EVENT_SYNC_FAILED:") }
-                        ?: "EVENTS_FAILED:EVENT_STREAM_FAILED") }
+                        ?: STREAM_FAILED_NOTICE) }
                 }
             }
         }
@@ -2731,6 +2745,56 @@ class WorkbenchController(
         reRenderApprovalRows()
     }
 
+    private data class QuestionTarget(val conversationId: String, val epoch: Long, val scope: ConversationScope)
+
+    private fun questionTarget(state: WorkbenchUiState): QuestionTarget? = state.activeThreadId?.let {
+        QuestionTarget(it, state.timelineRequestEpoch, scopeFactory())
+    }
+
+    private fun ownsQuestionTarget(target: QuestionTarget, state: WorkbenchUiState): Boolean =
+        !closed && !retiring && activeThreadId == target.conversationId && threadEpoch == target.epoch &&
+            questionTarget(state) == target
+
+    private fun observeAgentQuestions() {
+        workScope.launch {
+            _state.map(::questionTarget).distinctUntilChanged().collectLatest { target ->
+                if (target == null || !ownsQuestionTarget(target, _state.value)) return@collectLatest
+                flow { emitAll(repository.observeAgentQuestions(target.conversationId)) }
+                    .catch { emit(emptyList()) }
+                    .collect { cards ->
+                        val currentCards = cards.filter { it.conversationId == target.conversationId }.distinctBy { it.id }
+                        _state.update { state ->
+                            if (ownsQuestionTarget(target, state)) state.copy(agentQuestions = currentCards) else state
+                        }
+                    }
+            }
+        }
+    }
+
+    /** 从卡片来源会话发起动作。仓储认领提交权后，状态仍以观察流为准。 */
+    fun submitQuestionAction(
+        conversationId: String,
+        navigationEpoch: Long,
+        questionId: AgentQuestionId,
+        action: AgentQuestionAction,
+    ) {
+        val target = QuestionTarget(conversationId, navigationEpoch, scopeFactory())
+        // 进入仓储认领时仍在本次点击的调用栈上，避免助理会话释放后才开始写入。
+        workScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            if (!isActive) return@launch
+            val state = _state.value
+            if (!ownsQuestionTarget(target, state) || !state.isOnline) return@launch
+            val card = state.agentQuestions.firstOrNull { it.conversationId == conversationId && it.id == questionId }
+                ?: return@launch
+            if (card.deadlineAtMillis?.let { clock() >= it } == true) return@launch
+            val allowed = when (action) {
+                is AgentQuestionAction.Answer -> card.canEditAnswers && !card.replyUnsupported && card.form.accepts(action.answers)
+                AgentQuestionAction.Cancel -> card.state == AgentQuestionState.PENDING && card.canCancel
+            }
+            if (allowed) repository.submitQuestionAction(conversationId, questionId, action)
+        }
+    }
+
     /**
      * One button press, sent through the approval's own endpoint.
      *
@@ -3094,6 +3158,7 @@ class WorkbenchController(
                     // durable send record is written for the new conversation.
                     val pending = optimisticEntry?.let(::listOf).orEmpty()
                     state.copy(activeThreadId = conversation.id.value, activeThreadTitle = ContextInjectionFilter.sanitizeTitleText(conversation.title),
+                        timelineRequestEpoch = threadEpoch,
                         timeline = if (pending.isEmpty()) Loadable.Empty else Loadable.Ready(renderTimeline(pending)),
                         pendingBatch = pending, notice = null)
                 }
@@ -7299,7 +7364,10 @@ class WorkbenchController(
                 current.busyThreadIds,
                 managementBusyThreadIds(transformed) + externalBusyThreadIds(),
             )
+            val sameQuestionTarget = transformed.activeThreadId == current.activeThreadId &&
+                transformed.timelineRequestEpoch == current.timelineRequestEpoch
             val next = transformed.copy(draftEpoch=nextDraftEpoch,draftVersion=nextDraftVersion,catalog=catalog,
+                agentQuestions = if (sameQuestionTarget && !retiring) transformed.agentQuestions else emptyList(),
                 openingSubmissionRows = reuseIfEqual(current.openingSubmissionRows, openingRows),
                 timelineDataSource=transformed.timelineDataSource ?: if (transformed.timelineOpenedAtNs > 0 &&
                     (transformed.timeline is Loadable.Ready || transformed.timeline is Loadable.Empty)) "remote" else null,
@@ -7329,6 +7397,7 @@ class WorkbenchController(
         command.trim().trimStart('/').equals(NEW_CONVERSATION_COMMAND.trimStart('/'), ignoreCase = true)
 
     private companion object {
+        const val STREAM_FAILED_NOTICE = "EVENTS_FAILED:EVENT_STREAM_FAILED"
         const val MAX_ORGANIZATION_UPDATE_ATTEMPTS = 3
         val APPROVAL_ERROR_CODE = Regex("[A-Za-z0-9_./:-]{1,128}")
 

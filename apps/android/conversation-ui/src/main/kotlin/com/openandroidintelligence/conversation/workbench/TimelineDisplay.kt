@@ -2,6 +2,7 @@ package com.openandroidintelligence.conversation.workbench
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import com.openandroidintelligence.conversation.model.AgentQuestionCard
 import com.openandroidintelligence.conversation.model.ExecutionTimelineStep
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
@@ -12,7 +13,7 @@ import com.openandroidintelligence.conversation.state.TimelineEntry
 
 /**
  * 时间线展示项：要么是单条消息（普通回答 / 用户消息 / 审批 / 系统回执），
- * 要么是一段按真实时序平铺的助手执行过程（规格 §3.1 / R3）。
+ * 一段按真实时序平铺的助手执行过程（规格 §3.1 / R3），或一张独立问答卡。
  */
 sealed interface TimelineDisplayItem {
     val key: String
@@ -29,6 +30,11 @@ sealed interface TimelineDisplayItem {
         override val key: String = entry.key,
     ) : TimelineDisplayItem {
         override val contentType: String get() = "single"
+    }
+
+    data class Question(val card: AgentQuestionCard) : TimelineDisplayItem {
+        override val key: String get() = "agent-question:${card.conversationId.length}:${card.conversationId}:${card.id.value}"
+        override val contentType: String get() = "agent-question"
     }
 
     data class Execution(val run: AssistantExecutionRun) : TimelineDisplayItem {
@@ -1304,10 +1310,38 @@ fun rememberTimelineDisplayItems(
     threadId: String? = null,
     generation: GenerationState? = null,
     generationId: String? = null,
+    agentQuestions: List<AgentQuestionCard> = emptyList(),
 ): List<TimelineDisplayItem> {
     // 解析缓存与用户展示身份属于当前会话，换会话时重建。
     val model = remember(threadId) { TimelineDisplayModel() }
-    return remember(model, entries, generation, generationId) { model.build(entries, generation, generationId) }
+    val messages = remember(model, entries, generation, generationId) { model.build(entries, generation, generationId) }
+    return remember(messages, threadId, agentQuestions) { insertAgentQuestions(messages, threadId, agentQuestions) }
+}
+
+/** 在消息分组完成后插卡，保留消息原有次序和流式身份。 */
+internal fun insertAgentQuestions(
+    messages: List<TimelineDisplayItem>,
+    threadId: String?,
+    cards: List<AgentQuestionCard>,
+): List<TimelineDisplayItem> {
+    if (threadId == null || cards.isEmpty()) return messages
+    val questions = cards.filter { it.conversationId == threadId }.distinctBy { it.id }.sortedBy { it.requestedAt }
+    if (questions.isEmpty()) return messages
+    return buildList {
+        var next = 0
+        for (message in messages) {
+            val timestamp = when (message) {
+                is TimelineDisplayItem.Single -> message.entry.timestamp
+                is TimelineDisplayItem.Execution -> message.run.finalEntry.timestamp
+                is TimelineDisplayItem.Question -> message.card.requestedAt
+            }
+            while (next < questions.size && questions[next].requestedAt < timestamp) {
+                add(TimelineDisplayItem.Question(questions[next++]))
+            }
+            add(message)
+        }
+        while (next < questions.size) add(TimelineDisplayItem.Question(questions[next++]))
+    }
 }
 
 /** 只有明确终态才强制结束流式判定；OUTCOME_UNKNOWN/UNSUPPORTED 仍可能继续输出。 */

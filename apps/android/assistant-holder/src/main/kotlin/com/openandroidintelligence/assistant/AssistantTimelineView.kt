@@ -23,6 +23,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import com.openandroidintelligence.conversation.model.AgentQuestionCard
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.AttachmentLocalState
 import com.openandroidintelligence.conversation.model.GenerationState
@@ -76,6 +77,7 @@ internal fun rememberAssistantTimelineContent(
     threadId: String?,
     generation: GenerationState?,
     generationId: String? = null,
+    agentQuestions: List<AgentQuestionCard> = emptyList(),
 ): AssistantTimelineContent {
     // 本地缩略图/时长是 Compose 状态：写入后读取它的组合会重新解析附件投影。
     // previews 本身也在 key 里：换会话会换掉整个存储实例，即使修订号恰好相同。
@@ -83,7 +85,7 @@ internal fun rememberAssistantTimelineContent(
     val resolvedEntries = remember(entries, previews, previewsRevision) {
         entries.withLocalPreviews(previews)
     }
-    val displayItems = rememberTimelineDisplayItems(resolvedEntries, threadId, generation, generationId)
+    val displayItems = rememberTimelineDisplayItems(resolvedEntries, threadId, generation, generationId, agentQuestions)
     return remember(resolvedEntries, displayItems) { AssistantTimelineContent(resolvedEntries, displayItems) }
 }
 

@@ -22,6 +22,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import com.openandroidintelligence.conversation.assistant.AssistantAttachmentDto
 import com.openandroidintelligence.ui.resources.R as UiR
+import com.openandroidintelligence.conversation.workbench.AgentQuestionActionHandler
 import com.openandroidintelligence.conversation.workbench.ComposerAttachmentOverlay
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.conversation.voice.VoiceRecorder
@@ -102,6 +103,30 @@ internal fun AssistantSessionContent(
 ) {
     val state by client.state.collectAsState()
     val context = LocalContext.current
+    val budgetNotice = when {
+        state.bridgeComposerOmitted -> context.getString(UiR.string.assistant_bridge_composer_omitted)
+        state.bridgeContentOmitted -> context.getString(UiR.string.assistant_bridge_content_omitted)
+        state.agentQuestionsTruncated -> context.getString(UiR.string.agent_question_bridge_truncated)
+        else -> null
+    }
+    val timelineRetryThread = state.activeThread?.takeIf { state.canRetryTimeline }
+    val subscriptionNotice = timelineRetryThread?.let { context.getString(UiR.string.conv_failure_subscription) }
+    val remoteNotice = state.notice.takeIf {
+        it.isNotBlank() && (subscriptionNotice == null || !it.startsWith("EVENTS_FAILED:"))
+    }
+    val notice = listOfNotNull(state.advisory ?: remoteNotice, subscriptionNotice, budgetNotice)
+        .distinct().takeIf { it.isNotEmpty() }?.joinToString("\n")
+    val retrySessionId = state.sessionId
+    val onRetryTimeline: (() -> Unit)? = if (state.canInteract && timelineRetryThread != null && retrySessionId != null) {
+        {
+            val latest = client.state.value
+            if (latest.sessionId == retrySessionId && latest.activeThread == timelineRetryThread &&
+                latest.canInteract && latest.canRetryTimeline
+            ) {
+                client.retry(AssistantRetryTarget.TIMELINE)
+            }
+        }
+    } else null
     LaunchedEffect(state.acceptedSendRequestId) {
         state.acceptedSendRequestId?.let { requestId ->
             controller.dispatch(AssistantUiEvent.SendRequested(accepted = true))
@@ -191,6 +216,15 @@ internal fun AssistantSessionContent(
                     onCropRejected = { client.showAdvisory(context.getString(UiR.string.assistant_selection_crop_too_small)) },
                 )
             } else if (frozenSource == null) {
+                // 捕获绘制时的身份，让旧卡片的点击无法借用新会话凭据。
+                val questionSessionId = state.sessionId
+                val questionEpoch = state.questionNavigationEpoch
+                val onQuestionAction: AgentQuestionActionHandler? =
+                    if (state.canInteract && questionSessionId != null && questionEpoch != null) {
+                        { conversationId, questionId, action ->
+                            client.submitQuestionAction(questionSessionId, conversationId, questionEpoch, questionId, action)
+                        }
+                    } else null
                 AssistantSessionRoot(
                     // 根 Box 在**无界高度**下测量（窗口高度由它的测量结果决定），
                     // 默认从顶部开始排就会把内容顶到窗口上沿，输入栏与卡片之间出现空隙。
@@ -198,8 +232,8 @@ internal fun AssistantSessionContent(
                     modifier = androidx.compose.ui.Modifier.align(androidx.compose.ui.Alignment.BottomCenter),
                     draft = state.draft,
                     onDraftChange = client::updateDraft,
-                    // 未连接时不禁用输入：发送失败会保留草稿并给出提示。
-                    enabled = state.bridgeAvailable,
+                    // 未连接时仍可编辑完整草稿，省略了草稿或附件的帧则只能查看。
+                    enabled = state.bridgeAvailable && !state.bridgeComposerOmitted,
                     isGenerating = state.isGenerating,
                     isStopping = state.isStopping,
                     hasUnknownOutcome = state.hasUnknownOutcome,
@@ -218,8 +252,9 @@ internal fun AssistantSessionContent(
                     // 生成状态必须一起传：执行段的终态折叠与流式光标都依赖它。
                     generation = state.generationState,
                     generationId = state.generationId,
-                    notice = state.advisory ?: state.notice.takeIf { it.isNotBlank() },
+                    notice = notice,
                     onDismissNotice = if (state.advisory != null) client::clearAdvisory else null,
+                    onRetryTimeline = onRetryTimeline,
                     previews = previews,
                     initialText = initialText,
                     onStartRecording = {
@@ -247,8 +282,11 @@ internal fun AssistantSessionContent(
                     attachments = attachments,
                     onRemoveAttachment = { draftId -> client.removeAttachment(draftId) },
                     onDecide = { approvalId, choice -> client.decideApproval(approvalId, choice) },
+                    agentQuestions = state.agentQuestions,
+                    onQuestionAction = onQuestionAction,
                     onStartScreenSelection = onStartSelection,
                     onOpenApp = onOpenApp,
+                    handoffEnabled = state.canHandoff,
                     onRequestHandoff = onRequestHandoff,
                     onDragWindowExpanded = onDragWindowExpanded,
                     onAddAttachment = onAddAttachment,
@@ -265,7 +303,7 @@ internal fun AssistantSessionContent(
                     previews = previews,
                     draft = state.draft,
                     onDraftChange = client::updateDraft,
-                    enabled = state.bridgeAvailable,
+                    enabled = state.bridgeAvailable && !state.bridgeComposerOmitted,
                     isGenerating = state.isGenerating,
                     isStopping = state.isStopping,
                     hasUnknownOutcome = state.hasUnknownOutcome,
@@ -273,8 +311,9 @@ internal fun AssistantSessionContent(
                     onSendDraft = { text -> client.send(text); false },
                     onStop = client::cancel,
                     controller = controller,
-                    notice = state.advisory ?: state.notice.takeIf { it.isNotBlank() },
+                    notice = notice,
                     onDismissNotice = if (state.advisory != null) client::clearAdvisory else null,
+                    onRetryTimeline = onRetryTimeline,
                     attachments = attachments,
                     onRemoveAttachment = { draftId -> client.removeAttachment(draftId) },
                     onStartRecording = {
@@ -294,6 +333,7 @@ internal fun AssistantSessionContent(
                     onCancelRecording = { recorder.cancel() },
                     onFinishRecording = { recorder.send { state.sessionId } },
                     onAddAttachment = onAddAttachment,
+                    handoffEnabled = state.canHandoff,
                     onRequestHandoff = onRequestHandoff,
                     onSelectionReady = { result ->
                         // 与既有圈选路径一致：先登记临时键，主进程回传权威草稿 ID 后再改挂。

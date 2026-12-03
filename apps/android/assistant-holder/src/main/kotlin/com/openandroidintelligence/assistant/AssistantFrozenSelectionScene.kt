@@ -70,6 +70,7 @@ internal fun AssistantFrozenSelectionScene(
     modifier: Modifier = Modifier,
     notice: String? = null,
     onDismissNotice: (() -> Unit)? = null,
+    onRetryTimeline: (() -> Unit)? = null,
     attachments: List<AssistantCompactAttachment> = emptyList(),
     onRemoveAttachment: (String) -> Unit = {},
     onStartRecording: () -> Unit = {},
@@ -79,6 +80,7 @@ internal fun AssistantFrozenSelectionScene(
     onFinishRecording: () -> Unit = {},
     onAddAttachment: (AssistantAttachmentKind) -> Unit = {},
     onRequestHandoff: () -> Unit = {},
+    handoffEnabled: Boolean = enabled,
     /** 拖动横条期间窗口是否需要临时铺满；定格态本身已是满屏，透传保持语义一致。 */
     onDragWindowExpanded: (Boolean) -> Unit = {},
     onSelectionReady: (AssistantSelectionResult) -> Unit = {},
@@ -160,12 +162,13 @@ internal fun AssistantFrozenSelectionScene(
                     text = notice,
                     onDismiss = onDismissNotice,
                     modifier = Modifier.testTag(AssistantSessionRootTags.NOTICE),
+                    onRetry = onRetryTimeline,
                 )
             }
             AssistantDragHandle(
                 onRequestHandoff = onRequestHandoff,
                 onDragWindowExpanded = onDragWindowExpanded,
-                enabled = enabled,
+                enabled = handoffEnabled,
                 stateDescription = stringResource(UiR.string.assistant_selection_state_crop),
             )
             AssistantCompactBar(

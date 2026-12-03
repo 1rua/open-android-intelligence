@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.gateway.remote.question.RemoteQuestionUpdate
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.conversation.model.ConversationFailure
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
@@ -12,20 +13,33 @@ import com.openandroidintelligence.conversation.remote.SessionModelOption
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.shareIn
 
 /** 原生后端保留独立的网络方法，只有进入聊天领域后才共享展示模型。 */
 interface RemoteSessionCarrier {
     val channel: RemoteRpcChannel
     val backend: String
     val capabilities: Set<SessionCapability>
+    /** 只有已接通结构化提问的载体才进入问答状态流。 */
+    val supportsAgentQuestions: Boolean get() = false
+    fun questionRemovals(onReady: () -> Unit): Flow<RemoteQuestionUpdate.Ended>? = null
+    /** 全连接的控制帧由仓储共享。打开单个会话时单独请求其历史快照。 */
+    fun questionControlFrames(): Flow<JsonValue>? = null
+    /** 为一个仓储建立共用的连接订阅，返回按会话打开跟随流的入口。 */
+    fun sessionFollows(scope: CoroutineScope): RemoteSessionFollows {
+        val controls = questionControlFrames()?.shareIn(scope, SharingStarted.Lazily)
+        return RemoteSessionFollows(open = { sessionId -> followWithApprovalSource(sessionId, controls) })
+    }
     suspend fun workspaces(): List<RemoteWorkspace>
     suspend fun sessions(workspace: RemoteWorkspace, page: PageRequest): RemoteSessionPage
     suspend fun create(workspace: RemoteWorkspace): RemoteSessionRow
     suspend fun history(sessionId: String, page: PageRequest): RemoteHistoryPage
     fun follow(sessionId: String): Flow<JsonValue>
-    fun followWithApprovalSource(sessionId: String): Flow<RemoteFollowFrame> = flow {
+    fun followWithApprovalSource(sessionId: String, questionControls: Flow<JsonValue>? = null): Flow<RemoteFollowFrame> = flow {
         val source = RemoteApprovalSource { handle, allow -> respond(sessionId, handle, allow) }
         try {
             follow(sessionId).collect { emit(RemoteFollowFrame(it, source)) }
@@ -55,6 +69,11 @@ interface RemoteSessionCarrier {
     suspend fun rename(sessionId: String, title: String): Unit = throw RemoteSessionException("RENAME_UNSUPPORTED")
     suspend fun archive(sessionId: String, archived: Boolean): Unit = throw RemoteSessionException("ARCHIVE_UNSUPPORTED")
 }
+
+class RemoteSessionFollows(
+    val open: (String) -> Flow<RemoteFollowFrame>,
+    val restoreSharedSubscriptions: (() -> Unit)? = null,
+)
 
 data class RemoteWorkspace(val endpoint: AgentEndpoint, val path: String, val sessionIds: Set<String>? = null)
 data class RemoteSessionRow(val id: String, val title: String, val createdAt: Long, val updatedAt: Long,

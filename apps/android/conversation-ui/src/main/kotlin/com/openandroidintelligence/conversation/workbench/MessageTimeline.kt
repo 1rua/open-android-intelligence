@@ -305,6 +305,7 @@ internal fun ConversationFailureRow(
     modifier: Modifier = Modifier,
     legacyCode: AgentMessageErrorCode? = null,
     subscription: Boolean = false,
+    onRetry: (() -> Unit)? = null,
 ) {
     val fields = remember(failure) {
         listOfNotNull(failure?.message, failure?.reason, failure?.details, failure?.rawText)
@@ -335,10 +336,15 @@ internal fun ConversationFailureRow(
         if (failure?.origin == ConversationFailureOrigin.LOCAL_TRANSPORT && fields.isNotEmpty()) {
             Text(fallback, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
         }
-        if (fullText.isNotBlank()) {
+        if (fullText.isNotBlank() || onRetry != null) {
             Row {
-                TextButton(onClick = { detailsOpen = true }) { Text(stringResource(UiR.string.conv_failure_details)) }
-                TextButton(onClick = { clipboard.setText(AnnotatedString(copyText)) }) { Text(copyLabel) }
+                if (onRetry != null) {
+                    TextButton(onClick = onRetry) { Text(stringResource(UiR.string.common_action_retry)) }
+                }
+                if (fullText.isNotBlank()) {
+                    TextButton(onClick = { detailsOpen = true }) { Text(stringResource(UiR.string.conv_failure_details)) }
+                    TextButton(onClick = { clipboard.setText(AnnotatedString(copyText)) }) { Text(copyLabel) }
+                }
             }
         }
     }
@@ -859,19 +865,19 @@ fun TimelineDisplayRow(
     evidenceOwner: Any? = null,
     presentations: StreamingPresentationRegistry? = null,
     toolCardRevealTracker: ToolCardRevealTracker? = LocalToolCardRevealTracker.current,
+    questionActionsAvailable: Boolean = true,
+    onQuestionAction: AgentQuestionActionHandler? = null,
 ) {
     val inheritedPreviewScope = LocalImagePreviewScope.current
-    if (GatewayLog.protocolEvidenceEnabled) {
-        val entry = when (item) {
-            is TimelineDisplayItem.Single -> item.entry
-            is TimelineDisplayItem.Execution -> item.run.finalEntry
-        }
+    val entry = if (GatewayLog.protocolEvidenceEnabled) when (item) {
+        is TimelineDisplayItem.Single -> item.entry
+        is TimelineDisplayItem.Execution -> item.run.finalEntry
+        is TimelineDisplayItem.Question -> null
+    } else null
+    if (entry != null) {
         val steps = (item as? TimelineDisplayItem.Execution)?.run?.steps.orEmpty()
         val hasContent = entry.text.isNotBlank() || entry.attachments.isNotEmpty() || steps.isNotEmpty()
-        val streaming = when (item) {
-            is TimelineDisplayItem.Single -> entry.isStreaming
-            is TimelineDisplayItem.Execution -> item.run.isStreaming
-        }
+        val streaming = (item as? TimelineDisplayItem.Execution)?.run?.isStreaming ?: entry.isStreaming
         val unknownStep = steps.filterIsInstance<ExecutionStep.ToolCall>()
             .any { it.block.executionStatus == NativeExecutionStatus.UNKNOWN }
         var observed by rememberSaveable(evidenceOwner, item.key, entry.clientMessageId, entry.generationId) { mutableIntStateOf(0) }
@@ -943,6 +949,17 @@ fun TimelineDisplayRow(
                     onRequestOriginalAttachment = onRequestOriginalAttachment,
                     onOpenAttachmentPreview = onOpenAttachmentPreview,
                 )
+
+                is TimelineDisplayItem.Question -> key(evidenceOwner) {
+                    AgentQuestionCardView(
+                        card = item.card,
+                        actionsAvailable = questionActionsAvailable,
+                        onAction = onQuestionAction?.let { dispatch ->
+                            { action -> dispatch(item.card.conversationId, item.card.id, action) }
+                        },
+                        modifier = modifier,
+                    )
+                }
             }
         }
     }

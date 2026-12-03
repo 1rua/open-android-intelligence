@@ -4,11 +4,22 @@ import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import com.openandroidintelligence.gateway.remote.question.CursorQuestionAdapter
+import com.openandroidintelligence.gateway.remote.question.RemoteQuestionUpdate
+import com.openandroidintelligence.gateway.remote.question.cursorQuestionRemoval
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.onCompletion
@@ -98,6 +109,66 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     override fun follow(sessionId: String): Flow<JsonValue> = wire.stream(
         { id -> obj("streamId" to id, "sessionId" to sessionId) }, acceptsSessionId = sessionId)
         .onCompletion { sessionPreparations.remove(sessionId) }
+
+    override val supportsAgentQuestions: Boolean get() = backend == "cursor" &&
+        "agent.acp.v1" in channel.capabilities && "agent.acp.cursor.v1" in channel.capabilities
+
+    override fun followWithApprovalSource(sessionId: String, questionControls: Flow<JsonValue>?): Flow<RemoteFollowFrame> {
+        if (!supportsAgentQuestions) return super.followWithApprovalSource(sessionId, questionControls)
+        return flow {
+            val approvalSource = RemoteApprovalSource { handle, allow -> respond(sessionId, handle, allow) }
+            val questions = CursorQuestionAdapter(sessionId, channel)
+            try {
+                follow(sessionId).collect { frame ->
+                    val question = questions.acceptLive(frame)
+                    if (question != null) emit(RemoteFollowFrame(JsonValue.JNull, questionUpdate = question))
+                    else emit(RemoteFollowFrame(frame, approvalSource))
+                }
+            } finally {
+                approvalSource.close()
+            }
+        }
+    }
+
+    override fun questionRemovals(onReady: () -> Unit): Flow<RemoteQuestionUpdate.Ended>? {
+        if (!supportsAgentQuestions || "attention.inbox.v1" !in channel.capabilities) return null
+        val rpc = channel
+        return channelFlow {
+            questionConnectionLocks(rpc).cursorAttention.withLock {
+                val events = Channel<JsonValue>(Channel.BUFFERED)
+                val listener = launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        rpc.events.collect { event ->
+                            if (event.event == "attention.follow.event") events.send(event.data)
+                        }
+                    } finally {
+                        events.close()
+                    }
+                }
+                try {
+                    val baseline = rpc.invoke("attention.follow", obj("enabled" to true), timeoutMs = 5_000)
+                    var revision = baseline.number("revision") ?: return@withLock
+                    onReady()
+                    for (event in events) {
+                        val next = event.number("revision") ?: continue
+                        if (next < revision) continue
+                        revision = next
+                        cursorQuestionRemoval(event)?.let { send(it) }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    GatewayLog.protocolEvidence("question.attention", mapOf("code" to "QUESTION_ATTENTION_UNAVAILABLE"))
+                } finally {
+                    onReady()
+                    listener.cancel()
+                    withContext(NonCancellable) {
+                        runCatching { rpc.invoke("attention.unfollow", obj(), timeoutMs = 5_000) }
+                    }
+                }
+            }
+        }
+    }
 
     override val promptPreparation: suspend (String) -> Unit = ::preparePrompt
 

@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.assistant
 
+import com.openandroidintelligence.conversation.model.AgentQuestionCard
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.ApprovalId
 import com.openandroidintelligence.conversation.model.ApprovalOption
@@ -51,6 +52,7 @@ val ASSISTANT_BRIDGE_ALLOWED_KEYS: Set<String> = setOf(
     // 屏幕/拍照附件的展示文件名：主进程原先硬编码「assist-screen.png」，
     // 拍照来源需要区分，否则相册里会同时出现多张同名不同内容的图。
     "filename",
+    ASSISTANT_QUESTION_PAYLOAD_KEY,
 )
 
 /**
@@ -200,6 +202,9 @@ data class AssistantApprovalDto(
     val options: List<AssistantApprovalOptionDto> = emptyList(),
 )
 
+internal fun AssistantApprovalDto.isActionable(): Boolean =
+    state == APPROVAL_WAITING || state.startsWith(APPROVAL_SUBMITTING_PREFIX)
+
 /** 当前账号投影；不含凭据。 */
 data class AssistantAccountDto(
     val profileId: String = "",
@@ -313,6 +318,15 @@ data class AssistantStateDto(
     val generationId: String? = null,
     val sessionReady: Boolean = connected,
     val sendReceipt: AssistantSendReceiptDto? = null,
+    val questionNavigationEpoch: Long? = null,
+    val agentQuestions: List<AgentQuestionCard> = emptyList(),
+    val agentQuestionsTruncated: Boolean = false,
+    /** 线上预算省略了无法安全展示的正文或其他状态。 */
+    val bridgeContentOmitted: Boolean = false,
+    /** 草稿或附件未完整投影，不能使用当前浮层编辑或发送。 */
+    val bridgeComposerOmitted: Boolean = false,
+    /** 当前会话的事件订阅失败，可请求重新加载时间线。 */
+    val canRetryTimeline: Boolean = false,
 )
 
 // ---------------------------------------------------------------------------
@@ -333,6 +347,12 @@ fun encodeState(state: AssistantStateDto): String = JSONObject().apply {
     put("creatingThread", state.creatingThread)
     put("draft", state.draft)
     state.activeThread?.let { put("activeThread", it) }
+    state.questionNavigationEpoch?.let { put("questionNavigationEpoch", it) }
+    if (state.agentQuestions.isNotEmpty()) put("agentQuestions", state.agentQuestions.toJsonArray { it.toQuestionJson() })
+    if (state.agentQuestionsTruncated) put("agentQuestionsTruncated", true)
+    if (state.bridgeContentOmitted) put("bridgeContentOmitted", true)
+    if (state.bridgeComposerOmitted) put("bridgeComposerOmitted", true)
+    if (state.canRetryTimeline) put("canRetryTimeline", true)
     put("timeline", state.timeline.toJsonArray { entry -> entry.toJson() })
     put("timelineTruncated", state.timelineTruncated)
     put("attachments", state.attachments.toJsonArray { attachment -> attachment.toJson() })
@@ -371,6 +391,14 @@ private fun parseState(root: JSONObject): AssistantStateDto = AssistantStateDto(
     creatingThread = root.optBoolean("creatingThread", false),
     draft = root.stringOrEmpty("draft"),
     activeThread = root.stringOrNull("activeThread"),
+    questionNavigationEpoch = (root.opt("questionNavigationEpoch") as? Number)?.toLong()?.takeIf { it >= 0L },
+    agentQuestions = root.optJSONArray("agentQuestions").objects().mapNotNull { question ->
+        runCatching { question.toQuestionCard() }.getOrNull()
+    }.filter { it.conversationId == root.stringOrNull("activeThread") },
+    agentQuestionsTruncated = root.optBoolean("agentQuestionsTruncated"),
+    bridgeContentOmitted = root.optBoolean("bridgeContentOmitted"),
+    bridgeComposerOmitted = root.optBoolean("bridgeComposerOmitted"),
+    canRetryTimeline = root.optBoolean("canRetryTimeline"),
     timeline = root.optJSONArray("timeline").objects().map { it.toTimelineEntryDto() },
     timelineTruncated = root.optBoolean("timelineTruncated", false),
     attachments = root.optJSONArray("attachments").objects().map { it.toAttachmentDto() },
@@ -634,7 +662,7 @@ private fun AssistantApprovalDto.toApprovalCardState(): ApprovalCardState? {
  * 2. 其余每条正文超过 [MAX_TEXT_CHARS] 时保留首尾并插入 [TEXT_TRUNCATION_MARKER]；
  * 3. 条目数超过 [MAX_ENTRIES] 时从最旧开始丢弃；
  * 4. 时间线 JSON 超过 [MAX_PAYLOAD_BYTES] 时继续从最旧开始丢弃，直到放得下；
- *    其余字段（草稿、外观等）很小，预算只约束时间线本身。
+ *    这是时间线的独立预算。Binder 整帧预算由 [AssistantStateFrames] 校验。
  *
  * 返回的布尔值表示**时间线条目是否被丢弃过**（即 `timelineTruncated` 的取值）；
  * 单条正文截断由该条自己的 `textTruncated` 标记，不会把整个时间线标成截断。
@@ -647,10 +675,56 @@ object AssistantWireBudget {
     /** 首尾保留比例：开头承载更多上下文，尾部保留最新结论。 */
     private const val HEAD_SHARE = 0.6
 
-    fun applyBudget(entries: List<TimelineEntry>, protectedMessageId: String? = null): Pair<List<TimelineEntry>, Boolean> {
-        if (entries.isEmpty()) return emptyList<TimelineEntry>() to false
+    class TimelineProjection internal constructor(
+        val entries: List<TimelineEntry>,
+        val truncated: Boolean,
+        val byteSize: Long,
+    )
+
+    fun applyBudget(entries: List<TimelineEntry>, protectedMessageId: String? = null): Pair<List<TimelineEntry>, Boolean> =
+        budgetTimeline(entries, protectedMessageId).let { it.entries to it.truncated }
+
+    fun budgetTimeline(
+        entries: List<TimelineEntry>,
+        protectedMessageId: String?,
+        maxPayloadBytes: Int = MAX_PAYLOAD_BYTES,
+    ): TimelineProjection {
+        if (entries.isEmpty()) return TimelineProjection(emptyList(), false, 2L)
         val lastIndex = entries.lastIndex
-        val adjusted = entries.mapIndexed { index, entry ->
+        val adjusted = prepareTimelineEntries(entries, protectedMessageId)
+
+        // 先按条数封顶；保留最新条目，因此流式尾条必然留下。
+        val protectedIndex = adjusted.indexOfFirst { it.key == protectedMessageId }.takeIf { it >= 0 } ?: lastIndex
+        var start = minOf((adjusted.size - MAX_ENTRIES).coerceAtLeast(0), protectedIndex)
+        var dropped = start > 0
+
+        // 后缀字节和：每条的投影都是独立 JSON 对象，数组开销是分离符 + 方括号。
+        val encoded = adjusted.map { entry ->
+            encodeTimelineEntry(entry.toDto()).toByteArray(Charsets.UTF_8).size
+        }
+        val suffix = LongArray(adjusted.size + 1)
+        for (index in adjusted.indices.reversed()) {
+            suffix[index] = suffix[index + 1] + encoded[index]
+        }
+        fun timelineBytes(from: Int): Long {
+            val count = adjusted.size - from
+            if (count <= 0) return 2L // "[]"
+            return 2L + (count - 1) + suffix[from]
+        }
+
+        // 至少留下最后一条：即使预算仍不够，也宁可超限也不返回空时间线。
+        while (start < protectedIndex && timelineBytes(start) > maxPayloadBytes) {
+            start += 1
+            dropped = true
+        }
+
+        return TimelineProjection(adjusted.subList(start, adjusted.size).toList(), dropped, timelineBytes(start))
+    }
+
+    /** 复用首尾裁剪规则，并保留受保护的完整流式正文。 */
+    internal fun prepareTimelineEntries(entries: List<TimelineEntry>, protectedMessageId: String?): List<TimelineEntry> {
+        val lastIndex = entries.lastIndex
+        return entries.mapIndexed { index, entry ->
             // 流式尾条是仍在增长的增量，截掉中段会隐藏最新内容；尾条正文必须完整送达。
             val streamingTail = (index == lastIndex && entry.isStreaming) || entry.key == protectedMessageId
             if (streamingTail) entry else {
@@ -678,33 +752,6 @@ object AssistantWireBudget {
                 )
             }
         }
-
-        // 先按条数封顶；保留最新条目，因此流式尾条必然留下。
-        val protectedIndex = adjusted.indexOfFirst { it.key == protectedMessageId }.takeIf { it >= 0 } ?: lastIndex
-        var start = minOf((adjusted.size - MAX_ENTRIES).coerceAtLeast(0), protectedIndex)
-        var dropped = start > 0
-
-        // 后缀字节和：每条的投影都是独立 JSON 对象，数组开销是分离符 + 方括号。
-        val encoded = adjusted.map { entry ->
-            encodeTimelineEntry(entry.toDto()).toByteArray(Charsets.UTF_8).size
-        }
-        val suffix = LongArray(adjusted.size + 1)
-        for (index in adjusted.indices.reversed()) {
-            suffix[index] = suffix[index + 1] + encoded[index]
-        }
-        fun timelineBytes(from: Int): Long {
-            val count = adjusted.size - from
-            if (count <= 0) return 2L // "[]"
-            return 2L + (count - 1) + suffix[from]
-        }
-
-        // 至少留下最后一条：即使预算仍不够，也宁可超限也不返回空时间线。
-        while (start < protectedIndex && timelineBytes(start) > MAX_PAYLOAD_BYTES) {
-            start += 1
-            dropped = true
-        }
-
-        return adjusted.subList(start, adjusted.size).toList() to dropped
     }
 
     /** 测量一组条目编码成时间线 JSON 的实际字节数；与 [applyBudget] 共用同一编码。 */
@@ -848,7 +895,7 @@ private fun AssistantApprovalDto.toJson(): JSONObject = JSONObject().apply {
     put("options", options.toJsonArray { option -> option.toJson() })
 }
 
-private fun AssistantTimelineEntryDto.toJson(): JSONObject = JSONObject().apply {
+internal fun AssistantTimelineEntryDto.toJson(): JSONObject = JSONObject().apply {
     put("id", id)
     put("sender", sender)
     put("text", text)

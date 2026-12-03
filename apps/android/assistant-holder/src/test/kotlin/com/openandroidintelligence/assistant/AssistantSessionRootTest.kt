@@ -1,7 +1,14 @@
 package com.openandroidintelligence.assistant
 
+import android.content.ComponentName
+import android.content.ContextWrapper
+import android.content.Intent
+import android.content.ServiceConnection
 import android.graphics.Bitmap
 import android.graphics.Insets
+import android.os.Handler
+import android.os.Looper
+import android.os.Messenger
 import android.view.View
 import android.view.WindowInsets
 import androidx.compose.foundation.layout.Box
@@ -16,6 +23,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -26,6 +34,15 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.unit.dp
+import com.openandroidintelligence.conversation.assistant.AssistantStateDto
+import com.openandroidintelligence.conversation.assistant.AssistantStateFrames
+import com.openandroidintelligence.conversation.model.AgentQuestionAction
+import com.openandroidintelligence.conversation.model.AgentQuestionAnswer
+import com.openandroidintelligence.conversation.model.AgentQuestionCard
+import com.openandroidintelligence.conversation.model.AgentQuestionForm
+import com.openandroidintelligence.conversation.model.AgentQuestionId
+import com.openandroidintelligence.conversation.model.AgentQuestionItem
+import com.openandroidintelligence.conversation.model.AgentQuestionOption
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.ApprovalId
 import com.openandroidintelligence.conversation.model.ApprovalOption
@@ -38,6 +55,7 @@ import com.openandroidintelligence.conversation.state.StreamPresentationMetadata
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.state.ApprovalCardState
 import com.openandroidintelligence.conversation.state.TimelineEntry
+import com.openandroidintelligence.conversation.workbench.AgentQuestionActionHandler
 import com.openandroidintelligence.conversation.workbench.ApprovalCardTags
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.MotionPolicy
@@ -51,6 +69,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.RuntimeEnvironment
 import kotlinx.coroutines.flow.MutableStateFlow
+import com.openandroidintelligence.ui.resources.R as UiR
 
 /**
  * 助理根组合的行为回归。
@@ -111,6 +130,8 @@ class AssistantSessionRootTest {
         attachments: List<AssistantCompactAttachment> = emptyList(),
         onRemoveAttachment: (String) -> Unit = {},
         onDecide: (String, ApprovalChoice) -> Unit = { _, _ -> },
+        agentQuestions: List<AgentQuestionCard> = emptyList(),
+        onQuestionAction: AgentQuestionActionHandler? = null,
     ): AssistantSessionUiController {
         compose.setContent {
             CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = false)) {
@@ -133,12 +154,31 @@ class AssistantSessionRootTest {
                             attachments = attachments,
                             onRemoveAttachment = onRemoveAttachment,
                             onDecide = onDecide,
+                            agentQuestions = agentQuestions,
+                            onQuestionAction = onQuestionAction,
                         )
                     }
                 }
             }
         }
         return controller
+    }
+
+    @Test fun `展开助理显示本会话问卷并回传结构化回答`() {
+        val card = AgentQuestionCard(AgentQuestionId("question"), "thread_1", AgentQuestionForm(questions = listOf(
+            AgentQuestionItem("q", "选择格式", options = listOf(AgentQuestionOption("simple", "简洁格式")), allowsCustom = false),
+        )), requestedAt = 1L, canSubmit = true)
+        val other = card.copy(conversationId = "other-thread", form = AgentQuestionForm(title = "另一个会话的问题", questions = emptyList()))
+        val actions = mutableListOf<Triple<String, AgentQuestionId, AgentQuestionAction>>()
+        val controller = render(agentQuestions = listOf(card, other), onQuestionAction = { conversationId, id, action ->
+            actions += Triple(conversationId, id, action)
+        })
+        compose.runOnIdle { controller.dispatch(AssistantUiEvent.SendRequested(accepted = true)) }
+        compose.onNodeWithText("另一个会话的问题").assertDoesNotExist()
+        compose.onNodeWithText("简洁格式").performClick()
+        compose.onNodeWithTag("agent_question_submit").performClick()
+        compose.runOnIdle { assertEquals(listOf(Triple(card.conversationId, card.id,
+            AgentQuestionAction.Answer(listOf(AgentQuestionAnswer("q", listOf("simple")))))), actions) }
     }
 
     // ---- 状态机集成 ----
@@ -450,6 +490,125 @@ class AssistantSessionRootTest {
         compose.waitForIdle()
 
         assertEquals(1, handoffs)
+    }
+
+    @Test
+    fun `会话和定格提示条都能重试事件订阅且恢复后隐藏入口`() {
+        val app = RuntimeEnvironment.getApplication()
+        val retryLabel = app.getString(UiR.string.common_action_retry)
+        val failureLabel = app.getString(UiR.string.conv_failure_subscription)
+        val retryTargets = mutableListOf<String?>()
+        lateinit var reply: Messenger
+        val bridge = Messenger(Handler(Looper.getMainLooper()) { message ->
+            when (message.data.getString("command")) {
+                "connect" -> reply = message.replyTo
+                "retry" -> retryTargets += message.data.getString("target")
+            }
+            true
+        })
+        val context = object : ContextWrapper(app) {
+            override fun bindService(intent: Intent, connection: ServiceConnection, flags: Int): Boolean {
+                connection.onServiceConnected(ComponentName(this, "TestBridge"), bridge.binder)
+                return true
+            }
+
+            override fun unbindService(connection: ServiceConnection) = Unit
+        }
+        val client = AssistantBridgeClient(context)
+        val controller = AssistantSessionUiController()
+        val previews = AssistantLocalPreviews()
+        val screenshot = Bitmap.createBitmap(40, 40, Bitmap.Config.ARGB_8888)
+        val frozen = mutableStateOf<Bitmap?>(null)
+        compose.setContent { AssistantSessionContent(client, controller, previews, frozenScreenshot = frozen) }
+        compose.runOnIdle { client.connect() }
+        compose.waitForIdle()
+
+        fun publish(revision: Long, canRetry: Boolean, connected: Boolean = true) {
+            val state = AssistantStateDto(revision = revision, connected = connected, sessionReady = true,
+                sessionId = "session-a", activeThread = "thread-a", canRetryTimeline = canRetry)
+            // 小帧也要保留重试标记，控件不依赖时间线正文随帧抵达。
+            compose.runOnIdle { reply.send(requireNotNull(AssistantStateFrames.fallback("token", state, hasTimeline = true))) }
+        }
+
+        try {
+            compose.onNodeWithText(retryLabel).assertDoesNotExist()
+            publish(1L, canRetry = true)
+            compose.onNodeWithText(failureLabel, substring = true).assertIsDisplayed()
+            compose.onNodeWithText(retryLabel).assertIsDisplayed().performClick()
+            compose.runOnIdle { assertEquals(listOf("timeline"), retryTargets) }
+
+            compose.runOnIdle { controller.dispatch(AssistantUiEvent.SendRequested(accepted = true)) }
+            compose.onNodeWithTag(ASSISTANT_EXPANDED_PANEL_TAG).assertIsDisplayed()
+            compose.onNodeWithText(retryLabel).assertIsDisplayed()
+
+            compose.runOnIdle { frozen.value = screenshot }
+            compose.onNodeWithTag(AssistantFrozenSceneTags.ROOT).assertIsDisplayed()
+            compose.onNodeWithText(retryLabel).assertIsDisplayed().performClick()
+            compose.runOnIdle { assertEquals(listOf("timeline", "timeline"), retryTargets) }
+
+            publish(2L, canRetry = true, connected = false)
+            compose.onNodeWithText(retryLabel).assertDoesNotExist()
+            publish(3L, canRetry = false)
+            compose.onNodeWithText(retryLabel).assertDoesNotExist()
+            compose.onNodeWithText(failureLabel, substring = true).assertDoesNotExist()
+        } finally {
+            compose.runOnIdle {
+                frozen.value = null
+                client.dispose()
+                previews.close()
+            }
+        }
+    }
+
+    @Test
+    fun `精简通信帧禁用本地编辑且仅在没有待同步草稿时允许上滑交接`() {
+        val client = AssistantBridgeClient(RuntimeEnvironment.getApplication())
+        @Suppress("UNCHECKED_CAST")
+        val bridgeState = client.javaClass.getDeclaredField("current").apply { isAccessible = true }
+            .get(client) as MutableStateFlow<AssistantState>
+        val controller = AssistantSessionUiController()
+        controller.dispatch(AssistantUiEvent.SessionShown)
+        val previews = AssistantLocalPreviews()
+        var handoffs = 0
+
+        compose.setContent {
+            AssistantSessionContent(
+                client = client,
+                controller = controller,
+                previews = previews,
+                onRequestHandoff = { handoffs++ },
+            )
+        }
+        compose.runOnIdle {
+            bridgeState.value = AssistantState(
+                connected = true,
+                sessionId = "session-a",
+                activeThread = "thread-a",
+                draft = "主进程完整草稿",
+                draftReplayPending = true,
+                bridgeComposerOmitted = true,
+            )
+        }
+        compose.waitForIdle()
+
+        fun swipeUp() {
+            compose.onNodeWithTag(AssistantCompactBarTags.HANDLE).performTouchInput {
+                val start = center
+                swipe(start = start, end = Offset(start.x, start.y - 600f), durationMillis = 400)
+            }
+            compose.waitForIdle()
+        }
+
+        compose.onNodeWithTag(AssistantCompactBarTags.INPUT).assertIsNotEnabled()
+        swipeUp()
+        assertEquals(0, handoffs)
+
+        compose.runOnIdle { bridgeState.value = bridgeState.value.copy(draftReplayPending = false) }
+        compose.onNodeWithTag(AssistantCompactBarTags.INPUT).assertIsNotEnabled()
+        swipeUp()
+        assertEquals(1, handoffs)
+        client.dispose()
+        previews.close()
     }
 
     @Test

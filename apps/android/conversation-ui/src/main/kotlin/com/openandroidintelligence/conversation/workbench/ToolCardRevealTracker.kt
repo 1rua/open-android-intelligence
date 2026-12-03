@@ -113,6 +113,7 @@ class ToolCardRevealTracker(
     private fun collectRevealKeys(displayItems: List<TimelineDisplayItem>): List<ObservedReveal> = buildList {
         displayItems.forEach { item ->
             when (item) {
+                is TimelineDisplayItem.Question -> Unit
                 is TimelineDisplayItem.Execution -> {
                     val run = item.run
                     if (run.stepCount > 0) {
