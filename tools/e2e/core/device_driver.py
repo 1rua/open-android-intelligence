@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .adb_command import E2EDeviceError, run_adb_command
 from .layout_pruner import (
     SemanticNode,
     prune_android_cli_json,
@@ -23,10 +24,6 @@ DEFAULT_APP_ACTIVITY = ".MainActivityThemed"
 DEFAULT_APK_REL_PATH = Path(
     "apps/android/app/build/outputs/apk/full/debug/app-full-debug.apk"
 )
-
-
-class E2EDeviceError(RuntimeError):
-    """设备连接、ADB 命令执行或超时错误。"""
 
 
 def _encode_adb_input_text(text: str) -> str:
@@ -96,32 +93,9 @@ class AdbAndroidDriver:
         """执行带严格超时的 adb 子进程命令。"""
         effective_timeout = self.command_timeout if timeout is None else float(timeout)
         cmd = self._adb_base_cmd(with_serial=with_serial) + args
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=not binary,
-                timeout=effective_timeout,
-                cwd=str(self.repo_root),
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise E2EDeviceError(
-                f"ADB 命令执行超时 ({effective_timeout:.1f}s): {' '.join(cmd)}"
-            ) from exc
-        except OSError as exc:
-            raise E2EDeviceError(f"无法启动 ADB 命令 {' '.join(cmd)}: {exc}") from exc
-
-        if check and proc.returncode != 0:
-            output = proc.stderr or proc.stdout or ""
-            if isinstance(output, (bytes, bytearray)):
-                output = output.decode("utf-8", errors="replace")
-            detail = output.strip()
-            # ADB 客户端会在错误前加上可执行文件名。
-            prefix = f"{Path(cmd[0]).name}: "
-            if proc.returncode == 1 and detail.removeprefix(prefix) == accepted_error:
-                return proc
-            raise E2EDeviceError(f"ADB 命令失败 (code={proc.returncode}): {' '.join(cmd)} -> {detail}")
-        return proc
+        return run_adb_command(
+            cmd, timeout=effective_timeout, cwd=self.repo_root, binary=binary, check=check, accepted_error=accepted_error,
+        )
 
     def list_connected_devices(self) -> list[str]:
         """列出当前处于在线 `device` 状态的全部 ADB 设备序列号。"""

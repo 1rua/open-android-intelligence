@@ -4,12 +4,14 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Comparator;
 import java.util.Map;
 import java.util.Set;
 import org.jetbrains.kotlin.cli.jvm.compiler.EnvironmentConfigFiles;
 import org.jetbrains.kotlin.cli.jvm.compiler.KotlinCoreEnvironment;
 import org.jetbrains.kotlin.com.intellij.openapi.editor.Document;
 import org.jetbrains.kotlin.com.intellij.openapi.util.Disposer;
+import org.jetbrains.kotlin.com.intellij.openapi.util.TextRange;
 import org.jetbrains.kotlin.com.intellij.openapi.util.text.StringUtil;
 import org.jetbrains.kotlin.com.intellij.psi.PsiErrorElement;
 import org.jetbrains.kotlin.com.intellij.psi.util.PsiTreeUtil;
@@ -27,6 +29,7 @@ import org.jetbrains.kotlin.psi.KtPsiUtil;
 import org.jetbrains.kotlin.psi.KtQualifiedExpression;
 import org.jetbrains.kotlin.psi.KtStringTemplateExpression;
 import org.jetbrains.kotlin.psi.KtTreeVisitorVoid;
+import org.jetbrains.kotlin.psi.KtTypeReference;
 import org.jetbrains.kotlin.psi.KtUnaryExpression;
 import org.jetbrains.kotlin.resolve.BindingContext;
 
@@ -37,6 +40,7 @@ class KotlinFallbacks {
     public static void main(String[] args) throws IOException {
         var paths = new String(System.in.readAllBytes(), StandardCharsets.UTF_8).split("\0");
         int threshold = Integer.parseInt(args[0]);
+        var prepared = Path.of(args[1]);
         var config = new YamlConfig(Map.of("LongMethod", Map.of("active", true, "threshold", threshold)), "complexity");
         var lengthRule = new LongMethod(config);
         var lifetime = Disposer.newDisposable();
@@ -47,23 +51,30 @@ class KotlinFallbacks {
             );
             var factory = new KtPsiFactory(environment.getProject(), false);
             for (int index = 0; index < paths.length; index++) {
-                inspect(factory, lengthRule, Path.of(paths[index]), index);
+                inspect(factory, lengthRule, Path.of(paths[index]), prepared, index);
             }
         } finally {
             Disposer.dispose(lifetime);
         }
     }
 
-    private static void inspect(KtPsiFactory factory, LongMethod lengthRule, Path path, int index) throws IOException {
+    private static void inspect(KtPsiFactory factory, LongMethod lengthRule, Path path, Path prepared, int index)
+        throws IOException {
         // 统一换行供解析器计算行号，不修改源码快照。
         var source = StringUtil.convertLineSeparators(Files.readString(path));
         var file = factory.createFile(path.getFileName().toString(), source);
         if (reportSyntax(file, index)) {
             return;
         }
-        // 只有包含豁免注解名字的源码才需要检查长度用的内存副本。
-        var lengthFile = source.contains("Suppress") ? lengthSource(factory, file) : file;
-        reportLength(lengthRule, lengthFile, index);
+        var detektFile = source.contains("Suppress") ? withoutSuppressions(factory, file) : file;
+        var destination = prepared.resolve(path);
+        Files.createDirectories(destination.getParent());
+        if (detektFile == file) {
+            Files.copy(path, destination);
+        } else {
+            Files.writeString(destination, detektFile.getText());
+        }
+        reportLength(lengthRule, detektFile, index);
         if (source.contains("getOrDefault") || source.contains("getOrElse")) {
             reportFallbacks(file, index);
         }
@@ -98,19 +109,22 @@ class KotlinFallbacks {
         }
     }
 
-    private static KtFile lengthSource(KtPsiFactory factory, KtFile file) {
-        StringBuilder source = null;
-        for (var annotation : PsiTreeUtil.findChildrenOfType(file, KtAnnotationEntry.class)) {
-            var type = annotation.getTypeReference();
-            if (type != null && SUPPRESSION_ANNOTATIONS.contains(type.getText())) {
-                if (source == null) {
-                    source = new StringBuilder(file.getText());
-                }
-                // 仅在长度检查的内存副本中改名，保留每个字符的行列位置和 Detekt 的计数口径。
-                source.setCharAt(type.getTextRange().getStartOffset(), '_');
-            }
+    private static KtFile withoutSuppressions(KtPsiFactory factory, KtFile file) {
+        var ranges = PsiTreeUtil.findChildrenOfType(file, KtAnnotationEntry.class).stream()
+            .map(KtAnnotationEntry::getTypeReference)
+            .filter(type -> type != null && SUPPRESSION_ANNOTATIONS.contains(type.getText()))
+            .map(KtTypeReference::getTextRange)
+            .sorted(Comparator.comparingInt(TextRange::getStartOffset).reversed())
+            .toList();
+        if (ranges.isEmpty()) {
+            return file;
         }
-        return source == null ? file : factory.createFile(file.getName(), source.toString());
+        var source = new StringBuilder(file.getText());
+        // Detekt 1.23.8 按注解名原文判断豁免。反引号保留 Kotlin 引用、参数和行号。
+        for (var range : ranges) {
+            source.insert(range.getEndOffset(), '`').insert(range.getStartOffset(), '`');
+        }
+        return factory.createFile(file.getName(), source.toString());
     }
 
     private static void report(int index, String rule, int start, int end, String message) {

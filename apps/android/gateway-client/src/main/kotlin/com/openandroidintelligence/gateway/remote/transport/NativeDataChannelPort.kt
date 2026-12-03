@@ -5,8 +5,7 @@ import kotlinx.coroutines.CancellationException
 import org.webrtc.DataChannel
 import org.webrtc.PeerConnection
 import java.nio.ByteBuffer
-import java.nio.charset.CharacterCodingException
-import java.nio.charset.CodingErrorAction
+import java.nio.CharBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.CountDownLatch
@@ -79,14 +78,13 @@ class NativeDataChannelPort internal constructor(
     }
 
     /** 校验失败只记录固定错误码，回调方负责关闭端口。 */
-    @Suppress("SwallowedException")
-    private fun isValidUtf8(data: ByteBuffer): Boolean = try {
-        Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
-            .onUnmappableCharacter(CodingErrorAction.REPORT).decode(data)
-        true
-    } catch (_: CharacterCodingException) {
+    private fun isValidUtf8(data: ByteBuffer): Boolean {
+        val decoder = Charsets.UTF_8.newDecoder()
+        // 每个 UTF-8 字节最多产生一个 UTF-16 代码单元，空缓冲区和截断输入也由解码器校验。
+        val decoded = CharBuffer.allocate(data.remaining())
+        if (decoder.decode(data, decoded, true).isUnderflow && decoder.flush(decoded).isUnderflow) return true
         GatewayLog.w("RtcTransport", "RTC_TEXT_DECODE_FAILED")
-        false
+        return false
     }
 
     override fun sendBinary(bytes: ByteArray): Boolean = synchronized(nativeLock) {

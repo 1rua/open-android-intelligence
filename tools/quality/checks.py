@@ -1,6 +1,5 @@
 import json
 import os
-import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -131,24 +130,12 @@ def eslint(root, config_dir, target, paths):
 
 def detekt(root, config_dir, target, paths):
     jar = root / ".toolchains/code-quality/detekt-1.23.8.jar"
-    syntax_errors = set()
-    for finding in kotlin_parser_findings(jar, target, paths):
-        if finding.rule == "syntax":
-            syntax_errors.add(finding.path)
-        yield finding
-    if not syntax_errors:
-        yield from detekt_report(jar, config_dir, target, paths)
-        return
-    valid_paths = [path for path in paths if path not in syntax_errors]
-    if valid_paths:
-        # Detekt 只检查已解析的文件，避免语法恢复产生噪声或掩盖同批诊断。
-        with TemporaryDirectory(prefix="detekt-valid-", dir=target.parent) as directory:
-            valid = Path(directory)
-            for path in valid_paths:
-                destination = valid / path
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(target / path, destination)
-            yield from detekt_report(jar, config_dir, valid, valid_paths)
+    # PSI 检查器只将语法有效的 Kotlin 源码写入临时目录，保留原相对路径。
+    with TemporaryDirectory(prefix="detekt-sources-", dir=target.parent) as directory:
+        prepared = Path(directory)
+        yield from kotlin_parser_findings(jar, target, prepared, paths)
+        if any(prepared.iterdir()):
+            yield from detekt_report(jar, config_dir, prepared, paths)
 
 
 def detekt_report(jar, config_dir, target, paths):
@@ -166,9 +153,9 @@ def detekt_report(jar, config_dir, target, paths):
             yield item
 
 
-def kotlin_parser_findings(jar, target, paths):
+def kotlin_parser_findings(jar, target, prepared, paths):
     helper = Path(__file__).with_name("KotlinFallbacks.java")
-    command = ["java", "-cp", str(jar), str(helper), str(MAX_FUNCTION_LINES + 1)]
+    command = ["java", "-cp", str(jar), str(helper), str(MAX_FUNCTION_LINES + 1), os.path.relpath(prepared, target)]
     # 路径通过标准输入传递，保持全仓扫描时的命令行长度稳定。
     output = run(command, target, issue_code=0, input_text="\0".join(paths))
     for line in output.splitlines():

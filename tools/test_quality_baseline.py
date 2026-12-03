@@ -139,6 +139,41 @@ def read_old(
             [(14, 15, "silent-except")],
         )
 
+    def test_python_silent_except_survives_signature_reflow(self):
+        old = """\
+def read(load):
+    try:
+        return load()
+    except ValueError:
+        return 0
+"""
+        self.baseline("read.py", old, "pyproject.toml", None)
+        source = old.replace("def read(load):", "def read(\n    load,  # 读取函数。\n):")
+        self.assertEqual(self.compare("read.py", source), [])
+
+    def test_python_changed_multiline_signature_cannot_inherit_baseline(self):
+        old = """\
+def read(
+    load,
+    default=1,
+):
+    try:
+        return load(default)
+    except ValueError:
+        return 0
+"""
+        self.baseline("read.py", old, "pyproject.toml", None)
+        source = old.replace("default=1", "default=2")
+        self.assertEqual(
+            [(row["line"], row["end"], row["rule"]) for row in self.compare("read.py", source)],
+            [(7, 8, "silent-except")],
+        )
+
+    def test_long_python_function_can_shrink_after_signature_reflow(self):
+        body = "    return [\n" + "        value,\n" * 52 + "    ]\n"
+        self.baseline("read.py", "def read(\n    value,\n):\n" + body, "pyproject.toml", None)
+        self.assertEqual(self.compare("read.py", "def read(value):\n" + body), [])
+
     def test_catch_in_same_function_survives_a_line_shift(self):
         self.baseline("read.mjs", READ, "eslint.config.mjs", "node_modules")
         shifted = "// 文件头说明。\n\n" + READ.replace("  try {", "\n  try {")

@@ -1,4 +1,6 @@
+import ast
 from collections import Counter, defaultdict
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,7 +30,7 @@ class Block:
 class SourceLayout:
     lines: list[str]
     scopes: list[tuple]
-    java_headers: list[tuple[int, tuple]] | None = None
+    declaration_headers: list[tuple[int, tuple]] | None = None
 
 
 def source_lexer(path):
@@ -137,11 +139,12 @@ def continuation_deltas(tokens):
     return deltas
 
 
-def indentation_scopes(lines, deltas):
+def indentation_scopes(lines, deltas, signatures=None, header_continuations=()):
     enclosing = []
     groups = 0
+    signatures = signatures or {}
     for row, raw in enumerate(lines, 1):
-        continuation = groups > 0
+        continuation = groups > 0 or row in header_continuations
         groups = max(0, groups + deltas.get(row, 0))
         if continuation:
             # 参数续行与右括号都属于原声明，不应替换其作用域身份。
@@ -153,7 +156,33 @@ def indentation_scopes(lines, deltas):
             enclosing.pop()
         yield tuple(owner for _, owner in enclosing)
         if text:
-            enclosing.append((indent, text))
+            enclosing.append((indent, signatures.get(row, text)))
+
+
+def python_layout(lines, source, tokens):
+    deltas = continuation_deltas(tokens)
+    try:
+        tree = ast.parse("\n".join(lines))
+    except SyntaxError:
+        # 语法错误由已有检查器报告，此处保留普通诊断的行匹配。
+        return SourceLayout(source, list(indentation_scopes(source, deltas)), [])
+
+    signatures = {}
+    continuations = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        # 只序列化声明，忽略位置及函数体，为作用域和长度诊断共用同一签名。
+        header = copy(node)
+        header.body = []
+        signatures[node.lineno] = (ast.dump(header),)
+        first = node.body[0]
+        start = min((item.lineno for item in getattr(first, "decorator_list", ())), default=first.lineno)
+        continuations.update(range(node.lineno + 1, start))
+
+    scopes = list(indentation_scopes(source, deltas, signatures, continuations))
+    headers = [(row, (*scopes[row - 1], signature)) for row, signature in signatures.items()]
+    return SourceLayout(source, scopes, headers)
 
 
 def source_layout(path, lines):
@@ -161,11 +190,12 @@ def source_layout(path, lines):
     source, tokens = lex_source(source_lexer(path), lines)
     if suffix in BRACE_LANGUAGES:
         return brace_layout(source, tokens, java=suffix == ".java")
-    deltas = continuation_deltas(tokens) if suffix in {".py", ".pyi"} else {}
-    return SourceLayout(source, list(indentation_scopes(source, deltas)))
+    if suffix in {".py", ".pyi"}:
+        return python_layout(lines, source, tokens)
+    return SourceLayout(source, list(indentation_scopes(source, {})))
 
 
-def java_declaration_positions(headers, candidates):
+def unique_header_positions(headers, candidates):
     signatures = Counter(key for _, key in headers)
     occurrences = Counter(row for row, _ in headers if row in candidates)
     # 报告只保留行号，多个声明共享同一行时无法唯一定位。
@@ -173,8 +203,8 @@ def java_declaration_positions(headers, candidates):
 
 
 def declaration_positions(layout, candidates):
-    if layout.java_headers is not None:
-        return java_declaration_positions(layout.java_headers, candidates)
+    if layout.declaration_headers is not None:
+        return unique_header_positions(layout.declaration_headers, candidates)
     declarations = {layout.lines[row - 1].strip() for row in candidates if 0 < row <= len(layout.lines)}
     positions = defaultdict(list)
     for row, (line, scope) in enumerate(zip(layout.lines, layout.scopes, strict=True), 1):

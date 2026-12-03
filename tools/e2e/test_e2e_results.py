@@ -387,7 +387,11 @@ def test_cli_keeps_device_evidence_when_auth_reverse_fails(
     assert 'src="data:image/' in html and "chat-workbench-root" in html
 
 
-@pytest.mark.parametrize("prefix", ["adb: ", ""])
+@pytest.mark.parametrize("prefix", [
+    "adb: ",
+    "",
+    "* daemon not running; starting now at tcp:5037\n* daemon started successfully\nadb: ",
+])
 def test_device_reverse_removal_is_idempotent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix: str) -> None:
     driver = AdbAndroidDriver(serial="emulator-5554", repo_root=tmp_path)
     responses = iter([(0, ""), (1, f"{prefix}error: listener 'tcp:18765' not found\n")])
@@ -408,6 +412,8 @@ def test_device_reverse_removal_is_idempotent(tmp_path: Path, monkeypatch: pytes
         (18765, 1, "adb: error: device offline"),
         (18765, 1, "adb: error: listener 'tcp:18766' not found"),
         (18765, 1, "error: listener 'tcp:18765' not found\nerror: device offline"),
+        (18765, 1, "* daemon not running; starting now at tcp:5037\n* failed to start daemon\n"
+         "error: listener 'tcp:18765' not found"),
         (18765, -signal.SIGTERM, "error: listener 'tcp:18765' not found"),
         (None, 1, "error: listener 'tcp:18765' not found"),
     ],

@@ -57,7 +57,8 @@ class QualitySnapshotTest(unittest.TestCase):
         (self.repo / "shadowed.py").rename(self.scratch / "shadowed.py")
         result = self.run_command(*command)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("ImportError: cannot import name 'VALUE' from 'consumer'", result.stderr)
+        self.assertIn("ImportError: cannot import name 'VALUE'", result.stderr)
+        self.assertIn("'consumer'", result.stderr)
         self.assertIn("shadowed/leaf.py", result.stderr)
         with self.subTest(mode="工作区"):
             rows = self.lint(expected=1)

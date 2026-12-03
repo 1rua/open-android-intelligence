@@ -26,6 +26,11 @@ def kotlin_function(body_lines):
     return "fun emit(action: () -> Unit) {\n" + "    action()\n" * body_lines + "}\n"
 
 
+def kotlin_branches(count):
+    branches = "".join(f"    if (value == {index}) action()\n" for index in range(count))
+    return "fun emit(value: Int, action: () -> Unit) {\n" + branches + "}\n"
+
+
 class ParserDiagnosticsTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="oai-parser-diagnostics-")
@@ -43,7 +48,8 @@ class ParserDiagnosticsTest(unittest.TestCase):
         subprocess.run(["git", *args], cwd=self.repo, capture_output=True, check=True)
 
     def commit(self, *paths):
-        self.git("add", "--", *paths)
+        if paths:
+            self.git("add", "--", *paths)
         self.git(
             "-c", "user.name=Quality Test", "-c", "user.email=quality@example.invalid",
             "-c", "core.hooksPath=.githooks", "commit", "-qm", "测试: 建立解析诊断基线",
@@ -71,10 +77,65 @@ class ParserDiagnosticsTest(unittest.TestCase):
         for row in findings:
             self.assertIn("(55)", row["message"])
 
-    def test_kotlin_50_lines_and_unrelated_suppressions_are_allowed(self):
+    def test_kotlin_50_lines_and_naming_exceptions_are_allowed(self):
         source = kotlin_function(48).replace("fun emit", "fun Emit")
-        self.write("Example.kt", '@Suppress("FunctionNaming", "UNCHECKED_CAST")\n' + source)
+        self.write(
+            "Example.kt",
+            'import androidx.compose.runtime.Composable\n\n@Suppress("UNCHECKED_CAST")\n@Composable\n' + source,
+        )
+        (self.repo / "src/test/kotlin").mkdir(parents=True)
+        self.write("src/test/kotlin/ExampleTest.kt", "fun Emit() = Unit\n")
         self.assertEqual(self.lint(expected=0), [])
+
+    def test_kotlin_suppression_cannot_hide_complexity_in_incremental_modes(self):
+        annotation = '@Suppress("CyclomaticComplexMethod")\n'
+        baseline, candidate = kotlin_branches(9), kotlin_branches(10)
+        self.write("Example.kt", annotation + baseline)
+        self.write("Historical.kt", annotation + candidate)
+        self.write("Plain.kt", baseline)
+        self.commit("Example.kt", "Historical.kt", "Plain.kt")
+
+        self.write("Example.kt", annotation + candidate)
+        self.write("Historical.kt", "\n" + annotation + candidate)
+        self.write("Plain.kt", candidate)
+        with self.subTest(mode="worktree"):
+            self.assert_complexity_findings(self.lint(expected=1))
+            self.assertEqual((self.repo / "Example.kt").read_text(encoding="utf-8"), annotation + candidate)
+
+        self.git("add", "--", "Example.kt", "Historical.kt", "Plain.kt")
+        self.write("Example.kt", annotation + baseline)
+        with self.subTest(mode="staged"):
+            self.assert_complexity_findings(self.lint("--staged", expected=1))
+
+        self.commit()
+        with self.subTest(mode="base"):
+            self.assert_complexity_findings(self.lint("--base", "HEAD^", expected=1))
+
+    def assert_complexity_findings(self, findings):
+        self.assertEqual(
+            [(row["path"], row["line"], row["rule"]) for row in findings],
+            [("Example.kt", 2, "CyclomaticComplexMethod"), ("Plain.kt", 1, "CyclomaticComplexMethod")],
+        )
+        for row in findings:
+            self.assertIn("(complexity: 11)", row["message"])
+
+    def test_kotlin_file_and_java_style_suppressions_cannot_hide_other_rules(self):
+        self.write("Names.kt", '@file:Suppress("all")\n\nfun Emit() = Unit\n')
+        self.write("Catch.kt", """\
+import java.lang.SuppressWarnings
+
+@SuppressWarnings("detekt:exceptions", "EmptyCatchBlock")
+fun emit(action: () -> Unit) {
+    try {
+        action()
+    } catch (_: IllegalStateException) {
+    }
+}
+""")
+        self.assertEqual(
+            [(row["path"], row["line"], row["rule"]) for row in self.lint("--all", expected=1)],
+            [("Catch.kt", 7, "EmptyCatchBlock"), ("Catch.kt", 7, "SwallowedException"), ("Names.kt", 3, "FunctionNaming")],
+        )
 
     def test_kotlin_existing_suppressed_length_can_shrink_but_cannot_grow(self):
         annotation = '@Suppress("LongMethod")\n'
