@@ -1,20 +1,42 @@
 package com.openandroidintelligence.mobile.assistant
 
+import android.app.Application
+import android.os.Message
+import android.os.RemoteException
+import android.os.TransactionTooLargeException
+import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSION
+import com.openandroidintelligence.conversation.assistant.AssistantAccountDto
+import com.openandroidintelligence.conversation.assistant.AssistantExecutionStepDto
+import com.openandroidintelligence.conversation.assistant.AssistantFileChangeDto
+import com.openandroidintelligence.conversation.assistant.AssistantHandoffDto
+import com.openandroidintelligence.conversation.assistant.AssistantSendReceiptDto
+import com.openandroidintelligence.conversation.assistant.AssistantStateDto
+import com.openandroidintelligence.conversation.assistant.AssistantTimelineEntryDto
+import com.openandroidintelligence.conversation.assistant.AssistantTimelineStepDto
+import com.openandroidintelligence.conversation.assistant.decodeState
+import com.openandroidintelligence.conversation.assistant.toDto
 import com.openandroidintelligence.conversation.model.AttachmentDraft
-import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
 import com.openandroidintelligence.conversation.model.AttachmentDraftId
 import com.openandroidintelligence.conversation.model.AttachmentLocalState
 import com.openandroidintelligence.conversation.model.AttachmentState
+import com.openandroidintelligence.conversation.model.FileChangeEntry
+import com.openandroidintelligence.conversation.model.FileChangeKind
+import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
 import com.openandroidintelligence.conversation.model.TimelineAttachment
+import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.state.TimelineEntry
-import com.openandroidintelligence.conversation.assistant.toDto
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
-/** 助理桥接 v2 发布的纯投影规则；跨进程帧本身由集成环境验证。 */
+/** 验证助理状态帧投影与发送失败时的处理。 */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
 class AssistantBridgeServiceTest {
 
     @Test fun noticesBecomeStableCodesAndKeepTheMessage() {
@@ -122,4 +144,155 @@ class AssistantBridgeServiceTest {
         assertEquals("配置甲", dto.profileId)
     }
 
+    @Test fun 共享会话发布真实轮次补丁与显式空结果并限制正文大小() {
+        val largeText = "x".repeat(300_000)
+        val largeFile = FileChangeEntry(
+            path = "src/large.txt",
+            kind = FileChangeKind.CREATE,
+            addedLines = 1,
+            removedLines = 0,
+            unifiedDiff = "@@ -0,0 +1 @@\n+$largeText\n",
+            newText = largeText,
+            sourceStepId = "large-step",
+        )
+        val changes = turnChanges + ("turn-large" to TurnFileChangeSummary(listOf(largeFile), 1, 0, true))
+        val frames = mutableListOf<Message>()
+        publishAssistantStateFrame(AssistantStateDto(sessionReady = true), "token", changes, { frames.add(it) }) {
+            error("状态帧发送失败")
+        }
+
+        val payload = requireNotNull(frames.single().data.getString("state"))
+        val projected = requireNotNull(decodeState(payload)).turnFileChangesByGeneration
+        assertEquals(changes.keys, projected.keys)
+        val turn = projected.getValue("turn-1")
+        assertTrue(turn.authoritativeTurnDiff)
+        assertEquals(2, turn.totalAddedLines)
+        assertEquals(1, turn.totalRemovedLines)
+        val file = turn.files.single()
+        assertEquals(changedFile.path, file.path)
+        assertEquals(changedFile.oldPath, file.oldPath)
+        assertEquals(changedFile.unifiedDiff, file.unifiedDiff)
+        assertNull(file.oldText)
+        assertNull(file.newText)
+        val empty = projected.getValue("turn-empty")
+        assertTrue(empty.authoritativeTurnDiff)
+        assertTrue(empty.files.isEmpty())
+        val large = projected.getValue("turn-large").files.single()
+        assertEquals("src/large.txt", large.path)
+        assertEquals("CREATE", large.kind)
+        assertEquals(1, large.addedLines)
+        assertEquals(0, large.removedLines)
+        assertEquals("large-step", large.sourceStepId)
+        assertTrue(large.unifiedDiff.orEmpty().toByteArray().size <= 8 * 1024)
+        assertNull(large.newText)
+        assertTrue(payload.toByteArray().size < 32 * 1024)
+    }
+
+    @Test fun 未共享时不发布轮次补丁即使连接仍在线() {
+        val frames = mutableListOf<Message>()
+        publishAssistantStateFrame(
+            AssistantStateDto(connected = true, sessionReady = false), "token", turnChanges, { frames.add(it) },
+        ) { error("状态帧发送失败") }
+
+        assertTrue(frames.single().decodeStateFrame().turnFileChangesByGeneration.isEmpty())
+    }
+
+    @Test fun 超限后仅清空文件正文并使用原身份版本和回执重发() {
+        val fileWithText = AssistantFileChangeDto(path = "raw.txt", kind = "MODIFY", oldText = "old", newText = "new")
+        val fileWithDiff = AssistantFileChangeDto(path = "tool.txt", kind = "MODIFY", unifiedDiff = changedFile.unifiedDiff)
+        val execution = AssistantExecutionStepDto(stepId = "edit", toolName = "edit", fileChanges = listOf(fileWithText))
+        val toolCall = AssistantTimelineStepDto("tool_call", "patch", tool = execution.copy(
+            stepId = "patch", toolName = "apply_patch", fileChanges = listOf(fileWithDiff),
+        ))
+        val entry = AssistantTimelineEntryDto(
+            id = "reply", text = "streaming answer", streaming = true, generationId = "turn-1",
+            executionSteps = listOf(execution), timelineSteps = listOf(toolCall),
+        )
+        val dto = AssistantStateDto(
+            revision = 42L, connected = true, account = AssistantAccountDto(profileId = "profile", accountId = "account"),
+            sessionId = "assistant-session", activeThread = "conversation", generationId = "turn-1", draft = "draft",
+            timeline = listOf(entry), sendReceipt = AssistantSendReceiptDto("request", "sent-message"),
+            handoff = AssistantHandoffDto(handoffId = "handoff", state = "PREPARED", conversationId = "conversation"),
+        )
+        val frames = mutableListOf<Message>()
+        var sendFailures = 0
+        publishAssistantStateFrame(dto, "token", turnChanges, send = {
+            frames.add(it)
+            if (frames.size == 1) throw TransactionTooLargeException()
+        }) { sendFailures++ }
+
+        assertEquals(2, frames.size)
+        assertEquals(0, sendFailures)
+        frames.forEach { frame ->
+            assertEquals(setOf("version", "token", "state"), frame.data.keySet())
+            assertEquals(ASSISTANT_BRIDGE_VERSION, frame.data.getInt("version"))
+            assertEquals("token", frame.data.getString("token"))
+        }
+        val (first, retry) = frames.map { it.decodeStateFrame() }
+        assertEquals(dto.revision, first.revision)
+        assertEquals(dto.sendReceipt, first.sendReceipt)
+        assertEquals(dto.handoff, first.handoff)
+        val firstEntry = first.timeline.single()
+        val firstExecution = firstEntry.executionSteps.single()
+        val firstToolCall = firstEntry.timelineSteps.single()
+        val firstTool = requireNotNull(firstToolCall.tool)
+        assertEquals("old", firstExecution.fileChanges.single().oldText)
+        assertEquals("new", firstExecution.fileChanges.single().newText)
+        assertEquals(changedFile.unifiedDiff, firstTool.fileChanges.single().unifiedDiff)
+        assertEquals(changedFile.unifiedDiff, first.turnFileChangesByGeneration.getValue("turn-1").files.single().unifiedDiff)
+        assertEquals(
+            first.copy(
+                timeline = listOf(firstEntry.copy(
+                    executionSteps = listOf(firstExecution.withoutFileBodies()),
+                    timelineSteps = listOf(firstToolCall.copy(tool = firstTool.withoutFileBodies())),
+                )),
+                turnFileChangesByGeneration = first.turnFileChangesByGeneration.mapValues { (_, summary) ->
+                    summary.copy(files = summary.files.map { it.withoutBody() })
+                },
+            ),
+            retry,
+        )
+        assertTrue(retry.turnFileChangesByGeneration.getValue("turn-empty").authoritativeTurnDiff)
+    }
+
+    @Test fun 普通发送异常不重发并触发现有清理() {
+        assertSendFailure(attemptsExpected = 1) { RemoteException() }
+    }
+
+    @Test fun 两次超限只重发一次并触发现有清理() {
+        assertSendFailure(attemptsExpected = 2) { TransactionTooLargeException() }
+    }
+
+    private fun assertSendFailure(attemptsExpected: Int, failure: () -> RemoteException) {
+        var attempts = 0
+        var sendFailures = 0
+        publishAssistantStateFrame(AssistantStateDto(sessionReady = true), "token", turnChanges, send = {
+            attempts++
+            throw failure()
+        }) { sendFailures++ }
+        assertEquals(attemptsExpected, attempts)
+        assertEquals(1, sendFailures)
+    }
+
+    private fun Message.decodeStateFrame() = requireNotNull(decodeState(requireNotNull(data.getString("state"))))
+
+    private fun AssistantExecutionStepDto.withoutFileBodies() = copy(fileChanges = fileChanges.map { it.withoutBody() })
+
+    private fun AssistantFileChangeDto.withoutBody() = copy(unifiedDiff = null, oldText = null, newText = null)
+
+    private val changedFile = FileChangeEntry(
+        path = "src/current.txt",
+        oldPath = "src/previous.txt",
+        kind = FileChangeKind.RENAME,
+        addedLines = 2,
+        removedLines = 1,
+        unifiedDiff = "@@ -1 +1,2 @@\n-old\n+new\n+line\n",
+        oldText = "old\n",
+        newText = "new\nline\n",
+        sourceStepId = "patch",
+    )
+    private val turnChanges = mapOf(
+        "turn-1" to TurnFileChangeSummary(listOf(changedFile), 2, 1, authoritativeTurnDiff = true),
+        "turn-empty" to TurnFileChangeSummary(emptyList(), null, null, authoritativeTurnDiff = true),
+    )
 }

@@ -9,7 +9,9 @@ import com.openandroidintelligence.conversation.assistant.AssistantHandoffDto
 import com.openandroidintelligence.conversation.assistant.AssistantSendReceiptDto
 import com.openandroidintelligence.conversation.assistant.decodeState
 import com.openandroidintelligence.conversation.assistant.decodeTimeline
+import com.openandroidintelligence.conversation.assistant.decodeTurnFileChanges
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.state.TimelineEntry
 
 /**
@@ -61,6 +63,7 @@ internal data class AssistantState(
     val advisory: String? = null,
     /** 主进程下发的已保存外观；首帧到达前为 null，由调用方回落到本地偏好。 */
     val appearance: AssistantAppearance? = null,
+    val turnFileChangesByGeneration: Map<String, TurnFileChangeSummary> = emptyMap(),
 ) {
     /**
      * 当前生成状态的强类型投影。
@@ -133,6 +136,7 @@ internal fun parseAssistantState(payload: String): AssistantState? {
         activeThread = dto.activeThread,
         timeline = decodeTimeline(dto),
         timelineTruncated = dto.timelineTruncated,
+        turnFileChangesByGeneration = decodeTurnFileChanges(dto),
         attachments = dto.attachments,
         notice = dto.notice?.message.orEmpty(),
         handoff = dto.handoff,

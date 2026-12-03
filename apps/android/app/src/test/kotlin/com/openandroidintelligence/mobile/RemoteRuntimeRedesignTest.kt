@@ -389,6 +389,103 @@ class RemoteRuntimeRedesignTest {
     }
 
     @Test
+    fun `日志收起时后台任务停止失败仍可见且重试期间只发送一次请求`(): Unit = runBlocking {
+        openPrimary()
+        val channel = connection.channel(PRIMARY)
+        val jobs = channel.awaitStream("job/list")
+        channel.emitFrame(jobs, jobRows(job(JOB_ID, MAIN_SESSION)))
+        awaitQuick { it.snapshot.jobs.singleOrNull()?.id == JOB_ID }
+        val entered = CompletableDeferred<Unit>()
+        val reject = CompletableDeferred<Unit>()
+        connection.jobKillHook = {
+            entered.complete(Unit)
+            reject.await()
+            throw RemoteRpcException("JOB_KILL_DENIED")
+        }
+        val first = runtime.killBackgroundJob(JOB_ID)
+        try {
+            withTimeout(TEST_TIMEOUT) { entered.await() }
+            assertEquals(setOf(JOB_ID), runtime.quickControlState.value.killingJobIds)
+            assertNull(runtime.quickControlState.value.activeJobLog)
+            assertNull(runtime.quickControlState.value.jobError)
+            runtime.killBackgroundJob(JOB_ID).finish()
+            assertEquals(1, channel.calls.count { it.endpoint == "job/kill" })
+        } finally {
+            reject.complete(Unit)
+        }
+        first.finish()
+        val failed = runtime.quickControlState.value
+        assertNull(failed.activeJobLog)
+        assertEquals("JOB_KILL_DENIED", failed.jobError)
+        assertEquals(mapOf(JOB_ID to "JOB_KILL_DENIED"), failed.jobErrorsById)
+        assertTrue(failed.killingJobIds.isEmpty())
+
+        runtime.clearJobError()
+        assertNull(runtime.quickControlState.value.jobError)
+        assertTrue(runtime.quickControlState.value.jobErrorsById.isEmpty())
+        runtime.killBackgroundJob(JOB_ID).finish()
+        assertEquals("JOB_KILL_DENIED", runtime.quickControlState.value.jobErrorsById[JOB_ID])
+        connection.jobKillHook = {}
+        runtime.killBackgroundJob(JOB_ID).finish()
+        assertNull(runtime.quickControlState.value.jobError)
+        assertTrue(runtime.quickControlState.value.jobErrorsById.isEmpty())
+        assertTrue(runtime.quickControlState.value.killingJobIds.isEmpty())
+    }
+
+    @Test
+    fun `任务停止错误独立清除并随任务列表与会话更新回收`(): Unit = runBlocking {
+        openPrimary()
+        val channel = connection.channel(PRIMARY)
+        val jobs = channel.awaitStream("job/list")
+        val other = "job-2"
+        channel.emitFrame(jobs, jobRows(job(JOB_ID, MAIN_SESSION), job(other, MAIN_SESSION)))
+        awaitQuick { it.snapshot.jobs.size == 2 }
+        connection.jobKillHook = { throw RemoteRpcException(if (it == JOB_ID) "JOB_KILL_DENIED" else "JOB_BUSY") }
+        runtime.killBackgroundJob(JOB_ID).finish()
+        runtime.killBackgroundJob(other).finish()
+        runtime.clearJobError(other)
+        assertEquals(mapOf(JOB_ID to "JOB_KILL_DENIED"), runtime.quickControlState.value.jobErrorsById)
+        assertEquals("JOB_KILL_DENIED", runtime.quickControlState.value.jobError)
+
+        runtime.killBackgroundJob(other).finish()
+        channel.emitFrame(jobs, jobRows(job(JOB_ID, MAIN_SESSION), job(other, MAIN_SESSION, status = "killed")))
+        val latest = awaitQuick { it.snapshot.jobs.lastOrNull()?.status == BackgroundJobStatus.KILLED }
+        assertEquals(mapOf(JOB_ID to "JOB_KILL_DENIED"), latest.jobErrorsById)
+        assertEquals("JOB_KILL_DENIED", latest.jobError)
+        channel.emitFrame(jobs, jobRows())
+        val empty = awaitQuick { it.snapshot.jobs.isEmpty() }
+        assertNull(empty.jobError)
+        assertTrue(empty.jobErrorsById.isEmpty())
+
+        runtime.killBackgroundJob(JOB_ID).finish()
+        assertEquals("JOB_KILL_DENIED", runtime.quickControlState.value.jobError)
+        requireNotNull(runtime.controller.value).openThread(local(NEXT_SESSION))
+        val next = awaitQuick { it.conversationId == local(NEXT_SESSION) }
+        assertNull(next.jobError)
+        assertTrue(next.jobErrorsById.isEmpty())
+        assertTrue(next.killingJobIds.isEmpty())
+    }
+
+    @Test
+    fun `取消停止请求会清理等待标记并允许重新请求`(): Unit = runBlocking {
+        openPrimary()
+        val entered = CompletableDeferred<Unit>()
+        connection.jobKillHook = {
+            entered.complete(Unit)
+            awaitCancellation()
+        }
+        val stopping = runtime.killBackgroundJob(JOB_ID)
+        withTimeout(TEST_TIMEOUT) { entered.await() }
+        assertEquals(setOf(JOB_ID), runtime.quickControlState.value.killingJobIds)
+        stopping.cancelAndJoin()
+        assertTrue(runtime.quickControlState.value.killingJobIds.isEmpty())
+        assertNull(runtime.quickControlState.value.jobError)
+        connection.jobKillHook = {}
+        runtime.killBackgroundJob(JOB_ID).finish()
+        assertEquals(2, connection.channel(PRIMARY).calls.count { it.endpoint == "job/kill" })
+    }
+
+    @Test
     fun `团队切换和子会话预览独立于主会话 切线程释放旧订阅`(): Unit = runBlocking {
         openPrimary()
         val channel = connection.channel(PRIMARY)
@@ -449,13 +546,47 @@ class RemoteRuntimeRedesignTest {
     }
 
     @Test
+    fun `ACP 历史确认后权限状态自动升级且旧宿主拒绝后永久隐藏`(): Unit = runBlocking {
+        connection.primaryCapabilities = setOf("agent.acp.v1", "agent.acp.pi.v1")
+        val historyRequested = CompletableDeferred<Unit>()
+        val releaseHistory = CompletableDeferred<Unit>()
+        connection.acpHistoryHook = {
+            historyRequested.complete(Unit)
+            releaseHistory.await()
+            "read-only"
+        }
+        openPrimary(backend = "pi", session = ACP_SESSION)
+        val channel = connection.channel(PRIMARY)
+        try {
+            withTimeout(TEST_TIMEOUT) { historyRequested.await() }
+            awaitQuick { it.snapshot.permission?.supported == false }
+            runtime.selectPermissionPreset("workspace-write").finish()
+            assertTrue(channel.calls.none { it.endpoint == "dsh/selectPermission" })
+        } finally {
+            releaseHistory.complete(Unit)
+        }
+        awaitQuick { state -> state.snapshot.permission?.let { it.supported && it.currentPreset == "read-only" } == true }
+        runtime.selectPermissionPreset("workspace-write").finish()
+        awaitQuick { it.snapshot.permission?.currentPreset == "workspace-write" }
+        connection.acpPresetHook = { throw RemoteRpcException("METHOD_NOT_ALLOWED") }
+        runtime.selectPermissionPreset("danger-full-access").finish()
+        awaitQuick { it.snapshot.permission?.supported == false }
+        runtime.selectPermissionPreset("workspace-write").finish()
+        assertEquals(2, channel.calls.count { it.endpoint == "dsh/selectPermission" })
+    }
+
+    @Test
     fun `Codex 投影更新任务及只读团队且权限切换忙碌时保留已确认值`(): Unit = runBlocking {
         openPrimary(backend = "codex", session = CODEX_SESSION)
         awaitQuick { it.snapshot.permission?.currentPreset == "workspace-write" }
         val channel = connection.channel(PRIMARY)
         val follow = channel.awaitStream("codex.app") { it.args.text("threadId") == CODEX_SESSION }
-        channel.emitFrame(follow, codexFrame("turn/plan/updated", "plan" to listOf(obj("step" to "运行检查", "status" to "inProgress"))))
         channel.emitFrame(follow, codexFrame("thread/settings/updated", "approvalPolicy" to "never"))
+        channel.emitFrame(follow, codexFrame("turn/plan/updated", "plan" to listOf(obj("step" to "运行检查", "status" to "inProgress"))))
+        val plan = awaitQuick { it.snapshot.tasks.singleOrNull()?.content == "运行检查" }
+        assertEquals("workspace-write", plan.snapshot.permission?.currentPreset)
+        channel.emitFrame(follow, codexFrame("thread/settings/updated", "approvalPolicy" to "never",
+            "sandboxPolicy" to obj("type" to "dangerFullAccess")))
         channel.emitFrame(follow, codexFrame("item/started", "turnId" to "turn-1", "item" to obj(
             "id" to "tool-1", "type" to "collabAgentToolCall", "tool" to "spawnAgent", "status" to "inProgress",
             "receiverThreadIds" to listOf("reviewer"), "agentsStates" to obj("reviewer" to obj("status" to "running")),
@@ -582,6 +713,9 @@ class RemoteRuntimeRedesignTest {
         @Volatile var connectHook: suspend (String) -> Unit = {}
         @Volatile var workspaceHook: suspend (String) -> Unit = {}
         @Volatile var codexPresetHook: suspend () -> Unit = {}
+        @Volatile var jobKillHook: suspend (String) -> Unit = {}
+        @Volatile var acpHistoryHook: suspend () -> String? = { null }
+        @Volatile var acpPresetHook: suspend () -> Unit = {}
 
         override fun peekRestorableAccount() = savedAccount
         override suspend fun restore(): RemoteActiveAccount = savedAccount.also {
@@ -679,7 +813,8 @@ class RemoteRuntimeRedesignTest {
                     streams.update { it + (stream.id to stream) }
                     obj()
                 }
-                "harness.remote.stream.close", "codex.app.stream.close" -> {
+                "agent.acp.stream.open" -> obj()
+                "harness.remote.stream.close", "codex.app.stream.close", "agent.acp.stream.close" -> {
                     val id = requireNotNull(params.text("streamId"))
                     streams.update { it - id }
                     obj()
@@ -692,32 +827,29 @@ class RemoteRuntimeRedesignTest {
                     obj("ok" to true, "value" to harnessCall(endpoint, args))
                 }
                 "codex.app.call" -> codexCall(params)
-                "codex.app.transfer.open" -> obj()
-                "codex.app.transfer.chunk" -> {
+                "agent.acp.call" -> acpCall(params)
+                "codex.app.transfer.open", "agent.acp.transfer.open" -> obj()
+                "codex.app.transfer.chunk", "agent.acp.transfer.chunk" -> {
                     check(JsonFields.int(params, "index") == 0)
                     val body = requireNotNull(params.text("data"))
                     transferBodies[requireNotNull(params.text("transferId"))] = Base64.getDecoder().decode(body).decodeToString()
                     obj()
                 }
-                "codex.app.transfer.commit" -> {
+                "codex.app.transfer.commit", "agent.acp.transfer.commit" -> {
                     val id = requireNotNull(params.text("transferId"))
                     val body = requireNotNull(JsonFields.obj(Json.parse(transferBodies.getValue(id))))
-                    obj("kind" to "inline", "response" to codexCall(body))
+                    val reply = if (method.startsWith("agent.acp")) acpCall(body) else codexCall(body)
+                    obj("kind" to "inline", "response" to reply)
                 }
-                "codex.app.transfer.close" -> {
+                "codex.app.transfer.close", "agent.acp.transfer.close" -> {
                     transferBodies.remove(requireNotNull(params.text("transferId")))
                     obj()
-                }
-                "agent.acp.call" -> when (params.text("method")) {
-                    "dsh/workspaceList" -> Json.of(listOf(obj("path" to "/pi")))
-                    "dsh/sessionList" -> obj("items" to emptyList<Any>())
-                    else -> obj()
                 }
                 else -> obj()
             }
         }
 
-        private fun harnessCall(endpoint: String, args: JsonValue.JObject): JsonValue = when (endpoint) {
+        private suspend fun harnessCall(endpoint: String, args: JsonValue.JObject): JsonValue = when (endpoint) {
             "session/list" -> obj("items" to listOf(MAIN_SESSION, NEXT_SESSION, "s2", "s3", "s4").mapIndexed { index, id ->
                 obj("sessionId" to id, "title" to id, "createdAt" to (index + 1), "updatedAt" to (10 - index))
             } + obj("sessionId" to CHILD_SESSION, "title" to CHILD_TITLE, "parentSessionId" to MAIN_SESSION,
@@ -738,6 +870,10 @@ class RemoteRuntimeRedesignTest {
             }
             "agentTeams/setEnabled" -> {
                 teamEnabled[requireNotNull(args.text("agentId"))] = requireNotNull(JsonFields.bool(args, "enabled"))
+                obj()
+            }
+            "job/kill" -> {
+                owner.jobKillHook(requireNotNull(args.child("request").text("jobId")))
                 obj()
             }
             "commands/execute" -> {
@@ -766,6 +902,22 @@ class RemoteRuntimeRedesignTest {
             }
         }
 
+        private suspend fun acpCall(envelope: JsonValue.JObject): JsonValue {
+            val method = requireNotNull(envelope.text("method"))
+            val args = requireNotNull(envelope.child("params"))
+            calls += RpcCall(method, args)
+            return when (method) {
+                "dsh/workspaceList" -> Json.of(listOf(obj("path" to "/pi")))
+                "dsh/sessionList" -> obj("items" to listOf(obj("conversationId" to ACP_SESSION, "title" to "Pi")))
+                "dsh/sessionHistory" -> obj("events" to emptyList<Any>(), "permissionPreset" to owner.acpHistoryHook())
+                "dsh/selectPermission" -> {
+                    owner.acpPresetHook()
+                    obj("preset" to args.text("preset"))
+                }
+                else -> obj()
+            }
+        }
+
         override suspend fun close() { closed = true }
     }
 
@@ -785,6 +937,7 @@ class RemoteRuntimeRedesignTest {
         const val CHILD_TITLE = "审阅子会话"
         const val JOB_ID = "job-1"
         const val CODEX_SESSION = "cx-thread"
+        const val ACP_SESSION = "pi-thread"
 
         fun agent(hostId: String, backend: String) = AgentKey(RemoteServiceOrigin.fromCanonicalOrigin(ORIGIN), ACCOUNT, hostId, BackendId(backend))
         fun local(nativeId: String) = RemoteLocalIds.encode(nativeId)

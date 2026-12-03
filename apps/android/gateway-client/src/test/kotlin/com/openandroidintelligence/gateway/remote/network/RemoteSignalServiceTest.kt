@@ -711,6 +711,10 @@ class RemoteSignalServiceTest {
         assertHostRtcAnnouncement(openFirst = true, measuredPath = null, clientPath = "p2p")
     }
 
+    @Test fun Host先收到发起方LAN选路且本机路径未知时仍按LAN应答() = runBlocking {
+        assertHostRtcAnnouncement(openFirst = false, measuredPath = null, clientPath = "lan")
+    }
+
     private suspend fun assertHostRtcAnnouncement(openFirst: Boolean, measuredPath: String?, clientPath: String) = coroutineScope {
         val host = RemoteStaticIdentityFactory.generate(RemoteDeviceId(UUID.randomUUID().toString()))
         val client = RemoteStaticIdentityFactory.generate(RemoteDeviceId(UUID.randomUUID().toString()))
@@ -723,6 +727,7 @@ class RemoteSignalServiceTest {
         val openObserved = CompletableDeferred<() -> Unit>()
         val statsRequested = CompletableDeferred<Unit>()
         val authenticated = CompletableDeferred<AuthenticatedRemotePeer>()
+        val localObservedTransport = MutableStateFlow<RemoteTransportType?>(null)
         val server = MockWebServer()
         server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) { socket.complete(webSocket) }
@@ -758,6 +763,7 @@ class RemoteSignalServiceTest {
                 val port = HostRtcPort(RtcChannelIdentity(rtcBinding, generation))
                 val carrier = RtcDataChannelTransport(port.identity, port, parent)
                 object : RemoteRtcPeerSession {
+                    override val observedTransport = localObservedTransport.asStateFlow()
                     override suspend fun initiate() = error("Host 应响应客户端的 WebRTC 提议")
                     override suspend fun acceptOffer(sdp: String) { signal("signal.answer", obj("sdp" to "v=0\r\n")) }
                     override suspend fun acceptAnswer(sdp: String) = error("Host 正在等待本机通道打开")
@@ -795,6 +801,7 @@ class RemoteSignalServiceTest {
             val open = checkNotNull(withTimeoutOrNull(5_000) { openObserved.await() }) {
                 "Host 应在收到客户端选路前开始观察本机通道"
             }
+            val activeTransport = tunnelActiveTransport(service, binding.connectionId)
 
             suspend fun expectAnnouncement(expected: String) {
                 val announcement = nextFrame()
@@ -816,6 +823,7 @@ class RemoteSignalServiceTest {
                 expectPong("client-frames-received")
                 expectPong("data-channel-still-connecting")
                 assertFalse("通道打开前应保持未认证", authenticated.isCompleted)
+                assertNull(activeTransport.value)
                 open()
             }
             if (!openFirst || measuredPath == null) expectAnnouncement(measuredPath ?: clientPath)
@@ -831,6 +839,11 @@ class RemoteSignalServiceTest {
                 identity.scope.connectionId, identity.scope.hostDeviceId, identity.scope.clientDeviceId,
             ))
             expectPong("noise-complete")
+            assertEquals(RemoteTransportType.fromWireValue(measuredPath), activeTransport.value)
+            if (measuredPath == null) {
+                localObservedTransport.value = RemoteTransportType.LAN
+                awaitTransport(activeTransport, RemoteTransportType.LAN)
+            }
         } finally {
             service.close()
             parent.cancel()

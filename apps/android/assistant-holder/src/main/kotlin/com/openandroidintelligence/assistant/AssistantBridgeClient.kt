@@ -534,6 +534,7 @@ internal class AssistantBridgeClient(
             activeThread = null,
             timeline = emptyList(),
             timelineTruncated = false,
+            turnFileChangesByGeneration = emptyMap(),
             acceptedSendRequestId = null,
             notice = message,
         )

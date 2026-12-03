@@ -139,18 +139,7 @@ internal class RemoteRtcPeer(
                 }
             }
         }
-        val stats = report.statsMap.values
-        val selectedId = stats.firstOrNull { it.type == "transport" }?.members?.get("selectedCandidatePairId") as? String
-        val pair = selectedId?.let(report.statsMap::get) ?: stats.firstOrNull {
-            it.type == "candidate-pair" && it.members["state"] == "succeeded" && it.members["nominated"] == true
-        } ?: throw RemoteRpcException("RTC_SELECTED_PAIR_UNAVAILABLE")
-        val localType = (pair.members["localCandidateId"] as? String)?.let(report.statsMap::get)?.members?.get("candidateType")
-        val remoteType = (pair.members["remoteCandidateId"] as? String)?.let(report.statsMap::get)?.members?.get("candidateType")
-        return when {
-            localType == "relay" || remoteType == "relay" -> "turn"
-            localType == "host" && remoteType == "host" -> "lan"
-            else -> "p2p"
-        }
+        return readSelectedIceTransport(report)
     }
 
     override suspend fun awaitOpen(): RtcDataChannelTransport = withTimeout(15_000) {
@@ -270,5 +259,34 @@ internal class RemoteRtcPeer(
     companion object {
         private val factoryLock = Any()
         private var initialized = false
+    }
+}
+
+/** 从统计快照读取已选候选对，无法确认实际路由时沿用选路未就绪的错误码。 */
+internal fun readSelectedIceTransport(report: RTCStatsReport): String {
+    val statsById = report.statsMap
+    val stats = statsById.values
+    val selectedId = stats.firstOrNull { it.type == "transport" }?.members?.get("selectedCandidatePairId") as? String
+    val pair = selectedId?.let(statsById::get) ?: stats.firstOrNull {
+        it.type == "candidate-pair" && it.members["state"] == "succeeded" && it.members["nominated"] == true
+    } ?: throw RemoteRpcException("RTC_SELECTED_PAIR_UNAVAILABLE")
+    fun candidateType(idField: String): Any? = (pair.members[idField] as? String)
+        ?.let(statsById::get)?.members?.get("candidateType")
+    return classifyIceCandidatePairTransport(candidateType("localCandidateId"), candidateType("remoteCandidateId"))
+        ?: throw RemoteRpcException("RTC_SELECTED_PAIR_UNAVAILABLE")
+}
+
+private val DIRECT_ICE_CANDIDATE_TYPES = setOf("host", "srflx", "prflx")
+
+/** 单侧中继即可确认 TURN。确认直连需要两侧均为已知的直连候选类型。 */
+internal fun classifyIceCandidatePairTransport(localCandidateType: Any?, remoteCandidateType: Any?): String? {
+    fun normalize(raw: Any?): String? = (raw as? String)?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+    val local = normalize(localCandidateType)
+    val remote = normalize(remoteCandidateType)
+    return when {
+        local == "relay" || remote == "relay" -> "turn"
+        local == "host" && remote == "host" -> "lan"
+        local in DIRECT_ICE_CANDIDATE_TYPES && remote in DIRECT_ICE_CANDIDATE_TYPES -> "p2p"
+        else -> null
     }
 }

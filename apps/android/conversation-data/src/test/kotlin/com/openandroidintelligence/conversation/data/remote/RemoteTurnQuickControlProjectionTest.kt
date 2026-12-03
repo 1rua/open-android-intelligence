@@ -83,7 +83,8 @@ class RemoteTurnQuickControlProjectionTest {
             obj("step" to "处理中", "status" to "inProgress"),
             obj("step" to "已完成", "status" to "completed"),
         )))
-        projection.accept(codex("thread/settings/updated", "sandboxPolicy" to obj("type" to "danger-full-access")))
+        projection.accept(codex("thread/settings/updated", "approvalPolicy" to "never",
+            "sandboxPolicy" to obj("type" to "danger-full-access")))
         val events = projection.accept(codex("item/started", "turnId" to "turn", "item" to obj(
             "id" to "tool", "type" to "collabAgentToolCall", "tool" to "spawnAgent", "status" to "inProgress",
             "receiverThreadIds" to listOf("child"), "agentsStates" to obj("child" to obj("status" to "running")),
@@ -107,6 +108,20 @@ class RemoteTurnQuickControlProjectionTest {
         assertFalse(member.running)
         projection.accept(codex("thread/settings/updated", "permissionPreset" to "workspace-write"))
         assertEquals("workspace-write", projection.projectedQuickControl.value.permission?.currentPreset)
+    }
+
+    @Test fun `Codex设置投影忽略不完整权限证据并保留明确的只读沙箱`() {
+        val projection = projection("codex")
+        projection.accept(codex("thread/settings/updated", "approvalPolicy" to "never"))
+        assertNull(projection.projectedQuickControl.value.permission)
+        projection.accept(codex("thread/settings/updated", "threadSettings" to obj(
+            "approvalPolicy" to "never", "sandboxPolicy" to obj("type" to "readOnly"),
+        )))
+        assertEquals("read-only", projection.projectedQuickControl.value.permission?.currentPreset)
+        projection.accept(codex("thread/settings/updated", "threadSettings" to obj(
+            "approvalPolicy" to "on-request", "sandboxPolicy" to obj("type" to "dangerFullAccess"),
+        )))
+        assertEquals("read-only", projection.projectedQuickControl.value.permission?.currentPreset)
     }
 
     @Test fun `ACP 输出与文件内容独立更新且稀疏 finish 保留已确认补丁`() {

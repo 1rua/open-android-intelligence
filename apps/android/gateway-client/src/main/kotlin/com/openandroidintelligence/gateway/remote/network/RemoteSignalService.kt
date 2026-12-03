@@ -442,8 +442,8 @@ internal class RemoteSignalService(
             }
             val generation = synchronized(rtcStateLock) {
                 requireCurrentSelection()
+                // 对端选路用于完成协议协商，本地路由由接管通道时的实测值或后续 ICE 观测发布。
                 selected = transport
-                mutableActiveTransport.value = RemoteTransportType.fromWireValue(transport)
                 rtcGeneration
             }
             val (peerRtc, opened, measuredTransport) = withTimeout(15_000) { hostRtcReady.await() }

@@ -17,11 +17,69 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.webrtc.RTCStats
+import org.webrtc.RTCStatsReport
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class RtcTransportObserverTest {
+    @Test fun 按两侧候选类型确认实际路由() {
+        val cases = listOf(
+            Triple(null, "host", null),
+            Triple("srflx", null, null),
+            Triple(null, null, null),
+            Triple("", "host", null),
+            Triple("host", " \t", null),
+            Triple("unknown", "host", null),
+            Triple("host", "unknown", null),
+            Triple(1, "host", null),
+            Triple(null, " relay ", "turn"),
+            Triple("RELAY", null, "turn"),
+            Triple("host", "host", "lan"),
+            Triple(" SRFLX ", "host", "p2p"),
+            Triple("host", "PRFLX", "p2p"),
+        )
+        for ((local, remote, expected) in cases) {
+            assertEquals("local=$local, remote=$remote", expected, classifyIceCandidatePairTransport(local, remote))
+        }
+    }
+
+    @Test fun 候选对缺失与无法分类使用同一错误码() {
+        val reports = listOf(RTCStatsReport(0L, emptyMap()), candidatePairReport(null, "host"))
+        for (report in reports) {
+            val failure = assertThrows(RemoteRpcException::class.java) { readSelectedIceTransport(report) }
+            assertEquals("RTC_SELECTED_PAIR_UNAVAILABLE", failure.code)
+        }
+    }
+
+    @Test fun 异步刷新遇到不可分类候选对时保持未确认或最后确认路由() = runTest {
+        lateinit var report: RTCStatsReport
+        var queries = 0
+        val fixture = Fixture(backgroundScope) {
+            queries++
+            readSelectedIceTransport(report)
+        }
+        val changes = listOf(
+            Triple(null, "host", null),
+            Triple("host", "host", RemoteTransportType.LAN),
+            Triple("srflx", null, RemoteTransportType.LAN),
+            Triple(null, "relay", RemoteTransportType.TURN),
+            Triple("host", "unknown", RemoteTransportType.TURN),
+        )
+        for ((local, remote, expected) in changes) {
+            report = candidatePairReport(local, remote)
+            fixture.observer.requestRefresh()
+            fixture.dispatchNext()
+            runCurrent()
+            assertEquals("local=$local, remote=$remote", expected, fixture.observer.observedTransport.value)
+        }
+        assertEquals(changes.size, queries)
+        assertFalse(fixture.boundary.isClosed)
+        assertEquals(0, fixture.closingCalls)
+    }
+
     @Test fun 回调异步移交且密集事件合并成一次后续查询() = runTest {
         val firstResult = CompletableDeferred<String>()
         var queries = 0
@@ -117,6 +175,18 @@ class RtcTransportObserverTest {
         runCurrent()
         assertEquals(RemoteTransportType.TURN, fixture.observer.observedTransport.value)
     }
+
+    private fun candidatePairReport(localType: String?, remoteType: String?): RTCStatsReport = RTCStatsReport(
+        0L,
+        buildMap {
+            put("transport", RTCStats(0L, "transport", "transport", mapOf("selectedCandidatePairId" to "pair")))
+            put("pair", RTCStats(0L, "candidate-pair", "pair", mapOf(
+                "localCandidateId" to "local", "remoteCandidateId" to "remote",
+            )))
+            if (localType != null) put("local", RTCStats(0L, "local-candidate", "local", mapOf("candidateType" to localType)))
+            if (remoteType != null) put("remote", RTCStats(0L, "remote-candidate", "remote", mapOf("candidateType" to remoteType)))
+        },
+    )
 
     private class Fixture(scope: CoroutineScope, getStats: suspend () -> String) {
         val dispatched = ArrayDeque<Runnable>()

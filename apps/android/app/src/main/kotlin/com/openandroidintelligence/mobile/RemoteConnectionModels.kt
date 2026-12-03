@@ -126,6 +126,9 @@ data class SessionQuickControlState(
     val subagentPreviewLines: List<String> = emptyList(),
     val subagentPreviewLoading: Boolean = false,
     val permissionError: String? = null,
+    val jobError: String? = null,
+    val killingJobIds: Set<String> = emptySet(),
+    val jobErrorsById: Map<String, String> = emptyMap(),
 )
 
 /** 冷启动宽限期与后台静默重连策略（支持测试注入）。 */

@@ -32,6 +32,7 @@ import com.openandroidintelligence.conversation.ports.ConversationSortMode
 import com.openandroidintelligence.conversation.ports.ConversationSummary
 import com.openandroidintelligence.conversation.ports.GenerationTracker
 import com.openandroidintelligence.conversation.ports.MessageAcceptance
+import com.openandroidintelligence.conversation.ports.MessageBatch
 import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.PageRequest
@@ -52,6 +53,7 @@ import com.openandroidintelligence.mobile.conversations.MirroredConversationRepo
 import com.openandroidintelligence.mobile.conversations.OfflineMirrorRepository
 import com.openandroidintelligence.mobile.plugins.EncryptedDocuments
 import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -64,6 +66,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -82,6 +85,7 @@ class TurnFileChangesMirrorTest {
         override fun delete() = Unit
     }
     private val conversationId = ConversationId("conv_a")
+    private val generationId = "turn:1"
     private val files = listOf(
         FileChangeEntry(
             path = "src/new.json",
@@ -128,9 +132,6 @@ class TurnFileChangesMirrorTest {
     }
 
     @Test fun legacyEncryptedTimelineDecodesMissingDiffsAndUnknownChangeKinds() = runBlocking {
-        val documentScope = "conversation-mirror-v1:" + Json.canonical(Json.of(
-            listOf(scope.profileId, scope.gatewayId, scope.accountId, scope.installId),
-        ))
         val oldStep = mapOf(
             "stepId" to "old_step", "eventId" to "evt_old_step", "toolName" to "edit",
             "arguments" to "{}", "status" to "COMPLETED",
@@ -144,7 +145,7 @@ class TurnFileChangesMirrorTest {
             "parts" to listOf(mapOf("type" to "text", "text" to "Legacy reply")),
             "bodyOrigin" to "REMOTE_VISIBLE", "executionSteps" to listOf(oldStep, futureStep),
         )
-        EncryptedDocuments(context, documentScope, key).write(
+        legacyDocuments().write(
             "timeline:${conversationId.value}",
             Json.canonical(Json.of(mapOf("messages" to listOf(message)))).encodeToByteArray(),
         )
@@ -172,7 +173,13 @@ class TurnFileChangesMirrorTest {
                     mirror.applyAndCommit(first)
                     secondCommit.await()
                 }
+                val updated = turnSummary("live-updated.txt")
+                concurrent.applyAndCommit(first.copy(eventId = "evt_updated", summary = updated))
+                assertEquals(updated, mirror.readTurnFileChanges(conversationId.value)[first.generationId])
                 mirror.applyAndCommit(first.copy(eventId = "evt_empty", summary = empty))
+                val oldPage = historyPage(summary, turnId = first.generationId)
+                assertEquals(empty, concurrent.commitTimeline(conversationId.value, oldPage, null)
+                    .turnFileChanges[first.generationId])
                 assertEquals("evt_empty", concurrent.loadCursor(scope.accountId))
             }
         }
@@ -181,6 +188,154 @@ class TurnFileChangesMirrorTest {
             assertEquals(expected, reopened.readTurnFileChanges(conversationId.value))
             reopened.apply(first.copy(summary = summary.copy(authoritativeTurnDiff = false)))
             assertEquals(expected, reopened.readTurnFileChanges(conversationId.value))
+        }
+    }
+
+    @Test fun directHistorySaveCommitAndMergeKeepLiveDiffFromAnotherHandle() = runBlocking {
+        val id = conversationId.value
+        val history = historyPage(turnSummary("old.txt"), snapshotRevision = 100)
+        val live = turnSummary("live.txt")
+        val expected = mapOf(generationId to live)
+        withMirror { reader ->
+            withMirror { writer ->
+                reader.saveTimeline(id, history)
+                assertEquals(history.turnFileChanges, reader.readTurnFileChanges(id))
+                writer.applyAndCommit(turnDiff(conversationId, generationId, live, "evt_live"))
+
+                assertEquals(expected, reader.mergeTimeline(id, history).turnFileChanges)
+                reader.saveTimeline(id, history)
+                assertEquals(expected, reader.readTurnFileChanges(id))
+                val readVersion = reader.beginTurnFileChangeRead()
+                assertEquals(expected, reader.commitTimeline(id, history, null, readVersion).turnFileChanges)
+            }
+        }
+        withMirror { reopened ->
+            assertEquals(expected, reopened.readTurnFileChanges(id))
+            assertEquals(expected, requireNotNull(reopened.loadTimeline(id)).turnFileChanges)
+        }
+    }
+
+    @Test fun remoteHistoryInFlightCannotOverwriteLiveDiffCommittedByAnotherHandle() = runBlocking {
+        val id = conversationId.value
+        val history = historyPage(turnSummary("old.txt"))
+        val live = TurnFileChangeSummary(files, totalAddedLines = 2, totalRemovedLines = 1, authoritativeTurnDiff = true)
+        val expected = mapOf(generationId to live)
+        val historyCaptured = CompletableDeferred<Unit>()
+        val returnHistory = CompletableDeferred<Unit>()
+        withMirror { reader ->
+            withMirror { writer ->
+                val repo = MirroredConversationRepository(timelineRepository { _, _ ->
+                    historyCaptured.complete(Unit)
+                    returnHistory.await()
+                    history
+                }, reader)
+                withTimeout(5_000L) {
+                    val pending = async { repo.timeline(id, PageRequest()) }
+                    historyCaptured.await()
+                    writer.applyAndCommit(turnDiff(conversationId, generationId, live, "evt_live"))
+                    returnHistory.complete(Unit)
+
+                    assertEquals(expected, pending.await().turnFileChanges)
+                }
+            }
+        }
+        withMirror { reopened ->
+            assertEquals(expected, requireNotNull(reopened.loadTimeline(id)).turnFileChanges)
+        }
+    }
+
+    @Test fun lateHistoryCannotOverwriteNewerHistoryFromAnotherHandleWithSameSnapshotRevision() = runBlocking {
+        val id = conversationId.value
+        val extra = turnSummary("another-turn.txt")
+        val older = historyPage(turnSummary("older.txt"), snapshotRevision = 42).let {
+            it.copy(turnFileChanges = it.turnFileChanges + ("turn:2" to extra))
+        }
+        val newer = historyPage(turnSummary("newer.txt"), snapshotRevision = 42)
+        val expected = newer.turnFileChanges + ("turn:2" to extra)
+        val olderCaptured = CompletableDeferred<Unit>()
+        val returnOlder = CompletableDeferred<Unit>()
+        withMirror { olderHandle ->
+            withMirror { newerHandle ->
+                val olderRepo = MirroredConversationRepository(timelineRepository { _, _ ->
+                    olderCaptured.complete(Unit)
+                    returnOlder.await()
+                    older
+                }, olderHandle)
+                val newerRepo = MirroredConversationRepository(timelineRepository { _, _ -> newer }, newerHandle)
+                withTimeout(5_000L) {
+                    val pending = async { olderRepo.timeline(id, PageRequest()) }
+                    olderCaptured.await()
+                    assertEquals(newer.turnFileChanges, newerRepo.timeline(id, PageRequest()).turnFileChanges)
+                    returnOlder.complete(Unit)
+
+                    assertEquals(expected, pending.await().turnFileChanges)
+                    assertEquals(expected, newerHandle.mergeTimeline(id, older).turnFileChanges)
+                }
+            }
+        }
+        withMirror { reopened ->
+            assertEquals(expected, reopened.readTurnFileChanges(id))
+        }
+    }
+
+    @Test fun reservedReadVersionsSurviveReopenAndOrderHistoryEvenWhenHostRevisionDecreases() = runBlocking {
+        val id = conversationId.value
+        val older = historyPage(turnSummary("older.txt"), snapshotRevision = 100)
+        val newer = historyPage(turnSummary("newer.txt"), snapshotRevision = 1)
+        val olderRead = withMirror { it.beginTurnFileChangeRead() }
+        val newerRead = withMirror { it.beginTurnFileChangeRead() }
+        assertTrue(newerRead > olderRead)
+        withMirror { mirror ->
+            assertEquals(older.turnFileChanges, mirror.commitTimeline(id, older, null, olderRead).turnFileChanges)
+            assertEquals(newer.turnFileChanges, mirror.commitTimeline(id, newer, null, newerRead).turnFileChanges)
+        }
+        withMirror { reopened ->
+            assertEquals(newer.turnFileChanges, reopened.commitTimeline(id, older, null, olderRead).turnFileChanges)
+            assertTrue(reopened.beginTurnFileChangeRead() > newerRead)
+        }
+    }
+
+    @Test fun legacyTurnDiffWithoutSourceOrVersionRemainsReadableAndCanBeRefreshed() = runBlocking {
+        val id = conversationId.value
+        val old = turnSummary("legacy.txt")
+        val newPage = historyPage(turnSummary("refreshed.txt"))
+        val legacy = legacyDocuments()
+        legacy.write("turn-file-change-index:$id", Json.canonical(Json.of(mapOf(
+            "generationIds" to listOf(generationId),
+        ))).encodeToByteArray())
+        legacy.write("turn-file-change:$id:$generationId", Json.canonical(Json.of(mapOf(
+            "files" to listOf(mapOf("path" to "legacy.txt", "kind" to "CREATE", "addedLines" to 1)),
+            "totalAddedLines" to 1,
+        ))).encodeToByteArray())
+
+        withMirror { mirror ->
+            assertEquals(mapOf(generationId to old), requireNotNull(mirror.loadTimeline(id)).turnFileChanges)
+            val readVersion = mirror.beginTurnFileChangeRead()
+            assertEquals(newPage.turnFileChanges, mirror.commitTimeline(id, newPage, null, readVersion).turnFileChanges)
+        }
+        withMirror { reopened ->
+            assertEquals(newPage.turnFileChanges, reopened.readTurnFileChanges(id))
+        }
+    }
+
+    @Test fun failedLiveCommitRollsBackDiffIndexAndVersionAcrossHandles() = runBlocking {
+        val id = conversationId.value
+        val history = historyPage(turnSummary("old.txt"))
+        withMirror { reader ->
+            withMirror { writer ->
+                reader.saveTimeline(id, history)
+                val readVersion = reader.beginTurnFileChangeRead()
+                val live = turnDiff(conversationId, "turn:uncommitted", turnSummary("live.txt"), "invalid\u0000cursor")
+
+                val failure = runCatching { writer.applyAndCommit(live) }.exceptionOrNull()
+
+                assertEquals("SNAPSHOT_BASELINE_INVALID", failure?.message)
+                assertEquals(history.turnFileChanges, reader.readTurnFileChanges(id))
+                assertEquals(readVersion + 1L, reader.beginTurnFileChangeRead())
+            }
+        }
+        withMirror { reopened ->
+            assertEquals(history.turnFileChanges, reopened.readTurnFileChanges(id))
         }
     }
 
@@ -272,21 +427,31 @@ class TurnFileChangesMirrorTest {
                 addedLines = 2,
                 removedLines = 1,
                 unifiedDiff = "@@ -1 +1,2 @@\n-null\n+{\n+}\n",
-                oldText = "null",
-                newText = "{\n}\n",
                 sourceStepId = "patch_1",
             ),
             AssistantFileChangeDto(path = "README.md", kind = "MODIFY", addedLines = 0, newText = ""),
         )
-        assertEquals(expected, dto.executionSteps.single().fileChanges)
-        assertEquals(expected, requireNotNull(dto.timelineSteps.single().tool).fileChanges)
-
         val encoded = encodeState(AssistantStateDto(timeline = listOf(dto)))
+        val wireEntry = JSONObject(encoded).getJSONArray("timeline").getJSONObject(0)
+        val wireExecution = wireEntry.getJSONArray("executionSteps").getJSONObject(0)
+        val wireTool = wireEntry.getJSONArray("timelineSteps").getJSONObject(0).getJSONObject("tool")
+        listOf(wireExecution, wireTool).forEach { wireStep ->
+            val patch = wireStep.getJSONArray("fileChanges").getJSONObject(0)
+            assertEquals(expected.first().unifiedDiff, patch.getString("unifiedDiff"))
+            assertTrue(patch.isNull("oldText"))
+            assertTrue(patch.isNull("newText"))
+        }
         val decoded = requireNotNull(decodeState(encoded))
-        assertEquals(listOf(dto), decoded.timeline)
+        val timelineStep = dto.timelineSteps.single()
+        val expectedDto = dto.copy(
+            executionSteps = listOf(dto.executionSteps.single().copy(fileChanges = expected)),
+            timelineSteps = listOf(timelineStep.copy(tool = requireNotNull(timelineStep.tool).copy(fileChanges = expected))),
+        )
+        assertEquals(listOf(expectedDto), decoded.timeline)
+        val expectedFiles = listOf(files.first().copy(oldText = null, newText = null), files.last())
         val row = decodeTimeline(decoded).single()
-        assertEquals(files, row.executionSteps.single().fileChanges)
-        assertEquals(files, (row.timelineSteps.single() as ExecutionTimelineStep.ToolCallStep).step.fileChanges)
+        assertEquals(expectedFiles, row.executionSteps.single().fileChanges)
+        assertEquals(expectedFiles, (row.timelineSteps.single() as ExecutionTimelineStep.ToolCallStep).step.fileChanges)
     }
 
     @Test fun oldAssistantJsonWithoutFileChangesStillDecodes() {
@@ -326,26 +491,8 @@ class TurnFileChangesMirrorTest {
         )
         // 1) 在线拉历史时，远端 TimelinePage.turnFileChanges 经由 MirroredConversationRepository 落盘并投影到 WorkbenchController。
         withMirror { mirror ->
-            val remoteDelegate = object : ConversationRepository, GenerationTracker, StreamHealthSource {
-                override val generationId = MutableStateFlow<String?>(null)
-                override val generationState = MutableStateFlow(GenerationState.IDLE)
-                override val streamHealth = flowOf(StreamHealth.LIVE)
-                override suspend fun listConversations(scope: ConversationScope, page: PageRequest) =
-                    ConversationPage(listOf(ConversationSummary(conversationId, "Diff Thread", 10)), null)
-                override suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation =
-                    error("unused")
-                override suspend fun timeline(conversationId: String, page: PageRequest) =
-                    TimelinePage(
-                        messages = listOf(reply),
-                        nextCursor = null,
-                        turnFileChanges = mapOf("turn:1" to summary),
-                    )
-                override suspend fun submitBatch(batch: com.openandroidintelligence.conversation.ports.MessageBatch): BatchAcceptance =
-                    error("unused")
-                override suspend fun submitMessage(message: OutgoingMessage): MessageAcceptance = error("unused")
-                override fun observeEvents(scope: ConversationScope) = emptyFlow<VerifiedConversationEvent>()
-                override suspend fun cancelGeneration(generationId: String, requestId: String) =
-                    CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
+            val remoteDelegate = timelineRepository { _, _ ->
+                historyPage(summary).copy(messages = listOf(reply))
             }
             val mirroredRepo = MirroredConversationRepository(remoteDelegate, mirror)
             val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
@@ -411,9 +558,43 @@ class TurnFileChangesMirrorTest {
         eventId: String,
     ) = VerifiedConversationEvent.TurnFileChangesUpdated(eventId, 1, id, generationId, summary)
 
-    private suspend fun withMirror(block: suspend (EncryptedConversationMirror) -> Unit) {
+    private fun turnSummary(path: String) = TurnFileChangeSummary(
+        files = listOf(FileChangeEntry(path = path, kind = FileChangeKind.CREATE, addedLines = 1)),
+        totalAddedLines = 1,
+        totalRemovedLines = null,
+        authoritativeTurnDiff = true,
+    )
+
+    private fun historyPage(summary: TurnFileChangeSummary, snapshotRevision: Long? = null, turnId: String = generationId) =
+        TimelinePage(emptyList(), null, snapshotRevision, turnFileChanges = mapOf(turnId to summary))
+
+    private fun timelineRepository(read: suspend (String, PageRequest) -> TimelinePage): ConversationRepository =
+        object : ConversationRepository, GenerationTracker, StreamHealthSource {
+            override val generationId = MutableStateFlow<String?>(null)
+            override val generationState = MutableStateFlow(GenerationState.IDLE)
+            override val streamHealth = flowOf(StreamHealth.LIVE)
+            override suspend fun listConversations(scope: ConversationScope, page: PageRequest) =
+                ConversationPage(listOf(ConversationSummary(conversationId, "Diff Thread", 10)), null)
+            override suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation =
+                error("unused")
+            override suspend fun timeline(conversationId: String, page: PageRequest) = read(conversationId, page)
+            override suspend fun submitBatch(batch: MessageBatch): BatchAcceptance = error("unused")
+            override suspend fun submitMessage(message: OutgoingMessage): MessageAcceptance = error("unused")
+            override fun observeEvents(scope: ConversationScope) = emptyFlow<VerifiedConversationEvent>()
+            override suspend fun cancelGeneration(generationId: String, requestId: String) =
+                CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
+        }
+
+    private fun legacyDocuments(): EncryptedDocuments {
+        val documentScope = "conversation-mirror-v1:" + Json.canonical(Json.of(
+            listOf(scope.profileId, scope.gatewayId, scope.accountId, scope.installId),
+        ))
+        return EncryptedDocuments(context, documentScope, key)
+    }
+
+    private suspend fun <T> withMirror(block: suspend (EncryptedConversationMirror) -> T): T {
         val mirror = EncryptedConversationMirror(context, scope, key)
-        try {
+        return try {
             block(mirror)
         } finally {
             mirror.closeStore()

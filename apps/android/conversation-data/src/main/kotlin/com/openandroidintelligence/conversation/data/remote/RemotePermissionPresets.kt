@@ -7,6 +7,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 internal const val DEFAULT_REMOTE_PERMISSION_PRESET = "workspace-write"
+private const val READ_ONLY_PRESET = "read-only"
 private const val FULL_ACCESS_PRESET = "danger-full-access"
 private val standardPermissionOptions = listOf(
     PermissionPresetOption(DEFAULT_REMOTE_PERMISSION_PRESET, DEFAULT_REMOTE_PERMISSION_PRESET),
@@ -23,22 +24,31 @@ internal fun standardPermissionState(preset: String? = null): SessionPermissionS
 internal fun codexPermissionPreset(value: JsonValue): String? {
     val settings = value.at("threadSettings")
     return value.nonBlankText("permissionPreset") ?: settings?.nonBlankText("permissionPreset")
-        ?: inferCodexPermissionPreset(value) ?: settings?.let(::inferCodexPermissionPreset)
+        ?: inferCodexPermissionPreset(value, settings)
 }
 
-private fun inferCodexPermissionPreset(value: JsonValue): String? {
-    val approval = value.nonBlankText("approvalPolicy")
-    val sandbox = value.at("sandbox")?.sandboxType() ?: value.at("sandboxPolicy")?.sandboxType()
-    return when {
-        approval == "never" || sandbox == FULL_ACCESS_PRESET || sandbox == "dangerFullAccess" ->
-            FULL_ACCESS_PRESET
-        approval != null || sandbox != null || value.at("approvalPolicy") is JsonValue.JObject ->
-            DEFAULT_REMOTE_PERMISSION_PRESET
-        else -> null
+private fun inferCodexPermissionPreset(value: JsonValue, settings: JsonValue?): String? {
+    val sandboxes = listOfNotNull(
+        value.at("sandbox"), value.at("sandboxPolicy"), settings?.at("sandbox"), settings?.at("sandboxPolicy"),
+    ).filterNot(JsonValue::isAbsentPolicy).map { policy ->
+        when (policy.stringValue()?.trim() ?: policy.nonBlankText("type")) {
+            "readOnly", READ_ONLY_PRESET -> READ_ONLY_PRESET
+            "workspaceWrite", DEFAULT_REMOTE_PERMISSION_PRESET -> DEFAULT_REMOTE_PERMISSION_PRESET
+            "dangerFullAccess", FULL_ACCESS_PRESET -> FULL_ACCESS_PRESET
+            else -> null
+        }
     }
+    // 同时收到多个设置时，已知的、更严格的沙箱优先；有冲突时不能推断完全权限。
+    if (READ_ONLY_PRESET in sandboxes) return READ_ONLY_PRESET
+    if (DEFAULT_REMOTE_PERMISSION_PRESET in sandboxes) return DEFAULT_REMOTE_PERMISSION_PRESET
+    if (sandboxes.isEmpty() || sandboxes.any { it != FULL_ACCESS_PRESET }) return null
+
+    val approvals = listOfNotNull(value.at("approvalPolicy"), settings?.at("approvalPolicy"))
+        .filterNot(JsonValue::isAbsentPolicy)
+    return FULL_ACCESS_PRESET.takeIf { approvals.isNotEmpty() && approvals.all { it.stringValue()?.trim() == "never" } }
 }
 
-private fun JsonValue.sandboxType(): String? = stringValue()?.trim()?.takeIf(String::isNotEmpty) ?: nonBlankText("type")
+private fun JsonValue.isAbsentPolicy(): Boolean = this == JsonValue.JNull || stringValue()?.isBlank() == true
 
 /** 较早发出的历史或恢复请求即使最后返回，也不能覆盖随后确认的预设。 */
 internal class RemotePermissionPresetCache {

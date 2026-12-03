@@ -56,6 +56,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
     private companion object {
         private const val REMOTE_PROJECTION_REVISION_RANGE = 1L shl 32
         private const val REMOTE_PROJECTION_REVISION_RESERVATION = "remote-projection-revision-reservation"
+        private const val TURN_FILE_CHANGE_VERSION = "turn-file-change-version"
         private val managementLocks = mutableMapOf<String, java.lang.ref.WeakReference<Mutex>>()
         @Synchronized fun managementLockForScope(scope: String): Mutex {
             managementLocks.entries.removeAll { it.value.get() == null }
@@ -710,7 +711,8 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         media: HistoricalMediaPort?,
     ): TimelinePage = try {
         if (page.cursor == null) {
-            commitTimeline(conversationId, repository.completeTimeline(conversationId), media)
+            val turnFileChangeReadVersion = withContext(ioDispatcher) { beginTurnFileChangeRead() }
+            commitTimeline(conversationId, repository.completeTimeline(conversationId), media, turnFileChangeReadVersion)
         } else {
             projectHistoricalPage(conversationId, repository.timeline(conversationId, page))
         }
@@ -1114,19 +1116,8 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
             (it.id in retractions && it.bodyOrigin != MessageBodyOrigin.LOCAL_SUBMISSION) }
             .map { settleFailedStreamingRow(conversationId,withDurableStatus(conversationId,it)) }
         val merged = mergeLocalSendAtoms(visible,loadSendAtoms(conversationId).map { withDeletionBarrier(conversationId,it) })
-        val storedTurnFileChanges = readTurnFileChanges(conversationId)
-        val mergedTurnFileChanges = when {
-            storedTurnFileChanges.isEmpty() -> canonical.turnFileChanges
-            canonical.turnFileChanges.isEmpty() -> storedTurnFileChanges
-            else -> linkedMapOf<String, TurnFileChangeSummary>().apply {
-                putAll(storedTurnFileChanges)
-                canonical.turnFileChanges.forEach { (generationId, summary) ->
-                    if (summary.authoritativeTurnDiff || this[generationId]?.authoritativeTurnDiff != true) {
-                        this[generationId] = summary
-                    }
-                }
-            }
-        }
+        // 磁盘记录已经过写入仲裁，也可能含有显式空补丁；输入页只补磁盘尚未保存的轮次。
+        val mergedTurnFileChanges = canonical.turnFileChanges + readTurnFileChanges(conversationId)
         // 原始只读镜像完整保留在磁盘，在输出投影出口执行确定性过滤与信封剥离
         canonical.copy(messages=ContextInjectionFilter.projectTimeline(merged),
             deletedMessageIds=deletedIds,projectionRetractions=retractions,
@@ -1256,8 +1247,13 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
     suspend fun saveOrganizationDurably(value: ConversationOrganization) = withContext(ioDispatcher) { saveOrganization(value) }
     suspend fun deleteConversationDurably(id: String) = withContext(ioDispatcher) { deleteConversation(id); documents.flush() }
     suspend fun archiveConversationDurably(id: String,archived: Boolean) = withContext(ioDispatcher) { archiveConversation(id,archived); documents.flush() }
-    suspend fun commitTimeline(conversationId: String,page: TimelinePage,media: HistoricalMediaPort?): TimelinePage = withContext(ioDispatcher) {
-        saveTimeline(conversationId,page)
+    suspend fun commitTimeline(
+        conversationId: String,
+        page: TimelinePage,
+        media: HistoricalMediaPort?,
+        turnFileChangeReadVersion: Long? = null,
+    ): TimelinePage = withContext(ioDispatcher) {
+        saveTimeline(conversationId, page, turnFileChangeReadVersion)
         val result = mergeTimeline(conversationId,timeline(conversationId) ?: page)
         if (media != null) applyPendingMediaTransitions(media)
         result
@@ -1330,6 +1326,23 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
     private fun turnFileChangeIds(conversationId: String): List<String> =
         JsonFields.strings(read(turnFileChangeIndexKey(conversationId)), "generationIds")
 
+    private enum class TurnFileChangeSource(val wireValue: String) {
+        LIVE("live"),
+        HISTORY("history"),
+    }
+
+    /** 在发出远端请求前预留版本，同一镜像的不同句柄按请求次序比较历史补丁。 */
+    @Synchronized internal fun beginTurnFileChangeRead(): Long = documents.transaction {
+        nextTurnFileChangeVersion()
+    }
+
+    private fun nextTurnFileChangeVersion(): Long {
+        val previous = JsonFields.long(read(TURN_FILE_CHANGE_VERSION), "value") ?: 0L
+        val version = Math.addExact(previous, 1L)
+        documents.write(TURN_FILE_CHANGE_VERSION, encode(mapOf("value" to version)))
+        return version
+    }
+
     /** 只读取目标会话的权威轮次补丁，空补丁也是有效快照。 */
     @Synchronized fun readTurnFileChanges(conversationId: String): Map<String, TurnFileChangeSummary> = documents.transaction {
         if (isConversationDeleted(conversationId)) return@transaction emptyMap()
@@ -1345,18 +1358,29 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
     }
 
     private fun saveTurnFileChanges(event: VerifiedConversationEvent.TurnFileChangesUpdated) {
-        saveTurnFileChangeEntry(event.conversationId.value, event.generationId, event.summary)
+        saveTurnFileChangeEntry(event.conversationId.value, event.generationId, event.summary, TurnFileChangeSource.LIVE)
     }
 
     private fun saveTurnFileChangeEntry(
         conversationId: String,
         generationId: String,
         summary: TurnFileChangeSummary,
+        source: TurnFileChangeSource,
+        readVersion: Long? = null,
     ) {
         if (!summary.authoritativeTurnDiff || generationId.isBlank()) return
+        val key = turnFileChangeKey(conversationId, generationId)
+        if (source == TurnFileChangeSource.HISTORY) {
+            val existing = read(key)
+            // 缺少元数据的旧记录按历史版本零处理。远端分页标识没有跨读取的单调保证。
+            if (JsonFields.string(existing, "source") == TurnFileChangeSource.LIVE.wireValue) return
+            if (readVersion != null && (JsonFields.long(existing, "version") ?: 0L) > readVersion) return
+        }
         val ids = turnFileChangeIds(conversationId)
         // 独立保存每轮补丁，只在出现新轮次时更新索引。
-        documents.write(turnFileChangeKey(conversationId, generationId), encode(mapOf(
+        documents.write(key, encode(mapOf(
+            "source" to source.wireValue,
+            "version" to (readVersion ?: nextTurnFileChangeVersion()),
             "files" to summary.files.map(::encodeFileChange),
             "totalAddedLines" to summary.totalAddedLines,
             "totalRemovedLines" to summary.totalRemovedLines,
@@ -1404,7 +1428,11 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         hasCompleteHistory = JsonFields.bool(document, "hasCompleteHistory") ?: false,
     )
 
-    @Synchronized fun saveTimeline(id: String,page: TimelinePage): Unit = documents.transaction {
+    @Synchronized fun saveTimeline(
+        id: String,
+        page: TimelinePage,
+        turnFileChangeReadVersion: Long? = null,
+    ): Unit = documents.transaction {
         if (isConversationDeleted(id)) return@transaction
         retractProjection(id,page.projectionRetractions)
         val previous = timeline(id)
@@ -1420,7 +1448,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         writeTimeline(id,canonical.copy(messages=retained.map { settleFailedStreamingRow(id,it) }.sortedWith(timelineOrderComparator),
             deletedMessageIds=canonical.deletedMessageIds + previous?.deletedMessageIds.orEmpty() + canonical.messages.filter { it.isDeleted }.map { it.id }))
         page.turnFileChanges.forEach { (generationId, summary) ->
-            saveTurnFileChangeEntry(id, generationId, summary)
+            saveTurnFileChangeEntry(id, generationId, summary, TurnFileChangeSource.HISTORY, turnFileChangeReadVersion)
         }
     }
     @Synchronized fun timeline(id: String): TimelinePage? =

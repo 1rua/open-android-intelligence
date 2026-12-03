@@ -208,14 +208,15 @@ object TurnFileChangeAggregator {
         return aggregateEntries(collected, authoritativeTurnDiff = false)
     }
 
+    /** 权威摘要覆盖步骤证据。没有净变更时返回 null，表示该轮无需展示文件变动。 */
     fun aggregateTurn(
         steps: List<NativeExecutionStep>,
         authoritativeSummary: TurnFileChangeSummary? = null,
         excludedStepIds: Set<String> = emptySet(),
-    ): TurnFileChangeSummary? = if (authoritativeSummary?.authoritativeTurnDiff == true) {
-        aggregateEntries(authoritativeSummary.files, authoritativeTurnDiff = true)
-    } else {
-        aggregateSteps(steps, excludedStepIds)
+    ): TurnFileChangeSummary? {
+        if (authoritativeSummary?.authoritativeTurnDiff != true) return aggregateSteps(steps, excludedStepIds)
+        if (authoritativeSummary.files.isEmpty()) return null
+        return aggregateEntries(authoritativeSummary.files, authoritativeTurnDiff = true)
     }
 
     private fun completeEntry(entry: FileChangeEntry): FileChangeEntry? {

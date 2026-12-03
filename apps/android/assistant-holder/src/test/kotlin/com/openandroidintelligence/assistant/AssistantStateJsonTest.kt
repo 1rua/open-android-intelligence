@@ -2,6 +2,10 @@ package com.openandroidintelligence.assistant
 
 import com.openandroidintelligence.conversation.assistant.AssistantStateDto
 import com.openandroidintelligence.conversation.assistant.encodeState
+import com.openandroidintelligence.conversation.assistant.toAssistantDto
+import com.openandroidintelligence.conversation.model.FileChangeEntry
+import com.openandroidintelligence.conversation.model.FileChangeKind
+import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -29,6 +33,26 @@ class AssistantStateJsonTest {
         assertTrue(state.isGenerating)
         assertEquals("new-turn", state.generationId)
         assertNull(parsed("""{"version":2,"generation":"RUNNING"}""").generationId)
+    }
+
+    @Test fun publishedFileChangesKeepTheirGenerationAndExplicitEmptyDiff() {
+        val file = FileChangeEntry(
+            path = "src/current.txt", oldPath = "src/previous.txt", kind = FileChangeKind.RENAME,
+            addedLines = 1, removedLines = 1, unifiedDiff = "@@ -1 +1 @@\n-old\n+new\n", sourceStepId = "edit",
+        )
+        val changes = mapOf(
+            "turn-1" to TurnFileChangeSummary(listOf(file), 1, 1, authoritativeTurnDiff = true),
+            "turn-empty" to TurnFileChangeSummary(emptyList(), null, null, authoritativeTurnDiff = true),
+        )
+        val state = parsed(encodeState(AssistantStateDto(
+            turnFileChangesByGeneration = changes.mapValues { (_, summary) -> summary.toAssistantDto() },
+        )))
+        assertEquals(changes, state.turnFileChangesByGeneration)
+    }
+
+    @Test fun legacyFrameDefaultsToAnEmptyFileChangesMap() {
+        assertTrue(AssistantState().turnFileChangesByGeneration.isEmpty())
+        assertTrue(parsed("""{"version":2,"connected":true,"timeline":[]}""").turnFileChangesByGeneration.isEmpty())
     }
 
     /**

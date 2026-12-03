@@ -2953,7 +2953,15 @@ class RemoteRuntime(
         if (SessionCapability.BACKGROUND_JOBS in carrier.capabilities) launch {
             readQuickControlSafely {
                 carrier.observeBackgroundJobs(id).collect { jobs ->
-                    updateQuickControl(binding) { it.copy(snapshot = it.snapshot.copy(jobs = jobs)) }
+                    updateQuickControl(binding) { state ->
+                        val running = jobs.filter { it.status == BackgroundJobStatus.RUNNING }.mapTo(hashSetOf()) { it.id }
+                        val errors = state.jobErrorsById.filterKeys { it in running }
+                        state.copy(
+                            snapshot = state.snapshot.copy(jobs = jobs),
+                            jobErrorsById = errors,
+                            jobError = if (errors == state.jobErrorsById) state.jobError else errors.values.lastOrNull(),
+                        )
+                    }
                 }
             }
         }
@@ -2978,7 +2986,10 @@ class RemoteRuntime(
         }
         fun permission(incoming: SessionPermissionState?): SessionPermissionState? {
             val current = state.snapshot.permission
-            if (current?.busy == true || current?.supported == false || !accepts(QuickControlField.PERMISSION)) return current
+            if (current?.busy == true ||
+                (current?.supported == false && (!fromCarrier || incoming?.supported != true)) ||
+                !accepts(QuickControlField.PERMISSION)
+            ) return current
             return incoming?.let { if (it.options.isEmpty() && current != null) it.copy(options = current.options) else it }
         }
         val current = state.snapshot
@@ -3062,12 +3073,43 @@ class RemoteRuntime(
         previous?.cancel()
     }
 
+    /** 清除单个或全部后台任务停止错误。 */
+    fun clearJobError(jobId: String? = null) {
+        synchronized(quickControlLock) {
+            val state = mutableQuickControlState.value
+            val errors = if (jobId == null) emptyMap() else state.jobErrorsById - jobId
+            mutableQuickControlState.value = state.copy(jobError = errors.values.lastOrNull(), jobErrorsById = errors)
+        }
+    }
+
     fun killBackgroundJob(jobId: String): Job = launchQuickControl { binding ->
-        try { binding.carrier.killBackgroundJob(binding.nativeSessionId, jobId) } catch (failure: Exception) {
+        synchronized(quickControlLock) {
+            val state = mutableQuickControlState.value
+            if (!currentQuickControl(binding) || jobId in state.killingJobIds) return@launchQuickControl
+            mutableQuickControlState.value = state.copy(
+                killingJobIds = state.killingJobIds + jobId,
+                jobErrorsById = state.jobErrorsById - jobId,
+                jobError = null,
+            )
+        }
+        var error: String? = null
+        try {
+            binding.carrier.killBackgroundJob(binding.nativeSessionId, jobId)
+        } catch (failure: Exception) {
             if (failure.isTrueCancellation()) throw failure
+            error = errorCodeOf(failure)
+        } finally {
+            val failureCode = error
             updateQuickControl(binding) { state ->
-                val log = state.activeJobLog?.takeIf { it.jobId == jobId }
-                if (log == null) state else state.copy(activeJobLog = log.copy(error = errorCodeOf(failure)))
+                val errors = if (failureCode == null) state.jobErrorsById - jobId
+                    else state.jobErrorsById + (jobId to failureCode)
+                val log = state.activeJobLog
+                state.copy(
+                    activeJobLog = if (failureCode != null && log?.jobId == jobId) log.copy(error = failureCode) else log,
+                    killingJobIds = state.killingJobIds - jobId,
+                    jobErrorsById = errors,
+                    jobError = failureCode ?: errors.values.lastOrNull(),
+                )
             }
         }
     }

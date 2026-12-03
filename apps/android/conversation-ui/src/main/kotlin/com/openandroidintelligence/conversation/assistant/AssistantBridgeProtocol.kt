@@ -15,6 +15,8 @@ import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.model.TimelineAttachment
+import com.openandroidintelligence.conversation.model.TurnFileChangeAggregator
+import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.conversation.state.ApprovalCardState
@@ -165,6 +167,14 @@ data class AssistantFileChangeDto(
     val oldText: String? = null,
     val newText: String? = null,
     val sourceStepId: String? = null,
+)
+
+/** 轮次文件变更投影，权威空表也需要完整传输。 */
+data class AssistantTurnFileChangeSummaryDto(
+    val files: List<AssistantFileChangeDto> = emptyList(),
+    val totalAddedLines: Int? = null,
+    val totalRemovedLines: Int? = null,
+    val authoritativeTurnDiff: Boolean = false,
 )
 
 /** 一次工具调用；[status] 是 `NativeExecutionStatus` 名。 */
@@ -331,6 +341,7 @@ data class AssistantStateDto(
     val generationId: String? = null,
     val sessionReady: Boolean = connected,
     val sendReceipt: AssistantSendReceiptDto? = null,
+    val turnFileChangesByGeneration: Map<String, AssistantTurnFileChangeSummaryDto> = emptyMap(),
 )
 
 // ---------------------------------------------------------------------------
@@ -338,7 +349,10 @@ data class AssistantStateDto(
 // ---------------------------------------------------------------------------
 
 /** 把状态编码为 JSON；失败时抛出，由调用方决定是否重试。 */
-fun encodeState(state: AssistantStateDto): String = JSONObject().apply {
+fun encodeState(state: AssistantStateDto): String =
+    stateToJson(AssistantWireBudget.applyFileChangesBudget(state)).toString()
+
+private fun stateToJson(state: AssistantStateDto): JSONObject = JSONObject().apply {
     put("version", state.version)
     put("revision", state.revision)
     put("connected", state.connected)
@@ -363,7 +377,12 @@ fun encodeState(state: AssistantStateDto): String = JSONObject().apply {
             receipt.clientMessageId?.let { put("clientMessageId", it) }
         })
     }
-}.toString()
+    if (state.turnFileChangesByGeneration.isNotEmpty()) {
+        put("turnFileChangesByGeneration", JSONObject().apply {
+            state.turnFileChangesByGeneration.forEach { (generationId, summary) -> put(generationId, summary.toJson()) }
+        })
+    }
+}
 
 /**
  * 解析 JSON 状态。
@@ -401,7 +420,12 @@ private fun parseState(root: JSONObject): AssistantStateDto = AssistantStateDto(
             AssistantSendReceiptDto(requestId, receipt.stringOrNull("clientMessageId"))
         }
     },
+    turnFileChangesByGeneration = root.optJSONObject("turnFileChangesByGeneration").toTurnFileChangeSummaryDtos(),
 )
+
+/** 按原轮次身份还原文件变更，包括显式清空的权威摘要。 */
+fun decodeTurnFileChanges(dto: AssistantStateDto): Map<String, TurnFileChangeSummary> =
+    dto.turnFileChangesByGeneration.mapValues { (_, summary) -> summary.toTurnFileChangeSummary() }
 
 /** 把状态里的时间线投影还原为界面使用的 [TimelineEntry]，并经过统一上下文过滤管线兜底。 */
 fun decodeTimeline(dto: AssistantStateDto): List<TimelineEntry> =
@@ -609,14 +633,32 @@ private fun FileChangeEntry.toAssistantFileChangeDto(): AssistantFileChangeDto =
 private fun AssistantFileChangeDto.toFileChangeEntry(): FileChangeEntry = FileChangeEntry(
     path = path,
     oldPath = oldPath,
-    kind = FileChangeKind.entries.firstOrNull { it.name == kind.trim().uppercase() }
-        ?: FileChangeKind.UNKNOWN,
+    kind = kind.toFileChangeKind(),
     addedLines = addedLines,
     removedLines = removedLines,
     unifiedDiff = unifiedDiff,
     oldText = oldText,
     newText = newText,
     sourceStepId = sourceStepId,
+)
+
+private fun String.toFileChangeKind(): FileChangeKind {
+    val normalized = trim().uppercase()
+    return FileChangeKind.entries.firstOrNull { it.name == normalized } ?: FileChangeKind.UNKNOWN
+}
+
+fun TurnFileChangeSummary.toAssistantDto(): AssistantTurnFileChangeSummaryDto = AssistantTurnFileChangeSummaryDto(
+    files = files.map { it.toAssistantFileChangeDto() },
+    totalAddedLines = totalAddedLines,
+    totalRemovedLines = totalRemovedLines,
+    authoritativeTurnDiff = authoritativeTurnDiff,
+)
+
+fun AssistantTurnFileChangeSummaryDto.toTurnFileChangeSummary(): TurnFileChangeSummary = TurnFileChangeSummary(
+    files = files.map { it.toFileChangeEntry() },
+    totalAddedLines = totalAddedLines,
+    totalRemovedLines = totalRemovedLines,
+    authoritativeTurnDiff = authoritativeTurnDiff,
 )
 
 private fun ApprovalCardState.toAssistantApprovalDto(): AssistantApprovalDto = AssistantApprovalDto(
@@ -679,7 +721,7 @@ private fun AssistantApprovalDto.toApprovalCardState(): ApprovalCardState? {
  * 2. 其余每条正文超过 [MAX_TEXT_CHARS] 时保留首尾并插入 [TEXT_TRUNCATION_MARKER]；
  * 3. 条目数超过 [MAX_ENTRIES] 时从最旧开始丢弃；
  * 4. 时间线 JSON 超过 [MAX_PAYLOAD_BYTES] 时继续从最旧开始丢弃，直到放得下；
- *    其余字段（草稿、外观等）很小，预算只约束时间线本身。
+ *    条目测量使用裁剪过文件正文的投影；整帧编码另有共享的文件正文预算。
  *
  * 返回的布尔值表示**时间线条目是否被丢弃过**（即 `timelineTruncated` 的取值）；
  * 单条正文截断由该条自己的 `textTruncated` 标记，不会把整个时间线标成截断。
@@ -688,6 +730,8 @@ object AssistantWireBudget {
     const val MAX_TEXT_CHARS = 32_000
     const val MAX_ENTRIES = 200
     const val MAX_PAYLOAD_BYTES = 512 * 1024
+    const val MAX_FILE_CHANGE_DIFF_BYTES = 8 * 1024
+    const val MAX_FRAME_FILE_CHANGES_BYTES = 48 * 1024
 
     /** 首尾保留比例：开头承载更多上下文，尾部保留最新结论。 */
     private const val HEAD_SHARE = 0.6
@@ -730,8 +774,8 @@ object AssistantWireBudget {
         var dropped = start > 0
 
         // 后缀字节和：每条的投影都是独立 JSON 对象，数组开销是分离符 + 方括号。
-        val encoded = adjusted.map { entry ->
-            encodeTimelineEntry(entry.toDto()).toByteArray(Charsets.UTF_8).size
+        val encoded = FileChangesBudget().applyToTimeline(adjusted.map { it.toDto() }).map { entry ->
+            encodeTimelineEntry(entry).toByteArray(Charsets.UTF_8).size
         }
         val suffix = LongArray(adjusted.size + 1)
         for (index in adjusted.indices.reversed()) {
@@ -754,7 +798,106 @@ object AssistantWireBudget {
 
     /** 测量一组条目编码成时间线 JSON 的实际字节数；与 [applyBudget] 共用同一编码。 */
     fun timelinePayloadBytes(entries: List<TimelineEntry>): Int =
-        encodeTimelineArray(entries.map { it.toDto() }).toByteArray(Charsets.UTF_8).size
+        encodeTimelineArray(FileChangesBudget().applyToTimeline(entries.map { it.toDto() }))
+            .toByteArray(Charsets.UTF_8).size
+
+    /** 整帧共用一份文件正文预算；再次发送时可只保留文件元数据。 */
+    fun applyFileChangesBudget(state: AssistantStateDto, metadataOnly: Boolean = false): AssistantStateDto {
+        val budget = FileChangesBudget(metadataOnly)
+        val summaries = state.turnFileChangesByGeneration.mapValues { (_, summary) ->
+            summary.copy(files = budget.applyToFiles(summary.files))
+        }
+        return state.copy(
+            timeline = budget.applyToTimeline(state.timeline),
+            turnFileChangesByGeneration = summaries,
+        )
+    }
+
+    private class FileChangesBudget(private val metadataOnly: Boolean = false) {
+        private var remainingBytes = MAX_FRAME_FILE_CHANGES_BYTES
+
+        fun applyToTimeline(entries: List<AssistantTimelineEntryDto>): List<AssistantTimelineEntryDto> =
+            // 先给新条目分配预算，丢弃旧条目时已测量的新条目字节数不会变化。
+            entries.asReversed().map { entry ->
+                entry.copy(
+                    executionSteps = entry.executionSteps.map(::applyToStep),
+                    timelineSteps = entry.timelineSteps.map { step ->
+                        step.tool?.let { step.copy(tool = applyToStep(it)) } ?: step
+                    },
+                )
+            }.asReversed()
+
+        private fun applyToStep(step: AssistantExecutionStepDto): AssistantExecutionStepDto =
+            if (step.fileChanges.isEmpty()) step else step.copy(fileChanges = applyToFiles(step.fileChanges))
+
+        fun applyToFiles(files: List<AssistantFileChangeDto>): List<AssistantFileChangeDto> = files.map { file ->
+            val counted = file.withLineCounts()
+            val limit = minOf(remainingBytes, MAX_FILE_CHANGE_DIFF_BYTES)
+            when {
+                metadataOnly -> counted.copy(unifiedDiff = null, oldText = null, newText = null)
+                !file.unifiedDiff.isNullOrBlank() -> {
+                    val diff = file.unifiedDiff.fitDiffWithin(limit)
+                    remainingBytes -= diff.utf8SizeWithin(limit)
+                    counted.copy(unifiedDiff = diff, oldText = null, newText = null)
+                }
+                else -> {
+                    val bytes = file.oldText.utf8SizeWithin(limit) + file.newText.utf8SizeWithin(limit)
+                    if (bytes > limit) {
+                        counted.copy(unifiedDiff = null, oldText = null, newText = null)
+                    } else {
+                        remainingBytes -= bytes
+                        counted.copy(unifiedDiff = null)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun AssistantFileChangeDto.withLineCounts(): AssistantFileChangeDto {
+        if (addedLines != null || removedLines != null) return this
+        if (!unifiedDiff.isNullOrBlank()) {
+            // 有些工具只返回补丁区块，补齐解析器需要的文件头。
+            val patch = if (unifiedDiff.startsWith("@@ ")) "--- a/file\n+++ b/file\n$unifiedDiff" else unifiedDiff
+            val entries = TurnFileChangeAggregator.parseUnifiedDiff(patch)
+            val normalizedPath = TurnFileChangeAggregator.normalizePath(path)
+            val parsed = entries.firstOrNull { it.path == normalizedPath } ?: entries.singleOrNull()
+            if (parsed != null && (parsed.addedLines != null || parsed.removedLines != null)) {
+                return copy(addedLines = parsed.addedLines, removedLines = parsed.removedLines)
+            }
+        }
+        if (oldText == null && newText == null) return this
+        val stats = TurnFileChangeAggregator.computeLineDiffStats(oldText, newText, kind.toFileChangeKind())
+        return copy(addedLines = stats.addedLines, removedLines = stats.removedLines)
+    }
+
+    private fun String?.utf8SizeWithin(limit: Int): Int = when {
+        this == null -> 0
+        length > limit -> limit + 1
+        else -> toByteArray(Charsets.UTF_8).size
+    }
+
+    private fun String.fitDiffWithin(limit: Int): String? {
+        if (utf8SizeWithin(limit) <= limit) return this
+        var remaining = limit
+        var end = 0
+        val isPatch = startsWith("diff --git ") || startsWith("--- ") || startsWith("@@ ")
+        var inHunk = false
+        var hasChange = false
+        while (end < length && remaining > 0) {
+            var next = indexOfAny(charArrayOf('\r', '\n'), startIndex = end).takeIf { it >= 0 } ?: length
+            if (getOrNull(next) == '\r') next++
+            if (getOrNull(next) == '\n') next++
+            if (next - end > remaining) break
+            val bytes = substring(end, next).utf8SizeWithin(remaining)
+            if (bytes > remaining) break
+            if (startsWith("@@ ", end)) inHunk = true
+            if (inHunk && (this[end] == '+' || this[end] == '-')) hasChange = true
+            end = next
+            remaining -= bytes
+        }
+        // 仅剩补丁头时没有可展示的变更，保留文件元数据即可。
+        return if (end == 0 || (isPatch && !hasChange)) null else substring(0, end)
+    }
 
     private data class TruncationCuts(val headEnd: Int, val tailStart: Int, val keep: Int)
 
@@ -876,6 +1019,13 @@ private fun AssistantFileChangeDto.toJson(): JSONObject = JSONObject().apply {
     oldText?.let { put("oldText", it) }
     newText?.let { put("newText", it) }
     sourceStepId?.let { put("sourceStepId", it) }
+}
+
+private fun AssistantTurnFileChangeSummaryDto.toJson(): JSONObject = JSONObject().apply {
+    put("files", files.toJsonArray { it.toJson() })
+    totalAddedLines?.let { put("totalAddedLines", it) }
+    totalRemovedLines?.let { put("totalRemovedLines", it) }
+    put("authoritativeTurnDiff", authoritativeTurnDiff)
 }
 
 private fun AssistantExecutionStepDto.toJson(): JSONObject = JSONObject().apply {
@@ -1008,6 +1158,21 @@ private fun JSONObject.toFileChangeDto(): AssistantFileChangeDto = AssistantFile
     newText = opt("newText") as? String,
     sourceStepId = opt("sourceStepId") as? String,
 )
+
+private fun JSONObject?.toTurnFileChangeSummaryDtos(): Map<String, AssistantTurnFileChangeSummaryDto> {
+    val summaries = this ?: return emptyMap()
+    return buildMap {
+        for (generationId in summaries.keys()) {
+            val summary = summaries.optJSONObject(generationId) ?: continue
+            put(generationId, AssistantTurnFileChangeSummaryDto(
+                files = summary.optJSONArray("files").objects().map { it.toFileChangeDto() },
+                totalAddedLines = summary.intOrNull("totalAddedLines"),
+                totalRemovedLines = summary.intOrNull("totalRemovedLines"),
+                authoritativeTurnDiff = summary.optBoolean("authoritativeTurnDiff", false),
+            ))
+        }
+    }
+}
 
 private fun JSONObject.toApprovalOptionDto(): AssistantApprovalOptionDto = AssistantApprovalOptionDto(
     choice = stringOrEmpty("choice").ifBlank { ApprovalChoice.UNKNOWN.wireValue },

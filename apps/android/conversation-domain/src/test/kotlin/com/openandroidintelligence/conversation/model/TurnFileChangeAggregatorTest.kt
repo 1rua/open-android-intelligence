@@ -686,6 +686,31 @@ class TurnFileChangeAggregatorTest {
         ))
     }
 
+    @Test
+    fun `权威变更全部无效或抵消时仍不回退步骤`() {
+        val steps = listOf(nativeStep(
+            id = "step-file",
+            status = NativeExecutionStatus.COMPLETED,
+            fileChanges = listOf(FileChangeEntry("step.kt", kind = FileChangeKind.MODIFY, addedLines = 1)),
+        ))
+        val invalid = listOf(
+            FileChangeEntry(" ", kind = FileChangeKind.CREATE),
+            FileChangeEntry("./.", kind = FileChangeKind.MODIFY),
+        )
+        val cancelledOut = listOf(
+            FileChangeEntry("./temporary.kt", kind = FileChangeKind.CREATE, addedLines = 2),
+            FileChangeEntry("temporary.kt", kind = FileChangeKind.DELETE, removedLines = 2),
+        )
+
+        assertEquals("step.kt", TurnFileChangeAggregator.aggregateTurn(steps)?.files?.single()?.path)
+        for (files in listOf(invalid, cancelledOut, invalid + cancelledOut)) {
+            assertNull(TurnFileChangeAggregator.aggregateTurn(
+                steps,
+                TurnFileChangeSummary(files, totalAddedLines = 2, totalRemovedLines = 2, authoritativeTurnDiff = true),
+            ))
+        }
+    }
+
     private fun aggregateSingle(vararg entries: FileChangeEntry): FileChangeEntry =
         checkNotNull(TurnFileChangeAggregator.aggregateEntries(entries.toList())).files.single()
 

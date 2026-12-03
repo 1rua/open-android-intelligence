@@ -18,6 +18,7 @@ import com.openandroidintelligence.conversation.assistant.AssistantNoticeDto
 import com.openandroidintelligence.conversation.assistant.AssistantStateDto
 import com.openandroidintelligence.conversation.assistant.AssistantWireBudget
 import com.openandroidintelligence.conversation.assistant.encodeState
+import com.openandroidintelligence.conversation.assistant.toAssistantDto
 import com.openandroidintelligence.conversation.assistant.toDto
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.AttachmentLocalState
@@ -25,6 +26,7 @@ import com.openandroidintelligence.conversation.model.AttachmentState
 import com.openandroidintelligence.conversation.model.ComposerState
 import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.ports.AttachmentContentSource
 import com.openandroidintelligence.conversation.ports.LocalAttachmentSelection
 import com.openandroidintelligence.conversation.state.Loadable
@@ -41,15 +43,15 @@ import java.io.ByteArrayInputStream
 import java.util.UUID
 
 /**
- * Same-UID, unexported, versioned IPC（协议 v2）。
+ * 同一 UID、未导出且带版本号的进程间通信（协议 v2）。
  *
  * 每个 IPC 客户端拥有自己的助理会话：
  * - `connect` 创建/获取会话控制器；工作区不可用时如实返回未连接；
  * - `session.new` 释放旧控制器并创建全新控制器（restoreLastThread=false）；
- * - 状态通道只发布**当前活动会话**的时间线投影，并经过 [AssistantWireBudget]
+ * - 状态通道只发布**当前活动会话**的时间线与权威轮次补丁投影，并经过 [AssistantWireBudget]
  *   的条数 / 单条正文 / 总字节预算。
  *
- * 协议只传身份与投影：不传凭据、provider URI、文件路径或附件字节。屏幕截图与
+ * 协议只传身份与投影：不传凭据、内容提供方 URI、本地附件路径或附件字节。屏幕截图与
  * 原始语音由主进程读入内存后直接进入附件提交通道，字节从不进入状态帧。
  */
 class AssistantBridgeService : Service() {
@@ -587,7 +589,7 @@ class AssistantBridgeService : Service() {
     /**
      * 发布 v2 状态帧。
      *
-     * 只含当前活动会话的时间线投影；时间线经过线上预算，条数被丢弃时
+     * 只含当前活动会话的时间线和权威轮次补丁；时间线经过线上预算，条数被丢弃时
      * `timelineTruncated=true`，单条正文截断由该条自己的 `textTruncated` 标记。
      */
     private fun publish(client: Client, error: String? = null) {
@@ -652,16 +654,14 @@ class AssistantBridgeService : Service() {
             handoff = client.handoff.takeIf { client.sessionToken != null && !retired }
                 ?.toDto(accountId, profileId, client.handoffId.orEmpty()),
         )
-        val payload = runCatching { encodeState(dto) }.getOrNull() ?: return
-        runCatching {
-            client.reply.send(Message.obtain().apply {
-                data = Bundle().apply {
-                    putInt("version", ASSISTANT_BRIDGE_VERSION)
-                    putString("token", client.token)
-                    putString("state", payload)
-                }
-            })
-        }.onFailure { if (clients.remove(client.reply.binder, client)) releaseClient(client) }
+        publishAssistantStateFrame(
+            dto = dto,
+            token = client.token,
+            turnFileChanges = state?.turnFileChangesByGeneration.orEmpty(),
+            send = client.reply::send,
+        ) {
+            if (clients.remove(client.reply.binder, client)) releaseClient(client)
+        }
     }
 
     private val messenger = Messenger(handler)
@@ -723,6 +723,41 @@ class AssistantBridgeService : Service() {
         val PNG_SIGNATURE = byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10)
         val ALLOWED_KEYS = ASSISTANT_BRIDGE_ALLOWED_KEYS
     }
+}
+
+/** 发送同一会话的状态投影，Binder 超限时仅剥离文件正文并重发同一修订。 */
+internal fun publishAssistantStateFrame(
+    dto: AssistantStateDto,
+    token: String,
+    turnFileChanges: Map<String, TurnFileChangeSummary>,
+    send: (Message) -> Unit,
+    onSendFailure: () -> Unit,
+) {
+    val (budgeted, payload) = runCatching {
+        val state = dto.copy(
+            turnFileChangesByGeneration = if (dto.sessionReady) {
+                turnFileChanges.mapValues { (_, summary) -> summary.toAssistantDto() }
+            } else emptyMap(),
+        )
+        val budgeted = AssistantWireBudget.applyFileChangesBudget(state)
+        budgeted to encodeState(budgeted)
+    }.getOrNull() ?: return
+    runCatching {
+        val envelope = Bundle().apply {
+            putInt("version", ASSISTANT_BRIDGE_VERSION)
+            putString("token", token)
+        }
+        fun frame(payload: String): Message = Message.obtain().apply {
+            data = Bundle(envelope).apply { putString("state", payload) }
+        }
+        val firstFrame = frame(payload)
+        try {
+            send(firstFrame)
+        } catch (_: TransactionTooLargeException) {
+            val metadataOnly = AssistantWireBudget.applyFileChangesBudget(budgeted, metadataOnly = true)
+            send(frame(encodeState(metadataOnly)))
+        }
+    }.onFailure { onSendFailure() }
 }
 
 /**

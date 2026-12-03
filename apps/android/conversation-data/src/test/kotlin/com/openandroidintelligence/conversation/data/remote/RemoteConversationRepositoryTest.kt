@@ -99,7 +99,9 @@ class RemoteConversationRepositoryTest {
                 "threadId" to "hermes:相同/session", "turnId" to "turn", "diff" to diff,
             )))
             carrier.frames.emit(obj("method" to "thread/settings/updated", "params" to obj(
-                "threadId" to "hermes:相同/session", "threadSettings" to obj("approvalPolicy" to "never"),
+                "threadId" to "hermes:相同/session", "threadSettings" to obj(
+                    "approvalPolicy" to "never", "sandboxPolicy" to obj("type" to "dangerFullAccess"),
+                ),
             )))
             runCurrent()
             val update = events.filterIsInstance<VerifiedConversationEvent.TurnFileChangesUpdated>().single()
