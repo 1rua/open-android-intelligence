@@ -21,11 +21,10 @@ def _matches_adb_error(detail: str, executable: str, expected: str | None) -> bo
     return len(lines) == 1 and lines[0].removeprefix(prefix) == expected
 
 
-def _error_text(proc: subprocess.CompletedProcess[Any]) -> str:
-    output = proc.stderr or proc.stdout or ""
+def _output_text(output: str | bytes | None) -> str:
     if isinstance(output, (bytes, bytearray)):
         output = output.decode("utf-8", errors="replace")
-    return output.strip()
+    return (output or "").strip()
 
 
 def run_adb_command(
@@ -41,7 +40,8 @@ def run_adb_command(
         # 保留进程启动失败的原因。
         raise E2EDeviceError(f"无法启动 ADB 命令 {' '.join(command)}: {error}") from error
     if check and proc.returncode != 0:
-        detail = _error_text(proc)
+        # 两个输出流均可携带失败原因，必须一起核对才能接受幂等结果。
+        detail = "\n".join(filter(None, (_output_text(proc.stderr), _output_text(proc.stdout))))
         if proc.returncode != 1 or not _matches_adb_error(detail, command[0], accepted_error):
             # 其他退出码和诊断仍按执行失败报告。
             raise E2EDeviceError(f"ADB 命令失败 (code={proc.returncode}): {' '.join(command)} -> {detail}")
