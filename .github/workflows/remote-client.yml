@@ -230,8 +230,7 @@ jobs:
             rustup toolchain install 1.90.0 --profile minimal --component clippy --target wasm32-unknown-unknown
           fi
           npm run lint -- --base "$QUALITY_BASE"
-          .toolchains/code-quality/venv/bin/python tools/test_code_quality.py
-          .toolchains/code-quality/venv/bin/python tools/test_quality_java_shell.py
+          .toolchains/code-quality/venv/bin/python -m unittest discover -s tools -p 'test_*quality*.py'
 
   remote-sources:
     name: Remote Fixed Source Integrity

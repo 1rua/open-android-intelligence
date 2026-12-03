@@ -4,6 +4,7 @@ import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.gateway.remote.protocol.RemoteConnectionBinding
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -153,6 +154,78 @@ class RtcDataChannelTransportTest {
         assertEquals(1, port.closeCount)
         assertNull(port.listener)
         assertFalse(carrier.stats().connected)
+    }
+
+    @Test
+    fun rejectedSendKeepsItsErrorWhenCloseObserverThrowsCancellation() = runTest {
+        val port = FakeRtcPort(RtcChannelState.OPEN).apply { acceptSend = false }
+        val carrier = RtcDataChannelTransport(port.identity, port, backgroundScope)
+        val closeCodes = mutableListOf<String>()
+        carrier.onClose { throw CancellationException("close observer cancelled") }
+        carrier.onClose { closeCodes += it }
+        val diagnostics = mutableListOf<String>()
+        val previousSink = GatewayLog.sink
+        GatewayLog.sink = { tag, message -> if (tag == "RtcTransport") diagnostics += message }
+        try {
+            val failure = runCatching { carrier.sendCiphertext(byteArrayOf(1)) }.exceptionOrNull()
+
+            assertEquals(RtcTransportException::class.java, failure?.javaClass)
+            assertEquals("RTC_SEND_REJECTED", (failure as RtcTransportException).code)
+            assertEquals(listOf("RTC_SEND_FAILED"), closeCodes)
+            assertEquals(listOf("RTC_CLOSE_CALLBACK_FAILED"), diagnostics)
+            assertEquals(1, port.closeCount)
+        } finally {
+            GatewayLog.sink = previousSink
+        }
+    }
+
+    @Test
+    fun ownerCancellationKeepsItsCauseWhenCloseObserverThrowsCancellation() = runTest {
+        val owner = Job()
+        val port = FakeRtcPort(RtcChannelState.OPEN)
+        val scope = CoroutineScope(backgroundScope.coroutineContext + owner)
+        val carrier = RtcDataChannelTransport(port.identity, port, scope)
+        val closeCodes = mutableListOf<String>()
+        carrier.onClose { throw CancellationException("close observer cancelled") }
+        carrier.onClose { closeCodes += it }
+        val cancellation = CancellationException("owner cancelled")
+        var completionCause: Throwable? = null
+        owner.invokeOnCompletion { completionCause = it }
+
+        owner.cancel(cancellation)
+        owner.join()
+
+        assertSame(cancellation, completionCause)
+        assertEquals(listOf("RTC_OWNER_CANCELLED"), closeCodes)
+        assertEquals(1, port.closeCount)
+    }
+
+    @Test
+    fun callerCancellationKeepsItsCauseWhenCloseObserverThrowsCancellation() = runTest {
+        val port = FakeRtcPort(RtcChannelState.OPEN)
+        val carrier = RtcDataChannelTransport(port.identity, port, backgroundScope)
+        val closeCodes = mutableListOf<String>()
+        carrier.onClose { throw CancellationException("close observer cancelled") }
+        carrier.onClose { closeCodes += it }
+        val cancellation = CancellationException("send caller cancelled")
+        var sendFailure: CancellationException? = null
+        val sender = launch(start = CoroutineStart.LAZY) {
+            try {
+                carrier.sendCiphertext(byteArrayOf(1))
+            } catch (failure: CancellationException) {
+                sendFailure = failure
+                throw failure
+            }
+        }
+        port.duringSend = { sender.cancel(cancellation) }
+
+        sender.start()
+        sender.join()
+
+        assertSame(cancellation, sendFailure)
+        assertTrue(sender.isCancelled)
+        assertEquals(listOf("RTC_SEND_CANCELLED"), closeCodes)
+        assertEquals(1, port.closeCount)
     }
 
     @Test

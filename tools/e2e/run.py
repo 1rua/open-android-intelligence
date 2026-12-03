@@ -5,10 +5,8 @@ from __future__ import annotations
 
 import argparse
 import os
-import subprocess
 import sys
 import time
-import traceback
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +27,7 @@ from tools.e2e.core import (
     resolve_repo_root,
     write_html_report,
 )
+from tools.e2e.scenario_failure import ScenarioCleanup, ScenarioFailure, print_failure_traceback, record_failure
 from tools.e2e.scenarios import SCENARIOS
 
 
@@ -154,25 +153,6 @@ def _run_on_device(
     SCENARIOS[scenario_name].run(ctx)
 
 
-def _print_traceback(verbose: bool, evidence: EvidenceRecorder) -> None:
-    if verbose:
-        print(evidence.redact_text(traceback.format_exc()), file=sys.stderr, end="")
-
-
-def _close_environment(
-    auth_mgr: AuthEnvironmentManager, evidence: EvidenceRecorder, verbose: bool,
-) -> Exception | None:
-    try:
-        auth_mgr.close()
-    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-        # 清理可能已断开设备，保留异常堆栈即可，避免再次等待 ADB。
-        evidence.driver = None
-        evidence.capture_failure_step("隔离环境清理失败", exc)
-        _print_traceback(verbose, evidence)
-        return exc
-    return None
-
-
 def _write_scenario_report(
     scenario: str, args: argparse.Namespace, report_dir: Path,
     evidence: EvidenceRecorder, auth: IsolatedAuthEndpoint | None,
@@ -194,7 +174,7 @@ def _write_scenario_report(
         path = write_html_report(report_dir, scenario, passed, evidence.steps, metadata=metadata, secrets=evidence.secrets)
         return path, path.stat().st_size, None
     except (OSError, RuntimeError, TypeError, ValueError) as report_exc:
-        _print_traceback(args.verbose, evidence)
+        print_failure_traceback(evidence, report_exc, args.verbose)
         return report_dir / "report.html", 0, report_exc
 
 
@@ -209,40 +189,44 @@ def _summarize_errors(evidence: EvidenceRecorder, errors: Sequence[tuple[str, Ex
 def _run_single_scenario(
     scenario_name: str, args: argparse.Namespace, repo_root: Path, report_dir: Path,
 ) -> ScenarioResult:
-    driver = AdbAndroidDriver(serial=args.device, repo_root=repo_root)
     evidence = EvidenceRecorder()
-    auth_mgr = AuthEnvironmentManager(
-        mode=args.auth_mode, driver=driver, repo_root=repo_root, snapshot_name=args.snapshot, avd_name=args.avd,
-    )
     started = time.monotonic()
+    driver = None
     auth = None
-    execution_error = None
-    try:
-        # 只有快照策略允许由明确指定的 AVD 冷启动设备。
-        if not args.avd or args.auth_mode == "local-sim":
-            driver.ensure_device_connected()
-        if args.verbose:
-            print(f"[E2E] 启动隔离认证环境 (mode={args.auth_mode}) ...", file=sys.stderr)
-        auth = auth_mgr.start()
-        evidence.add_secret(auth.fixture_token)
-        _run_on_device(scenario_name, args, evidence, driver, auth, report_dir)
-    except (AssertionError, OSError, RuntimeError, subprocess.SubprocessError, ValueError) as exc:
-        execution_error = exc
-        evidence.capture_failure_step(f"场景 {scenario_name} 执行失败", exc)
-        _print_traceback(args.verbose, evidence)
-    finally:
-        cleanup_error = _close_environment(auth_mgr, evidence, args.verbose)
+    with ScenarioCleanup(evidence) as cleanup:
+        with ScenarioFailure() as execution:
+            driver = AdbAndroidDriver(serial=args.device, repo_root=repo_root)
+            cleanup.environment = AuthEnvironmentManager(
+                mode=args.auth_mode, driver=driver, repo_root=repo_root, snapshot_name=args.snapshot, avd_name=args.avd,
+            )
+            # 只有快照策略允许由明确指定的 AVD 冷启动设备。
+            if not args.avd or args.auth_mode == "local-sim":
+                driver.ensure_device_connected()
+            if args.verbose:
+                # 提示即将启动的认证模式。
+                print(f"[E2E] 启动隔离认证环境 (mode={args.auth_mode}) ...", file=sys.stderr)
+            auth = cleanup.environment.start()
+            evidence.add_secret(auth.fixture_token)
+            _run_on_device(scenario_name, args, evidence, driver, auth, report_dir)
+        # 先记录执行失败和现场，再退出认证环境。
+        record_failure(evidence, f"场景 {scenario_name} 执行失败", execution.error, args.verbose)
+    # 认证环境可能已断开设备，清理失败只记录错误和堆栈。
+    evidence.driver = None
+    record_failure(evidence, "隔离环境清理失败", cleanup.error, args.verbose)
 
+    device = driver.serial if driver is not None else args.device
+    duration = time.monotonic() - started
     report_path, report_size_bytes, report_error = _write_scenario_report(
-        scenario_name, args, report_dir, evidence, auth, driver.serial or "auto",
-        execution_error is None and cleanup_error is None, time.monotonic() - started,
+        scenario_name, args, report_dir, evidence, auth, device or "auto",
+        execution.error is None and cleanup.error is None, duration,
     )
+    # 单行摘要按阶段标出执行、清理和报告写入错误。
+    error_summary = _summarize_errors(evidence, (
+        ("执行失败", execution.error), ("隔离环境清理失败", cleanup.error), ("报告生成失败", report_error),
+    ))
     return ScenarioResult(
         scenario_name, len(evidence.steps), time.monotonic() - started, report_path, report_size_bytes,
-        execution_error, cleanup_error, report_error,
-        _summarize_errors(evidence, (
-            ("执行失败", execution_error), ("隔离环境清理失败", cleanup_error), ("报告生成失败", report_error),
-        )),
+        execution.error, cleanup.error, report_error, error_summary,
     )
 
 

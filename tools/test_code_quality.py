@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from hashlib import sha256
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -72,6 +73,25 @@ class CodeQualityTest(unittest.TestCase):
 
         diagnostics = self.run_lint("--staged", expected=1)
         self.assertTrue(any(row["rule"] == "cyclic-import" and "first" in row["message"] for row in diagnostics))
+
+    def test_python_script_sibling_cycle_blocks_incremental_and_full_checks(self):
+        first = "tools/example-cli/first.py"
+        second = "tools/example-cli/second.py"
+        write(self.repo, first, "from second import read_value\n\nVALUE = read_value()\n")
+        write(self.repo, second, "def read_value():\n    return 2\n")
+        write(self.repo, "first.py", "VALUE = 3\n")
+        self.commit(first, second, "first.py")
+        write(self.repo, second, "from first import VALUE\n\n\ndef read_value():\n    return VALUE\n")
+        git(self.repo, "add", second)
+
+        for mode in ("--staged", "--all"):
+            with self.subTest(mode=mode):
+                rows = self.run_lint(mode, expected=1)
+                cycles = [row for row in rows if row["rule"] == "cyclic-import"]
+                self.assertEqual(len(cycles), 1, rows)
+                self.assertIn(cycles[0]["path"], (first, second))
+                self.assertIn("first", cycles[0]["message"])
+                self.assertIn("second", cycles[0]["message"])
 
     def test_git_commit_hook_blocks_the_staged_violation(self):
         write(self.repo, "example.py", "VALUE = 1\n")
@@ -179,6 +199,82 @@ class CodeQualityTest(unittest.TestCase):
 
         write(self.repo, "example.py", original + "\n")
         self.assertEqual([item["rule"] for item in self.run_lint(expected=1)], ["file-length"])
+
+    def test_staged_historical_function_can_shrink_but_cannot_grow(self):
+        prefix = "def values():\n    return [\n"
+        original = prefix + "        1,\n" * 57 + "    ]\n"
+        write(self.repo, "example.py", original)
+        self.commit("example.py")
+        write(self.repo, "example.py", original.replace("        1,\n", "", 1))
+        git(self.repo, "add", "example.py")
+        self.assertEqual(self.run_lint("--staged", expected=0), [])
+        self.assertEqual([row["rule"] for row in self.run_lint("--all", expected=1)], ["function-length"])
+
+        grown = original.replace("    ]\n", "        2,\n    ]\n")
+        write(self.repo, "example.py", grown)
+        git(self.repo, "add", "example.py")
+        self.assertEqual([row["rule"] for row in self.run_lint("--staged", expected=1)], ["function-length"])
+
+    def test_new_long_function_cannot_use_removed_functions_baseline(self):
+        body = "    return [\n" + "        1,\n" * 57 + "    ]\n"
+        write(self.repo, "example.py", "def previous_values():\n" + body)
+        self.commit("example.py")
+        write(self.repo, "example.py", "def new_values():\n" + body)
+
+        self.assertEqual([row["rule"] for row in self.run_lint(expected=1)], ["function-length"])
+
+    def test_shrinking_reported_methods_is_allowed_in_java_kotlin_and_javascript(self):
+        (self.repo / ".toolchains").symlink_to(ROOT / ".toolchains", target_is_directory=True)
+        (self.repo / "node_modules").symlink_to(ROOT / "node_modules", target_is_directory=True)
+        configs = ("eslint.config.mjs", "tools/quality/detekt.yml", "tools/quality/checkstyle.xml")
+        for path in configs:
+            write(self.repo, path, (ROOT / path).read_text(encoding="utf-8"))
+        java = "class Example {\n    int count() {\n        int count = 0;\n" + "        count++;\n" * 57 + "        return count;\n    }\n}\n"
+        kotlin = "fun count(): Int {\n    var count = 0\n" + "    count++\n" * 57 + "    return count\n}\n"
+        javascript = "export function count() {\n  let count = 0;\n" + "  count++;\n" * 57 + "  return count;\n}\n"
+        sources = {"Example.java": java, "Example.kt": kotlin, "example.mjs": javascript}
+        for path, source in sources.items():
+            write(self.repo, path, source)
+        self.commit(*configs, *sources)
+
+        for path, source in sources.items():
+            repeated_line = next(line for line in source.splitlines(keepends=True) if "count++" in line)
+            write(self.repo, path, source.replace(repeated_line, "", 1))
+        self.assertEqual(self.run_lint(expected=0), [])
+        diagnostics = self.run_lint("--all", expected=1)
+        self.assertEqual({(row["path"], row["rule"]) for row in diagnostics}, {
+            ("Example.java", "MethodLengthCheck"), ("Example.kt", "LongMethod"),
+            ("example.mjs", "max-lines-per-function"),
+        })
+
+    def test_only_digest_matched_fixture_is_exempt_from_lint(self):
+        directory = "tools/remote-server/fixtures"
+        manifest = f"{directory}/source.json"
+        locked, unregistered = (f"{directory}/{name}.mjs" for name in ("upstream", "local"))
+        config = "eslint.config.mjs"
+        shutil.copyfile(ROOT / config, self.repo / config)
+        (self.repo / "node_modules").symlink_to(ROOT / "node_modules", target_is_directory=True)
+        source = "const unused = 1;\n" + "\n" * 500
+        digest = sha256(source.encode()).hexdigest()
+        entries = [{"path": "upstream.mjs", "sha256": digest}]
+        write(self.repo, locked, source)
+        write(self.repo, manifest, json.dumps({"files": entries}))
+        self.commit(config, locked, manifest)
+        write(self.repo, unregistered, source)
+        git(self.repo, "add", unregistered)
+        # 工作区的清单变动不能豁免已暂存且尚未登记的源码。
+        write(self.repo, manifest, json.dumps({"files": [*entries, {"path": "local.mjs", "sha256": digest}]}))
+        rows = self.run_lint("--staged", expected=1)
+        self.assertEqual({(row["path"], row["rule"]) for row in rows}, {
+            (unregistered, "file-length"), (unregistered, "no-unused-vars"),
+        })
+        self.assertEqual(self.run_lint("--all", expected=0), [])
+
+        write(self.repo, locked, source.replace("unused = 1", "unused = 2"))
+        rows = self.run_lint("--all", expected=1)
+        self.assertEqual({(row["path"], row["rule"]) for row in rows}, {
+            (locked, "file-length"), (locked, "no-unused-vars"),
+        })
 
     def test_committed_range_uses_head_instead_of_working_copy(self):
         write(self.repo, "example.py", "VALUE = 1\n")

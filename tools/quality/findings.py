@@ -1,3 +1,4 @@
+import re
 from collections import Counter
 from dataclasses import dataclass
 from difflib import SequenceMatcher
@@ -7,6 +8,14 @@ MAX_FILE_LINES = 500
 MAX_FUNCTION_LINES = 50
 MAX_COMPLEXITY = 10
 MAX_NESTING = 4
+
+# 不同检查器的行数口径不同，从已固定版本的诊断中读取它们各自的实测值。
+FUNCTION_LENGTH = {
+    "function-length": re.compile(r"^实际为 (\d+)，上限为 \d+$"),
+    "LongMethod": re.compile(r"^The function .+ is too long \((\d+)\)\. The maximum length is \d+\.$"),
+    "MethodLengthCheck": re.compile(r"^Method .+ length is (\d+) lines \(max allowed is \d+\)\.$"),
+    "max-lines-per-function": re.compile(r"^.+ has too many lines \((\d+)\)\. Maximum allowed is \d+\.$"),
+}
 
 
 @dataclass(frozen=True, order=True)
@@ -47,6 +56,31 @@ def previous_location(finding, line_map):
     return (first, last) if contiguous else (None, 0)
 
 
+def length_measurement(rule, message):
+    pattern = FUNCTION_LENGTH.get(rule)
+    match = pattern.fullmatch(message) if pattern else None
+    if match is None:
+        return None
+    start, end = match.span(1)
+    return (message[:start], message[end:]), int(match[1])
+
+
+def previous_length_key(finding, start, seen):
+    current = length_measurement(finding.rule, finding.message)
+    if current is None or start is None:
+        return None
+    signature, size = current
+    matches = []
+    for key, available in seen.items():
+        line, _, rule, message = key
+        if not available or line != start or rule != finding.rule:
+            continue
+        previous = length_measurement(rule, message)
+        if previous and previous[0] == signature and size <= previous[1]:
+            matches.append((previous[1], key))
+    return min(matches)[1] if matches else None
+
+
 def added_findings(current, previous, old_lines, new_lines):
     if not previous:
         return current
@@ -58,6 +92,9 @@ def added_findings(current, previous, old_lines, new_lines):
             continue
         start, end = previous_location(finding, line_map)
         key = start, end, finding.rule, finding.message
+        if not seen[key]:
+            # 超长函数以对应的声明行为锚点，函数体缩短时不要求整段源码相同。
+            key = previous_length_key(finding, line_map.get(finding.line), seen)
         if seen[key]:
             seen[key] -= 1
         else:

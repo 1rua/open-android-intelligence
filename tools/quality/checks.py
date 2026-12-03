@@ -47,28 +47,65 @@ def ruff(_root, config_dir, target, paths):
 
 def python_findings(root, config_dir, target, paths):
     yield from ruff(root, config_dir, target, paths)
+    reported = set()
+    for scope, scoped_paths in python_cycle_scopes(paths):
+        directory = target / scope
+        modules = python_modules(scoped_paths)
+        for result in pylint_cycles(directory, scoped_paths):
+            cycle = python_cycle_members(result, scope, modules, directory)
+            if cycle in reported:
+                continue
+            reported.add(cycle)
+            yield Finding(cycle[0], 1, result["symbol"], result["message"])
+
+
+def python_cycle_scopes(paths):
+    # 仓库根用于包导入，直接执行子目录脚本时还要按入口目录解析同目录模块。
+    yield Path("."), paths
+    groups = defaultdict(list)
+    script_roots = {Path(path).parent for path in paths} - {Path(".")}
+    for path in paths:
+        source = Path(path)
+        for scope in source.parents:
+            if scope in script_roots:
+                groups[scope].append(source.relative_to(scope).as_posix())
+    for scope, members in sorted(groups.items()):
+        if len(members) > 1:
+            yield scope, members
+
+
+def pylint_cycles(target, paths):
     command = [
         sys.executable, "-m", "pylint", f"--rcfile={os.devnull}", "--source-roots=.",
         "--disable=all", "--enable=cyclic-import", "--persistent=no", "--reports=no",
         "--score=no", "--output-format=json", "--", *paths,
     ]
     # Pylint 使用位掩码返回状态，8 表示重构类诊断。
-    for result in json_output(command, target, issue_code=8):
-        path = python_cycle_location(result, paths, target)
-        yield Finding(path, 1, result["symbol"], result["message"])
+    return json_output(command, target, issue_code=8)
 
 
-def python_cycle_location(result, paths, target):
-    # Pylint 在扫描结束后报告循环，原路径可能与循环无关。
-    first_module = result["message"].removeprefix("Cyclic import (").split(" -> ", 1)[0]
-    module_path = first_module.replace(".", "/")
-    return next((path for path in paths if path in {f"{module_path}.py", f"{module_path}/__init__.py"}),
-                relative(result["path"], target))
+def python_cycle_members(result, scope, modules, directory):
+    chain = result["message"].removeprefix("Cyclic import (").removesuffix(")").split(" -> ")
+    if not all(module in modules for module in chain):
+        return ((scope / relative(result["path"], directory)).as_posix(), result["message"])
+    # Pylint 的报告路径可能与环无关，统一使用真实成员并按起点去重。
+    members = tuple((scope / modules[module]).as_posix() for module in chain)
+    first = members.index(min(members))
+    return members[first:] + members[:first]
+
+
+def python_modules(paths):
+    modules = {}
+    for path in paths:
+        source = Path(path)
+        parts = source.parent.parts if source.stem == "__init__" else source.with_suffix("").parts
+        modules.setdefault(".".join(parts), path)
+    return modules
 
 
 def eslint(root, config_dir, target, paths):
     results = json_output([
-        "node", str(root / "node_modules/eslint/bin/eslint.js"), "--no-config-lookup",
+        "node", str(root / "node_modules/eslint/bin/eslint.js"), "--no-config-lookup", "--no-warn-ignored",
         "--config", str(config_dir / "eslint.config.mjs"), "--format=json", "--", *paths,
     ], target, env={**os.environ, "OAI_ESLINT_CHECK_CYCLES": "1"})
     for result in results:
@@ -88,6 +125,20 @@ def detekt(root, config_dir, target, paths):
     ], target, issue_code=2)
     selected = set(paths)
     yield from (item for item in xml_findings(target, ET.parse(target / report)) if item.path in selected)
+    yield from kotlin_exception_fallbacks(jar, target, paths)
+
+
+def kotlin_exception_fallbacks(jar, target, paths):
+    candidates = [path for path in paths if b"getOrDefault" in (target / path).read_bytes()]
+    if not candidates:
+        return
+    helper = Path(__file__).with_name("KotlinFallbacks.java")
+    output = run(["java", "-cp", str(jar), str(helper), *candidates], target, issue_code=0)
+    for line in output.splitlines():
+        index, start, end = map(int, line.split())
+        # 指明失败被普通默认值替代的位置。
+        message = "异常结果直接转换为默认值会丢失失败原因"
+        yield Finding(candidates[index], start, "silent-except", message, end)
 
 
 def checkstyle_error(result, reason):
@@ -112,7 +163,8 @@ def checkstyle_report(command, target, report):
 def checkstyle(root, config_dir, target, paths):
     jar = root / ".toolchains/code-quality/checkstyle-10.26.1.jar"
     config = config_dir / "tools/quality/checkstyle.xml"
-    java = ["java", "-jar", str(jar)]
+    # 固定报告语言，保证历史方法长度能与本次结果比较。
+    java = ["java", "-Duser.language=en", "-Duser.country=US", "-jar", str(jar)]
     # 不同配置可能依次检查同一份源码快照，每次只读取本次产生的报告。
     with TemporaryDirectory(prefix="checkstyle-", dir=target) as directory:
         report = Path(directory) / "report.xml"

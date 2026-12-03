@@ -9,7 +9,7 @@ import org.junit.Test
 /** JVM integration: compiled Cargo artifacts run through Chicory's real kernel ABI. */
 class CompiledReferencePluginTest {
     private fun module(name:String):ByteArray {
-        var directory=File(System.getProperty("user.dir")).absoluteFile
+        var directory=File(checkNotNull(System.getProperty("user.dir"))).absoluteFile
         while(true) {
             val file=File(directory,"plugins/target/wasm32-unknown-unknown/release/$name.wasm")
             if(file.isFile) return file.readBytes()
@@ -20,7 +20,7 @@ class CompiledReferencePluginTest {
     @Test fun allReadPluginsReturnMediatedRecordsInsteadOfEchoingTheRequest() {
         for((name,primitive) in listOf("sms" to "kernel.sms.read","notifications" to "kernel.notifications.read","call_log" to "kernel.call-log.read")) {
             val identity=PluginIdentity("org.example.$name","author", "1.0.0")
-            val input="{\"limit\":1,\"operation\":\"query\"}".toByteArray()
+            val input="{\"limit\":1}".toByteArray()
             val records="{\"records\":[{\"id\":\"actual-provider-record\"}]}".toByteArray()
             var calls=0
             val runtime=ChicoryPluginRuntime(InvocationBudget(5000,16L*1024*1024,65536),{module(name)},mediatedCall={ actual,id,args ->
@@ -31,8 +31,12 @@ class CompiledReferencePluginTest {
     }
     @Test fun smsQueryTreatsFieldNamesInSenderValuesAsData() {
         val identity = PluginIdentity("org.example.sms", "author", "1.0.0")
-        val input = """{"operation":"query","senders":["subscriptionId","recipient","text"]}""".toByteArray()
-        val response = """{"records":[]}""".toByteArray()
+        // 三个字段名作为合法发送方值出现，请求不使用查询 schema 禁止的 operation 字段。
+        val input = """{"senders":["subscriptionId","recipient","text"]}""".toByteArray()
+        // 这是内核应返回的查询记录，插件必须原样透传，不能回显请求参数。
+        val expectedRecords = """
+            {"records":[{"id":"42","sender":"recipient","text":"provider record","timestamp":1700000000000,"read":true}]}
+        """.trimIndent().toByteArray()
         val calls = mutableListOf<String>()
         val runtime = ChicoryPluginRuntime(
             InvocationBudget(5000, 16L * 1024 * 1024, 65536),
@@ -40,11 +44,11 @@ class CompiledReferencePluginTest {
             mediatedCall = { _, primitive, request ->
                 calls.add(primitive)
                 assertArrayEquals(input, request)
-                response
+                expectedRecords
             },
         )
 
-        assertArrayEquals(response, runtime.invoke(identity, budget, input))
+        assertArrayEquals(expectedRecords, runtime.invoke(identity, budget, input))
         assertEquals(listOf("kernel.sms.read"), calls)
     }
 

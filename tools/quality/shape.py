@@ -13,6 +13,8 @@ JAVA_BLOCKS = {
 }
 JAVA_SCOPES = {"METHOD_DEF", "CTOR_DEF", "COMPACT_CTOR_DEF", "OBJBLOCK", "STATIC_INIT", "INSTANCE_INIT", "LAMBDA"}
 JAVA_TREE_NODE = re.compile(r"((?:\|   |    )*)([|`]--)?([A-Z_0-9]+) -> .*\[(-?\d+):-?\d+\]")
+JAVA_PLAIN_VALUES = {"LITERAL_NULL", "LITERAL_TRUE", "LITERAL_FALSE", "NUM_INT", "NUM_LONG", "NUM_FLOAT", "NUM_DOUBLE"}
+JAVA_PARENS = {"LPAREN", "RPAREN"}
 BASH_BLOCKS = {"if_statement", "for_statement", "c_style_for_statement", "while_statement", "case_statement"}
 
 
@@ -28,6 +30,16 @@ def python_depth(node):
     return int(isinstance(node, PYTHON_BLOCKS)) + max(map(python_depth, ast.iter_child_nodes(node)), default=0)
 
 
+def python_default(value):
+    if value is None:
+        return True
+    if isinstance(value, ast.Constant):
+        return type(value.value) in {int, float, complex, bool} or value.value in (None, "", b"")
+    if isinstance(value, ast.UnaryOp) and isinstance(value.op, (ast.UAdd, ast.USub)):
+        return isinstance(value.operand, ast.Constant) and python_default(value.operand)
+    return isinstance(value, (ast.List, ast.Tuple, ast.Dict)) and not any(ast.iter_child_nodes(value))
+
+
 def exception_shape(path, handler):
     types = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
     broad = {"Exception", "BaseException", "builtins.Exception", "builtins.BaseException"}
@@ -37,9 +49,10 @@ def exception_shape(path, handler):
     if len(handler.body) != 1:
         return
     action = handler.body[0]
-    if isinstance(action, ast.Return) and (action.value is None or ast.unparse(action.value) == "None"):
-        # 空结果无法说明失败原因，应记录或转交明确的错误。
-        yield Finding(path, handler.lineno, "silent-except", "捕获异常后直接返回空值会丢失失败原因")
+    if isinstance(action, ast.Return) and python_default(action.value):
+        # 覆盖兜底值所在行，防止同一捕获块的新兜底继承旧诊断。
+        message = "捕获异常后直接返回默认值会丢失失败原因"
+        yield Finding(path, handler.lineno, "silent-except", message, action.end_lineno)
 
 
 def python_shape(path, source):
@@ -116,8 +129,38 @@ def java_nesting(path, node, parent="", in_control=False):
         yield from java_nesting(path, child, node.token, in_control)
 
 
+def java_plain_value(node):
+    if node.token in JAVA_PLAIN_VALUES:
+        return True
+    if node.token not in {"EXPR", "UNARY_PLUS", "UNARY_MINUS"}:
+        return False
+    values = [child for child in node.children if child.token not in JAVA_PARENS]
+    return len(values) == 1 and java_plain_value(values[0])
+
+
+def java_default_return(node):
+    if node.token != "LITERAL_RETURN":
+        return False
+    value = next((child for child in node.children if child.token == "EXPR"), None)
+    return value is None or java_plain_value(value)
+
+
+def java_exceptions(path, node):
+    if node.token == "LITERAL_CATCH":
+        block = next(child for child in node.children if child.token == "SLIST")
+        statements = [child for child in block.children if child.token != "RCURLY"]
+        if len(statements) == 1 and java_default_return(statements[0]):
+            # 仅诊断直接返回普通值的捕获块，保留已有日志和类型化失败。
+            message = "捕获异常后直接返回默认值会丢失失败原因"
+            yield Finding(path, node.line, "silent-except", message, block.children[-1].line)
+    for child in node.children:
+        yield from java_exceptions(path, child)
+
+
 def java_shape(path, output):
-    yield from java_nesting(path, java_tree(output))
+    tree = java_tree(output)
+    yield from java_nesting(path, tree)
+    yield from java_exceptions(path, tree)
 
 
 def bash_functions(node):

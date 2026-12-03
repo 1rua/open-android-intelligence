@@ -4,16 +4,8 @@ from io import BytesIO
 from pathlib import Path
 from tomllib import loads
 
-# 保留按上游摘要固定的原文和 KaTeX 离线发行产物。
-PINNED_SOURCES = (
-    "apps/android/conversation-ui/src/main/assets/katex/",
-    "integrations/oai-android-mcp/test/fixtures/dsh-remote/",
-    "tools/remote/fixtures/",
-    "tools/remote-interop/fixtures/",
-    "tools/remote-interop/harness-fixtures/",
-    "tools/remote-interop/release-fixtures/",
-    "tools/remote-server/fixtures/",
-)
+from quality.pinned_sources import pinned_sources
+
 SHELL_ENTRYPOINTS = {"tools/download-latest-apk", "tools/run-node24"}
 LANGUAGES = {
     suffix: language
@@ -34,8 +26,6 @@ def rust_workspace_file(path):
 
 
 def language_of(path):
-    if path.startswith(PINNED_SOURCES):
-        return None
     if rust_workspace_file(path):
         return "rust"
     if path in SHELL_ENTRYPOINTS or path.startswith(".githooks/"):
@@ -61,27 +51,31 @@ def all_sources(ref=None):
     return names(git("ls-files", "-z", "--cached", "--others", "--exclude-standard"))
 
 
-def source_paths(staged, base, full):
+def source_paths(ref, base, full, pinned, newly_unpinned):
     if full:
-        return sorted({path for path in all_sources() if language_of(path)})
-    if staged:
-        changes, ref = set(changed_paths("--cached")), ":"
-    elif base:
-        changes, ref = set(changed_paths(base, "HEAD")), "HEAD"
+        return sorted({path for path in all_sources() if language_of(path)} - pinned)
+    if ref == ":":
+        changes = set(changed_paths("--cached"))
+    elif ref == "HEAD":
+        changes = set(changed_paths(base, "HEAD"))
     else:
         changes = set(changed_paths("HEAD"))
         changes.update(names(git("ls-files", "-z", "--others", "--exclude-standard")))
-        ref = None
-    selected = {path for path in changes if language_of(path)}
+    selected = {path for path in (changes | newly_unpinned) - pinned if language_of(path)}
     languages = {CONFIG_LANGUAGES[path] for path in changes & CONFIG_LANGUAGES.keys()}
     # 跨文件导入检查也覆盖未直接修改的自有模块。
     languages.update({language_of(path) for path in selected} & {"javascript", "python"})
     if languages:
-        selected.update(path for path in all_sources(ref) if language_of(path) in languages)
+        selected.update(path for path in all_sources(ref) if path not in pinned and language_of(path) in languages)
     if any(path.startswith("plugins/") and language_of(path) == "rust" for path in selected):
         # 即便本次只删除模块，也要用工作区清单检查剩余 crate。
         selected.add("plugins/Cargo.toml")
     return sorted(selected)
+
+
+def snapshot_pins(ref):
+    blobs = tracked_blobs(ref) if ref else None
+    return pinned_sources(lambda paths: snapshot_contents(paths, blobs))
 
 
 def tracked_blobs(ref):
@@ -152,20 +146,27 @@ def write_snapshot(target, path, contents):
     destination.write_bytes(contents)
 
 
-def snapshot(paths, target, ref=None):
+def snapshot(paths, target, ref, pinned):
     blobs = tracked_blobs(ref) if ref else None
     result = {}
-    targets = set(paths)
+    targets = set(paths) - pinned
     context = context_files(targets, blobs)
-    paths = sorted(targets | context)
-    sources = ((path, read_worktree_source(path)) for path in paths) if blobs is None else read_git_blobs(paths, blobs)
-    for path, contents in sources:
-        if contents is None:
-            continue
+    paths = sorted((targets | context) - pinned)
+    for path, contents in snapshot_contents(paths, blobs):
         write_snapshot(target, path, contents)
         if path in targets:
             result[path] = contents.decode("utf-8").splitlines()
     return result
+
+
+def snapshot_contents(paths, blobs):
+    if blobs is not None:
+        yield from read_git_blobs(paths, blobs)
+        return
+    for path in paths:
+        contents = read_worktree_source(path)
+        if contents is not None:
+            yield path, contents
 
 
 def read_git_blobs(paths, blobs):

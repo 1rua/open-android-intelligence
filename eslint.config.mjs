@@ -4,15 +4,6 @@ import { createNodeResolver, importX } from 'eslint-plugin-import-x';
 const sourceExtensions = ['js', 'mjs', 'cjs', 'jsx', 'ts', 'mts', 'cts', 'tsx'];
 const scriptFiles = [`**/*.{${sourceExtensions.join(',')}}`];
 const importExtensions = sourceExtensions.map(extension => `.${extension}`);
-const excludedSources = [
-  'apps/android/conversation-ui/src/main/assets/katex',
-  'integrations/oai-android-mcp/test/fixtures/dsh-remote',
-  'tools/remote/fixtures',
-  'tools/remote-interop/fixtures',
-  'tools/remote-interop/harness-fixtures',
-  'tools/remote-interop/release-fixtures',
-  'tools/remote-server/fixtures',
-];
 
 // 这些占位值本身没有提供失败原因，保留带错误信息的返回和有副作用的调用。
 const silentValue = [
@@ -47,9 +38,6 @@ const cycleConfig = {
   plugins: { 'import-x': importX },
   settings: {
     'import-x/extensions': importExtensions,
-    'import-x/ignore': excludedSources.map(directory =>
-      `(?:^|[/\\\\])${directory.split('/').map(segment => RegExp.escape(segment)).join('[/\\\\]')}[/\\\\]`,
-    ),
     'import-x/resolver-next': [createNodeResolver({
       extensions: [...importExtensions, '.json', '.node'],
       extensionAlias: {
@@ -72,7 +60,6 @@ export default [
       '.toolchains/**',
       'third_party/**',
       '**/{build,dist,target,coverage,.gradle}/**',
-      ...excludedSources.map(directory => `${directory}/**`),
     ],
   },
   {

@@ -71,9 +71,9 @@
 
 使用 `make bootstrap` 安装检查工具、Python 测试依赖和 Git 提交钩子。开发时运行 `npm run lint` 检查未提交的源码，提交钩子读取暂存区，CI 使用 `npm run lint -- --base <提交>` 检查提交范围。Rust 检查需要 Rust 1.90.0 的 `clippy` 和 `wasm32-unknown-unknown` 目标。已有 Node 依赖且只需刷新检查工具时运行 `make quality-tools`。
 
-`npm --silent run lint -- --all --json` 输出全仓诊断。新增规则采用 500 行文件、50 行函数、圈复杂度 10 和控制块嵌套 4 的限值，各工具按对应语言语法计数。增量检查拒绝新增诊断和既有超长文件增长。全仓模式报告所有现存诊断。退出码 `0` 表示通过，`1` 表示发现违规，`2` 表示工具或源码读取失败。
+`npm --silent run lint -- --all --json` 输出全仓诊断。新增规则采用 500 行文件、50 行函数、圈复杂度 10 和控制块嵌套 4 的限值，各工具按对应语言语法计数。增量检查拒绝新增诊断和既有超长文件或函数继续增长。保留声明并缩短历史超长函数可以通过。全仓模式报告所有现存诊断。退出码 `0` 表示通过，`1` 表示发现违规，`2` 表示工具或源码读取失败。
 
-Kotlin、Java、Python、JavaScript/TypeScript、Rust 和 Shell 使用各自的检查器。Python 和 JavaScript/TypeScript 同时检查仓库内可解析的循环导入。锁定的上游原文和 KaTeX 发行产物继续使用对应来源校验。
+Kotlin、Java、Python、JavaScript/TypeScript、Rust 和 Shell 使用各自的检查器。Python 循环导入覆盖包导入和直接执行子目录脚本的同目录导入。JavaScript/TypeScript 也检查可静态解析的循环。源码豁免逐文件核对锁定的路径及摘要，工作区、暂存区和提交范围使用各自的清单与内容。
 
 ---
 
