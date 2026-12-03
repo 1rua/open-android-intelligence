@@ -9,9 +9,9 @@
   "scripts": {
     "test": "node --test tools/check-remote-sources.test.mjs && npm test --prefix plugin-tooling",
     "lint": "bash tools/quality/lint.sh",
-    "test:fast": "python3 tools/smart-test.py --level fast",
-    "test:pr": "python3 tools/smart-test.py --level pr",
-    "test:full": "python3 tools/smart-test.py --level full",
+    "test:fast": "bash tools/run-smart-test.sh fast",
+    "test:pr": "bash tools/run-smart-test.sh pr",
+    "test:full": "bash tools/run-smart-test.sh full",
     "typecheck": "tsc --noEmit && npm run typecheck --prefix plugin-tooling",
     "lock:check": "node tools/check-remote-sources.mjs",
     "ci:plan": "python3 tools/ci/impact.py",

@@ -5,3 +5,11 @@ Pygments==2.21.0
 shellcheck-py==0.10.0.1
 tree-sitter==0.25.2
 tree-sitter-bash==0.25.1
+pylint==4.1.4
+astroid==4.4.0
+dill==0.4.1
+isort==9.0.2
+mccabe==0.7.0
+mypy-extensions==1.2.0
+platformdirs==4.14.9
+tomlkit==0.15.3

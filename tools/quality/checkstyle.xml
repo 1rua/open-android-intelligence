@@ -9,15 +9,7 @@
     <module name="MethodLength">
       <property name="max" value="50"/>
     </module>
-    <module name="NestedIfDepth">
-      <property name="max" value="4"/>
-    </module>
-    <module name="NestedForDepth">
-      <property name="max" value="4"/>
-    </module>
-    <module name="NestedTryDepth">
-      <property name="max" value="4"/>
-    </module>
+    <!-- 混合控制块深度由源码门禁读取 Checkstyle 语法树统一计算。 -->
     <module name="IllegalCatch"/>
     <module name="EmptyCatchBlock"/>
     <module name="TypeName"/>

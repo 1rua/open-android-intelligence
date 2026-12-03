@@ -5,7 +5,7 @@
 
 help:
 	@printf '可用目标说明:\n'
-	@printf '  make bootstrap   安装 Node 依赖与代码检查工具，并配置 Git Hooks 路径 (.githooks)\n'
+	@printf '  make bootstrap   安装 Node、Python 测试及检查工具，并配置 Git Hooks 路径 (.githooks)\n'
 	@printf '  make quality-tools 安装固定版本的代码检查工具\n'
 	@printf '  make build-wasm  使用 Rust 1.90.0 编译受保护插件 WASM 产物\n'
 	@printf '  make typecheck   执行根目录与 plugin-tooling 的 TypeScript 类型检查\n'
@@ -14,7 +14,8 @@ help:
 	@printf '  make test-pr     执行 PR 准入验证 (Level 2)\n'
 	@printf '  make test-full   执行全量回归验证 (Level 3)\n'
 
-bootstrap: quality-tools
+bootstrap:
+	bash tools/quality/install.sh --with-tests
 	npm ci
 	npm ci --prefix plugin-tooling
 	npm ci --prefix tools/remote-server

@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { inspectReceiptPage, queriedReceipt, shouldRecoverReceipt } from './bridge-receipt-history.mjs';
 import { MAX_RESULT_ARTIFACT_BYTES, inputs, receiptWithoutOldContent, scopedFileChunk, scopedFileIdentity } from './bridge-protocol.mjs';
 import { runPhoneSessionTool, selectedPhoneToolConnection, wasBlockedBeforeSend } from './phone-tool-connection.mjs';
 
@@ -367,85 +368,66 @@ export class PhoneMcpBridge {
     }
     return { ...fixed, taskSessionId, ...full, resultArtifact: ref };
   }
-  async #readResult(fixed, taskSessionId, request_id, signal, fence, { allowStatusLookup = true, resolveArtifact = true } = {}) {
-    const notDispatched = this.#notDispatched(fixed, taskSessionId, request_id);
+  async #readResult(fixed, taskSessionId, requestId, signal, fence, { allowStatusLookup = true, resolveArtifact = true } = {}) {
+    const notDispatched = this.#notDispatched(fixed, taskSessionId, requestId);
     if (notDispatched) return notDispatched;
-    let cursor;
-    let history;
-    let initialStatus;
-    let localApprovalPending;
-    let sawTruncated = false;
-    let sessionMissing = false;
-    do {
-      try {
-        history = await this.#tool('remote_read_session', { ...fixed, sessionId: taskSessionId, ...(cursor ? { cursor } : {}) }, signal, fence);
-      } catch (error) {
-        if (signal.aborted) throw error;
-        if (taskSessionId !== 'control-bus' && isSessionNotInWorkspaceError(error)) {
-          // 手机重启后旧任务退出活动目录，但原最小回执仍在账本中；先复核授权与连接栅栏，再转同一目标的 control-bus 回查。
-          await this.#current(signal, fence);
-          sessionMissing = true;
-          break;
-        }
-        throw error;
-      }
-      if (initialStatus === undefined) initialStatus = history.status;
-      for (const record of [...(history.records ?? [])].reverse()) {
-        if (record.truncated) { sawTruncated = true; continue; }
-        let event; try { event = JSON.parse(record.json).event; } catch { continue; }
-        const data = event?.data;
-        // 历史从新到旧读取，只用同一请求的最后一条确认或轮次事件。
-        if (localApprovalPending === undefined && data?.request_id === request_id) {
-          if (event.type === 'turn/start' || event.type === 'turn/end') localApprovalPending = false;
-          if (data.localOnly === true && data.id === `local-${request_id}`
-            && (event.type === 'approval/asked' || event.type === 'approval/decided')) {
-            localApprovalPending = event.type === 'approval/asked';
-            if (allowStatusLookup && !cursor && !sawTruncated && history.status === 'needs_user_input' && localApprovalPending) {
-              return { ...fixed, taskSessionId, request_id, state: 'awaiting_confirmation', resultAvailable: false };
-            }
-          }
-        }
-        if (event?.type !== 'assistant/message') continue;
-        const content = data?.message?.content;
-        const text = content?.find(block => block.type === 'text')?.text;
-        let result; try { result = JSON.parse(text); } catch { continue; }
-        if (result?.request_id !== request_id) continue;
-        if (result.taskSessionId !== undefined && result.taskSessionId !== taskSessionId) {
-          throw Object.assign(new Error('BRIDGE_RECEIPT_IDENTITY_MISMATCH'), { taskSessionId, state: 'outcome_unknown' });
-        }
-        return resolveArtifact ? this.#resolveResultArtifact(fixed, taskSessionId, request_id, result, signal, fence) : result;
-      }
-      cursor = history.nextCursor;
-    } while (cursor);
-    if (!sessionMissing) {
-      const status = initialStatus ?? history.status;
-      const settled = status === 'idle' || status === 'failed';
-      // 只有首页的快照同时提供会话状态和事件。旧页的确认记录须回查该请求的当前账本。
-      const needsRecoveryLookup = taskSessionId !== 'control-bus' && (sawTruncated || settled);
-      if (!allowStatusLookup || (!needsRecoveryLookup && localApprovalPending !== true)) {
-        return { ...fixed, taskSessionId, request_id, state: 'accepted', resultAvailable: false };
-      }
+    const identity = { taskSessionId, request_id: requestId };
+    const observation = await this.#observeReceiptHistory(fixed, identity, signal, fence, allowStatusLookup);
+    if (observation.receipt) {
+      return resolveArtifact
+        ? this.#resolveResultArtifact(fixed, taskSessionId, requestId, observation.receipt, signal, fence)
+        : observation.receipt;
     }
+    if (observation.awaitingConfirmation) {
+      return { ...fixed, ...identity, state: 'awaiting_confirmation', resultAvailable: false };
+    }
+    if (!observation.requiresLookup) {
+      return { ...fixed, ...identity, state: 'accepted', resultAvailable: false };
+    }
+    return this.#lookupReceipt(fixed, identity, signal, fence, resolveArtifact);
+  }
+
+  async #observeReceiptHistory(fixed, identity, signal, fence, allowStatusLookup) {
+    const args = { ...fixed, sessionId: identity.taskSessionId };
+    const observation = { sawTruncated: false, localApprovalPending: undefined };
+    let cursor;
+    let initialStatus;
+    let page;
+    do {
+      page = await this.#loadReceiptPage(args, cursor, signal, fence);
+      if (!page) return { requiresLookup: true };
+      if (initialStatus === undefined) initialStatus = page.status;
+      const canAwait = allowStatusLookup && !cursor && page.status === 'needs_user_input';
+      const found = inspectReceiptPage(page.records, identity, observation, canAwait);
+      if (found) return found;
+      cursor = page.nextCursor;
+    } while (cursor);
+    return { requiresLookup: allowStatusLookup && shouldRecoverReceipt(initialStatus ?? page.status, identity, observation) };
+  }
+
+  async #loadReceiptPage(args, cursor, signal, fence) {
+    try {
+      return await this.#tool('remote_read_session', cursor ? { ...args, cursor } : args, signal, fence);
+    } catch (error) {
+      if (signal.aborted || args.sessionId === 'control-bus' || !isSessionNotInWorkspaceError(error)) throw error;
+      // 重连后旧会话可能离开工作区。复核当前连接后再走同一目标的账本。
+      await this.#current(signal, fence);
+      return undefined;
+    }
+  }
+
+  async #lookupReceipt(fixed, identity, signal, fence, resolveArtifact) {
+    const { taskSessionId, request_id: requestId } = identity;
     const fallbackId = `receipt-${randomUUID()}`;
     const receipt = await this.#send(fixed, 'control-bus', { request_id: fallbackId, op: 'request.status',
-      args: { targetRequestId: request_id, targetTaskSessionId: taskSessionId } }, signal, fence, { resolveArtifact });
-    // 外层回执属于这次查询。查询没有完成时，原请求状态仍无依据。
-    if (receipt.state !== 'completed') {
-      return { ...fixed, taskSessionId, request_id, resultAvailable: false, query: {
-        request_id: fallbackId, taskSessionId: 'control-bus', state: receipt.state,
-        ...(receipt.execution === undefined ? {} : { execution: receipt.execution }),
-        ...(receipt.error === undefined ? {} : { error: receipt.error }),
-        ...(receipt.receipt === undefined ? {} : { receipt: receipt.receipt }),
-      } };
-    }
+      args: { targetRequestId: requestId, targetTaskSessionId: taskSessionId } }, signal, fence, { resolveArtifact });
+    if (receipt.state !== 'completed') return { ...fixed, ...identity, ...queriedReceipt(receipt, fallbackId) };
     const nested = receipt.result && typeof receipt.result === 'object' ? receipt.result : undefined;
-    if (!nested || nested.request_id !== request_id || nested.taskSessionId !== taskSessionId) {
+    if (!nested || nested.request_id !== requestId || nested.taskSessionId !== taskSessionId) {
       throw Object.assign(new Error('BRIDGE_RECEIPT_IDENTITY_MISMATCH'), { taskSessionId, state: 'outcome_unknown' });
     }
     if (!resolveArtifact) return nested;
-    if (nested.resultArtifact) {
-      return this.#resolveResultArtifact(fixed, taskSessionId, request_id, nested, signal, fence);
-    }
+    if (nested.resultArtifact) return this.#resolveResultArtifact(fixed, taskSessionId, requestId, nested, signal, fence);
     return { ...fixed, taskSessionId, ...nested, resultAvailable: nested.resultAvailable === true };
   }
   close() { this.#closed = true; }

@@ -2,6 +2,7 @@ import os
 import subprocess
 from io import BytesIO
 from pathlib import Path
+from tomllib import loads
 
 # 保留按上游摘要固定的原文和 KaTeX 离线发行产物。
 PINNED_SOURCES = (
@@ -51,20 +52,36 @@ def names(raw_paths):
 
 
 def changed_paths(*refs):
-    return names(git("diff", "--name-only", "-z", "--no-renames", "--diff-filter=ACMT", *refs, "--"))
+    return names(git("diff", "--name-only", "-z", "--no-renames", "--diff-filter=ACDMT", *refs, "--"))
+
+
+def all_sources(ref=None):
+    if ref:
+        return tracked_blobs(ref)
+    return names(git("ls-files", "-z", "--cached", "--others", "--exclude-standard"))
 
 
 def source_paths(staged, base, full):
+    if full:
+        return sorted({path for path in all_sources() if language_of(path)})
     if staged:
-        candidates = changed_paths("--cached")
+        changes, ref = set(changed_paths("--cached")), ":"
     elif base:
-        candidates = changed_paths(base, "HEAD")
-    elif full:
-        candidates = names(git("ls-files", "-z", "--cached", "--others", "--exclude-standard"))
+        changes, ref = set(changed_paths(base, "HEAD")), "HEAD"
     else:
-        untracked = names(git("ls-files", "-z", "--others", "--exclude-standard"))
-        candidates = (*changed_paths("HEAD"), *untracked)
-    return sorted({path for path in candidates if language_of(path)})
+        changes = set(changed_paths("HEAD"))
+        changes.update(names(git("ls-files", "-z", "--others", "--exclude-standard")))
+        ref = None
+    selected = {path for path in changes if language_of(path)}
+    languages = {CONFIG_LANGUAGES[path] for path in changes & CONFIG_LANGUAGES.keys()}
+    # 跨文件导入检查也覆盖未直接修改的自有模块。
+    languages.update({language_of(path) for path in selected} & {"javascript", "python"})
+    if languages:
+        selected.update(path for path in all_sources(ref) if language_of(path) in languages)
+    if any(path.startswith("plugins/") and language_of(path) == "rust" for path in selected):
+        # 即便本次只删除模块，也要用工作区清单检查剩余 crate。
+        selected.add("plugins/Cargo.toml")
+    return sorted(selected)
 
 
 def tracked_blobs(ref):
@@ -84,23 +101,43 @@ def context_files(targets, blobs):
     languages = {language_of(path) for path in targets} & {"rust", "javascript"}
     if not languages:
         return set()
-    candidates = blobs if blobs is not None else names(git("ls-files", "-z", "--cached", "--others", "--exclude-standard"))
+    candidates = blobs if blobs is not None else all_sources()
     return {path for path in candidates if language_of(path) in languages}
 
 
-CONFIG_FILES = (
-    "pyproject.toml",
-    "eslint.config.mjs",
-    "tools/quality/detekt.yml",
-    "tools/quality/checkstyle.xml",
-    "tools/quality/clippy.toml",
-)
+CONFIG_LANGUAGES = {
+    "pyproject.toml": "python",
+    "eslint.config.mjs": "javascript",
+    "tools/quality/detekt.yml": "kotlin",
+    "tools/quality/checkstyle.xml": "java",
+    "tools/quality/clippy.toml": "rust",
+}
+
+
+def ruff_policy_present(file):
+    return "lint" in loads(file.read_text(encoding="utf-8")).get("tool", {}).get("ruff", {})
+
+
+def compared_configs(current, previous):
+    altered = False
+    for path in CONFIG_LANGUAGES:
+        latest, old = current / path, previous / path
+        if not latest.is_file():
+            if old.is_file():
+                # 配置入口消失会使后续检查失去该语言的规则。
+                raise RuntimeError(f"代码检查配置已删除：{path}")
+            continue
+        if old.is_file() and (path != "pyproject.toml" or ruff_policy_present(old)):
+            altered |= latest.read_bytes() != old.read_bytes()
+        else:
+            write_snapshot(previous, path, latest.read_bytes())
+    return (current, previous) if altered else (current,)
 
 
 def snapshot_config(root, target, ref):
     target.mkdir()
     config = tracked_blobs(ref) if ref else None
-    sources = ((path, read_worktree_source(path)) for path in CONFIG_FILES) if config is None else read_git_blobs(CONFIG_FILES, config)
+    sources = ((path, read_worktree_source(path)) for path in CONFIG_LANGUAGES) if config is None else read_git_blobs(CONFIG_LANGUAGES, config)
     for path, contents in sources:
         if contents is not None:
             write_snapshot(target, path, contents)

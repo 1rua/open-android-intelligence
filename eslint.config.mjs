@@ -17,7 +17,7 @@ const excludedSources = [
 // 这些占位值本身没有提供失败原因，保留带错误信息的返回和有副作用的调用。
 const silentValue = [
   'Identifier[name="undefined"]',
-  'Literal[raw=/^(?:null|false|""|\'\')$/]',
+  'Literal[raw=/^(?:null|false|0|""|\'\')$/]',
   'TemplateLiteral[quasis.0.value.raw=""][expressions.length=0]',
   'UnaryExpression[operator="void"][argument.type="Literal"]',
   'ArrayExpression[elements.length=0]',
@@ -28,7 +28,7 @@ function silentBlock(block) {
   const singleStatement = `${block}[body.length=1]`;
   return [
     `${block}[body.length=0]`,
-    `${singleStatement} > EmptyStatement`,
+    `${singleStatement} > :matches(EmptyStatement, ContinueStatement, BreakStatement)`,
     `${singleStatement} > ReturnStatement[argument=null]`,
     `${singleStatement} > ReturnStatement > :matches(${silentValue})`,
   ].join(', ');

@@ -17,10 +17,10 @@ RUST_LINTS = (
 )
 
 
-def cargo_diagnostics(root, config_dir, target):
+def cargo_diagnostics(root, config_dir, target, cargo_args):
     command = [
         "cargo", "+1.90.0", "clippy", "--manifest-path", "plugins/Cargo.toml",
-        "--all-targets", "--locked", "--offline", "--message-format=json", "--", "-A", "clippy::all",
+        "--locked", "--offline", "--message-format=json", *cargo_args, "--", "-A", "clippy::all",
     ]
     for lint in RUST_LINTS:
         command.extend(("--force-warn", lint))
@@ -30,17 +30,25 @@ def cargo_diagnostics(root, config_dir, target):
         "CLIPPY_CONF_DIR": str(config_dir / "tools/quality"),
     }
     result = subprocess.run(command, cwd=target, env=env, capture_output=True, text=True, check=False)
-    messages = [json.loads(line) for line in result.stdout.splitlines()]
-    if result.returncode and not any(item.get("reason") == "compiler-message" for item in messages):
-        # 安装提示与构建错误直接给出，避免工具故障被当作无诊断。
-        raise RuntimeError(f"Clippy 未能检查插件。请确认安装 Rust 1.90.0 的 clippy 组件。\n{result.stderr}")
-    return (item["message"] for item in messages if item.get("reason") == "compiler-message")
+    output = [json.loads(line) for line in result.stdout.splitlines()]
+    messages = [item["message"] for item in output if item.get("reason") == "compiler-message"]
+    if result.returncode and not any(item["level"] == "error" for item in messages):
+        # 构建脚本失败时 Cargo 可能只在标准错误流给出原因。
+        raise RuntimeError(f"Clippy 未能检查插件。请确认 Rust 1.90.0 的 clippy 与 WASM 目标已安装。\n{result.stderr}")
+    return messages
+
+
+def plugin_diagnostics(root, config_dir, target):
+    # 本地测试与 WASM 生产构建会编译不同的条件分支。
+    yield from cargo_diagnostics(root, config_dir, target, ("--all-targets",))
+    yield from cargo_diagnostics(root, config_dir, target, ("--target", "wasm32-unknown-unknown", "--release"))
 
 
 def rust_findings(root, config_dir, target, paths):
     if not (target / "plugins/Cargo.toml").is_file():
         return
-    for message in cargo_diagnostics(root, config_dir, target):
+    findings = set()
+    for message in plugin_diagnostics(root, config_dir, target):
         data = message.get("code") or {}
         kind = message["level"]
         if kind != "error" and data.get("code") not in RUST_LINTS:
@@ -49,4 +57,5 @@ def rust_findings(root, config_dir, target, paths):
         path = f"plugins/{span['file_name']}" if span else "plugins/Cargo.toml"
         if path in paths or kind == "error":
             line = span["line_start"] if span else 1
-            yield Finding(path, line, data.get("code", "rustc"), message["message"])
+            findings.add(Finding(path, line, data.get("code", "rustc"), message["message"]))
+    yield from sorted(findings)

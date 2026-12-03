@@ -8,9 +8,10 @@ import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
 
-from journey_actions import JourneyActions, Status, StepResult, read_actions
+from journey_actions import Status, StepResult, read_actions
 from journey_device import AndroidDevice, CommandError, DeviceUnavailableError
 from journey_report import CaseResult, write_case, write_summary
+from journey_scenarios import run_case_actions
 
 JOURNEYS = Path(__file__).resolve().parent
 PROJECT_ROOT = JOURNEYS.parents[2]
@@ -39,7 +40,7 @@ def run_steps(case, actions, target, device, device_issue):
         case.diagnostics.append(StepResult("重启待测应用", Status.FAILED, str(error), commands))
         case.steps = [StepResult(action, Status.UNVERIFIED, "待测应用未启动，本步骤未执行") for action in actions]
         return
-    case.steps = JourneyActions(device).run(actions)
+    case.steps = run_case_actions(case, actions, device, target)
 
 
 def collect_artifacts(case, run_dir, device):

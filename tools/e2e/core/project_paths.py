@@ -12,7 +12,7 @@ def resolve_repo_root() -> Path:
     for parent in current.parents:
         if (parent / ".git").exists() and (parent / "apps/android").is_dir():
             return parent
-    # 默认 此模块的上三级即为仓库根
+    # 当前模块上三级是项目根目录。
     return current.parents[3]
 
 
@@ -52,7 +52,8 @@ def resolve_toolchains_root(repo_root: Path | None = None) -> Path:
         return candidate
 
     local_tc = root / ".toolchains"
-    if local_tc.is_dir():
+    # 静态检查会在每个 worktree 安装工具，单独的检查缓存不等于 Android 工具链。
+    if local_tc.is_dir() and any(path.name != "code-quality" for path in local_tc.iterdir()):
         return local_tc
 
     main_root = resolve_main_repo_root(root)

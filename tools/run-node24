@@ -24,9 +24,19 @@ node_bin="${node_dir}/bin"
 
 mkdir -p "${toolchains_dir}"
 
+retain_toolchain_scratch() {
+  local scratch=$1
+  if [[ -e "$scratch" ]]; then
+    # 保留下载或解包现场，供手工检查工具链安装失败的原因。
+    local trash="$workspace_dir/.worktrees/trash"
+    mkdir -p -- "$trash"
+    mv -- "$scratch" "$trash/$(basename -- "$scratch")"
+  fi
+}
+
 if [ ! -f "${archive_path}" ]; then
-  archive_pending="${archive_path}.pending.$$"
-  trap 'rm -f "${archive_pending}"' EXIT
+  archive_pending=$(mktemp "${archive_path}.pending.XXXXXX")
+  trap 'retain_toolchain_scratch "${archive_pending}"' EXIT
   if command -v curl >/dev/null 2>&1; then
     curl --fail --location --proto '=https' --tlsv1.2 --output "${archive_pending}" "${NODE_URL}"
   elif command -v wget >/dev/null 2>&1; then
@@ -47,13 +57,13 @@ actual_sha256=${actual_sha256%% *}
 
 if [ ! -d "${node_dir}" ]; then
   extract_dir=$(mktemp -d "${toolchains_dir}/.extract.XXXXXX")
-  trap 'rm -rf "${extract_dir}"' EXIT
+  trap 'retain_toolchain_scratch "${extract_dir}"' EXIT
   tar -xJf "${archive_path}" -C "${extract_dir}"
   extracted_node_dir="${extract_dir}/node-v24.18.0-linux-x64"
   [ -x "${extracted_node_dir}/bin/node" ] || fail "archive does not contain the fixed Node distribution"
   mv "${extracted_node_dir}" "${node_dir}"
+  retain_toolchain_scratch "${extract_dir}"
   trap - EXIT
-  rmdir "${extract_dir}"
 fi
 
 [ -x "${node_bin}/node" ] || fail "fixed node binary is unavailable"

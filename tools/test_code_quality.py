@@ -63,6 +63,16 @@ class CodeQualityTest(unittest.TestCase):
         diagnostics = self.run_lint("--staged", expected=1)
         self.assertIn(("example.py", "F401"), {(item["path"], item["rule"]) for item in diagnostics})
 
+    def test_python_cycle_can_include_an_unchanged_module(self):
+        write(self.repo, "first.py", "from second import read_value\n\nVALUE = read_value()\n")
+        write(self.repo, "second.py", "def read_value():\n    return 2\n")
+        self.commit("first.py", "second.py")
+        write(self.repo, "second.py", "from first import VALUE\n\n\ndef read_value():\n    return VALUE\n")
+        git(self.repo, "add", "second.py")
+
+        diagnostics = self.run_lint("--staged", expected=1)
+        self.assertTrue(any(row["rule"] == "cyclic-import" and "first" in row["message"] for row in diagnostics))
+
     def test_git_commit_hook_blocks_the_staged_violation(self):
         write(self.repo, "example.py", "VALUE = 1\n")
         self.commit("example.py")
@@ -81,11 +91,23 @@ class CodeQualityTest(unittest.TestCase):
     def test_staged_rules_are_used_for_staged_source(self):
         write(self.repo, "example.py", "VALUE = 1\n")
         self.commit("example.py")
-        write(self.repo, "example.py", "import os\n\nVALUE = 2\n")
-        git(self.repo, "add", "example.py")
-        (self.repo / "pyproject.toml").write_text("[tool.ruff.lint]\nselect = []\n", encoding="utf-8")
+        config = self.repo / "pyproject.toml"
+        original = config.read_text(encoding="utf-8")
+        config.write_text(original.replace('"E722",', '"E722", "E741",'), encoding="utf-8")
+        write(self.repo, "example.py", "def value():\n    l = 2\n    return l\n")
+        git(self.repo, "add", "example.py", "pyproject.toml")
+        config.write_text(original, encoding="utf-8")
 
         self.run_lint(expected=0)
+        diagnostics = self.run_lint("--staged", expected=1)
+        self.assertIn("E741", {item["rule"] for item in diagnostics})
+
+    def test_staged_rule_changes_cannot_hide_an_unused_import(self):
+        write(self.repo, "example.py", "VALUE = 1\n")
+        self.commit("example.py")
+        write(self.repo, "example.py", "import os\n\nVALUE = 2\n")
+        write(self.repo, "pyproject.toml", "[tool.ruff.lint]\nselect = []\n")
+        git(self.repo, "add", "example.py", "pyproject.toml")
         diagnostics = self.run_lint("--staged", expected=1)
         self.assertIn("F401", {item["rule"] for item in diagnostics})
 
@@ -114,6 +136,27 @@ class CodeQualityTest(unittest.TestCase):
 
         diagnostics = self.run_lint("--staged", expected=1)
         self.assertIn(("second.ts", "import-x/no-cycle"), {(row["path"], row["rule"]) for row in diagnostics})
+
+    def test_deleting_javascript_target_can_introduce_typescript_cycle(self):
+        shutil.copyfile(ROOT / "eslint.config.mjs", self.repo / "eslint.config.mjs")
+        (self.repo / "node_modules").symlink_to(ROOT / "node_modules", target_is_directory=True)
+        write(self.repo, "first.ts", "import { second } from './second.js';\nexport const first = second;\n")
+        write(self.repo, "second.js", "export const second = 2;\n")
+        write(self.repo, "second.ts", "import { first } from './first.js';\nexport const second = first;\n")
+        self.commit("first.ts", "second.js", "second.ts", "eslint.config.mjs")
+        (self.repo / "second.js").rename(self.repo / "previous")
+        git(self.repo, "add", "--update", "second.js")
+
+        diagnostics = self.run_lint("--staged", expected=1)
+        self.assertIn(("first.ts", "import-x/no-cycle"), {(row["path"], row["rule"]) for row in diagnostics})
+
+    def test_javascript_catch_cannot_hide_a_failure_with_a_zero_count(self):
+        shutil.copyfile(ROOT / "eslint.config.mjs", self.repo / "eslint.config.mjs")
+        (self.repo / "node_modules").symlink_to(ROOT / "node_modules", target_is_directory=True)
+        self.commit("eslint.config.mjs")
+        write(self.repo, "count.mjs", "export function count(load) { try { return load(); } catch { return 0; } }\n")
+        diagnostics = self.run_lint(expected=1)
+        self.assertIn("no-restricted-syntax", {item["rule"] for item in diagnostics})
 
     def test_existing_diagnostic_survives_a_line_shift_but_cannot_be_duplicated(self):
         original = "import os\n\ndef value():\n    return 1\n"

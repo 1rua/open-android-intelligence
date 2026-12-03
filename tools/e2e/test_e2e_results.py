@@ -1,14 +1,23 @@
 """通过 CLI、公开场景结果和按需 pytest 入口验证 Android E2E 的反馈。"""
 
 import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from tools.e2e import run as cli
-from tools.e2e.core import AdbAndroidDriver, E2EDeviceError, E2ERuntimeContext, SemanticNode, smart_wait
-from tools.e2e.scenarios import test_failure_drill as failure_drill
+from tools.e2e.core import (
+    AdbAndroidDriver,
+    E2EDeviceError,
+    E2ERuntimeContext,
+    SemanticNode,
+    resolve_toolchains_root,
+    smart_wait,
+)
+from tools.e2e.scenarios import failure_drill
+from tools.e2e.scenarios.test_failure_drill import test_failure_drill as run_live_failure_drill
 
 
 def _node(tag: str) -> SemanticNode:
@@ -71,6 +80,23 @@ def device(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _SnapshotDevice:
     return driver
 
 
+
+def test_quality_cache_does_not_hide_shared_toolchains(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    main = tmp_path / "main"
+    feature = tmp_path / "feature"
+    main.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=main, check=True)
+    subprocess.run(
+        ["git", "-c", "user.email=test@example.invalid", "-c", "user.name=Test", "commit", "--allow-empty", "-m", "基线"],
+        cwd=main, check=True, capture_output=True,
+    )
+    subprocess.run(["git", "worktree", "add", "--detach", str(feature)], cwd=main, check=True, capture_output=True)
+    (main / ".toolchains/android-sdk").mkdir(parents=True)
+    (feature / ".toolchains/code-quality").mkdir(parents=True)
+    monkeypatch.delenv("OAI_TOOLCHAINS_ROOT", raising=False)
+
+    assert resolve_toolchains_root(feature) == main / ".toolchains"
+
 def _passing_scenario(ctx: E2ERuntimeContext) -> None:
     ctx.evidence.record_assertion("测试场景已执行", passed=True)
 
@@ -104,7 +130,7 @@ def test_live_failure_drill_rejects_missing_device(device: _SnapshotDevice, tmp_
     device.online = False
 
     with pytest.raises(AssertionError, match="未发现可用在线 Android 设备"):
-        failure_drill.test_failure_drill()
+        run_live_failure_drill()
 
     report = _read_report(tmp_path / "build/reports/e2e")
     assert report["passed"] is False
@@ -135,19 +161,19 @@ def test_intentional_timeout_is_failed_cli_evidence_and_successful_live_drill(
     assert report["passed"] is False
     assert [step["status"] for step in report["steps"]] == ["PASS", "FAIL"]
     assert "intentional-missing-tag-drill" in report["steps"][1]["error_summary"]
-    failure_drill.test_failure_drill()
+    run_live_failure_drill()
 
 
 def test_live_failure_drill_rejects_timeout_before_first_screen(device: _SnapshotDevice) -> None:
     device.nodes = []
     with pytest.raises(AssertionError, match="等待语义条件超时.*chat-workbench-root"):
-        failure_drill.test_failure_drill()
+        run_live_failure_drill()
 
 
 def test_live_failure_drill_rejects_present_drill_tag(device: _SnapshotDevice) -> None:
     device.nodes.append(_node("intentional-missing-tag-drill"))
     with pytest.raises(AssertionError, match="界面上已找到"):
-        failure_drill.test_failure_drill()
+        run_live_failure_drill()
 
 
 def test_public_result_retains_execution_and_cleanup_failures(device: _SnapshotDevice) -> None:

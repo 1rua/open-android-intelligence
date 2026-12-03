@@ -69,11 +69,11 @@
 
 ### 3.4 源码质量门禁
 
-使用 `make bootstrap` 安装检查工具和 Git 提交钩子。开发时运行 `npm run lint` 检查未提交的源码，提交钩子读取暂存区，CI 使用 `npm run lint -- --base <提交>` 检查提交范围。Rust 检查需要执行 `rustup component add clippy --toolchain 1.90.0`。已有 Node 依赖且只需刷新检查工具时运行 `make quality-tools`。
+使用 `make bootstrap` 安装检查工具、Python 测试依赖和 Git 提交钩子。开发时运行 `npm run lint` 检查未提交的源码，提交钩子读取暂存区，CI 使用 `npm run lint -- --base <提交>` 检查提交范围。Rust 检查需要 Rust 1.90.0 的 `clippy` 和 `wasm32-unknown-unknown` 目标。已有 Node 依赖且只需刷新检查工具时运行 `make quality-tools`。
 
 `npm --silent run lint -- --all --json` 输出全仓诊断。新增规则采用 500 行文件、50 行函数、圈复杂度 10 和控制块嵌套 4 的限值，各工具按对应语言语法计数。增量检查拒绝新增诊断和既有超长文件增长。全仓模式报告所有现存诊断。退出码 `0` 表示通过，`1` 表示发现违规，`2` 表示工具或源码读取失败。
 
-Kotlin、Java、Python、JavaScript/TypeScript、Rust 和 Shell 使用各自的检查器。JavaScript/TypeScript 同时检查仓库内可解析的循环导入。锁定的上游原文和 KaTeX 发行产物继续使用对应来源校验。
+Kotlin、Java、Python、JavaScript/TypeScript、Rust 和 Shell 使用各自的检查器。Python 和 JavaScript/TypeScript 同时检查仓库内可解析的循环导入。锁定的上游原文和 KaTeX 发行产物继续使用对应来源校验。
 
 ---
 

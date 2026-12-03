@@ -12,31 +12,95 @@ from pathlib import Path
 
 JOURNEYS = Path(__file__).resolve().parent
 
-# 记录实际收到的参数，按测试指定的结果响应 adb 与 android layout。
-FAKE_TOOL = """
+# 设备替身在各个子进程间保留页面、输入框和网络状态。
+FAKE_TOOL = r"""
 import json
 import os
+import re
+import shlex
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 name = Path(sys.argv[0]).name
 args = sys.argv[1:]
-config = json.loads(Path(os.environ["JOURNEY_FIXTURE"]).read_text())
+config_file = Path(os.environ["JOURNEY_FIXTURE"])
+config = json.loads(config_file.read_text())
+state_file = config_file.with_name("device-state.json")
+state = json.loads(state_file.read_text()) if state_file.exists() else {
+    "page": "main", "layout": config.get("pages", {}).get("main", []),
+    "radios": config.get("radios", {"wifi": "1", "data": "1"}),
+}
 with Path(config["calls"]).open("a") as calls:
-    calls.write(json.dumps([name, *args]) + "\\n")
+    calls.write(json.dumps([name, *args]) + "\n")
 
 if name == "android":
-    print(config["layout"])
+    print(config.get("layout", json.dumps(state["layout"])))
     sys.exit(config.get("layout_exit", 0))
 if args == ["devices"]:
     print("List of devices attached")
     print(config["devices"])
-if args[:3] == ["shell", "am", "start"]:
+elif args == ["get-devpath"]:
+    print(config.get("devpath", "usb:1-1"))
+elif args[:3] == ["shell", "am", "start"]:
     print(config.get("launch_output", "Status: ok"))
-if args[:2] == ["exec-out", "screencap"]:
-    sys.stdout.buffer.write(b"\\x89PNG\\r\\n\\x1a\\nfixture")
-if args[:1] == ["logcat"]:
+elif args[:2] == ["exec-out", "screencap"]:
+    sys.stdout.buffer.write(b"\x89PNG\r\n\x1a\nfixture")
+elif args[:1] == ["logcat"]:
     print("fixture logcat")
+    if args[1:3] == ["-b", "crash"] and state["page"] == config.get("crash_page"):
+        print("Process: com.openandroidintelligence.mobile, PID: 1234")
+elif args == ["exec-out", "uiautomator", "dump", "/dev/tty"]:
+    tree = ET.Element("hierarchy")
+    layout = json.loads(config["layout"]) if "layout" in config else state["layout"]
+    for node in layout.get("nodes", []) if isinstance(layout, dict) else layout:
+        attrs = {key: str(value).lower() if isinstance(value, bool) else str(value) for key, value in node.items()}
+        if "center" in node:
+            x, y = map(int, re.findall(r"\d+", node["center"]))
+            attrs["bounds"] = f"[{x-5},{y-5}][{x+5},{y+5}]"
+        ET.SubElement(tree, "node", attrs)
+    print(ET.tostring(tree, encoding="unicode"))
+elif args == ["shell", "dumpsys", "connectivity"]:
+    default = config.get("default_network", "none" if set(state["radios"].values()) == {"0"} else "101")
+    print(f"Active default network: {default}")
+elif args[:2] == ["shell", "getprop"]:
+    print(config.get("multisim", ""))
+elif args[:4] == ["shell", "settings", "get", "global"]:
+    if args[4] == "multi_sim_data_call":
+        print(config.get("subscription", "null"))
+    else:
+        settings = {"wifi_on": "wifi", "mobile_data": "data", "mobile_data2": "data"}
+        print(state["radios"].get(settings.get(args[4]), "null"))
+elif args[:2] == ["shell", "svc"] and args[2:] != config.get("skip_radio_effect"):
+    state["radios"][args[2]] = "1" if args[3] == "enable" else "0"
+elif args[:3] == ["shell", "input", "tap"]:
+    page = config.get("transitions", {}).get(state["page"], {}).get(",".join(args[3:]))
+    if page:
+        state.update(page=page, layout=config["pages"][page])
+    elif not config.get("skip_focus_effect"):
+        for field in state["layout"]:
+            if field.get("editable"):
+                field["focused"] = re.findall(r"\d+", field.get("center", "")) == args[3:]
+elif args[:3] == ["shell", "input", "keyevent"]:
+    page = config.get("transitions", {}).get(state["page"], {}).get(args[3])
+    if page:
+        state.update(page=page, layout=config["pages"][page])
+    elif args[3] == "KEYCODE_MOVE_END" and all(key == "KEYCODE_DEL" for key in args[4:]):
+        for field in state["layout"]:
+            if field.get("focused"):
+                field["text"] = ""
+elif args[:3] == ["shell", "input", "text"] and not config.get("skip_input_effect"):
+    for field in state["layout"]:
+        if field.get("focused"):
+            value = shlex.split(args[3])[0].replace("%s", " ")
+            field["text"] = field.get("text", "") + ("•" * len(value) if field.get("password") else value)
+
+elif len(args) == 2 and args[0] == "shell" and args[1].startswith("input tap "):
+    page = config.get("transitions", {}).get(state["page"], {}).get("rapid taps")
+    if page:
+        state.update(page=page, layout=config["pages"][page])
+
+state_file.write_text(json.dumps(state))
 for prefix, exit_code in config.get("adb_failures", []):
     if args[:len(prefix)] == prefix:
         print("fixture command failure", file=sys.stderr)
@@ -44,7 +108,7 @@ for prefix, exit_code in config.get("adb_failures", []):
 """
 
 
-class JourneyCliTest(unittest.TestCase):
+class JourneyCliFixture(unittest.TestCase):
     def setUp(self):
         # 临时输入和产物放在已忽略的回收目录，保留失败现场供复核。
         trash = JOURNEYS.parents[2] / ".worktrees/trash"
@@ -73,7 +137,7 @@ class JourneyCliTest(unittest.TestCase):
         ET.ElementTree(journey).write(self.journeys / filename, encoding="utf-8")
         return {"id": case_id, "name": case_id, "journeyFile": filename}
 
-    def run_suite(self, cases, **config):
+    def run_suite(self, cases, *, serial="test-serial", **config):
         manifest = json.loads((JOURNEYS / "test_plan_manifest.json").read_text(encoding="utf-8"))
         manifest["modules"], manifest["abnormalScenarios"] = cases, []
         (self.journeys / "test_plan_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -81,7 +145,6 @@ class JourneyCliTest(unittest.TestCase):
         fixture.write_text(
             json.dumps(
                 {
-                    "layout": "[]",
                     "devices": "test-serial\tdevice",
                     "calls": str(self.calls_file),
                     **config,
@@ -94,9 +157,9 @@ class JourneyCliTest(unittest.TestCase):
             "ANDROID_CLI_BIN": str(self.bin_dir / "android"),
             "ANDROID_HOME": str(self.root / "sdk"),
             "ANDROID_SDK_ROOT": str(self.root / "sdk"),
-            "ANDROID_SERIAL": "",
+            "ANDROID_SERIAL": serial,
             "JOURNEY_FIXTURE": str(fixture),
-            "PATH": os.pathsep.join((str(self.bin_dir), os.environ.get("PATH", ""))),
+            "PATH": str(self.bin_dir),
             "PYTHONDONTWRITEBYTECODE": "1",
         }
         completed = subprocess.run(
@@ -114,6 +177,24 @@ class JourneyCliTest(unittest.TestCase):
     def json_result(self, path):
         return json.loads((self.report_dir / path).read_text(encoding="utf-8"))
 
+    def calls(self):
+        if not self.calls_file.exists():
+            return []
+        return [json.loads(line) for line in self.calls_file.read_text(encoding="utf-8").splitlines()]
+
+    def markdown(self):
+        return (self.report_dir / "structured_test_report.md").read_text(encoding="utf-8")
+
+    def real_journey(self, pattern):
+        [original] = JOURNEYS.glob(f"{pattern}*.journey.xml")
+        shutil.copyfile(original, self.journeys / original.name)
+        return {"id": pattern, "name": pattern, "journeyFile": original.name}
+
+    def case_result(self, case_id):
+        return self.json_result(f"results/{case_id}.result.json")
+
+
+class JourneyCliTest(JourneyCliFixture):
     def test_missing_visible_label_fails(self):
         # 复用 MOD-02 的可见性断言，布局中没有目标控件。
         case = self.write_journey("MOD-02", ['Verify that the "发送" button is visible'])
@@ -122,14 +203,6 @@ class JourneyCliTest(unittest.TestCase):
         self.assertEqual(result["results"][0]["status"], "FAILED")
         self.assertEqual(result["status"], "FAILED")
         self.assertNotEqual(completed.returncode, 0)
-
-    def calls(self):
-        if not self.calls_file.exists():
-            return []
-        return [json.loads(line) for line in self.calls_file.read_text(encoding="utf-8").splitlines()]
-
-    def markdown(self):
-        return (self.report_dir / "structured_test_report.md").read_text(encoding="utf-8")
 
     def test_quoted_terms_all_need_to_be_visible(self):
         case = self.write_journey("MOD-05", ['Check if "拍照" and "文档选择" are visible'])
@@ -193,7 +266,11 @@ class JourneyCliTest(unittest.TestCase):
         case = self.write_journey(
             "MOD-04", ['Type "Hello Agent, this is an automated test message." into the input field']
         )
-        completed = self.run_suite([case], adb_failures=[(["shell", "input", "text"], 21)])
+        completed = self.run_suite(
+            [case],
+            pages={"main": [{"text": "", "editable": True, "focused": True}]},
+            adb_failures=[(["shell", "input", "text"], 21)],
+        )
         [result] = self.json_result("results/MOD-04.result.json")["results"]
         self.assertIn(
             ["adb", "shell", "input", "text", "Hello%sAgent,%sthis%sis%san%sautomated%stest%smessage."], self.calls()
@@ -243,7 +320,7 @@ class JourneyCliTest(unittest.TestCase):
 
     def test_missing_online_device_is_unverified(self):
         case = self.write_journey("MOD-02", ['Verify that the "发送" button is visible'])
-        completed = self.run_suite([case], devices="offline-fixture\toffline")
+        completed = self.run_suite([case], serial="", devices="offline-fixture\toffline")
         result = self.json_result("results/MOD-02.result.json")
         metadata = self.json_result("metadata.json")
         self.assertEqual(result["status"], "UNVERIFIED")
@@ -272,19 +349,6 @@ class JourneyCliTest(unittest.TestCase):
         self.assertEqual(self.calls(), [])
         self.assertNotEqual(completed.returncode, 0)
 
-    def test_previous_special_case_reports_every_actual_xml_step(self):
-        filename = "MOD-07-platform-settings.journey.xml"
-        shutil.copyfile(JOURNEYS / filename, self.journeys / filename)
-        case = {"id": "MOD-07", "name": "平台设置与安全控制", "journeyFile": filename}
-        completed = self.run_suite([case])
-        result = self.json_result("results/MOD-07.result.json")
-        actions = ET.parse(JOURNEYS / filename).getroot().findall("actions/action")
-        self.assertEqual([step["action"] for step in result["results"]], [action.text.strip() for action in actions])
-        self.assertEqual({step["status"] for step in result["results"]}, {"UNVERIFIED"})
-        self.assertEqual(result["status"], "UNVERIFIED")
-        self.assertFalse(any(call[0] == "android" or call[:3] == ["adb", "shell", "input"] for call in self.calls()))
-        self.assertNotEqual(completed.returncode, 0)
-
     def test_supported_steps_can_pass(self):
         case = self.write_journey(
             "MOD-04",
@@ -294,18 +358,16 @@ class JourneyCliTest(unittest.TestCase):
                 'Verify that the "发送" button is enabled',
             ],
         )
-        layout = {
-            "nodes": [
-                {"contentDescription": "输入消息或 / 命令...", "center": "[20, 30]"},
-                {"text": "发送", "isEnabled": True},
-            ]
-        }
-        completed = self.run_suite([case], layout=json.dumps(layout))
+        layout = [
+            {"content-desc": "输入消息或 / 命令...", "center": "[20, 30]", "text": "", "editable": True},
+            {"text": "发送", "enabled": True},
+        ]
+        completed = self.run_suite([case], pages={"main": layout})
         result = self.json_result("results/MOD-04.result.json")
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(result["status"], "PASSED")
         self.assertEqual([step["status"] for step in result["results"]], ["PASSED"] * 3)
-        self.assertIn(["android", "layout", "--pretty", "--device=test-serial"], self.calls())
+        self.assertIn(["adb", "exec-out", "uiautomator", "dump", "/dev/tty"], self.calls())
         self.assertIn(["adb", "shell", "input", "tap", "20", "30"], self.calls())
         self.assertIn(["adb", "shell", "input", "text", "/help"], self.calls())
         self.assertEqual(self.json_result("metadata.json")["device"], "test-serial")

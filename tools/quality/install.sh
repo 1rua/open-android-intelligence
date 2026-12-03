@@ -3,7 +3,15 @@ set -euo pipefail
 
 cache=.toolchains/code-quality
 python3 -m venv "$cache/venv"
-PIP_CACHE_DIR="$cache/pip-cache" "$cache/venv/bin/python" -m pip install --disable-pip-version-check -r tools/quality/requirements.txt
+python="$cache/venv/bin/python"
+export PIP_CACHE_DIR="$cache/pip-cache"
+"$python" -m pip install --disable-pip-version-check -r tools/quality/requirements.txt
+if [[ "${1:-}" == --with-tests ]]; then
+  # 测试依赖沿用 pyproject.toml 声明，在同一个本地环境中安装。
+  test_packages=$("$python" -c 'import tomllib; print(*tomllib.load(open("pyproject.toml", "rb"))["project"]["optional-dependencies"]["dev"], sep="\n")')
+  mapfile -t test_dependencies <<< "$test_packages"
+  "$python" -m pip install --disable-pip-version-check "${test_dependencies[@]}"
+fi
 
 install_jar() {
   local name=$1 digest=$2 url=$3
