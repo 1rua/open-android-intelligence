@@ -1,0 +1,7 @@
+ruff==0.11.13
+lizard==1.17.31
+pathspec==1.1.1
+Pygments==2.21.0
+shellcheck-py==0.10.0.1
+tree-sitter==0.25.2
+tree-sitter-bash==0.25.1

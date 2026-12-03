@@ -1,0 +1,177 @@
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+ENTRY = ROOT / "tools/code_quality.py"
+
+
+def git(repo, *args):
+    subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+
+def write(repo, path, text):
+    file = repo / path
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(text, encoding="utf-8")
+
+
+class CodeQualityTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="oai-quality-test-")
+        self.addCleanup(directory.cleanup)
+        self.repo = Path(directory.name)
+        shutil.copyfile(ROOT / "pyproject.toml", self.repo / "pyproject.toml")
+        git(self.repo, "init", "-q")
+        git(self.repo, "config", "user.email", "quality@example.invalid")
+        git(self.repo, "config", "user.name", "Quality Test")
+        git(self.repo, "config", "core.hooksPath", ".githooks")
+
+    def enable_hook(self):
+        hooks = self.repo / ".githooks"
+        hooks.mkdir()
+        shutil.copy2(ROOT / ".githooks/pre-commit", hooks / "pre-commit")
+        shutil.copytree(ROOT / "tools/quality", self.repo / "tools/quality", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy2(ENTRY, self.repo / "tools/code_quality.py")
+        tools_path = self.repo / ".toolchains/code-quality"
+        tools_path.mkdir(parents=True)
+        (tools_path / "venv").symlink_to(Path(sys.executable).parent.parent, target_is_directory=True)
+
+    def commit(self, *paths):
+        git(self.repo, "add", "pyproject.toml", *paths)
+        git(self.repo, "commit", "-m", "测试: 提交基线")
+
+    def run_lint(self, *args, expected):
+        result = subprocess.run(
+            [sys.executable, str(ENTRY), "--json", *args], cwd=self.repo, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def test_staged_content_cannot_be_hidden_by_worktree(self):
+        write(self.repo, "example.py", "def value():\n    return 1\n")
+        self.commit("example.py")
+        write(self.repo, "example.py", "import os\n\ndef value():\n    return 2\n")
+        git(self.repo, "add", "example.py")
+        write(self.repo, "example.py", "def value():\n    return 3\n")
+
+        self.assertEqual(self.run_lint(expected=0), [])
+        diagnostics = self.run_lint("--staged", expected=1)
+        self.assertIn(("example.py", "F401"), {(item["path"], item["rule"]) for item in diagnostics})
+
+    def test_git_commit_hook_blocks_the_staged_violation(self):
+        write(self.repo, "example.py", "VALUE = 1\n")
+        self.commit("example.py")
+        self.enable_hook()
+        write(self.repo, "example.py", "import os\n\nVALUE = 2\n")
+        git(self.repo, "add", "example.py")
+        write(self.repo, "example.py", "VALUE = 3\n")
+
+        result = subprocess.run(
+            ["git", "commit", "-m", "测试: 验证钩子拦截"],
+            cwd=self.repo, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("example.py:1: F401:", result.stdout + result.stderr)
+
+    def test_staged_rules_are_used_for_staged_source(self):
+        write(self.repo, "example.py", "VALUE = 1\n")
+        self.commit("example.py")
+        write(self.repo, "example.py", "import os\n\nVALUE = 2\n")
+        git(self.repo, "add", "example.py")
+        (self.repo / "pyproject.toml").write_text("[tool.ruff.lint]\nselect = []\n", encoding="utf-8")
+
+        self.run_lint(expected=0)
+        diagnostics = self.run_lint("--staged", expected=1)
+        self.assertIn("F401", {item["rule"] for item in diagnostics})
+
+    def test_staged_symlink_cannot_replace_a_source_file(self):
+        write(self.repo, "example.py", "VALUE = 1\n")
+        self.commit("example.py")
+        (self.repo / "example.py").rename(self.repo / "original")
+        (self.repo / "example.py").symlink_to("original")
+        git(self.repo, "add", "example.py")
+
+        result = subprocess.run(
+            [sys.executable, str(ENTRY), "--staged"], cwd=self.repo, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("example.py", result.stderr)
+
+    def test_typescript_cycle_is_checked_through_an_unchanged_import(self):
+        shutil.copyfile(ROOT / "eslint.config.mjs", self.repo / "eslint.config.mjs")
+        (self.repo / "node_modules").symlink_to(ROOT / "node_modules", target_is_directory=True)
+        write(self.repo, "first.ts", "import { second } from './second.js';\nexport const first = second;\n")
+        write(self.repo, "second.ts", "export const second = 2;\n")
+        self.commit("first.ts", "second.ts", "eslint.config.mjs")
+        write(self.repo, "second.ts", "import { first } from './first.js';\nexport const second = first;\n")
+        git(self.repo, "add", "second.ts")
+        write(self.repo, "second.ts", "export const second = 2;\n")
+
+        diagnostics = self.run_lint("--staged", expected=1)
+        self.assertIn(("second.ts", "import-x/no-cycle"), {(row["path"], row["rule"]) for row in diagnostics})
+
+    def test_existing_diagnostic_survives_a_line_shift_but_cannot_be_duplicated(self):
+        original = "import os\n\ndef value():\n    return 1\n"
+        write(self.repo, "example.py", original)
+        self.commit("example.py")
+        write(self.repo, "example.py", '"""模块说明。"""\n\n' + original)
+        self.run_lint(expected=0)
+
+        write(self.repo, "example.py", "import os\nimport sys\n\ndef value():\n    return 1\n")
+        diagnostics = self.run_lint(expected=1)
+        unused = [item["line"] for item in diagnostics if item["rule"] == "F401"]
+        self.assertEqual(unused, [2])
+
+    def test_full_audit_counts_unchanged_debt_and_blocks_growth(self):
+        original = "VALUE = 1\n" + "\n" * 500
+        write(self.repo, "example.py", original)
+        self.commit("example.py")
+        self.run_lint(expected=0)
+        self.assertEqual([item["rule"] for item in self.run_lint("--all", expected=1)], ["file-length"])
+
+        write(self.repo, "example.py", original + "\n")
+        self.assertEqual([item["rule"] for item in self.run_lint(expected=1)], ["file-length"])
+
+    def test_committed_range_uses_head_instead_of_working_copy(self):
+        write(self.repo, "example.py", "VALUE = 1\n")
+        self.commit("example.py")
+        write(self.repo, "example.py", "import os\n\nVALUE = 2\n")
+        self.commit("example.py")
+        write(self.repo, "example.py", "VALUE = 3\n")
+
+        diagnostics = self.run_lint("--base", "HEAD^", expected=1)
+        self.assertIn("F401", {item["rule"] for item in diagnostics})
+
+    def test_empty_catches_report_in_kotlin_and_java(self):
+        cache = self.repo / ".toolchains"
+        cache.mkdir()
+        (cache / "code-quality").symlink_to(ROOT / ".toolchains/code-quality", target_is_directory=True)
+        quality = self.repo / "tools/quality"
+        quality.mkdir(parents=True)
+        for name in ("detekt.yml", "checkstyle.xml"):
+            shutil.copyfile(ROOT / "tools/quality" / name, quality / name)
+        write(self.repo, "example.py", "VALUE = 1\n")
+        self.commit("example.py")
+        write(self.repo, "Example.kt", "fun example(action: () -> Unit) { try { action() } catch (ignored: Exception) {} }\n")
+        write(self.repo, "Example.java", "class Example { void check(Runnable action) { try { action.run(); } catch (Exception bad) {} } }\n")
+        diagnostics = self.run_lint(expected=1)
+        rules = {(item["path"], item["rule"]) for item in diagnostics}
+        self.assertTrue({("Example.kt", "EmptyCatchBlock"), ("Example.java", "EmptyCatchBlockCheck")} <= rules, rules)
+
+    def test_function_span_and_exception_rules_are_active_in_python(self):
+        write(self.repo, "example.py", "VALUE = 1\n")
+        self.commit("example.py")
+        function = "def values():\n    return [\n" + "        1,\n" * 50 + "    ]\n"
+        swallowed = "\ndef cleanup():\n    try:\n        values()\n    except Exception:\n        pass\n"
+        write(self.repo, "example.py", function + swallowed)
+        rules = {item["rule"] for item in self.run_lint(expected=1)}
+        self.assertTrue({"function-length", "BLE001", "S110"} <= rules, rules)
+
+
+if __name__ == "__main__":
+    unittest.main()
