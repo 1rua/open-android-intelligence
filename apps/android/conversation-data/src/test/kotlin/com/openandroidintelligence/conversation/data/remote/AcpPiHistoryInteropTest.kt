@@ -209,6 +209,52 @@ class AcpPiHistoryInteropTest {
             .history(SESSION, PageRequest()).records.isEmpty())
     }
 
+    @Test fun `Pi已识别持久消息严格校验归档身份序号和时间`() = runTest {
+        val malformed = listOf(
+            messageRecord(2, "user", listOf(obj("type" to "text", "text" to "正文")),
+                id = "other-history:$SESSION:2"),
+            messageRecord(2, "user", listOf(obj("type" to "text", "text" to "正文")),
+                id = "pi-history:other:2"),
+            messageRecord(2, "user", listOf(obj("type" to "text", "text" to "正文")), id = null),
+            messageRecord(2, "user", listOf(obj("type" to "text", "text" to "正文")),
+                id = "pi-history:$SESSION:3"),
+            messageRecord(JsonValue.JNumber("2.5"), "user", listOf(obj("type" to "text", "text" to "正文")),
+                id = "pi-history:$SESSION:2"),
+            messageRecord(2, "user", listOf(obj("type" to "text", "text" to "正文")),
+                time = JsonValue.JNumber("0.5")),
+            messageRecord(2, "assistant", listOf(obj("type" to "text", "text" to "回复")),
+                time = JsonValue.JNumber("9223372036854775808")),
+        )
+        for (record in malformed) {
+            assertHistoryFailure(PiChannel(obj("events" to listOf(record))),
+                ConversationFailureOrigin.LOCAL, "REMOTE_INVALID_RESPONSE")
+        }
+    }
+
+    @Test fun `Pi未知持久类型和旧ACP通知保持兼容`() = runTest {
+        val unknown = obj("type" to "event", "event" to obj(
+            "type" to "future/message", "seq" to "unknown", "time" to "unknown", "data" to obj(),
+        ))
+        val legacy = obj("method" to "session/update", "params" to obj(
+            "sessionId" to SESSION, "update" to obj("sessionUpdate" to "user_message_chunk"),
+        ))
+        val records = AcpSessionCarrier(PiChannel(obj("events" to listOf(unknown, legacy))), "pi")
+            .history(SESSION, PageRequest()).records
+        assertEquals(listOf(unknown, legacy), records)
+    }
+
+    @Test fun `Pi工具事件的畸形回放数字也报告格式错误`() = runTest {
+        val fraction = JsonValue.JNumber("0.5")
+        for ((time, turn) in listOf(fraction to JsonValue.JNumber("1"), JsonValue.JNumber("0") to fraction)) {
+            val tool = obj("type" to "event", "event" to obj(
+                "type" to "tool/call", "seq" to 2, "time" to time,
+                "data" to obj("turn" to turn, "step" to 1, "callId" to "read", "name" to "read", "arguments" to "{}"),
+            ))
+            assertHistoryFailure(PiChannel(obj("events" to listOf(tool))),
+                ConversationFailureOrigin.LOCAL, "REMOTE_INVALID_RESPONSE")
+        }
+    }
+
     @Test fun `Pi 历史中的畸形事件报告格式错误`() = runTest {
         val malformed = listOf(
             JsonValue.JNumber("42"),
@@ -274,13 +320,14 @@ class AcpPiHistoryInteropTest {
     }
 
     private fun messageRecord(
-        seq: Int,
+        seq: Any,
         role: String,
         blocks: List<JsonValue>,
         provider: String = "pi",
-        id: String = "pi-history:$SESSION:$seq",
+        id: String? = "pi-history:$SESSION:$seq",
         hasSource: Boolean = true,
         eventVisibility: String? = null,
+        time: Any? = 0,
     ): JsonValue {
         val user = role == "user"
         val message = obj("id" to id, "role" to role, "content" to blocks, "source" to
@@ -289,7 +336,7 @@ class AcpPiHistoryInteropTest {
                 user -> obj("kind" to "user")
                 else -> obj("kind" to "model", "provider" to provider)
             })
-        return obj("type" to "event", "event" to obj("type" to "$role/message", "seq" to seq, "time" to 0,
+        return obj("type" to "event", "event" to obj("type" to "$role/message", "seq" to seq, "time" to time,
             "visibility" to eventVisibility, "data" to if (user) message else obj("message" to message)))
     }
 

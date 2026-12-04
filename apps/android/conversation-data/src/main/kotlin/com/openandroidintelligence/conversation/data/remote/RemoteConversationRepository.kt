@@ -366,7 +366,7 @@ class RemoteConversationRepository(
         notifySnapshot: Boolean,
     ): Pair<TimelinePage, RemoteReconciliationSnapshot> {
         current()
-        ensureFollow(conversationId, allowPiHistoryWithoutFollow = carrier.backend == "pi")
+        ensureFollow(conversationId, allowHistoryWithoutFollow = carrier.canReadHistoryAfterOwnershipDenied)
         val firstPage = page.cursor == null
         val shouldNotify = notifySnapshot && firstPage && carrier.backend in setOf("harness", "codex")
         // 身份围栏必须在远端历史读取前捕获，防止在途的旧快照覆盖更新的状态。
@@ -408,9 +408,9 @@ class RemoteConversationRepository(
         if (prepareTimelineSnapshot != null) prepared?.invoke(snapshot) else onTimelineSnapshot(workspace.endpoint.key, id, snapshot)
     }
 
-    private suspend fun ensureFollow(id: String, allowPiHistoryWithoutFollow: Boolean = false) {
+    private suspend fun ensureFollow(id: String, allowHistoryWithoutFollow: Boolean = false) {
         sessionFollows.restoreSharedSubscriptions?.invoke()
-        follows.awaitOpen(id, allowPiHistoryWithoutFollow) { followConversation(id, it) }
+        follows.awaitOpen(id, allowHistoryWithoutFollow) { followConversation(id, it) }
     }
 
     private suspend fun followConversation(id: String, follow: RemoteFollowBindings.Binding) {
@@ -421,7 +421,7 @@ class RemoteConversationRepository(
             questionRemovalsReady.await()
             val sessionId = RemoteLocalIds.decode(id)
             val frames = sessionFollows.open(sessionId)
-            val source = if (carrier.backend == "pi") frames.withPiOpeningFailure(follow.ready) else frames
+            val source = if (carrier.canReadHistoryAfterOwnershipDenied) frames.withOpeningOwnershipFailure(follow.ready) else frames
             source.collect { acceptFollowFrame(id, sessionId, follow.ready, it) }
             if (carrier.supportsAgentQuestions) throw RemoteSessionException("REMOTE_STREAM_CLOSED")
         } catch (cancelled: CancellationException) {
@@ -444,19 +444,19 @@ class RemoteConversationRepository(
         questions.disconnect(id)
         // 先释放旧绑定，再唤醒等待开流的调用方；重试可接收 Host 重发的待答请求。
         if (carrier.supportsAgentQuestions) follows.release(id, follow)
-        val piOwnershipDenied = failure is PiFollowOwnershipDenied
+        val ownershipDenied = failure is FollowOwnershipDenied
         val outcome = when (failure) {
             null -> RemoteSessionException("REMOTE_STREAM_CLOSED")
             is CancellationException -> failure
             else -> {
                 val detail = failure.followFailure()
-                streamFailures[id] = ConversationStreamFailure(id, detail, canRetry = carrier.supportsAgentQuestions || piOwnershipDenied)
+                streamFailures[id] = ConversationStreamFailure(id, detail, canRetry = carrier.supportsAgentQuestions || ownershipDenied)
                 activeConversationChanged()
                 ConversationFailureException(detail).apply { initCause(failure) }
             }
         }
-        // 先发布真实断流状态，再让后续 Pi 请求竞争新的订阅。
-        if (piOwnershipDenied) follows.release(id, follow)
+        // 先发布真实断流状态，再让后续历史请求竞争新的订阅。
+        if (ownershipDenied) follows.release(id, follow)
         follow.ready.completeExceptionally(outcome)
     }
 

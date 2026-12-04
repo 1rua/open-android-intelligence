@@ -1,7 +1,9 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.model.AttachmentDraftId
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.TimelineMessage
+import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.gateway.schema.JsonValue
 
 private val codexUserArchiveSource = obj("kind" to "user")
@@ -81,6 +83,73 @@ internal fun JsonValue.hasHiddenCodexArchiveBody(): Boolean =
         it.text("type") in ASSISTANT_BODY_BLOCK_TYPES && RemoteBodyVisibility.isHidden(it)
     }
 
+/** 附件和工具已确认的行也可能从未确认正文。 */
+internal fun TimelineMessage.lacksVerifiedCodexBody(): Boolean = hasUnverifiedBody && state != "STREAMING" &&
+    (bodyVisibilityRevision == 0L || parts.codexBodyText().isBlank())
+
+/** 为核对正文前缀，只读取所有可见正文块均通过来源校验的归档。 */
+internal fun JsonValue.verifiedCodexArchiveText(): String {
+    val message = at("event")?.at("data")?.at("message") ?: return ""
+    val parts = mutableListOf<MessagePart.Text>()
+    for (block in message.archiveBlocks()) {
+        if (block.text("type") !in TEXT_BLOCK_TYPES || !RemoteBodyVisibility.allowsAssistantBody(block)) continue
+        val text = block.text("text")?.takeIf(String::isNotEmpty) ?: continue
+        if (!RemoteBodyVisibility.hasAssistantBlockSource(block)) return ""
+        parts += MessagePart.Text(text)
+    }
+    return ContextInjectionFilter.sanitizeParts(parts).parts.codexBodyText()
+}
+
+private fun List<MessagePart>.codexBodyText(): String = filterIsInstance<MessagePart.Text>().joinToString("") { it.value }
+
+/** Codex 的归档序号和轮次号在本次快照内对应，完成记录必须在正文之后。 */
+internal class CodexArchiveCompletion(private val history: RemoteHistoryPage) {
+    private val completedTurns by lazy { history.records.mapNotNull { it.completedCodexTurn() }.toMap() }
+
+    fun confirms(record: JsonValue, previous: TimelineMessage): Boolean {
+        if (previous.generationId != null && previous.generationId == history.activeGenerationId) return false
+        val event = record.at("event") ?: return false
+        val turn = event.at("data")?.number("turn") ?: return false
+        val seq = event.number("seq") ?: return false
+        return completedTurns[turn]?.let { it > seq } == true
+    }
+}
+
+private fun JsonValue.completedCodexTurn(): Pair<Long, Long>? {
+    val event = at("event") ?: return null
+    if (text("type") != "event" || event.text("type") != "turn/end") return null
+    if (RemoteBodyVisibility.isHidden(this) || RemoteBodyVisibility.isHidden(event)) return null
+    val data = event.at("data") ?: return null
+    if (data.at("reason")?.text("kind") != "completed") return null
+    val turn = data.number("turn") ?: return null
+    val seq = event.number("seq") ?: return null
+    return turn to seq
+}
+
+internal fun RemoteTimelineProjection.completeCodexArchiveStream(
+    previous: TimelineMessage,
+    record: JsonValue,
+    completion: CodexArchiveCompletion,
+): TimelineMessage? {
+    if (previous.state != "STREAMING" || !completion.confirms(record, previous)) return null
+    val prefix = previous.parts.codexBodyText()
+    if (prefix.isBlank()) return null
+    val body = record.verifiedCodexArchiveText()
+    if (!body.startsWith(prefix)) return null
+    // 在同一消息内补齐已核对的后缀，沿用实时身份和原有分段位置。
+    val lastText = previous.parts.indexOfLast { it is MessagePart.Text }
+    val parts = previous.parts.mapIndexed { index, part ->
+        if (index == lastText && part is MessagePart.Text) MessagePart.Text(part.value + body.substring(prefix.length)) else part
+    }
+    return previous.copy(parts = parts, rawParts = null, state = "CONFIRMED", contentRevision = nextRevision(),
+        hasUnverifiedBody = false, verifiedBodyRevision = null)
+}
+
+internal fun TimelineMessage.withPriorCodexAttachments(previous: TimelineMessage): TimelineMessage {
+    val attachments = previous.parts.filterIsInstance<MessagePart.Attachment>()
+    return copy(parts = parts.addArchiveAttachments(attachments), rawParts = rawParts?.addArchiveAttachments(attachments))
+}
+
 /** 在已核验的归档行中，只取普通历史同样允许展示的附件。 */
 internal fun RemoteTimelineProjection.mergeCodexArchiveAttachments(
     row: TimelineMessage,
@@ -99,8 +168,8 @@ internal fun RemoteTimelineProjection.mergeCodexArchiveAttachments(
 }
 
 private fun List<MessagePart>.addArchiveAttachments(attachments: List<MessagePart.Attachment>): List<MessagePart> {
-    val ids = filterIsInstance<MessagePart.Attachment>().mapTo(mutableSetOf()) { it.draftId }
-    return this + attachments.filter { ids.add(it.draftId) }
+    val ids = mutableSetOf<AttachmentDraftId>()
+    return (this + attachments).filter { it !is MessagePart.Attachment || ids.add(it.draftId) }
 }
 
 private fun JsonValue.archiveBlocks(): List<JsonValue> = array("content") ?: array("input").orEmpty()

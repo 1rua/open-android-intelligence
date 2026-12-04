@@ -1,8 +1,10 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
+import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.TimelineMessage
@@ -231,6 +233,91 @@ class CodexHistoryRepositoryTest {
         }
     }
 
+    @Test fun `重开后归档为未确认正文的图片行补齐正文和图片`() = runTest {
+        val clientId = ClientMessageId("fixture-request")
+        val step = NativeExecutionStep("read", "old-event", "read_file", "{}", "已有工具结果", NativeExecutionStatus.COMPLETED)
+        lateinit var cached: TimelineMessage
+        withRepository({ history(listOf(assistant(2, "reply", image("old-image")))) }) { repository ->
+            cached = repository.timeline(LOCAL, PageRequest()).messages.single()
+                .copy(clientMessageId = clientId, executionSteps = listOf(step))
+            assertTrue(cached.hasUnverifiedBody)
+            assertTrue(cached.parts.none { it is MessagePart.Text })
+            assertEquals(listOf(RemoteLocalIds.encode("old-image")), cached.imageIds())
+        }
+
+        val records = listOf(assistant(3, "reply", text("完整归档回答。"), image("new-image"), image("new-image")))
+        val channel = CodexHistoryChannel(generation = 2L) { history(records) }
+        withRepository(channel, readCodexArchiveEvidence = { _, _ ->
+            CodexArchiveEvidence(visibleRows = mapOf("reply" to cached))
+        }) { repository ->
+            val expectedImages = listOf("new-image", "old-image").map(RemoteLocalIds::encode).sorted()
+            repeat(2) {
+                val row = repository.timeline(LOCAL, PageRequest()).messages.single()
+                assertEquals(listOf(MessagePart.Text("完整归档回答。")), row.parts.filterIsInstance<MessagePart.Text>())
+                assertEquals(expectedImages, row.imageIds().sorted())
+                assertEquals(cached.timestamp, row.timestamp)
+                assertEquals(clientId, row.clientMessageId)
+                assertEquals(listOf(step), row.executionSteps)
+                assertEquals(false, row.hasUnverifiedBody)
+            }
+        }
+    }
+
+    @Test fun `重连后只用同轮已完成归档补齐实时前缀`() = runTest {
+        val oldChannel = CodexHistoryChannel { history(emptyList()) }
+        val events = mutableListOf<VerifiedConversationEvent>()
+        withRepository(oldChannel, onEvent = { events += it }) { repository ->
+            repository.timeline(LOCAL, PageRequest())
+            oldChannel.emitItem(agentItem("第一句。", "turnId" to "native-turn"), completed = false)
+            runCurrent()
+        }
+        val cached = events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message
+        assertEquals("STREAMING", cached.state)
+
+        val reply = assistant(3, "reply", text("第一句。第二句。"))
+        val ended = record(8, "turn/end", obj("turn" to 1, "reason" to obj("kind" to "completed")))
+        var records = listOf(reply)
+        val channel = CodexHistoryChannel(generation = 2L) { history(records) }
+        withRepository(channel, readCodexArchiveEvidence = { _, _ ->
+            CodexArchiveEvidence(visibleRows = mapOf("reply" to cached))
+        }) { repository ->
+            assertEquals(cached, repository.timeline(LOCAL, PageRequest()).messages.single())
+            records = listOf(assistant(3, "reply", text("不同的归档回答。")), ended)
+            assertEquals(cached, repository.timeline(LOCAL, PageRequest()).messages.single())
+            records = listOf(reply, record(8, "turn/end", obj("turn" to 2, "reason" to obj("kind" to "completed"))))
+            assertEquals(cached, repository.timeline(LOCAL, PageRequest()).messages.single())
+
+            records = listOf(reply, ended)
+            val rows = repository.timeline(LOCAL, PageRequest()).messages
+            assertEquals(listOf("assistant: 第一句。第二句。"), rows.contents())
+            assertEquals("CONFIRMED", rows.single().state)
+        }
+    }
+
+    @Test fun `无媒体源时完成归档补齐实时半句并保留轮次身份`() = runTest {
+        var records = emptyList<JsonValue>()
+        val channel = CodexHistoryChannel { history(records) }
+        withRepository(channel, withMediaSource = false) { repository ->
+            repository.timeline(LOCAL, PageRequest())
+            channel.emitItem(agentItem("第一句。", "turnId" to "native-turn"), completed = false)
+            runCurrent()
+            records = listOf(
+                assistant(3, "reply", text("第一句。第二句。")),
+                record(8, "turn/end", obj("turn" to 1, "reason" to obj("kind" to "completed"))),
+            )
+            val completed = repository.timeline(LOCAL, PageRequest()).messages.single()
+            assertEquals(listOf(MessagePart.Text("第一句。第二句。")), completed.parts)
+            assertEquals("native-turn", completed.generationId)
+            assertEquals("CONFIRMED", completed.state)
+
+            channel.emitItem(agentItem("实时确认的完整答案。", "turnId" to "native-turn"))
+            runCurrent()
+            val live = repository.timeline(LOCAL, PageRequest()).messages.single()
+            assertEquals(listOf(MessagePart.Text("实时确认的完整答案。")), live.parts)
+            assertEquals("native-turn", live.generationId)
+        }
+    }
+
     @Test fun `归档补图同时保留镜像的原始分段`() = runTest {
         val cached = TimelineMessage("reply", "assistant", listOf(MessagePart.Text("已验证正文")), 5L,
             conversationId = ConversationId(LOCAL), contentRevision = 20L, bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE,
@@ -290,6 +377,7 @@ class CodexHistoryRepositoryTest {
         channel: CodexHistoryChannel,
         onEvent: (VerifiedConversationEvent) -> Unit = {},
         allocateRevision: (() -> Long)? = null,
+        withMediaSource: Boolean = true,
         readCodexArchiveEvidence: suspend (String, Set<String>) -> CodexArchiveEvidence = { _, _ -> CodexArchiveEvidence() },
         test: suspend (RemoteConversationRepository) -> Unit,
     ) {
@@ -301,7 +389,7 @@ class CodexHistoryRepositoryTest {
         val workspace = RemoteWorkspace(endpoint, "/fixture", setOf(THREAD))
         val repository = RemoteConversationRepository(
             carrier, workspace, backgroundScope, { LOCAL },
-            mediaSource = RemoteAuthenticatedMediaSource(carrier, workspace) { true },
+            mediaSource = if (withMediaSource) RemoteAuthenticatedMediaSource(carrier, workspace) { true } else null,
             onEvent = { _, event -> onEvent(event) }, allocateProjectionRevision = allocateRevision,
         ).apply { bindCodexArchiveEvidence(readCodexArchiveEvidence) }
         try {

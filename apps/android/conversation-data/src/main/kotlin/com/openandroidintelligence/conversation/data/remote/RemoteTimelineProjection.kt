@@ -27,7 +27,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     var terminalGeneration: Pair<String, GenerationState>? = null
         private set
     private var revision = 0L
-    private fun nextRevision(): Long = (allocateRevision?.invoke() ?: (revision + 1L)).also { revision = it }
+    internal fun nextRevision(): Long = (allocateRevision?.invoke() ?: (revision + 1L)).also { revision = it }
     private var lastSeq: Long? = null
     private val quickControl = RemoteQuickControlProjection(nativeSessionId)
     val projectedQuickControl = quickControl.snapshot

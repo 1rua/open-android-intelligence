@@ -693,13 +693,11 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         withContext(ioDispatcher) { documents.transaction { codexArchiveEvidence(id, messageIds) } }
 
     private fun codexArchiveEvidence(id: String, messageIds: Set<String>): CodexArchiveEvidence {
-        val rows = messageIds.mapNotNull { messageId ->
-            documents.readTimelineMessage(id, messageId)?.let { messageId to decodeMessage(it) }
-        }.toMap()
-        val retractions = activeProjectionRetractions(id, messageIds, rows::get)
+        val (rows, unavailableRows) = documents.readCodexArchiveRows(id, messageIds, ::decodeMessage)
+        val retractions = activeProjectionRetractions(id, messageIds - unavailableRows, rows::get)
         val visibleRows = rows.filterValues { it.id !in retractions && !isTombstoned(id, it.id) }
             .mapNotNull { (messageId, row) -> row.codexArchiveBaseline(id)?.let { messageId to it } }.toMap()
-        return CodexArchiveEvidence(retractions, visibleRows)
+        return CodexArchiveEvidence(retractions, visibleRows, unavailableRows = unavailableRows)
     }
 
     private fun activeProjectionRetractions(

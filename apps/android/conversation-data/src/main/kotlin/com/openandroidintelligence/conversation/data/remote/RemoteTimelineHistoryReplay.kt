@@ -20,6 +20,7 @@ internal data class ReplayedRemoteTimeline(val page: TimelinePage, val messages:
 data class CodexArchiveEvidence(
     val retractions: Map<String, Long> = emptyMap(),
     val visibleRows: Map<String, TimelineMessage> = emptyMap(),
+    val unavailableRows: Set<String> = emptySet(),
 )
 
 /** 在仓储的会话锁和投影锁内回放历史，并读取同一时点的可见消息和轮次补丁。 */
@@ -32,13 +33,16 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
 ): ReplayedRemoteTimeline {
     val acceptedPageIds = linkedSetOf<String>()
     val retractions = linkedMapOf<String, Long>()
+    val archiveCompletion by lazy { CodexArchiveCompletion(history) }
     history.records.forEachIndexed { index, record ->
         val id = history.codexArchiveFallbackMessageId(index)
-        if (id != null && replayCodexArchiveFallback(id, record, mediaRead, archiveEvidence, retractions)) {
-            return@forEachIndexed
+        val replay = {
+            accept(record, history = true, historyRead = mediaRead, historyOrigin = history.origin, projectQuickControl = firstPage)
         }
-        accept(record, history = true, historyRead = mediaRead, historyOrigin = history.origin, projectQuickControl = firstPage)
-            .forEach { event -> recordPageVisibility(event, acceptedPageIds, retractions) }
+        val events = if (id == null) replay() else {
+            replayCodexArchiveFallback(id, record, mediaRead, archiveEvidence, retractions, archiveCompletion, replay)
+        }
+        events.forEach { event -> recordPageVisibility(event, acceptedPageIds, retractions) }
     }
     finishHistoricalReplay(
         historyRead = mediaRead,
@@ -63,23 +67,44 @@ private fun RemoteTimelineProjection.replayCodexArchiveFallback(
     mediaRead: Long?,
     evidence: CodexArchiveEvidence?,
     retractions: MutableMap<String, Long>,
-): Boolean {
+    archiveCompletion: CodexArchiveCompletion,
+    replay: () -> List<VerifiedConversationEvent>,
+): List<VerifiedConversationEvent> {
+    // 单行镜像无法核验时不靠旧归档推断可见性，已有实时行仍由实时证据决定。
+    if (evidence?.unavailableRows?.contains(id) == true) return emptyList()
     val previous = verifiedCodexArchiveBaseline(id, evidence?.visibleRows?.get(id))
     val revision = codexArchiveRetraction(id, evidence, retractions)
     if (revision >= 0L) {
         // 只用已验证正文的原版本比较撤回，避免附件补齐抬高可见性版本。
         retractions[id] = revision
-        if (revision >= (previous?.bodyVisibilityRevision ?: 0L)) return true
+        if (revision >= (previous?.bodyVisibilityRevision ?: 0L)) return emptyList()
     }
     // 明确隐藏正文时沿用普通历史的逐块过滤，不沿用此前的已验证正文。
-    if (previous == null || record.hasHiddenCodexArchiveBody()) return false
-    rows[id] = mergeCodexArchiveAttachments(previous, record, mediaRead)
-    return true
+    if (previous == null || record.hasHiddenCodexArchiveBody()) return replay()
+    if (previous.lacksVerifiedCodexBody() && record.verifiedCodexArchiveText().isNotBlank()) {
+        return replayCodexArchiveBody(previous, replay)
+    }
+    val completed = completeCodexArchiveStream(previous, record, archiveCompletion)
+    rows[id] = mergeCodexArchiveAttachments(completed ?: previous, record, mediaRead)
+    return emptyList()
+}
+
+private fun RemoteTimelineProjection.replayCodexArchiveBody(
+    previous: TimelineMessage,
+    replay: () -> List<VerifiedConversationEvent>,
+): List<VerifiedConversationEvent> {
+    // 冷启动时先让普通回放读取已核验的镜像基线，沿用时间、发送身份和工具结果。
+    val before = rows.getOrPut(previous.id) { previous }
+    val events = replay()
+    val restored = rows[previous.id] ?: return events
+    if (restored !== before) rows[restored.id] = restored.withPriorCodexAttachments(previous)
+    return events
 }
 
 private fun RemoteTimelineProjection.verifiedCodexArchiveBaseline(id: String, cached: TimelineMessage?): TimelineMessage? =
     rows[id]?.takeIf {
-        hasLiveTimelineRow(id) || (cached != null && it.bodyVisibilityRevision >= cached.bodyVisibilityRevision)
+        hasLiveTimelineRow(id) || (cached?.let { row -> it.bodyVisibilityRevision >= row.bodyVisibilityRevision }
+            ?: it.lacksVerifiedCodexBody())
     } ?: cached
 
 private fun RemoteTimelineProjection.codexArchiveRetraction(

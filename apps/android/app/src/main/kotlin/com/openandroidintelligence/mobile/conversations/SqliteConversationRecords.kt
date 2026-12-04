@@ -145,14 +145,9 @@ internal class SqliteConversationRecords(
         } finally { stored.fill(0) }
     }
 
-    /** 按消息身份读单行，不读取同一会话中的其他记录。 */
-    fun readTimelineMessage(conversationId: String, messageId: String): JsonValue.JObject? = transaction {
-        val bytes = readRecord(timelineMessagePrefix(conversationId) + messageId) ?: return@transaction null
-        try {
-            val row = JsonFields.obj(Json.parse(bytes.decodeToString())) ?: error("MIRROR_CORRUPTED")
-            check(JsonFields.string(row, "id") == messageId) { "MIRROR_CORRUPTED" }
-            row
-        } finally { bytes.fill(0) }
+    /** 按消息身份读单行明文，调用方负责解码和清零。 */
+    fun readTimelineMessageRecord(conversationId: String, messageId: String): ByteArray? = transaction {
+        readRecord(timelineMessagePrefix(conversationId) + messageId)
     }
 
     private fun readRecord(key: String): ByteArray? {

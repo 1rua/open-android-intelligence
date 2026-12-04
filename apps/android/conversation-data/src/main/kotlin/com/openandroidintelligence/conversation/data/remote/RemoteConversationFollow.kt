@@ -19,6 +19,10 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 
+/** 宿主为这两个后端的存档读取提供独立授权。 */
+internal val RemoteSessionCarrier.canReadHistoryAfterOwnershipDenied: Boolean
+    get() = backend == "pi" || backend == "antigravity"
+
 /** 同一会话共享一次开流，释放时只移除对应的绑定。 */
 internal class RemoteFollowBindings(private val scope: CoroutineScope) {
     class Binding {
@@ -28,7 +32,7 @@ internal class RemoteFollowBindings(private val scope: CoroutineScope) {
 
     private val sessions = ConcurrentHashMap<String, Binding>()
 
-    suspend fun awaitOpen(id: String, allowPiHistoryWithoutFollow: Boolean, follow: suspend (Binding) -> Unit) {
+    suspend fun awaitOpen(id: String, allowHistoryWithoutFollow: Boolean, follow: suspend (Binding) -> Unit) {
         val binding = sessions.computeIfAbsent(id) {
             val next = Binding()
             next.job = scope.launch(start = CoroutineStart.LAZY) { follow(next) }
@@ -43,8 +47,8 @@ internal class RemoteFollowBindings(private val scope: CoroutineScope) {
         try {
             binding.ready.await()
         } catch (failure: ConversationFailureException) {
-            if (!allowPiHistoryWithoutFollow || failure.cause !is PiFollowOwnershipDenied) throw failure
-            GatewayLog.w("RemotePiHistory", "stage=stream.open origin=REMOTE code=CURSOR_SESSION_OWNED")
+            if (!allowHistoryWithoutFollow || failure.cause !is FollowOwnershipDenied) throw failure
+            GatewayLog.w("RemoteSessionHistory", "stage=stream.open origin=REMOTE code=CURSOR_SESSION_OWNED")
         }
     }
 
@@ -53,13 +57,17 @@ internal class RemoteFollowBindings(private val scope: CoroutineScope) {
     }
 }
 
-internal class PiFollowOwnershipDenied(val rejection: RemoteRpcException) : IllegalStateException(rejection.code, rejection)
+internal class FollowOwnershipDenied(
+    val rejection: RemoteRpcException,
+) : IllegalStateException(rejection.code, rejection)
 
-/** 仅接收开流前由认证 RPC 返回的拒绝，投影或实时帧中的同名错误不参与历史降级。 */
-internal fun Flow<RemoteFollowFrame>.withPiOpeningFailure(ready: Deferred<Unit>): Flow<RemoteFollowFrame> = catch { cause ->
+/** 仅接收认证 RPC 在开流阶段返回的拒绝，投影或实时帧中的同名错误不参与历史降级。 */
+internal fun Flow<RemoteFollowFrame>.withOpeningOwnershipFailure(
+    ready: Deferred<Unit>,
+): Flow<RemoteFollowFrame> = catch { cause ->
     if (!ready.isCompleted && cause is RemoteRpcException && cause.origin == RemoteRpcFailureOrigin.REMOTE &&
         cause.deliveryOutcome == RemoteDeliveryOutcome.REJECTED && cause.code == "CURSOR_SESSION_OWNED"
-    ) throw PiFollowOwnershipDenied(cause)
+    ) throw FollowOwnershipDenied(cause)
     throw cause
 }
 
@@ -102,7 +110,7 @@ internal fun JsonValue.sessionErrorArgs(sessionId: String): List<JsonValue>? {
 }
 
 internal fun Exception.followFailure(): ConversationFailure {
-    if (this is PiFollowOwnershipDenied) return rejection.followFailure().copy(code = rejection.code)
+    if (this is FollowOwnershipDenied) return rejection.followFailure().copy(code = rejection.code)
     if (this is RemoteRpcException && origin == RemoteRpcFailureOrigin.LOCAL_TRANSPORT && code == "RPC_TIMEOUT") {
         return ConversationFailure(ConversationFailureOrigin.UNKNOWN, code)
     }

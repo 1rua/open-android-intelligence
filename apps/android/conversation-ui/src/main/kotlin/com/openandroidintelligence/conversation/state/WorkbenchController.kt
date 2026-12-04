@@ -2605,7 +2605,7 @@ class WorkbenchController(
                 pruneConfirmedAssistantDuplicates(message)
             }
             ingestMirroredMessage(threadId, message, presentationOrigin = StreamPresentationOrigin.SNAPSHOT)
-        }
+        } else timelineEvents.mergeSnapshotAttachments(message)
     }
 
     private fun projectRemoteHistoryMessage(threadId: String, rawMessage: TimelineMessage): TimelineMessage? {
@@ -6001,7 +6001,7 @@ class WorkbenchController(
         } else false
         if (shouldIngest) {
             ingestMirroredMessage(threadId, message, presentationOrigin = StreamPresentationOrigin.SNAPSHOT)
-        }
+        } else timelineEvents.mergeSnapshotAttachments(message)
         return matched
     }
 

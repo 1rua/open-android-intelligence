@@ -11,12 +11,12 @@ internal fun List<JsonValue>.withPiHistorySources(sessionId: String): List<JsonV
 private fun JsonValue.JObject.withPiHistorySource(messagePrefix: String): JsonValue.JObject {
     if (!isPiDurableRecord()) return this
     val event = requiredPiHistoryObject("event")
-    val role = event.piHistoryRole() ?: return this
+    val role = event.piHistoryRole()
+    val sequence = event.piHistorySequence(hasMessage = role != null)
+    if (role == null) return this
     val data = event.requiredPiHistoryObject("data")
     val message = if (role == "user") data else data.requiredPiHistoryObject("message")
-    val id = message.requiredText("id")
-    if (!id.startsWith("pi-history:")) return this
-    event.validatePiHistorySequence(id, messagePrefix)
+    validatePiHistoryId(message.requiredText("id"), messagePrefix, sequence)
     if (message.text("role") != role || listOf(this, event, data, message).any { RemoteBodyVisibility.isHidden(it) }) return this
     val updatedMessage = message.withPiArchiveBody(role)
     if (updatedMessage === message) return this
@@ -37,11 +37,26 @@ private fun JsonValue.piHistoryRole(): String? = when (requiredText("type")) {
     else -> null
 }
 
-private fun JsonValue.validatePiHistorySequence(id: String, messagePrefix: String) {
-    val sequence = (at("seq") as? JsonValue.JNumber)?.raw?.toLongOrNull()
+private fun validatePiHistoryId(id: String, messagePrefix: String, sequence: Long?) {
     if (sequence == null || sequence < 0 || id != "$messagePrefix$sequence") {
         throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
     }
+}
+
+/** 正文和工具回放共用这些数值字段，扩展事件仍可省略字段。 */
+private fun JsonValue.piHistorySequence(hasMessage: Boolean): Long? {
+    at("data")?.piHistoryLong("turn")
+    val time = piHistoryLong("time")
+    if (hasMessage && at("time") != null && time == null) {
+        throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
+    }
+    return piHistoryLong("seq")
+}
+
+private fun JsonValue.piHistoryLong(field: String): Long? = try {
+    number(field)
+} catch (invalid: ArithmeticException) {
+    throw RemoteSessionException("REMOTE_INVALID_RESPONSE").apply { initCause(invalid) }
 }
 
 private fun JsonValue.JObject.withPiArchiveBody(role: String): JsonValue.JObject {

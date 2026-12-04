@@ -6,6 +6,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import com.openandroidintelligence.conversation.model.AttachmentDraftId
 import com.openandroidintelligence.conversation.model.CatalogVersion
 import com.openandroidintelligence.conversation.model.ConversationFailure
 import com.openandroidintelligence.conversation.model.ConversationFailureException
@@ -23,12 +24,14 @@ import com.openandroidintelligence.conversation.ports.ConversationPage
 import com.openandroidintelligence.conversation.ports.ConversationRepository
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.MessageBatch
+import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.state.AwaitableWorkbenchPersistence
+import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchCheckpoint
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import kotlinx.coroutines.CompletableDeferred
@@ -38,6 +41,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.emptyFlow
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -70,6 +74,48 @@ class WorkbenchNativeHistoryUiTest {
         open(HISTORY)
 
         assertHistoryVisible()
+    }
+
+    @Test
+    fun `同一正文修订的历史补图仍进入工作台`() {
+        repository.replies[HISTORY] = Result.success(historyPage(answerRevision = 5L))
+        showWorkbench()
+        open(HISTORY)
+
+        retryWithArchiveImage(answerRevision = 5L)
+
+        assertHistoryVisible()
+        assertAnswerImages("archive-image")
+    }
+
+    @Test
+    fun `过期历史补图不会覆盖已显示的新修订正文`() {
+        repository.replies[HISTORY] = Result.success(historyPage(answerRevision = 6L))
+        showWorkbench()
+        open(HISTORY)
+
+        retryWithArchiveImage(answerRevision = 5L, answer = "旧归档正文")
+
+        assertHistoryVisible()
+        assertAnswerImages()
+    }
+
+    private fun retryWithArchiveImage(answerRevision: Long, answer: String = ANSWER) {
+        val page = historyPage(answerRevision)
+        val (prompt, reply) = page.messages
+        val parts = listOf(MessagePart.Text(answer), MessagePart.Attachment(AttachmentDraftId("archive-image"), "archive.png", "image/png"))
+        compose.runOnIdle {
+            repository.replies[HISTORY] = Result.success(page.copy(messages = listOf(prompt, reply.copy(parts = parts))))
+            controller.retryTimeline()
+        }
+    }
+
+    private fun assertAnswerImages(vararg ids: String) {
+        compose.runOnIdle {
+            val state = controller.state.value.displayedTimeline as Loadable.Ready
+            val entry = state.value.single { it.key == "answer" }
+            assertEquals(ids.toList(), entry.attachments.map { it.draftId })
+        }
     }
 
     @Test
@@ -258,9 +304,10 @@ class WorkbenchNativeHistoryUiTest {
 
     private fun historyNotReturned(): Result<TimelinePage> = Result.failure(IllegalStateException("REMOTE_HISTORY_NOT_RETURNED"))
 
-    private fun historyPage() = TimelinePage(listOf(
+    private fun historyPage(answerRevision: Long? = null) = TimelinePage(listOf(
         TimelineMessage("prompt", "user", listOf(MessagePart.Text(PROMPT)), 1L, conversationId = ConversationId(HISTORY)),
-        TimelineMessage("answer", "assistant", listOf(MessagePart.Text(ANSWER)), 2L, conversationId = ConversationId(HISTORY)),
+        TimelineMessage("answer", "assistant", listOf(MessagePart.Text(ANSWER)), 2L, conversationId = ConversationId(HISTORY),
+            bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE, contentRevision = answerRevision),
     ), null)
 
     private class HistoryDisk : AwaitableWorkbenchPersistence {
