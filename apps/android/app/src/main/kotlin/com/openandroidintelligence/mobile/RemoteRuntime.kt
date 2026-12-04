@@ -2137,7 +2137,7 @@ class RemoteRuntime(
                 prepareTimelineSnapshotReconciliation(local.scope, key, conversationId)
             },
             allocateProjectionRevision = local.mirror.openRemoteProjectionSource(),
-        ).apply { bindHistoryRetractions(local.mirror::readProjectionRetractions) }
+        ).apply { bindCodexArchiveEvidence(local.mirror::readCodexArchiveEvidence) }
         return OnlineWorkspaceBinding(mediaSource, realAttachments, repo, attachmentDraftState)
     }
 

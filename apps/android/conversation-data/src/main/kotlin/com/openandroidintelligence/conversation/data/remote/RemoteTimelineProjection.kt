@@ -1725,9 +1725,6 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         else -> emptyList()
     }
 
-    private fun allowsCodexItemBody(params: JsonValue, item: JsonValue): Boolean =
-        RemoteBodyVisibility.allowsAssistantBody(params) && RemoteBodyVisibility.allowsAssistantBody(item)
-
     private fun projectCodexAgentItem(
         params: JsonValue,
         item: JsonValue,
@@ -2385,6 +2382,12 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             presentationOrigin,
         ))
     }
+
+    internal fun projectArchiveAttachments(blocks: List<JsonValue>, row: TimelineMessage, revision: RemoteMediaRevision) =
+        extractMessageBlocks(
+            blocks, emptyList(), false, revision, row.id, row.orderSequence ?: 0L, row.generationId,
+            Source(historical = true, time = row.timestamp, historyRead = revision.historyRead),
+        ).parts.filterIsInstance<MessagePart.Attachment>()
 
     private data class ExtractedMessageContent(
         val parts: List<MessagePart>,
@@ -3195,9 +3198,6 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
 private val ACP_CONTENT_AFTER_FAILURE_KINDS = setOf(
     "agent_message_chunk", "agent_message", "agent_thought_chunk", "agent_thought", "tool_call",
 )
-internal val ATTACHMENT_BLOCK_TYPES = setOf("image", "file")
-private val TEXT_BLOCK_TYPES = setOf("text", "input_text", "output_text")
-private val ASSISTANT_BODY_BLOCK_TYPES = TEXT_BLOCK_TYPES + setOf("reasoning", "thinking", "thought")
 private val ASSISTANT_BODY_DELTA_TYPES = setOf("text-delta", "reasoning-delta", "thinking-delta", "thought-delta")
 
 private val TOOL_USE_BLOCK_TYPES = setOf(

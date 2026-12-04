@@ -145,6 +145,16 @@ internal class SqliteConversationRecords(
         } finally { stored.fill(0) }
     }
 
+    /** 按消息身份读单行，不读取同一会话中的其他记录。 */
+    fun readTimelineMessage(conversationId: String, messageId: String): JsonValue.JObject? = transaction {
+        val bytes = readRecord(timelineMessagePrefix(conversationId) + messageId) ?: return@transaction null
+        try {
+            val row = JsonFields.obj(Json.parse(bytes.decodeToString())) ?: error("MIRROR_CORRUPTED")
+            check(JsonFields.string(row, "id") == messageId) { "MIRROR_CORRUPTED" }
+            row
+        } finally { bytes.fill(0) }
+    }
+
     private fun readRecord(key: String): ByteArray? {
         val lookup=digest(key)
         plaintext.get(lookup)?.let { cached ->
@@ -328,12 +338,13 @@ internal class SqliteConversationRecords(
 
     private data class Shape(val field: String, val idField: String, val prefix: String)
     private fun aggregateShape(key: String): Shape? = when {
-        key.startsWith("timeline:") -> Shape("messages", "id", "message-record:${key.removePrefix("timeline:")}:")
+        key.startsWith("timeline:") -> Shape("messages", "id", timelineMessagePrefix(key.removePrefix("timeline:")))
         key.startsWith("send-atoms:") -> Shape("atoms", "clientMessageId", "send-atom-record:${key.removePrefix("send-atoms:")}:")
         key == "threads" -> Shape("threads", "id", "thread-record:")
         key == "workbench" -> Shape("messages", "id", "checkpoint-message:")
         else -> null
     }
+    private fun timelineMessagePrefix(id: String) = "message-record:$id:"
     private fun resourceType(key: String) = key.substringBefore(':')
     private fun aad(type: String, lookup: String, revision: Long) =
         "open-android-intelligence:mirror:v1:$scopeHash:$type:$lookup:$revision".toByteArray()

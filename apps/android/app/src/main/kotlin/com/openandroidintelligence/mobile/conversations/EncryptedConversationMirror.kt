@@ -1,6 +1,7 @@
 package com.openandroidintelligence.mobile.conversations
 
 import android.content.Context
+import com.openandroidintelligence.conversation.data.remote.CodexArchiveEvidence
 import com.openandroidintelligence.mobile.plugins.EncryptedDocuments
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
@@ -88,20 +89,6 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
     private fun str(o: JsonValue.JObject, key: String) = JsonFields.string(o,key) ?: error("MIRROR_CORRUPTED")
     private fun encode(value: Any?) = Json.canonical(Json.of(value)).toByteArray()
     private fun read(key: String) = documents.read(key)?.let { obj(Json.parse(it.decodeToString())) }
-    private fun encodeFailure(failure: ConversationFailure) = mapOf(
-        "origin" to failure.origin.name, "code" to failure.code, "message" to failure.message,
-        "reason" to failure.reason, "details" to failure.details, "rawText" to failure.rawText,
-    )
-    private fun decodeFailure(o: JsonValue.JObject): ConversationFailure? =
-        JsonFields.obj(JsonFields.field(o,"failure"))?.let { failure ->
-            val origin = JsonFields.string(failure,"origin")
-            ConversationFailure(
-                origin = ConversationFailureOrigin.entries.firstOrNull { it.name == origin } ?: ConversationFailureOrigin.UNKNOWN,
-                code = JsonFields.string(failure,"code"), message = JsonFields.string(failure,"message"),
-                reason = JsonFields.string(failure,"reason"), details = JsonFields.string(failure,"details"),
-                rawText = JsonFields.string(failure,"rawText"),
-            )
-        }
     private fun bodyOrigin(o: JsonValue.JObject): MessageBodyOrigin =
         JsonFields.string(o,"bodyOrigin")?.let { name -> MessageBodyOrigin.entries.firstOrNull { it.name == name } }
             ?: MessageBodyOrigin.UNVERIFIED
@@ -701,24 +688,29 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
     private fun projectionRetractionIds(id: String): List<String> =
         read("projection-retraction-index:$id")?.let { JsonFields.strings(it,"ids") }.orEmpty()
 
-    /** 历史回放仅查询候选行的可见性，不合并或写回镜像。 */
-    internal suspend fun readProjectionRetractions(id: String, messageIds: Set<String>): Map<String, Long> =
-        withContext(ioDispatcher) {
-            synchronized(this@EncryptedConversationMirror) { documents.transaction { activeProjectionRetractions(id, messageIds) } }
-        }
+    /** 仅解码当前 Codex 归档涉及的镜像行，供正文和附件合并使用。 */
+    internal suspend fun readCodexArchiveEvidence(id: String, messageIds: Set<String>): CodexArchiveEvidence =
+        withContext(ioDispatcher) { documents.transaction { codexArchiveEvidence(id, messageIds) } }
+
+    private fun codexArchiveEvidence(id: String, messageIds: Set<String>): CodexArchiveEvidence {
+        val rows = messageIds.mapNotNull { messageId ->
+            documents.readTimelineMessage(id, messageId)?.let { messageId to decodeMessage(it) }
+        }.toMap()
+        val retractions = activeProjectionRetractions(id, messageIds, rows::get)
+        val visibleRows = rows.filterValues { it.id !in retractions && !isTombstoned(id, it.id) }
+            .mapNotNull { (messageId, row) -> row.codexArchiveBaseline(id)?.let { messageId to it } }.toMap()
+        return CodexArchiveEvidence(retractions, visibleRows)
+    }
 
     private fun activeProjectionRetractions(
-        id: String, messageIds: Collection<String>, currentRows: Map<String, TimelineMessage> = emptyMap(),
-    ): Map<String, Long> {
-        val archivedRows by lazy { timeline(id)?.messages.orEmpty().associateBy { it.id } }
-        return messageIds.mapNotNull { messageId ->
-            val revision = projectionRetraction(id, messageId)
-            if (revision < 0L) return@mapNotNull null
-            val content = contentRevision(id, messageId)
-            val currentRevision = retractionVisibilityRevision(currentRows[messageId] ?: archivedRows[messageId], content.revision)
-            if (!content.tombstoned && !content.snapshotDeleted && revision >= currentRevision) messageId to revision else null
-        }.toMap()
-    }
+        id: String, messageIds: Collection<String>, findRow: (String) -> TimelineMessage?,
+    ): Map<String, Long> = messageIds.mapNotNull { messageId ->
+        val revision = projectionRetraction(id, messageId)
+        if (revision < 0L) return@mapNotNull null
+        val content = contentRevision(id, messageId)
+        val currentRevision = retractionVisibilityRevision(findRow(messageId), content.revision)
+        if (!content.tombstoned && !content.snapshotDeleted && revision >= currentRevision) messageId to revision else null
+    }.toMap()
 
     private fun retractProjection(id: String, retractions: Map<String, Long>) {
         if (retractions.isEmpty()) return
@@ -1038,7 +1030,10 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         canonical.messages.forEach { rows[it.id]=it }
         val deletedIds = canonical.deletedMessageIds + canonical.messages.filter { it.isDeleted ||
             contentRevision(conversationId,it.id).snapshotDeleted }.map { it.id }
-        val retractions = activeProjectionRetractions(conversationId, rows.keys + projectionRetractionIds(conversationId) - deletedIds, rows)
+        val archivedRows by lazy { timeline(conversationId)?.messages.orEmpty().associateBy { it.id } }
+        val retractions = activeProjectionRetractions(conversationId, rows.keys + projectionRetractionIds(conversationId) - deletedIds) {
+            rows[it] ?: archivedRows[it]
+        }
         val visible = rows.values.filterNot { it.id in deletedIds || isTombstoned(conversationId,it.id) ||
             (it.id in retractions && it.bodyOrigin != MessageBodyOrigin.LOCAL_SUBMISSION) }
             .map { settleFailedStreamingRow(conversationId,withDurableStatus(conversationId,it)) }

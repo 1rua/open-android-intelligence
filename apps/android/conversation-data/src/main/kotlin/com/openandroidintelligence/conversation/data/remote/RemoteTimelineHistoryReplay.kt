@@ -16,20 +16,25 @@ data class RemoteReconciliationSnapshot(
 
 internal data class ReplayedRemoteTimeline(val page: TimelinePage, val messages: List<TimelineMessage>)
 
+/** 同会话的镜像证据，正文候选由调用方核验身份和可见性。 */
+data class CodexArchiveEvidence(
+    val retractions: Map<String, Long> = emptyMap(),
+    val visibleRows: Map<String, TimelineMessage> = emptyMap(),
+)
+
 /** 在仓储的会话锁和投影锁内回放历史，并读取同一时点的可见消息和轮次补丁。 */
 internal fun RemoteTimelineProjection.replayTimelinePage(
     history: RemoteHistoryPage,
     mediaRead: Long?,
     firstPage: Boolean,
     inferTrailingActiveTurnAlias: Boolean,
-    persistedRetractions: Map<String, Long> = emptyMap(),
+    archiveEvidence: CodexArchiveEvidence? = null,
 ): ReplayedRemoteTimeline {
     val acceptedPageIds = linkedSetOf<String>()
     val retractions = linkedMapOf<String, Long>()
     history.records.forEachIndexed { index, record ->
         val id = history.codexArchiveFallbackMessageId(index)
-        // 旧归档只能补历史缺口，不能覆盖同 ID 的实时正文或撤回。
-        if (id != null && (keepCodexRetraction(id, persistedRetractions, retractions) || hasLiveTimelineRow(id))) {
+        if (id != null && replayCodexArchiveFallback(id, record, mediaRead, archiveEvidence, retractions)) {
             return@forEachIndexed
         }
         accept(record, history = true, historyRead = mediaRead, historyOrigin = history.origin, projectQuickControl = firstPage)
@@ -52,17 +57,36 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
     )
 }
 
-private fun RemoteTimelineProjection.keepCodexRetraction(
+private fun RemoteTimelineProjection.replayCodexArchiveFallback(
     id: String,
-    persisted: Map<String, Long>,
+    record: JsonValue,
+    mediaRead: Long?,
+    evidence: CodexArchiveEvidence?,
     retractions: MutableMap<String, Long>,
 ): Boolean {
-    val revision = maxOf(hiddenCodexItems.retraction(id) ?: -1L, persisted[id] ?: -1L)
-    if (revision < 0L) return false
-    // 沿用原始撤回版本，最后统一和该页可见正文的版本比较。
-    retractions[id] = maxOf(retractions[id] ?: -1L, revision)
+    val previous = verifiedCodexArchiveBaseline(id, evidence?.visibleRows?.get(id))
+    val revision = codexArchiveRetraction(id, evidence, retractions)
+    if (revision >= 0L) {
+        // 只用已验证正文的原版本比较撤回，避免附件补齐抬高可见性版本。
+        retractions[id] = revision
+        if (revision >= (previous?.bodyVisibilityRevision ?: 0L)) return true
+    }
+    // 明确隐藏正文时沿用普通历史的逐块过滤，不沿用此前的已验证正文。
+    if (previous == null || record.hasHiddenCodexArchiveBody()) return false
+    rows[id] = mergeCodexArchiveAttachments(previous, record, mediaRead)
     return true
 }
+
+private fun RemoteTimelineProjection.verifiedCodexArchiveBaseline(id: String, cached: TimelineMessage?): TimelineMessage? =
+    rows[id]?.takeIf {
+        hasLiveTimelineRow(id) || (cached != null && it.bodyVisibilityRevision >= cached.bodyVisibilityRevision)
+    } ?: cached
+
+private fun RemoteTimelineProjection.codexArchiveRetraction(
+    id: String,
+    evidence: CodexArchiveEvidence?,
+    recorded: Map<String, Long>,
+): Long = maxOf(hiddenCodexItems.retraction(id) ?: -1L, evidence?.retractions?.get(id) ?: -1L, recorded[id] ?: -1L)
 
 /** 原生条目过滤沿用已有身份，已发出的实时显式撤回可供历史分页复用。 */
 internal class CodexHiddenItems {

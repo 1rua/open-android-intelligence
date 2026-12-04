@@ -1,9 +1,14 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.model.MessagePart
+import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.gateway.schema.JsonValue
 
 private val codexUserArchiveSource = obj("kind" to "user")
 private val codexAssistantArchiveSource = obj("kind" to "model")
+internal val ATTACHMENT_BLOCK_TYPES = setOf("image", "file")
+internal val TEXT_BLOCK_TYPES = setOf("text", "input_text", "output_text")
+internal val ASSISTANT_BODY_BLOCK_TYPES = TEXT_BLOCK_TYPES + setOf("reasoning", "thinking", "thought")
 
 /** 只在 Codex 历史接口内，核对线程身份后补正文来源，并记录依赖归档兜底的行。 */
 internal fun RemoteHistoryPage.withCodexArchiveBodies(result: JsonValue, sessionId: String): RemoteHistoryPage {
@@ -54,7 +59,7 @@ private fun JsonValue.JObject.codexAssistantArchiveFallback(): JsonValue.JObject
     if (message.text("role") != "assistant" || message.nonBlankText("id") == null) return null
     val source = message.at("source") ?: return null
     if (source.text("kind") != "model" || source.text("provider") != "codex") return null
-    if (!RemoteBodyVisibility.allowsAssistantBody(this) || !RemoteBodyVisibility.allowsAssistantBody(message)) return null
+    if (!allowsCodexItemBody(this, message)) return null
     val updated = message.withPlainArchivedBodies(codexAssistantArchiveSource, allowReasoning = true)
     if (updated !== message) return replacingArchiveField("message", updated)
     return takeIf { message.hasArchiveAttachment { !RemoteBodyVisibility.hasAssistantBlockSource(it) } }
@@ -62,10 +67,46 @@ private fun JsonValue.JObject.codexAssistantArchiveFallback(): JsonValue.JObject
 
 /** 旧 Host 的附件可由外层消息通过校验，即使正文没有发生改写也需要跟踪。 */
 private fun JsonValue.hasArchiveAttachment(dependsOnArchive: (JsonValue) -> Boolean): Boolean =
-    (array("content") ?: array("input").orEmpty()).any { block ->
-        block.text("type") in ATTACHMENT_BLOCK_TYPES && !RemoteBodyVisibility.isHidden(block) && dependsOnArchive(block)
-    }
+    archiveBlocks().any { block -> block.isVisibleArchiveAttachment() && dependsOnArchive(block) }
 
 private fun JsonValue.inheritsCodexUserAttachmentSource(): Boolean =
     at("attachment")?.nonBlankText("attachmentId") != null && RemoteBodyVisibility.sourceKind(this) != "user" &&
         RemoteBodyVisibility.allowsUserBlock(this, inheritsHumanSource = true)
+
+internal fun allowsCodexItemBody(envelope: JsonValue, item: JsonValue): Boolean =
+    RemoteBodyVisibility.allowsAssistantBody(envelope) && RemoteBodyVisibility.allowsAssistantBody(item)
+
+internal fun JsonValue.hasHiddenCodexArchiveBody(): Boolean =
+    at("event")?.at("data")?.let { (it.at("message") ?: it).archiveBlocks() }.orEmpty().any {
+        it.text("type") in ASSISTANT_BODY_BLOCK_TYPES && RemoteBodyVisibility.isHidden(it)
+    }
+
+/** 在已核验的归档行中，只取普通历史同样允许展示的附件。 */
+internal fun RemoteTimelineProjection.mergeCodexArchiveAttachments(
+    row: TimelineMessage,
+    record: JsonValue,
+    mediaRead: Long?,
+): TimelineMessage {
+    val event = record.at("event") ?: return row
+    val data = event.at("data") ?: return row
+    val message = data.at("message") ?: data
+    val isUser = event.text("type") == "user/message"
+    val mediaRevision = RemoteMediaRevision(row.id, event.number("seq"), historical = true, historyRead = mediaRead)
+    val blocks = message.archiveBlocks().filter { it.isVisibleArchiveAttachment() && (!isUser || it.isAllowedCodexUserAttachment()) }
+    if (blocks.isEmpty()) return row
+    val attachments = projectArchiveAttachments(blocks, row, mediaRevision)
+    return row.copy(parts = row.parts.addArchiveAttachments(attachments), rawParts = row.rawParts?.addArchiveAttachments(attachments))
+}
+
+private fun List<MessagePart>.addArchiveAttachments(attachments: List<MessagePart.Attachment>): List<MessagePart> {
+    val ids = filterIsInstance<MessagePart.Attachment>().mapTo(mutableSetOf()) { it.draftId }
+    return this + attachments.filter { ids.add(it.draftId) }
+}
+
+private fun JsonValue.archiveBlocks(): List<JsonValue> = array("content") ?: array("input").orEmpty()
+
+private fun JsonValue.isVisibleArchiveAttachment(): Boolean =
+    text("type") in ATTACHMENT_BLOCK_TYPES && !RemoteBodyVisibility.isHidden(this)
+
+private fun JsonValue.isAllowedCodexUserAttachment(): Boolean =
+    RemoteBodyVisibility.allowsUserBlock(this, inheritsHumanSource = at("attachment")?.nonBlankText("attachmentId") != null)

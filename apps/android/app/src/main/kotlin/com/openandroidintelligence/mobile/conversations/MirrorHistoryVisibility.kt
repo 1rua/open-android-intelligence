@@ -16,3 +16,9 @@ internal fun retractionVisibilityRevision(row: TimelineMessage?, recordedRevisio
 
 internal fun incompleteAssistantBody(row: TimelineMessage): Boolean = row.hasUnverifiedBody &&
     !row.isDeleted && row.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE && isAssistantSender(row.sender)
+
+/** 仅沿用已核对会话身份且曾经通过可见性校验的正文。 */
+internal fun TimelineMessage.codexArchiveBaseline(conversationId: String): TimelineMessage? {
+    if (this.conversationId?.value != conversationId || bodyOrigin != MessageBodyOrigin.REMOTE_VISIBLE || isDeleted) return null
+    return ContextInjectionFilter.projectMessage(this)
+}

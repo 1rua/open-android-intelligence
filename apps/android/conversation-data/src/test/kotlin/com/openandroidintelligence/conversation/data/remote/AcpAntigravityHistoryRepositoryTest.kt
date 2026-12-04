@@ -421,11 +421,12 @@ class AcpAntigravityHistoryRepositoryTest {
         requireNotNull(javaClass.classLoader?.getResourceAsStream("remote-acp-wire/antigravity-history.json"))
             .bufferedReader().use { Json.parse(it.readText().replace(SESSION, session)) }
 
-    private class HistoryChannel(
+    internal class HistoryChannel(
         private val session: String,
         private val createdSession: String? = null,
         private val promptResult: suspend () -> JsonValue = { error("未预期的测试提示词") },
         private val beforeCreate: (suspend () -> Unit)? = null,
+        private val promptCommitError: RemoteRpcException? = null,
         private val promptReceiptReadError: RemoteRpcException? = null,
         override val scope: RemoteRpcConnectionScope = RemoteRpcConnectionScope(
             "https://remote.example", "account", "host", "client", "connection", 1,
@@ -457,6 +458,7 @@ class AcpAntigravityHistoryRepositoryTest {
         private suspend fun transferResponse(transferId: String): JsonValue {
             val request = requests.getValue(transferId)
             if (request.text("method") == "session/prompt") {
+                promptCommitError?.let { throw it }
                 return obj("kind" to "chunked", "transferId" to transferId, "totalBytes" to 42, "totalChunks" to 1)
             }
             assertEquals("dsh/sessionHistory", request.text("method"))

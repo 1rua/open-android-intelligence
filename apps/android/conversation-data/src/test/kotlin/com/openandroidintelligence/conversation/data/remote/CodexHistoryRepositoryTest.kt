@@ -1,7 +1,9 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
+import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
@@ -81,7 +83,10 @@ class CodexHistoryRepositoryTest {
     }
 
     @Test fun `同一条目的归档正文不能恢复已被实时撤下的正文`() = runTest {
-        var records = listOf(assistant(3, "reply", text("归档回答")), assistant(4, "other", text("另一条回答")))
+        var records = listOf(
+            assistant(3, "reply", text("归档回答"), image("archive-image")),
+            assistant(4, "other", text("另一条回答")),
+        )
         val channel = CodexHistoryChannel { history(records) }
         val events = mutableListOf<VerifiedConversationEvent>()
         withRepository(channel, onEvent = { events += it }) { repository ->
@@ -128,7 +133,10 @@ class CodexHistoryRepositoryTest {
         val reopened = CodexHistoryChannel(generation = 2L) { history(records) }
         withRepository(
             reopened, onEvent = { events += it }, allocateRevision = allocateRevision,
-            readHistoryRetractions = { id, candidates -> hidden.filterKeys { it in candidates }.also { assertEquals(LOCAL, id) } },
+            readCodexArchiveEvidence = { id, candidates ->
+                assertEquals(LOCAL, id)
+                CodexArchiveEvidence(retractions = hidden.filterKeys { it in candidates })
+            },
         ) { repository ->
             val archive = repository.timeline(LOCAL, PageRequest())
             assertTrue(archive.messages.isEmpty())
@@ -173,23 +181,29 @@ class CodexHistoryRepositoryTest {
         }
     }
 
-    @Test fun `迟到的归档正文和图片不覆盖实时确认的同条消息`() = runTest {
+    @Test fun `迟到的归档保留实时正文并补齐同条消息的图片`() = runTest {
         var records = emptyList<JsonValue>()
         val channel = CodexHistoryChannel { history(records) }
         val events = mutableListOf<VerifiedConversationEvent>()
         withRepository(channel, onEvent = { events += it }) { repository ->
             assertTrue(repository.timeline(LOCAL, PageRequest()).messages.isEmpty())
-            channel.emitItem(agentItem("实时回答", "visibility" to "visible"))
+            channel.emitItem(agentItem("实时回答", "visibility" to "visible", "turnId" to "native-turn"), completed = false)
             runCurrent()
             val live = events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message
-            records = listOf(assistant(3, "reply", text("迟到的归档回答"), image("archive-image")))
+            records = listOf(assistant(3, "reply", text("迟到的归档回答"), image("archive-image"), image("archive-image"),
+                image("hidden-image", "_meta" to obj("hidden" to true))))
 
             val refreshed = repository.timeline(LOCAL, PageRequest()).messages.single()
-            assertEquals(live.parts, refreshed.parts)
+            assertEquals("STREAMING", live.state)
+            assertEquals("native-turn", live.generationId)
+            assertEquals(live, refreshed.copy(parts = refreshed.parts.filterIsInstance<MessagePart.Text>()))
+            assertEquals(listOf(RemoteLocalIds.encode("archive-image")), refreshed.imageIds())
             assertEquals(live.bodyVisibilityRevision, refreshed.bodyVisibilityRevision)
 
             records = listOf(assistant(4, "reply", image("another-archive-image")))
-            assertEquals(live.parts, repository.timeline(LOCAL, PageRequest()).messages.single().parts)
+            val imageOnly = repository.timeline(LOCAL, PageRequest()).messages.single()
+            assertEquals(live.parts, imageOnly.parts.filterIsInstance<MessagePart.Text>())
+            assertEquals(listOf("archive-image", "another-archive-image").map(RemoteLocalIds::encode), imageOnly.imageIds())
 
             records = listOf(assistant(5, "reply", text("已明确声明来源", "source" to obj("kind" to "model"))))
             val confirmed = repository.timeline(LOCAL, PageRequest()).messages.single()
@@ -217,10 +231,55 @@ class CodexHistoryRepositoryTest {
         }
     }
 
+    @Test fun `归档补图同时保留镜像的原始分段`() = runTest {
+        val cached = TimelineMessage("reply", "assistant", listOf(MessagePart.Text("已验证正文")), 5L,
+            conversationId = ConversationId(LOCAL), contentRevision = 20L, bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE,
+            rawParts = listOf(MessagePart.Text("原始正文")))
+        val channel = CodexHistoryChannel { history(listOf(assistant(3, "reply", text("归档回答"), image("archive-image")))) }
+        withRepository(channel, readCodexArchiveEvidence = { id, candidates ->
+            assertEquals(LOCAL, id)
+            assertEquals(setOf("reply"), candidates)
+            CodexArchiveEvidence(visibleRows = mapOf("reply" to cached))
+        }) { repository ->
+            val row = repository.timeline(LOCAL, PageRequest()).messages.single()
+            val image = row.parts.filterIsInstance<MessagePart.Attachment>().single()
+            assertEquals(RemoteLocalIds.encode("archive-image"), image.draftId.value)
+            assertEquals(cached.parts + image, row.parts)
+            assertEquals(requireNotNull(cached.rawParts) + image, row.rawParts)
+            assertEquals(20L, row.bodyVisibilityRevision)
+        }
+    }
+
+    @Test fun `归档明确隐藏正文时只显示可见附件且不可用图片恢复撤回`() = runTest {
+        var records = emptyList<JsonValue>()
+        val channel = CodexHistoryChannel { history(records) }
+        val events = mutableListOf<VerifiedConversationEvent>()
+        withRepository(channel, onEvent = { events += it }) { repository ->
+            repository.timeline(LOCAL, PageRequest())
+            channel.emitItem(agentItem("实时回答", "visibility" to "visible"))
+            runCurrent()
+            records = listOf(assistant(3, "reply", text("实时回答", "visibility" to "model_only"), image("archive-image")))
+
+            val attachmentsOnly = repository.timeline(LOCAL, PageRequest()).messages.single()
+            assertEquals(emptyList<MessagePart.Text>(), attachmentsOnly.parts.filterIsInstance<MessagePart.Text>())
+            assertEquals(listOf(RemoteLocalIds.encode("archive-image")), attachmentsOnly.imageIds())
+
+            channel.emitItem(agentItem("实时回答", "visibility" to "model_only"))
+            runCurrent()
+            val hidden = events.filterIsInstance<VerifiedConversationEvent.TimelineTombstoned>().single()
+            val page = repository.timeline(LOCAL, PageRequest())
+            assertTrue(page.messages.isEmpty())
+            assertEquals(mapOf("reply" to hidden.revision), page.projectionRetractions)
+        }
+    }
+
     private fun List<TimelineMessage>.contents(): List<String> = flatMap { row ->
         row.parts.filterIsInstance<MessagePart.Text>().map { "${row.sender}: ${it.value}" } +
             row.executionSteps.map { "工具: ${it.output}" }
     }
+
+    private fun TimelineMessage.imageIds(): List<String> =
+        parts.filterIsInstance<MessagePart.Attachment>().map { it.draftId.value }
 
     private suspend fun TestScope.withRepository(
         historyReply: (JsonValue) -> JsonValue,
@@ -231,7 +290,7 @@ class CodexHistoryRepositoryTest {
         channel: CodexHistoryChannel,
         onEvent: (VerifiedConversationEvent) -> Unit = {},
         allocateRevision: (() -> Long)? = null,
-        readHistoryRetractions: suspend (String, Set<String>) -> Map<String, Long> = { _, _ -> emptyMap() },
+        readCodexArchiveEvidence: suspend (String, Set<String>) -> CodexArchiveEvidence = { _, _ -> CodexArchiveEvidence() },
         test: suspend (RemoteConversationRepository) -> Unit,
     ) {
         val endpoint = AgentEndpoint(
@@ -244,7 +303,7 @@ class CodexHistoryRepositoryTest {
             carrier, workspace, backgroundScope, { LOCAL },
             mediaSource = RemoteAuthenticatedMediaSource(carrier, workspace) { true },
             onEvent = { _, event -> onEvent(event) }, allocateProjectionRevision = allocateRevision,
-        ).apply { bindHistoryRetractions(readHistoryRetractions) }
+        ).apply { bindCodexArchiveEvidence(readCodexArchiveEvidence) }
         try {
             test(repository)
         } finally {
@@ -314,8 +373,9 @@ class CodexHistoryRepositoryTest {
         private var request: JsonValue? = null
         private lateinit var streamId: String
 
-        suspend fun emitItem(item: JsonValue) {
-            val frame = obj("method" to "item/completed", "params" to obj("threadId" to THREAD, "item" to item))
+        suspend fun emitItem(item: JsonValue, completed: Boolean = true) {
+            val method = if (completed) "item/completed" else "item/started"
+            val frame = obj("method" to method, "params" to obj("threadId" to THREAD, "item" to item))
             events.emit(RemoteRpcEvent("codex.app.frame", obj("streamId" to streamId, "frame" to frame)))
         }
 

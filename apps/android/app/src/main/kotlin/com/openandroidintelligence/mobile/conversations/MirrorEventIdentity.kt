@@ -2,11 +2,14 @@ package com.openandroidintelligence.mobile.conversations
 
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.ConversationFailure
+import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.conversation.model.LocalSendAtom
 import com.openandroidintelligence.conversation.ports.AgentMessageErrorCode
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
+import com.openandroidintelligence.gateway.schema.JsonFields
+import com.openandroidintelligence.gateway.schema.JsonValue
 
 internal fun eventConversationId(event: VerifiedConversationEvent): String? = when (event) {
     is VerifiedConversationEvent.TimelineUpsert -> event.message.conversationId?.value
@@ -68,3 +71,18 @@ internal data class MirrorStatusRevision(
         sameIdentity && status == AgentMessageStatus.FAILED &&
             (event.status == AgentMessageStatus.QUEUED || event.status == AgentMessageStatus.DELIVERED)
 }
+
+internal fun encodeFailure(failure: ConversationFailure) = mapOf(
+    "origin" to failure.origin.name, "code" to failure.code, "message" to failure.message,
+    "reason" to failure.reason, "details" to failure.details, "rawText" to failure.rawText,
+)
+internal fun decodeFailure(o: JsonValue.JObject): ConversationFailure? =
+    JsonFields.obj(JsonFields.field(o,"failure"))?.let { failure ->
+        val origin = JsonFields.string(failure,"origin")
+        ConversationFailure(
+            origin = ConversationFailureOrigin.entries.firstOrNull { it.name == origin } ?: ConversationFailureOrigin.UNKNOWN,
+            code = JsonFields.string(failure,"code"), message = JsonFields.string(failure,"message"),
+            reason = JsonFields.string(failure,"reason"), details = JsonFields.string(failure,"details"),
+            rawText = JsonFields.string(failure,"rawText"),
+        )
+    }

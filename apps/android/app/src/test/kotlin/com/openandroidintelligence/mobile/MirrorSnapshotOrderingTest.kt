@@ -49,13 +49,17 @@ class MirrorSnapshotOrderingTest {
         rows,rows.firstOrNull()?.id?.value,rows.firstOrNull()?.title.orEmpty(),emptyList(),emptyMap(),draft,1,
         emptyList(),null,emptySet(),emptySet(),threadsSnapshotRevision=token)
 
-    @Test fun `重连后无可见性字段的 Codex 归档不能撤销磁盘上的正文隐藏`() = runBlocking {
+    @Test fun `重连后 Codex 归档保留磁盘上的实时正文和撤回证据`() = runBlocking {
         val account = scope("codex_retraction")
         val session = "codex-session"
         val local = RemoteLocalIds.encode(session)
         val first = mirror(account)
         first.applyAndCommit(VerifiedConversationEvent.TimelineTombstoned(
             "hidden", 1, "hidden-item", 15, ConversationId(local), projectionOnly = true,
+        ))
+        first.applyAndCommit(VerifiedConversationEvent.TimelineUpsert(
+            "live-final", 2, 16, TimelineMessage("visible-item", "assistant", listOf(MessagePart.Text("已收到的实时回答")), 2,
+                conversationId = ConversationId(local), bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE),
         ))
         first.closeStore()
         val reopened = mirror(account)
@@ -65,10 +69,11 @@ class MirrorSnapshotOrderingTest {
         val workspace = RemoteWorkspace(AgentEndpoint(endpoint, "测试工作区"), "/fixture")
         val repository = RemoteConversationRepository(CodexSessionCarrier(channel), workspace, this, { local },
             allocateProjectionRevision = reopened.openRemoteProjectionSource(),
-        ).apply { bindHistoryRetractions(reopened::readProjectionRetractions) }
+        ).apply { bindCodexArchiveEvidence(reopened::readCodexArchiveEvidence) }
         try {
             val page = MirroredConversationRepository(repository, reopened).timeline(local, PageRequest())
-            assertEquals(listOf("visible-item"), page.messages.map { it.id })
+            assertEquals("visible-item", page.messages.single().id)
+            assertEquals(listOf(MessagePart.Text("已收到的实时回答")), page.messages.single().parts)
             assertEquals(mapOf("hidden-item" to 15L), reopened.loadTimeline(local)?.projectionRetractions)
         } finally {
             repository.close()
@@ -76,8 +81,9 @@ class MirrorSnapshotOrderingTest {
         }
     }
 
-    @Test fun `归档只读取候选行仍然生效的可见性撤回`() = runBlocking {
-        val store = mirror(scope("read_candidate_retractions"))
+    @Test fun `归档查询已有撤回和正文时不受其他损坏消息影响`() = runBlocking {
+        val account = scope("read_candidate_retractions")
+        val store = mirror(account)
         val conversation = ConversationId("candidate")
         try {
             for (id in listOf("still-hidden", "restored", "not-requested")) {
@@ -89,8 +95,16 @@ class MirrorSnapshotOrderingTest {
                 "visible", 2, 16, TimelineMessage("restored", "assistant", listOf(MessagePart.Text("后续可见正文")), 2,
                     conversationId = conversation, bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE),
             ))
-            assertEquals(mapOf("still-hidden" to 15L),
-                store.readProjectionRetractions(conversation.value, setOf("still-hidden", "restored", "missing")))
+            store.applyAndCommit(VerifiedConversationEvent.TimelineUpsert(
+                "another", 3, 17, TimelineMessage("unrelated", "assistant", listOf(MessagePart.Text("另一条")), 3,
+                    conversationId = conversation, bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE),
+            ))
+            withFixtureRecords(account) { records ->
+                records.write("message-record:${conversation.value}:unrelated", "{".encodeToByteArray())
+            }
+            val evidence = store.readCodexArchiveEvidence(conversation.value, setOf("still-hidden", "restored", "missing"))
+            assertEquals(mapOf("still-hidden" to 15L), evidence.retractions)
+            assertEquals(listOf(MessagePart.Text("后续可见正文")), evidence.visibleRows.getValue("restored").parts)
         } finally {
             store.wipe()
         }
@@ -413,18 +427,20 @@ class MirrorSnapshotOrderingTest {
     }
 
     private fun stageLegacyBaseline(scope:ConversationScope,rows:List<ConversationSummary>,cursor:String,
-        timelines: List<Map<String, Any>> = emptyList()) {
-        val documentScope="conversation-mirror-v1:"+Json.canonical(Json.of(listOf(scope.profileId,scope.gatewayId,scope.accountId,scope.installId)))
-        val records=SqliteConversationRecords(context,SqliteConversationRecords.digest(documentScope),key,
-            EncryptedDocuments(context,documentScope,key))
-        try {
-            records.transaction {
-                records.write("snapshot:legacy",Json.canonical(Json.of(mapOf("threads" to rows.map { thread ->
-                    mapOf("id" to thread.id.value,"title" to thread.title,"updatedAt" to thread.updatedAt,"archived" to thread.archived)
-                },"timelines" to timelines,"cursor" to cursor))).toByteArray())
-                records.write("baseline",Json.canonical(Json.of(mapOf("generation" to "snapshot:legacy"))).toByteArray())
-            }
-        } finally { records.close() }
+        timelines: List<Map<String, Any>> = emptyList()) = withFixtureRecords(scope) { records ->
+        records.transaction {
+            records.write("snapshot:legacy",Json.canonical(Json.of(mapOf("threads" to rows.map { thread ->
+                mapOf("id" to thread.id.value,"title" to thread.title,"updatedAt" to thread.updatedAt,"archived" to thread.archived)
+            },"timelines" to timelines,"cursor" to cursor))).toByteArray())
+            records.write("baseline",Json.canonical(Json.of(mapOf("generation" to "snapshot:legacy"))).toByteArray())
+        }
+    }
+
+    private fun withFixtureRecords(scope: ConversationScope, test: (SqliteConversationRecords) -> Unit) {
+        val documentScope = "conversation-mirror-v1:" + Json.canonical(Json.of(listOf(scope.profileId, scope.gatewayId, scope.accountId, scope.installId)))
+        val records = SqliteConversationRecords(context, SqliteConversationRecords.digest(documentScope), key,
+            EncryptedDocuments(context, documentScope, key))
+        try { test(records) } finally { records.close() }
     }
 
     private fun host(list:suspend (PageRequest)->ConversationPage)=object:ConversationRepository {
