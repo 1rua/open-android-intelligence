@@ -262,6 +262,18 @@ class WorkbenchNativeHistoryUiTest {
     }
 
     @Test
+    fun `发送记录读取失败时仍停止历史恢复`() {
+        disk.sendAtomFailure = IllegalStateException("MIRROR_CORRUPTED")
+        repository.replies[HISTORY] = Result.success(historyPage())
+        showWorkbench()
+
+        open(HISTORY)
+
+        compose.onNodeWithText("暂时无法加载").assertIsDisplayed()
+        compose.onNodeWithText(ANSWER).assertDoesNotExist()
+    }
+
+    @Test
     fun `其他历史读取错误继续使用原兜底文案`() {
         repository.replies[HISTORY] = Result.failure(IllegalStateException("REMOTE_RESPONSE_UNAVAILABLE"))
         showWorkbench()
@@ -351,6 +363,7 @@ class WorkbenchNativeHistoryUiTest {
     private class HistoryDisk : AwaitableWorkbenchPersistence {
         var page: TimelinePage? = null
         var timelineFailure: IllegalStateException? = null
+        var sendAtomFailure: IllegalStateException? = null
         private var checkpoint: WorkbenchCheckpoint? = null
         override fun load() = checkpoint
         override fun save(checkpoint: WorkbenchCheckpoint) { this.checkpoint = checkpoint }
@@ -361,7 +374,10 @@ class WorkbenchNativeHistoryUiTest {
         }
         override suspend fun loadKnownMediaMessages() = emptyList<TimelineMessage>()
         override suspend fun saveCheckpoint(checkpoint: WorkbenchCheckpoint) = save(checkpoint)
-        override fun loadSendAtoms(conversationId: String) = emptyList<LocalSendAtom>()
+        override fun loadSendAtoms(conversationId: String): List<LocalSendAtom> {
+            if (conversationId == HISTORY) sendAtomFailure?.let { throw it }
+            return emptyList()
+        }
         override fun saveSendAtoms(conversationId: String, atoms: List<LocalSendAtom>) = error("UNEXPECTED_SUBMIT")
         override suspend fun saveSendAtomsDurably(conversationId: String, atoms: List<LocalSendAtom>) = saveSendAtoms(conversationId, atoms)
         override suspend fun flush() = Unit

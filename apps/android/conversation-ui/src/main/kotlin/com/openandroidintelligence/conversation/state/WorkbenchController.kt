@@ -2407,8 +2407,7 @@ class WorkbenchController(
         if (!canOpenThread(threadId)) return
         val openEpoch = prepareThreadOpening(threadId, clickedAt)
         timelineJob = workScope.launch {
-            restoreLocalTimeline(threadId)
-            if (!canContinueRemoteHistory(openEpoch)) return@launch
+            if (!restoreLocalTimeline(threadId) || !canContinueRemoteHistory(openEpoch)) return@launch
             if (isObservedHistory(threadId)) return@launch
             loadPendingDeliveries(threadId)
             restoreOpeningApprovalFallbacks(threadId, openEpoch)
@@ -5916,8 +5915,7 @@ class WorkbenchController(
         val remoteEpoch = threadEpoch
         timelineJob?.cancel()
         timelineJob = workScope.launch {
-            restoreLocalTimeline(threadId)
-            if (!canContinueRemoteHistory(remoteEpoch)) return@launch
+            if (!restoreLocalTimeline(threadId) || !canContinueRemoteHistory(remoteEpoch)) return@launch
             reloadRemoteHistory(threadId, remoteEpoch)
         }
     }
@@ -6070,13 +6068,13 @@ class WorkbenchController(
                 true
             }.getOrElse { failure ->
                 reportLocalHistoryFailure(threadId, expectedEpoch, failure)
-                true
+                false
             }
         }
 
     private fun reportLocalHistoryFailure(threadId: String, epoch: Long, failure: Throwable) {
         if (closed || activeThreadId != threadId || threadEpoch != epoch) return
-        val code = errorCodeOf(failure)
+        val code = WorkbenchHistoryFailure.fromCause(failure)?.name ?: errorCodeOf(failure)
         val notice = "LOCAL_HISTORY_FAILED:$code"
         update { state ->
             if (state.timeline.isTimelinePublished()) state.copy(notice = notice)
@@ -6088,7 +6086,7 @@ class WorkbenchController(
         val localStarted = System.nanoTime()
         hydrateSendAtoms(threadId,refresh=true)
         val cached = (persistence as? AwaitableWorkbenchPersistence)?.let { store ->
-            withContext(persistenceDispatcher) { store.loadTimeline(threadId) }
+            store.loadHistoryTimeline(threadId, persistenceDispatcher) { canContinueRemoteHistory(expectedEpoch) }
         }
         GatewayLog.protocolEvidence("timeline.local_read", mapOf("conversationId" to threadId, "epoch" to expectedEpoch,
             "source" to "local", "elapsedNs" to System.nanoTime() - localStarted, "found" to (cached != null)))

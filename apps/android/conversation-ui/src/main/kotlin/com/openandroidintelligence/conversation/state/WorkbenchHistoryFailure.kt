@@ -22,7 +22,7 @@ internal enum class WorkbenchHistoryFailure {
 
         fun fromCause(cause: Throwable): WorkbenchHistoryFailure? {
             if (cause.message == REMOTE_HISTORY_NOT_RETURNED.name) return REMOTE_HISTORY_NOT_RETURNED
-            if (cause.message == "MIRROR_CORRUPTED") return LOCAL_HISTORY_UNAVAILABLE
+            if (cause.isMirrorHistoryCorruption()) return LOCAL_HISTORY_UNAVAILABLE
             // Pi 历史使用专用异常，连接提示取决于已确认的错误来源。
             val failure = (cause as? ConversationHistoryFailureException)?.failure ?: return null
             return when (failure.origin) {
