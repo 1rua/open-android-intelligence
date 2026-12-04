@@ -121,6 +121,7 @@ internal fun Modifier.dockBottomPadding(
 internal data class TimelineReadingAnchor(val key: String, val offset: Int)
 
 internal fun TimelineDisplayItem.hasLiveEntrance(): Boolean = when (this) {
+    is TimelineDisplayItem.Question -> false
     is TimelineDisplayItem.Single -> entry.presentation?.origin == StreamPresentationOrigin.LIVE ||
         entry.pendingAcceptance || entry.approval != null || entry.systemThreadId != null
     is TimelineDisplayItem.Execution -> run.processOrigin == StreamPresentationOrigin.LIVE ||

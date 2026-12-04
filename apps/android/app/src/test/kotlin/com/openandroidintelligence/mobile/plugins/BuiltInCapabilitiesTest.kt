@@ -2,7 +2,6 @@ package com.openandroidintelligence.mobile.plugins
 
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
-import com.openandroidintelligence.plugin.pkg.PackageRejected
 import java.io.File
 import java.util.UUID
 import org.junit.Assert.assertEquals

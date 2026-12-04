@@ -22,13 +22,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.openandroidintelligence.conversation.state.Loadable
+import com.openandroidintelligence.conversation.state.TimelineEntry
+import com.openandroidintelligence.conversation.state.WorkbenchUiState
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.conversation.components.OpeningHistoryStatus
-import com.openandroidintelligence.conversation.components.noticeText
 import com.openandroidintelligence.conversation.components.readableFailure
 import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.theme.Dimensions
@@ -225,14 +224,19 @@ internal fun BubbleChat(
     modifier: Modifier,
 ) {
     val state by controller.state.collectAsState()
-    val entries = (state.displayedTimeline as? Loadable.Ready)?.value.orEmpty()
+    val displayed = state.displayedTimeline
+    val entries = (displayed as? Loadable.Ready)?.value.orEmpty()
     val displayItems = rememberTimelineDisplayItems(
         entries = entries,
         threadId = state.activeThreadId,
         generation = state.generation,
         generationId = state.generationId,
         turnFileChangesByGeneration = state.turnFileChangesByGeneration,
+        agentQuestions = state.agentQuestions,
     )
+    val showOpeningStatus = state.openingSubmissionRows.isNotEmpty() || state.agentQuestions.isNotEmpty()
+    val visibleTimeline = if (state.agentQuestions.isNotEmpty() && displayed !is Loadable.Ready) Loadable.Ready(entries)
+        else displayed
     Column(modifier.fillMaxWidth()) {
         if (status != null) {
             Text(
@@ -241,7 +245,7 @@ internal fun BubbleChat(
                 style = MaterialTheme.typography.labelMedium,
             )
         }
-        if (state.openingSubmissionRows.isNotEmpty()) {
+        if (showOpeningStatus) {
             OpeningHistoryStatus(state.timeline, controller::retryTimeline, Modifier.padding(horizontal = Dimensions.SpaceCompact))
         }
         BubbleChatTimelineHost(
@@ -249,18 +253,12 @@ internal fun BubbleChat(
             state = state,
             entries = entries,
             displayItems = displayItems,
+            timeline = visibleTimeline,
             modifier = Modifier.weight(1f).fillMaxWidth(),
         )
-        state.notice?.let { notice ->
-            Text(
-                noticeText(notice),
-                Modifier.fillMaxWidth().padding(horizontal = Dimensions.SpaceCompact),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
+        val hasHistoryRetry = visibleTimeline is Loadable.Failed ||
+            (showOpeningStatus && (state.timeline as? Loadable.Failed)?.retryable == true)
+        BubbleChatNotice(controller, state, hasHistoryRetry)
         BubbleChatComposer(controller = controller, state = state, pickers = pickers)
     }
 }
@@ -268,12 +266,13 @@ internal fun BubbleChat(
 @Composable
 private fun BubbleChatTimelineHost(
     controller: WorkbenchController,
-    state: com.openandroidintelligence.conversation.state.WorkbenchUiState,
-    entries: List<com.openandroidintelligence.conversation.state.TimelineEntry>,
+    state: WorkbenchUiState,
+    entries: List<TimelineEntry>,
     displayItems: List<com.openandroidintelligence.conversation.workbench.TimelineDisplayItem>,
+    timeline: Loadable<List<TimelineEntry>>,
     modifier: Modifier,
 ) {
-    when (val timeline = state.displayedTimeline) {
+    when (timeline) {
         Loadable.Idle, Loadable.Loading -> Box(modifier, contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         is Loadable.Failed -> Column(modifier.padding(Dimensions.SpaceCompact)) {
             Text(readableFailure(timeline.code))
@@ -286,8 +285,8 @@ private fun BubbleChatTimelineHost(
 @Composable
 private fun BubbleChatTimelineList(
     controller: WorkbenchController,
-    state: com.openandroidintelligence.conversation.state.WorkbenchUiState,
-    entries: List<com.openandroidintelligence.conversation.state.TimelineEntry>,
+    state: WorkbenchUiState,
+    entries: List<TimelineEntry>,
     displayItems: List<com.openandroidintelligence.conversation.workbench.TimelineDisplayItem>,
     modifier: Modifier,
 ) {
@@ -320,7 +319,7 @@ private fun BubbleChatTimelineList(
 @Composable
 private fun BubbleChatTimelineItems(
     controller: WorkbenchController,
-    state: com.openandroidintelligence.conversation.state.WorkbenchUiState,
+    state: WorkbenchUiState,
     displayItems: List<com.openandroidintelligence.conversation.workbench.TimelineDisplayItem>,
     presentations: com.openandroidintelligence.conversation.workbench.StreamingPresentationRegistry,
     executionTiming: com.openandroidintelligence.conversation.workbench.ExecutionTimingStore,
@@ -342,12 +341,17 @@ private fun BubbleChatTimelineItems(
         verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact),
     ) {
         if (displayItems.isEmpty()) item { Text("此会话暂无消息") }
-        items(displayItems, key = { it.key }) { item ->
+        items(displayItems, key = { it.key }, contentType = { it.contentType }) { item ->
             TimelineDisplayRow(
                 item = item,
                 presentations = presentations,
                 toolCardRevealTracker = toolCardRevealTracker,
                 onDecide = controller::decideApproval,
+                evidenceOwner = controller to state.activeThreadId,
+                questionActionsAvailable = state.isOnline,
+                onQuestionAction = { conversationId, questionId, action ->
+                    controller.submitQuestionAction(conversationId, state.timelineRequestEpoch, questionId, action)
+                },
                 timing = executionTiming,
                 onDownloadAttachment = downloadAction,
                 onRequestOriginalAttachment = controller::requestOriginalImage,
@@ -374,8 +378,8 @@ private data class BubbleFollowState(val followLatest: Boolean, val dragging: Bo
 @Composable
 private fun rememberBubbleFollowLatest(
     list: androidx.compose.foundation.lazy.LazyListState,
-    state: com.openandroidintelligence.conversation.state.WorkbenchUiState,
-    entries: List<com.openandroidintelligence.conversation.state.TimelineEntry>,
+    state: WorkbenchUiState,
+    entries: List<TimelineEntry>,
     displayItems: List<com.openandroidintelligence.conversation.workbench.TimelineDisplayItem>,
 ): BubbleFollowState {
     val positionInitialHistory = applyBubbleInitialHistoryScroll(list, state, displayItems)
@@ -404,7 +408,7 @@ private fun rememberBubbleFollowLatest(
 @Composable
 private fun applyBubbleInitialHistoryScroll(
     list: androidx.compose.foundation.lazy.LazyListState,
-    state: com.openandroidintelligence.conversation.state.WorkbenchUiState,
+    state: WorkbenchUiState,
     displayItems: List<com.openandroidintelligence.conversation.workbench.TimelineDisplayItem>,
 ): Boolean {
     var positioned by rememberSaveable(state.activeThreadId) { mutableStateOf(false) }
@@ -422,7 +426,7 @@ private fun applyBubbleInitialHistoryScroll(
 @Composable
 private fun BubbleChatComposer(
     controller: WorkbenchController,
-    state: com.openandroidintelligence.conversation.state.WorkbenchUiState,
+    state: WorkbenchUiState,
     pickers: ConversationAttachmentPickers,
 ) {
     ComposerBar(

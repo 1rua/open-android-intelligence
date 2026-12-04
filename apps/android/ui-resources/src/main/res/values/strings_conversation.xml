@@ -653,4 +653,31 @@
     <string name="conv_failure_details">错误详情</string>
     <string name="conv_failure_copy">复制错误</string>
     <string name="conv_failure_close">关闭</string>
+
+    <!-- Agent 问答时间线卡 -->
+    <string name="agent_question_title">Agent 提问</string>
+    <string name="agent_question_pending">等待回答</string>
+    <string name="agent_question_submitting">正在提交…</string>
+    <string name="agent_question_received">Host 已接收提交，等待 Agent 处理</string>
+    <string name="agent_question_confirming">提交结果待确认</string>
+    <string name="agent_question_queued">已入队，等待处理</string>
+    <string name="agent_question_queued_next_turn">已入队，将在下一轮处理</string>
+    <string name="agent_question_next_turn">回答将在下一轮处理</string>
+    <string name="agent_question_answered">已回答</string>
+    <string name="agent_question_cancelled">已取消</string>
+    <string name="agent_question_closed">提问已结束</string>
+    <string name="agent_question_retryable">上次操作未完成，可重试</string>
+    <string name="agent_question_deadline_reached">回答期限已过</string>
+    <string name="agent_question_reply_unsupported">当前连接不支持通过卡片回答</string>
+    <string name="agent_question_offline">连接后可操作</string>
+    <string name="agent_question_custom_choice">自定义回答</string>
+    <string name="agent_question_custom_answer">填写自定义回答</string>
+    <string name="agent_question_submit">提交回答</string>
+    <string name="agent_question_resubmit">再次提交</string>
+    <string name="agent_question_cancel">取消问答</string>
+    <string name="agent_question_bridge_truncated">部分问答未能在助理中显示，可打开主应用查看。</string>
+    <string name="assistant_bridge_content_omitted">部分会话内容未显示，可打开主应用查看完整内容。</string>
+    <string name="assistant_bridge_composer_omitted">草稿或附件未完整显示，请打开主应用继续编辑或发送。</string>
+    <string name="assistant_bridge_command_too_large">助理暂时无法发送此操作，可打开主应用重试。</string>
+    <string name="agent_question_bridge_payload_too_large">这份回答超出助理可发送的大小，可在主应用中回答。</string>
 </resources>

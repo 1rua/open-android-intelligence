@@ -90,6 +90,38 @@ class AssistantBridgeProtocolFileChangesTest {
     }
 
     @Test
+    fun currentAndLastCompletedRoundsGetBodiesBeforeOlderEntriesDespiteSummaryInsertionOrder() {
+        val current = "current"
+        val latestCompleted = "latest-completed"
+        val older = (0 until 7).associate { index -> "old-$index" to fullBudgetSummary("old-$index") }
+        val newest = AssistantTurnFileChangeSummaryDto(
+            listOf(AssistantFileChangeDto(path = "latest.kt", kind = "MODIFY", unifiedDiff = "@@ -1 +1 @@\n-old\n+latest\n")),
+            totalAddedLines = 1, totalRemovedLines = 1, authoritativeTurnDiff = true,
+        )
+        val state = AssistantStateDto(
+            generationId = current,
+            timeline = older.keys.map(::entry) + AssistantTimelineEntryDto(id = latestCompleted, generationId = latestCompleted),
+            turnFileChangesByGeneration = older + (latestCompleted to newest) + (current to fullBudgetSummary(current)),
+        )
+
+        val decoded = requireNotNull(decodeState(encodeState(state)))
+        val summaries = decoded.turnFileChangesByGeneration
+
+        assertEquals(fullBudgetSummary(current).files.single().unifiedDiff, summaries.getValue(current).files.single().unifiedDiff)
+        assertEquals(newest.files.single().unifiedDiff, summaries.getValue(latestCompleted).files.single().unifiedDiff)
+        assertTrue(summaries.getValue("old-0").files.single().unifiedDiff == null)
+    }
+
+    private fun fullBudgetSummary(id: String): AssistantTurnFileChangeSummaryDto {
+        val prefix = "@@ -0,0 +1,1 @@\n+"
+        val body = prefix + "x".repeat(AssistantWireBudget.MAX_FILE_CHANGE_DIFF_BYTES - prefix.length - 1) + "\n"
+        return AssistantTurnFileChangeSummaryDto(
+            listOf(AssistantFileChangeDto(path = "$id.kt", kind = "CREATE", unifiedDiff = body, addedLines = 1, removedLines = 0)),
+            totalAddedLines = 1, totalRemovedLines = 0, authoritativeTurnDiff = true,
+        )
+    }
+
+    @Test
     fun rawFileTextsAreKeptTogetherWithinThePerFileBudget() {
         val largeTexts = AssistantFileChangeDto(
             path = "large.txt", kind = "MODIFY", oldText = "€".repeat(2_000), newText = "🙂".repeat(2_000),
@@ -172,18 +204,21 @@ class AssistantBridgeProtocolFileChangesTest {
     }
 
     @Test
-    fun aSingleOversizedTurnCanKeepAPartialNonAuthoritativeSummary() {
+    fun aSingleOversizedTurnKeepsAuthorityAndMarksIncompleteFileList() {
         val summary = longPathSummary(0).copy(files = (0 until 40).map { index ->
             AssistantFileChangeDto(path = "$index/" + "\\".repeat(6_000), addedLines = 1, removedLines = 0)
         })
         val state = AssistantStateDto(generationId = "turn", turnFileChangesByGeneration = mapOf("turn" to summary))
 
         val payload = encodeState(state)
-        val preview = requireNotNull(decodeState(payload)).turnFileChangesByGeneration.getValue("turn")
+        val decoded = requireNotNull(decodeState(payload))
+        val preview = decoded.turnFileChangesByGeneration.getValue("turn")
 
         assertTrue(payload.length * Char.SIZE_BYTES < 512 * 1024)
         assertTrue(preview.files.size in 1 until summary.files.size)
-        assertFalse(preview.authoritativeTurnDiff)
+        assertTrue(preview.authoritativeTurnDiff)
+        assertTrue(preview.filesTruncated)
+        assertTrue(decoded.bridgeContentOmitted)
         assertEquals(summary.files.take(preview.files.size), preview.files)
     }
 

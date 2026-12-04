@@ -333,17 +333,17 @@ private fun PluginGrantCapabilitiesDialog(controller: PluginManagementController
     val id = controller.saved.grantPlugin ?: return
     val entries = controller.host?.entries(id).orEmpty()
     val target = controller.saved.grantCapabilityFilter
-    AlertDialog(onDismissRequest = { controller.saved.grantPlugin = null }, shape = RoundedCornerShape(AppRadius.Card), title = { Text("权限与能力设置") },
+    AlertDialog(onDismissRequest = { controller.saved.grantPlugin = null }, shape = RoundedCornerShape(AppRadius.Card), title = { Text(stringResource(UiR.string.settings_plugin_grant_dialog_title)) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
-                if (entries.isEmpty()) Text("这个插件没有可配置的能力。")
+                if (entries.isEmpty()) Text(stringResource(UiR.string.settings_plugin_grant_dialog_empty))
                 entries.filter { entry -> target == null || entry.key == target || entry.id == target || target in entry.primitives }.forEach { entry ->
-                    SettingsNavigationItem(headline = entry.key, supporting = "风险：${entry.risk}；需要：${entry.primitives.joinToString()}",
+                    SettingsNavigationItem(headline = entry.key, supporting = stringResource(UiR.string.settings_plugin_grant_dialog_risk, entry.risk, entry.primitives.joinToString()),
                         onClick = { controller.openCapability(id, entry) }, enabled = controller.navigator.canOpen(entry),
                         modifier = Modifier.testTag("plugin-capability-choice:$id:${entry.key}"))
                 }
             }
-        }, confirmButton = { TextButton(onClick = { controller.saved.grantPlugin = null }) { Text("关闭") } })
+        }, confirmButton = { TextButton(onClick = { controller.saved.grantPlugin = null }) { Text(stringResource(UiR.string.settings_plugin_grant_dialog_close)) } })
 }
 
 @Composable
@@ -389,15 +389,15 @@ private fun RemotePluginInstallForm(controller: PluginManagementController) {
         modifier = Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState()).padding(start = Dimensions.ScreenHorizontal, end = Dimensions.ScreenHorizontal, bottom = Dimensions.SpaceLarge),
         verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceMedium),
     ) {
-        Text("从网络地址安装", style = MaterialTheme.typography.titleLarge)
-        Text("需要提供服务器证书的公钥指纹（SPKI，不是证书本身指纹）或文件摘要；下载后仍会校验插件作者签名与内容。", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        OutlinedTextField(controller.saved.sourceUrl, { controller.saved.sourceUrl = it }, label = { Text("插件包或索引的 HTTPS 地址") }, modifier = Modifier.fillMaxWidth())
-        OutlinedTextField(controller.saved.sourcePin, { controller.saved.sourcePin = it }, label = { Text("证书公钥指纹 SPKI（sha256:…）") }, modifier = Modifier.fillMaxWidth())
-        OutlinedTextField(controller.saved.sourceDigest, { controller.saved.sourceDigest = it }, label = { Text("文件摘要 SHA-256（可代替公钥指纹）") }, modifier = Modifier.fillMaxWidth())
-        OutlinedTextField(controller.saved.indexPluginId, { controller.saved.indexPluginId = it }, label = { Text("清单中的插件 ID（直接下载插件包时留空）") }, modifier = Modifier.fillMaxWidth())
+        Text(stringResource(UiR.string.settings_plugin_remote_install_title), style = MaterialTheme.typography.titleLarge)
+        Text(stringResource(UiR.string.settings_plugin_remote_install_message), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        OutlinedTextField(controller.saved.sourceUrl, { controller.saved.sourceUrl = it }, label = { Text(stringResource(UiR.string.settings_plugin_remote_install_url)) }, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(controller.saved.sourcePin, { controller.saved.sourcePin = it }, label = { Text(stringResource(UiR.string.settings_plugin_remote_install_spki)) }, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(controller.saved.sourceDigest, { controller.saved.sourceDigest = it }, label = { Text(stringResource(UiR.string.settings_plugin_remote_install_digest)) }, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(controller.saved.indexPluginId, { controller.saved.indexPluginId = it }, label = { Text(stringResource(UiR.string.settings_plugin_remote_install_index_id)) }, modifier = Modifier.fillMaxWidth())
         FlowRow(horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
-            TextButton(onClick = { controller.saved.showRemote = false }) { Text("取消") }
-            Button(onClick = controller::downloadRemotePlugin) { Text("下载并校验") }
+            TextButton(onClick = { controller.saved.showRemote = false }) { Text(stringResource(UiR.string.settings_plugin_dialog_cancel)) }
+            Button(onClick = controller::downloadRemotePlugin) { Text(stringResource(UiR.string.settings_plugin_remote_install_download)) }
         }
     }
 }

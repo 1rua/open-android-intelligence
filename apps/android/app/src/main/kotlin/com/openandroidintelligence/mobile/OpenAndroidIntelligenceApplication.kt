@@ -11,7 +11,6 @@ import com.openandroidintelligence.control.remote.PhoneControlOverlayTheme
 import com.openandroidintelligence.conversation.theme.resolveAppColorScheme
 import com.openandroidintelligence.kernel.PairingGrantStateHolder
 import com.openandroidintelligence.kernel.AndroidAuditStore
-import com.openandroidintelligence.kernel.CapabilityProviderSelector
 import com.openandroidintelligence.kernel.DeveloperTrustMode
 import com.openandroidintelligence.kernel.HostEnvelope
 import com.openandroidintelligence.kernel.NativePluginLoader

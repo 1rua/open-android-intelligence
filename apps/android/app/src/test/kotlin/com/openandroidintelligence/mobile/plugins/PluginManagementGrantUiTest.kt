@@ -1,13 +1,21 @@
 package com.openandroidintelligence.mobile.plugins
 
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
+import android.util.Log
+import androidx.activity.ComponentActivity
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
-import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonError
@@ -25,14 +33,18 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLog
+
+// Unicode 转义只保留两位数字，到文件末尾为止。
+private const val TRUNCATED_UNICODE_JSON = """{"k":"\u12"""
 
 /** 插件页只提供能力详情快捷入口，不另行修改策略、提供者或系统授权。 */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = OpenAndroidIntelligenceApplication::class)
 class PluginManagementGrantUiTest {
-    @get:Rule val compose = createComposeRule()
+    @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
     private lateinit var store: PluginInstallStore
     private lateinit var app: OpenAndroidIntelligenceApplication
     private val pluginId = "org.example.device"
@@ -141,18 +153,56 @@ class PluginManagementGrantUiTest {
         }
         compose.onNodeWithText("调用示例能力").performScrollTo().performClick()
         compose.onNodeWithText("调用插件能力").assertIsDisplayed()
-        compose.onNodeWithText("JSON 参数").performTextReplacement("""{"k":"\u12"}""")
+        compose.onNodeWithText("JSON 参数").performTextReplacement(TRUNCATED_UNICODE_JSON)
         compose.onNodeWithText("执行").performClick()
 
-        val expectedNotice = app.getString(UiR.string.settings_plugin_invoke_failed_notice)
+        assertTruncatedUnicodeFailure(
+            operation = "PLUGIN_CAPABILITY_INVOKE_FAILED",
+            expectedNotice = app.getString(UiR.string.settings_plugin_invoke_failed_notice),
+            expectedError = JsonError::class.java,
+            expectedMessage = "Truncated unicode escape at offset 8",
+        )
+    }
+
+    @Test fun truncatedUnicodeManifestInFileInstallShowsFailureWithoutInstalling() {
+        ShadowLog.clear()
+        val uri = Uri.parse("content://test.plugin/truncated.alp")
+        val packageBytes = TestAlpPackages.malformedManifestPackage(TRUNCATED_UNICODE_JSON)
+        shadowOf(app.contentResolver).registerInputStreamSupplier(uri) { packageBytes.inputStream() }
+        compose.setContent {
+            MaterialTheme { PluginManagementScreen(true, false, {}, store = store) }
+        }
+        compose.onNodeWithTag(PLUGIN_INSTALL_ENTRY_TAG).performScrollTo().performClick()
+        val activity = compose.activity
+        val request = shadowOf(activity).nextStartedActivityForResult
+        assertEquals(Intent.ACTION_OPEN_DOCUMENT, request.intent.action)
+        compose.runOnIdle {
+            activity.activityResultRegistry.dispatchResult(request.requestCode, Activity.RESULT_OK, Intent().setData(uri))
+        }
+
+        assertTruncatedUnicodeFailure(
+            operation = "PLUGIN_INSTALL_FAILED",
+            expectedNotice = "安装失败：无法读取或处理所选插件包。",
+            expectedError = IllegalStateException::class.java,
+            expectedMessage = "JSON_INVALID:badUnicode",
+        )
+        assertTrue(store.listInstalled().isEmpty())
+    }
+
+    private fun assertTruncatedUnicodeFailure(
+        operation: String,
+        expectedNotice: String,
+        expectedError: Class<out Throwable>,
+        expectedMessage: String,
+    ) {
         compose.waitUntil(5_000) {
-            compose.onAllNodes(androidx.compose.ui.test.hasText(expectedNotice)).fetchSemanticsNodes().isNotEmpty()
+            compose.onAllNodes(hasText(expectedNotice)).fetchSemanticsNodes().isNotEmpty()
         }
         compose.onNodeWithText(expectedNotice).performScrollTo().assertIsDisplayed()
-        val loggedJsonError = ShadowLog.getLogsForTag("PluginManagementScreen").any { item ->
-            item.msg == "PLUGIN_CAPABILITY_INVOKE_FAILED" && item.throwable is JsonError
-        }
-        assertTrue("截断 \\u JSON 应经 Json.parse 报 JsonError 并记录告警", loggedJsonError)
+        val warning = ShadowLog.getLogsForTag("PluginManagementScreen").single { it.msg == operation }
+        assertEquals(Log.WARN, warning.type)
+        assertEquals(expectedError, warning.throwable?.javaClass)
+        assertEquals(expectedMessage, warning.throwable?.message)
     }
 
     @Test fun runPluginIoActionCatchesMalformedJsonAndBoundsErrorsWhilePropagatingCancellation() = runBlocking {
@@ -179,5 +229,49 @@ class PluginManagementGrantUiTest {
         assertEquals("Remove damaged package", app.getString(UiR.string.settings_plugin_remove_damaged_dialog_title))
         assertEquals("Confirm plugin uninstall", app.getString(UiR.string.settings_plugin_uninstall_dialog_title))
         assertEquals("Invoke plugin capability", app.getString(UiR.string.settings_plugin_invoke_dialog_title))
+    }
+
+    @Test
+    @Config(qualifiers = "en-rUS")
+    fun capabilityDialogRendersEnglishCopyAfterOpeningFromPluginEntry() {
+        install()
+        val runtimeAvailable = mutableStateOf(true)
+        compose.setContent {
+            MaterialTheme {
+                PluginManagementScreen(true, runtimeAvailable.value, {}, store = store, onOpenCapability = { _, _ -> })
+            }
+        }
+        compose.onNodeWithText("选择插件能力").performScrollTo().performClick()
+        compose.onNodeWithText("Permissions and capabilities").assertIsDisplayed()
+        compose.onNodeWithTag("plugin-capability-choice:$pluginId:$first@1.0.0")
+            .assertIsDisplayed().assertTextContains("Risk: write; requires: kernel.screen.read, kernel.screen.control")
+
+        // 弹窗保持打开时，宿主不可用应回显空状态。
+        compose.runOnIdle { runtimeAvailable.value = false }
+        compose.onNodeWithText("This plugin has no configurable capabilities.").assertIsDisplayed()
+        compose.onNodeWithText("Close").performClick()
+        compose.onNodeWithText("Permissions and capabilities").assertDoesNotExist()
+    }
+
+    @Test
+    @Config(qualifiers = "en-rUS")
+    fun remoteInstallSheetRendersEnglishCopyAfterOpeningFromSettingsEntry() {
+        compose.setContent {
+            MaterialTheme { PluginManagementScreen(true, false, {}, store = store) }
+        }
+        compose.onNodeWithText("从网络地址安装").performScrollTo().performClick()
+        compose.onNodeWithText("Install from URL").assertIsDisplayed()
+        val warning = "Provide the server certificate public key fingerprint (SPKI, not the certificate fingerprint) " +
+            "or a file digest. After downloading, the app still verifies the plugin author’s signature and the package contents."
+        compose.onNodeWithText(warning).performScrollTo().assertIsDisplayed()
+        listOf(
+            "HTTPS URL of the plugin package or index",
+            "Certificate public key fingerprint (SPKI, sha256:…)",
+            "SHA-256 file digest (alternative to the public key fingerprint)",
+            "Plugin ID in the index (leave blank for direct package downloads)",
+            "Download and verify",
+        ).forEach { text -> compose.onNodeWithText(text).performScrollTo().assertIsDisplayed() }
+        compose.onNodeWithText("Cancel").performScrollTo().performClick()
+        compose.onNodeWithText("Install from URL").assertDoesNotExist()
     }
 }

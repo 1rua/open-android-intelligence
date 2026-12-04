@@ -27,6 +27,7 @@ data class AssistantTurnFileChangeSummaryDto(
     val totalAddedLines: Int? = null,
     val totalRemovedLines: Int? = null,
     val authoritativeTurnDiff: Boolean = false,
+    val filesTruncated: Boolean = false,
 )
 
 internal fun NativeExecutionStep.toAssistantExecutionStepDto(): AssistantExecutionStepDto =
@@ -93,6 +94,7 @@ internal fun TurnFileChangeSummary.toFileChangeSummaryDto(): AssistantTurnFileCh
     totalAddedLines = totalAddedLines,
     totalRemovedLines = totalRemovedLines,
     authoritativeTurnDiff = authoritativeTurnDiff,
+    filesTruncated = filesTruncated,
 )
 
 internal fun AssistantTurnFileChangeSummaryDto.toDomainSummary(): TurnFileChangeSummary = TurnFileChangeSummary(
@@ -100,6 +102,7 @@ internal fun AssistantTurnFileChangeSummaryDto.toDomainSummary(): TurnFileChange
     totalAddedLines = totalAddedLines,
     totalRemovedLines = totalRemovedLines,
     authoritativeTurnDiff = authoritativeTurnDiff,
+    filesTruncated = filesTruncated,
 )
 
 internal fun Map<String, AssistantTurnFileChangeSummaryDto>.toFileChangeSummariesJson(): JSONObject? {
@@ -141,6 +144,7 @@ private fun AssistantTurnFileChangeSummaryDto.toJson(): JSONObject = JSONObject(
     totalAddedLines?.let { put("totalAddedLines", it) }
     totalRemovedLines?.let { put("totalRemovedLines", it) }
     put("authoritativeTurnDiff", authoritativeTurnDiff)
+    if (filesTruncated) put("filesTruncated", true)
 }
 
 internal fun JSONObject.toExecutionStepDto(): AssistantExecutionStepDto = AssistantExecutionStepDto(
@@ -178,6 +182,7 @@ internal fun JSONObject?.toTurnFileChangeSummaryDtos(): Map<String, AssistantTur
                 totalAddedLines = summary.intOrNull("totalAddedLines"),
                 totalRemovedLines = summary.intOrNull("totalRemovedLines"),
                 authoritativeTurnDiff = summary.optBoolean("authoritativeTurnDiff", false),
+                filesTruncated = summary.optBoolean("filesTruncated", false),
             ))
         }
     }
@@ -186,29 +191,48 @@ internal fun JSONObject?.toTurnFileChangeSummaryDtos(): Map<String, AssistantTur
 private fun JSONObject.intOrNull(key: String): Int? =
     if (!has(key) || isNull(key)) null else optInt(key)
 
+/** 轮次按当前、可见历史、窗口外历史的顺序取预算，输出顺序由各自投影保持。 */
+internal fun AssistantStateDto.fileChangeGenerationPriority(): Set<String> = buildSet {
+    generationId?.takeIf(String::isNotBlank)?.let(::add)
+    timeline.asReversed().forEach { row -> row.generationId?.takeIf(String::isNotBlank)?.let(::add) }
+    addAll(turnFileChangesByGeneration.keys.toList().asReversed())
+}
+
 internal class AssistantBridgeFileChangesBudget(private val metadataOnly: Boolean = false) {
     private var remainingBytes = AssistantWireBudget.MAX_FRAME_FILE_CHANGES_BYTES
 
     fun applyToState(state: AssistantStateDto): AssistantStateDto {
-        val summaries = state.turnFileChangesByGeneration.mapValues { (_, summary) ->
-            summary.copy(files = applyToFiles(summary.files))
+        val summaries = state.turnFileChangesByGeneration.toMutableMap()
+        val entries = state.timeline.toMutableList()
+        val indicesByGeneration = state.timeline.indices.groupBy { state.timeline[it].generationId }
+        val visitedEntries = BooleanArray(entries.size)
+        for (id in state.fileChangeGenerationPriority()) {
+            summaries[id]?.let { summaries[id] = it.copy(files = applyToFiles(it.files)) }
+            for (index in indicesByGeneration[id].orEmpty().asReversed()) {
+                entries[index] = applyToEntry(entries[index])
+                visitedEntries[index] = true
+            }
+        }
+        // 无轮次标识的旧格式仍共享同一额度。
+        for (index in entries.indices.reversed()) {
+            if (!visitedEntries[index]) entries[index] = applyToEntry(entries[index])
         }
         return state.copy(
-            timeline = applyToTimeline(state.timeline),
+            timeline = entries,
             turnFileChangesByGeneration = summaries,
+            bridgeContentOmitted = state.bridgeContentOmitted || summaries.values.any { it.filesTruncated },
         )
     }
 
     fun applyToTimeline(entries: List<AssistantTimelineEntryDto>): List<AssistantTimelineEntryDto> =
-        // 先给新条目分配预算，丢弃旧条目时已测量的新条目字节数不会变化。
-        entries.asReversed().map { entry ->
-            entry.copy(
-                executionSteps = entry.executionSteps.map(::applyToStep),
-                timelineSteps = entry.timelineSteps.map { step ->
-                    step.tool?.let { step.copy(tool = applyToStep(it)) } ?: step
-                },
-            )
-        }.asReversed()
+        entries.asReversed().map(::applyToEntry).asReversed()
+
+    private fun applyToEntry(entry: AssistantTimelineEntryDto): AssistantTimelineEntryDto = entry.copy(
+        executionSteps = entry.executionSteps.map(::applyToStep),
+        timelineSteps = entry.timelineSteps.map { step ->
+            step.tool?.let { step.copy(tool = applyToStep(it)) } ?: step
+        },
+    )
 
     private fun applyToStep(step: AssistantExecutionStepDto): AssistantExecutionStepDto =
         if (step.fileChanges.isEmpty()) step else step.copy(fileChanges = applyToFiles(step.fileChanges))

@@ -50,6 +50,7 @@ import com.openandroidintelligence.conversation.model.StreamHealth
 import com.openandroidintelligence.conversation.model.TimelineAttachment
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.state.Loadable
+import com.openandroidintelligence.conversation.state.TimelineEntry
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.conversation.state.WorkbenchUiState
 import com.openandroidintelligence.conversation.motion.MotionSpecs
@@ -254,8 +255,11 @@ private fun WorkbenchTimelineArea(config: WorkbenchMainPaneConfig, modifier: Mod
     val scope = rememberCoroutineScope()
     val state = config.state
     val handles = config.handles
+    val visibleTimeline = visibleWorkbenchTimeline(state, handles)
+    val showWelcome = visibleTimeline !is Loadable.Ready &&
+        (state.timeline == Loadable.Empty || (state.activeThreadId == null && state.timeline == Loadable.Idle))
     Box(modifier) {
-        if (state.timeline == Loadable.Empty || (state.activeThreadId == null && state.timeline == Loadable.Idle)) {
+        if (showWelcome) {
             Column(Modifier.fillMaxSize()) {
                 config.pluginCards()
                 ConversationWelcome(
@@ -267,7 +271,7 @@ private fun WorkbenchTimelineArea(config: WorkbenchMainPaneConfig, modifier: Mod
             }
         } else {
             LoadableRegion(
-                state.displayedTimeline,
+                visibleTimeline,
                 config.emptyTimelineMessage,
                 config.controller::retryTimeline,
                 modifier = Modifier.fillMaxSize(),
@@ -275,7 +279,7 @@ private fun WorkbenchTimelineArea(config: WorkbenchMainPaneConfig, modifier: Mod
             )
         }
         ScrollToLatestButton(
-            visible = !handles.followLatestState.value && handles.entries.isNotEmpty() && !handles.latestItemVisible.value,
+            visible = !handles.followLatestState.value && handles.displayItems.isNotEmpty() && !handles.latestItemVisible.value,
             onClick = {
                 handles.followLatestState.value = true
                 scope.launch {
@@ -287,6 +291,12 @@ private fun WorkbenchTimelineArea(config: WorkbenchMainPaneConfig, modifier: Mod
             modifier = Modifier.align(Alignment.BottomCenter),
         )
     }
+}
+
+private fun visibleWorkbenchTimeline(state: WorkbenchUiState, handles: WorkbenchTimelineHandles): Loadable<List<TimelineEntry>> {
+    val displayed = state.displayedTimeline
+    if (displayed is Loadable.Ready) return displayed
+    return if (handles.hasDiffOnlyHistory || state.agentQuestions.isNotEmpty()) Loadable.Ready(handles.entries) else displayed
 }
 
 @Composable
@@ -336,7 +346,7 @@ private fun LazyListScope.workbenchPluginCardsItem(config: WorkbenchMainPaneConf
     item(key = "protected_plugin_cards") {
         Box(Modifier.animateItem(fadeInSpec = null, placementSpec = MotionSpecs.morph(config.reduceMotion))) {
             Column {
-                if (config.state.openingSubmissionRows.isNotEmpty()) {
+                if (config.state.openingSubmissionRows.isNotEmpty() || config.state.agentQuestions.isNotEmpty()) {
                     OpeningHistoryStatus(config.state.timeline, config.controller::retryTimeline)
                 }
                 config.pluginCards()
@@ -421,6 +431,10 @@ private fun WorkbenchTimelineListItem(
             onRequestOriginalAttachment = config.controller::requestOriginalImage,
             onOpenAttachmentPreview = openPreview,
             onOpenFileDiff = openFileDiff,
+            questionActionsAvailable = config.state.isOnline,
+            onQuestionAction = { conversationId, questionId, action ->
+                config.controller.submitQuestionAction(conversationId, config.state.timelineRequestEpoch, questionId, action)
+            },
             modifier = modifier,
         )
     }

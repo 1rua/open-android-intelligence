@@ -48,12 +48,9 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.openandroidintelligence.ui.resources.R as UiR
 import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
-import com.openandroidintelligence.conversation.theme.ThemePalette
 import com.openandroidintelligence.mobile.AppearancePreferences
 import com.openandroidintelligence.mobile.AppearanceSettings
-import com.openandroidintelligence.mobile.ThemePreference
 import com.openandroidintelligence.mobile.onboarding.screens.AppearanceSetupScreen
-import com.openandroidintelligence.mobile.onboarding.data.RemoteTutorials
 import com.openandroidintelligence.mobile.onboarding.motion.ButtonRevealTransition
 import com.openandroidintelligence.mobile.onboarding.motion.RevealOrigin
 import com.openandroidintelligence.mobile.onboarding.motion.RevealPhase

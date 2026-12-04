@@ -175,6 +175,15 @@ internal object TestAlpPackages {
         return assemble(parts, manifestOverride = otherManifest)
     }
 
+    /** 保留安装包的三个必需条目，让校验器读到畸形清单。 */
+    fun malformedManifestPackage(manifest: String): ByteArray = zipOf(
+        listOf(
+            "files.json" to "[]".encodeToByteArray(),
+            "manifest.json" to manifest.encodeToByteArray(),
+            "signature.ed25519" to byteArrayOf(),
+        ),
+    )
+
     private class Parts(
         val manifest: ByteArray,
         val filesIndex: ByteArray,

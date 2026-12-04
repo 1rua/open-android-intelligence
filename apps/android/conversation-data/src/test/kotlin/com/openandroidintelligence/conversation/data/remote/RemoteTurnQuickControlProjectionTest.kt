@@ -69,10 +69,13 @@ class RemoteTurnQuickControlProjectionTest {
     }
 
     @Test fun `Codex 临时轮次捕获的补丁跟随确认后的原生轮次`() {
-        val projection = projection("codex")
+        val projection = RemoteTimelineProjection("local", nativeSessionId = "native", clock = { 50L }, backend = "codex")
         projection.beginTurn("request:local")
-        projection.accept(codex("turn/diff/updated", "diff" to ""))
-        projection.bindSubmittedGeneration("request:local", "native-turn")
+        val update = projection.accept(codex("turn/diff/updated", "diff" to ""))
+            .filterIsInstance<VerifiedConversationEvent.TurnFileChangesUpdated>().single()
+        assertEquals(50L, update.occurredAt)
+        assertEquals("request:local", update.generationId)
+        projection.acceptPromptGeneration("request:local", "native-turn")
         assertEquals(setOf("native-turn"), projection.authoritativeTurnFileChanges().keys)
     }
 

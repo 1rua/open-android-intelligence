@@ -37,17 +37,15 @@ private data class TimelineEvidenceSnapshot(
     val unknownStep: Boolean,
 )
 
-private fun extractEvidenceSnapshot(item: TimelineDisplayItem): TimelineEvidenceSnapshot {
+private fun extractEvidenceSnapshot(item: TimelineDisplayItem): TimelineEvidenceSnapshot? {
     val entry = when (item) {
         is TimelineDisplayItem.Single -> item.entry
         is TimelineDisplayItem.Execution -> item.run.finalEntry
+        is TimelineDisplayItem.Question -> return null
     }
     val steps = (item as? TimelineDisplayItem.Execution)?.run?.steps.orEmpty()
     val hasContent = entry.text.isNotBlank() || entry.attachments.isNotEmpty() || steps.isNotEmpty()
-    val streaming = when (item) {
-        is TimelineDisplayItem.Single -> entry.isStreaming
-        is TimelineDisplayItem.Execution -> item.run.isStreaming
-    }
+    val streaming = (item as? TimelineDisplayItem.Execution)?.run?.isStreaming ?: entry.isStreaming
     val unknownStep = steps.filterIsInstance<ExecutionStep.ToolCall>()
         .any { it.block.executionStatus == NativeExecutionStatus.UNKNOWN }
     return TimelineEvidenceSnapshot(entry, steps.size, hasContent, streaming, unknownStep)
@@ -66,7 +64,7 @@ private fun pendingEvidencePhases(snapshot: TimelineEvidenceSnapshot, observed: 
 @Composable
 internal fun ObserveTimelineDisplayEvidence(item: TimelineDisplayItem, evidenceOwner: Any?) {
     if (!GatewayLog.protocolEvidenceEnabled) return
-    val snapshot = extractEvidenceSnapshot(item)
+    val snapshot = extractEvidenceSnapshot(item) ?: return
     val entry = snapshot.entry
     var observed by rememberSaveable(evidenceOwner, item.key, entry.clientMessageId, entry.generationId) {
         mutableIntStateOf(0)

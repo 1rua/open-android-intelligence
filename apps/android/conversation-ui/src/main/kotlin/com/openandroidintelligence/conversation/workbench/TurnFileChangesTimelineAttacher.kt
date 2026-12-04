@@ -167,6 +167,7 @@ private fun indexLastItemByGeneration(
         val rawGen = when (item) {
             is TimelineDisplayItem.Single -> item.entry.generationId
             is TimelineDisplayItem.Execution -> item.run.generationId
+            is TimelineDisplayItem.Question -> null
         }?.takeIf(String::isNotBlank) ?: return@forEachIndexed
         result[rawGen] = index
         resolveTurnGen(rawGen)?.let { result[it] = index }
@@ -359,6 +360,7 @@ private fun locateTurnDisplayTargets(
                 itemIndicesByTurn.getOrPut(bucket) { mutableListOf() }.add(index)
                 lastVisibleIndexByTurn[bucket] = index
             }
+            is TimelineDisplayItem.Question -> Unit
         }
     }
     return TurnDisplayTargets(itemIndicesByTurn, lastVisibleIndexByTurn)
@@ -427,6 +429,7 @@ private fun hasStreamingOrInterruptedDisplayItem(
     when (val displayItem = items[idx]) {
         is TimelineDisplayItem.Execution -> displayItem.run.isStreaming || (!isTerminal && displayItem.run.interrupted)
         is TimelineDisplayItem.Single -> !isTerminal && displayItem.entry.isStreaming
+        is TimelineDisplayItem.Question -> false
     }
 }
 
@@ -471,6 +474,7 @@ private fun applyTurnFileSummariesAndInsertions(
 private fun TimelineDisplayItem.withTurnFileChanges(summary: TurnFileChangeSummary): TimelineDisplayItem = when (this) {
     is TimelineDisplayItem.Execution -> copy(run = run.copy(turnFileChanges = summary))
     is TimelineDisplayItem.Single -> copy(turnFileChanges = summary)
+    is TimelineDisplayItem.Question -> this
 }
 
 private fun resolveTurnBucket(resolvedGen: String?, unboundOrdinal: Int): TurnFileBucket =

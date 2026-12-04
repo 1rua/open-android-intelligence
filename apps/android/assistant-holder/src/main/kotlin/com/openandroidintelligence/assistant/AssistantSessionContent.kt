@@ -25,6 +25,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import com.openandroidintelligence.conversation.assistant.AssistantAttachmentDto
 import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
+import com.openandroidintelligence.conversation.workbench.AgentQuestionActionHandler
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.conversation.voice.ActiveVoiceRecording
 import com.openandroidintelligence.conversation.voice.VoiceRecorder
@@ -120,13 +121,9 @@ internal fun AssistantSessionContentWithState(
     onPickAttachmentSource: (ComposerAttachmentSource) -> Unit = {},
 ) {
     val context = LocalContext.current
-    LaunchedEffect(state.acceptedSendRequestId) {
-        state.acceptedSendRequestId?.let { requestId ->
-            controller.dispatch(AssistantUiEvent.SendRequested(accepted = true))
-            onExitFrozen()
-            client.consumeAcceptedSend(requestId)
-        }
-    }
+    val notice = assistantSessionNotice(state, context)
+    val onRetryTimeline = assistantTimelineRetry(state, client)
+    ObserveAcceptedAssistantSend(state.acceptedSendRequestId, controller, client, onExitFrozen)
     val recorder = rememberAssistantVoiceRecorder(client, context, controller, state.sessionId)
     val voiceState by recorder.state.collectAsState()
     val attachments = rememberSyncedCompactAttachments(client, state.attachments, previews)
@@ -157,12 +154,31 @@ internal fun AssistantSessionContentWithState(
                 onDragWindowExpanded = onDragWindowExpanded,
                 onAddAttachment = onAddAttachment,
                 onExitFrozen = onExitFrozen,
+                notice = notice,
+                onRetryTimeline = onRetryTimeline,
             )
             ComposerAttachmentOverlay(
                 visible = attachmentSheetVisible,
                 onDismiss = onDismissAttachmentSheet,
                 onPick = onPickAttachmentSource,
             )
+        }
+    }
+}
+
+/** 主进程接受发送后更新浮层形态，每个回执只消费一次。 */
+@Composable
+private fun ObserveAcceptedAssistantSend(
+    acceptedSendRequestId: String?,
+    controller: AssistantSessionUiController,
+    client: AssistantBridgeClient,
+    onExitFrozen: () -> Unit,
+) {
+    LaunchedEffect(acceptedSendRequestId) {
+        acceptedSendRequestId?.let { requestId ->
+            controller.dispatch(AssistantUiEvent.SendRequested(accepted = true))
+            onExitFrozen()
+            client.consumeAcceptedSend(requestId)
         }
     }
 }
@@ -240,6 +256,8 @@ private fun BoxScope.AssistantSessionStageRouter(
     onDragWindowExpanded: (Boolean) -> Unit,
     onAddAttachment: (AssistantAttachmentKind) -> Unit,
     onExitFrozen: () -> Unit,
+    notice: String?,
+    onRetryTimeline: (() -> Unit)?,
 ) {
     val recording = voiceState.activeRecording()
     if (selection != null) {
@@ -259,13 +277,13 @@ private fun BoxScope.AssistantSessionStageRouter(
         AssistantStandardRootMount(
             state, client, controller, previews, context, recorder, voiceState, recording, attachments,
             onStartSelection, onOpenApp, onExit, initialText, onContentHeightChanged, resetOnEntry,
-            onRequestHandoff, onDragWindowExpanded, onAddAttachment,
+            onRequestHandoff, onDragWindowExpanded, onAddAttachment, notice, onRetryTimeline,
         )
     }
     if (frozenSource != null) {
         AssistantFrozenSceneMount(
             frozenSource, state, client, controller, previews, context, recorder, voiceState, recording,
-            attachments, onAddAttachment, onRequestHandoff, onSelectionReady, onExitFrozen,
+            attachments, onAddAttachment, onRequestHandoff, onSelectionReady, onExitFrozen, notice, onRetryTimeline,
         )
     }
 }
@@ -290,12 +308,14 @@ private fun BoxScope.AssistantStandardRootMount(
     onRequestHandoff: () -> Unit,
     onDragWindowExpanded: (Boolean) -> Unit,
     onAddAttachment: (AssistantAttachmentKind) -> Unit,
+    notice: String?,
+    onRetryTimeline: (() -> Unit)?,
 ) {
     AssistantSessionRoot(
         modifier = Modifier.align(Alignment.BottomCenter),
         draft = state.draft,
         onDraftChange = client::updateDraft,
-        enabled = state.bridgeAvailable,
+        enabled = state.bridgeAvailable && !state.bridgeComposerOmitted,
         isGenerating = state.isGenerating,
         isStopping = state.isStopping,
         hasUnknownOutcome = state.hasUnknownOutcome,
@@ -309,7 +329,8 @@ private fun BoxScope.AssistantStandardRootMount(
         generation = state.generationState,
         generationId = state.generationId,
         turnFileChangesByGeneration = state.turnFileChangesByGeneration,
-        notice = state.advisory ?: state.notice.takeIf { it.isNotBlank() },
+        notice = notice,
+        onRetryTimeline = onRetryTimeline,
         onDismissNotice = if (state.advisory != null) client::clearAdvisory else null,
         previews = previews,
         initialText = initialText,
@@ -322,9 +343,12 @@ private fun BoxScope.AssistantStandardRootMount(
         attachments = attachments,
         onRemoveAttachment = { draftId -> client.removeAttachment(draftId) },
         onDecide = { approvalId, choice -> client.decideApproval(approvalId, choice) },
+        agentQuestions = state.agentQuestions,
+        onQuestionAction = assistantQuestionHandler(state, client),
         onStartScreenSelection = onStartSelection,
         onOpenApp = onOpenApp,
         onRequestHandoff = onRequestHandoff,
+        handoffEnabled = state.canHandoff,
         onDragWindowExpanded = onDragWindowExpanded,
         onAddAttachment = onAddAttachment,
         onContentHeightChanged = onContentHeightChanged,
@@ -348,13 +372,15 @@ private fun AssistantFrozenSceneMount(
     onRequestHandoff: () -> Unit,
     onSelectionReady: (AssistantSelectionResult) -> Unit,
     onExitFrozen: () -> Unit,
+    notice: String?,
+    onRetryTimeline: (() -> Unit)?,
 ) {
     AssistantFrozenSelectionScene(
         screenshot = frozen,
         previews = previews,
         draft = state.draft,
         onDraftChange = client::updateDraft,
-        enabled = state.bridgeAvailable,
+        enabled = state.bridgeAvailable && !state.bridgeComposerOmitted,
         isGenerating = state.isGenerating,
         isStopping = state.isStopping,
         hasUnknownOutcome = state.hasUnknownOutcome,
@@ -362,7 +388,8 @@ private fun AssistantFrozenSceneMount(
         onSendDraft = { text -> client.send(text); false },
         onStop = client::cancel,
         controller = controller,
-        notice = state.advisory ?: state.notice.takeIf { it.isNotBlank() },
+        notice = notice,
+        onRetryTimeline = onRetryTimeline,
         onDismissNotice = if (state.advisory != null) client::clearAdvisory else null,
         attachments = attachments,
         onRemoveAttachment = { draftId -> client.removeAttachment(draftId) },
@@ -374,6 +401,7 @@ private fun AssistantFrozenSceneMount(
         onFinishRecording = { recorder.send { state.sessionId } },
         onAddAttachment = onAddAttachment,
         onRequestHandoff = onRequestHandoff,
+        handoffEnabled = state.canHandoff,
         onSelectionReady = { result ->
             previews.markPendingImage(result.localKey)
             onSelectionReady(result)
@@ -385,6 +413,16 @@ private fun AssistantFrozenSceneMount(
         onExitFrozen = onExitFrozen,
         acceptsNewSelection = state.attachments.size < MAX_COMPOSER_ATTACHMENTS,
     )
+}
+
+/** 捕获绘制时的会话和导航代次，避免旧卡片动作借用新会话身份。 */
+private fun assistantQuestionHandler(state: AssistantState, client: AssistantBridgeClient): AgentQuestionActionHandler? {
+    val sessionId = state.sessionId ?: return null
+    val epoch = state.questionNavigationEpoch ?: return null
+    if (!state.canInteract) return null
+    return { conversationId, questionId, action ->
+        client.submitQuestionAction(sessionId, conversationId, epoch, questionId, action)
+    }
 }
 
 private fun startAssistantVoiceRecording(

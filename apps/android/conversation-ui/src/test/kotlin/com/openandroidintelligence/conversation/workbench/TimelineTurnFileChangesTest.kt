@@ -282,6 +282,7 @@ class TimelineTurnFileChangesTest {
             when (item) {
                 is TimelineDisplayItem.Execution -> item.run.turnFileChanges == null
                 is TimelineDisplayItem.Single -> item.turnFileChanges == null
+                is TimelineDisplayItem.Question -> true
             }
         })
 
@@ -332,6 +333,7 @@ class TimelineTurnFileChangesTest {
             when (item) {
                 is TimelineDisplayItem.Execution -> item.run.turnFileChanges == null
                 is TimelineDisplayItem.Single -> item.turnFileChanges == null
+                is TimelineDisplayItem.Question -> true
             }
         })
     }

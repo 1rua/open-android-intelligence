@@ -1,7 +1,6 @@
 package com.openandroidintelligence.mobile.conversations
 
 import android.app.Application
-import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.conversation.ports.ConversationScope

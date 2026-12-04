@@ -6,7 +6,7 @@
 //!
 //! 断言：
 //!
-//! 1. 产物是合法的 wasm 模块；
+//! 1. 产物包含支持的 WASM 文件头与 ABI 所需的段；
 //! 2. **导入数为 0**——即没有 WASI，也没有任何未知导入
 //!    （`docs/contracts/device-plugin-package-v1.md` §5.1）；
 //! 3. 导出 `open_android_intelligence_plugin_main`，签名 `(i32, i32) -> i64`；
@@ -25,18 +25,10 @@
 
 use std::path::{Path, PathBuf};
 
-const WASM_MAGIC: [u8; 4] = [0x00, 0x61, 0x73, 0x6D];
-const WASM_VERSION: [u8; 4] = [0x01, 0x00, 0x00, 0x00];
+#[path = "wasm_abi/sections.rs"]
+mod sections;
 
-const VALTYPE_I32: u8 = 0x7F;
-const VALTYPE_I64: u8 = 0x7E;
-
-const SECTION_TYPE: u8 = 1;
-const SECTION_IMPORT: u8 = 2;
-const SECTION_FUNCTION: u8 = 3;
-const SECTION_MEMORY: u8 = 5;
-const SECTION_EXPORT: u8 = 7;
-const SECTION_DATA: u8 = 11;
+use sections::{parse, FuncType, EXPORTC_MEMORY, VALTYPE_I32, VALTYPE_I64};
 
 /// 宿主与插件之间的交换区大小，必须与 `KernelAbi.EXCHANGE_SIZE_BYTES` 一致。
 const EXCHANGE_SIZE_BYTES: u32 = 65_536;
@@ -44,264 +36,12 @@ const EXCHANGE_SIZE_BYTES: u32 = 65_536;
 /// wasm-ld 固定导出的两个链接器全局，宿主可以忽略。
 const LINKER_GLOBAL_EXPORTS: [&str; 2] = ["__data_end", "__heap_base"];
 
-const EXPORTC_FUNC: u8 = 0x00;
-const EXPORTC_MEMORY: u8 = 0x02;
-
-const IMPORT_DESC_FUNC: u8 = 0x00;
-const IMPORT_DESC_TABLE: u8 = 0x01;
-const IMPORT_DESC_MEMORY: u8 = 0x02;
-const IMPORT_DESC_GLOBAL: u8 = 0x03;
-
 /// 产物体积上限。no_std + LTO + strip 的 echo 只有几 KB；
 /// 一旦误链 std 或 WASI，体积会明显变化。
 const MAX_ARTIFACT_BYTES: u64 = 65_536;
 
-#[derive(Debug, PartialEq, Eq)]
-struct FuncType {
-    params: Vec<u8>,
-    results: Vec<u8>,
-}
-
-#[derive(Debug)]
-struct Import {
-    module: String,
-    name: String,
-}
-
-#[derive(Debug)]
-struct Export {
-    name: String,
-    kind: u8,
-    index: u32,
-}
-
-#[derive(Debug, Default)]
-struct Module {
-    types: Vec<FuncType>,
-    imports: Vec<Import>,
-    func_types: Vec<u32>,
-    exports: Vec<Export>,
-    /// 每个数据段在内存 0 中的起始偏移。
-    data_offsets: Vec<u32>,
-    /// `(initial_pages, maximum_pages)`，maximum 未声明时为 [`None`]。
-    memories: Vec<(u32, Option<u32>)>,
-}
-
-impl Module {
-    fn export(&self, name: &str) -> Option<&Export> {
-        self.exports.iter().find(|e| e.name == name)
-    }
-
-    /// 由导出得到函数签名。导入为空，函数索引空间与 `func_types` 一一对应。
-    fn exported_func_type(&self, export: &Export) -> Option<&FuncType> {
-        if export.kind != EXPORTC_FUNC {
-            return None;
-        }
-        let imported_funcs = 0; // 断言过导入数为 0
-        let idx = export.index.checked_sub(imported_funcs)? as usize;
-        let type_idx = *self.func_types.get(idx)? as usize;
-        self.types.get(type_idx)
-    }
-}
-
-struct Reader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-type Parsed<T> = Result<T, String>;
-
-impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
-    }
-
-    fn done(&self) -> bool {
-        self.pos >= self.bytes.len()
-    }
-
-    fn take(&mut self, n: usize) -> Parsed<&'a [u8]> {
-        let end = self.pos.checked_add(n).ok_or("读取越界")?;
-        let slice = self.bytes.get(self.pos..end).ok_or("读取超出模块末尾")?;
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn byte(&mut self) -> Parsed<u8> {
-        Ok(self.take(1)?[0])
-    }
-
-    /// 无符号 LEB128。
-    fn var_u32(&mut self) -> Parsed<u32> {
-        let mut result: u32 = 0;
-        let mut shift = 0;
-        loop {
-            let b = self.byte()?;
-            let payload = u32::from(b & 0x7F);
-            result |= payload
-                .checked_shl(shift)
-                .ok_or("LEB128 数值超出 u32")?;
-            if b & 0x80 == 0 {
-                return Ok(result);
-            }
-            shift += 7;
-            if shift > 35 {
-                return Err("LEB128 编码过长".to_string());
-            }
-        }
-    }
-
-    /// 有符号 LEB128，用于数据段的 `i32.const` 偏移。
-    fn var_s32(&mut self) -> Parsed<u32> {
-        let mut result: i64 = 0;
-        let mut shift = 0;
-        let mut byte;
-        loop {
-            byte = self.byte()?;
-            result |= i64::from(byte & 0x7F) << shift;
-            shift += 7;
-            if byte & 0x80 == 0 {
-                break;
-            }
-            if shift > 35 {
-                return Err("LEB128 编码过长".to_string());
-            }
-        }
-        if shift < 64 && byte & 0x40 != 0 {
-            result |= -1i64 << shift;
-        }
-        u32::try_from(result).map_err(|_| "数据段偏移不是合法 u32".to_string())
-    }
-
-    fn name(&mut self) -> Parsed<String> {
-        let len = self.var_u32()? as usize;
-        let raw = self.take(len)?;
-        String::from_utf8(raw.to_vec()).map_err(|_| "名称不是 UTF-8".to_string())
-    }
-
-    fn valtypes(&mut self) -> Parsed<Vec<u8>> {
-        let count = self.var_u32()? as usize;
-        (0..count).map(|_| self.byte()).collect()
-    }
-
-    fn limits(&mut self) -> Parsed<()> {
-        let flags = self.byte()?;
-        self.var_u32()?;
-        if flags & 0x01 != 0 {
-            self.var_u32()?;
-        }
-        Ok(())
-    }
-}
-
-fn parse(bytes: &[u8]) -> Parsed<Module> {
-    let mut reader = Reader::new(bytes);
-    if reader.take(4)? != WASM_MAGIC {
-        return Err("不是 wasm 模块（magic 不匹配）".to_string());
-    }
-    if reader.take(4)? != WASM_VERSION {
-        return Err("不支持的 wasm 版本".to_string());
-    }
-
-    let mut module = Module::default();
-    while !reader.done() {
-        let id = reader.byte()?;
-        let size = reader.var_u32()? as usize;
-        let payload = reader.take(size)?;
-        let mut section = Reader::new(payload);
-        match id {
-            SECTION_TYPE => {
-                let count = section.var_u32()?;
-                for _ in 0..count {
-                    let form = section.byte()?;
-                    if form != 0x60 {
-                        return Err(format!("未知 functype 前缀 {form:#04x}"));
-                    }
-                    let params = section.valtypes()?;
-                    let results = section.valtypes()?;
-                    module.types.push(FuncType { params, results });
-                }
-            }
-            SECTION_IMPORT => {
-                let count = section.var_u32()?;
-                for _ in 0..count {
-                    let module_name = section.name()?;
-                    let field_name = section.name()?;
-                    match section.byte()? {
-                        IMPORT_DESC_FUNC => {
-                            section.var_u32()?;
-                        }
-                        IMPORT_DESC_TABLE => {
-                            section.byte()?;
-                            section.limits()?;
-                        }
-                        IMPORT_DESC_MEMORY => section.limits()?,
-                        IMPORT_DESC_GLOBAL => {
-                            section.byte()?;
-                            section.byte()?;
-                        }
-                        other => return Err(format!("未知导入类型 {other:#04x}")),
-                    }
-                    module.imports.push(Import {
-                        module: module_name,
-                        name: field_name,
-                    });
-                }
-            }
-            SECTION_FUNCTION => {
-                let count = section.var_u32()?;
-                for _ in 0..count {
-                    module.func_types.push(section.var_u32()?);
-                }
-            }
-            SECTION_EXPORT => {
-                let count = section.var_u32()?;
-                for _ in 0..count {
-                    let name = section.name()?;
-                    let kind = section.byte()?;
-                    let index = section.var_u32()?;
-                    module.exports.push(Export { name, kind, index });
-                }
-            }
-            SECTION_MEMORY => {
-                let count = section.var_u32()?;
-                for _ in 0..count {
-                    let flags = section.byte()?;
-                    let initial = section.var_u32()?;
-                    let maximum = (flags & 0x01 != 0).then(|| section.var_u32()).transpose()?;
-                    module.memories.push((initial, maximum));
-                }
-            }
-            SECTION_DATA => {
-                let count = section.var_u32()?;
-                for _ in 0..count {
-                    section.var_u32()?; // memory index
-                    let opcode = section.byte()?;
-                    let offset = match opcode {
-                        // i32.const <sleb128>
-                        0x41 => section.var_s32()?,
-                        other => {
-                            return Err(format!(
-                                "数据段使用未知的偏移表达式 {other:#04x}，无法静态验证布局"
-                            ))
-                        }
-                    };
-                    if section.byte()? != 0x0B {
-                        return Err("数据段偏移表达式缺少 end 指令".to_string());
-                    }
-                    let len = section.var_u32()?;
-                    section.take(len as usize)?;
-                    module.data_offsets.push(offset);
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(module)
-}
-
 fn artifact_path() -> PathBuf {
-    if let Ok(explicit) = std::env::var("OPEN_ANDROID_INTELLIGENCE_ECHO_WASM") {
+    if let Some(explicit) = std::env::var_os("OPEN_ANDROID_INTELLIGENCE_ECHO_WASM") {
         return PathBuf::from(explicit);
     }
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -317,7 +57,7 @@ fn load_artifact() -> Vec<u8> {
              请先构建：cargo build --target wasm32-unknown-unknown --release --manifest-path plugins/Cargo.toml"
         );
     });
-    let size = std::fs::metadata(&path).unwrap().len();
+    let size = bytes.len() as u64;
     assert!(
         size <= MAX_ARTIFACT_BYTES,
         "产物 {display} 体积 {size} 字节超过 {MAX_ARTIFACT_BYTES} 字节上限，\
@@ -327,7 +67,7 @@ fn load_artifact() -> Vec<u8> {
 }
 
 #[test]
-fn artifact_is_a_valid_wasm_module() {
+fn artifact_has_expected_wasm_header_and_exports() {
     let bytes = load_artifact();
     let module = parse(&bytes).expect("产物必须是合法的 wasm 模块");
     assert!(!module.exports.is_empty(), "产物必须至少导出一个符号");
@@ -450,9 +190,13 @@ fn artifact_declares_enough_memory_for_the_exchange_region() {
 }
 
 #[test]
-fn artifact_does_not_export_a_start_function() {
+fn artifact_declares_no_start_function() {
     let bytes = load_artifact();
     let module = parse(&bytes).unwrap();
+    assert!(
+        module.start_function.is_none(),
+        "受保护插件的产物不得包含实例化时运行的 start 段"
+    );
     assert!(
         module.export("_start").is_none(),
         "受保护插件不得导出 _start：实例化阶段不允许在附加预算之前执行任何代码"
@@ -463,6 +207,8 @@ fn artifact_does_not_export_a_start_function() {
 fn artifact_exports_linear_memory() {
     let bytes = load_artifact();
     let module = parse(&bytes).unwrap();
-    let memory = module.export("memory").expect("必须导出线性内存，宿主才能读写请求与响应");
+    let memory = module
+        .export("memory")
+        .expect("必须导出线性内存，宿主才能读写请求与响应");
     assert_eq!(memory.kind, EXPORTC_MEMORY, "memory 必须是 memory 导出");
 }

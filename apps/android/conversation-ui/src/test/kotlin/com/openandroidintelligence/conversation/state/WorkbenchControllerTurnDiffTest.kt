@@ -115,6 +115,40 @@ class WorkbenchControllerTurnDiffTest {
         }
     }
 
+    @Test
+    fun fullHistoryReloadRetainsLiveDiffAndSkipsSameTurnStalePatch() = runTest {
+        val host = HistoryHost(history())
+        val controller = openController(host)
+        try {
+            val readStarted = CompletableDeferred<Unit>()
+            val releaseRead = CompletableDeferred<Unit>()
+            val older = (1..512).map { "old-$it" to diff("earlier-$it") }
+            host.readHistory = {
+                readStarted.complete(Unit)
+                releaseRead.await()
+                history(*(older + (TURN to diff("stale"))).toTypedArray())
+            }
+            controller.retryTimeline()
+            runCurrent()
+            assertTrue(readStarted.isCompleted)
+
+            val live = diff("latest-revision")
+            host.events.emit(update(TURN, live))
+            runCurrent()
+            assertEquals(live, controller.state.value.turnFileChangesByGeneration[TURN])
+
+            releaseRead.complete(Unit)
+            runCurrent()
+            val summaries = controller.state.value.turnFileChangesByGeneration
+            assertEquals(512, summaries.size)
+            assertEquals(live, summaries[TURN])
+            assertEquals(older.last().second, summaries[older.last().first])
+            assertFalse(older.first().first in summaries)
+        } finally {
+            controller.close()
+        }
+    }
+
     private fun TestScope.openController(
         host: HistoryHost,
         persistence: WorkbenchPersistence? = null,

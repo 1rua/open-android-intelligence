@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.state
 
+import com.openandroidintelligence.conversation.model.AgentQuestionCard
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.ComposerState
 import com.openandroidintelligence.conversation.model.ConversationFailure
@@ -120,6 +121,8 @@ data class WorkbenchUiState(
     val hasRecoverableSubmissions: Boolean = false,
     /** 未确认的发送结果单独保留，不阻止用户继续发送新消息。 */
     val hasUnknownSubmissionOutcome: Boolean = false,
+    /** 当前会话的问答投影，独立于消息和流式内容。 */
+    val agentQuestions: List<AgentQuestionCard> = emptyList(),
     /** 本地发送身份装载完成之前不允许把旧消息误作一条新提交。 */
     val historyHydrated: Boolean = true,
     val organization: ConversationOrganization = ConversationOrganization(),

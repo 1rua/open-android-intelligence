@@ -8,7 +8,6 @@ import com.openandroidintelligence.core.model.NotificationContent
 import com.openandroidintelligence.core.model.NotificationFieldAccess
 import com.openandroidintelligence.core.model.NotificationMetadata
 import com.openandroidintelligence.core.model.NotificationRecordV1
-import com.openandroidintelligence.core.model.NotificationRuleMode
 import com.openandroidintelligence.core.model.NotificationLoss
 import com.openandroidintelligence.core.model.NotificationCollector
 import com.openandroidintelligence.core.model.OnDemandNotificationRead

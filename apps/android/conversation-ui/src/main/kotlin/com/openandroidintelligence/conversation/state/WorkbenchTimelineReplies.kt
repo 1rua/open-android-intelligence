@@ -128,12 +128,6 @@ internal class WorkbenchTimelineReplies(
 internal fun messageTextOf(message: TimelineMessage): String =
     message.parts.filterIsInstance<MessagePart.Text>().joinToString("") { it.value }
 
-internal fun normalizeEntryKey(key: String): String = key.removePrefix("local_")
-    .removePrefix("stream_")
-    .removePrefix("asst_")
-    .removePrefix("msg_")
-    .removePrefix("cconv_")
-
 private fun sameNormalizedReplyId(first: String, second: String): Boolean {
     val normalized = normalizeEntryKey(first)
     return normalized.isNotBlank() && normalized == normalizeEntryKey(second)

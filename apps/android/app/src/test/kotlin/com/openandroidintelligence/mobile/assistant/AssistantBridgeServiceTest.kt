@@ -1,6 +1,7 @@
 package com.openandroidintelligence.mobile.assistant
 
 import android.app.Application
+import android.os.DeadObjectException
 import android.os.Message
 import android.os.Parcel
 import android.os.RemoteException
@@ -15,7 +16,15 @@ import com.openandroidintelligence.conversation.assistant.AssistantStateDto
 import com.openandroidintelligence.conversation.assistant.AssistantTimelineEntryDto
 import com.openandroidintelligence.conversation.assistant.AssistantTimelineStepDto
 import com.openandroidintelligence.conversation.assistant.decodeState
+import com.openandroidintelligence.conversation.assistant.decodeTimeline
+import com.openandroidintelligence.conversation.assistant.toAssistantDto
 import com.openandroidintelligence.conversation.assistant.toDto
+import com.openandroidintelligence.conversation.assistant.AssistantQuestionCommand
+import com.openandroidintelligence.conversation.model.AgentQuestionAction
+import com.openandroidintelligence.conversation.model.AgentQuestionId
+import com.openandroidintelligence.conversation.model.ConversationFailure
+import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
+import com.openandroidintelligence.conversation.model.ConversationStreamFailure
 import com.openandroidintelligence.conversation.model.AttachmentDraft
 import com.openandroidintelligence.conversation.model.AttachmentDraftId
 import com.openandroidintelligence.conversation.model.AttachmentLocalState
@@ -26,6 +35,7 @@ import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
 import com.openandroidintelligence.conversation.model.TimelineAttachment
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.state.TimelineEntry
+import com.openandroidintelligence.conversation.state.WorkbenchUiState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -39,6 +49,27 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class AssistantBridgeServiceTest {
+
+    @Test fun `只为当前会话投影可重试的事件订阅失败`() {
+        val failure = ConversationStreamFailure("thread-a", ConversationFailure(ConversationFailureOrigin.LOCAL_TRANSPORT),
+            sessionNotice = true, canRetry = true)
+        val state = WorkbenchUiState(activeThreadId = "thread-a", streamFailureDetail = failure)
+
+        assertTrue(state.assistantTimelineRetryAvailable())
+        assertFalse(state.copy(activeThreadId = "thread-b").assistantTimelineRetryAvailable())
+        assertFalse(state.copy(streamFailureDetail = failure.copy(canRetry = false)).assistantTimelineRetryAvailable())
+        assertFalse(state.copy(streamFailureDetail = null).assistantTimelineRetryAvailable())
+    }
+
+    @Test fun `仅当前助理会话当前导航代次能转发问答动作`() {
+        val action = AssistantQuestionCommand("session-a", "thread-a", 4L, AgentQuestionId("question"), AgentQuestionAction.Cancel)
+        val state = WorkbenchUiState(activeThreadId = "thread-a", timelineRequestEpoch = 4L)
+        assertTrue(assistantQuestionActionAllowed(action, "session-a", state))
+        assertFalse(assistantQuestionActionAllowed(action, "session-b", state))
+        assertFalse(assistantQuestionActionAllowed(action, "session-a", state.copy(activeThreadId = "thread-b")))
+        assertFalse(assistantQuestionActionAllowed(action, "session-a", state.copy(timelineRequestEpoch = 5L)))
+        assertFalse(assistantQuestionActionAllowed(action, "session-a", state.copy(isOnline = false)))
+    }
 
     @Test fun noticesBecomeStableCodesAndKeepTheMessage() {
         val notice = noticeFor("AGENT_OFFLINE:当前 Agent 不可用")
@@ -317,6 +348,38 @@ class AssistantBridgeServiceTest {
         }) { sendFailures++ }
         assertEquals(attemptsExpected, attempts)
         assertEquals(failuresExpected, sendFailures)
+    }
+
+    @Test fun 实际发送超限后仍保留会话回执和权威补丁元数据() {
+        val state = retryState().copy(turnFileChangesByGeneration = turnChanges.mapValues { it.value.toAssistantDto() })
+        val frames = mutableListOf<Message>()
+        var dropped = false
+        sendAssistantStateFrame("token", state, decodeTimeline(state), "reply", send = { frame ->
+            frames += frame
+            if (frames.size == 1) throw TransactionTooLargeException()
+        }) { dropped = true }
+
+        assertFalse(dropped)
+        assertEquals(2, frames.size)
+        val (primary, fallback) = frames.map { it.decodeStateFrame() }
+        assertEquals(changedFile.unifiedDiff, primary.turnFileChangesByGeneration.getValue("turn-1").files.single().unifiedDiff)
+        assertEquals(state.revision, fallback.revision)
+        assertEquals(state.sendReceipt, fallback.sendReceipt)
+        assertEquals(state.handoff, fallback.handoff)
+        assertTrue(fallback.bridgeContentOmitted)
+        val summary = fallback.turnFileChangesByGeneration.getValue("turn-1")
+        assertTrue(summary.authoritativeTurnDiff)
+        assertNull(summary.files.single().unifiedDiff)
+        assertEquals(state.turnFileChangesByGeneration.getValue("turn-empty"), fallback.turnFileChangesByGeneration["turn-empty"])
+    }
+
+    @Test fun 实际发送区分暂时的远端失败和已死亡的客户端() {
+        val state = AssistantStateDto(sessionReady = true)
+        var dropped = 0
+        sendAssistantStateFrame("token", state, emptyList(), null, send = { throw RemoteException() }) { dropped++ }
+        assertEquals(0, dropped)
+        sendAssistantStateFrame("token", state, emptyList(), null, send = { throw DeadObjectException() }) { dropped++ }
+        assertEquals(1, dropped)
     }
 
     private fun Message.decodeStateFrame() = requireNotNull(decodeState(requireNotNull(data.getString("state"))))

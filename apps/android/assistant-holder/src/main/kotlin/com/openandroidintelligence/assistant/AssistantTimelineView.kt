@@ -23,6 +23,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import com.openandroidintelligence.conversation.model.AgentQuestionCard
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.AttachmentLocalState
 import com.openandroidintelligence.conversation.model.GenerationState
@@ -70,6 +71,7 @@ internal fun rememberAssistantTimelineContent(
     generation: GenerationState?,
     generationId: String? = null,
     turnFileChangesByGeneration: Map<String, TurnFileChangeSummary> = emptyMap(),
+    agentQuestions: List<AgentQuestionCard> = emptyList(),
 ): AssistantTimelineContent {
     val previewsRevision = previews.revision
     val resolvedEntries = remember(entries, previews, previewsRevision) {
@@ -81,6 +83,7 @@ internal fun rememberAssistantTimelineContent(
         generation = generation,
         generationId = generationId,
         turnFileChangesByGeneration = turnFileChangesByGeneration,
+        agentQuestions = agentQuestions,
     )
     return remember(resolvedEntries, displayItems) { AssistantTimelineContent(resolvedEntries, displayItems) }
 }

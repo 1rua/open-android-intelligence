@@ -69,13 +69,18 @@ FINGERPRINT_FILE="$(abs_path "$FINGERPRINT_FILE")"
 [ -f "$FINGERPRINT_FILE" ] || fail "找不到指纹文件：${FINGERPRINT_FILE}"
 command -v keytool >/dev/null 2>&1 || fail "找不到 keytool（需要 JDK，CI 上由 actions/setup-java 提供）"
 
-PINNED="$(normalize "$(grep -vE '^[[:space:]]*(#|$)' "$FINGERPRINT_FILE" | head -n 1 || true)")"
+if ! pinned_line="$(awk '!/^[[:space:]]*(#|$)/ && !found {print; found=1}' "$FINGERPRINT_FILE")"; then
+  fail "无法读取固定指纹文件：${FINGERPRINT_FILE}"
+fi
+PINNED="$(normalize "$pinned_line")"
 [ -n "$PINNED" ] || fail "指纹文件没有可用内容：${FINGERPRINT_FILE}"
 
 # 先确认仓库内的密钥本身就是被固定的那一份，避免"密钥被换掉但没人察觉"。
-KEYSTORE_CERT="$(normalize "$(keytool -list -v \
-  -keystore "$KEYSTORE" -storepass "$KEYSTORE_PASSWORD" -alias "$KEYSTORE_ALIAS" 2>/dev/null \
-  | awk '/SHA256:/ {print $2; exit}' || true)")"
+if ! keystore_output="$(keytool -list -v \
+  -keystore "$KEYSTORE" -storepass "$KEYSTORE_PASSWORD" -alias "$KEYSTORE_ALIAS" 2>/dev/null)"; then
+  fail "keytool 无法读取 ${KEYSTORE} 中的别名 ${KEYSTORE_ALIAS}。"
+fi
+KEYSTORE_CERT="$(normalize "$(awk '/SHA256:/ {print $2; exit}' <<<"$keystore_output")")"
 [ -n "$KEYSTORE_CERT" ] || fail "无法从 ${KEYSTORE} 读取别名 ${KEYSTORE_ALIAS} 的证书（别名或口令是否正确？）"
 
 if [ "$KEYSTORE_CERT" != "$PINNED" ]; then
@@ -88,8 +93,10 @@ fi
 
 # 读取 APK 签名者证书：优先用 JDK 自带 keytool 读 v1(JAR) 签名，
 # 没有 v1 签名时（例如显式关闭了 v1）回退到 Android SDK 的 apksigner。
-APK_CERT="$(normalize "$(keytool -printcert -jarfile "$APK" 2>/dev/null \
-  | awk '/SHA256:/ {print $2; exit}' || true)")"
+APK_CERT=""
+if jar_cert_output="$(keytool -printcert -jarfile "$APK" 2>/dev/null)"; then
+  APK_CERT="$(normalize "$(awk '/SHA256:/ {print $2; exit}' <<<"$jar_cert_output")")"
+fi
 
 if [ -z "$APK_CERT" ]; then
   APKSIGNER="${APKSIGNER:-}"
@@ -106,9 +113,14 @@ if [ -z "$APK_CERT" ]; then
   fi
   if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
     # apksig 在中文路径等非 UTF-8 工作目录下会抛 InvalidPathException，先切到临时目录。
-    APK_CERT="$(normalize "$( (cd "${TMPDIR:-/tmp}" && env LANG=C.UTF-8 LC_ALL=C.UTF-8 \
-      "$APKSIGNER" verify --print-certs "$APK") 2>/dev/null \
-      | awk -F': ' '/SHA-256 digest/ {print $2; exit}' || true)")"
+    if ! signer_output="$(cd "${TMPDIR:-/tmp}" && env LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+      "$APKSIGNER" verify --print-certs "$APK")"; then
+      fail "apksigner 验证失败：${APK}"
+    fi
+    APK_CERT="$(normalize "$(awk -F': ' '
+      /^Signer #[0-9]+ certificate SHA-256 digest: / ||
+      /^V[0-9.]+ Signer( #[0-9]+)?: certificate SHA-256 digest: / {print $2; exit}
+      ' <<<"$signer_output")")"
     [ -n "$APK_CERT" ] || fail "apksigner 读不出该 APK 的签名者证书：${APK}
 （APK 可能未签名或已损坏；本次使用的 apksigner：${APKSIGNER}）"
   else

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# 提交前本地快速门禁：校验远端来源锁、硬编码中文及 Android 字符串资源完整性。
+# 校验暂存区代码质量，随后执行项目既有的来源和字符串检查。
 set -euo pipefail
 
+bash tools/quality/lint.sh --staged
 npm run lock:check
 python3 tools/check_hardcoded_chinese.py
 

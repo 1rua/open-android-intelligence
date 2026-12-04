@@ -11,6 +11,7 @@ import androidx.compose.ui.test.junit4.ComposeContentTestRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
+import com.openandroidintelligence.conversation.model.AgentQuestionCard
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.ApprovalId
 import com.openandroidintelligence.conversation.model.ApprovalOption
@@ -28,6 +29,7 @@ import com.openandroidintelligence.conversation.workbench.FileDiffSheetTags
 import com.openandroidintelligence.conversation.workbench.TurnFileChangesCardTags
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.MotionPolicy
+import com.openandroidintelligence.conversation.workbench.AgentQuestionActionHandler
 import org.robolectric.RuntimeEnvironment
 
 internal fun assistantUserEntry(id: String, text: String) = TimelineEntry(
@@ -75,6 +77,8 @@ internal fun renderAssistantRootFixture(
     attachments: List<AssistantCompactAttachment> = emptyList(),
     onRemoveAttachment: (String) -> Unit = {},
     onDecide: (String, ApprovalChoice) -> Unit = { _, _ -> },
+    agentQuestions: List<AgentQuestionCard> = emptyList(),
+    onQuestionAction: AgentQuestionActionHandler? = null,
 ): AssistantSessionUiController {
     compose.setContent {
         CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = false)) {
@@ -97,6 +101,8 @@ internal fun renderAssistantRootFixture(
                         attachments = attachments,
                         onRemoveAttachment = onRemoveAttachment,
                         onDecide = onDecide,
+                        agentQuestions = agentQuestions,
+                        onQuestionAction = onQuestionAction,
                     )
                 }
             }

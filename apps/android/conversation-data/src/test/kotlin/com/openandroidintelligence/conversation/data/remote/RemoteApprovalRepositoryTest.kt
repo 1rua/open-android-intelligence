@@ -140,17 +140,17 @@ class RemoteApprovalRepositoryTest {
             channel.ready(channel.streamId(endpoint = "session/follow"), "wrong-ready")
             channel.asked(channel.streamId(endpoint = "session/follow"))
             channel.ready(firstStream, "original-client")
-            channel.asked(firstStream, sessionId = "session/二")
+            channel.asked(firstStream, id = "approval:二/1", sessionId = "session/二")
             channel.asked(firstStream)
             runCurrent()
             val firstRequest = events.filterIsInstance<VerifiedConversationEvent.ApprovalRequested>().single().request
 
             repository.timeline(second, PageRequest())
             runCurrent()
-            val secondStream = channel.streamId(index = 1)
-            channel.ready(secondStream, "other-client")
-            channel.asked(secondStream, sessionId = "session/二")
-            channel.frame(secondStream, obj("type" to "cancel", "eventId" to "approval:一/1", "agentId" to "session/一"))
+            assertEquals(1, channel.calls.count { (method, params) ->
+                method == "harness.remote.stream.open" && params.text("endpoint") == "\$events"
+            })
+            channel.frame(firstStream, obj("type" to "cancel", "eventId" to "approval:二/1", "agentId" to "session/一"))
             runCurrent()
             val secondRequest = events.filterIsInstance<VerifiedConversationEvent.ApprovalRequested>().last().request
             assertNotEquals(firstRequest.approvalId, secondRequest.approvalId)
@@ -167,12 +167,19 @@ class RemoteApprovalRepositoryTest {
             assertEquals("rejected", firstArgs?.at("outcome")?.text("value"))
 
             active = second
-            channel.ready(secondStream, "replacement-client")
+            channel.ready(firstStream, "replacement-client")
+            channel.asked(firstStream, id = "approval:二/1", sessionId = "session/二")
             runCurrent()
             val stale = repository.submitApprovalDecision(secondRequest.approvalId, ApprovalChoice.ONCE)
             assertEquals(ApprovalSubmissionOutcome.FAILED, stale.outcome)
             assertEquals("APPROVAL_STREAM_CLOSED", stale.errorCode)
             assertEquals(1, channel.decisions.size)
+
+            val replacement = events.filterIsInstance<VerifiedConversationEvent.ApprovalRequested>().last().request
+            assertNotEquals(secondRequest.approvalId, replacement.approvalId)
+            assertEquals(ApprovalSubmissionOutcome.OUTCOME_UNKNOWN,
+                repository.submitApprovalDecision(replacement.approvalId, ApprovalChoice.ONCE).outcome)
+            assertEquals("replacement-client", channel.decisions.last().second.at("payload")?.at("args")?.text("clientId"))
         } finally {
             repository.close()
             otherWorkspace.close()

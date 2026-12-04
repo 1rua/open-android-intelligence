@@ -10,20 +10,20 @@ import com.openandroidintelligence.conversation.assistant.ASSISTANT_HANDOFF_RESU
 import com.openandroidintelligence.conversation.assistant.AssistantSendReceiptDto
 import com.openandroidintelligence.conversation.assistant.AssistantAccountDto
 import com.openandroidintelligence.conversation.assistant.AssistantAppearanceDto
-import com.openandroidintelligence.conversation.assistant.AssistantAttachmentDto
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffDto
-import com.openandroidintelligence.conversation.assistant.AssistantHandoffState
 import com.openandroidintelligence.conversation.assistant.AssistantStateDto
-import com.openandroidintelligence.conversation.assistant.AssistantWireBudget
 import com.openandroidintelligence.conversation.assistant.toAssistantDto
-import com.openandroidintelligence.conversation.assistant.toDto
+import com.openandroidintelligence.conversation.assistant.AssistantStateFrames
+import com.openandroidintelligence.conversation.assistant.ASSISTANT_QUESTION_COMMAND
+import com.openandroidintelligence.conversation.assistant.ASSISTANT_QUESTION_PAYLOAD_KEY
+import com.openandroidintelligence.conversation.assistant.AssistantQuestionCommand
+import com.openandroidintelligence.conversation.assistant.decodeQuestionCommand
 import com.openandroidintelligence.conversation.model.ApprovalChoice
-import com.openandroidintelligence.conversation.model.AttachmentLocalState
-import com.openandroidintelligence.conversation.model.AttachmentState
 import com.openandroidintelligence.conversation.model.ComposerState
-import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
+import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.ports.AttachmentContentSource
 import com.openandroidintelligence.conversation.ports.LocalAttachmentSelection
 import com.openandroidintelligence.conversation.state.Loadable
@@ -47,8 +47,7 @@ import java.util.UUID
  * 每个 IPC 客户端拥有自己的助理会话：
  * - `connect` 创建/获取会话控制器；工作区不可用时如实返回未连接；
  * - `session.new` 释放旧控制器并创建全新控制器（restoreLastThread=false）；
- * - 状态通道只发布**当前活动会话**的时间线与权威轮次补丁投影，并经过 [AssistantWireBudget]
- *   的条数 / 单条正文 / 总字节预算。
+ * - 状态通道只发布当前活动会话的时间线与轮次补丁，由 [AssistantStateFrames] 控制整帧预算。
  *
  * 协议只传身份与投影：不传凭据、内容提供方 URI、本地附件路径或附件字节。屏幕截图与
  * 原始语音由主进程读入内存后直接进入附件提交通道，字节从不进入状态帧。
@@ -193,6 +192,14 @@ class AssistantBridgeService : Service() {
                 "attachment.remove" -> {
                     val draftId = b.getString("draftId") ?: error("DRAFT_ID_REQUIRED")
                     controller.removeAttachment(draftId)
+                }
+                ASSISTANT_QUESTION_COMMAND -> {
+                    val request = b.getString(ASSISTANT_QUESTION_PAYLOAD_KEY)?.let(::decodeQuestionCommand)
+                    if (request != null && runtime.assistantAccess().connected &&
+                        assistantQuestionActionAllowed(request, client.sessionToken, controller.state.value)
+                    ) {
+                        controller.submitQuestionAction(request.conversationId, request.navigationEpoch, request.questionId, request.action)
+                    }
                 }
                 "approval" -> {
                     val approvalId = b.getString("approvalId") ?: error("APPROVAL_ID_REQUIRED")
@@ -598,43 +605,30 @@ class AssistantBridgeService : Service() {
         val state = controller?.state?.value
         val retired = client.identity?.let { it != access.identity } == true
         val connected = access.connected && !retired
-        val (budgeted, dropped) = budgetTimeline(client, state, shared)
-        val dto = buildAssistantState(client, state, shared, retired, connected, budgeted, dropped, error)
-        publishAssistantStateFrame(
-            dto = dto,
-            token = client.token,
-            turnFileChanges = state?.turnFileChangesByGeneration.orEmpty(),
-            send = client.reply::send,
-            protectedMessageId = client.protectedReplyId,
-        ) {
+        val entries = visibleTimeline(client, state)
+        val dto = buildAssistantState(client, state, shared, retired, connected, error)
+        sendAssistantStateFrame(client.token, dto, entries, client.protectedReplyId, client.reply::send) {
             if (clients.remove(client.reply.binder, client)) releaseClient(client)
         }
     }
 
-    private fun budgetTimeline(
-        client: Client, state: WorkbenchUiState?, shared: Boolean,
-    ): Pair<List<TimelineEntry>, Boolean> {
-        val entries = if (shared) (state?.timeline as? Loadable.Ready)?.value.orEmpty() else emptyList()
+    private fun visibleTimeline(client: Client, state: WorkbenchUiState?): List<TimelineEntry> {
+        val entries = (state?.timeline as? Loadable.Ready)?.value.orEmpty()
         val visibleEntries = state?.openingSubmissionRows.orEmpty().ifEmpty { entries }
-        // 先按条数裁到预算上限再交给预算器：长会话不会为早已丢弃的旧条目反复序列化。
-        val trimmed = if (visibleEntries.size > AssistantWireBudget.MAX_ENTRIES) {
-            visibleEntries.takeLast(AssistantWireBudget.MAX_ENTRIES)
-        } else visibleEntries
         if (client.protectedThreadId != state?.activeThreadId) {
             client.protectedThreadId = state?.activeThreadId
             client.protectedReplyId = null
         }
         visibleEntries.lastOrNull { !it.isUser && !it.executionFact &&
-            (it.isStreaming || it.presentation?.origin == com.openandroidintelligence.conversation.model.StreamPresentationOrigin.LIVE)
+            (it.isStreaming || it.presentation?.origin == StreamPresentationOrigin.LIVE)
         }?.let { client.protectedReplyId = it.key }
-        val prepared = AssistantWireBudget.prepareTimeline(trimmed, client.protectedReplyId)
-        return prepared to (trimmed.size < visibleEntries.size)
+        return visibleEntries
     }
 
     private fun buildAssistantState(
-        client: Client, state: WorkbenchUiState?, shared: Boolean, retired: Boolean, connected: Boolean,
-        budgeted: List<TimelineEntry>, dropped: Boolean, error: String?,
+        client: Client, state: WorkbenchUiState?, shared: Boolean, retired: Boolean, connected: Boolean, error: String?,
     ): AssistantStateDto {
+        val questions = state?.agentQuestions.orEmpty().filter { it.conversationId == state?.activeThreadId }
         val appearance = (application as OpenAndroidIntelligenceApplication).appearancePreferences.settings.value
         val profileId = runtime.connectedProfileId
         val accountId = runtime.connectedAccountId
@@ -653,8 +647,11 @@ class AssistantBridgeService : Service() {
             creatingThread = state?.creatingThread == true,
             draft = if (shared) state?.draft.orEmpty() else "",
             activeThread = if (shared) state?.activeThreadId else null,
-            timeline = if (shared) budgeted.map { it.toDto() } else emptyList(),
-            timelineTruncated = dropped && shared,
+            canRetryTimeline = state?.assistantTimelineRetryAvailable() == true,
+            questionNavigationEpoch = state?.takeIf { it.isOnline && it.activeThreadId != null }?.timelineRequestEpoch,
+            agentQuestions = questions,
+            turnFileChangesByGeneration = state?.turnFileChangesByGeneration.orEmpty()
+                .mapValues { (_, summary) -> summary.toAssistantDto() },
             attachments = if (shared) state?.attachments.orEmpty().map { it.toAssistantDto() } else emptyList(),
             notice = notice,
             appearance = AssistantAppearanceDto(
@@ -741,54 +738,6 @@ class AssistantBridgeService : Service() {
     }
 }
 
-/** 交接结果 → 状态帧投影；身份字段供浮层构造打开主 App 的深链。 */
-internal fun AssistantHandoffResult.toDto(
-    accountId: String?,
-    profileId: String?,
-    handoffId: String = "",
-): AssistantHandoffDto = when (this) {
-    is AssistantHandoffResult.Prepared -> AssistantHandoffDto(
-        handoffId = handoffId,
-        state = AssistantHandoffState.PREPARED.wireValue,
-        conversationId = target.conversationId,
-        profileId = target.profileId.ifBlank { profileId.orEmpty() },
-        accountId = target.accountId.ifBlank { accountId.orEmpty() },
-        agentId = target.agentId,
-    )
-    is AssistantHandoffResult.Accepted -> AssistantHandoffDto(
-        handoffId = handoffId,
-        state = AssistantHandoffState.ACCEPTED.wireValue,
-        conversationId = target.conversationId,
-        profileId = target.profileId.ifBlank { profileId.orEmpty() },
-        accountId = target.accountId.ifBlank { accountId.orEmpty() },
-        agentId = target.agentId,
-        skippedAttachments = skippedAttachments,
-    )
-    is AssistantHandoffResult.Rejected -> AssistantHandoffDto(
-        handoffId = handoffId,
-        state = AssistantHandoffState.REJECTED.wireValue,
-        reason = reason,
-        profileId = profileId.orEmpty(),
-        accountId = accountId.orEmpty(),
-    )
-}
-
-/** 草稿附件投影；线上只传元数据，不传字节或路径。 */
-internal fun com.openandroidintelligence.conversation.model.AttachmentDraft.toAssistantDto(): AssistantAttachmentDto =
-    AssistantAttachmentDto(
-        draftId = id.value,
-        filename = filename,
-        mediaType = mediaType,
-        isImage = mediaType.startsWith("image/", ignoreCase = true),
-        localKey = id.value,
-        localState = when (state) {
-            AttachmentState.RETRYABLE_FAILURE, AttachmentState.TERMINAL_FAILURE,
-            AttachmentState.CANCELLED -> AttachmentLocalState.FAILED
-            AttachmentState.OUTCOME_UNKNOWN -> AttachmentLocalState.UNAVAILABLE
-            else -> AttachmentLocalState.PENDING
-        }.name,
-    )
-
 /** 语音媒体类型到文件扩展名；未知类型保持 m4a（AAC 容器），不编造格式。 */
 internal fun audioExtension(mediaType: String): String = when (mediaType.lowercase()) {
     "audio/mp4", "audio/m4a", "audio/x-m4a" -> "m4a"
@@ -799,3 +748,10 @@ internal fun audioExtension(mediaType: String): String = when (mediaType.lowerca
     "audio/wav", "audio/x-wav" -> "wav"
     else -> "m4a"
 }
+
+/** 助理会话 token 与控制器活动线程必须同时匹配。 */
+internal fun assistantQuestionActionAllowed(
+    request: AssistantQuestionCommand,
+    sessionId: String?,
+    state: WorkbenchUiState,
+): Boolean = state.isOnline && request.matches(sessionId, state.activeThreadId, state.timelineRequestEpoch)

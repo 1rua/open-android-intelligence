@@ -40,6 +40,7 @@ internal fun WorkbenchBottomDock(
                 failure = failure.failure,
                 modifier = Modifier.padding(horizontal = Dimensions.SpaceMedium),
                 subscription = true,
+                onRetry = if (failure.canRetry) config.controller::retryTimeline else null,
             )
         }
         if (state.isOnline && !state.approvalCardsSupported && !approvalHintDismissed) {

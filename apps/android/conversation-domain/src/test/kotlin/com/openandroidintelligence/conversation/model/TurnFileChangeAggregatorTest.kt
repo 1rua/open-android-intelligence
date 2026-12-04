@@ -377,6 +377,24 @@ class TurnFileChangeAggregatorTest {
     }
 
     @Test
+    fun `部分直发文件仍覆盖步骤并保留原统计`() {
+        val step = nativeStep(
+            id = "edit", status = NativeExecutionStatus.COMPLETED,
+            fileChanges = listOf(FileChangeEntry("tool-only.kt", kind = FileChangeKind.CREATE, addedLines = 1)),
+        )
+        val partial = TurnFileChangeSummary(
+            files = listOf(FileChangeEntry("retained.kt", kind = FileChangeKind.CREATE, addedLines = 1, removedLines = 0)),
+            totalAddedLines = 8,
+            totalRemovedLines = 0,
+            authoritativeTurnDiff = true,
+            filesTruncated = true,
+        )
+
+        assertEquals(partial, TurnFileChangeAggregator.aggregateTurn(listOf(step), partial))
+        assertNull(TurnFileChangeAggregator.aggregateTurn(listOf(step), partial.copy(files = emptyList())))
+    }
+
+    @Test
     fun `权威摘要优先于步骤且空文件返回空而非回退`() {
         val step = nativeStep(
             id = "step-file",

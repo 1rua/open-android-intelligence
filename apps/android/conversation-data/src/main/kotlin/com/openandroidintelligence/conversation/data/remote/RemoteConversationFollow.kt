@@ -7,19 +7,27 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
 import com.openandroidintelligence.gateway.schema.JsonValue
 
-internal data class RemoteFollowTurnEnd(val generationId: String, val submittedGenerationId: String?)
+internal data class RemoteFollowTurnEnd(
+    val generationId: String,
+    val submittedGenerationId: String?,
+    val newTerminal: Boolean,
+)
 
 internal fun RemoteTimelineProjection.applyFollowFrame(
     frame: JsonValue,
     approvals: List<VerifiedConversationEvent>,
-): Pair<List<VerifiedConversationEvent>, RemoteFollowTurnEnd?> = synchronized(this) {
+): Pair<List<VerifiedConversationEvent>, RemoteFollowTurnEnd?> {
+    val previous = generationId
+    val wasTerminal = previous?.let(::terminal) != null
     val decoded = accept(frame)
     if (approvals.any { it is VerifiedConversationEvent.ApprovalRequested || it is VerifiedConversationEvent.ApprovalTextFallback }) {
         markApprovalRequested()
     }
-    val ended = terminalGeneration?.first?.takeIf { it == generationId }
-        ?.let { RemoteFollowTurnEnd(it, submittedGenerationId) }
-    decoded to ended
+    val ended = terminalGeneration?.first?.takeIf { it == generationId }?.let { id ->
+        val alias = previous?.takeIf { it != id && resolveGeneration(it) == id }
+        RemoteFollowTurnEnd(id, alias ?: submittedGenerationId, !wasTerminal || id != previous)
+    }
+    return decoded to ended
 }
 
 internal fun JsonValue.isAcpTurnUpdate(): Boolean {

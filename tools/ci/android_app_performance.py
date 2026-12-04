@@ -4,22 +4,26 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
-from datetime import datetime, timezone
 import hashlib
-from html.parser import HTMLParser
 import json
 import math
 import os
-from pathlib import Path
 import re
 import signal
 import subprocess
 import sys
 import threading
 import time
-from urllib.parse import unquote, urlparse
 import xml.etree.ElementTree as ET
+from datetime import datetime
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+if __package__:
+    from .android_performance_sampler import ResourceSampler, parse_meminfo, read_text, utc_now
+else:
+    from android_performance_sampler import ResourceSampler, parse_meminfo, read_text, utc_now
 
 SCHEMA_VERSION = 1
 # 这些用例只验证受限 Play 渠道；Full 渠道按 ADR-0003 跳过，Play 渠道必须执行。
@@ -40,147 +44,9 @@ EXPECTED_FULL_SKIPS = frozenset({
 UNKNOWN = {"status": "unknown"}
 
 
-def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
-
-
 def write_json(path: Path, value: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-
-def parse_proc_stat(text: str) -> dict:
-    """comm 可含空格和括号；第 22 字段 starttime 用于识别 PID 复用。"""
-    close = text.rfind(")")
-    if close < 0 or "(" not in text[:close]:
-        raise ValueError("进程 stat 缺少名称边界")
-    fields = text[close + 1:].split()
-    if len(fields) < 22:
-        raise ValueError("进程 stat 字段不足")
-    return {
-        "pid": int(text.split("(", 1)[0].strip()),
-        "ppid": int(fields[1]),
-        "cpu_ticks": int(fields[11]) + int(fields[12]),
-        "starttime_ticks": int(fields[19]),
-        "rss_pages": int(fields[21]),
-    }
-
-
-def parse_meminfo(text: str) -> dict:
-    result = {}
-    for line in text.splitlines():
-        match = re.match(r"(\w+):\s+(\d+)(?:\s+(kB))?", line)
-        if match:
-            result[match[1]] = int(match[2]) * (1024 if match[3] else 1)
-    return result
-
-
-def parse_pressure(text: str) -> dict:
-    result = {}
-    for line in text.splitlines():
-        parts = line.split()
-        if not parts:
-            continue
-        values = {}
-        for part in parts[1:]:
-            key, value = part.split("=", 1)
-            values[key] = int(value) if key == "total" else float(value)
-        result[parts[0]] = values
-    return result
-
-
-def read_text(path: Path) -> str | None:
-    try:
-        return path.read_text(encoding="utf-8", errors="replace")
-    except (OSError, PermissionError):
-        return None
-
-
-class ResourceSampler:
-    def __init__(self, output: Path, working_directory: Path, interval: float = 1.0):
-        self.output = output
-        self.working_directory = working_directory.resolve()
-        self.interval = interval
-        self.stop = threading.Event()
-        self.previous_cpu = None
-        self.previous_processes = {}
-        self.clock_ticks = os.sysconf("SC_CLK_TCK")
-        self.page_size = os.sysconf("SC_PAGE_SIZE")
-        self.peaks = {}
-        self.samples = 0
-        self.errors = []
-
-    def snapshot(self) -> dict:
-        sample = {"timestamp": utc_now(), "monotonic_seconds": time.monotonic(), "host": {}, "test_processes": []}
-        cpu_text = read_text(Path("/proc/stat"))
-        if cpu_text:
-            cpu = next((line.split()[1:] for line in cpu_text.splitlines() if line.startswith("cpu ")), None)
-            if cpu:
-                values = [int(value) for value in cpu[:8]]
-                total = sum(values)
-                idle = values[3] + (values[4] if len(values) > 4 else 0)
-                sample["host"]["cpu_ticks"] = total
-                if self.previous_cpu:
-                    elapsed = total - self.previous_cpu[0]
-                    sample["host"]["cpu_busy_percent"] = 100 * (elapsed - (idle - self.previous_cpu[1])) / elapsed if elapsed > 0 else None
-                self.previous_cpu = (total, idle)
-        mem_text = read_text(Path("/proc/meminfo"))
-        if mem_text:
-            memory = parse_meminfo(mem_text)
-            sample["host"]["memory"] = {name: memory.get(name) for name in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree")}
-        sample["host"]["pressure"] = {}
-        for kind in ("cpu", "memory", "io"):
-            text = read_text(Path("/proc/pressure") / kind)
-            if text:
-                sample["host"]["pressure"][kind] = parse_pressure(text)
-        try:
-            paths = Path("/proc").iterdir()
-            for path in paths:
-                if not path.name.isdigit():
-                    continue
-                try:
-                    command = (path / "cmdline").read_bytes()
-                    if b"Gradle Test Executor" not in command or b"GradleWorkerMain" not in command:
-                        continue
-                    cwd = (path / "cwd").resolve(strict=True)
-                    if not cwd.is_relative_to(self.working_directory):
-                        continue
-                    stat = parse_proc_stat((path / "stat").read_text())
-                    status = parse_meminfo((path / "status").read_text())
-                except (OSError, ValueError):
-                    continue
-                identity = (stat["pid"], stat["starttime_ticks"])
-                process = {
-                    "pid": stat["pid"], "starttime_ticks": stat["starttime_ticks"],
-                    "cpu_seconds": stat["cpu_ticks"] / self.clock_ticks,
-                    "rss_bytes": stat["rss_pages"] * self.page_size,
-                    "peak_rss_bytes": status.get("VmHWM"),
-                }
-                previous = self.previous_processes.get(identity)
-                if previous:
-                    elapsed = sample["monotonic_seconds"] - previous[0]
-                    process["cpu_percent_one_core"] = 100 * (process["cpu_seconds"] - previous[1]) / elapsed if elapsed > 0 else None
-                self.previous_processes[identity] = (sample["monotonic_seconds"], process["cpu_seconds"])
-                peak = self.peaks.setdefault(identity, dict(process))
-                for name in ("cpu_seconds", "rss_bytes", "peak_rss_bytes"):
-                    if process.get(name) is not None:
-                        peak[name] = max(peak.get(name) or 0, process[name])
-                sample["test_processes"].append(process)
-        except OSError as error:
-            self.errors.append(type(error).__name__)
-        return sample
-
-    def collect(self) -> None:
-        try:
-            with self.output.open("w", encoding="utf-8") as stream:
-                while True:
-                    stream.write(json.dumps(self.snapshot(), ensure_ascii=False) + "\n")
-                    stream.flush()
-                    self.samples += 1
-                    if self.stop.wait(self.interval):
-                        break
-        except Exception as error:
-            self.errors.append(f"{type(error).__name__}: {error}")
 
 
 def checkout_metadata() -> dict:

@@ -6,6 +6,7 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
+import com.openandroidintelligence.conversation.state.TimelineEntry
 import kotlinx.coroutines.delay
 
 /** 未挂载到视口的卡片入场资格保留时长，超过后过期以免用户后续滚回时闪烁。 */
@@ -113,31 +114,33 @@ class ToolCardRevealTracker(
     private fun collectRevealKeys(displayItems: List<TimelineDisplayItem>): List<ObservedReveal> = buildList {
         displayItems.forEach { item ->
             when (item) {
-                is TimelineDisplayItem.Execution -> {
-                    val run = item.run
-                    if (run.stepCount > 0) {
-                        add(ObservedReveal(processRevealKey(run.segmentKey), run.processOrigin))
-                    }
-                    run.steps.forEach { step ->
-                        if (step is ExecutionStep.ToolCall && step.hasVisibleCard) {
-                            add(ObservedReveal(step.toolCallKey(run.segmentKey), step.presentationOrigin))
-                        }
-                    }
-                }
+                is TimelineDisplayItem.Question -> Unit
+                is TimelineDisplayItem.Execution -> addExecutionRevealKeys(item.run)
+                is TimelineDisplayItem.Single -> addSingleRevealKeys(item.entry)
+            }
+        }
+    }
 
-                is TimelineDisplayItem.Single -> {
-                    val entry = item.entry
-                    if (!isExecutionEligible(entry) || !entry.hasPotentialExecutionBlocks()) return@forEach
-                    val blocks = entry.orderedAssistantBlocks()
-                    blocks.firstOrNull { isExecutionBlock(it.block) }?.let {
-                        add(ObservedReveal(processRevealKey(entry.key), entry.executionOrigin(it)))
-                    }
-                    blocks.forEachIndexed { index, block ->
-                        if (block is OrderedTimelineBlock.ToolCall && block.hasVisibleCard) {
-                            add(ObservedReveal(block.toolCallKey(entry.key, index), entry.executionOrigin(block)))
-                        }
-                    }
-                }
+    private fun MutableList<ObservedReveal>.addExecutionRevealKeys(run: AssistantExecutionRun) {
+        if (run.stepCount > 0) {
+            add(ObservedReveal(processRevealKey(run.segmentKey), run.processOrigin))
+        }
+        run.steps.forEach { step ->
+            if (step is ExecutionStep.ToolCall && step.hasVisibleCard) {
+                add(ObservedReveal(step.toolCallKey(run.segmentKey), step.presentationOrigin))
+            }
+        }
+    }
+
+    private fun MutableList<ObservedReveal>.addSingleRevealKeys(entry: TimelineEntry) {
+        if (!isExecutionEligible(entry) || !entry.hasPotentialExecutionBlocks()) return
+        val blocks = entry.orderedAssistantBlocks()
+        blocks.firstOrNull { isExecutionBlock(it.block) }?.let {
+            add(ObservedReveal(processRevealKey(entry.key), entry.executionOrigin(it)))
+        }
+        blocks.forEachIndexed { index, block ->
+            if (block is OrderedTimelineBlock.ToolCall && block.hasVisibleCard) {
+                add(ObservedReveal(block.toolCallKey(entry.key, index), entry.executionOrigin(block)))
             }
         }
     }

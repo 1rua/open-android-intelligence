@@ -5,7 +5,6 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
-import com.openandroidintelligence.mobile.LocalProfile
 import java.io.File
 import java.util.Base64
 import org.junit.Assert.*

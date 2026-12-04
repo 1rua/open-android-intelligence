@@ -36,6 +36,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal class WorkbenchTimelineHandles(
     val readingPosition: TimelineReadingPosition,
     val entries: List<TimelineEntry>,
+    val hasDiffOnlyHistory: Boolean,
     val displayItems: List<TimelineDisplayItem>,
     val presentations: StreamingPresentationRegistry,
     val executionTiming: ExecutionTimingStore,
@@ -73,8 +74,9 @@ private fun computeTimelineTailMetrics(
     state: WorkbenchUiState,
     entries: List<TimelineEntry>,
     displayItemCount: Int,
+    hasDiffOnlyHistory: Boolean,
 ): TimelineTailMetrics {
-    val timelineReady = state.timeline is Loadable.Ready
+    val timelineReady = state.timeline is Loadable.Ready || hasDiffOnlyHistory
     val isThinking = (state.generation == GenerationState.QUEUED || state.generation == GenerationState.RUNNING) &&
         entries.none { !it.isUser && it.isStreaming }
     val creatingHere = state.creatingThread && state.creationSourceThreadId == state.activeThreadId
@@ -94,12 +96,18 @@ internal fun rememberWorkbenchTimelineHandles(
     }
     val entries = (state.displayedTimeline as? Loadable.Ready)?.value.orEmpty()
     val displayItems = rememberTimelineDisplayItems(
-        entries, state.activeThreadId, state.generation, state.generationId, state.turnFileChangesByGeneration,
+        entries, state.activeThreadId, state.generation, state.generationId,
+        turnFileChangesByGeneration = state.turnFileChangesByGeneration,
+        agentQuestions = state.agentQuestions,
     )
     val presentations = rememberStreamingPresentations(
         entries, controller to state.activeThreadId, enabled = !settingsOpen, generation = state.generation,
     )
-    val metrics = computeTimelineTailMetrics(state, entries, displayItems.size)
+    // 仅在历史读取结束且展示模型生成了独立 Diff 卡时，将无消息历史当作可阅读的列表。
+    val hasDiffOnlyHistory = state.displayedTimeline is Loadable.Empty && displayItems.any {
+        it is TimelineDisplayItem.Single && it.turnFileChanges != null
+    }
+    val metrics = computeTimelineTailMetrics(state, entries, displayItems.size, hasDiffOnlyHistory)
     val displayKeyList = remember(displayItems) { displayItems.map { it.key } }
     val freshEntryKeys = rememberFreshTimelineKeys(
         threadId = state.activeThreadId,
@@ -117,7 +125,8 @@ internal fun rememberWorkbenchTimelineHandles(
     LaunchedEffect(state.activeThreadId) { fileDiffSheetState.dismiss() }
 
     return WorkbenchTimelineHandles(
-        readingPosition = readingPosition, entries = entries, displayItems = displayItems, presentations = presentations,
+        readingPosition = readingPosition, entries = entries, hasDiffOnlyHistory = hasDiffOnlyHistory,
+        displayItems = displayItems, presentations = presentations,
         executionTiming = rememberExecutionTimingStore(state.activeThreadId), fileDiffSheetState = fileDiffSheetState,
         freshEntryKeys = freshEntryKeys, toolCardRevealTracker = toolCardRevealTracker,
         timelineReady = metrics.timelineReady, isThinking = metrics.isThinking,

@@ -51,7 +51,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         private set
     fun resolveGeneration(id: String): String = generationAliases[id] ?: id
     fun isUnconfirmedGeneration(id: String): Boolean = generationAliases[id] == id
-    fun bindSubmittedGeneration(localId: String, nativeId: String) {
+    private fun bindSubmittedGeneration(localId: String, nativeId: String) {
         val previous = generationAliases[localId]
         check(previous == null || previous == localId || previous == nativeId) { "REMOTE_GENERATION_MISMATCH" }
         generationAliases[localId] = nativeId
@@ -70,6 +70,15 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         if (wasLiveDiff) liveTurnDiffs += nativeId
     }
 
+    fun acceptPromptGeneration(localId: String, nativeId: String): Pair<List<VerifiedConversationEvent>, TerminalReceipt?> {
+        // 先到且未附本地请求 ID 的终态已记录，直到受理回执建立同轮身份才完成正文投影。
+        val earlyTerminal = terminal(nativeId)?.takeIf { generationId == localId && terminal(localId) == null }
+        bindSubmittedGeneration(localId, nativeId)
+        if (earlyTerminal == null) return emptyList<VerifiedConversationEvent>() to null
+        unclaimedAcpResults.clear()
+        val events = finalizeStreaming("turn-end:${++liveSequence}", Source(false, earlyTerminal.occurredAt), localId)
+        return events to earlyTerminal
+    }
     fun cancellationGeneration(expectedId: String): String? {
         val resolved = resolveGeneration(expectedId)
         return resolved.takeIf {
@@ -745,6 +754,17 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val active = generationId
         if (active != null && terminal(active) == null) return active
         return nextAcpId("acp-turn").also { generationId = it }
+    }
+
+    fun markAcpQuestionRequested(): String {
+        val previous = generationId
+        val turn = ensureAcpLiveGeneration()
+        if (turn != previous) {
+            submittedGenerationId = null
+            resetAcpTurnContent()
+        }
+        generationState = GenerationState.RUNNING
+        return turn
     }
 
     fun beginTurn(localRequestId: String) {
@@ -1884,10 +1904,12 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         listOf(VerifiedConversationEvent.TitleUpdated(source.id("title:${nextRevision()}"), source.time, ConversationId(sessionId), title))
 
     private fun projectAcpTerminal(params: JsonValue, update: JsonValue, source: Source): List<VerifiedConversationEvent> {
+        val explicitId = update.nonBlankText("turnId") ?: params.nonBlankText("turnId")
+        // 已结算的 Cursor 终态重放时，补帧仍属于旧轮正文，不能交给当前投影。
+        if (backend == "cursor" && !source.historical && explicitId?.let(::terminal) != null) return emptyList()
         val recovered = recoverAcpCatchUp(update.array("catchUp").orEmpty(), source)
         val state = acpTimelineTerminalState(update)
         val failure = if (state == GenerationState.FAILED) remoteConversationFailure(update) else null
-        val explicitId = update.nonBlankText("turnId") ?: params.nonBlankText("turnId")
         if (source.historical) {
             val ended = explicitId ?: acpMessageId ?: historicalTurnId
             val finalized = finalizeStreaming("turn-end:${++liveSequence}", source)
@@ -1914,11 +1936,18 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     }
 
     private fun bindLiveAcpTurnRequest(explicitId: String?, update: JsonValue, previousGeneration: String?) {
+        if (explicitId == null || previousGeneration == null) return
         val request = update.nonBlankText("clientRequestId")?.let { "request:$it" }
-        if (explicitId != null && request != null && request == submittedGenerationId && request == previousGeneration) {
-            bindSubmittedGeneration(request, explicitId)
+        val matchesRequest = request == previousGeneration && request == submittedGenerationId
+        // 接管后的正文没有轮次 ID，首个对应终态才携带 Host 的轮次 ID。
+        if (matchesRequest || canAdoptCursorTurn(previousGeneration, explicitId)) {
+            bindSubmittedGeneration(previousGeneration, explicitId)
         }
     }
+
+    private fun canAdoptCursorTurn(previous: String, explicit: String): Boolean =
+        backend == "cursor" && previous.startsWith("acp-turn:$acpProjectionId:") &&
+            terminal(previous) == null && terminal(explicit) == null
 
     private fun identifiedAcpUserChunk(frame: JsonValue): Pair<String, JsonValue>? {
         if (frame.text("method") != "session/update") return null
@@ -2175,7 +2204,8 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     ): List<VerifiedConversationEvent> {
         resetAcpTurnContent()
         return rows.values.filter {
-            it.state == "STREAMING" && (it.generationId == generationId || it.generationId == previousGeneration)
+            it.state == "STREAMING" &&
+                (it.generationId?.let(::resolveGeneration) == generationId || it.generationId == previousGeneration)
         }.mapNotNull { message ->
             val content = liveContent.remove(message.id)
             val completed = generationState == GenerationState.COMPLETED

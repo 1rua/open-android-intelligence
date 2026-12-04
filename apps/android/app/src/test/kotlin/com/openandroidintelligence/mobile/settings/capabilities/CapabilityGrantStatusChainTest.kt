@@ -41,10 +41,8 @@ import com.openandroidintelligence.kernel.NativePluginLoader
 import com.openandroidintelligence.kernel.PairingGrantStateHolder
 import com.openandroidintelligence.kernel.PhoneLimits
 import com.openandroidintelligence.kernel.PluginKernel
-import com.openandroidintelligence.mobile.AppearancePreferences
 import com.openandroidintelligence.mobile.BuildConfig
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
-import com.openandroidintelligence.mobile.PlatformSettingsEnvironment
 import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.plugins.BuiltInPackageReader
 import com.openandroidintelligence.mobile.plugins.NOTIFICATION_PLUGIN_ID

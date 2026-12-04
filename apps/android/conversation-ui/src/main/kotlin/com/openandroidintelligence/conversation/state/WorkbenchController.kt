@@ -2,6 +2,10 @@ package com.openandroidintelligence.conversation.state
 
 import com.openandroidintelligence.conversation.batch.DebounceBatcher
 import com.openandroidintelligence.conversation.batch.DebouncePolicy
+import com.openandroidintelligence.conversation.model.AgentQuestionAction
+import com.openandroidintelligence.conversation.model.AgentQuestionCard
+import com.openandroidintelligence.conversation.model.AgentQuestionId
+import com.openandroidintelligence.conversation.model.AgentQuestionState
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.ApprovalId
 import com.openandroidintelligence.conversation.model.ApprovalOutcome
@@ -28,13 +32,18 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.retryWhen
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.ConversationFailure
@@ -67,7 +76,6 @@ import com.openandroidintelligence.conversation.ports.ConversationSortMode
 import com.openandroidintelligence.conversation.ports.completeConversations
 import com.openandroidintelligence.conversation.ports.sort
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
-import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.ports.completeTimeline
@@ -1842,7 +1850,7 @@ class WorkbenchController(
         closingJobs=controllerJob.children.toList()
         closed = true
         activeWork.clear()
-        _state.update { it.copy(isOnline=false) }
+        _state.update { it.copy(isOnline=false, agentQuestions=emptyList()) }
         controllerJob.cancel()
         timelineJob?.cancel()
         attachmentJobs.values.forEach { it.cancel() }
@@ -2045,6 +2053,7 @@ class WorkbenchController(
         refreshThreads()
         if (supportsConversationManagement) observeThreadEvents()
         workScope.launch { activeWork.ids.collect { update { it } } }
+        observeAgentQuestions()
         loadCatalog()
         observeStreamHealth()
         recoverKnownMedia()
@@ -2169,7 +2178,12 @@ class WorkbenchController(
             }
             source.streamHealth.collect { health ->
                 val previous = _state.value.streamHealth
-                update { it.copy(streamHealth = health) }
+                update { state -> state.copy(
+                    streamHealth = health,
+                    notice = state.notice?.takeUnless {
+                        health == com.openandroidintelligence.conversation.model.StreamHealth.LIVE && it == STREAM_FAILED_NOTICE
+                    },
+                ) }
                 if (previous == com.openandroidintelligence.conversation.model.StreamHealth.LIVE &&
                     health != com.openandroidintelligence.conversation.model.StreamHealth.LIVE
                 ) {
@@ -2181,7 +2195,7 @@ class WorkbenchController(
                 }
                 if (health == com.openandroidintelligence.conversation.model.StreamHealth.FAILED) {
                     update { it.copy(notice = it.notice?.takeIf { notice -> notice.startsWith("EVENTS_FAILED:NATIVE_EVENT_SYNC_FAILED:") }
-                        ?: "EVENTS_FAILED:EVENT_STREAM_FAILED") }
+                        ?: STREAM_FAILED_NOTICE) }
                 }
             }
         }
@@ -2826,6 +2840,56 @@ class WorkbenchController(
         reRenderApprovalRows()
     }
 
+    private data class QuestionTarget(val conversationId: String, val epoch: Long, val scope: ConversationScope)
+
+    private fun questionTarget(state: WorkbenchUiState): QuestionTarget? = state.activeThreadId?.let {
+        QuestionTarget(it, state.timelineRequestEpoch, scopeFactory())
+    }
+
+    private fun ownsQuestionTarget(target: QuestionTarget, state: WorkbenchUiState): Boolean =
+        !closed && !retiring && activeThreadId == target.conversationId && threadEpoch == target.epoch &&
+            questionTarget(state) == target
+
+    private fun observeAgentQuestions() {
+        workScope.launch {
+            _state.map(::questionTarget).distinctUntilChanged().collectLatest { target ->
+                if (target == null || !ownsQuestionTarget(target, _state.value)) return@collectLatest
+                flow { emitAll(repository.observeAgentQuestions(target.conversationId)) }
+                    .catch { emit(emptyList()) }
+                    .collect { cards ->
+                        val currentCards = cards.filter { it.conversationId == target.conversationId }.distinctBy { it.id }
+                        _state.update { state ->
+                            if (ownsQuestionTarget(target, state)) state.copy(agentQuestions = currentCards) else state
+                        }
+                    }
+            }
+        }
+    }
+
+    /** 从卡片来源会话发起动作。仓储认领提交权后，状态仍以观察流为准。 */
+    fun submitQuestionAction(
+        conversationId: String,
+        navigationEpoch: Long,
+        questionId: AgentQuestionId,
+        action: AgentQuestionAction,
+    ) {
+        val target = QuestionTarget(conversationId, navigationEpoch, scopeFactory())
+        // 进入仓储认领时仍在本次点击的调用栈上，避免助理会话释放后才开始写入。
+        workScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            if (!isActive) return@launch
+            val state = _state.value
+            if (!ownsQuestionTarget(target, state) || !state.isOnline) return@launch
+            val card = state.agentQuestions.firstOrNull { it.conversationId == conversationId && it.id == questionId }
+                ?: return@launch
+            if (card.deadlineAtMillis?.let { clock() >= it } == true) return@launch
+            val allowed = when (action) {
+                is AgentQuestionAction.Answer -> card.canEditAnswers && !card.replyUnsupported && card.form.accepts(action.answers)
+                AgentQuestionAction.Cancel -> card.state == AgentQuestionState.PENDING && card.canCancel
+            }
+            if (allowed) repository.submitQuestionAction(conversationId, questionId, action)
+        }
+    }
+
     /**
      * One button press, sent through the approval's own endpoint.
      *
@@ -3189,6 +3253,7 @@ class WorkbenchController(
                     // durable send record is written for the new conversation.
                     val pending = optimisticEntry?.let(::listOf).orEmpty()
                     state.copy(activeThreadId = conversation.id.value, activeThreadTitle = ContextInjectionFilter.sanitizeTitleText(conversation.title),
+                        timelineRequestEpoch = threadEpoch,
                         timeline = if (pending.isEmpty()) Loadable.Empty else Loadable.Ready(renderTimeline(pending)),
                         pendingBatch = pending, notice = null)
                 }
@@ -6113,9 +6178,6 @@ class WorkbenchController(
     private fun pruneConfirmedAssistantDuplicates(message: TimelineMessage): Boolean =
         timelineReplies.pruneConfirmedDuplicates(message)
 
-    private fun haveDistinctNativeAssistantIds(first: TimelineEntry, second: TimelineEntry): Boolean =
-        timelineReplies.haveDistinctNativeAssistantIds(first, second)
-
     private fun withLatestMessageStatus(message: TimelineMessage): TimelineMessage {
         if (message.isDeleted) return message
         val latest = messageStatusesById[message.id]?.let { receipt ->
@@ -6463,7 +6525,7 @@ class WorkbenchController(
             ),
         )
         // 诊断不参加正文去重或助手执行段合并。
-        val bodyRows = deduplicateTimelineEntries(rawList.filterNot { it.failureDiagnostic })
+        val bodyRows = deduplicateTimelineEntries(rawList.filterNot { it.failureDiagnostic }, authoritativeMessageIds)
         val rendered = activeThreadId?.let { threadId ->
             withTurnFailures(threadId, bodyRows + rawList.filter { it.failureDiagnostic }, submissionClients)
         } ?: bodyRows
@@ -6858,177 +6920,6 @@ class WorkbenchController(
         return result
     }
 
-    private fun deduplicateTimelineEntries(entries: List<TimelineEntry>): List<TimelineEntry> {
-        if (entries.size <= 1) return entries
-
-        val result = mutableListOf<TimelineEntry>()
-        var i = 0
-        while (i < entries.size) {
-            val entry = entries[i]
-            if (entry.isUser) {
-                val lastEntry = result.lastOrNull()
-                val sameClientIdentity = entry.clientMessageId != null && entry.clientMessageId == lastEntry?.clientMessageId
-                val differentClientIdentities = entry.clientMessageId != null && lastEntry?.clientMessageId != null &&
-                    entry.clientMessageId != lastEntry.clientMessageId
-                val distinctNativeIds = authoritativeMessageIds && lastEntry != null &&
-                    !entry.localPlaceholder && !lastEntry.localPlaceholder && entry.key != lastEntry.key
-                val isDuplicateUser = lastEntry != null && lastEntry.isUser &&
-                    !differentClientIdentities && !distinctNativeIds &&
-                    if (authoritativeMessageIds) {
-                        // Native history owns identity. A prefix, body or nearby
-                        // timestamp cannot turn two real user messages into one.
-                        sameClientIdentity || entry.key == lastEntry.key
-                    } else {
-                        sameClientIdentity || normalizeEntryKey(entry.key) == normalizeEntryKey(lastEntry.key) ||
-                            (entry.text == lastEntry.text && entry.attachments == lastEntry.attachments &&
-                                Math.abs(entry.timestamp - lastEntry.timestamp) <= 10_000L)
-                    }
-                if (isDuplicateUser) {
-                    if (preferUserRow(entry, requireNotNull(lastEntry))) {
-                        result[result.size - 1] = entry
-                    }
-                } else {
-                    result.add(entry)
-                }
-                i++
-            } else {
-                val assistantGroup = mutableListOf<TimelineEntry>()
-                while (i < entries.size && !entries[i].isUser) {
-                    assistantGroup.add(entries[i])
-                    i++
-                }
-                val deduplicatedAssistant = deduplicateAssistantGroup(assistantGroup)
-                result.addAll(deduplicatedAssistant)
-            }
-        }
-        return deduplicateUserIdentities(result)
-    }
-
-    /**
-     * 同一 clientMessageId 只允许一条用户行。
-     *
-     * 实时状态里可能同时存在"受理占位行"和"服务端镜像行"：两者 id 不同、时间戳可能为 0，
-     * 而且中间隔着一条助手回复，旧的相邻去重覆盖不到，于是会在回复下方多出一条上一轮消息。
-     * 切会话会从仓库重载整条时间线，所以这个重复只在实时状态下可见。
-     */
-    private fun deduplicateUserIdentities(entries: List<TimelineEntry>): List<TimelineEntry> {
-        if (entries.size <= 1) return entries
-
-        val keep = BooleanArray(entries.size) { true }
-        val indexByIdentity = HashMap<String, Int>()
-        val nativeIdsByClient = if (authoritativeMessageIds) entries.asSequence()
-            .filter { it.isUser && !it.localPlaceholder && it.clientMessageId != null }
-            .groupBy { requireNotNull(it.clientMessageId).value }
-            .mapValues { (_, rows) -> rows.map { it.key }.distinct() } else emptyMap()
-        entries.forEachIndexed { index, entry ->
-            if (!entry.isUser) return@forEachIndexed
-            val clientId = entry.clientMessageId?.value?.takeIf { it.isNotBlank() }
-            val identity = if (authoritativeMessageIds) {
-                when {
-                    // One explicit client can replace its local placeholder,
-                    // but cannot collapse several distinct native message IDs.
-                    clientId != null && nativeIdsByClient[clientId].orEmpty().size <= 1 -> "client:$clientId"
-                    entry.key.isNotBlank() -> "message:${entry.key}"
-                    else -> return@forEachIndexed
-                }
-            } else {
-                clientId ?: normalizeEntryKey(entry.key).takeIf { it.isNotBlank() } ?: return@forEachIndexed
-            }
-            val previous = indexByIdentity[identity]
-            if (previous == null) {
-                indexByIdentity[identity] = index
-            } else if (preferUserRow(entry, entries[previous])) {
-                keep[previous] = false
-                indexByIdentity[identity] = index
-            } else {
-                keep[index] = false
-            }
-        }
-        return if (keep.all { it }) entries else entries.filterIndexed { index, _ -> keep[index] }
-    }
-
-    /** 保留"已确认、有真实时间戳、内容更完整"的那一行。 */
-    private fun preferUserRow(candidate: TimelineEntry, current: TimelineEntry): Boolean {
-        if (candidate.localPlaceholder != current.localPlaceholder) return current.localPlaceholder
-        if (current.pendingAcceptance != candidate.pendingAcceptance) return current.pendingAcceptance
-        val candidateTimed = candidate.timestamp > 0L
-        val currentTimed = current.timestamp > 0L
-        if (candidateTimed != currentTimed) return candidateTimed
-        if (candidateTimed && currentTimed && candidate.timestamp != current.timestamp) {
-            return candidate.timestamp < current.timestamp
-        }
-        return candidate.text.length > current.text.length
-    }
-
-    private fun deduplicateAssistantGroup(group: List<TimelineEntry>): List<TimelineEntry> {
-        if (group.size <= 1) return group
-
-        val confirmed = group.filter { !it.isStreaming }
-        val streaming = group.filter { it.isStreaming }
-
-        val keptStreaming = if (confirmed.isNotEmpty()) {
-            streaming.filter { s ->
-                confirmed.none { c ->
-                    val sameNormalizedKey = normalizeEntryKey(s.key).isNotBlank() &&
-                        normalizeEntryKey(s.key) == normalizeEntryKey(c.key)
-                    // Same group means no user message between them, so this is
-                    // the same turn by construction: no clock window needed.
-                    val sameClientIdentity = s.clientMessageId != null && s.clientMessageId == c.clientMessageId
-                    val differentClientIdentities = s.clientMessageId != null && c.clientMessageId != null &&
-                        s.clientMessageId != c.clientMessageId
-                    val timeDiff = c.timestamp - s.timestamp
-                    val isSameTurn = !differentClientIdentities && timeDiff >= -5_000L
-                    val isCoveredByConfirmed = (s.text.isNotBlank() && (c.text == s.text || c.text.startsWith(s.text))) ||
-                        (s.attachments.isNotEmpty() && s.attachments == c.attachments)
-                    val isStaleEmpty = s.text.isBlank() && s.attachments.isEmpty() && c.timestamp >= s.timestamp
-                    !haveDistinctNativeAssistantIds(s, c) &&
-                        (sameNormalizedKey || sameClientIdentity || (isSameTurn && (isCoveredByConfirmed || isStaleEmpty)))
-                }
-            }
-        } else {
-            val deduplicatedStreaming = mutableListOf<TimelineEntry>()
-            for (s in streaming) {
-                val duplicateIndex = deduplicatedStreaming.indexOfFirst { existing ->
-                    !haveDistinctNativeAssistantIds(s, existing) &&
-                        ((normalizeEntryKey(s.key).isNotBlank() && normalizeEntryKey(s.key) == normalizeEntryKey(existing.key)) ||
-                            (existing.text.startsWith(s.text) || s.text.startsWith(existing.text)))
-                }
-                if (duplicateIndex != -1) {
-                    val existing = deduplicatedStreaming[duplicateIndex]
-                    if (s.text.length > existing.text.length) {
-                        deduplicatedStreaming[duplicateIndex] = s
-                    }
-                } else {
-                    deduplicatedStreaming.add(s)
-                }
-            }
-            deduplicatedStreaming
-        }
-
-        val keptConfirmed = mutableListOf<TimelineEntry>()
-        for (c in confirmed) {
-            // Within one group there is no user message between the entries, so
-            // identical content is the same reply published twice — which is what
-            // a host that mints a new message id per publish produces. The turn
-            // boundary, not a time window, decides whether two identical replies
-            // are one message or two.
-            val isDuplicate = keptConfirmed.any { existing ->
-                !haveDistinctNativeAssistantIds(c, existing) &&
-                    ((normalizeEntryKey(c.key).isNotBlank() && normalizeEntryKey(c.key) == normalizeEntryKey(existing.key)) ||
-                        ((c.clientMessageId == null || existing.clientMessageId == null || c.clientMessageId == existing.clientMessageId) &&
-                            (c.text.isNotEmpty() || c.attachments.isNotEmpty()) &&
-                            c.text == existing.text && c.attachments == existing.attachments))
-            }
-            if (!isDuplicate) {
-                keptConfirmed.add(c)
-            }
-        }
-
-        // 筛掉重复项即可；同时间戳的原生顺序不能因“已确认/流式”分类而改变。
-        val kept = (keptConfirmed + keptStreaming).toSet()
-        return group.filter { it in kept }
-    }
-
     private fun appendLocal(
         currentTimeline: Loadable<List<TimelineEntry>>,
         entry: TimelineEntry,
@@ -7207,6 +7098,7 @@ class WorkbenchController(
             projectTurnFileChanges(transformed.activeThreadId),
         )
         val next = transformed.copy(
+            agentQuestions = questionCardsForPublication(current, transformed),
             draftEpoch = nextDraftEpoch,
             draftVersion = nextDraftVersion,
             catalog = catalog,
@@ -7230,6 +7122,11 @@ class WorkbenchController(
         // 审批能力取自网关，每次发布时重新断言，且只在值变化时再复制状态。
         return if (next.approvalCardsSupported == supportsApprovalCards) next
         else next.copy(approvalCardsSupported = supportsApprovalCards)
+    }
+
+    private fun questionCardsForPublication(current: WorkbenchUiState, next: WorkbenchUiState): List<AgentQuestionCard> {
+        val sameTarget = next.activeThreadId == current.activeThreadId && next.timelineRequestEpoch == current.timelineRequestEpoch
+        return if (sameTarget && !retiring) next.agentQuestions else emptyList()
     }
 
     private fun openingRowsFor(candidate: WorkbenchUiState, opening: Boolean): List<TimelineEntry> {
@@ -7278,6 +7175,7 @@ class WorkbenchController(
         command.trim().trimStart('/').equals(NEW_CONVERSATION_COMMAND.trimStart('/'), ignoreCase = true)
 
     private companion object {
+        const val STREAM_FAILED_NOTICE = "EVENTS_FAILED:EVENT_STREAM_FAILED"
         const val MAX_ORGANIZATION_UPDATE_ATTEMPTS = 3
         val APPROVAL_ERROR_CODE = Regex("[A-Za-z0-9_./:-]{1,128}")
 

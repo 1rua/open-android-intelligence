@@ -51,13 +51,10 @@ internal class AssistantBridgeFrameBudget(private val retry: Boolean, private va
         id: String,
         summary: AssistantTurnFileChangeSummaryDto,
     ): AssistantStateDto {
-        val full = core.withSummary(id, summary)
-        if (encodeIfFits(full) != null) return full
-        return largestFittingPrefix(summary.files.size - 1, minimum = 1) { count ->
-            // 只发送真实的非空摘要，部分文件无法表示一个完整的权威结果。
-            val preview = summary.copy(files = summary.files.take(count), authoritativeTurnDiff = false)
-            core.withSummary(id, preview).takeIf { encodeIfFits(it) != null }
-        } ?: core
+        val retained = fitFileChangeSummary(summary) { candidate ->
+            encodeIfFits(core.withSummary(id, candidate)) != null
+        } ?: return core
+        return core.withSummary(id, retained)
     }
 
     private fun fitPinnedEntry(core: AssistantStateDto, row: AssistantTimelineEntryDto): AssistantTimelineEntryDto? {
@@ -85,12 +82,24 @@ private fun AssistantTimelineEntryDto.withoutFileMetadata(): AssistantTimelineEn
 )
 
 private fun AssistantStateDto.withSummary(id: String, summary: AssistantTurnFileChangeSummaryDto): AssistantStateDto =
-    copy(turnFileChangesByGeneration = turnFileChangesByGeneration + (id to summary))
+    copy(
+        turnFileChangesByGeneration = turnFileChangesByGeneration + (id to summary),
+        bridgeContentOmitted = bridgeContentOmitted || summary.filesTruncated,
+    )
 
 private fun AssistantStateDto.latestSummaryId(): String? =
-    generationId?.takeIf { it in turnFileChangesByGeneration }
-        ?: timeline.asReversed().firstNotNullOfOrNull { it.generationId?.takeIf(turnFileChangesByGeneration::containsKey) }
-        ?: turnFileChangesByGeneration.keys.lastOrNull()
+    fileChangeGenerationPriority().firstOrNull(turnFileChangesByGeneration::containsKey)
+
+/** 保留摘要来源，仅标记文件列表不完整。 */
+internal fun fitFileChangeSummary(
+    summary: AssistantTurnFileChangeSummaryDto,
+    fits: (AssistantTurnFileChangeSummaryDto) -> Boolean,
+): AssistantTurnFileChangeSummaryDto? {
+    if (fits(summary)) return summary
+    return largestFittingPrefix(summary.files.lastIndex) { count ->
+        summary.copy(files = summary.files.take(count), filesTruncated = true).takeIf(fits)
+    }
+}
 
 private sealed interface HistoryPart {
     data class Row(val index: Int) : HistoryPart
@@ -129,6 +138,7 @@ private fun AssistantStateDto.withRecentParts(
         timeline = rows.values.toList(),
         timelineTruncated = timelineTruncated || rows.size < timeline.size,
         turnFileChangesByGeneration = summaries,
+        bridgeContentOmitted = core.bridgeContentOmitted || summaries != turnFileChangesByGeneration,
     )
 }
 

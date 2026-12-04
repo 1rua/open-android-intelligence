@@ -27,6 +27,8 @@ data class TurnFileChangeSummary(
     val totalAddedLines: Int?,
     val totalRemovedLines: Int?,
     val authoritativeTurnDiff: Boolean = false,
+    /** 传输只保留了部分文件，来源和整轮的原始统计仍然有效。 */
+    val filesTruncated: Boolean = false,
 )
 
 data class LineDiffStats(
@@ -128,7 +130,13 @@ object TurnFileChangeAggregator {
     ): TurnFileChangeSummary? {
         if (authoritativeSummary?.authoritativeTurnDiff != true) return aggregateSteps(steps, excludedStepIds)
         if (authoritativeSummary.files.isEmpty()) return null
-        return aggregateEntries(authoritativeSummary.files, authoritativeTurnDiff = true)
+        val summary = aggregateEntries(authoritativeSummary.files, authoritativeTurnDiff = true) ?: return null
+        if (!authoritativeSummary.filesTruncated) return summary
+        return summary.copy(
+            totalAddedLines = authoritativeSummary.totalAddedLines,
+            totalRemovedLines = authoritativeSummary.totalRemovedLines,
+            filesTruncated = true,
+        )
     }
 
     private fun completeEntry(entry: FileChangeEntry): FileChangeEntry? {

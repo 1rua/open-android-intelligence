@@ -15,10 +15,11 @@ while [ "$#" -gt 0 ]; do
     *) echo "未知参数：$1" >&2; exit 2 ;;
   esac
 done
-[ -n "$serial" ] && [ -f "$apk" ] && [ -f "$test_apk" ] && [ -n "$evidence" ] || {
+if [[ -z "$serial" || ! -f "$apk" || ! -f "$test_apk" || -z "$evidence" ]]; then
+  # 参数不完整时先退出，避免创建设备状态或证据文件。
   echo "用法：$0 --serial 设备编号 --apk APK --test-apk 测试APK --evidence 证据目录" >&2
   exit 2
-}
+fi
 adb="${ADB:-adb}"
 package="com.openandroidintelligence.mobile"
 runner="$package.test/androidx.test.runner.AndroidJUnitRunner"

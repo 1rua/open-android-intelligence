@@ -227,6 +227,39 @@ class WorkbenchRedesignRegressionTest {
         controller.close()
     }
 
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun coldOpeningDiffOnlyHistoryShowsClickableCardWithoutMessageRows() {
+        val thread = ConversationId("diff-only-thread")
+        val summary = TurnFileChangeSummary(
+            files = listOf(FileChangeEntry(
+                path = "src/History.kt",
+                kind = FileChangeKind.MODIFY,
+                addedLines = 1,
+                removedLines = 1,
+                unifiedDiff = "--- a/src/History.kt\n+++ b/src/History.kt\n@@ -1 +1 @@\n-oldHistory\n+newHistory\n",
+            )),
+            totalAddedLines = 1,
+            totalRemovedLines = 1,
+            authoritativeTurnDiff = true,
+        )
+        val controller = buildController(repository = object : BaseTestGateway() {
+            override suspend fun timeline(conversationId: String, page: PageRequest) =
+                TimelinePage(emptyList(), null, turnFileChanges = mapOf("finished-turn" to summary))
+        })
+        try {
+            renderWorkbench(controller)
+            compose.runOnIdle { controller.openThread(thread.value) }
+            compose.onNodeWithTag("chat-timeline").assertIsDisplayed()
+            compose.onNodeWithTag(TurnFileChangesCardTags.fileRow(0)).assertIsDisplayed().performClick()
+            compose.onNodeWithTag(FileDiffSheetTags.MODAL_SHEET).assertIsDisplayed()
+            compose.onNodeWithTag(FileDiffSheetTags.SELECTED_PATH).assertTextContains("src/History.kt")
+            compose.onNodeWithTag(FileDiffSheetTags.DIFF_LIST).assertIsDisplayed()
+        } finally {
+            controller.close()
+        }
+    }
+
     private fun buildController(
         repository: ConversationRepository = BaseTestGateway(),
         commands: List<AgentCommand> = emptyList(),

@@ -67,9 +67,7 @@ import com.openandroidintelligence.mobile.plugins.isNotificationListenerReady
 import com.openandroidintelligence.mobile.plugins.manualGrantGuidance
 import com.openandroidintelligence.mobile.plugins.needsFallbackConsent
 import com.openandroidintelligence.mobile.plugins.openNotificationAccessSettings
-import com.openandroidintelligence.mobile.screen.accessibilityServiceClassName
 import com.openandroidintelligence.mobile.screen.accessibilityServiceDisconnected
-import com.openandroidintelligence.mobile.screen.accessibilityServiceEnabledInSettings
 import com.openandroidintelligence.mobile.screen.accessibilityServiceReady
 import com.openandroidintelligence.mobile.screen.probeAccessibilityBinding
 import com.openandroidintelligence.mobile.settings.SectionLabel

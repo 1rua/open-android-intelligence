@@ -338,6 +338,7 @@ internal fun ConversationFailureRow(
     modifier: Modifier = Modifier,
     legacyCode: AgentMessageErrorCode? = null,
     subscription: Boolean = false,
+    onRetry: (() -> Unit)? = null,
 ) {
     val fields = remember(failure) {
         listOfNotNull(failure?.message, failure?.reason, failure?.details, failure?.rawText)
@@ -362,10 +363,15 @@ internal fun ConversationFailureRow(
         if (failure?.origin == ConversationFailureOrigin.LOCAL_TRANSPORT && fields.isNotEmpty()) {
             Text(fallback, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
         }
-        if (fullText.isNotBlank()) {
+        if (fullText.isNotBlank() || onRetry != null) {
             Row {
-                TextButton(onClick = { detailsOpen = true }) { Text(stringResource(UiR.string.conv_failure_details)) }
-                TextButton(onClick = { clipboard.setText(AnnotatedString(copyText)) }) { Text(copyLabel) }
+                if (onRetry != null) {
+                    TextButton(onClick = onRetry) { Text(stringResource(UiR.string.common_action_retry)) }
+                }
+                if (fullText.isNotBlank()) {
+                    TextButton(onClick = { detailsOpen = true }) { Text(stringResource(UiR.string.conv_failure_details)) }
+                    TextButton(onClick = { clipboard.setText(AnnotatedString(copyText)) }) { Text(copyLabel) }
+                }
             }
         }
     }
@@ -894,6 +900,8 @@ fun TimelineDisplayRow(
     presentations: StreamingPresentationRegistry? = null,
     toolCardRevealTracker: ToolCardRevealTracker? = LocalToolCardRevealTracker.current,
     onOpenFileDiff: ((TurnFileChangeSummary, Int) -> Unit)? = null,
+    questionActionsAvailable: Boolean = true,
+    onQuestionAction: AgentQuestionActionHandler? = null,
 ) {
     val inheritedPreviewScope = LocalImagePreviewScope.current
     ObserveTimelineDisplayEvidence(item = item, evidenceOwner = evidenceOwner)
@@ -925,6 +933,17 @@ fun TimelineDisplayRow(
                 onOpenAttachmentPreview = onOpenAttachmentPreview,
                 onOpenFileDiff = onOpenFileDiff,
             )
+
+            is TimelineDisplayItem.Question -> key(evidenceOwner) {
+                AgentQuestionCardView(
+                    card = item.card,
+                    actionsAvailable = questionActionsAvailable,
+                    onAction = onQuestionAction?.let { dispatch ->
+                        { action -> dispatch(item.card.conversationId, item.card.id, action) }
+                    },
+                    modifier = modifier,
+                )
+            }
         }
     }
 }

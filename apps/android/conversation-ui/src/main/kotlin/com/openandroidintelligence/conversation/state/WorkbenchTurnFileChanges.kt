@@ -42,7 +42,7 @@ internal class WorkbenchTurnFileChanges(private val maxSummaries: Int) {
         }
         summaries[key] = merged
         while (summaries.size > maxSummaries) {
-            val oldest = summaries.keys.first()
+            val oldest = oldestEvictableSummary(snapshotBaseVersion)
             summaries.remove(oldest)
             pruneVersion(oldest)
         }
@@ -78,6 +78,11 @@ internal class WorkbenchTurnFileChanges(private val maxSummaries: Int) {
         liveVersions.clear()
     }
 
+    // 历史回填优先腾出旧摘要的空间，保留读取期间新到达的实时结果。
+    private fun oldestEvictableSummary(snapshotBaseVersion: Long?): Pair<String, String> =
+        if (snapshotBaseVersion == null) summaries.keys.first()
+        else summaries.keys.firstOrNull { !isProtectedByHistoryRead(it, versionOf(it)) } ?: summaries.keys.first()
+
     private fun versionOf(key: Pair<String, String>): Long = liveVersions[key] ?: 0L
 
     private fun pruneVersion(key: Pair<String, String>) {
@@ -87,5 +92,8 @@ internal class WorkbenchTurnFileChanges(private val maxSummaries: Int) {
 
     // 待应用的历史仍可能包含已从投影淘汰的轮次，先保留其版本。
     private fun canForgetVersion(key: Pair<String, String>, version: Long): Boolean =
-        key !in summaries && pendingReads.none { it.threadId == key.first && it.baseVersion < version }
+        key !in summaries && !isProtectedByHistoryRead(key, version)
+
+    private fun isProtectedByHistoryRead(key: Pair<String, String>, version: Long): Boolean =
+        pendingReads.any { it.threadId == key.first && it.baseVersion < version }
 }

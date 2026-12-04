@@ -643,6 +643,16 @@ interface ConversationRepository {
         )
 
     /** Text approval prompts that remain pending on this host. */
+    /** 只观察当前会话的问答状态。有操作权限的请求由实时仓储维护。 */
+    fun observeAgentQuestions(conversationId: String): Flow<List<AgentQuestionCard>> =
+        kotlinx.coroutines.flow.flowOf(emptyList())
+
+    suspend fun submitQuestionAction(
+        conversationId: String,
+        questionId: AgentQuestionId,
+        action: AgentQuestionAction,
+    ): Boolean = false
+
     suspend fun pendingApprovalFallbacks(conversationId: String): List<VerifiedConversationEvent.ApprovalTextFallback> =
         emptyList()
 }

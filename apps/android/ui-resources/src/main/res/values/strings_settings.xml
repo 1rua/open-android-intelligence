@@ -101,4 +101,15 @@
     <string name="settings_plugin_invoke_params_label">JSON 参数</string>
     <string name="settings_plugin_invoke_dialog_confirm">执行</string>
     <string name="settings_plugin_invoke_failed_notice">调用被拒绝或失败，请检查设备连接、本机能力开关、系统权限和参数。</string>
+    <string name="settings_plugin_grant_dialog_title">权限与能力设置</string>
+    <string name="settings_plugin_grant_dialog_empty">这个插件没有可配置的能力。</string>
+    <string name="settings_plugin_grant_dialog_risk">风险：%1$s；需要：%2$s</string>
+    <string name="settings_plugin_grant_dialog_close">关闭</string>
+    <string name="settings_plugin_remote_install_title">从网络地址安装</string>
+    <string name="settings_plugin_remote_install_message">需要提供服务器证书的公钥指纹（SPKI，不是证书本身指纹）或文件摘要；下载后仍会校验插件作者签名与内容。</string>
+    <string name="settings_plugin_remote_install_url">插件包或索引的 HTTPS 地址</string>
+    <string name="settings_plugin_remote_install_spki">证书公钥指纹 SPKI（sha256:…）</string>
+    <string name="settings_plugin_remote_install_digest">文件摘要 SHA-256（可代替公钥指纹）</string>
+    <string name="settings_plugin_remote_install_index_id">清单中的插件 ID（直接下载插件包时留空）</string>
+    <string name="settings_plugin_remote_install_download">下载并校验</string>
 </resources>

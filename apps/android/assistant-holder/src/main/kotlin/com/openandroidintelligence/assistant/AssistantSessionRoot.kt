@@ -35,6 +35,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import com.openandroidintelligence.conversation.model.AgentQuestionCard
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
@@ -45,6 +46,7 @@ import com.openandroidintelligence.conversation.voice.ActiveVoiceRecording
 import com.openandroidintelligence.conversation.workbench.AttachmentPreviewHost
 import com.openandroidintelligence.conversation.workbench.FileDiffSheetHost
 import com.openandroidintelligence.conversation.workbench.ThinkingIndicator
+import com.openandroidintelligence.conversation.workbench.AgentQuestionActionHandler
 import com.openandroidintelligence.conversation.workbench.TimelineDisplayRow
 import com.openandroidintelligence.conversation.workbench.rememberExecutionTimingStore
 import com.openandroidintelligence.conversation.workbench.rememberFileDiffSheetState
@@ -119,6 +121,7 @@ internal fun AssistantSessionRoot(
     turnFileChangesByGeneration: Map<String, TurnFileChangeSummary> = emptyMap(),
     notice: String? = null,
     onDismissNotice: (() -> Unit)? = null,
+    onRetryTimeline: (() -> Unit)? = null,
     previews: AssistantLocalPreviews? = null,
     initialText: String? = null,
     onStartRecording: () -> Unit = {},
@@ -128,9 +131,17 @@ internal fun AssistantSessionRoot(
     attachments: List<AssistantCompactAttachment> = emptyList(),
     onRemoveAttachment: (String) -> Unit = {},
     onDecide: (approvalId: String, choice: ApprovalChoice) -> Unit = { _, _ -> },
+    agentQuestions: List<AgentQuestionCard> = emptyList(),
+    onQuestionAction: AgentQuestionActionHandler? = null,
+    /**
+     * 屏幕圈选入口：**只有 ASSIST 兜底页**传入（它没有系统截图，点它给出说明）。
+     * 系统助理会话传 null，输入栏里没有第二个圈选入口。
+     */
     onStartScreenSelection: (() -> Unit)? = null,
     onOpenApp: () -> Unit = {},
     onRequestHandoff: () -> Unit = {},
+    handoffEnabled: Boolean = enabled,
+    /** 拖动横条期间窗口是否需要临时铺满（见 [AssistantDragHandle.onDragWindowExpanded]）。 */
     onDragWindowExpanded: (Boolean) -> Unit = {},
     onAddAttachment: (AssistantAttachmentKind) -> Unit = {},
     onContentHeightChanged: (Int) -> Unit = {},
@@ -169,6 +180,7 @@ internal fun AssistantSessionRoot(
             notice, onDismissNotice, attachments, onRemoveAttachment, recording, onStartRecording,
             onCancelRecording, onFinishRecording, onStartScreenSelection, onAddAttachment, onOpenApp,
             onDecide, openFileDiff, onRequestHandoff, onDragWindowExpanded, onContentHeightChanged,
+            agentQuestions, onQuestionAction, onRetryTimeline, handoffEnabled,
         )
     }
 }
@@ -225,6 +237,10 @@ private fun AssistantSessionRootBody(
     onRequestHandoff: () -> Unit,
     onDragWindowExpanded: (Boolean) -> Unit,
     onContentHeightChanged: (Int) -> Unit,
+    agentQuestions: List<AgentQuestionCard>,
+    onQuestionAction: AgentQuestionActionHandler?,
+    onRetryTimeline: (() -> Unit)?,
+    handoffEnabled: Boolean,
 ) {
     val density = LocalDensity.current
     val availableHeightPx = with(density) { LocalConfiguration.current.screenHeightDp.dp.toPx() }.roundToInt()
@@ -253,7 +269,7 @@ private fun AssistantSessionRootBody(
     ) {
         AssistantDragHandle(
             onRequestHandoff = onRequestHandoff,
-            enabled = enabled,
+            enabled = handoffEnabled,
             stateDescription = stringResource(
                 if (expanded) UiR.string.assistant_handle_state_expanded else UiR.string.assistant_handle_state_compact,
             ),
@@ -261,12 +277,13 @@ private fun AssistantSessionRootBody(
             onDragWindowExpanded = onDragWindowExpanded,
         )
         if (!notice.isNullOrBlank()) {
-            AssistantNoticeBar(notice, onDismissNotice, Modifier.testTag(AssistantSessionRootTags.NOTICE))
+            AssistantNoticeBar(notice, onDismissNotice, Modifier.testTag(AssistantSessionRootTags.NOTICE), onRetryTimeline)
         }
         if (expanded) {
             ExpandedConversation(
                 timeline, previews, threadId, generation, generationId, turnFileChangesByGeneration,
                 isGenerating, availableHeightPx, enabled, onOpenApp, onDecide, onOpenFileDiff,
+                agentQuestions, onQuestionAction,
             ) { composer(false) }
         } else {
             composer(true)
@@ -289,6 +306,8 @@ private fun ExpandedConversation(
     onOpenApp: () -> Unit,
     onDecide: (approvalId: String, choice: ApprovalChoice) -> Unit,
     onOpenFileDiff: (TurnFileChangeSummary, Int) -> Unit,
+    agentQuestions: List<AgentQuestionCard>,
+    onQuestionAction: AgentQuestionActionHandler?,
     composer: @Composable () -> Unit,
 ) {
     val content = rememberAssistantTimelineContent(
@@ -298,6 +317,7 @@ private fun ExpandedConversation(
         generation = generation,
         generationId = generationId,
         turnFileChangesByGeneration = turnFileChangesByGeneration,
+        agentQuestions = agentQuestions,
     )
     val timing = rememberExecutionTimingStore(threadId = threadId)
     val presentations = rememberStreamingPresentations(content.entries, threadId, generation = generation)
@@ -328,6 +348,8 @@ private fun ExpandedConversation(
                     presentations = presentations,
                     toolCardRevealTracker = toolCardRevealTracker,
                     onDecide = onDecide,
+                    questionActionsAvailable = onQuestionAction != null,
+                    onQuestionAction = onQuestionAction,
                     timing = timing,
                     onOpenAttachmentPreview = openPreview,
                     onOpenFileDiff = onOpenFileDiff,

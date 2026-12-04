@@ -169,6 +169,8 @@ npm run test:full
 
 本项目采用[KaTex](https://github.com/KaTeX/KaTeX)库([MIT](https://github.com/KaTeX/KaTeX/blob/main/LICENSE))
 
+手机控制能力的部分实现参考[hermes-relay](https://github.com/Codename-11/hermes-relay)（[MIT](https://github.com/Codename-11/hermes-relay/blob/main/LICENSE)）
+
 ## 开源协议
 
 本项目基于 [MIT License](./LICENSE) 开源。
