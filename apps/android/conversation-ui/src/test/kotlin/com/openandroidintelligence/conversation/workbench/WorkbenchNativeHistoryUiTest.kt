@@ -224,6 +224,19 @@ class WorkbenchNativeHistoryUiTest {
     )
 
     @Test
+    fun `镜像读取损坏显示本地缓存提示并允许重试`() {
+        repository.replies[HISTORY] = Result.failure(IllegalStateException("MIRROR_CORRUPTED"))
+        showWorkbench()
+
+        open(HISTORY)
+
+        compose.onNodeWithText("暂无可用的会话缓存。").assertIsDisplayed()
+        compose.onNodeWithText("重试").assertIsDisplayed()
+        compose.onNodeWithText(ORIGINAL_FALLBACK).assertDoesNotExist()
+        compose.onNodeWithText(WELCOME).assertDoesNotExist()
+    }
+
+    @Test
     fun `其他历史读取错误继续使用原兜底文案`() {
         repository.replies[HISTORY] = Result.failure(IllegalStateException("REMOTE_RESPONSE_UNAVAILABLE"))
         showWorkbench()

@@ -1,7 +1,7 @@
 package com.openandroidintelligence.mobile.conversations
 
 import android.content.Context
-import com.openandroidintelligence.conversation.data.remote.CodexArchiveEvidence
+import com.openandroidintelligence.conversation.data.remote.RemoteConversationRepository
 import com.openandroidintelligence.mobile.plugins.EncryptedDocuments
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
@@ -651,7 +651,9 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
     ): TimelinePage = try {
         if (page.cursor == null) {
             val turnFileChangeReadVersion = withContext(ioDispatcher) { beginTurnFileChangeRead() }
-            commitTimeline(conversationId, repository.completeTimeline(conversationId), media, turnFileChangeReadVersion)
+            val remote = repository.completeTimeline(conversationId)
+            val codex = (repository as? RemoteConversationRepository)?.carrier?.backend == "codex"
+            commitTimeline(conversationId, remote, media, turnFileChangeReadVersion, allowCodexMirrorRecovery = codex)
         } else {
             projectHistoricalPage(conversationId, repository.timeline(conversationId, page))
         }
@@ -690,15 +692,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
 
     /** 按归档候选读取已核验的正文和撤回。 */
     internal suspend fun readCodexArchiveEvidence(id: String, messageIds: Set<String>) =
-        withContext(ioDispatcher) { documents.transaction { codexArchiveEvidence(id, messageIds) } }
-    private fun codexArchiveEvidence(id: String, messageIds: Set<String>): CodexArchiveEvidence {
-        val (rows, unavailableRows) = documents.readCodexArchiveRows(id, messageIds, ::decodeMessage)
-        val retractions = activeProjectionRetractions(id, messageIds - unavailableRows, rows::get)
-        val visibleRows = rows.filterValues { it.id !in retractions && !isTombstoned(id, it.id) }
-            .mapNotNull { (messageId, row) -> row.codexArchiveBaseline(id)?.let { messageId to it } }.toMap()
-        val restoredIds = visibleRows.keys.filterTo(mutableSetOf()) { projectionRetraction(id, it) >= 0L }
-        return CodexArchiveEvidence(retractions, visibleRows, unavailableRows, previouslyRetractedIds = restoredIds)
-    }
+        withContext(ioDispatcher) { documents.transaction { documents.readCodexArchiveEvidence(id, messageIds, ::decodeMessage) } }
 
     private fun activeProjectionRetractions(
         id: String, messageIds: Collection<String>, findRow: (String) -> TimelineMessage?,
@@ -1172,10 +1166,15 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         page: TimelinePage,
         media: HistoricalMediaPort?,
         turnFileChangeReadVersion: Long? = null,
+        allowCodexMirrorRecovery: Boolean = false,
     ): TimelinePage = withContext(ioDispatcher) {
-        saveTimeline(conversationId, page, turnFileChangeReadVersion)
-        val result = mergeTimeline(conversationId,timeline(conversationId) ?: page)
-        if (media != null) applyPendingMediaTransitions(media)
+        val (result, persisted) = synchronized(this@EncryptedConversationMirror) {
+            documents.commitTimelineWithRecovery(conversationId, page, allowCodexMirrorRecovery, ::decodeMessage) {
+                saveTimeline(conversationId, page, turnFileChangeReadVersion)
+                mergeTimeline(conversationId, timeline(conversationId) ?: page)
+            }
+        }
+        if (persisted && media != null) applyPendingMediaTransitions(media)
         result
     }
     suspend fun removeDeletedMedia(conversationId: String,messageId: String,media: HistoricalMediaPort?) = withContext(ioDispatcher) {

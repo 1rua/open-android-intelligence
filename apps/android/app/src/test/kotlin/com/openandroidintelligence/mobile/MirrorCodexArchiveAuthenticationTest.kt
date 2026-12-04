@@ -13,7 +13,9 @@ import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.TimelineMessage
+import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
+import com.openandroidintelligence.conversation.ports.completeTimeline
 import com.openandroidintelligence.conversation.remote.AgentEndpoint
 import com.openandroidintelligence.conversation.remote.BackendId
 import com.openandroidintelligence.conversation.remote.EndpointKey
@@ -38,6 +40,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -81,6 +84,50 @@ class MirrorCodexArchiveAuthenticationTest {
         assertCorruptCandidateIsolated { byteArrayOf() }
     }
 
+    @Test fun `候选撤回密文损坏时对账保留其余候选的正文与撤回`() = runBlocking {
+        assertCorruptVisibilityIsolated("projection-retraction")
+    }
+
+    @Test fun `候选内容修订密文损坏时对账保留其余候选的正文与撤回`() = runBlocking {
+        assertCorruptVisibilityIsolated("event-revision")
+    }
+
+    @Test fun `无正文的候选删除标记损坏时对账跳过该候选`() = runBlocking {
+        assertCorruptVisibilityIsolated("event-revision", snapshotDeleted = true)
+    }
+
+    private suspend fun CoroutineScope.assertCorruptVisibilityIsolated(recordType: String, snapshotDeleted: Boolean = false) {
+        val store = mirror()
+        val ids = listOf("damaged", "healthy", "hidden", "deleted")
+        val repository = codexRepository(store, session, ids)
+        try {
+            storeVerifiedBody(store, "healthy", "已验证的镜像正文", 16)
+            store.applyAndCommit(VerifiedConversationEvent.TimelineTombstoned(
+                "hidden", 17, "hidden", 17, ConversationId(local), projectionOnly = true,
+            ))
+            if (!snapshotDeleted) {
+                storeVerifiedBody(store, "damaged", "已经撤回的正文", 18)
+                store.applyAndCommit(VerifiedConversationEvent.TimelineTombstoned(
+                    "withdrawn", 19, "damaged", 19, ConversationId(local), projectionOnly = true,
+                ))
+            }
+            val deletedIds = if (snapshotDeleted) setOf("deleted", "damaged") else setOf("deleted")
+            store.saveTimeline(local, TimelinePage(emptyList(), null, deletedMessageIds = deletedIds))
+            replaceCiphertext("damaged", recordType) { it.copyOf(it.size - 1) }
+
+            val snapshot = repository.fetchReconciliationSnapshot(local)
+            assertEquals(listOf("healthy"), snapshot.messages.map { it.id })
+            assertEquals(listOf(MessagePart.Text("已验证的镜像正文")), snapshot.messages.single().parts)
+            val evidence = store.readCodexArchiveEvidence(local, ids.toSet())
+            assertEquals(setOf("damaged", "deleted"), evidence.unavailableRows)
+            assertEquals(mapOf("hidden" to 17L), evidence.retractions)
+            assertEquals(setOf("healthy"), evidence.visibleRows.keys)
+        } finally {
+            repository.close()
+            store.wipe()
+        }
+    }
+
     @Test fun `已撤回的历史候选密文损坏后不会重现于同一仓储的对账快照`() = runBlocking {
         val store = mirror()
         val ids = listOf("damaged", "healthy")
@@ -104,6 +151,69 @@ class MirrorCodexArchiveAuthenticationTest {
         }
     }
 
+    @Test fun `镜像落盘遇坏行时工作台展示健康远端正文并保留本地记录`() = runBlocking {
+        val store = mirror()
+        val ids = listOf("damaged", "healthy", "hidden")
+        val repository = codexRepository(store, session, ids)
+        val workbench = MirroredConversationRepository(repository, store)
+        try {
+            storeVerifiedBody(store, "cached-only", "本次远端未返回的历史", 8)
+            val initial = workbench.completeTimeline(local)
+            assertEquals((ids + "cached-only").toSet(), initial.messages.map { it.id }.toSet())
+            val revision = initial.messages.single { it.id == "hidden" }.bodyVisibilityRevision + 1
+            store.applyAndCommit(VerifiedConversationEvent.TimelineTombstoned(
+                "mirror-withdrawal", 4, "hidden", revision, ConversationId(local), projectionOnly = true,
+            ))
+            replaceCiphertext("damaged") { it.copyOf(it.size - 1) }
+            val before = (ids + "cached-only").associateWith(::storedMessageCiphertext)
+
+            val page = workbench.completeTimeline(local)
+            assertTrue(page.hasCompleteHistory)
+            assertEquals(listOf("healthy"), page.messages.map { it.id })
+            assertEquals(listOf(MessagePart.Text("归档正文")), page.messages.single().parts)
+            for ((id, original) in before) assertArrayEquals(original, storedMessageCiphertext(id))
+            val failure = runCatching { store.timeline(local) }.exceptionOrNull()
+            assertEquals("MIRROR_CORRUPTED", failure?.message)
+        } finally {
+            repository.close()
+            store.wipe()
+        }
+    }
+
+    @Test fun `镜像损坏且没有可核验历史时工作台得到带原因的错误`() = runBlocking {
+        val store = mirror()
+        val repository = codexRepository(store, session, listOf("damaged"))
+        val workbench = MirroredConversationRepository(repository, store)
+        try {
+            assertEquals("damaged", workbench.completeTimeline(local).messages.single().id)
+            replaceCiphertext("damaged") { it.copyOf(it.size - 1) }
+            val failure = runCatching { workbench.completeTimeline(local) }.exceptionOrNull()
+            assertEquals("MIRROR_CORRUPTED", failure?.message)
+            assertEquals("MIRROR_CORRUPTED", failure?.cause?.message)
+        } finally {
+            repository.close()
+            store.wipe()
+        }
+    }
+
+    @Test fun `镜像落盘失败时工作台保留完整远端历史中的独立 Diff`() = runBlocking {
+        val store = mirror()
+        val diff = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new"
+        val repository = codexRepository(store, session, emptyList(), diff = diff)
+        try {
+            storeVerifiedBody(store, "damaged", "仅在本地的历史", 8)
+            replaceCiphertext("damaged") { it.copyOf(it.size - 1) }
+            val page = MirroredConversationRepository(repository, store).completeTimeline(local)
+            assertTrue(page.hasCompleteHistory)
+            assertTrue(page.messages.isEmpty())
+            assertEquals("a.txt", page.turnFileChanges.getValue("diff-turn").files.single().path)
+            assertTrue(store.readTurnFileChanges(local).isEmpty())
+        } finally {
+            repository.close()
+            store.wipe()
+        }
+    }
+
     private suspend fun CoroutineScope.assertCorruptCandidateIsolated(transform: (ByteArray) -> ByteArray) {
         val store = mirror()
         try {
@@ -115,7 +225,7 @@ class MirrorCodexArchiveAuthenticationTest {
         } finally {
             store.closeStore()
         }
-        replaceCiphertext("damaged", transform)
+        replaceCiphertext("damaged", transform = transform)
         val reopened = mirror()
         val ids = listOf("damaged", "healthy", "hidden", "uncached")
         val repository = codexRepository(reopened, session, ids)
@@ -181,19 +291,29 @@ class MirrorCodexArchiveAuthenticationTest {
         store.applyAndCommit(VerifiedConversationEvent.TimelineUpsert("upsert-$id", revision, revision, message))
     }
 
-    private fun replaceCiphertext(id: String, transform: (ByteArray) -> ByteArray) {
+    private fun replaceCiphertext(id: String, recordType: String = "message-record", transform: (ByteArray) -> ByteArray) {
+        val keyFilter = arrayOf(SqliteConversationRecords.digest("$recordType:$local:$id"))
+        fixtureDatabase().use { db ->
+            val values = ContentValues().apply { put("payload", transform(db.fixtureCiphertext(keyFilter))) }
+            assertEquals(1, db.update("records", values, "lookup_key=?", keyFilter))
+        }
+    }
+
+    private fun storedMessageCiphertext(id: String): ByteArray = fixtureDatabase().use { db ->
+        db.fixtureCiphertext(arrayOf(SqliteConversationRecords.digest("message-record:$local:$id")))
+    }
+
+    private fun SQLiteDatabase.fixtureCiphertext(keyFilter: Array<String>): ByteArray =
+        rawQuery("SELECT payload FROM records WHERE lookup_key=? AND tombstone=0", keyFilter).use {
+            assertTrue(it.moveToFirst())
+            it.getBlob(0)
+        }
+
+    private fun fixtureDatabase(): SQLiteDatabase {
         val scopeParts = listOf(account.profileId, account.gatewayId, account.accountId, account.installId)
         val scopeHash = SqliteConversationRecords.digest("conversation-mirror-v1:" + Json.canonical(Json.of(scopeParts)))
         val path = File(context.noBackupFilesDir, "conversation-mirror/$scopeHash/mirror-v1.db")
-        val keyFilter = arrayOf(SqliteConversationRecords.digest("message-record:$local:$id"))
-        SQLiteDatabase.openDatabase(path.path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
-            val payload = db.rawQuery("SELECT payload FROM records WHERE lookup_key=? AND tombstone=0", keyFilter).use {
-                assertTrue(it.moveToFirst())
-                it.getBlob(0)
-            }
-            val values = ContentValues().apply { put("payload", transform(payload)) }
-            assertEquals(1, db.update("records", values, "lookup_key=?", keyFilter))
-        }
+        return SQLiteDatabase.openDatabase(path.path, null, SQLiteDatabase.OPEN_READWRITE)
     }
 }
 
@@ -202,8 +322,9 @@ internal fun CoroutineScope.codexRepository(
     session: String,
     ids: List<String>,
     allocateProjectionRevision: (() -> Long)? = store.openRemoteProjectionSource(),
+    diff: String? = null,
 ): RemoteConversationRepository {
-    val channel = CodexHistoryChannel(session, ids)
+    val channel = CodexHistoryChannel(session, ids, diff)
     val endpoint = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(channel.scope.origin),
         "account", "host", BackendId("codex"), "project")
     val workspace = RemoteWorkspace(AgentEndpoint(endpoint, "测试工作区"), "/fixture")
@@ -212,7 +333,8 @@ internal fun CoroutineScope.codexRepository(
     ).apply { bindCodexArchiveEvidence(store::readCodexArchiveEvidence) }
 }
 
-private class CodexHistoryChannel(private val session: String, private val ids: List<String>) : RemoteRpcChannel {
+private class CodexHistoryChannel(private val session: String, ids: List<String>, diff: String?) : RemoteRpcChannel {
+    private val records = ids.mapIndexed { index, id -> assistant(index + 1, id) } + listOfNotNull(diff?.let(::turnDiff))
     override val scope = RemoteRpcConnectionScope("https://gateway.example", "account", "host", "client", "next", 2)
     override val capabilities = setOf("codex.appserver.v1")
     override val events = MutableSharedFlow<RemoteRpcEvent>()
@@ -223,8 +345,8 @@ private class CodexHistoryChannel(private val session: String, private val ids: 
             "codex.app.stream.open", "codex.app.stream.close", "codex.app.transfer.open",
             "codex.app.transfer.chunk", "codex.app.transfer.close" -> obj()
             "codex.app.transfer.commit" -> obj("kind" to "inline", "response" to obj(
-                "header" to obj("id" to "codex:$session"), "cursor" to ids.size, "hasMore" to false,
-                "records" to ids.mapIndexed { index, id -> assistant(index + 1, id) },
+                "header" to obj("id" to "codex:$session"), "cursor" to records.size, "hasMore" to false,
+                "records" to records,
             ))
             else -> error("意外的 Codex 请求 $method")
         }
@@ -234,6 +356,10 @@ private class CodexHistoryChannel(private val session: String, private val ids: 
         "data" to obj("message" to obj("id" to id, "role" to "assistant",
             "source" to obj("kind" to "model", "provider" to "codex"),
             "content" to listOf(obj("type" to "text", "text" to "归档正文")))),
+    ))
+
+    private fun turnDiff(diff: String): JsonValue = obj("method" to "turn/diff/updated", "params" to obj(
+        "threadId" to session, "turnId" to "diff-turn", "diff" to diff,
     ))
 
     private fun obj(vararg fields: Pair<String, Any?>): JsonValue.JObject = Json.of(fields.toMap()) as JsonValue.JObject

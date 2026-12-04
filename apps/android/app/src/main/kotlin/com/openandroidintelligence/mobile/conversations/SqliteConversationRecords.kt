@@ -21,8 +21,8 @@ import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 
-/** 单条记录的密文格式或认证标签无法验证。 */
-internal class MirrorRecordCorruptionException(cause: AEADBadTagException? = null) :
+/** 单条记录的格式、内容或认证标签无法验证。 */
+internal class MirrorRecordCorruptionException(cause: Exception? = null) :
     IllegalStateException("MIRROR_CORRUPTED", cause)
 
 /** SQLite 是持久权威；只缓存有界的近期明文，未读取的其他会话不参与打开存储。 */

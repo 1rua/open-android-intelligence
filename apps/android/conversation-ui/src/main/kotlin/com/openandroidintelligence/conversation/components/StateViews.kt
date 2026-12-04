@@ -86,6 +86,7 @@ fun OpeningHistoryStatus(state: Loadable<*>, onRetry: () -> Unit, modifier: Modi
 @Composable
 internal fun workbenchHistoryFailureText(failure: WorkbenchHistoryFailure): String = stringResource(when (failure) {
     WorkbenchHistoryFailure.REMOTE_HISTORY_NOT_RETURNED -> UiR.string.conv_history_not_returned
+    WorkbenchHistoryFailure.LOCAL_HISTORY_UNAVAILABLE -> UiR.string.conv_state_local_history_unavailable
     WorkbenchHistoryFailure.PI_HISTORY_BAD_FORMAT -> UiR.string.conv_history_pi_bad_format
     WorkbenchHistoryFailure.PI_HISTORY_TRANSPORT -> UiR.string.conv_failure_local_transport
     WorkbenchHistoryFailure.PI_HISTORY_REJECTED -> UiR.string.conv_history_host_rejected

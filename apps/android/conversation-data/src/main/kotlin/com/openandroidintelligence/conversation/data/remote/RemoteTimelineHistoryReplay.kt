@@ -37,6 +37,7 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
     val retractions = linkedMapOf<String, Long>()
     val firstPage = requestCursor == null
     val archiveCompletion = codexArchivePagination.completion(history, requestCursor)
+    hiddenCodexItems.rememberArchiveEvidence(archiveEvidence)
     history.records.forEachIndexed { index, record ->
         val id = history.codexArchiveFallbackMessageId(index)
         val replay: (JsonValue) -> List<VerifiedConversationEvent> = { value ->
@@ -58,8 +59,7 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
 
     val pageIds = acceptedPageIds + history.records.flatMap { durableMessageIds(it) }
     retractions.entries.removeAll { (id, revision) -> rows[id]?.let { it.bodyVisibilityRevision > revision } == true }
-    val unavailableRows = archiveEvidence?.unavailableRows.orEmpty()
-    val visibleRows = rows.values.filterNot { it.id in retractions || it.id in unavailableRows }
+    val visibleRows = rows.values.filterNot { it.id in retractions || hiddenCodexItems.hidesArchiveRow(it) }
     return ReplayedRemoteTimeline(
         TimelinePage(visibleRows.filter { it.id in pageIds }, history.nextCursor, history.revision,
             projectionRetractions = retractions, turnFileChanges = authoritativeTurnFileChanges()),
@@ -78,9 +78,9 @@ private fun RemoteTimelineProjection.replayCodexArchiveFallback(
     replay: (JsonValue) -> List<VerifiedConversationEvent>,
 ): List<VerifiedConversationEvent> {
     // 单行镜像无法核验时，回放和对账都不能重新展示该候选。
-    if (evidence?.unavailableRows?.contains(id) == true) return emptyList()
+    if (hiddenCodexItems.isArchiveRowUnavailable(id)) return emptyList()
     val previous = verifiedCodexArchiveBaseline(id, evidence?.visibleRows?.get(id))
-    val revision = codexArchiveRetraction(id, evidence, retractions)
+    val revision = maxOf(hiddenCodexItems.retraction(id), retractions[id] ?: -1L)
     if (revision >= 0L) {
         // 只用已验证正文的原版本比较撤回，避免附件补齐抬高可见性版本。
         retractions[id] = revision
@@ -132,15 +132,11 @@ private fun RemoteTimelineProjection.verifiedCodexArchiveBaseline(id: String, ca
             ?: it.lacksVerifiedCodexBody())
     } ?: cached
 
-private fun RemoteTimelineProjection.codexArchiveRetraction(
-    id: String,
-    evidence: CodexArchiveEvidence?,
-    recorded: Map<String, Long>,
-): Long = maxOf(hiddenCodexItems.retraction(id) ?: -1L, evidence?.retractions?.get(id) ?: -1L, recorded[id] ?: -1L)
-
 /** 原生条目过滤沿用已有身份，已发出的实时显式撤回可供历史分页复用。 */
 internal class CodexHiddenItems {
     private val hidden = mutableMapOf<String, Long?>()
+    private val archiveRetractions = mutableMapOf<String, Long>()
+    private val unavailableArchiveRows = mutableSetOf<String>()
 
     operator fun contains(id: String?): Boolean = id != null && hidden.containsKey(id)
 
@@ -148,7 +144,20 @@ internal class CodexHiddenItems {
         hidden.putIfAbsent(id, null)
     }
 
-    fun retraction(id: String): Long? = hidden[id]
+    fun retraction(id: String): Long = maxOf(hidden[id] ?: -1L, archiveRetractions[id] ?: -1L)
+
+    /** 已观察到的屏障不随首页滑动消失。重新读到核验过的镜像行才能解除不可读状态。 */
+    fun rememberArchiveEvidence(evidence: CodexArchiveEvidence?) {
+        if (evidence == null) return
+        evidence.retractions.forEach { (id, revision) -> archiveRetractions.merge(id, revision, ::maxOf) }
+        unavailableArchiveRows.removeAll(evidence.visibleRows.keys)
+        unavailableArchiveRows.addAll(evidence.unavailableRows)
+    }
+
+    fun isArchiveRowUnavailable(id: String): Boolean = id in unavailableArchiveRows
+
+    fun hidesArchiveRow(row: TimelineMessage): Boolean =
+        isArchiveRowUnavailable(row.id) || retraction(row.id) >= row.bodyVisibilityRevision
 
     fun remember(id: String, live: Boolean, events: List<VerifiedConversationEvent>): List<VerifiedConversationEvent> {
         this += id

@@ -376,9 +376,9 @@ class RemoteConversationRepository(
         current()
         if (!history.historyAvailable) throw RemoteSessionException("REMOTE_HISTORY_NOT_RETURNED")
         val candidates = history.codexArchiveFallbackRecords.keys.mapNotNull(history::codexArchiveFallbackMessageId).toSet()
-        val evidence = codexArchiveEvidence?.takeIf { candidates.isNotEmpty() }?.invoke(conversationId, candidates)?.also { current() }
         val target = projection(conversationId)
         val replay = withSessionLock(conversationId) {
+            val evidence = codexArchiveEvidence?.takeIf { candidates.isNotEmpty() }?.invoke(conversationId, candidates)?.also { current() }
             synchronized(target) {
                 target.replayTimelinePage(history, mediaRead, page.cursor, carrier.backend != "codex", evidence)
             }.also { activeConversationChanged() }
