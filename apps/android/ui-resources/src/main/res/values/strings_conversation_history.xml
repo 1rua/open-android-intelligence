@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 工作台历史读取的明确失败原因 -->
+    <string name="conv_history_not_returned">宿主本次未返回此会话的历史记录</string>
+    <string name="conv_history_pi_bad_format">Pi 历史记录格式异常，暂时无法显示</string>
+    <string name="conv_history_host_rejected">宿主拒绝了此次历史读取</string>
+</resources>

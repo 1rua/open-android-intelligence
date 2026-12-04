@@ -2,10 +2,20 @@ package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ConversationFailure
 import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
+import com.openandroidintelligence.conversation.model.ConversationHistoryFailureException
+import com.openandroidintelligence.conversation.ports.PageRequest
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import com.openandroidintelligence.gateway.remote.protocol.RemoteProtocolException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
+
+private val PI_HISTORY_LOG_CODES = setOf(
+    "REMOTE_INVALID_RESPONSE", "REMOTE_INVALID_TRANSFER", "INVALID_WIRE_JSON", "REMOTE_RESPONSE_UNAVAILABLE",
+    "TRANSPORT_CLOSED", "RPC_TIMEOUT", "ACP_WORKSPACE_UNAVAILABLE", "METHOD_NOT_ALLOWED", "CURSOR_EXPIRED",
+    "CURSOR_SESSION_OWNED", "INVALID_MESSAGE",
+)
 
 /** 只解析协议明确标为错误的内容，不把正文、工具输入或整帧当作诊断。 */
 internal fun remoteConversationFailure(value: JsonValue, fallbackCode: String? = null): ConversationFailure {
@@ -42,13 +52,37 @@ internal fun remoteConversationFailure(value: JsonValue, fallbackCode: String? =
 
 internal fun Throwable.conversationFailure(): ConversationFailure? = when (this) {
     is RemoteSessionException -> failure ?: ConversationFailure(ConversationFailureOrigin.LOCAL, code)
-    is RemoteRpcException -> when (origin) {
-        RemoteRpcFailureOrigin.REMOTE -> diagnostic?.let { remoteConversationFailure(it.fields, it.wireCode) }
-            ?: ConversationFailure(ConversationFailureOrigin.REMOTE, code)
-        RemoteRpcFailureOrigin.LOCAL_TRANSPORT -> ConversationFailure(ConversationFailureOrigin.LOCAL_TRANSPORT, code)
-        RemoteRpcFailureOrigin.LOCAL -> ConversationFailure(ConversationFailureOrigin.LOCAL, code)
-    }
+    is RemoteProtocolException -> ConversationFailure(ConversationFailureOrigin.LOCAL, code)
+    is RemoteRpcException -> rpcConversationFailure()
     else -> null
+}
+
+private fun RemoteRpcException.rpcConversationFailure(): ConversationFailure = when (origin) {
+    RemoteRpcFailureOrigin.REMOTE -> diagnostic?.let { remoteConversationFailure(it.fields, it.wireCode) }
+        ?: ConversationFailure(ConversationFailureOrigin.REMOTE, code)
+    RemoteRpcFailureOrigin.LOCAL_TRANSPORT -> ConversationFailure(ConversationFailureOrigin.LOCAL_TRANSPORT, code)
+    RemoteRpcFailureOrigin.LOCAL -> ConversationFailure(ConversationFailureOrigin.LOCAL, code)
+}
+
+/** Pi 历史读取与实时开流分别向界面交付失败，分片外层异常沿用已携带的内层原因。 */
+internal suspend fun RemoteSessionCarrier.readTimelineHistory(sessionId: String, page: PageRequest): RemoteHistoryPage {
+    if (backend != "pi") return history(sessionId, page)
+    return try {
+        history(sessionId, page)
+    } catch (failure: RemoteSessionException) {
+        throw failure.asPiHistoryFailure()
+    } catch (failure: RemoteRpcException) {
+        throw failure.asPiHistoryFailure()
+    } catch (failure: RemoteProtocolException) {
+        throw failure.asPiHistoryFailure()
+    }
+}
+
+private fun Exception.asPiHistoryFailure(): ConversationHistoryFailureException {
+    val detail = conversationFailure() ?: throw this
+    val code = detail.code?.takeIf(PI_HISTORY_LOG_CODES::contains) ?: "OTHER"
+    GatewayLog.w("RemotePiHistory", "stage=history.read origin=${detail.origin} code=$code")
+    return ConversationHistoryFailureException(detail).apply { initCause(this@asPiHistoryFailure) }
 }
 
 private fun JsonValue.present(key: String): JsonValue? = at(key)?.takeUnless { it == JsonValue.JNull }

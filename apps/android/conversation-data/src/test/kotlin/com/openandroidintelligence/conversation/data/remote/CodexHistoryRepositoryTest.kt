@@ -1,0 +1,193 @@
+package com.openandroidintelligence.conversation.data.remote
+
+import com.openandroidintelligence.conversation.model.MessagePart
+import com.openandroidintelligence.conversation.model.NativeExecutionStatus
+import com.openandroidintelligence.conversation.ports.PageRequest
+import com.openandroidintelligence.conversation.ports.TimelineMessage
+import com.openandroidintelligence.conversation.ports.completeTimeline
+import com.openandroidintelligence.conversation.remote.AgentEndpoint
+import com.openandroidintelligence.conversation.remote.BackendId
+import com.openandroidintelligence.conversation.remote.EndpointKey
+import com.openandroidintelligence.conversation.remote.RemoteLocalIds
+import com.openandroidintelligence.conversation.remote.RemoteServiceOrigin
+import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
+import com.openandroidintelligence.gateway.schema.JsonValue
+import java.util.Base64
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runTest
+import kotlin.test.assertFailsWith
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class CodexHistoryRepositoryTest {
+    @Test fun `冷开历史按原顺序显示提示词两段回答以及工具结果`() = runTest {
+        val records = sessionRecords()
+        withRepository({ history(records) }) { repository ->
+            val rows = repository.timeline(LOCAL, PageRequest()).messages
+            assertEquals(
+                listOf("user: 检查示例。", "assistant: 我先读取文件。", "工具: 文件内容", "assistant: 读取完成。"),
+                rows.contents(),
+            )
+            assertEquals(NativeExecutionStatus.COMPLETED, rows.flatMap { it.executionSteps }.single().status)
+        }
+    }
+
+    @Test fun `分页并重复加载时保留每条历史正文和原有顺序`() = runTest {
+        val records = sessionRecords()
+        withRepository({ params ->
+            if (params.number("beforeSeq") == null) history(records.drop(6), hasMore = true)
+            else {
+                assertEquals(8L, params.number("throughSeq"))
+                assertEquals(6L, params.number("beforeSeq"))
+                history(records.take(6))
+            }
+        }) { repository ->
+            repeat(2) {
+                val page = repository.completeTimeline(LOCAL)
+                assertNull(page.nextCursor)
+                assertEquals(listOf("prompt", "commentary", "history-tool:cmd", "final"),
+                    page.messages.sortedBy { it.timestamp }.map { it.id })
+            }
+        }
+    }
+
+    @Test fun `正文继承仍遵守显式隐藏和来源规则并清洗环境注入`() = runTest {
+        val user = userMessage(
+            text("<environment_context><cwd>/fixture</cwd></environment_context>\n实际提示词"),
+            text("隐藏提示词", "visibility" to "model_only"),
+            text("错误来源", "source" to obj("kind" to "model")),
+        )
+        val reply = assistant(3, "reply",
+            text("正常回答"),
+            text("助手隐藏正文", "_meta" to obj("hidden" to true)),
+            text("冲突的书写身份", "source" to obj("kind" to "user")),
+            obj("type" to "reasoning", "text" to "分析步骤"),
+        )
+        withRepository({ history(listOf(record(2, "user/message", user, surface = true), reply)) }) { repository ->
+            val rows = repository.timeline(LOCAL, PageRequest()).messages
+            assertEquals(listOf("user: 实际提示词", "assistant: 正常回答"), rows.contents())
+            assertEquals(listOf("分析步骤"), rows.flatMap { it.reasoning }.map { it.text })
+        }
+    }
+
+    @Test fun `其他线程的历史不能覆盖已打开会话`() = runTest {
+        var returnedThread = THREAD
+        withRepository({ history(sessionRecords(), thread = returnedThread) }) { repository ->
+            val firstRead = repository.timeline(LOCAL, PageRequest()).messages.contents()
+            returnedThread = "other-thread"
+            val failure = assertFailsWith<RemoteSessionException> { repository.timeline(LOCAL, PageRequest()) }
+            assertEquals("REMOTE_INVALID_HISTORY", failure.code)
+            returnedThread = THREAD
+            assertEquals(firstRead, repository.timeline(LOCAL, PageRequest()).messages.contents())
+        }
+    }
+
+    private fun List<TimelineMessage>.contents(): List<String> = flatMap { row ->
+        row.parts.filterIsInstance<MessagePart.Text>().map { "${row.sender}: ${it.value}" } +
+            row.executionSteps.map { "工具: ${it.output}" }
+    }
+
+    private suspend fun TestScope.withRepository(
+        historyReply: (JsonValue) -> JsonValue,
+        test: suspend (RemoteConversationRepository) -> Unit,
+    ) {
+        val channel = CodexHistoryChannel(historyReply)
+        val endpoint = AgentEndpoint(
+            EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(channel.scope.origin), "account", "host", BackendId("codex"), "workspace"),
+            "工作区",
+        )
+        val repository = RemoteConversationRepository(
+            CodexSessionCarrier(channel), RemoteWorkspace(endpoint, "/fixture"), backgroundScope, { LOCAL },
+        )
+        try {
+            test(repository)
+        } finally {
+            repository.close()
+        }
+    }
+
+    /** 固定 Host 的 virtual-history 输出，文本来源位于消息外层。 */
+    private fun sessionRecords(): List<JsonValue> = listOf(
+        record(0, "turn/start", obj("turn" to 1)),
+        record(1, "step/start", obj("turn" to 1, "step" to 1)),
+        record(2, "user/message", userMessage(text("检查示例。")), surface = true),
+        assistant(3, "commentary", text("我先读取文件。")),
+        record(4, "tool/call", obj("turn" to 1, "step" to 1, "callId" to "cmd", "name" to "exec_command", "arguments" to "{}")),
+        record(5, "tool/result", toolResult(), surface = true, sourceEventSeqs = listOf(4)),
+        assistant(6, "final", text("读取完成。")),
+        record(7, "step/end", obj("turn" to 1, "step" to 1)),
+        record(8, "turn/end", obj("turn" to 1, "reason" to obj("kind" to "completed"))),
+    )
+
+    private fun userMessage(vararg content: JsonValue) = obj(
+        "id" to "prompt", "role" to "user", "source" to obj("kind" to "user"), "content" to content.toList(),
+    )
+
+    private fun assistant(seq: Int, id: String, vararg content: JsonValue) = record(
+        seq, "assistant/message", obj(
+            "turn" to 1, "step" to 1, "message" to obj(
+                "id" to id, "role" to "assistant", "content" to content.toList(),
+                "source" to obj("kind" to "model", "provider" to "codex", "model" to "gpt-5"),
+            ),
+        ), surface = true,
+    )
+
+    private fun toolResult() = obj(
+        "turn" to 1, "step" to 1, "message" to obj(
+            "id" to "cmd:result", "role" to "user", "source" to obj("kind" to "tool", "callId" to "cmd"),
+            "content" to listOf(obj("type" to "tool-result", "toolCallId" to "cmd", "content" to listOf(text("文件内容")))),
+        ),
+    )
+
+    private fun text(value: String, vararg extra: Pair<String, Any?>) = obj("type" to "text", "text" to value, *extra)
+
+    private fun record(
+        seq: Int, kind: String, data: JsonValue, surface: Boolean = false, sourceEventSeqs: List<Int>? = null,
+    ): JsonValue = obj("type" to "event", "event" to obj(*buildList {
+        addAll(listOf("seq" to seq, "type" to kind, "time" to (1000 + seq), "data" to data))
+        if (surface) add("surfaceOp" to "append")
+        sourceEventSeqs?.let { add("sourceEventSeqs" to it) }
+    }.toTypedArray()))
+
+    private fun history(records: List<JsonValue>, hasMore: Boolean = false, thread: String = THREAD) = obj(
+        "cursor" to 8, "nextTurn" to 1, "hasMore" to hasMore, "records" to records,
+        "header" to obj("version" to 1, "id" to "codex:$thread", "createdAt" to 1000),
+    )
+
+    private class CodexHistoryChannel(private val history: (JsonValue) -> JsonValue) : RemoteRpcChannel {
+        override val scope = RemoteRpcConnectionScope("https://remote.example", "account", "host", "client", "channel", 1)
+        override val capabilities = setOf("codex.appserver.v1")
+        override val events = MutableSharedFlow<RemoteRpcEvent>()
+        private var request: JsonValue? = null
+
+        override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue =
+            when (method) {
+                "codex.app.stream.open", "codex.app.stream.close", "codex.app.transfer.open", "codex.app.transfer.close" -> obj()
+                "codex.app.transfer.chunk" -> {
+                    request = RemoteWireJson.decode(Base64.getDecoder().decode(params.requiredText("data")))
+                    obj()
+                }
+                "codex.app.transfer.commit" -> obj("kind" to "inline", "response" to history(requestArgs()))
+                else -> error("未预期的 Codex 请求 $method")
+            }
+
+        private fun requestArgs(): JsonValue {
+            val envelope = requireNotNull(request)
+            request = null
+            assertEquals("dsh/sessionHistory", envelope.text("method"))
+            return requireNotNull(envelope.at("params")).also { assertEquals(THREAD, it.text("threadId")) }
+        }
+
+        override suspend fun close() = Unit
+    }
+
+    private companion object {
+        const val THREAD = "fixture-thread"
+        val LOCAL = RemoteLocalIds.encode(THREAD)
+    }
+}

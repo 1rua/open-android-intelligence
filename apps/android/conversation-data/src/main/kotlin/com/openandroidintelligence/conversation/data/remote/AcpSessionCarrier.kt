@@ -39,6 +39,7 @@ private val unsupportedAcpPermission = SessionPermissionState(supported = false)
 /** 各 ACP 后端直接走 agent.acp.*，后端标识不会因统一界面而丢失。 */
 class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val backend: String) : RemoteSessionCarrier {
     private val wire = RemoteCarrierWire(channel, "agent.acp")
+    private val antigravityHistory = if (backend == "antigravity") AcpAntigravityHistory() else null
     private class SessionPreparation(var loaded: Boolean = false) {
         val mutex = Mutex()
     }
@@ -111,6 +112,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         val result = call("session/new", obj("cwd" to workspace.path, "backend" to backend, "mcpServers" to emptyList<Any>()))
         val sessionId = result.requiredText("sessionId")
         sessionPreparations[sessionId] = SessionPreparation(loaded = true)
+        antigravityHistory?.recordCreation(sessionId)
         return RemoteSessionRow(sessionId, "", 0, 0)
     }
 
@@ -124,10 +126,15 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     override suspend fun history(sessionId: String, page: PageRequest): RemoteHistoryPage {
         if (page.cursor != null) throw RemoteSessionException("CURSOR_EXPIRED")
         val readOrder = permissionOrder.incrementAndGet()
+        val receipt = antigravityHistory?.creationReceipt(sessionId)
         val result = call("dsh/sessionHistory", obj("sessionId" to sessionId, "backend" to backend), transfer = true)
         val records = result.requiredArray("events")
         val history = RemoteHistoryPage(
-            if (backend == "pi") records.withPiHistorySources(sessionId) else records,
+            when {
+                backend == "pi" -> records.withPiHistorySources(sessionId)
+                antigravityHistory != null -> antigravityHistory.accept(sessionId, receipt, records)
+                else -> records
+            },
             activityKnown = false,
             origin = RemoteHistoryOrigin.ACP_SESSION_HISTORY,
         )
@@ -323,9 +330,15 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         beforeDispatch: suspend () -> Unit,
     ): JsonValue = sendPrompt(sessionId, content, beforeDispatch)
 
-    private suspend fun sendPrompt(sessionId: String, content: List<JsonValue>, beforeDispatch: (suspend () -> Unit)? = null): JsonValue =
-        call("session/prompt", obj("sessionId" to sessionId, "backend" to backend, "prompt" to content),
+    private suspend fun sendPrompt(sessionId: String, content: List<JsonValue>, beforeDispatch: (suspend () -> Unit)? = null): JsonValue {
+        val receipt = antigravityHistory?.creationReceipt(sessionId)
+        val result = call("session/prompt", obj("sessionId" to sessionId, "backend" to backend, "prompt" to content),
             transfer = content.any { it.text("type") == "image" }, beforeDispatch = beforeDispatch)
+        if (antigravityHistory != null && result is JsonValue.JObject && result.flag("accepted") != false) {
+            antigravityHistory.consumeCreation(sessionId, receipt)
+        }
+        return result
+    }
 
     override suspend fun interrupt(sessionId: String, generationId: String): JsonValue =
         call("session/cancel", obj("sessionId" to sessionId))

@@ -1,11 +1,67 @@
 package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ConversationFailure
+import com.openandroidintelligence.conversation.model.ConversationFailureException
 import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
 import com.openandroidintelligence.gateway.schema.JsonValue
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.launch
+
+/** 同一会话共享一次开流，释放时只移除对应的绑定。 */
+internal class RemoteFollowBindings(private val scope: CoroutineScope) {
+    class Binding {
+        val ready = CompletableDeferred<Unit>()
+        lateinit var job: Job
+    }
+
+    private val sessions = ConcurrentHashMap<String, Binding>()
+
+    suspend fun awaitOpen(id: String, allowPiHistoryWithoutFollow: Boolean, follow: suspend (Binding) -> Unit) {
+        val binding = sessions.computeIfAbsent(id) {
+            val next = Binding()
+            next.job = scope.launch(start = CoroutineStart.LAZY) { follow(next) }
+            next.job.invokeOnCompletion { cause -> if (cause != null) next.ready.completeExceptionally(cause) }
+            next
+        }
+        binding.job.start()
+        if (binding.job.isCancelled && !binding.ready.isCompleted) {
+            binding.ready.cancel()
+            release(id, binding)
+        }
+        try {
+            binding.ready.await()
+        } catch (failure: ConversationFailureException) {
+            if (!allowPiHistoryWithoutFollow || failure.cause !is PiFollowOwnershipDenied) throw failure
+            GatewayLog.w("RemotePiHistory", "stage=stream.open origin=REMOTE code=CURSOR_SESSION_OWNED")
+        }
+    }
+
+    fun release(id: String, binding: Binding) {
+        sessions.remove(id, binding)
+    }
+}
+
+internal class PiFollowOwnershipDenied(val rejection: RemoteRpcException) : IllegalStateException(rejection.code, rejection)
+
+/** 仅接收开流前由认证 RPC 返回的拒绝，投影或实时帧中的同名错误不参与历史降级。 */
+internal fun Flow<RemoteFollowFrame>.withPiOpeningFailure(ready: Deferred<Unit>): Flow<RemoteFollowFrame> = catch { cause ->
+    if (!ready.isCompleted && cause is RemoteRpcException && cause.origin == RemoteRpcFailureOrigin.REMOTE &&
+        cause.deliveryOutcome == RemoteDeliveryOutcome.REJECTED && cause.code == "CURSOR_SESSION_OWNED"
+    ) throw PiFollowOwnershipDenied(cause)
+    throw cause
+}
 
 internal data class RemoteFollowTurnEnd(
     val generationId: String,
@@ -46,6 +102,7 @@ internal fun JsonValue.sessionErrorArgs(sessionId: String): List<JsonValue>? {
 }
 
 internal fun Exception.followFailure(): ConversationFailure {
+    if (this is PiFollowOwnershipDenied) return rejection.followFailure().copy(code = rejection.code)
     if (this is RemoteRpcException && origin == RemoteRpcFailureOrigin.LOCAL_TRANSPORT && code == "RPC_TIMEOUT") {
         return ConversationFailure(ConversationFailureOrigin.UNKNOWN, code)
     }

@@ -1,0 +1,312 @@
+package com.openandroidintelligence.conversation.data.remote
+
+import com.openandroidintelligence.conversation.model.ClientMessageId
+import com.openandroidintelligence.conversation.model.MessagePart
+import com.openandroidintelligence.conversation.ports.ConversationScope
+import com.openandroidintelligence.conversation.ports.OutgoingMessage
+import com.openandroidintelligence.conversation.ports.PageRequest
+import com.openandroidintelligence.conversation.ports.TimelinePage
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
+import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.gateway.schema.JsonValue
+import java.util.Base64
+import kotlin.test.assertFailsWith
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class AcpAntigravityHistoryRepositoryTest {
+    @Test fun `冷打开无工具的Antigravity历史能读到用户与助手正文`() = runTest {
+        val channel = HistoryChannel(SESSION) { historyFixture() }
+        withRepository(channel) { repository, id ->
+            val page = repository.timeline(id, PageRequest())
+            assertEquals(expectedTranscript, page.transcript())
+            assertTrue(page.hasCompleteHistory)
+        }
+    }
+
+    @Test fun `带acp前缀的历史按原始请求ID匹配且重读不重复`() = runTest {
+        val session = "acp:$SESSION"
+        val channel = HistoryChannel(session) { historyFixture(session) }
+        withRepository(channel) { repository, id ->
+            val first = repository.timeline(id, PageRequest())
+            val again = repository.timeline(id, PageRequest())
+            assertEquals(expectedTranscript, first.transcript())
+            assertEquals(first.transcript(), again.transcript())
+            assertEquals(listOf("user:11", "$session:15"), again.messages.map { it.id })
+        }
+    }
+
+    @Test fun `历史只补合法归档形态的正文来源`() = runTest {
+        val session = "acp:$SESSION"
+        val channel = HistoryChannel(session) { historyWithMismatchedRecords(session) }
+        withRepository(channel) { repository, id ->
+            assertEquals(expectedTranscript, repository.timeline(id, PageRequest()).transcript())
+        }
+    }
+
+    @Test fun `历史保留正文清洗可见性和推理工具的独立展示`() = runTest {
+        val channel = HistoryChannel(SESSION) { annotatedHistory() }
+        withRepository(channel) { repository, id ->
+            val page = repository.timeline(id, PageRequest())
+            assertEquals(listOf(
+                "user" to "请概括样例。明确用户内容。",
+                "assistant" to "样例只有一行。明确助手内容。",
+            ), page.transcript())
+            assertEquals(listOf("先核对样例。"), page.messages.flatMap { it.reasoning }.map { it.text })
+            assertEquals(listOf("read_file"), page.messages.flatMap { it.executionSteps }.map { it.toolName })
+            assertTrue(page.messages.flatMap { it.parts }.all { it is MessagePart.Text })
+        }
+    }
+
+    @Test fun `已列出的历史空包保留重试语义且同载体新建会话可以为空`() = runTest {
+        var listedHistory = emptyHistory
+        val channel = HistoryChannel(SESSION, createdSession = NEW_SESSION) { session ->
+            if (session == SESSION) listedHistory else emptyHistory
+        }
+        withRepository(channel) { repository, listed ->
+            assertHistoryNotReturned(repository, listed)
+            listedHistory = historyFixture()
+            val loaded = repository.timeline(listed, PageRequest())
+            assertEquals(expectedTranscript, loaded.transcript())
+            val created = repository.createConversation(conversationScope, "local-new").id.value
+            val first = repository.timeline(created, PageRequest())
+            assertTrue(first.hasCompleteHistory && first.messages.isEmpty())
+            assertTrue(repository.timeline(created, PageRequest()).messages.isEmpty())
+            listedHistory = emptyHistory
+            assertHistoryNotReturned(repository, listed)
+            listedHistory = historyFixture()
+            val recovered = repository.timeline(listed, PageRequest())
+            assertEquals(loaded.transcript(), recovered.transcript())
+            assertEquals(loaded.messages.map { it.id }, recovered.messages.map { it.id })
+        }
+    }
+
+    @Test fun `非空历史使同一新建会话迟到的空回包可重试`() = runTest {
+        val emptyRequest = CompletableDeferred<Unit>()
+        val releaseEmpty = CompletableDeferred<Unit>()
+        var historyCalls = 0
+        val channel = HistoryChannel(SESSION, createdSession = NEW_SESSION) {
+            when (++historyCalls) {
+                1 -> {
+                    emptyRequest.complete(Unit)
+                    releaseEmpty.await()
+                    emptyHistory
+                }
+                2 -> historyFixture(NEW_SESSION)
+                else -> emptyHistory
+            }
+        }
+        withRepository(channel) { repository, _ ->
+            val created = repository.createConversation(conversationScope, "local-new").id.value
+            val lateRead = async { assertHistoryNotReturned(repository, created) }
+            emptyRequest.await()
+            assertEquals(expectedTranscript, repository.timeline(created, PageRequest()).transcript())
+            releaseEmpty.complete(Unit)
+            lateRead.await()
+            assertHistoryNotReturned(repository, created)
+        }
+    }
+
+    @Test fun `拒绝提示词保留新建凭据且受理后迟到的空历史可重试`() = runTest {
+        val emptyRequest = CompletableDeferred<Unit>()
+        val releaseEmpty = CompletableDeferred<Unit>()
+        var historyCalls = 0
+        var accepted = false
+        val channel = HistoryChannel(SESSION, createdSession = NEW_SESSION, promptResult = {
+            if (accepted) obj("stopReason" to "end_turn") else obj("accepted" to false)
+        }) {
+            if (++historyCalls == 2) {
+                emptyRequest.complete(Unit)
+                releaseEmpty.await()
+            }
+            emptyHistory
+        }
+        withRepository(channel) { repository, _ ->
+            val created = repository.createConversation(conversationScope, "local-new").id.value
+            repository.submitMessage(created, OutgoingMessage(ClientMessageId("rejected"), "第一次提示。"))
+            runCurrent()
+            assertTrue(repository.timeline(created, PageRequest()).messages.isEmpty())
+            val lateRead = async { assertHistoryNotReturned(repository, created) }
+            emptyRequest.await()
+            accepted = true
+            repository.submitMessage(created, OutgoingMessage(ClientMessageId("accepted"), "第二次提示。"))
+            runCurrent()
+            releaseEmpty.complete(Unit)
+            lateRead.await()
+            assertHistoryNotReturned(repository, created)
+        }
+    }
+
+    private suspend fun assertHistoryNotReturned(repository: RemoteConversationRepository, id: String) {
+        assertEquals("REMOTE_HISTORY_NOT_RETURNED", assertFailsWith<RemoteSessionException> {
+            repository.timeline(id, PageRequest())
+        }.code)
+    }
+
+    private fun historyWithMismatchedRecords(session: String): JsonValue {
+        val original = historyFixture(session).requiredArray("events")
+        val invalid = listOf(
+            archiveRecord(10, "user", "user:21", "没有外层用户来源", source = null),
+            archiveRecord(11, "user", "user:-22", "非法用户步骤号"),
+            archiveRecord(12, "assistant", "$SESSION:22", "缺少请求中的前缀"),
+            archiveRecord(13, "assistant", "$session:23:24", "非法助手步骤号"),
+            archiveRecord(14, "assistant", "$session:25", "非追加事件", eventFields = obj("surfaceOp" to "replace")),
+            archiveRecord(-1, "assistant", "$session:26", "事件序号为负"),
+            archiveRecord(15, "assistant", "$session:27", "事件序号缺失", eventFields = obj("seq" to null)),
+            archiveRecord(16, "assistant", "$session:28", "封装类型不匹配", envelopeFields = obj("type" to "other")),
+            archiveRecord(17, "assistant", "$session:29", "消息角色不匹配", messageFields = obj("role" to "user")),
+            archiveRecord(18, "assistant", "$session:30", "其他提供方", source = obj("kind" to "model", "provider" to "other")),
+            archiveRecord(19, "assistant", "$session:31", "事件层隐藏", eventFields = obj("visibility" to "model_only")),
+            archiveRecord(20, "assistant", "$session:32", "数据层冲突", dataFields = obj("origin" to "user")),
+            archiveRecord(21, "assistant", "$session:33", "消息层隐藏", messageFields = obj("hidden" to true)),
+            archiveRecord(22, "assistant", "$session:34", "外层隐藏", envelopeFields = obj("hidden" to true)),
+        )
+        return obj("events" to (original + invalid))
+    }
+
+    private fun annotatedHistory(): JsonValue {
+        val original = historyFixture().requiredArray("events")
+        val context = "<environment_context><cwd>/fixture</cwd></environment_context>\n"
+        val user = archiveRecord(2, "user", "user:11", "请概括样例。", messageFields = obj("content" to listOf(
+            textBlock(context + "请概括样例。"),
+            textBlock("明确用户内容。", "source" to obj("kind" to "user")),
+            textBlock("隐藏用户内容。", "visibility" to "model_only"),
+            textBlock("冲突用户内容。", "source" to obj("kind" to "model")),
+            obj("type" to "image", "data" to "AA==", "mimeType" to "image/png"),
+        )))
+        val assistant = archiveRecord(4, "assistant", "$SESSION:15", "样例只有一行。", messageFields = obj("content" to listOf(
+            obj("type" to "reasoning", "text" to "先核对样例。"),
+            obj("type" to "reasoning", "text" to "隐藏推理。", "visibility" to "model_only"),
+            textBlock("样例只有一行。"),
+            textBlock("明确助手内容。", "source" to obj("kind" to "model")),
+            textBlock("冲突助手内容。", "source" to obj("kind" to "user")),
+            textBlock("未标注来源的扩展内容。", "extension" to true),
+        )))
+        val tool = obj("type" to "event", "event" to obj("type" to "tool/call", "seq" to 3, "time" to 1700000001000L,
+            "data" to obj("turn" to 1, "step" to 1, "callId" to "14:read_file", "name" to "read_file",
+                "arguments" to "{}", "toolCallId" to "14:read_file", "toolName" to "read_file", "status" to "finished")))
+        return obj("events" to (original.take(2) + listOf(user, tool, assistant) + original.last()))
+    }
+
+    private fun archiveRecord(
+        seq: Int,
+        role: String,
+        id: String,
+        text: String,
+        source: JsonValue? = if (role == "user") obj("kind" to "user") else null,
+        envelopeFields: JsonValue = obj(),
+        eventFields: JsonValue = obj(),
+        dataFields: JsonValue = obj(),
+        messageFields: JsonValue = obj(),
+    ): JsonValue {
+        val message = obj("id" to id, "role" to role, "content" to listOf(textBlock(text)))
+            .mergedWith(source?.let { obj("source" to it) } ?: obj()).mergedWith(messageFields)
+        val data = if (role == "user") message else obj("turn" to 1, "step" to 1, "message" to message, "stream" to emptyList<Any>())
+        val event = obj("type" to "$role/message", "seq" to seq, "time" to 1700000001000L, "surfaceOp" to "append",
+            "data" to data.mergedWith(dataFields)).mergedWith(eventFields)
+        return obj("type" to "event", "event" to event).mergedWith(envelopeFields)
+    }
+
+    private fun JsonValue.JObject.mergedWith(overrides: JsonValue): JsonValue.JObject {
+        val overridden = overrides.objectValue().fields.toMap()
+        return copy(fields = fields.filterNot { it.first in overridden } + overrides.objectValue().fields)
+    }
+
+    private fun textBlock(text: String, vararg fields: Pair<String, Any?>): JsonValue =
+        obj("type" to "text", "text" to text, *fields)
+
+    private suspend fun TestScope.withRepository(
+        channel: HistoryChannel,
+        verify: suspend (RemoteConversationRepository, String) -> Unit,
+    ) {
+        val carrier = AcpSessionCarrier(channel, BACKEND)
+        val repository = RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, { null })
+        try {
+            val id = repository.listConversations(conversationScope, PageRequest()).conversations.single().id.value
+            verify(repository, id)
+        } finally {
+            repository.close()
+        }
+    }
+
+    private fun TimelinePage.transcript(): List<Pair<String, String>> = messages.flatMap { message ->
+        message.parts.filterIsInstance<MessagePart.Text>().map { message.sender to it.value }
+    }
+
+    /** 固定 Host eef232d2c 的转录格式，消息 ID 中的步骤号独立于事件序号。 */
+    private fun historyFixture(session: String = SESSION): JsonValue =
+        requireNotNull(javaClass.classLoader?.getResourceAsStream("remote-acp-wire/antigravity-history.json"))
+            .bufferedReader().use { Json.parse(it.readText().replace(SESSION, session)) }
+
+    private class HistoryChannel(
+        private val session: String,
+        private val createdSession: String? = null,
+        private val promptResult: () -> JsonValue = { error("未预期的测试提示词") },
+        private val history: suspend (String) -> JsonValue,
+    ) : RemoteRpcChannel {
+        override val scope = RemoteRpcConnectionScope("https://remote.example", "account", "host", "client", "connection", 1)
+        override val capabilities = setOf("agent.acp.v1", "agent.acp.$BACKEND.v1")
+        override val events = MutableSharedFlow<RemoteRpcEvent>()
+        private val requests = mutableMapOf<String, JsonValue>()
+
+        override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue =
+            when (method) {
+                "agent.acp.call" -> call(params)
+                "agent.acp.transfer.chunk" -> {
+                    requests[params.requiredText("transferId")] =
+                        Json.parse(Base64.getDecoder().decode(params.requiredText("data")).decodeToString())
+                    obj()
+                }
+                "agent.acp.transfer.commit" -> historyResponse(params.requiredText("transferId"))
+                "agent.acp.transfer.close" -> {
+                    requests.remove(params.requiredText("transferId"))
+                    obj()
+                }
+                "agent.acp.stream.open", "agent.acp.stream.close", "agent.acp.transfer.open" -> obj()
+                else -> error("未预期的测试 RPC 方法 $method")
+            }
+
+        private suspend fun historyResponse(transferId: String): JsonValue {
+            val request = requests.getValue(transferId)
+            assertEquals("dsh/sessionHistory", request.text("method"))
+            val params = requireNotNull(request.at("params"))
+            val requestedSession = params.requiredText("sessionId")
+            assertTrue(requestedSession == session || requestedSession == createdSession)
+            assertEquals(BACKEND, params.text("backend"))
+            return obj("kind" to "inline", "response" to history(requestedSession))
+        }
+
+        private fun call(request: JsonValue): JsonValue = when (request.text("method")) {
+            "dsh/workspaceList" -> JsonValue.JArray(listOf(obj("path" to "/workspace")))
+            "dsh/sessionList" -> obj("items" to listOf(obj("conversationId" to session)))
+            "session/new" -> obj("sessionId" to requireNotNull(createdSession))
+            "session/prompt" -> {
+                assertEquals(createdSession, request.at("params")?.text("sessionId"))
+                promptResult()
+            }
+            else -> error("未预期的测试 ACP 方法 ${request.text("method")}")
+        }
+
+        override suspend fun close() = Unit
+    }
+
+    private companion object {
+        const val BACKEND = "antigravity"
+        const val SESSION = "fixture-antigravity"
+        const val NEW_SESSION = "new-antigravity"
+        val emptyHistory: JsonValue = obj("events" to emptyList<JsonValue>())
+        val conversationScope = ConversationScope("profile", "https://remote.example", "account", "install")
+        val expectedTranscript = listOf("user" to "请概括样例。", "assistant" to "样例只有一行。")
+    }
+}

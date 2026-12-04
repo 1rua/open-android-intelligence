@@ -4,6 +4,7 @@ import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableIntState
@@ -22,11 +23,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.res.stringResource
 import com.openandroidintelligence.conversation.components.noticeText
+import com.openandroidintelligence.conversation.components.workbenchHistoryFailureText
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import com.openandroidintelligence.conversation.state.WorkbenchController
+import com.openandroidintelligence.conversation.state.WorkbenchHistoryFailure
 import com.openandroidintelligence.conversation.state.WorkbenchUiState
+import com.openandroidintelligence.conversation.state.canShowStandaloneHistoryDiff
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.ui.resources.R as UiR
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -103,8 +107,8 @@ internal fun rememberWorkbenchTimelineHandles(
     val presentations = rememberStreamingPresentations(
         entries, controller to state.activeThreadId, enabled = !settingsOpen, generation = state.generation,
     )
-    // 仅在历史读取结束且展示模型生成了独立 Diff 卡时，将无消息历史当作可阅读的列表。
-    val hasDiffOnlyHistory = state.displayedTimeline is Loadable.Empty && displayItems.any {
+    // 历史读取失败时也保留已经能展示的独立 Diff 卡。
+    val hasDiffOnlyHistory = state.displayedTimeline.canShowStandaloneHistoryDiff() && displayItems.any {
         it is TimelineDisplayItem.Single && it.turnFileChanges != null
     }
     val metrics = computeTimelineTailMetrics(state, entries, displayItems.size, hasDiffOnlyHistory)
@@ -244,6 +248,11 @@ private fun ObserveWorkbenchNoticeSnackbar(
 ) {
     val subscriptionFailure = state.streamFailureDetail?.takeIf { it.conversationId == state.activeThreadId }
     val visibleNotice = state.notice?.takeUnless { it.startsWith("EVENTS_FAILED:") && subscriptionFailure != null }
+    val historyFailure = WorkbenchHistoryFailure.fromNotice(visibleNotice)
+    if (historyFailure != null) {
+        ObserveCachedHistoryFailure(controller, state, snackbar, historyFailure)
+        return
+    }
     val noticeLabel = when (visibleNotice) {
         "EVENTS_FAILED:EVENT_STREAM_FAILED" -> stringResource(UiR.string.conv_failure_subscription)
         null -> null
@@ -254,6 +263,28 @@ private fun ObserveWorkbenchNoticeSnackbar(
             snackbar.showSnackbar(noticeLabel)
             if (controller.state.value.notice == visibleNotice) controller.dismissNotice()
         }
+    }
+}
+
+@Composable
+private fun ObserveCachedHistoryFailure(
+    controller: WorkbenchController,
+    state: WorkbenchUiState,
+    snackbar: SnackbarHostState,
+    failure: WorkbenchHistoryFailure,
+) {
+    val text = workbenchHistoryFailureText(failure)
+    val retry = stringResource(UiR.string.common_action_retry)
+    val epoch = state.timelineRequestEpoch
+    val threadId = state.activeThreadId
+    LaunchedEffect(controller, threadId, epoch, failure, text, retry) {
+        val result = snackbar.showSnackbar(text, retry, withDismissAction = true)
+        val current = controller.state.value
+        // 提示的重试仅归属触发这次历史读取的会话。
+        if (current.activeThreadId != threadId || current.timelineRequestEpoch != epoch) return@LaunchedEffect
+        if (current.notice != failure.noticeCode) return@LaunchedEffect
+        controller.dismissNotice()
+        if (result == SnackbarResult.ActionPerformed) controller.retryTimeline()
     }
 }
 

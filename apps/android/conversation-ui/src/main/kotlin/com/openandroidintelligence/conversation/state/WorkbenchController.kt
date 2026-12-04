@@ -5930,14 +5930,8 @@ class WorkbenchController(
         return result.propagateTimelineInterruptions()
     }
 
-    private fun publishHistoryFailure(threadId: String, epoch: Long, cause: Throwable) {
-        val code = errorCodeOf(cause)
-        update { state ->
-            if (state.activeThreadId != threadId || threadEpoch != epoch) state
-            else if (state.timeline is Loadable.Ready || state.timeline is Loadable.Empty) {
-                state.copy(notice = "HISTORY_SYNC_FAILED:$code")
-            } else state.copy(timeline = Loadable.Failed(code))
-        }
+    private fun publishHistoryFailure(threadId: String, epoch: Long, cause: Throwable) = update { state ->
+        if (state.activeThreadId != threadId || threadEpoch != epoch) state else state.withHistoryReadFailure(cause)
     }
 
     private fun reloadTimeline(threadId: String) {
@@ -6052,6 +6046,7 @@ class WorkbenchController(
                     timelineDataSource = state.timelineDataSource ?: if (page.hasCompleteHistory) "remote" else "local",
                     timeline = historyTimelineLoadable(threadId, rendered),
                     generation = reloadHistoryGeneration(threadId, state.generation, hasStreaming, receivedConfirmedAssistantForCurrentTurn),
+                    notice = state.notice.withoutHistoryReadNotice(),
                 )
             }
         }
