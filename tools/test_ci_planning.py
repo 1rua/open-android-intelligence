@@ -134,6 +134,7 @@ def test_empty_diff_is_treated_as_full_not_as_no_op(impact):
     "apps/android/app/build.gradle.kts",
     "apps/android/gradle/mvp-forbidden-surfaces.gradle.kts",
     "apps/android/gradle/i18n-quality-gates.gradle.kts",
+    "apps/android/tools/prepare_ci_gradle.sh",
     "package-lock.json",
     "tools/smart-test.py",
     "tools/ci/impact_android.py",

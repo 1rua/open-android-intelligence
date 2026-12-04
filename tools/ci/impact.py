@@ -49,6 +49,7 @@ SECURITY_OR_CONTRACT_PATHS = {
     "apps/android/settings.gradle.kts",
     "apps/android/gradle/libs.versions.toml",
     "apps/android/gradle/i18n-quality-gates.gradle.kts",
+    "apps/android/tools/prepare_ci_gradle.sh",
     "apps/android/app/build.gradle.kts",
     "package.json",
     "package-lock.json",
