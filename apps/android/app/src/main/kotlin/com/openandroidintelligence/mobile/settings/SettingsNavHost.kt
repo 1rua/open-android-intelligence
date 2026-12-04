@@ -57,12 +57,14 @@ import com.openandroidintelligence.conversation.motion.ProvideSharedVisibilitySc
 import com.openandroidintelligence.conversation.motion.navPageTransitionDecoration
 import com.openandroidintelligence.conversation.motion.predictiveBackSlideTransform
 import com.openandroidintelligence.conversation.motion.rememberPredictiveBackState
+import com.openandroidintelligence.kernel.AuditSummarySnapshot
 import com.openandroidintelligence.kernel.DeveloperTrustMode
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import com.openandroidintelligence.mobile.PlatformSettingsEnvironment
 import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.SettingsRoutes
 import com.openandroidintelligence.mobile.SettingsViewModel
+import com.openandroidintelligence.mobile.diagnostics.RuntimeLogStore
 import com.openandroidintelligence.mobile.plugins.PluginManagementScreen
 import com.openandroidintelligence.mobile.settings.appearance.AppearanceSettingsScreen
 import com.openandroidintelligence.mobile.settings.advanced.AdvancedSettingsScreen
@@ -71,12 +73,14 @@ import com.openandroidintelligence.mobile.settings.advanced.OpenSourceNoticesScr
 import com.openandroidintelligence.mobile.settings.backup.SettingsBackupRoute
 import com.openandroidintelligence.mobile.settings.capabilities.DeviceCapabilitiesScreen
 import com.openandroidintelligence.mobile.settings.capabilities.CapabilitySettingsScreen
+import com.openandroidintelligence.mobile.settings.logs.SettingsLogRoute
 import com.openandroidintelligence.mobile.settings.notifications.NotificationSettingsScreen
 import com.openandroidintelligence.mobile.settings.security.SecuritySettingsScreen
 import com.openandroidintelligence.mobile.settings.security.AuditSettingsScreen
 import com.openandroidintelligence.mobile.updates.AppUpdateRoute
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
+import kotlinx.coroutines.flow.StateFlow
 
 private val OverviewCardPadding = PaddingValues()
 
@@ -335,14 +339,12 @@ internal fun SettingsNavHost(
                     onToggleTrustMode = { if (it) trustDialog = true else viewModel.disableTrustMode() },
                     onOpenAudit = { open(SettingsRoutes.AUDIT_LOG) }, onRequestEmergencyStop = { emergencyDialog = true })
             }
-            settingsComposable(SettingsRoutes.AUDIT_LOG, containerColor, roleProvider, reduce) {
-                val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-                AuditSettingsScreen(uiState, presentation, ::back)
-            }
+            settingsLogDestinations(containerColor, roleProvider, reduce, presentation, ::back, app?.runtimeLogStore, viewModel.auditSummary)
             settingsComposable(SettingsRoutes.ADVANCED, containerColor, roleProvider, reduce) {
                 AdvancedSettingsScreen(localRuntime, presentation, ::back,
                     onOpenUpdates = { open(SettingsRoutes.APP_UPDATES) }, onOpenBuildDetails = { open(SettingsRoutes.BUILD_DETAILS) },
                     onOpenLicenses = { open(SettingsRoutes.LICENSES) }, onOpenBackup = { open(SettingsRoutes.BACKUP) },
+                    onOpenLogs = { open(SettingsRoutes.LOGS) },
                     onReplayOnboarding = { app?.onboardingPreferences?.startReplay(); onBack() }, remoteRuntime = remoteRuntime)
             }
             settingsComposable(SettingsRoutes.APP_UPDATES, containerColor, roleProvider, reduce) {
@@ -370,6 +372,24 @@ internal fun SettingsNavHost(
         text = { Text("将立即停止所有插件并撤销临时授权，需重启应用恢复。保存的设置与系统权限不变。") },
         confirmButton = { TextButton(onClick = { viewModel.emergencyStop(); emergencyDialog = false }) { Text("确认停止", color = MaterialTheme.colorScheme.error) } },
         dismissButton = { TextButton(onClick = { emergencyDialog = false }) { Text("取消") } })
+}
+
+private fun NavGraphBuilder.settingsLogDestinations(
+    containerColor: Color,
+    roleProvider: (String) -> NavPageTransitionRole?,
+    reduced: Boolean,
+    presentation: SettingsPresentation,
+    onBack: () -> Unit,
+    store: RuntimeLogStore?,
+    auditSummary: StateFlow<AuditSummarySnapshot?>,
+) {
+    settingsComposable(SettingsRoutes.AUDIT_LOG, containerColor, roleProvider, reduced) {
+        val audit by auditSummary.collectAsStateWithLifecycle()
+        AuditSettingsScreen(audit, presentation, onBack)
+    }
+    settingsComposable(SettingsRoutes.LOGS, containerColor, roleProvider, reduced) { entry ->
+        SettingsLogRoute(entry, store, auditSummary, presentation, onBack)
+    }
 }
 
 /** 统一注入设置子路由的 [ProvideSharedVisibilityScope] 与分层导航视差阴影修饰。 */

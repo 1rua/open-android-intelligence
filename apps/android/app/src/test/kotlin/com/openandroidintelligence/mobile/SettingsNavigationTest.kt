@@ -6,10 +6,13 @@ import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -88,6 +91,40 @@ class SettingsNavigationTest {
         compose.onNodeWithText("系统未允许；App 偏好仍保留").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("通知读取范围").assertDoesNotExist()
         compose.onNodeWithText("通知主动推送").assertDoesNotExist()
+    }
+
+    @Test fun logTabsAndLegacyAuditUseTheSameSafeSummaryAndReturnToTheirOwners() {
+        val environment = environment()
+        environment.audit.record("platform", "private-account", "private-pairing", "kernel.sms.read", AuditOutcome.DENIED, "private-request")
+        compose.setContent {
+            MaterialTheme { SettingsScreen(environment, onBack = {}, presentation = SettingsPresentation.SIDEBAR) }
+        }
+        compose.onNodeWithText("高级设置与关于").performScrollTo().performClick()
+        compose.onNodeWithText("日志记录").performScrollTo().performClick()
+        compose.onNodeWithText("运行日志").assertIsSelected()
+        compose.onNodeWithText("审计日志").performClick().assertIsSelected()
+        assertSafeAuditSummary()
+        compose.onNodeWithContentDescription("返回").performClick()
+        compose.onNodeWithText("高级设置与关于").assertIsDisplayed()
+        compose.onNodeWithContentDescription("返回").performClick()
+        compose.onNodeWithText("安全与隐私").performScrollTo().performClick()
+        compose.onNodeWithText("授权与调用记录").performScrollTo().performClick()
+        compose.onNodeWithText("授权与调用记录").assertIsDisplayed()
+        assertSafeAuditSummary()
+        compose.onNodeWithContentDescription("返回").performClick()
+        compose.onNodeWithText("安全与隐私").assertIsDisplayed()
+    }
+
+    private fun assertSafeAuditSummary() {
+        compose.waitUntil(timeoutMillis = 5_000) {
+            compose.onAllNodesWithText("kernel.sms.read").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("kernel.sms.read").assertIsDisplayed()
+        compose.onNodeWithText("链完整性：没有可校验的审计链").assertIsDisplayed()
+        compose.onNodeWithText("可见 1 条 · 已校验 0 条").assertIsDisplayed()
+        compose.onNodeWithText("private-account", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("private-pairing", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("private-request", substring = true).assertDoesNotExist()
     }
 
     private fun environment(): PlatformSettingsEnvironment {

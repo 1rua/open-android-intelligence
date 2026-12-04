@@ -9,6 +9,12 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import com.openandroidintelligence.control.remote.PhoneControlOverlayColors
 import com.openandroidintelligence.control.remote.PhoneControlOverlayTheme
 import com.openandroidintelligence.conversation.theme.resolveAppColorScheme
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import com.openandroidintelligence.mobile.diagnostics.AppCrashLogHandler
+import com.openandroidintelligence.mobile.diagnostics.RuntimeDiagnostics
+import com.openandroidintelligence.mobile.diagnostics.RuntimeLogProcess
+import com.openandroidintelligence.mobile.diagnostics.RuntimeLogStore
+import com.openandroidintelligence.mobile.diagnostics.syncLogDirectoryAndroid
 import com.openandroidintelligence.kernel.PairingGrantStateHolder
 import com.openandroidintelligence.kernel.AndroidAuditStore
 import com.openandroidintelligence.kernel.DeveloperTrustMode
@@ -85,6 +91,11 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
     var devicePush: DevicePushComposition? = null
         private set
 
+    internal var runtimeLogStore: RuntimeLogStore? = null
+        private set
+
+    internal val runtimeDiagnostics by lazy { runtimeLogStore?.let(::RuntimeDiagnostics) }
+
     private lateinit var auditSink: PersistentAuditSink
 
     /**
@@ -151,13 +162,12 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
 
     override fun onCreate() {
         super.onCreate()
-        if (Application.getProcessName() != packageName) return
-        com.openandroidintelligence.gateway.diagnostics.GatewayLog.protocolEvidenceEnabled = BuildConfig.DEBUG
-        // The transport writes diagnostics through GatewayLog so it stays testable
-        // on a JVM; the app is the only place that knows what Logcat is.
-        com.openandroidintelligence.gateway.diagnostics.GatewayLog.sink = { tag, message ->
-            android.util.Log.d(tag, message)
-        }
+        val process = installRuntimeLogs()
+        if (process != RuntimeLogProcess.MAIN) return
+        GatewayLog.protocolEvidenceEnabled = BuildConfig.DEBUG
+        // 原有调试出口和本地结构化日志独立，调试文本不进入查看与导出。
+        GatewayLog.sink = { tag, message -> android.util.Log.d(tag, message) }
+        GatewayLog.rtcWarningSink = runtimeDiagnostics?.let { it::rtc }
         trustMode = DeveloperTrustMode(SharedPreferencesTrustModePersistence.from(this))
         auditSink = PersistentAuditSink(File(filesDir, "platform-kernel/audit-events.log"))
         auditStore = AndroidAuditStore(sink = auditSink)
@@ -258,6 +268,19 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
             },
         )
     }
+    private fun installRuntimeLogs(): RuntimeLogProcess? {
+        val process = when (Application.getProcessName()) {
+            packageName -> RuntimeLogProcess.MAIN
+            "$packageName:assistant_session" -> RuntimeLogProcess.ASSISTANT_SESSION
+            "$packageName:assistant_keeper" -> RuntimeLogProcess.ASSISTANT_KEEPER
+            else -> return null
+        }
+        val store = RuntimeLogStore(File(noBackupFilesDir, "diagnostics"), process, ::syncLogDirectoryAndroid)
+        runtimeLogStore = store
+        AppCrashLogHandler.install(store)
+        return process
+    }
+
     override fun onTerminate() {
         devicePush?.close()
         super.onTerminate()

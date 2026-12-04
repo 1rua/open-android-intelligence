@@ -33,6 +33,7 @@ object SettingsRoutes {
     const val BUILD_DETAILS = "settings/build-details"
     const val LICENSES = "settings/licenses"
     const val BACKUP = "settings/backup"
+    const val LOGS = "settings/logs"
     internal const val CAPABILITY = "settings/capability/{pluginId}/{capability}"
 }
 

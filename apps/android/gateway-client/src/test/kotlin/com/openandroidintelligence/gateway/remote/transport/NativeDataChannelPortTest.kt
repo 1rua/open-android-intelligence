@@ -100,14 +100,42 @@ class NativeDataChannelPortTest {
         }
         val port = NativeDataChannelPort(disposed, FakeRtcPort().identity, Executor { it.run() })
         val diagnostics = mutableListOf<String>()
+        val recorded = mutableListOf<GatewayLog.RtcWarning>()
         val previousSink = GatewayLog.sink
+        val previousWarnings = GatewayLog.rtcWarningSink
         GatewayLog.sink = { tag, message -> if (tag == "RtcTransport") diagnostics += message }
+        GatewayLog.rtcWarningSink = { recorded += it }
         try {
             port.closeAndAwaitRelease()
             assertEquals(RtcChannelState.CLOSED, port.state)
             assertEquals(listOf("unregister", "close", "dispose"), handle.steps)
-            assertEquals(listOf("RTC_PORT_UNREGISTER_FAILED"), diagnostics)
+            GatewayLog.w("RtcTransport", "Authorization: Bearer 测试凭据")
+            assertEquals(listOf(GatewayLog.RtcWarning.RTC_PORT_UNREGISTER_FAILED), recorded)
+            assertEquals("RTC_PORT_UNREGISTER_FAILED", diagnostics.first())
         } finally {
+            GatewayLog.rtcWarningSink = previousWarnings
+            GatewayLog.sink = previousSink
+        }
+    }
+
+    @Test
+    fun rtcDiagnosticsDoesNotExposeSinkErrorAndPropagatesCancellation() {
+        val previousSink = GatewayLog.sink
+        val previousWarnings = GatewayLog.rtcWarningSink
+        val messages = mutableListOf<String>()
+        GatewayLog.sink = { _, message -> messages += message }
+        try {
+            GatewayLog.rtcWarningSink = { error("私有异常文本") }
+            GatewayLog.rtcWarning(GatewayLog.RtcWarning.RTC_PORT_CLOSE_FAILED)
+            assertEquals(listOf("RTC_PORT_CLOSE_FAILED", "RTC_DIAGNOSTIC_SINK_FAILED"), messages)
+
+            val cancelled = CancellationException()
+            GatewayLog.rtcWarningSink = { throw cancelled }
+            assertSame(cancelled, assertThrows(CancellationException::class.java) {
+                GatewayLog.rtcWarning(GatewayLog.RtcWarning.RTC_PORT_CLOSE_FAILED)
+            })
+        } finally {
+            GatewayLog.rtcWarningSink = previousWarnings
             GatewayLog.sink = previousSink
         }
     }

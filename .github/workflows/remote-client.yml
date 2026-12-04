@@ -385,6 +385,10 @@ jobs:
           packages: platform-tools
           log-accepted-android-sdk-licenses: false
 
+      - name: 配置 Gradle 官方分发地址
+        working-directory: apps/android
+        run: bash tools/prepare_ci_gradle.sh
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
         with:

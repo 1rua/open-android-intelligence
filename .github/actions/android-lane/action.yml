@@ -97,6 +97,11 @@ runs:
       shell: bash
       run: sdkmanager 'platforms;android-35' 'platforms;android-36' 'build-tools;35.0.0'
 
+    - name: 配置 Gradle 官方分发地址
+      shell: bash
+      working-directory: apps/android
+      run: bash tools/prepare_ci_gradle.sh
+
     - name: Set up Gradle
       uses: gradle/actions/setup-gradle@v6
       with:

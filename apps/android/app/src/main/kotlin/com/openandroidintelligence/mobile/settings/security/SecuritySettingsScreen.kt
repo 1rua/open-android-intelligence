@@ -1,11 +1,6 @@
 package com.openandroidintelligence.mobile.settings.security
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -16,13 +11,15 @@ import com.openandroidintelligence.conversation.components.SettingsSectionCard
 import com.openandroidintelligence.conversation.components.SettingsSwitchItem
 import com.openandroidintelligence.conversation.components.SettingsTone
 import com.openandroidintelligence.conversation.theme.Dimensions
-import com.openandroidintelligence.kernel.AuditOutcome
+import com.openandroidintelligence.kernel.AuditSummarySnapshot
 import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.SettingsUiState
 import com.openandroidintelligence.mobile.settings.SectionLabel
 import com.openandroidintelligence.mobile.settings.SettingsPageColumn
 import com.openandroidintelligence.mobile.settings.SettingsPageScaffold
 import androidx.compose.ui.res.stringResource
+import com.openandroidintelligence.mobile.settings.logs.AuditLogContent
+import com.openandroidintelligence.mobile.settings.logs.settingsLogPageInsets
 import com.openandroidintelligence.ui.resources.R as UiR
 
 @Composable
@@ -60,7 +57,11 @@ internal fun SecuritySettingsScreen(
             }
             SectionLabel("使用记录")
             SettingsSectionCard {
-                SettingsNavigationItem("授权与调用记录", supporting = "查看重要操作与执行结果", onClick = onOpenAudit)
+                SettingsNavigationItem(
+                    stringResource(UiR.string.settings_audit_title),
+                    supporting = stringResource(UiR.string.settings_audit_entry_desc),
+                    onClick = onOpenAudit,
+                )
             }
             SectionLabel("紧急停止")
             SettingsSectionCard {
@@ -77,29 +78,12 @@ internal fun SecuritySettingsScreen(
 }
 
 @Composable
-internal fun AuditSettingsScreen(uiState: SettingsUiState, presentation: SettingsPresentation, onBack: () -> Unit) {
-    SettingsPageScaffold("授权与调用记录", presentation, onBack) { padding ->
-        LazyColumn(
-            Modifier.fillMaxSize().padding(padding),
-            contentPadding = PaddingValues(Dimensions.SpaceMedium),
-            verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-        ) {
-            item { SectionLabel("全部记录（${uiState.auditEvents.size} 条）") }
-            if (uiState.auditEvents.isEmpty()) item {
-                SettingsSectionCard { Text("暂无记录。") }
-            }
-            itemsIndexed(uiState.auditEvents) { _, event ->
-                SettingsSectionCard {
-                    val result = when (event.outcome) {
-                        AuditOutcome.ALLOWED -> "允许"
-                        AuditOutcome.DENIED -> "拒绝"
-                        AuditOutcome.FAILED -> "失败"
-                    }
-                    Text(event.action, style = MaterialTheme.typography.titleSmall)
-                    Text("${event.timestampUtc} · $result", color = if (event.outcome == AuditOutcome.ALLOWED) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error)
-                    Text("插件：${event.pluginId}\n账号：${event.accountId}\n配对：${event.pairingId}\n请求：${event.correlationId}", style = MaterialTheme.typography.bodySmall)
-                }
-            }
-        }
+internal fun AuditSettingsScreen(
+    audit: AuditSummarySnapshot?,
+    presentation: SettingsPresentation,
+    onBack: () -> Unit,
+) {
+    SettingsPageScaffold(stringResource(UiR.string.settings_audit_title), presentation, onBack) { padding ->
+        AuditLogContent(audit, modifier = Modifier.settingsLogPageInsets(padding))
     }
 }

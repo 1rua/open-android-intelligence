@@ -454,7 +454,7 @@ class CapabilityGrantStatusChainTest {
             }
             compose.waitForIdle()
             compose.onNodeWithText("SCREEN_CONNECTION_REQUIRED", substring = true).assertDoesNotExist()
-            compose.onNodeWithText("系统权限或服务未就绪", substring = true).performScrollTo().assertIsDisplayed()
+            compose.waitForCapabilityStatus("capability-inventory:${entry.key}", "系统权限或服务未就绪")
 
             // 模拟无障碍服务在系统设置开启后完成绑定并返回 App（ON_RESUME）。
             Settings.Secure.putString(
@@ -465,19 +465,16 @@ class CapabilityGrantStatusChainTest {
             ScreenHostRegistry.setAccessibilityConnected(true)
             compose.runOnIdle { owner.resumeFromBackground() }
 
-            compose.waitUntil(timeoutMillis = 5_000) {
-                runCatching {
-                    compose.onNodeWithText("已就绪").performScrollTo().assertIsDisplayed()
-                }.isSuccess
-            }
-            compose.onNodeWithText("系统权限或服务已就绪").performScrollTo().assertIsDisplayed()
+            compose.waitForCapabilityStatus("capability-inventory:${entry.key}", "已就绪")
+            compose.waitForCapabilityStatus("capability-grant-status:accessibility", "系统权限或服务已就绪")
             compose.onNodeWithText("SCREEN_CONNECTION_REQUIRED", substring = true).assertDoesNotExist()
 
             // 模拟用户在系统无障碍设置关闭服务后直接切回 App（此时 onUnbind 尚未送达）：ON_RESUME 应自动校准连接态为 false。
             Settings.Secure.putString(app.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, "")
             compose.runOnIdle { owner.resumeFromBackground() }
             compose.waitUntil(timeoutMillis = 5_000) { !ScreenHostRegistry.accessibilityConnected.value }
-            compose.onNodeWithText("系统权限或服务未就绪", substring = true).performScrollTo().assertIsDisplayed()
+            compose.waitForCapabilityStatus("capability-inventory:${entry.key}", "系统权限或服务未就绪")
+            compose.waitForCapabilityStatus("capability-grant-status:accessibility", "需在系统设置中开启")
         } finally {
             app.pluginHost.installStore.installRoot.deleteRecursively()
             runCatching { app.pluginHost.reload() }

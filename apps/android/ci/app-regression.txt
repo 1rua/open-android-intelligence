@@ -18,6 +18,7 @@ RemoteLoginPresentationTest
 RemoteDeviceNameSettingTest
 RemoteRootInteractionTest
 RemoteRuntimeTest
+RemoteRuntimeDiagnosticsTest
 RemoteRuntimeRedesignTest
 RemoteRuntimeRedesignBackgroundJobTest
 RemoteRuntimeRedesignQuickControlTest
@@ -40,6 +41,7 @@ ArchitectureBoundaryTest
 AssistantAttachmentDraftCoordinatorHandoffTest
 AssistantAttachmentWrapperRegistrationTest
 AssistantBridgeServiceTest
+AssistantBridgeHandoffDiagnosticsTest
 AssistantClientScopeTest
 AssistantConversationWorkspaceTest
 AssistantHandoffIntentTest
@@ -77,6 +79,12 @@ RevisionedMediaRecoveryTest
 SettingsCapabilityUiTest
 SettingsHonestyCopyTest
 SettingsNavigationTest
+RuntimeDiagnosticsIntegrationTest
+RuntimeConnectionDiagnosticsTest
+RuntimeLogStoreTest
+RuntimeLogSanitizerTest
+RuntimeLogCrossProcessTest
+AppCrashLogHandlerTest
 SettingsResponsiveHostRegressionTest
 SettingsStateIntegrityTest
 SettingsTextLayoutSignalTest
@@ -113,6 +121,10 @@ PushConfigurationSerializationTest
 SettingsBackupCodecTest
 SettingsBackupCoordinatorTest
 SettingsBackupScreenTest
+SettingsLogDocumentTest
+SettingsLogExportStoreTest
+SettingsLogViewModelTest
+SettingsLogScreenTest
 SettingsShortcutsTest
 SmsBackgroundConsentTest
 
@@ -143,10 +155,12 @@ LegacyOfficialCopyIsNeverLoadedTest
 NotificationAccessSettingsTest
 PluginCapabilityRiskTest
 PluginInstallStoreTest
+PluginJobSchedulerDiagnosticsTest
 PluginManagementGrantUiTest
 PluginManagementScreenTest
 PluginPackageInputTest
 ProductionPluginHostTest
+ProductionPluginCrashRecoveryTest
 ScreenCaptureGrantRoutingTest
 SmsPassiveScopeSettingsTest
 

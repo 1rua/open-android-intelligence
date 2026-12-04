@@ -1,5 +1,6 @@
 package com.openandroidintelligence.gateway.remote.transport
 
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog.RtcWarning
 import com.openandroidintelligence.gateway.remote.crypto.RemoteSecureChannel
 import com.openandroidintelligence.gateway.remote.rpc.closeRemoteConnectionResources
 
@@ -86,6 +87,6 @@ class SecureRtcDataChannel(
     }
 
     private fun closeQuietly(resource: AutoCloseable?) {
-        runRtcCloseStep("SECURE_RTC_CLOSE_FAILED") { resource?.close() }
+        runRtcCloseStep(RtcWarning.SECURE_RTC_CLOSE_FAILED) { resource?.close() }
     }
 }

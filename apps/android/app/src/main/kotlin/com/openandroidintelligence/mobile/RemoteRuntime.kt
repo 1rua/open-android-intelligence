@@ -1,6 +1,10 @@
 package com.openandroidintelligence.mobile
 
 import android.content.Context
+import com.openandroidintelligence.mobile.assistant.AssistantHandoffRejectKind
+import com.openandroidintelligence.mobile.diagnostics.RuntimeDiagnostics
+import com.openandroidintelligence.mobile.diagnostics.RuntimeLogEvent
+import com.openandroidintelligence.mobile.diagnostics.recordHandoffPreparation
 import android.os.SystemClock
 import android.util.Log
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_HANDOFF_ATTACHMENT_WAIT_MILLIS
@@ -81,6 +85,7 @@ class RemoteRuntime(
     private val coldStartOnInit: Boolean = true,
 ) {
     private val stateLock = Any()
+    private val diagnostics = RuntimeDiagnostics.from(context)
     private val mutableAgentConnection = MutableStateFlow(AgentConnectionState())
     val agentConnection: StateFlow<AgentConnectionState> = mutableAgentConnection.asStateFlow()
 
@@ -153,6 +158,12 @@ class RemoteRuntime(
     }
 
     val accountRuntime = accountFactory(handler)
+    private val mainSessionDiagnostics = diagnostics?.let { sink ->
+        RemoteMainSessionDiagnostics(sink) { owner ->
+            val account = accountRuntime.account.value ?: agentConnection.value.account
+            account?.takeIf { it.accountId == owner.accountId && profileId(it.origin) == owner.profileId }
+        }
+    }
     val loginEntryBridge by lazy { RemoteLoginEntryBridge(context, this, scope) }
 
     // 第一层：Host / Agent 连接层句柄
@@ -569,9 +580,10 @@ class RemoteRuntime(
         }
     }
 
-    private fun publishOfflineWorkspaceHandle(handle: PreparedWorkspaceHandles) {
+    private fun publishOfflineWorkspaceHandle(handle: PreparedWorkspaceHandles, initialThreadId: String? = null) {
         installWorkspaceHandles(handle)
         observeBackgroundWork()
+        mainSessionDiagnostics.applyPublishedWorkspaceSelection(scope, handle, initialThreadId)
     }
 
     private fun installWorkspaceHandles(handle: PreparedWorkspaceHandles, online: OnlineWorkspaceBinding? = null) {
@@ -592,13 +604,6 @@ class RemoteRuntime(
         activeThreadRef = local.activeThread
         nativeConversationNotifications.bind(local.scope.profileId, local.scope.accountId)
         mutableController.value = handle.controller
-    }
-
-    private fun installOfflineWorkspaceSynchronously(
-        workspace: RemoteWorkspace,
-        initialHealth: StreamHealth,
-    ) {
-        publishOfflineWorkspaceHandle(buildOfflineWorkspaceHandle(workspace, initialHealth))
     }
 
     private suspend fun runColdStartGracefulRecovery(
@@ -1201,7 +1206,8 @@ class RemoteRuntime(
             }) {
                 borrowed = probeDiscoveryChannel(borrowed)
                 if (borrowed == null) prepareTemporaryDiscoveryChannel(previousWorkspace)
-                val opened = borrowed ?: accountRuntime.connect(request.host.deviceId)
+                val opened = borrowed?.also { diagnostics?.tunnel(RuntimeLogEvent.CONNECTION_REUSED, it) }
+                    ?: openDiagnosticChannel(request.host.deviceId)
                 discovery = opened
                 if (!canPublishDiscovery(request)) return
                 val catalog = loadHostDiscoveryCatalog(request, opened) ?: return
@@ -1860,7 +1866,7 @@ class RemoteRuntime(
             it.copy(phase = AgentConnectionPhase.RECONNECTING, reconnectingInPlace = false, offlineConfirmed = false)
         })
         logWorkspaceCleanupFailure("DATA_CONNECTION_DETACH_FAILED") { detachOnlineWorkspaceInPlace(StreamHealth.RECONNECTING) }
-        logWorkspaceCleanupFailure("DATA_CONNECTION_CLEANUP_FAILED") { closeChannelOnly() }
+        logWorkspaceCleanupFailure("DATA_CONNECTION_CLEANUP_FAILED") { closeChannelOnly(closure.code) }
         if (switchGeneration.get() != ticket) return
         // 关闭理由可能只是旧访问票被拒。控制面确认不可恢复时才清空工作台。
         updateLayerStates(agentTransform = {
@@ -2021,40 +2027,17 @@ class RemoteRuntime(
         if (existing != null && isReusableChannel(existing)) {
             if (activeCarriers.isEmpty()) activeCarriers = carriers(existing)
             if (publish) observeChannelTransport(existing)
+            diagnostics?.tunnel(RuntimeLogEvent.CONNECTION_REUSED, existing)
             return existing
         }
         if (publish) closeChannelOnly()
-        val opened = accountRuntime.connect(hostId)
+        val opened = openDiagnosticChannel(hostId)
         if (publish) publishMainChannel(opened, carriers(opened))
         return opened
     }
 
-    private suspend fun isReusableChannel(existing: RemoteRpcChannel): Boolean = try {
-        existing.invoke("harness.transport.describe", JsonValue.JObject(emptyList()))
-        true
-    } catch (failure: RemoteRpcException) {
-        if (!failure.canReplaceProbedChannel()) true else recordChannelProbeFailure(failure)
-    } catch (failure: TimeoutCancellationException) {
-        recordChannelProbeFailure(failure)
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (failure: java.io.IOException) {
-        recordChannelProbeFailure(failure)
-    } catch (failure: IllegalStateException) {
-        recordChannelProbeFailure(failure)
-    } catch (failure: IllegalArgumentException) {
-        recordChannelProbeFailure(failure)
-    }
-
-    private fun RemoteRpcException.canReplaceProbedChannel(): Boolean =
-        deliveryOutcome == RemoteDeliveryOutcome.NOT_SENT && code != "RATE_LIMITED"
-
-    private suspend fun recordChannelProbeFailure(failure: Exception): Boolean {
-        currentCoroutineContext().ensureActive()
-        android.util.Log.w("RemoteRuntime", "WORKSPACE_CHANNEL_PROBE_FAILED", failure)
-        return false
-    }
-
+    private suspend fun openDiagnosticChannel(hostId: String): RemoteRpcChannel =
+        diagnostics?.connect { accountRuntime.connect(hostId) } ?: accountRuntime.connect(hostId)
     private fun publishMainChannel(opened: RemoteRpcChannel, available: List<RemoteSessionCarrier>) {
         synchronized(stateLock) {
             channel = opened
@@ -2407,9 +2390,8 @@ class RemoteRuntime(
         assistantWorkspace = buildAssistantWorkspace(handles.local.scope, target.workspace, ownedScope)
         assistantIdentity = target.assistantIdentity()
         mutableAssistantVersion.update { it + 1 }
-        val nextController = handles.controller
-        initialThreadId?.let(nextController::openThread)
-        nextController.state.value.activeThreadId?.let { binding.repo.activeConversationChanged() }
+        mainSessionDiagnostics.applyPublishedWorkspaceSelection(scope, handles, initialThreadId)
+        handles.controller.state.value.activeThreadId?.let { binding.repo.activeConversationChanged() }
         logWorkspaceCleanupFailure("WORKSPACE_SELECTION_SAVE_FAILED") { workspaceCatalogCache.saveSelection(target.workspace) }
         quickControl.refreshQuickControlBinding(handles.local.activeThread.get())
         observeBackgroundWork()
@@ -2450,8 +2432,7 @@ class RemoteRuntime(
             retireWorkspaceContextKeepingChannel()
             prepared
         }
-        publishOfflineWorkspaceHandle(handle)
-        initialThreadId?.let { handle.controller.openThread(it) }
+        publishOfflineWorkspaceHandle(handle, initialThreadId)
         workspaceCatalogCache.saveSelection(workspace)
         val agentKey = AgentKey.fromEndpointKey(workspace.endpoint.key)
         updateLayerStates(
@@ -2466,12 +2447,7 @@ class RemoteRuntime(
 
     private fun onWorkspaceThreadChanged(active: AtomicReference<String?>, previous: String?, id: String?, primarySurface: Boolean) {
         if (activeThreadRef !== active) return
-        val connection = agentConnection.value
-        if (connection.errorCode != null && (connection.phase == AgentConnectionPhase.CONNECTED ||
-            connection.phase == AgentConnectionPhase.CONNECTING || hotRepository?.isOnline == true)
-        ) {
-            updateLayerStates(agentTransform = { it.copy(errorCode = null) })
-        }
+        clearWorkspaceErrorOnThreadChange()
         repository?.activeConversationChanged()
         if (!primarySurface) return
         quickControl.refreshQuickControlBinding(id)
@@ -2479,6 +2455,14 @@ class RemoteRuntime(
             updateLayerStates(workspaceTransform = { it.copy(models = null, modelBusy = false) })
         }
         refreshModels(id)
+    }
+
+    private fun clearWorkspaceErrorOnThreadChange() {
+        val connection = agentConnection.value
+        if (connection.errorCode == null) return
+        if (connection.phase == AgentConnectionPhase.CONNECTED || connection.phase == AgentConnectionPhase.CONNECTING ||
+            hotRepository?.isOnline == true
+        ) updateLayerStates(agentTransform = { it.copy(errorCode = null) })
     }
 
     private val RemoteConversationRepository.isNativeHarness: Boolean
@@ -2581,6 +2565,7 @@ class RemoteRuntime(
     fun closeSubagentPreview() = quickControl.closeSubagentPreview()
 
     fun logout() = scope.launch {
+        mainSessionDiagnostics?.retire(clearSelection = true)
         quickControl.clearQuickControlBinding()
         switchGeneration.incrementAndGet()
         handledNetworkLossEpoch.updateAndGet { maxOf(it, networkLossEpoch.get()) }
@@ -2745,6 +2730,7 @@ class RemoteRuntime(
 
     /** 关闭当前工作区控制器与镜像上下文，但保留底层 Host 通道以供同 Agent/同 Host 复用。 */
     private suspend fun retireWorkspaceContextKeepingChannel() {
+        mainSessionDiagnostics?.retire()
         withContext(NonCancellable) {
             quickControl.clearQuickControlBinding()
             val cleanup = RemoteWorkspaceCleanup()
@@ -2831,7 +2817,7 @@ class RemoteRuntime(
         mutableAssistantVersion.update { it + 1 }
     }
 
-    private suspend fun closeChannelOnly() {
+    private suspend fun closeChannelOnly(reason: String? = null) {
         quickControl.clearQuickControlBinding()
         modelSequence.incrementAndGet()
         activeCarriers = emptyList()
@@ -2839,10 +2825,12 @@ class RemoteRuntime(
         val oldChannel = synchronized(stateLock) { channel.also { channel = null } }
         clearChannelTransport()
         oldChannel?.close()
+        if (oldChannel != null) diagnostics?.disconnected(reason)
     }
 
     /** 仅在退出登录、认证失败或重登替换时清空工作台控制器与全部通道。 */
     private suspend fun retireAllAndClearController() {
+        mainSessionDiagnostics?.retire(clearSelection = true)
         var failure: Throwable? = null
         try {
             retireWorkspaceContextKeepingChannel()
@@ -3071,33 +3059,33 @@ class RemoteRuntime(
         key: AssistantHandoffKey,
         deadlineElapsedRealtimeMs: Long = SystemClock.elapsedRealtime() + ASSISTANT_HANDOFF_RESULT_TIMEOUT_MILLIS,
         isRequestCurrent: () -> Boolean = { true },
-    ): AssistantHandoffResult {
+    ): AssistantHandoffResult = diagnostics.recordHandoffPreparation(isRequestCurrent) preparation@{
         val token = key.sessionToken
-        if (!key.isValid() || !isRequestCurrent()) return handoffNotReady()
+        if (!key.isValid() || !isRequestCurrent()) return@preparation handoffNotReady()
         val previous = synchronized(assistantHandoffLock) { preparedHandoffs[token] }
         if (previous?.key == key) {
-            return if (SystemClock.elapsedRealtime() < previous.deadline) AssistantHandoffResult.Prepared(previous.target)
+            return@preparation if (SystemClock.elapsedRealtime() < previous.deadline) AssistantHandoffResult.Prepared(previous.target)
             else handoffTimedOut()
         }
         previous?.let { cancelAssistantHandoff(it.key) }
         fun remaining() = deadlineElapsedRealtimeMs - SystemClock.elapsedRealtime()
-        val sender = assistantControllers[token] ?: return handoffNotReady()
-        val receiver = controller.value ?: return handoffNotReady()
-        val workspace = assistantWorkspace ?: return handoffNotReady()
+        val sender = assistantControllers[token] ?: return@preparation handoffNotReady()
+        val receiver = controller.value ?: return@preparation handoffNotReady()
+        val workspace = assistantWorkspace ?: return@preparation handoffNotReady()
         val access = assistantAccess()
-        if (!access.connected) return AssistantHandoffResult.Rejected(AssistantHandoffReasons.notConnected(context))
-        val identity = access.identity ?: return handoffNotReady()
-        val profile = connectedProfileId ?: return handoffNotReady()
+        if (!access.connected) return@preparation AssistantHandoffResult.Rejected(AssistantHandoffReasons.notConnected(context))
+        val identity = access.identity ?: return@preparation handoffNotReady()
+        val profile = connectedProfileId ?: return@preparation handoffNotReady()
         fun stillCurrent() = isRequestCurrent() && assistantControllers[token] === sender &&
             controller.value === receiver && assistantWorkspace === workspace && assistantAccess() == access
-        if (!stillCurrent()) return handoffNotReady()
-        if (remaining() <= 0L) return handoffTimedOut()
+        if (!stillCurrent()) return@preparation handoffNotReady()
+        if (remaining() <= 0L) return@preparation handoffTimedOut()
         val initial = sender.state.value
         val initialReceiverThread = initial.activeThreadId ?: receiver.state.value.activeThreadId
         // 附件或首发可能在准备阶段超时。记录第一次请求时的草稿，重试才能识别期间的独立编辑。
-        val initialReceiverEditor = receiver.assistantHandoffEditorSnapshot(initialReceiverThread) ?: return handoffNotReady()
+        val initialReceiverEditor = receiver.assistantHandoffEditorSnapshot(initialReceiverThread) ?: return@preparation handoffNotReady()
         synchronized(assistantHandoffLock) {
-            if (!stillCurrent()) return handoffNotReady()
+            if (!stillCurrent()) return@preparation handoffNotReady()
             pinHandoffReceiver(token, receiver, initialReceiverThread, initialReceiverEditor)
         }
 
@@ -3108,13 +3096,13 @@ class RemoteRuntime(
             withTimeoutOrNull(remaining()) { sender.state.first { state ->
                 state.activeThreadId != null || !stillCurrent() ||
                     (state.pendingBatch.isEmpty() && !state.creatingThread)
-            }.activeThreadId } ?: return if (remaining() <= 0L) handoffTimedOut() else handoffNotReady()
+            }.activeThreadId } ?: return@preparation if (remaining() <= 0L) handoffTimedOut() else handoffNotReady()
         } else initial.activeThreadId
         val attachmentWait = minOf(remaining(), ASSISTANT_HANDOFF_ATTACHMENT_WAIT_MILLIS)
-        if (attachmentWait <= 0L) return handoffTimedOut()
-        if (!sender.awaitHandoffAttachments(attachmentWait)) return handoffAttachmentsNotReady()
+        if (attachmentWait <= 0L) return@preparation handoffTimedOut()
+        if (!sender.awaitHandoffAttachments(attachmentWait)) return@preparation handoffAttachmentsNotReady()
 
-        return selection.withLock {
+        selection.withLock {
             if (remaining() <= 0L) return@withLock handoffTimedOut()
             val current = sender.state.value
             if (!stillCurrent() || current.activeThreadId != conversation ||
@@ -3167,6 +3155,7 @@ class RemoteRuntime(
 
     private fun publishHandoffCompletion(prepared: PreparedAssistantHandoff, result: AssistantHandoffResult) {
         prepared.expiryJob?.cancel()
+        diagnostics?.handoff(result)
         mutableAssistantHandoffCompletions.tryEmit(prepared.key to result)
         if (prepared.detached) prepared.workspace.release(prepared.key.sessionToken)
     }
@@ -3219,9 +3208,9 @@ class RemoteRuntime(
     }
 
     private fun handoffNotReady() = AssistantHandoffResult.Rejected(AssistantHandoffReasons.workbenchNotReady(context))
-    private fun handoffTimedOut() = AssistantHandoffResult.Rejected(context.getString(UiR.string.assistant_handoff_timeout))
+    private fun handoffTimedOut() = AssistantHandoffResult.Rejected(context.getString(UiR.string.assistant_handoff_timeout), AssistantHandoffRejectKind.TIMEOUT)
     private fun handoffAttachmentsNotReady() = AssistantHandoffResult.Rejected(AssistantHandoffReasons.attachmentsNotReady(context))
-    private fun handoffConflict() = AssistantHandoffResult.Rejected(context.getString(UiR.string.assistant_handoff_rejected))
+    private fun handoffConflict() = AssistantHandoffResult.Rejected(context.getString(UiR.string.assistant_handoff_rejected), AssistantHandoffRejectKind.CONFLICT)
 
     internal fun isBubbleTargetCurrent(target: ReplyNotificationTarget): Boolean =
         target.profileId == connectedProfileId &&

@@ -1,6 +1,7 @@
 package com.openandroidintelligence.gateway.remote.transport
 
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog.RtcWarning
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.closeRemoteConnectionResources
 import kotlinx.coroutines.CancellationException
@@ -213,11 +214,11 @@ class RtcDataChannelTransport(
         sends.close()
         // native 清理不在载体锁内进行，注销 observer 后再关闭并释放 native channel。
         val notifications = callbacks.map { callback ->
-            { runRtcCloseStep("RTC_CLOSE_CALLBACK_FAILED", propagateCancellation) { callback(code) } }
+            { runRtcCloseStep(RtcWarning.RTC_CLOSE_CALLBACK_FAILED, propagateCancellation) { callback(code) } }
         }
         closeRemoteConnectionResources(
-            { runRtcCloseStep("RTC_PORT_UNREGISTER_FAILED", propagateCancellation) { port.observe(null) } },
-            { runRtcCloseStep("RTC_PORT_CLOSE_FAILED", propagateCancellation, port::close) },
+            { runRtcCloseStep(RtcWarning.RTC_PORT_UNREGISTER_FAILED, propagateCancellation) { port.observe(null) } },
+            { runRtcCloseStep(RtcWarning.RTC_PORT_CLOSE_FAILED, propagateCancellation, port::close) },
             { job.cancel() },
             *notifications.toTypedArray(),
         )
@@ -228,7 +229,7 @@ class RtcDataChannelTransport(
 
 /** 自动关闭将同步清理异常记为固定诊断，保留触发关闭的错误或任务取消原因。 */
 internal fun runRtcCloseStep(
-    failureCode: String,
+    failureCode: RtcWarning,
     propagateCancellation: Boolean = true,
     action: () -> Unit,
 ) {
@@ -236,10 +237,10 @@ internal fun runRtcCloseStep(
         closeRemoteConnectionResources(action)
     } catch (failure: CancellationException) {
         if (propagateCancellation) throw failure
-        GatewayLog.w("RtcTransport", failureCode)
+        GatewayLog.rtcWarning(failureCode)
     } catch (failure: RemoteRpcException) {
         if (failure.code != "CONNECTION_CLEANUP_FAILED") throw failure
-        GatewayLog.w("RtcTransport", failureCode)
+        GatewayLog.rtcWarning(failureCode)
     }
 }
 

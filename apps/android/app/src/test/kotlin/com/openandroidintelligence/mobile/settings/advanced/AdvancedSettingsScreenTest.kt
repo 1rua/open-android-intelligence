@@ -35,13 +35,15 @@ class AdvancedSettingsScreenTest {
         var licenses = 0
         var replay = 0
         var backup = 0
+        var logs = 0
         var back = 0
         compose.setContent {
             MaterialTheme {
                 AdvancedSettingsScreen(
                     runtime = null, presentation = SettingsPresentation.SIDEBAR,
                     onBack = { back++ }, onOpenUpdates = { updates++ }, onOpenBuildDetails = { build++ },
-                    onOpenLicenses = { licenses++ }, onOpenBackup = { backup++ }, onReplayOnboarding = { replay++ },
+                    onOpenLicenses = { licenses++ }, onOpenBackup = { backup++ }, onOpenLogs = { logs++ },
+                    onReplayOnboarding = { replay++ },
                 )
             }
         }
@@ -55,6 +57,7 @@ class AdvancedSettingsScreenTest {
         compose.onNodeWithText("构建详情").performScrollTo().performClick()
         compose.onNodeWithText("开源许可证").performScrollTo().performClick()
         compose.onNodeWithText("备份与恢复").performScrollTo().performClick()
+        compose.onNodeWithText("日志记录").performScrollTo().performClick()
         compose.onNodeWithContentDescription("返回").performClick()
         compose.runOnIdle {
             assertEquals(1, updates)
@@ -62,6 +65,7 @@ class AdvancedSettingsScreenTest {
             assertEquals(1, build)
             assertEquals(1, licenses)
             assertEquals(1, backup)
+            assertEquals(1, logs)
             assertEquals(1, back)
         }
         compose.onNodeWithText(installedAppBuild(context).versionName).performScrollTo().assertExists()

@@ -1,6 +1,7 @@
 package com.openandroidintelligence.gateway.remote.transport
 
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog.RtcWarning
 import kotlinx.coroutines.CancellationException
 import org.webrtc.DataChannel
 import org.webrtc.PeerConnection
@@ -83,7 +84,7 @@ class NativeDataChannelPort internal constructor(
         // 每个 UTF-8 字节最多产生一个 UTF-16 代码单元，空缓冲区和截断输入也由解码器校验。
         val decoded = CharBuffer.allocate(data.remaining())
         if (decoder.decode(data, decoded, true).isUnderflow && decoder.flush(decoded).isUnderflow) return true
-        GatewayLog.w("RtcTransport", "RTC_TEXT_DECODE_FAILED")
+        GatewayLog.rtcWarning(RtcWarning.RTC_TEXT_DECODE_FAILED)
         return false
     }
 
@@ -101,7 +102,7 @@ class NativeDataChannelPort internal constructor(
         val observer = listener.getAndSet(null)
         // 输入校验等端口自身失败也必须让载体离线，不能只释放 native 而留下 OPEN 投影。
         try {
-            runRtcCloseStep("RTC_CLOSE_NOTIFICATION_FAILED", propagateCancellation) {
+            runRtcCloseStep(RtcWarning.RTC_CLOSE_NOTIFICATION_FAILED, propagateCancellation) {
                 observer?.onStateChanged(identity, RtcChannelState.CLOSED)
             }
         } finally {
@@ -113,12 +114,12 @@ class NativeDataChannelPort internal constructor(
         try {
             synchronized(nativeLock) {
                 try {
-                    releaseNativeStep("RTC_PORT_UNREGISTER_FAILED") { handle.observe(null) }
+                    releaseNativeStep(RtcWarning.RTC_PORT_UNREGISTER_FAILED) { handle.observe(null) }
                 } finally {
                     try {
-                        releaseNativeStep("RTC_PORT_CLOSE_FAILED", handle::close)
+                        releaseNativeStep(RtcWarning.RTC_PORT_CLOSE_FAILED, handle::close)
                     } finally {
-                        releaseNativeStep("RTC_PORT_DISPOSE_FAILED", handle::dispose)
+                        releaseNativeStep(RtcWarning.RTC_PORT_DISPOSE_FAILED, handle::dispose)
                     }
                 }
             }
@@ -129,12 +130,12 @@ class NativeDataChannelPort internal constructor(
     }
 
     /** WebRTC 的 DataChannel 已释放时，注销、关闭和销毁会抛状态异常。 */
-    private fun releaseNativeStep(failureCode: String, release: () -> Unit) {
+    private fun releaseNativeStep(failureCode: RtcWarning, release: () -> Unit) {
         try {
             release()
         } catch (failure: IllegalStateException) {
             if (failure is CancellationException) throw failure
-            GatewayLog.w("RtcTransport", failureCode)
+            GatewayLog.rtcWarning(failureCode)
         }
     }
 
@@ -172,7 +173,7 @@ class NativeDataChannelPort internal constructor(
 object NativeDataChannelFactory {
     fun createOutgoing(peerConnection: PeerConnection, identity: RtcChannelIdentity): NativeDataChannelPort {
         val init = outgoingConfiguration()
-        val channel = peerConnection.createDataChannel(RtcDataChannelTransport.CHANNEL_LABEL, init) ?: fail("RTC_CHANNEL_CREATE_FAILED")
+        val channel = peerConnection.createDataChannel(RtcDataChannelTransport.CHANNEL_LABEL, init) ?: rejectChannel(RtcWarning.RTC_CHANNEL_CREATE_FAILED)
         return adoptIncoming(channel, identity)
     }
 
@@ -180,10 +181,15 @@ object NativeDataChannelFactory {
         val port = NativeDataChannelPort(channel, identity)
         if (port.label != RtcDataChannelTransport.CHANNEL_LABEL) {
             port.close()
-            fail("RTC_CHANNEL_LABEL_INVALID")
+            rejectChannel(RtcWarning.RTC_CHANNEL_LABEL_INVALID)
         }
         // Android DataChannel 没有 ordered/reliable getter；不能声称核对了远端 Init。
         return port
+    }
+
+    private fun rejectChannel(code: RtcWarning): Nothing {
+        GatewayLog.rtcWarning(code)
+        fail(code.name)
     }
 
     internal fun outgoingConfiguration(): DataChannel.Init = DataChannel.Init().apply {

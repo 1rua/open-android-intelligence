@@ -33,12 +33,13 @@ import com.openandroidintelligence.core.model.MAX_ASSISTANT_AUDIO_BYTES
 import com.openandroidintelligence.core.model.MAX_ASSISTANT_AUDIO_DURATION_MS
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import com.openandroidintelligence.mobile.RemoteRuntime
-import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
+import com.openandroidintelligence.mobile.diagnostics.RuntimeDiagnostics
 import com.openandroidintelligence.mobile.pickedAttachmentSelection
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.combine
 import java.io.ByteArrayInputStream
 import java.util.UUID
+import com.openandroidintelligence.mobile.assistant.AssistantBridgeClientState as Client
 
 /**
  * 同一 UID、未导出且带版本号的进程间通信（协议 v2）。
@@ -53,33 +54,8 @@ import java.util.UUID
  */
 class AssistantBridgeService : Service() {
     private val jobs = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val runtime get() = (application as OpenAndroidIntelligenceApplication).remoteRuntime
-
-    /** 一个客户端的会话与发布状态；全部字段只在主线程读写。 */
-    private class Client(
-        val reply: Messenger,
-        var token: String,
-        val scope: AssistantClientScope,
-        var account: RemoteActiveAccount?,
-        var identity: RemoteRuntime.AssistantWorkspaceIdentity? = null,
-        var sendReceipt: AssistantSendReceiptDto? = null,
-        var sendNotice: String? = null,
-        var handoffJob: Job? = null,
-        var sessionToken: String? = null,
-        var controller: WorkbenchController? = null,
-        var observer: Job? = null,
-        /** 界面是否已声明正在展示当前会话（用于抑制原生气泡）。 */
-        var visible: Boolean = false,
-        /** 单调递增的状态帧序号；接收方据此丢弃乱序帧。 */
-        var revision: Long = 0L,
-        /** 当前活跃正文延续到终态，避免助理吐字被预算截断。 */
-        var protectedReplyId: String? = null,
-        var protectedThreadId: String? = null,
-        /** 最近一次交接尝试的结果；没有请求过时为 null（帧里也不出现该字段）。 */
-        var handoff: AssistantHandoffResult? = null,
-        /** 上述结果所属的请求代次；与客户端这一次上滑带来的 `handoffId` 对应。 */
-        var handoffId: String? = null,
-    )
+    @androidx.annotation.VisibleForTesting internal var runtimeForTest: RemoteRuntime? = null
+    private val runtime get() = runtimeForTest ?: (application as OpenAndroidIntelligenceApplication).remoteRuntime
 
     private val clients = linkedMapOf<IBinder, Client>()
 
@@ -423,66 +399,65 @@ class AssistantBridgeService : Service() {
         }
     }
 
-    /**
-     * 执行一次「把助手会话交给主 App」的请求。
-     *
-     * 严格失败：所有拒绝原因都带回浮层，草稿与附件保持在助手控制器里。
-     * 身份不匹配（账号切换）时连 controller 都不该借用。
-     *
-     * 交接要等附件就绪（有上限），因此它在独立协程里完成；期间的重复请求直接忽略，
-     * 结果随状态帧下发。
-     *
-     * **回执带请求代次**：客户端每次上滑带来一个新的 `handoffId`，结果原样带回。
-     * 没有代次时上一轮的终态会留在状态帧里，下一轮请求会立刻把它当成自己的结果。
-     */
+    /** 重发沿用已有请求代次，独立协程负责等待附件并准备交接。 */
     private fun runHandoff(client: Client, body: Bundle) {
         val handoffId = body.getString("handoffId")?.takeIf(String::isNotBlank) ?: return
         if (client.handoffId == handoffId) {
             publish(client)
             return
         }
-        fun settle(result: AssistantHandoffResult) {
-            client.handoff = result
-            client.handoffId = handoffId
-            publish(client)
-        }
         if (client.handoffJob?.isActive == true) return
         val access = runtime.assistantAccess()
         val token = client.sessionToken
         val sender = controllerFor(client, access)
         if (sender == null || token == null) {
-            settle(AssistantHandoffResult.Rejected(AssistantHandoffReasons.workbenchNotReady(this)))
+            rejectHandoffBeforePreparation(client, handoffId, AssistantHandoffReasons.workbenchNotReady(this))
             return
         }
         if (!access.connected) {
-            settle(AssistantHandoffResult.Rejected(AssistantHandoffReasons.notConnected(this)))
+            rejectHandoffBeforePreparation(client, handoffId, AssistantHandoffReasons.notConnected(this))
             return
         }
         if (activeHandoff != null) {
-            settle(AssistantHandoffResult.Rejected(AssistantHandoffReasons.workbenchNotReady(this)))
+            rejectHandoffBeforePreparation(client, handoffId, AssistantHandoffReasons.workbenchNotReady(this))
             return
         }
-        val start = SystemClock.elapsedRealtime()
-        val maximum = start + ASSISTANT_HANDOFF_RESULT_TIMEOUT_MILLIS
+        val maximum = SystemClock.elapsedRealtime() + ASSISTANT_HANDOFF_RESULT_TIMEOUT_MILLIS
         val deadline = body.getLong("deadlineElapsedRealtimeMs", maximum).coerceAtMost(maximum)
+        startHandoffPreparation(client, AssistantHandoffKey(token, handoffId), sender, deadline)
+    }
+
+    private fun startHandoffPreparation(client: Client, key: AssistantHandoffKey, sender: WorkbenchController, deadline: Long) {
         client.handoff = null
-        client.handoffId = handoffId
-        val key = AssistantHandoffKey(token, handoffId)
-        val attempt = client to handoffId
+        client.handoffId = key.handoffId
+        val attempt = client to key.handoffId
         activeHandoff = attempt
         client.handoffJob = jobs.launch(start = CoroutineStart.LAZY) {
             fun current(): Boolean = clients[client.reply.binder] === client &&
-                client.sessionToken == token && client.handoffId == handoffId && controllerFor(client) === sender
+                assistantHandoffMatches(client.sessionToken, client.handoffId, key.sessionToken, key.handoffId) &&
+                controllerFor(client) === sender
             try {
                 val result = runtime.prepareAssistantHandoff(key, deadline, ::current)
                 // 完成通知可能先于准备结果到达，不能把终态退回准备态。
                 if (current() && client.handoff !is AssistantHandoffResult.Accepted &&
-                    client.handoff !is AssistantHandoffResult.Rejected) settle(result)
+                    client.handoff !is AssistantHandoffResult.Rejected) {
+                    client.handoff = result
+                    publish(client)
+                }
             } finally {
                 if (activeHandoff === attempt) activeHandoff = null
             }
         }
         client.handoffJob?.start()
+    }
+
+    private fun rejectHandoffBeforePreparation(client: Client, handoffId: String, reason: String) {
+        val rejection = AssistantHandoffResult.Rejected(reason)
+        client.handoff = rejection
+        client.handoffId = handoffId
+        // 本地结算即成立，状态帧仍按工作区身份决定能否投影回执。
+        if (client.shouldLogEarlyRejection(handoffId)) RuntimeDiagnostics.from(this)?.handoff(rejection)
+        publish(client)
     }
 
     private var activeHandoff: Pair<Client, String>? = null
@@ -568,8 +543,7 @@ class AssistantBridgeService : Service() {
         client.handoffJob?.cancel()
         client.handoffJob = null
         if (activeHandoff?.first === client) activeHandoff = null
-        client.handoff = null
-        client.handoffId = null
+        client.resetHandoff()
         client.sendReceipt = null
         client.sendNotice = null
         runtime.setAssistantPresence(client.token, null, false)

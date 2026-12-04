@@ -10,6 +10,8 @@ import com.openandroidintelligence.ui.resources.R as UiR
  * [Prepared] 允许浮层打开目标工作台，[Accepted] 表示工作台已确认接管。
  * [Rejected] 把拒绝原因带回浮层。
  */
+internal enum class AssistantHandoffRejectKind { REJECTED, TIMEOUT, CONFLICT }
+
 internal sealed interface AssistantHandoffResult {
     data class Prepared(val target: AssistantHandoffTarget) : AssistantHandoffResult
 
@@ -19,7 +21,7 @@ internal sealed interface AssistantHandoffResult {
         val skippedAttachments: Int = 0,
     ) : AssistantHandoffResult
 
-    data class Rejected(val reason: String) : AssistantHandoffResult
+    data class Rejected(val reason: String, val kind: AssistantHandoffRejectKind = AssistantHandoffRejectKind.REJECTED) : AssistantHandoffResult
 }
 
 /** 一次成功交接的目标（主进程侧）。 */
