@@ -128,9 +128,7 @@ private fun CapabilityDetailContent(
     val syncState = runtime?.capabilitySync?.collectAsState()?.value ?: DeviceCapabilitySyncState()
     val effectiveSync = syncState.forLocalState(localState?.revision ?: -1L, hostRevision ?: -1L)
     val entries = remember(host, hostRevision, pluginId, capability) {
-        host?.entries(pluginId).orEmpty().filter {
-            if ('@' in capability) it.key == capability else it.id == capability
-        }
+        host?.entries(pluginId).orEmpty().filter { it.matchesRouteCapability(capability) }
     }
     var refreshTick by remember { mutableIntStateOf(0) }
     var pollTick by remember { mutableIntStateOf(0) }
@@ -153,7 +151,6 @@ private fun CapabilityDetailContent(
         onDispose { lifecycle.lifecycle.removeObserver(observer) }
     }
     ObservePluginPermissionChanges(lifecycle, host, entries, refreshTick, notificationListenerConnected, ::refresh) { pollTick++ }
-    val usesNotificationPrimitive = entries.any { "kernel.notifications.read" in it.primitives }
     val inspector = remember(
         context,
         notificationBinding,
@@ -169,7 +166,7 @@ private fun CapabilityDetailContent(
             context = context,
             notificationAccessGranted = ::isNotificationListenerReady,
             accessibilityEnabled = { accessibilityServiceReady(context) },
-            captureAuthorized = { runCatching { RemoteScreenCaptureRegistry.source?.isAvailable == true }.getOrDefault(false) },
+            captureAuthorized = ::isPluginCaptureAvailable,
             deniedRuntimePermissions = { it in permissions.denied },
         )
     }
@@ -223,29 +220,44 @@ private fun CapabilityDetailContent(
     )
 
     PluginRuntimeStatus(entries, snapshot, effectiveSync, runtime?.capabilitySync != null)
+    PluginNotificationScope(entries, host, pluginId, presentation, ::refresh)
+}
 
+private fun VerifiedCapability.matchesRouteCapability(capability: String): Boolean =
+    if ('@' in capability) key == capability else id == capability
+
+private fun isPluginCaptureAvailable(): Boolean = try {
+    RemoteScreenCaptureRegistry.source?.isAvailable == true
+} catch (failure: IllegalStateException) {
+    Log.w("PluginCapabilitySettings", "屏幕采集状态读取失败", failure)
+    false
+}
+
+@Composable
+private fun PluginNotificationScope(
+    entries: List<VerifiedCapability>, host: ProductionPluginHost, pluginId: String,
+    presentation: SettingsPresentation, onRefresh: () -> Unit,
+) {
     // 采集范围按**原语**判定，而不是按插件 ID。
     //
     // `NotificationsReadPrimitive` 实际执行的是这一份全安装共享的采集策略，任何声明了
     // `kernel.notifications.read` 的提供者都受它约束。只按官方插件 ID 判定会让第三方通知
     // 提供者的详情页失去这个编辑入口，用户将无法配置真正生效的范围。
-    if (usesNotificationPrimitive) {
-        SectionLabel("通知采集范围")
-        SettingsSectionCard {
-            NotificationCollectionScreen(
-                policy = NotificationControlRegistry.policyPort(),
-                binding = NotificationControlRegistry.bindingPort(),
-                onBack = {},
-                presentation = presentation,
-                embedded = true,
-                onGrantChanged = { granted ->
-                    runCatching { host.syncNotificationCapabilitiesWithPolicyGrant(granted, targetPluginId = pluginId) }
-                    refresh()
-                },
-            )
-        }
+    if (entries.none { "kernel.notifications.read" in it.primitives }) return
+    SectionLabel("通知采集范围")
+    SettingsSectionCard {
+        NotificationCollectionScreen(
+            policy = NotificationControlRegistry.policyPort(),
+            binding = NotificationControlRegistry.bindingPort(),
+            onBack = {},
+            presentation = presentation,
+            embedded = true,
+            onGrantChanged = { granted ->
+                runCatching { host.syncNotificationCapabilitiesWithPolicyGrant(granted, targetPluginId = pluginId) }
+                onRefresh()
+            },
+        )
     }
-
 }
 
 private data class PluginPermissionRequests(val denied: Set<String>, val request: (String) -> Unit)

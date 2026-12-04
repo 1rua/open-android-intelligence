@@ -8,7 +8,6 @@ import com.openandroidintelligence.capability.SmsSendSubscriptionBinding
 import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.encrypted.store.*
 import com.openandroidintelligence.gateway.remote.facade.ControlRequestParser
-import com.openandroidintelligence.gateway.remote.facade.ParsedControlRequest
 import com.openandroidintelligence.gateway.remote.facade.PhoneControlBus
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields

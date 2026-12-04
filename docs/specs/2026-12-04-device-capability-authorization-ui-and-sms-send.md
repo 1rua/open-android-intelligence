@@ -94,17 +94,26 @@ Agent 可按需读取收件箱短信，使用请求级筛选。读取结果和�
 
 ## 文案审阅
 
-| 位置 | 中文文案 |
-| --- | --- |
-| 一级入口 | 屏幕、短信、通知、通话。开关状态沿用「已开启」「已关闭」。 |
-| 详情标题下方 | 已开启、未开启 |
-| 授权等级 | 只读、手动、自动 |
-| 模式简述 | 只允许读取。／操作前需要确认。／在权限就绪时自动执行。 |
-| 通知和短信配置 | 选择应用、已选择 N 个应用、通知主动推送、短信主动推送、全部、关键词、电话号码、添加 |
-| 系统权限卡 | 无障碍服务、短信读取、短信发送、短信 SIM 卡核验、通知使用权、通话记录读取。状态与按钮使用「已就绪」「未开启」「打开系统设置」。 |
-| 离线目标 | 离线 |
+| 位置 | 简体中文 | English |
+| --- | --- | --- |
+| 一级页 | 设备能力与授权／屏幕／短信／通知／通话 | Device capabilities and permissions / Screen / SMS / Notifications / Calls |
+| 一级页开关状态 | 已开启／已关闭 | Enabled / Off |
+| 一级页下方沿用的入口 | 更多／插件管理／管理插件 | More / Plugin management / Manage plugins |
+| 详情页生效状态 | 已开启／未开启 | Enabled / Not enabled |
+| 授权模式 | 只读／手动／自动 | Read-only / Manual / Automatic |
+| 模式简述 | 只允许读取。／操作前需要确认。／在权限就绪时自动执行。 | Reading only. / Confirm before each operation. / Run automatically when permissions are ready. |
+| 通知读取范围 | 通知读取范围／选择应用／已选择 N 个应用 | Notification reading scope / Select apps / N apps selected |
+| 应用列表 | 搜索应用名称或包名／取消全选／全选／反选／没有匹配的应用／不可用 | Search by app name or package / Deselect all / Select all / Invert selection / No matching apps / Unavailable |
+| 主动推送 | 通知主动推送／短信主动推送 | Notification proactive delivery / SMS proactive delivery |
+| 筛选选项与操作 | 全部／关键词／电话号码／添加／移除〈标签〉 | All / Keywords / Phone numbers / Add / Remove ‹tag› |
+| 目标树 | 推送目标／离线／不可用 | Delivery targets / Offline / Unavailable |
+| 目标树无名称时 | 未命名主机／未命名 Agent／未命名工作区 | Unnamed host / Unnamed agent / Unnamed workspace |
+| Android 系统权限 | 无障碍服务／读取短信／发送短信／读取电话状态／通知使用权／读取通话记录 | Accessibility service / Read SMS / Send SMS / Read phone state / Notification access / Read call history |
+| 系统权限卡状态及按钮 | 已就绪／未开启／打开系统设置 | Ready / Not enabled / Open system settings |
+| 手动发送确认 | 确认发送短信／系统默认短信卡／收件人／SIM 订阅／正文预览（共 N 字） | Confirm SMS / Default SMS SIM / Recipient / SIM subscription / Message preview (N characters) |
+| 首次授权取件 | 授权此设备读取这个目标的推送／来访设备指纹／主机指纹／主机／Agent／工作区／会话／未命名 | Allow this device to read deliveries for this target / Recipient fingerprint / Host fingerprint / Host / Agent / Workspace / Session / Unnamed |
 
-用户逐项审阅所有改动的展示文案及翻译。Android 页面从多语言资源读取文案，并复用已有文字的资源。
+文案审阅包括上表及资源中的完整标点和占位符。设置页见 [简体中文](../../apps/android/ui-resources/src/main/res/values/strings_capabilities.xml) 与 [English](../../apps/android/ui-resources/src/main/res/values-en/strings_capabilities.xml)。本机确认见 [简体中文](../../apps/android/screen-control/src/main/res/values/strings_remote_phone.xml) 与 [English](../../apps/android/screen-control/src/main/res/values-en/strings_remote_phone.xml)。
 
 ## 验收
 
