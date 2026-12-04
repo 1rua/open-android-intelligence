@@ -136,7 +136,10 @@ runs:
     - name: Install the Gradle wrapper
       shell: bash
       working-directory: apps/android
-      run: chmod +x gradlew
+      run: |
+        # GitHub Runner 使用官方地址下载同一版本的 Gradle。
+        sed -i 's#mirrors\.cloud\.tencent\.com/gradle/#services.gradle.org/distributions/#' gradle/wrapper/gradle-wrapper.properties
+        chmod +x gradlew
 
     - name: Run the lane
       shell: bash

@@ -454,7 +454,7 @@ class CapabilityGrantStatusChainTest {
             }
             compose.waitForIdle()
             compose.onNodeWithText("SCREEN_CONNECTION_REQUIRED", substring = true).assertDoesNotExist()
-            compose.onNodeWithText("系统权限或服务未就绪", substring = true).performScrollTo().assertIsDisplayed()
+            compose.waitForCapabilityStatus("系统权限或服务未就绪")
 
             // 模拟无障碍服务在系统设置开启后完成绑定并返回 App（ON_RESUME）。
             Settings.Secure.putString(
@@ -477,7 +477,7 @@ class CapabilityGrantStatusChainTest {
             Settings.Secure.putString(app.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, "")
             compose.runOnIdle { owner.resumeFromBackground() }
             compose.waitUntil(timeoutMillis = 5_000) { !ScreenHostRegistry.accessibilityConnected.value }
-            compose.onNodeWithText("系统权限或服务未就绪", substring = true).performScrollTo().assertIsDisplayed()
+            compose.waitForCapabilityStatus("系统权限或服务未就绪")
         } finally {
             app.pluginHost.installStore.installRoot.deleteRecursively()
             runCatching { app.pluginHost.reload() }
