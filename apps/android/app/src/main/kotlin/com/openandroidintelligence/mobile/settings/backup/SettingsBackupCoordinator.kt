@@ -260,11 +260,10 @@ class SettingsBackupCoordinator(
         return DevicePushSection(
             scope = PushScopeValue(
                 packageIds = configuration.notifications.scope.packageIds.sorted(),
+                notificationKeywords = configuration.notifications.scope.keywords.sorted(),
                 senderAddresses = configuration.sms.scope.senderAddresses.sorted(),
                 smsScopeMode = configuration.sms.scope.mode.name,
                 smsKeywords = configuration.sms.scope.keywords.sorted(),
-                notificationContent = configuration.notifications.scope.includeContent,
-                smsContent = configuration.sms.scope.includeContent,
             ),
             retentionHours = configuration.retentionHours,
             maxEvents = configuration.maxEvents,
@@ -903,7 +902,7 @@ private fun PushConfiguration.importing(section: DevicePushSection): PushConfigu
     notifications = notifications.copy(
         scope = notifications.scope.copy(
             packageIds = section.scope.packageIds.toSet(),
-            includeContent = section.scope.notificationContent,
+            keywords = section.scope.notificationKeywords.toSet(),
         ),
     ),
     sms = sms.copy(
@@ -911,7 +910,6 @@ private fun PushConfiguration.importing(section: DevicePushSection): PushConfigu
             senderAddresses = section.scope.senderAddresses.toSet(),
             mode = com.openandroidintelligence.kernel.SmsScopeMode.valueOf(section.scope.smsScopeMode),
             keywords = section.scope.smsKeywords.toSet(),
-            includeContent = section.scope.smsContent,
         ),
     ),
     retentionHours = section.retentionHours,

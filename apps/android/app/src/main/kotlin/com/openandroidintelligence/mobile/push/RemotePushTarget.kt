@@ -5,6 +5,17 @@ import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
 
+/** 四级展示名称随队列和选择保存，名称不参与投递身份。 */
+data class RemotePushTargetNames(
+    val host: String? = null,
+    val agent: String? = null,
+    val workspace: String? = null,
+    val session: String? = null,
+)
+
+/** 同账号下的 Host 与后端共同标识一个 Agent。 */
+data class RemotePushAgentKey(val origin: String, val accountId: String, val hostDeviceId: String, val backend: String)
+
 /** 用户明确选择的 Remote 会话；名称和短命 connectionId 均不是持久投递身份。 */
 data class RemotePushTarget(
     val origin: String,
@@ -19,6 +30,7 @@ data class RemotePushTarget(
     val backend: String,
     val workspaceId: String,
     val sessionId: String,
+    val names: RemotePushTargetNames = RemotePushTargetNames(),
 ) {
     init {
         ControlOrigin.fromCanonical(origin)
@@ -30,27 +42,45 @@ data class RemotePushTarget(
             Regex("sha256:[0-9a-f]{64}").matches(it)
         }) { "PUSH_REMOTE_TARGET_KEY_INVALID" }
     }
-    fun encode(): JsonValue = Json.of(mapOf("origin" to origin,"accountId" to accountId,"accountEpoch" to accountEpoch,
+
+    val identity: String by lazy(LazyThreadSafetyMode.PUBLICATION) { Json.sha256(encode()) }
+    val agentKey: RemotePushAgentKey get() = RemotePushAgentKey(origin, accountId, hostDeviceId, backend)
+
+    fun encode(): JsonValue.JObject = Json.of(mapOf("origin" to origin,"accountId" to accountId,"accountEpoch" to accountEpoch,
         "clientDeviceId" to clientDeviceId,"clientKeyFingerprint" to clientKeyFingerprint,
         "hostDeviceId" to hostDeviceId,"hostKeyFingerprint" to hostKeyFingerprint,
         "phoneHostDeviceId" to phoneHostDeviceId,"phoneHostKeyFingerprint" to phoneHostKeyFingerprint,
-        "backend" to backend,"workspaceId" to workspaceId,"sessionId" to sessionId))
-    fun endpoint(): PushEndpoint = PushEndpoint(origin,accountId,Json.sha256(encode()),null,this)
+        "backend" to backend,"workspaceId" to workspaceId,"sessionId" to sessionId)) as JsonValue.JObject
+
+    fun encodeStored(): JsonValue.JObject = JsonValue.JObject(encode().fields + ("names" to Json.of(mapOf(
+        "host" to names.host, "agent" to names.agent, "workspace" to names.workspace, "session" to names.session,
+    ))))
+
+    fun endpoint(): PushEndpoint = PushEndpoint(origin, accountId, identity, null, this)
+    fun sameIdentity(other: RemotePushTarget): Boolean = this === other || encode() == other.encode()
+    override fun equals(other: Any?): Boolean = other is RemotePushTarget && sameIdentity(other)
+    override fun hashCode(): Int = identity.hashCode()
+
     companion object {
         fun decode(value: JsonValue): RemotePushTarget {
             val row=value as? JsonValue.JObject ?: error("PUSH_REMOTE_TARGET_INVALID")
             fun text(key: String)=JsonFields.string(row,key) ?: error("PUSH_REMOTE_TARGET_INVALID")
             return RemotePushTarget(text("origin"),text("accountId"),JsonFields.long(row,"accountEpoch") ?: error("PUSH_REMOTE_TARGET_INVALID"),
                 text("clientDeviceId"),text("clientKeyFingerprint"),text("hostDeviceId"),text("hostKeyFingerprint"),
-                text("phoneHostDeviceId"),text("phoneHostKeyFingerprint"),text("backend"),text("workspaceId"),text("sessionId"))
+                text("phoneHostDeviceId"),text("phoneHostKeyFingerprint"),text("backend"),text("workspaceId"),text("sessionId"),
+                decodeNames(JsonFields.obj(JsonFields.field(row, "names")) ?: error("PUSH_REMOTE_TARGET_INVALID")))
+        }
+
+        private fun decodeNames(row: JsonValue.JObject): RemotePushTargetNames {
+            fun name(key: String) = JsonFields.string(row, key)
+            return RemotePushTargetNames(name("host"), name("agent"), name("workspace"), name("session"))
         }
     }
 }
 
-/** 仅借用当前已选择的真实会话；接口没有连接、切换或创建入口。 */
+/** 已验证精确工作区归属的目标会话。 */
 interface RemotePushSession {
     val target: RemotePushTarget
-    val label: String
     fun isCurrent(): Boolean
     /** 只传非秘密引用；接口没有token或正文入口。 */
     suspend fun notifyReference(requestId: String, reference: RemotePushReference, beforeSend: () -> Unit)
@@ -96,10 +126,14 @@ internal data class RemotePushRecipientApproval(
     val configurationDigest: String,
 ) {
     fun localParameters(): String {
-        val target=checkNotNull(endpoint.remoteTarget)
-        return Json.canonical(Json.of(mapOf("controllerDeviceId" to reader.controllerDeviceId,
-            "controllerKeyFingerprint" to reader.controllerKeyFingerprint,"origin" to target.origin,
-            "accountId" to target.accountId,"hostDeviceId" to target.hostDeviceId,"hostKeyFingerprint" to target.hostKeyFingerprint,
-            "backend" to target.backend,"workspaceId" to target.workspaceId,"sessionId" to target.sessionId)))
+        val target = checkNotNull(endpoint.remoteTarget)
+        return Json.canonical(Json.of(mapOf(
+            "readerKeyFingerprint" to reader.controllerKeyFingerprint,
+            "targetHostKeyFingerprint" to target.hostKeyFingerprint,
+            "targetHostName" to pushTargetName(target.names.host, target.hostDeviceId),
+            "targetAgentName" to pushTargetName(target.names.agent),
+            "workspaceName" to pushTargetName(target.names.workspace, target.workspaceId),
+            "sessionName" to pushTargetName(target.names.session, target.sessionId),
+        )))
     }
 }

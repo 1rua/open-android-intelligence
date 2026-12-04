@@ -66,6 +66,8 @@ internal fun SettingsPageScaffold(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     closeSemantics: Boolean = false,
+    topTitle: (@Composable () -> Unit)? = null,
+    topActions: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {},
     content: @Composable (PaddingValues) -> Unit,
 ) {
     val color = if (presentation == SettingsPresentation.SIDEBAR) {
@@ -77,7 +79,8 @@ internal fun SettingsPageScaffold(
         contentWindowInsets = if (presentation == SettingsPresentation.SIDEBAR) WindowInsets(0, 0, 0, 0) else WindowInsets.systemBars,
         topBar = {
             TopAppBar(
-                title = { Text(title) },
+                title = topTitle ?: { Text(title) },
+                actions = topActions,
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         if (closeSemantics) Icon(Icons.Default.Close, "关闭设置")

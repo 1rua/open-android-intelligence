@@ -42,13 +42,7 @@ class SettingsBackupCodecTest {
             agents = AgentsSection(mapOf("b".repeat(64) to "hermes")),
             capabilities = CapabilitiesSection(
                 mapOf(
-                    "plugin:org.example:${"c".repeat(64)}:capability:read" to CapabilityPolicyValue(
-                        mode = com.openandroidintelligence.kernel.CapabilityAuthorizationMode.READ_ONLY,
-                        allowedSources = listOf("+15550001111"),
-                        includeContent = false,
-                        smsScopeMode = com.openandroidintelligence.kernel.SmsScopeMode.PHONE_NUMBERS,
-                        smsKeywords = listOf("验证码"),
-                    ),
+                    "plugin:org.example:${"c".repeat(64)}:capability:read" to CapabilityPolicyValue(com.openandroidintelligence.kernel.CapabilityAuthorizationMode.READ_ONLY),
                 ),
             ),
             updates = UpdatesSection("STABLE"),
@@ -60,11 +54,10 @@ class SettingsBackupCodecTest {
             devicePush = DevicePushSection(
                 scope = PushScopeValue(
                     packageIds = listOf("com.example.chat"),
+                    notificationKeywords = listOf("提醒"),
                     senderAddresses = emptyList(),
                     smsScopeMode = "ALL",
                     smsKeywords = emptyList(),
-                    notificationContent = false,
-                    smsContent = true,
                 ),
                 retentionHours = 24,
                 maxEvents = 500,
@@ -83,6 +76,10 @@ class SettingsBackupCodecTest {
         assertEquals("1.2.3", document.appVersionName)
         assertEquals(45L, document.appVersionCode)
         assertTrue(document.ignoredFields.isEmpty())
+        assertFalse(text.contains("\"notificationContent\""))
+        assertFalse(text.contains("\"smsContent\""))
+        assertFalse(text.contains("\"allowedSources\""))
+        assertFalse(text.contains("\"includeContent\""))
 
         val restored = SettingsBackupSections.decode(document, setOf("EMBER", "INDIGO"))
         assertEquals(sections, restored)
@@ -242,13 +239,7 @@ class SettingsBackupCodecTest {
         val messageProcessing = MessageProcessingSection(delayMillis = 30_000)
         val policies = CapabilitiesSection(
             (1..400).associate { index ->
-                "plugin:example:$index" to CapabilityPolicyValue(
-                    mode = com.openandroidintelligence.kernel.CapabilityAuthorizationMode.MANUAL,
-                    allowedSources = emptyList(),
-                    includeContent = true,
-                    smsScopeMode = com.openandroidintelligence.kernel.SmsScopeMode.ALL,
-                    smsKeywords = emptyList(),
-                )
+                "plugin:example:$index" to CapabilityPolicyValue(com.openandroidintelligence.kernel.CapabilityAuthorizationMode.MANUAL)
             },
         )
         val text = SettingsBackupCodec.encode(

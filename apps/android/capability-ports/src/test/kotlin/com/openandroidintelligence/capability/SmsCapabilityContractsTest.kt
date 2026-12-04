@@ -38,11 +38,10 @@ class SmsCapabilityContractsTest {
     }
 
     @Test
-    fun sms_interval_exposes_only_manual_15_30_and_60_minutes() {
-        assertEquals(null, SmsSyncInterval.MANUAL.periodMs)
-        assertEquals(15 * 60 * 1000L, SmsSyncInterval.MINUTES_15.periodMs)
-        assertEquals(30 * 60 * 1000L, SmsSyncInterval.MINUTES_30.periodMs)
-        assertEquals(60 * 60 * 1000L, SmsSyncInterval.MINUTES_60.periodMs)
+    fun sms_send_native_request_accepts_only_concrete_subscriptions() {
+        assertEquals(0, SmsSendRequest(0, "+15550001", "测试").subscriptionId)
+        assertThrows(IllegalArgumentException::class.java) { SmsSendRequest(-1, "+15550001", "测试") }
+        assertThrows(IllegalArgumentException::class.java) { SmsSendRequest(Int.MAX_VALUE, "+15550001", "测试") }
     }
 
     @Test

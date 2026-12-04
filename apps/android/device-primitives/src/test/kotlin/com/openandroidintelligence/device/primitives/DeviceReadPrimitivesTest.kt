@@ -13,34 +13,6 @@ import org.junit.Test
 class DeviceReadPrimitivesTest {
     private val context = LocalGrantContext("verified.plugin", "account", "pairing", "request-id")
 
-    @Test
-    fun sms_send_rechecks_permission_and_final_system_effect_fence() = runBlocking {
-        var permission = false
-        var fenceChecks = 0
-        val primitive = SmsSendPrimitive(
-            sender = AndroidSmsSendProvider {
-                object : SmsSendPort {
-                    override fun divideMessage(text: String) = listOf("secret")
-                    override fun sendMultipartTextMessage(recipient: String, parts: List<String>, beforeSystemEffect: SmsSendBeforeSystemEffect, callback: SmsSegmentCallback): AutoCloseable {
-                    beforeSystemEffect.check()
-                        callback.onResult(0, android.app.Activity.RESULT_OK)
-                        return AutoCloseable { }
-                    }
-                }
-            },
-            beforeSystemEffect = { _, _ -> fenceChecks++ },
-            permissionGranted = { permission },
-        )
-        assertThrows(CapabilityDenied::class.java) { runBlocking { primitive.invoke(context, "{}".encodeToByteArray()) } }
-        permission = true
-        val result = primitive.invoke(
-            context,
-            "{\"subscriptionId\":2,\"recipient\":\"+15550001\",\"text\":\"secret\"}".encodeToByteArray(),
-        )
-        assertEquals("sent", JsonFields.string(JsonFields.obj(Json.parse(result.decodeToString())), "status"))
-        assertEquals(1, fenceChecks)
-    }
-
     @Test fun notification_readiness_distinguishes_os_permission_local_policy_and_listener_connection() {
         val (authority, collector) = notifications(granted = false)
         var permission = false
@@ -62,7 +34,12 @@ class DeviceReadPrimitivesTest {
         var requested: SmsInboxQuery? = null
         val primitive = SmsReadPrimitive(SmsInboxReader { query ->
             requested = query
-            listOf(SmsInboxRow(42, "thread", "bank", "balance", 1700, true, null))
+            listOf(
+                SmsInboxRow(41, "thread", "other", "balance", 1900, true, null),
+                SmsInboxRow(40, "thread", "bank", "notice", 1800, true, null),
+                SmsInboxRow(39, "thread", "bank", "balance", 999, true, null),
+                SmsInboxRow(42, "thread", "bank", "balance is 100", 1700, true, null),
+            )
         }) { true }
         KernelPrimitiveRegistry.register(primitive)
         try {
@@ -72,7 +49,8 @@ class DeviceReadPrimitivesTest {
             assertEquals("balance", requested!!.textQuery)
             assertEquals(1000L, requested!!.history.fromEpochMs)
             assertEquals(1, requested!!.history.maxRecords)
-            assertEquals("balance", JsonFields.string(records.single(), "text"))
+            assertTrue(requested!!.includeBody)
+            assertEquals("balance is 100", JsonFields.string(records.single(), "text"))
         } finally { KernelPrimitiveRegistry.unregister(primitive) }
     }
 
@@ -152,43 +130,29 @@ class DeviceReadPrimitivesTest {
         Unit
     }
 
-    @Test fun smsMetadataKeywordScopeOnlyReturnsMatchingMetadataAndRemoteFiltersNarrowIt() = runBlocking {
-        var requested: SmsInboxQuery? = null
-        val primitive = SmsReadPrimitive(SmsInboxReader { query ->
-            requested = query
+    @Test fun smsBodyQueryMatchesIgnoringCaseAndReturnsFullBody() = runBlocking {
+        val primitive = SmsReadPrimitive(SmsInboxReader {
             listOf(SmsInboxRow(1, null, "BANK", "CODE apple", 100, false, null),
                 SmsInboxRow(2, null, "BANK", "unrelated apple", 101, false, null),
                 SmsInboxRow(3, null, "OTHER", "CODE apple", 102, false, null),
                 SmsInboxRow(4, null, "BANK", "code pear", 103, false, null))
         }) { true }
-        val records = invoke(primitive,
-            """{"smsScopeMode":"KEYWORDS","smsKeywords":["absent","code"],"senders":["BANK"],"includeContent":false}""")
+        val records = invoke(primitive, """{"senders":["BANK"],"query":"cOdE"}""")
         assertEquals(listOf("1", "4"), records.map { JsonFields.string(it, "id") })
-        assertTrue(records.all { JsonFields.field(it, "text") == JsonValue.JNull })
-        assertFalse(requested!!.includeBody)
-        assertFalse(requested!!.allSenders)
-        assertEquals(setOf("absent", "code"), requested!!.keywords)
-        val content = invoke(primitive,
-            """{"smsScopeMode":"KEYWORDS","smsKeywords":["code"],"senders":["BANK"],"query":"apple"}""")
-        assertEquals(listOf("1"), content.map { JsonFields.string(it, "id") })
+        assertEquals(listOf("CODE apple", "code pear"), records.map { JsonFields.string(it, "text") })
     }
 
-    @Test fun smsEmptyExplicitModesAndMetadataBodySearchNeverQueryAndNumbersMatchExactly() = runBlocking {
-        var calls = 0
+    @Test fun smsEmptyFiltersReadAllAndExplicitSendersMatchExactly() = runBlocking {
         val primitive = SmsReadPrimitive(SmsInboxReader {
-            calls++
-            listOf(SmsInboxRow(1, null, "BANK-ID", "body", 100, false, null),
-                SmsInboxRow(2, null, "bank-id", "body", 101, false, null))
+            listOf(SmsInboxRow(1, null, "BANK-ID", "first body", 100, false, null),
+                SmsInboxRow(2, null, "bank-id", "second body", 101, false, null))
         }) { true }
-        for (mode in listOf("KEYWORDS", "PHONE_NUMBERS"))
-            assertTrue(invoke(primitive, """{"smsScopeMode":"$mode"}""").isEmpty())
-        assertEquals(0, calls)
-        assertThrows(CapabilityDenied::class.java) {
-            runBlocking { invoke(primitive, """{"includeContent":false,"query":"body"}""") }
-        }
-        assertEquals(0, calls)
-        val numbers = invoke(primitive, """{"smsScopeMode":"PHONE_NUMBERS","smsPhoneNumbers":["BANK-ID"]}""")
-        assertEquals(listOf("1"), numbers.map { JsonFields.string(it, "id") })
+        val all = invoke(primitive, """{"senders":[],"query":""}""")
+        assertEquals(listOf("first body", "second body"), all.map { JsonFields.string(it, "text") })
+
+        val selected = invoke(primitive, """{"senders":["BANK-ID"]}""").single()
+        assertEquals("1", JsonFields.string(selected, "id"))
+        assertEquals("first body", JsonFields.string(selected, "text"))
     }
 
     @Test fun smsReaderScanLimitIsAnExplicitFailureNotPartialContent() {

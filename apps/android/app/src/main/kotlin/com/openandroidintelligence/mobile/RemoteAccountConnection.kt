@@ -12,6 +12,7 @@ import com.openandroidintelligence.gateway.remote.runtime.RemoteClientFailure
 import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountConnectionState
 import com.openandroidintelligence.gateway.remote.runtime.RemoteDataConnectionClosure
 import com.openandroidintelligence.gateway.remote.runtime.RemoteHostConnectionState
+import com.openandroidintelligence.gateway.remote.runtime.RemotePushPeerChannel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -45,6 +46,8 @@ interface RemoteAccountConnection {
     suspend fun restore(): RemoteActiveAccount?
     suspend fun listHosts(): List<RemoteHostDevice>
     suspend fun connect(hostDeviceId: String): RemoteRpcChannel
+    suspend fun <T> withPushHost(account: RemoteActiveAccount, hostDeviceId: String, action: suspend (RemotePushPeerChannel) -> T): T =
+        error("REMOTE_PUSH_CONNECTION_UNAVAILABLE")
     fun authenticatedPeer(connectionId: String): AuthenticatedRemotePeer
     suspend fun logout()
     /** 网络恢复或前台恢复时打断退避；实施方负责合并重复唤醒。 */
@@ -98,6 +101,8 @@ internal class ProductionRemoteAccountConnection(context: Context, scope: Corout
     override suspend fun restore() = runtime.restore()
     override suspend fun listHosts() = runtime.listHosts()
     override suspend fun connect(hostDeviceId: String) = runtime.connect(hostDeviceId)
+    override suspend fun <T> withPushHost(account: RemoteActiveAccount, hostDeviceId: String, action: suspend (RemotePushPeerChannel) -> T): T =
+        runtime.withPushHost(account, hostDeviceId, action)
     override fun authenticatedPeer(connectionId: String) = runtime.authenticatedPeer(connectionId)
     override suspend fun logout() = runtime.logout()
     override fun refreshControlConnection() = runtime.refreshControlConnection()

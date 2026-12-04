@@ -33,7 +33,7 @@ class CapabilityAuthorizationControlsTest {
     private val control = "org.example.device.control@1.0.0"
 
     @Test fun modesRemainConfigurableWithoutAConnectionAndDoNotTurnADisabledCapabilityOn() {
-        val original = CapabilityPolicy(enabled = false, allowedSources = setOf("TEST-SENDER"), includeContent = false)
+        val original = CapabilityPolicy(enabled = false)
         var saved = original
         compose.setContent {
             var policy by remember { mutableStateOf(saved) }

@@ -23,19 +23,16 @@ class SmsPushScopeTest {
         }
     private fun sms(id: Long, sender: String = "sender", body: String? = "code secret body") =
         PushSms(id, clock.epoch, sender, body)
-    private fun keywords(values: Set<String>, content: Boolean = true) = SmsPushScope(
-        allSenders = false, includeContent = content, mode = SmsScopeMode.KEYWORDS, keywords = values)
+    private fun keywords(values: Set<String>) = SmsPushScope(mode = SmsScopeMode.KEYWORDS, keywords = values)
 
-    @Test fun newDefaultAndLegacyConstructorsRemainIndependentAndExact() {
+    @Test fun allAndPhoneNumberModesRemainIndependentAndExact() {
         assertEquals(SmsScopeMode.ALL, SmsPushScope().mode)
-        assertTrue(SmsPushScope().allSenders)
         assertFalse(PushConfiguration().sms.enabled)
-        val old = runtime(SmsPushScope(setOf("BANK-ID", "+86 13800000000")))
-        assertEquals(PushCaptureStatus.ENQUEUED, old.onSms(sms(1, "BANK-ID")).status)
-        assertEquals(PushCaptureStatus.OUT_OF_SCOPE, old.onSms(sms(2, "bank-id")).status)
-        assertEquals(PushCaptureStatus.OUT_OF_SCOPE, old.onSms(sms(3, "+8613800000000")).status)
-        assertEquals(SmsScopeMode.PHONE_NUMBERS, SmsPushScope(allSenders = false).mode)
-        val empty = runtime(SmsPushScope(allSenders = false))
+        val phone = runtime(SmsPushScope(setOf("BANK-ID", "+86 13800000000")))
+        assertEquals(PushCaptureStatus.ENQUEUED, phone.onSms(sms(1, "BANK-ID")).status)
+        assertEquals(PushCaptureStatus.OUT_OF_SCOPE, phone.onSms(sms(2, "bank-id")).status)
+        assertEquals(PushCaptureStatus.OUT_OF_SCOPE, phone.onSms(sms(3, "+8613800000000")).status)
+        val empty = runtime(SmsPushScope(mode = SmsScopeMode.PHONE_NUMBERS))
         assertFalse(empty.isCollectionAllowed(PushKind.SMS))
         assertEquals(PushCaptureStatus.OUT_OF_SCOPE, empty.onSms(sms(4)).status)
     }
@@ -51,13 +48,13 @@ class SmsPushScopeTest {
         assertEquals(4, runtime.snapshot().pendingRevocations)
     }
 
-    @Test fun metadataProofSurvivesRestartButNeverEntersDeliveredPayload() = runBlocking {
+    @Test fun fullBodyAndInternalProofSurviveRestartWhileOnlyBodyIsDelivered() = runBlocking {
         val memory = InMemoryOutboxPersistence()
-        val original = runtime(keywords(setOf("CODE", "unused"), false), memory)
+        val original = runtime(keywords(setOf("CODE", "unused")), memory)
         val captured = original.onSms(sms(1))
         val saved = store(memory).load().events.single()
         assertEquals(setOf("CODE"), saved.smsMatchedKeywords)
-        assertFalse(saved.event.payloadJson.contains("secret body"))
+        assertTrue(saved.event.payloadJson.contains("code secret body"))
         assertFalse(saved.event.payloadJson.contains("matchedKeywords"))
         assertFalse(saved.event.payloadJson.contains("CODE"))
         val restarted = DevicePushRuntime(store(memory), PushSystemAccess { true }, clock)
@@ -67,21 +64,21 @@ class SmsPushScopeTest {
         assertTrue(transport.deliveries.all { it.event.eventId == captured.eventId && it.event.payloadJson == saved.event.payloadJson })
         assertEquals("delivery", store(memory).load().events.single().targets[endpoint])
         val cursor = restarted.smsCursor()
-        restarted.configure(configuration(keywords(setOf("code", "new-condition"), false)))
+        restarted.configure(configuration(keywords(setOf("code", "new-condition"))))
         assertEquals(1, restarted.snapshot().queuedEvents)
         assertEquals(cursor, restarted.smsCursor())
-        restarted.configure(configuration(keywords(setOf("new-condition"), false)))
+        restarted.configure(configuration(keywords(setOf("new-condition"))))
         assertEquals(0, restarted.snapshot().queuedEvents)
         assertEquals(cursor, restarted.smsCursor())
         assertEquals(setOf(captured.eventId), restarted.pendingRevocations().single().eventIds)
     }
 
-    @Test fun legacyMetadataWithoutProofIsRevokedWhenChangingToKeywords() {
-        val runtime = runtime(SmsPushScope(includeContent = false))
-        val first = runtime.onSms(sms(1))
+    @Test fun switchingFromAllRechecksQueuedBodyWithoutRewindingCursor() {
+        val runtime = runtime(SmsPushScope())
+        val first = runtime.onSms(sms(1, body = "没有匹配内容"))
         assertEquals(1, runtime.snapshot().queuedEvents)
         val cursor = runtime.smsCursor()
-        runtime.configure(configuration(keywords(setOf("code"), false)))
+        runtime.configure(configuration(keywords(setOf("code"))))
         assertEquals(0, runtime.snapshot().queuedEvents)
         assertEquals(setOf(first.eventId), runtime.pendingRevocations().single().eventIds)
         assertEquals(cursor, runtime.smsCursor())
@@ -165,11 +162,11 @@ class SmsPushScopeTest {
     }
 
     @Test fun rejectedRowsAdvanceOnlyTheCurrentScopeCursorAndNeverRewindItOnEdits() {
-        val scope = keywords(setOf("code"), false)
+        val scope = keywords(setOf("code"))
         val runtime = runtime(scope)
         assertTrue(runtime.advanceSmsCursor(PushSmsCursor(128, clock.epoch), scope))
         val cursor = runtime.smsCursor()
-        val changed = keywords(setOf("other"), false)
+        val changed = keywords(setOf("other"))
         runtime.configure(configuration(changed))
         assertEquals(cursor, runtime.smsCursor())
         assertFalse(runtime.advanceSmsCursor(PushSmsCursor(129, clock.epoch), scope))

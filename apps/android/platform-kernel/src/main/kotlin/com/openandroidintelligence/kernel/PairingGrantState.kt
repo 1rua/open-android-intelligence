@@ -91,7 +91,7 @@ data class PairingGrantState(
     }
 
     companion object {
-        const val CURRENT_AUTHORIZATION_MODEL = 4
+        const val CURRENT_AUTHORIZATION_MODEL = 5
 
         /** Legacy representation accepted only by migration readers, never an execution permit. */
         fun legacy(pairingId: String, revision: Long = 0L) = PairingGrantState(
@@ -149,25 +149,33 @@ class PairingGrantStateHolder(
     fun bind(nextBinding: PairingGrantBinding, connectionCurrent: () -> Boolean = { true }) {
         boundGrant = null
         _state.value = _state.value?.copy(pairingId = INSTALLATION_POLICY_ID)
-        var loaded = loadPolicy(nextBinding)
-        if (loaded.localError == "LOCAL_AUTHORIZATION_UPDATE_INCOMPLETE") {
-            // Recover an interrupted transaction to manual mode without expanding data access.
-            // Explicit off decisions and saved scopes survive; a failed audit remains a deny barrier.
-            val recovered = loaded.copy(localError = null,
-                capabilityPolicies = loaded.capabilityPolicies.mapValues { (_, policy) ->
-                    policy.copy(mode = CapabilityAuthorizationMode.MANUAL)
-                }).revisedFrom(loaded)
-            loaded = try {
-                audit.record("platform", nextBinding.accountId, nextBinding.pairingId,
-                    "capability.policy.recovered", AuditOutcome.ALLOWED, "policy-recovery-${recovered.revision}")
-                store.save(nextBinding, recovered)
-                recovered
-            } catch (_: Exception) { loaded }
-        }
+        val loaded = recoverInterruptedPolicyWrite(loadPolicy(nextBinding), nextBinding)
         if (loaded.localError == null) {
             boundGrant = BoundGrant(nextBinding, loaded, connectionCurrent)
             _state.value = loaded
         } else _state.value = loaded.copy(pairingId = INSTALLATION_POLICY_ID)
+    }
+
+    // 恢复当前格式中断的写入，保留只读和关闭决定，自动模式降为手动。
+    private fun recoverInterruptedPolicyWrite(state: PairingGrantState, binding: PairingGrantBinding): PairingGrantState {
+        if (state.localError != "LOCAL_AUTHORIZATION_UPDATE_INCOMPLETE") return state
+        val policies = state.capabilityPolicies.mapValues { (_, policy) ->
+            if (policy.mode == CapabilityAuthorizationMode.AUTOMATIC) policy.copy(mode = CapabilityAuthorizationMode.MANUAL)
+            else policy
+        }
+        val recovered = state.copy(localError = null, capabilityPolicies = policies).revisedFrom(state)
+        return try {
+            audit.record("platform", binding.accountId, binding.pairingId,
+                "capability.policy.recovered", AuditOutcome.ALLOWED, "policy-recovery-${recovered.revision}")
+            store.save(binding, recovered)
+            recovered
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (failure: IllegalStateException) {
+            java.util.logging.Logger.getLogger(PairingGrantStateHolder::class.java.name)
+                .log(java.util.logging.Level.WARNING, "未能恢复中断的本机能力策略写入", failure)
+            state
+        }
     }
 
     fun capabilityPolicy(key: String): CapabilityPolicy =
@@ -177,12 +185,12 @@ class PairingGrantStateHolder(
     @Synchronized
     fun updateCapabilityPolicy(key: String, policy: CapabilityPolicy): PairingGrantState {
         require(key.isNotBlank())
-        return update { it.copy(capabilityPolicies = it.capabilityPolicies + (key to policy.freeze())) }
+        return update { it.copy(capabilityPolicies = it.capabilityPolicies + (key to policy)) }
     }
 
     @Synchronized
     fun updateCapabilityPolicies(policies: Map<String, CapabilityPolicy>): PairingGrantState =
-        update { it.copy(capabilityPolicies = it.capabilityPolicies + policies.mapValues { (_, p) -> p.freeze() }) }
+        update { it.copy(capabilityPolicies = it.capabilityPolicies + policies.toMap()) }
 
     /**
      * 用给定映射**整体替换**能力策略表。
@@ -193,7 +201,7 @@ class PairingGrantStateHolder(
      */
     @Synchronized
     fun replaceCapabilityPolicies(policies: Map<String, CapabilityPolicy>): PairingGrantState =
-        update { it.copy(capabilityPolicies = policies.mapValues { (_, p) -> p.freeze() }) }
+        update { it.copy(capabilityPolicies = policies.toMap()) }
 
     fun recordRequestDecision(requestId: String, accountId: String, pairingId: String, action: String, allowed: Boolean) {
         audit.record("platform", accountId, pairingId, action,

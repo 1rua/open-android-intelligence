@@ -22,7 +22,7 @@ class IndependentConnectionDiscoveryTest {
             val endpoint = PushEndpoint("healthy-core", "healthy-account", "receiver", 1)
             val local = DevicePushRuntime(EncryptedPushStateStore("discovery-$cycleBudget",
                 InMemoryOutboxPersistence(), SecretKeySpec(ByteArray(32) { 7 }, "AES")), PushSystemAccess { true }, TestPushClock())
-            local.configure(PushConfiguration(sms = SmsPushSettings(true, SmsPushScope(allSenders = true), setOf(endpoint))))
+            local.configure(PushConfiguration(sms = SmsPushSettings(true, SmsPushScope(), setOf(endpoint))))
             local.onLoginStateChanged(true)
             local.onSms(PushSms(1, TestPushClock().epoch, "sender", "synthetic body"))
             val started = mutableSetOf<String>()
@@ -70,7 +70,7 @@ class IndependentConnectionDiscoveryTest {
         val healthyEndpoint = PushEndpoint("healthy-core", "healthy-account", "healthy-receiver", 1)
         val local = DevicePushRuntime(EncryptedPushStateStore("independent-drains", InMemoryOutboxPersistence(),
             SecretKeySpec(ByteArray(32) { 7 }, "AES")), PushSystemAccess { true }, TestPushClock())
-        local.configure(PushConfiguration(sms = SmsPushSettings(true, SmsPushScope(allSenders = true), setOf(slowEndpoint, healthyEndpoint))))
+        local.configure(PushConfiguration(sms = SmsPushSettings(true, SmsPushScope(), setOf(slowEndpoint, healthyEndpoint))))
         local.onLoginStateChanged(true)
         local.onSms(PushSms(1, TestPushClock().epoch, "sender", "synthetic body"))
         val slowStarted = CompletableDeferred<Unit>()

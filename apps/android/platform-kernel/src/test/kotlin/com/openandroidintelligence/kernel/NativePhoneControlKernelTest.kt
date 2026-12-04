@@ -14,24 +14,22 @@ class NativePhoneControlKernelTest {
         ControlTaskScope(access.principal, "task", 1, "process"), "request-native-00001"), access, "sha256:" + "c".repeat(64), {}, {})
     @Test fun 三档本机策略分别裁决屏幕读图和操控() {
         val holder = PairingGrantStateHolder(InMemoryPairingGrantStore(), AndroidAuditStore())
-        val binding = RemoteCapabilityBinding(access()) { true }; holder.attachRemoteConnection(binding)
-        val primitives = setOf("kernel.screen.read", "kernel.screen.capture", "kernel.screen.control")
-        var mode = CapabilityAuthorizationMode.MANUAL
+        val binding = RemoteCapabilityBinding(access()) { true }
+        holder.attachRemoteConnection(binding)
+        val control = "kernel.screen.control"
+        val primitives = setOf("kernel.screen.read", "kernel.screen.capture", control)
+        var writePolicy = CapabilityPolicy(enabled = false, mode = CapabilityAuthorizationMode.READ_ONLY)
         val kernel = NativePhoneControlKernel(holder, holder.authorization, { primitives }, { primitives },
-            { CapabilityPolicy(mode = mode) }, { false })
-        val read = ControlOperation.DumpTree(ScreenReadQuery())
-        val control = ControlOperation.Screen("snapshot", ScreenAction.Global("back"))
+            { if (it == control) writePolicy else CapabilityPolicy(mode = CapabilityAuthorizationMode.READ_ONLY) }, { false })
+        val action = ControlOperation.Screen("snapshot", ScreenAction.Global("back"))
         val context = request(binding.access)
-        assertEquals(CapabilityAuthorization.AwaitingConfirmation, kernel.evaluate(context, binding, read))
-        assertEquals(CapabilityAuthorization.AwaitingConfirmation, kernel.evaluate(context, binding, ControlOperation.CaptureSom))
-        assertEquals(CapabilityAuthorization.AwaitingConfirmation, kernel.evaluate(context, binding, control))
-
-        for (readMode in listOf(CapabilityAuthorizationMode.READ_ONLY, CapabilityAuthorizationMode.AUTOMATIC)) {
-            mode = readMode
-            assertEquals(CapabilityAuthorization.Allowed(), kernel.evaluate(context, binding, read))
-            assertEquals(CapabilityAuthorization.Allowed(), kernel.evaluate(context, binding, ControlOperation.CaptureSom))
-            assertEquals(CapabilityAuthorization.AwaitingConfirmation, kernel.evaluate(context, binding, control))
-        }
+        assertEquals(CapabilityAuthorization.Allowed(), kernel.evaluate(context, binding, ControlOperation.DumpTree(ScreenReadQuery())))
+        assertEquals(CapabilityAuthorization.Allowed(), kernel.evaluate(context, binding, ControlOperation.CaptureSom))
+        assertEquals(CapabilityAuthorization.Denied("LOCAL_CAPABILITY_DISABLED"), kernel.evaluate(context, binding, action))
+        writePolicy = CapabilityPolicy(mode = CapabilityAuthorizationMode.MANUAL)
+        assertEquals(CapabilityAuthorization.AwaitingConfirmation, kernel.evaluate(context, binding, action))
+        writePolicy = CapabilityPolicy(mode = CapabilityAuthorizationMode.AUTOMATIC)
+        assertEquals(CapabilityAuthorization.Allowed(), kernel.evaluate(context, binding, action))
     }
 
     @Test fun 读取自动允许不授予独立的截图权限() {

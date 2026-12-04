@@ -287,60 +287,20 @@ data class AgentsSection(val selectedByProfile: Map<String, String>) {
     }
 }
 
-/**
- * 单条能力策略。刻意不含 `enabled`：导入永远不会打开某能力的总开关，
- * 只替换「授权模式 + 读取范围」，与现有能力授权机制保持一致。
- */
-data class CapabilityPolicyValue(
-    val mode: CapabilityAuthorizationMode,
-    val allowedSources: List<String>,
-    val includeContent: Boolean,
-    val smsScopeMode: SmsScopeMode,
-    val smsKeywords: List<String>,
-) {
-    fun encode(): JsonValue.JObject = JsonValue.JObject(
-        listOf(
-            "mode" to Json.of(mode.name),
-            "allowedSources" to Json.of(allowedSources),
-            "includeContent" to Json.of(includeContent),
-            "smsScopeMode" to Json.of(smsScopeMode.name),
-            "smsKeywords" to Json.of(smsKeywords),
-        ),
-    )
+/** 备份只保存授权模式，导入时保留本机总开关。 */
+data class CapabilityPolicyValue(val mode: CapabilityAuthorizationMode) {
+    fun encode(): JsonValue.JObject = JsonValue.JObject(listOf("mode" to Json.of(mode.name)))
 
-    /** 与本机现值合并：总开关 `enabled` 沿用本机，不被文件改写。 */
-    fun appliedTo(local: CapabilityPolicy): CapabilityPolicy = CapabilityPolicy(
-        enabled = local.enabled,
-        mode = mode,
-        allowedSources = allowedSources.toSet(),
-        includeContent = includeContent,
-        smsScopeMode = smsScopeMode,
-        smsKeywords = smsKeywords.toSet(),
-    )
+    fun appliedTo(local: CapabilityPolicy): CapabilityPolicy = local.copy(mode = mode)
 
     companion object {
-        fun of(policy: CapabilityPolicy) = CapabilityPolicyValue(
-            mode = policy.mode,
-            allowedSources = policy.allowedSources.sorted(),
-            includeContent = policy.includeContent,
-            smsScopeMode = policy.smsScopeMode,
-            smsKeywords = policy.smsKeywords.sorted(),
-        )
+        fun of(policy: CapabilityPolicy) = CapabilityPolicyValue(policy.mode)
 
         fun decode(obj: JsonValue.JObject, path: String): CapabilityPolicyValue {
             val mode = BackupFields.string(obj, "mode") ?: throw formatError("$path.mode", "缺失。")
-            val scopeMode = BackupFields.string(obj, "smsScopeMode") ?: SmsScopeMode.ALL.name
-            return CapabilityPolicyValue(
-                mode = CapabilityAuthorizationMode.valueOf(
-                    requireOneOf(mode, CapabilityAuthorizationMode.entries.map { it.name }, "$path.mode"),
-                ),
-                allowedSources = BackupFields.strings(obj, "allowedSources").orEmpty(),
-                includeContent = BackupFields.boolean(obj, "includeContent") ?: true,
-                smsScopeMode = SmsScopeMode.valueOf(
-                    requireOneOf(scopeMode, SmsScopeMode.entries.map { it.name }, "$path.smsScopeMode"),
-                ),
-                smsKeywords = BackupFields.strings(obj, "smsKeywords").orEmpty(),
-            )
+            return CapabilityPolicyValue(CapabilityAuthorizationMode.valueOf(
+                requireOneOf(mode, CapabilityAuthorizationMode.entries.map { it.name }, "$path.mode"),
+            ))
         }
     }
 }
@@ -508,20 +468,18 @@ data class NotificationCollectionSection(
 
 data class PushScopeValue(
     val packageIds: List<String>,
+    val notificationKeywords: List<String>,
     val senderAddresses: List<String>,
     val smsScopeMode: String,
     val smsKeywords: List<String>,
-    val notificationContent: Boolean,
-    val smsContent: Boolean,
 ) {
     fun encode(): JsonValue.JObject = JsonValue.JObject(
         listOf(
             "packageIds" to Json.of(packageIds),
+            "notificationKeywords" to Json.of(notificationKeywords),
             "senderAddresses" to Json.of(senderAddresses),
             "smsScopeMode" to Json.of(smsScopeMode),
             "smsKeywords" to Json.of(smsKeywords),
-            "notificationContent" to Json.of(notificationContent),
-            "smsContent" to Json.of(smsContent),
         ),
     )
 
@@ -530,16 +488,18 @@ data class PushScopeValue(
 
     companion object {
         fun decode(section: JsonValue.JObject): PushScopeValue = PushScopeValue(
-            packageIds = BackupFields.strings(section, "packageIds").orEmpty(),
-            senderAddresses = BackupFields.strings(section, "senderAddresses").orEmpty(),
+            packageIds = scopeValues(section, "packageIds"),
+            notificationKeywords = scopeValues(section, "notificationKeywords"),
+            senderAddresses = scopeValues(section, "senderAddresses"),
             smsScopeMode = requireOneOf(
-                BackupFields.string(section, "smsScopeMode") ?: SmsScopeMode.ALL.name,
-                SmsScopeMode.entries.map { it.name }, "devicePush.smsScopeMode",
+                BackupFields.string(section, "smsScopeMode") ?: throw formatError("devicePush.scope.smsScopeMode", "缺失。"),
+                SmsScopeMode.entries.map { it.name }, "devicePush.scope.smsScopeMode",
             ),
-            smsKeywords = BackupFields.strings(section, "smsKeywords").orEmpty(),
-            notificationContent = BackupFields.boolean(section, "notificationContent") ?: true,
-            smsContent = BackupFields.boolean(section, "smsContent") ?: true,
+            smsKeywords = scopeValues(section, "smsKeywords"),
         )
+
+        private fun scopeValues(section: JsonValue.JObject, key: String): List<String> =
+            BackupFields.strings(section, key) ?: throw formatError("devicePush.scope.$key", "缺失。")
     }
 }
 

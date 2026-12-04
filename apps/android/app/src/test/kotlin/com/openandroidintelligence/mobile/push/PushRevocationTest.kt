@@ -14,7 +14,7 @@ class PushRevocationTest {
     private val clock = TestPushClock()
     private fun configuration(endpoints: Set<PushEndpoint> = setOf(endpoint)) = PushConfiguration(
         NotificationPushSettings(true, NotificationPushScope(setOf("test.app")), endpoints),
-        SmsPushSettings(true, SmsPushScope(allSenders = true), endpoints),
+        SmsPushSettings(true, SmsPushScope(), endpoints),
     )
     private fun runtime(persistence: InMemoryOutboxPersistence = InMemoryOutboxPersistence()) =
         DevicePushRuntime(EncryptedPushStateStore("revocation-installation", persistence, key), PushSystemAccess { true }, clock)

@@ -3,6 +3,9 @@ package com.openandroidintelligence.mobile.push
 import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.encrypted.store.EncryptedOutboxPersistence
 import com.openandroidintelligence.encrypted.store.InMemoryOutboxPersistence
+import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.gateway.schema.JsonFields
+import com.openandroidintelligence.gateway.schema.JsonValue
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -14,7 +17,8 @@ class RemotePushRecipientAuthorizationTest {
     private val clock=TestPushClock()
     private val disk=InMemoryOutboxPersistence()
     private val target=RemotePushTarget("https://remote.example","owner",3,"phone-client","sha256:"+"1".repeat(64),
-        "desktop-host","sha256:"+"2".repeat(64),"phone-host","sha256:"+"3".repeat(64),"harness","workspace","session")
+        "desktop-host","sha256:"+"2".repeat(64),"phone-host","sha256:"+"3".repeat(64),"harness","workspace","session",
+        RemotePushTargetNames("工作电脑", "DSH", "项目空间", "接收会话"))
     private fun reader(id: String="desktop-client")=RemoteControlPrincipal(ControlOrigin.fromCanonical(target.origin),target.accountId,id,
         target.phoneHostDeviceId,"sha256:"+"4".repeat(64),target.phoneHostKeyFingerprint)
     private fun access(id: String="desktop-client")=ControlAccessBinding(reader(id),3,"connection-$id",1)
@@ -56,8 +60,15 @@ class RemotePushRecipientAuthorizationTest {
         assertTrue(runCatching { read(runtime,op) }.isFailure)
         var detail=""
         authorize(runtime,op,confirm={detail=it;true})
-        assertTrue(detail.contains("desktop-client"));assertTrue(detail.contains(target.hostKeyFingerprint))
-        assertTrue(detail.contains(target.backend));assertTrue(detail.contains(target.workspaceId));assertTrue(detail.contains(target.sessionId))
+        val display = Json.parse(detail) as JsonValue.JObject
+        assertEquals(reader().controllerKeyFingerprint, JsonFields.string(display, "readerKeyFingerprint"))
+        assertEquals(target.hostKeyFingerprint, JsonFields.string(display, "targetHostKeyFingerprint"))
+        assertEquals(target.names.host, JsonFields.string(display, "targetHostName"))
+        assertEquals(target.names.agent, JsonFields.string(display, "targetAgentName"))
+        assertEquals(target.names.workspace, JsonFields.string(display, "workspaceName"))
+        assertEquals(target.names.session, JsonFields.string(display, "sessionName"))
+        assertFalse(detail.contains(reader().controllerDeviceId))
+        assertFalse(display.fields.any { it.first in setOf("workspaceId", "sessionId", "hostDeviceId") })
         assertFalse(detail.contains("secret body"));assertFalse(detail.contains("token"))
         assertTrue(read(runtime,op).contains("secret body"))
         assertTrue(ack(runtime,op).consumed);assertTrue(ack(runtime,op).consumed)
@@ -100,7 +111,7 @@ class RemotePushRecipientAuthorizationTest {
     }
 
     @Test fun 同主体另一个目标必须单独确认且手机手动切换不改变原队列()=runBlocking {
-        val other=target.copy(sessionId="another-session")
+        val other=target.copy(hostDeviceId="another-host", sessionId="another-session")
         val runtime=ready(setOf(target.endpoint(),other.endpoint()));val first=delivery(runtime)
         authorize(runtime,first);read(runtime,first)
         val second=delivery(runtime,other)

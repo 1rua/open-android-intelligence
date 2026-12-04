@@ -1,6 +1,8 @@
 package com.openandroidintelligence.mobile.push
 
 import android.content.Context
+import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.gateway.schema.JsonValue
 import com.openandroidintelligence.kernel.SmsScopeMode
 import com.openandroidintelligence.encrypted.store.AesGcmEncryptedBlobStore
 import com.openandroidintelligence.encrypted.store.AndroidKeystoreOutboxKeyProvider
@@ -57,8 +59,7 @@ class EncryptedPushStateStore(
         fun fromContext(context: Context, installationId: String): EncryptedPushStateStore {
             require(installationId.isNotBlank() && installationId.length <= 512)
             val location = pushStateLocation(context.noBackupFilesDir, installationId)
-            // Remote target 是路由身份的升级；本机 Push 配置、队列和未确认回执仍属于同一安装数据。
-            // 复用既有路径与 Keystore alias，版本化正文由 PushStateCodec 显式升级。
+            // 加密路径与密钥均属于本机安装，目标目录变化不影响它们。
             val file = location.file
             val alias = location.keyAlias
             if (file.isFile) {
@@ -74,207 +75,235 @@ class EncryptedPushStateStore(
     }
 }
 
-/** Versioned, bounded decoder. No best-effort reset of damaged or future state. */
+/** 只读取当前版本的加密状态，保留队列、回执、撤销和扫描游标。 */
 internal object PushStateCodec {
-    fun encode(state: PushStoredState): ByteArray = ByteArrayOutputStream().use { bytes ->
-        DataOutputStream(bytes).use { out ->
-            out.writeInt(6)
-            out.text(state.installationId)
-            out.writeLong(state.revision)
-            out.writeLong(state.observedAtEpochMs)
-            out.config(state.configuration)
-            out.writeLong(state.expiredEvents)
-            out.writeLong(state.revokedDeliveries)
-            out.writeLong(state.capacityRejections)
-            out.writeInt(state.events.size)
-            state.events.forEach { queued ->
-                val event = queued.event
-                out.text(event.eventId)
-                out.writeInt(event.kind.ordinal)
-                out.writeLong(event.capturedAtEpochMs)
-                out.writeLong(event.expiresAtEpochMs)
-                out.text(event.payloadJson)
-                out.writeLong(queued.retentionDeadlineEpochMs)
-                out.strings(queued.smsMatchedKeywords)
-                out.writeInt(queued.targets.size)
-                queued.targets.forEach { (endpoint, deliveryId) -> out.endpoint(endpoint); out.optional(deliveryId) }
-            }
-            out.writeBoolean(state.smsCursor != null)
-            state.smsCursor?.let { out.writeLong(it.providerId); out.writeLong(it.receivedAtEpochMs) }
-            out.writeInt(state.seen.size)
-            state.seen.forEach { (id, expiry) -> out.text(id); out.writeLong(expiry) }
-            out.writeInt(state.revocations.size)
-            state.revocations.forEach { (endpoint, ids) ->
-                out.endpoint(endpoint)
-                out.writeInt(ids.size)
-                ids.forEach { out.text(it) }
-            }
-            out.writeInt(state.remoteReceipts.size)
-            state.remoteReceipts.values.forEach { receipt ->
-                out.text(receipt.deliveryId); out.endpoint(receipt.endpoint); out.text(receipt.eventId)
-                out.text(receipt.payloadDigest); out.writeLong(receipt.expiresAt); out.writeBoolean(receipt.consumed);out.optional(receipt.readerKey);out.text(receipt.dispatchState)
-                out.optional(receipt.legacyTokenHash); out.optional(receipt.legacyReaderKey)
-                out.writeInt(receipt.kind?.ordinal ?: -1)
-            }
-            // 短信和通知各有32个合法目标，收件绑定覆盖二者并集。
-            require(state.remoteRecipients.size <= MAX_PUSH_RECIPIENTS)
-            out.writeInt(state.remoteRecipients.size)
-            state.remoteRecipients.forEach { (endpoint,binding) ->
-                out.endpoint(endpoint);out.text(binding.principalKey);out.text(binding.configurationDigest);out.writeBoolean(binding.active)
-            }
-            out.writeLong(state.authorizationGeneration)
-        }
+    private const val VERSION = 7
+
+    fun encode(state: PushStoredState): ByteArray = encodeBytes {
+        writeInt(VERSION)
+        text(state.installationId)
+        writeLong(state.revision)
+        writeLong(state.observedAtEpochMs)
+        config(state.configuration, RemotePushTarget::encodeStored)
+        writeLong(state.expiredEvents)
+        writeLong(state.revokedDeliveries)
+        writeLong(state.capacityRejections)
+        writeInt(state.events.size)
+        state.events.forEach { writeEvent(it) }
+        writeBoolean(state.smsCursor != null)
+        state.smsCursor?.let { writeLong(it.providerId); writeLong(it.receivedAtEpochMs) }
+        writeInt(state.seen.size)
+        state.seen.forEach { (id, expiry) -> text(id); writeLong(expiry) }
+        writeRevocations(state.revocations)
+        writeInt(state.remoteReceipts.size)
+        state.remoteReceipts.values.forEach { writeReceipt(it) }
+        writeRecipients(state.remoteRecipients)
+        writeLong(state.authorizationGeneration)
+    }
+
+    /** 授权只绑定配置与路由身份。展示名称变更不会改变授权摘要。 */
+    fun encodeAuthorization(state: PushStoredState): ByteArray = encodeBytes {
+        writeInt(VERSION)
+        text(state.installationId)
+        config(state.configuration, RemotePushTarget::encode)
+        writeLong(state.authorizationGeneration)
+    }
+
+    private fun encodeBytes(write: DataOutputStream.() -> Unit): ByteArray = ByteArrayOutputStream().use { bytes ->
+        DataOutputStream(bytes).use(write)
         bytes.toByteArray()
     }
 
     fun decode(bytes: ByteArray): PushStoredState {
         require(bytes.size <= MAX_PUSH_STATE_BYTES)
-        return DataInputStream(ByteArrayInputStream(bytes)).use { input ->
-            val version = input.readInt()
-            check(version in 1..6)
-            val installation = input.text(2_048)
-            val revision = input.nonnegative()
-            val observed = input.nonnegative()
-            val config = input.config(version)
-            val expired = input.nonnegative()
-            val revoked = input.nonnegative()
-            val capacity = input.nonnegative()
-            val events = List(input.count(4_096)) {
-                val id = input.text(128)
-                val kind = PushKind.entries[input.readInt()]
-                val captured = input.nonnegative()
-                val expires = input.nonnegative()
-                check(expires >= captured)
-                val payload = input.text(MAX_PUSH_EVENT_BYTES)
-                val deadline = if (version >= 2) input.nonnegative() else expires
-                check(deadline <= expires)
-                val proof = if (version >= 4) input.strings().also { values ->
-                    check(values.all { it.isNotBlank() && it.length <= 256 })
-                } else emptySet()
-                check(kind == PushKind.SMS || proof.isEmpty())
-                val targets = linkedMapOf<PushEndpoint, String?>()
-                repeat(input.count(MAX_PUSH_ENDPOINTS)) {
-                    val target = input.endpoint(version)
-                    check(!targets.containsKey(target))
-                    targets[target] = input.optional()
-                }
-                check(targets.isNotEmpty())
-                QueuedPushEvent(PushEvent(id, kind, captured, expires, payload), targets, deadline, proof)
-            }
-            check(events.map { it.event.eventId }.distinct().size == events.size)
-            val smsCursor = if (input.readBoolean()) PushSmsCursor(input.readLong(), input.nonnegative()) else null
-            val seen = linkedMapOf<String, Long>()
-            repeat(input.count(MAX_PUSH_SEEN_EVENTS)) {
-                val id = input.text(128)
-                check(!seen.containsKey(id))
-                seen[id] = input.nonnegative()
-            }
-            val revocations = linkedMapOf<PushEndpoint, Set<String>>()
-            if (version >= 3) {
-                var totalIds = 0
-                repeat(input.count(MAX_PUSH_REVOCATION_ROUTES)) {
-                    val endpoint = input.endpoint(version)
-                    check(endpoint !in revocations)
-                    val ids = List(input.count(MAX_PUSH_REVOCATION_IDS)) { input.text(128) }
-                    totalIds += ids.size
-                    check(ids.isNotEmpty() && ids.size == ids.toSet().size && totalIds <= MAX_PUSH_REVOCATION_IDS)
-                    check(ids.all { it.isNotBlank() })
-                    revocations[endpoint] = ids.toSet()
-                }
-            }
-            val receipts=linkedMapOf<String,RemotePushReceiptRecord>()
-            if (version >= 5) repeat(input.count(MAX_PUSH_REVOCATION_IDS)) {
-                val id=input.text(128); val endpoint=input.endpoint(version); val event=input.text(128)
-                val digest=input.text(128)
-                // v5 的哈希曾对应进入普通聊天历史的 bearer；读取旧布局但不继承收件许可。
-                val legacyToken=if (version == 5) input.text(128) else null
-                val expires=input.nonnegative(); val consumed=input.readBoolean()
-                val reader=input.optional(); val dispatch=input.text(32)
-                val receipt=RemotePushReceiptRecord(id,endpoint,event,digest,expires,consumed,
-                    if (version == 5) null else reader,dispatch,
-                    if (version >= 6) input.optional() else legacyToken,
-                    if (version >= 6) input.optional() else reader,
-                    if (version >= 6) input.readInt().let { if (it == -1) null else PushKind.entries[it] }
-                    else events.firstOrNull { it.event.eventId == event }?.event?.kind)
-                check(id !in receipts && endpoint.remoteTarget != null)
-                check(receipt.dispatchState in setOf("prepared","dispatched","accepted","outcome_unknown"))
-                receipts[id]=receipt
-            }
-            val recipients=linkedMapOf<PushEndpoint,RemotePushRecipientBinding>()
-            if (version >= 6) repeat(input.count(MAX_PUSH_RECIPIENTS)) {
-                val endpoint=input.endpoint(version)
-                val principal=input.text(128);val digest=input.text(128)
-                check(endpoint.remoteTarget != null && endpoint !in recipients && Regex("[0-9a-f]{64}").matches(principal) &&
-                    Regex("sha256:[0-9a-f]{64}").matches(digest))
-                recipients[endpoint]=RemotePushRecipientBinding(principal,digest,input.readBoolean())
-            }
-            val authorizationGeneration=if (version >= 6) input.nonnegative() else 0
-            check(input.available() == 0 && events.all { it.event.eventId in seen })
-            PushStoredState(installation, revision, observed, config, events, seen, expired, revoked, capacity, smsCursor, revocations,receipts,recipients,authorizationGeneration)
+        return DataInputStream(ByteArrayInputStream(bytes)).use { input -> input.readState() }
+    }
+
+    private fun DataInputStream.readState(): PushStoredState {
+        check(readInt() == VERSION)
+        val installation = text(2_048)
+        val revision = nonnegative()
+        val observed = nonnegative()
+        val configuration = config()
+        val expired = nonnegative()
+        val revoked = nonnegative()
+        val capacity = nonnegative()
+        val events = List(count(4_096)) { readEvent() }
+        check(events.map { it.event.eventId }.distinct().size == events.size)
+        val cursor = if (readBoolean()) PushSmsCursor(readLong(), nonnegative()) else null
+        val seen = linkedMapOf<String, Long>()
+        repeat(count(MAX_PUSH_SEEN_EVENTS)) {
+            check(seen.put(text(128), nonnegative()) == null)
+        }
+        val revocations = readRevocations()
+        val receipts = readReceipts()
+        val recipients = readRecipients()
+        val authorizationGeneration = nonnegative()
+        check(available() == 0 && events.all { it.event.eventId in seen })
+        return PushStoredState(installation, revision, observed, configuration, events, seen, expired, revoked,
+            capacity, cursor, revocations, receipts, recipients, authorizationGeneration)
+    }
+
+    private fun DataOutputStream.writeEvent(queued: QueuedPushEvent) {
+        val event = queued.event
+        text(event.eventId)
+        writeInt(event.kind.ordinal)
+        writeLong(event.capturedAtEpochMs)
+        writeLong(event.expiresAtEpochMs)
+        text(event.payloadJson)
+        writeLong(queued.retentionDeadlineEpochMs)
+        strings(queued.smsMatchedKeywords)
+        writeInt(queued.targets.size)
+        queued.targets.forEach { (target, deliveryId) -> endpoint(target); optional(deliveryId) }
+    }
+
+    private fun DataInputStream.readEvent(): QueuedPushEvent {
+        val id = text(128)
+        val kind = PushKind.entries[readInt()]
+        val captured = nonnegative()
+        val expires = nonnegative()
+        val payload = text(MAX_PUSH_EVENT_BYTES)
+        val deadline = nonnegative()
+        val proof = strings()
+        check(expires >= captured && deadline <= expires)
+        check(kind == PushKind.SMS || proof.isEmpty())
+        check(proof.all { it.isNotBlank() && it.length <= MAX_SMS_PUSH_FILTER_ENTRY_LENGTH })
+        val targets = linkedMapOf<PushEndpoint, String?>()
+        repeat(count(MAX_PUSH_ENDPOINTS)) {
+            val target = endpoint()
+            check(target !in targets)
+            targets[target] = optional()
+        }
+        check(targets.isNotEmpty())
+        return QueuedPushEvent(PushEvent(id, kind, captured, expires, payload), targets, deadline, proof)
+    }
+
+    private fun DataOutputStream.writeRevocations(revocations: Map<PushEndpoint, Set<String>>) {
+        writeInt(revocations.size)
+        revocations.forEach { (target, ids) -> endpoint(target); strings(ids) }
+    }
+
+    private fun DataInputStream.readRevocations(): Map<PushEndpoint, Set<String>> = buildMap {
+        var totalIds = 0
+        repeat(count(MAX_PUSH_REVOCATION_ROUTES)) {
+            val target = endpoint()
+            val ids = List(count(MAX_PUSH_REVOCATION_IDS)) { text(128) }
+            totalIds += ids.size
+            val distinctIds = ids.toSet()
+            check(ids.isNotEmpty() && ids.size == distinctIds.size && totalIds <= MAX_PUSH_REVOCATION_IDS)
+            check(ids.all { it.isNotBlank() } && put(target, distinctIds) == null)
         }
     }
 
-    private fun DataOutputStream.config(value: PushConfiguration) {
+    private fun DataOutputStream.writeReceipt(receipt: RemotePushReceiptRecord) {
+        text(receipt.deliveryId)
+        endpoint(receipt.endpoint)
+        text(receipt.eventId)
+        text(receipt.payloadDigest)
+        writeLong(receipt.expiresAt)
+        writeBoolean(receipt.consumed)
+        optional(receipt.readerKey)
+        text(receipt.dispatchState)
+        writeInt(checkNotNull(receipt.kind).ordinal)
+    }
+
+    private fun DataInputStream.readReceipts(): Map<String, RemotePushReceiptRecord> = buildMap {
+        repeat(count(MAX_PUSH_REVOCATION_IDS)) {
+            val id = text(128)
+            val target = endpoint()
+            val receipt = RemotePushReceiptRecord(id, target, text(128), text(128), nonnegative(), readBoolean(),
+                optional(), text(32), kind = PushKind.entries[readInt()])
+            check(target.remoteTarget != null)
+            check(receipt.dispatchState in setOf("prepared", "dispatched", "accepted", "outcome_unknown"))
+            check(put(id, receipt) == null)
+        }
+    }
+
+    private fun DataOutputStream.writeRecipients(recipients: Map<PushEndpoint, RemotePushRecipientBinding>) {
+        require(recipients.size <= MAX_PUSH_RECIPIENTS)
+        writeInt(recipients.size)
+        recipients.forEach { (target, binding) ->
+            endpoint(target)
+            text(binding.principalKey)
+            text(binding.configurationDigest)
+            writeBoolean(binding.active)
+        }
+    }
+
+    private fun DataInputStream.readRecipients(): Map<PushEndpoint, RemotePushRecipientBinding> = buildMap {
+        repeat(count(MAX_PUSH_RECIPIENTS)) {
+            val target = endpoint()
+            val principal = text(128)
+            val digest = text(128)
+            check(target.remoteTarget != null && Regex("[0-9a-f]{64}").matches(principal))
+            check(Regex("sha256:[0-9a-f]{64}").matches(digest))
+            check(put(target, RemotePushRecipientBinding(principal, digest, readBoolean())) == null)
+        }
+    }
+
+    private fun DataOutputStream.config(value: PushConfiguration, encodeTarget: (RemotePushTarget) -> JsonValue) {
         writeBoolean(value.notifications.enabled)
         strings(value.notifications.scope.packageIds)
-        writeBoolean(value.notifications.scope.includeContent)
-        endpoints(value.notifications.endpoints)
+        strings(value.notifications.scope.keywords)
+        endpoints(value.notifications.endpoints, encodeTarget)
         writeBoolean(value.sms.enabled)
         strings(value.sms.scope.senderAddresses)
-        writeBoolean(value.sms.scope.allSenders)
-        writeBoolean(value.sms.scope.includeContent)
         text(value.sms.scope.mode.name)
         strings(value.sms.scope.keywords)
-        endpoints(value.sms.endpoints)
+        endpoints(value.sms.endpoints, encodeTarget)
         writeInt(value.retentionHours)
         writeInt(value.maxEvents)
         writeInt(value.maxQueueBytes)
     }
 
-    private fun DataInputStream.config(version: Int): PushConfiguration {
-        val notifications = NotificationPushSettings(readBoolean(), NotificationPushScope(notificationPackages(), readBoolean()), endpoints(version))
+    private fun DataInputStream.config(): PushConfiguration {
+        val notifications = NotificationPushSettings(readBoolean(), NotificationPushScope(nonBlankStrings(1_024), nonBlankStrings(MAX_PUSH_STATE_BYTES)), endpoints())
         val smsEnabled = readBoolean()
         val senders = strings()
-        val allSenders = readBoolean()
-        val content = readBoolean()
-        // Never apply the new ALL default to an old explicit false/empty sender scope.
-        val mode = if (version >= 4) SmsScopeMode.valueOf(text(64))
-            else if (allSenders) SmsScopeMode.ALL else SmsScopeMode.PHONE_NUMBERS
-        val keywords = if (version >= 4) strings() else emptySet()
-        val sms = SmsPushSettings(smsEnabled, SmsPushScope(senders, allSenders, content, mode, keywords), endpoints(version))
+        val mode = SmsScopeMode.valueOf(text(64))
+        val keywords = strings()
+        val sms = SmsPushSettings(smsEnabled, SmsPushScope(senders, mode, keywords), endpoints())
         return PushConfiguration(notifications, sms, readInt(), readInt(), readInt())
     }
 
-    private fun DataOutputStream.endpoint(value: PushEndpoint) {
-        text(value.coreInstanceId); text(value.accountScope); text(value.endpointId); writeLong(value.generation ?: 0)
+    private fun DataOutputStream.endpoint(value: PushEndpoint, encodeTarget: (RemotePushTarget) -> JsonValue = RemotePushTarget::encodeStored) {
+        text(value.coreInstanceId)
+        text(value.accountScope)
+        text(value.endpointId)
+        writeLong(value.generation ?: 0)
         writeBoolean(value.remoteTarget != null)
-        value.remoteTarget?.let { text(com.openandroidintelligence.gateway.schema.Json.canonical(it.encode())) }
+        value.remoteTarget?.let { text(Json.canonical(encodeTarget(it))) }
     }
-    private fun DataInputStream.endpoint(version: Int): PushEndpoint {
-        val core=text(1_024);val account=text(1_024);val id=text(1_024);val generation=readLong()
-        val remote=if (version >= 5 && readBoolean()) RemotePushTarget.decode(com.openandroidintelligence.gateway.schema.Json.parse(text(16_384))) else null
-        // Remote 没有公开端点租约；v5 的账号代次加一只作为旧布局读取，不再伪装租约。
-        if (version >= 6 && remote != null) check(generation == 0L)
-        return PushEndpoint(core,account,id,if (remote != null) null else generation,remote)
+
+    private fun DataInputStream.endpoint(): PushEndpoint {
+        val core = text(1_024)
+        val account = text(1_024)
+        val id = text(1_024)
+        val generation = readLong()
+        val remote = if (readBoolean()) RemotePushTarget.decode(Json.parse(text(16_384))) else null
+        if (remote != null) check(generation == 0L)
+        return PushEndpoint(core, account, id, if (remote != null) null else generation, remote)
     }
-    private fun DataOutputStream.endpoints(value: Set<PushEndpoint>) {
-        writeInt(value.size); value.forEach { endpoint(it) }
+
+    private fun DataOutputStream.endpoints(value: Set<PushEndpoint>, encodeTarget: (RemotePushTarget) -> JsonValue) {
+        writeInt(value.size)
+        value.forEach { endpoint(it, encodeTarget) }
     }
-    private fun DataInputStream.endpoints(version: Int) = List(count(MAX_PUSH_ENDPOINTS)) { endpoint(version) }.toSet().also {
-        check(it.size <= MAX_PUSH_ENDPOINTS)
+
+    private fun DataInputStream.endpoints(): Set<PushEndpoint> = buildSet {
+        repeat(count(MAX_PUSH_ENDPOINTS)) { check(add(endpoint())) }
     }
+
     private fun DataOutputStream.strings(value: Set<String>) { writeInt(value.size); value.forEach { text(it) } }
-    private fun DataInputStream.strings() = List(count(256)) { text(1_024) }.toSet()
-    private fun DataInputStream.notificationPackages(): Set<String> {
+    private fun DataInputStream.strings() = List(count(MAX_SMS_PUSH_FILTER_ENTRIES)) { text(1_024) }.toSet()
+    private fun DataInputStream.nonBlankStrings(maxEntryBytes: Int): Set<String> {
         val size = readInt()
-        // Each nonblank package needs its length prefix and at least one UTF-8 byte.
-        // Bound malformed counts by the actual input, without a product app-count limit.
+        // 每条条件至少含长度前缀和一个字节，使用实际输入长度约束计数。
         check(size in 0..(available() / (Int.SIZE_BYTES + 1)))
         return buildSet {
             repeat(size) {
-                val packageId = text(1_024)
-                check(packageId.isNotBlank())
-                add(packageId)
+                val entry = text(maxEntryBytes)
+                check(entry.isNotBlank() && add(entry))
             }
         }
     }

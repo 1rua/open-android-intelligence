@@ -31,13 +31,11 @@ class DevicePushRuntimeTest {
         it.configure(configuration()); it.onLoginStateChanged(true)
     }
 
-    @Test fun defaultsAreIndependentDisabledButFullContentIsTheDefaultScope() {
+    @Test fun defaultsDisableBothPushSettingsIndependently() {
         val runtime = runtime()
         val config = runtime.snapshot().configuration
         assertFalse(config.sms.enabled)
         assertFalse(config.notifications.enabled)
-        assertTrue(config.sms.scope.includeContent)
-        assertTrue(config.notifications.scope.includeContent)
         assertTrue(config.sms.endpoints.isEmpty())
         assertEquals(72, config.retentionHours)
         assertEquals(PushCaptureStatus.LOGGED_OUT, runtime.onSms(sms).status)
@@ -185,11 +183,37 @@ class DevicePushRuntimeTest {
         assertEquals(1, runtime.snapshot().queuedEvents)
     }
 
-    @Test fun narrowingContentOrRemovingExactEndpointPurgesOnlyDisallowedLocalDeliveries() = runBlocking {
+    @Test fun notificationPushRequiresBothAllowedAppAndOneKeywordAndAlwaysCarriesContent() = runBlocking {
+        val runtime = runtime()
+        fun applyScope(packageIds: Set<String>, keywords: Set<String>) {
+            runtime.configure(configuration(setOf(a)).copy(notifications = NotificationPushSettings(
+                enabled = true, scope = NotificationPushScope(packageIds, keywords), endpoints = setOf(a),
+            )))
+        }
+        applyScope(emptySet(), emptySet())
+        runtime.onLoginStateChanged(true)
+        assertFalse(runtime.isCollectionAllowed(PushKind.NOTIFICATION))
+        assertEquals(PushCaptureStatus.OUT_OF_SCOPE, runtime.onNotification(notification).status)
+        applyScope(setOf("test.app"), emptySet())
+        val unrelated = runtime.onNotification(notification.copy(notificationKey = "unrelated", title = null, body = null))
+        assertEquals(PushCaptureStatus.ENQUEUED, unrelated.status)
+        applyScope(setOf("test.app"), setOf("TITLE", "body"))
+        assertEquals(setOf(unrelated.eventId), runtime.pendingRevocations().single().eventIds)
+        assertEquals(PushCaptureStatus.OUT_OF_SCOPE, runtime.onNotification(notification.copy(packageName = "not.allowed")).status)
+        assertEquals(PushCaptureStatus.OUT_OF_SCOPE, runtime.onNotification(notification.copy(title = "other", body = "other")).status)
+        assertEquals(PushCaptureStatus.ENQUEUED, runtime.onNotification(notification.copy(body = "content")).status)
+        assertEquals(PushCaptureStatus.ENQUEUED, runtime.onNotification(notification.copy(title = "other")).status)
+        val transport = TestPushTransport()
+        assertEquals(2, runtime.deliver(transport).acknowledged)
+        assertTrue(transport.deliveries.any { "test title" in it.event.payloadJson && "content" in it.event.payloadJson })
+        assertTrue(transport.deliveries.any { "secret notification body" in it.event.payloadJson })
+    }
+
+    @Test fun narrowingSmsScopeOrRemovingExactEndpointPurgesOnlyDisallowedDeliveries() = runBlocking {
         val runtime = ready()
         runtime.onSms(sms)
         runtime.onNotification(notification)
-        runtime.configure(configuration().copy(sms = configuration().sms.copy(scope = SmsPushScope(setOf("sender"), includeContent = false))))
+        runtime.configure(configuration().copy(sms = configuration().sms.copy(scope = SmsPushScope(setOf("other-sender")))))
         assertEquals(1, runtime.snapshot().queuedEvents)
         runtime.configure(runtime.snapshot().configuration.let { it.copy(notifications = it.notifications.copy(endpoints = setOf(b))) })
         assertEquals(1, runtime.snapshot().pendingDeliveries)

@@ -1,0 +1,8 @@
+<resources>
+    <string name="remote_phone_sms_confirmation_title">Confirm SMS</string>
+    <string name="remote_phone_sms_default_sim">Default SMS SIM</string>
+    <string name="remote_phone_sms_confirmation">Recipient: %1$s\nSIM subscription: %2$s\nMessage preview (%4$d characters):\n%3$s</string>
+    <string name="remote_phone_push_recipient_title">Allow this device to read deliveries for this target</string>
+    <string name="remote_phone_push_unnamed_target">Unnamed</string>
+    <string name="remote_phone_push_recipient_confirmation">Recipient fingerprint: %1$s\nHost fingerprint: %2$s\nHost: %3$s\nAgent: %4$s\nWorkspace: %5$s\nSession: %6$s</string>
+</resources>

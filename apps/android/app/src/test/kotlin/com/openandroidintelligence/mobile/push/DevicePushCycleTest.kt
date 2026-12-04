@@ -17,7 +17,7 @@ class DevicePushCycleTest {
     private val clock = TestPushClock()
     private fun configuration(endpoints: Set<PushEndpoint>) = PushConfiguration(
         NotificationPushSettings(true, NotificationPushScope(setOf("test.app")), endpoints),
-        SmsPushSettings(true, SmsPushScope(allSenders = true), endpoints),
+        SmsPushSettings(true, SmsPushScope(), endpoints),
     )
     private fun runtime(persistence: InMemoryOutboxPersistence) = DevicePushRuntime(
         EncryptedPushStateStore("cycle-installation", persistence, key), PushSystemAccess { true }, clock,

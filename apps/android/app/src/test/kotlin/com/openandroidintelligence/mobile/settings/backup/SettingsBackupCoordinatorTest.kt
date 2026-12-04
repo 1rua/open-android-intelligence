@@ -4,11 +4,11 @@ import android.app.Application
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
+import com.openandroidintelligence.encrypted.store.InMemoryOutboxPersistence
 import com.openandroidintelligence.kernel.AndroidAuditStore
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode
 import com.openandroidintelligence.kernel.CapabilityPolicy
 import com.openandroidintelligence.kernel.PairingGrantStateHolder
-import com.openandroidintelligence.kernel.SmsScopeMode
 import com.openandroidintelligence.mobile.LocalProfileBinding
 import com.openandroidintelligence.mobile.LocalProfileStore
 import com.openandroidintelligence.mobile.AppearancePreferences
@@ -18,6 +18,15 @@ import com.openandroidintelligence.mobile.ThemePreference
 import com.openandroidintelligence.mobile.conversations.DebouncePreferences
 import com.openandroidintelligence.mobile.conversations.EncryptedNativeConversationOrganizationStore
 import com.openandroidintelligence.mobile.conversations.NativeLocalPartitions
+import com.openandroidintelligence.mobile.push.DevicePushRuntime
+import com.openandroidintelligence.mobile.push.EncryptedPushStateStore
+import com.openandroidintelligence.mobile.push.NotificationPushScope
+import com.openandroidintelligence.mobile.push.NotificationPushSettings
+import com.openandroidintelligence.mobile.push.PushConfiguration
+import com.openandroidintelligence.mobile.push.PushEndpoint
+import com.openandroidintelligence.mobile.push.PushSystemAccess
+import com.openandroidintelligence.mobile.push.SmsPushScope
+import com.openandroidintelligence.mobile.push.SmsPushSettings
 import com.openandroidintelligence.mobile.updates.AppUpdateChannel
 import com.openandroidintelligence.mobile.updates.AppUpdatePreferences
 import com.openandroidintelligence.notification.control.NotificationControlRegistry
@@ -92,6 +101,7 @@ class SettingsBackupCoordinatorTest {
         policy: com.openandroidintelligence.notification.control.NotificationPolicyPort =
             NotificationControlRegistry.policyPort(),
         refreshes: SettingsRuntimeRefresh? = null,
+        push: DevicePushRuntime? = null,
     ) = SettingsBackupCoordinator(
         context = context,
         appearance = appearance,
@@ -100,7 +110,7 @@ class SettingsBackupCoordinatorTest {
         pluginHost = null,
         replyNotifications = notifications,
         runtime = null,
-        devicePush = null,
+        devicePush = push,
         appUpdates = updates,
         notificationPolicy = policy,
         keyProvider = key,
@@ -141,6 +151,34 @@ class SettingsBackupCoordinatorTest {
         assertEquals(AppUpdateChannel.STABLE, updates.readChannel())
         assertTrue(outcome.appliedSummaries.isNotEmpty())
         assertTrue(outcome.ignoredFields.isEmpty())
+    }
+
+    @Test
+    fun pushBackupRestoresFiltersAndKeepsDeviceSpecificSwitchesAndTargets() {
+        val push = DevicePushRuntime(
+            EncryptedPushStateStore(INSTALL_ID, InMemoryOutboxPersistence(), key.getOrCreate()),
+            PushSystemAccess { true },
+        )
+        val endpoint = PushEndpoint("core", "account", "local-push-target", 1)
+        val scopes = PushConfiguration(
+            notifications = NotificationPushSettings(scope = NotificationPushScope(setOf("com.example.mail"), setOf("提醒"))),
+            sms = SmsPushSettings(scope = SmsPushScope(senderAddresses = setOf("+15550123456"), keywords = setOf("验证码"))),
+        )
+        push.configure(scopes)
+        val backup = coordinator(push = push)
+        val exported = backup.export()
+        val local = PushConfiguration(
+            notifications = NotificationPushSettings(enabled = true, endpoints = setOf(endpoint)),
+            sms = SmsPushSettings(enabled = false, endpoints = setOf(endpoint)),
+        )
+        push.configure(local)
+        backup.import(exported.json).getOrThrow()
+        val restored = push.snapshot().configuration
+        assertEquals(local.copy(
+            notifications = local.notifications.copy(scope = scopes.notifications.scope),
+            sms = local.sms.copy(scope = scopes.sms.scope),
+        ), restored)
+        assertFalse(exported.json.contains("local-push-target"))
     }
 
     @Test
@@ -231,20 +269,8 @@ class SettingsBackupCoordinatorTest {
         grants.updateCapabilityPolicy(localKey, CapabilityPolicy(enabled = true, mode = CapabilityAuthorizationMode.MANUAL))
         val section = CapabilitiesSection(
             mapOf(
-                localKey to CapabilityPolicyValue(
-                    mode = CapabilityAuthorizationMode.AUTOMATIC,
-                    allowedSources = listOf("+8613800000000"),
-                    includeContent = false,
-                    smsScopeMode = SmsScopeMode.PHONE_NUMBERS,
-                    smsKeywords = emptyList(),
-                ),
-                otherKey to CapabilityPolicyValue(
-                    mode = CapabilityAuthorizationMode.AUTOMATIC,
-                    allowedSources = emptyList(),
-                    includeContent = true,
-                    smsScopeMode = SmsScopeMode.ALL,
-                    smsKeywords = emptyList(),
-                ),
+                localKey to CapabilityPolicyValue(CapabilityAuthorizationMode.AUTOMATIC),
+                otherKey to CapabilityPolicyValue(CapabilityAuthorizationMode.AUTOMATIC),
             ),
         )
         val text = SettingsBackupCodec.encode(
@@ -346,10 +372,6 @@ class SettingsBackupCoordinatorTest {
                         "key" to "plugin:org.example:${"f".repeat(64)}:capability:read",
                         "policy" to mapOf(
                             "mode" to "AUTOMATIC",
-                            "allowedSources" to emptyList<String>(),
-                            "includeContent" to true,
-                            "smsScopeMode" to "ALL",
-                            "smsKeywords" to emptyList<String>(),
                         ),
                     ),
                 ),
@@ -413,18 +435,10 @@ class SettingsBackupCoordinatorTest {
     @Test
     fun capabilitiesWithoutLocalPolicyEntryKeepTheirDefaultEnabledSwitch() {
         // 没有显式条目的能力在授权权威里是 CapabilityPolicy()（enabled = true），
-        // 能否执行由既有原语授权检查决定。导入只能改模式与范围，不能把它关掉。
+        // 能否执行由既有原语授权检查决定。导入只能改授权模式，不能把它关掉。
         val key = "plugin:org.example:${"a".repeat(64)}:capability:read"
         val merged = mergeCapabilityPolicies(
-            incoming = mapOf(
-                key to CapabilityPolicyValue(
-                    mode = CapabilityAuthorizationMode.READ_ONLY,
-                    allowedSources = emptyList(),
-                    includeContent = true,
-                    smsScopeMode = SmsScopeMode.ALL,
-                    smsKeywords = emptyList(),
-                ),
-            ),
+            incoming = mapOf(key to CapabilityPolicyValue(CapabilityAuthorizationMode.READ_ONLY)),
             installed = setOf(key),
             current = emptyMap(),
             baselineOf = { CapabilityPolicy() },
@@ -439,15 +453,7 @@ class SettingsBackupCoordinatorTest {
     fun capabilitiesWithAnExistingEntryKeepThatEntrysEnabledSwitch() {
         val key = "plugin:org.example:${"b".repeat(64)}:capability:write"
         val merged = mergeCapabilityPolicies(
-            incoming = mapOf(
-                key to CapabilityPolicyValue(
-                    mode = CapabilityAuthorizationMode.AUTOMATIC,
-                    allowedSources = listOf("+8613800000000"),
-                    includeContent = false,
-                    smsScopeMode = SmsScopeMode.PHONE_NUMBERS,
-                    smsKeywords = emptyList(),
-                ),
-            ),
+            incoming = mapOf(key to CapabilityPolicyValue(CapabilityAuthorizationMode.AUTOMATIC)),
             installed = setOf(key),
             current = mapOf(key to CapabilityPolicy(enabled = false)),
             baselineOf = { error("已有条目时不应回落到权威默认值") },
@@ -455,20 +461,13 @@ class SettingsBackupCoordinatorTest {
         val policy = merged.policies.getValue(key)
         assertFalse(policy.enabled)
         assertEquals(CapabilityAuthorizationMode.AUTOMATIC, policy.mode)
-        assertEquals(setOf("+8613800000000"), policy.allowedSources)
     }
 
     @Test
     fun unmatchedCapabilityKeysAreCountedRatherThanWritten() {
         val merged = mergeCapabilityPolicies(
             incoming = mapOf(
-                "plugin:org.example:${"c".repeat(64)}:capability:read" to CapabilityPolicyValue(
-                    mode = CapabilityAuthorizationMode.MANUAL,
-                    allowedSources = emptyList(),
-                    includeContent = true,
-                    smsScopeMode = SmsScopeMode.ALL,
-                    smsKeywords = emptyList(),
-                ),
+                "plugin:org.example:${"c".repeat(64)}:capability:read" to CapabilityPolicyValue(CapabilityAuthorizationMode.MANUAL),
             ),
             installed = emptySet(),
             current = emptyMap(),

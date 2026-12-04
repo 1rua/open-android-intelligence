@@ -170,8 +170,6 @@ class RemotePhoneControlComposition(
                     }
                 }
             val directContentCheck = pluginHost.remoteReadContentCheck(entry, connection.binding, ::isBackground)
-            val jobMetadataCheck = pluginHost.remoteJobStatusMetadataCheck(entry, connection.binding, ::isBackground)
-            val requireContentUnavailableAccess = forDelivery(jobMetadataCheck)
             val storedJobResultChecks = mutableListOf<(RemoteCapabilityBinding) -> Unit>()
             val output = runInterruptible(Dispatchers.IO) {
                 pluginHost.invokeRemote(entry, parameters, id, connection.binding,
@@ -181,14 +179,12 @@ class RemotePhoneControlComposition(
             }
             val result = Json.parse(output.decodeToString())
             revalidate()
-            val contentChecks = listOfNotNull(directContentCheck, jobMetadataCheck) + storedJobResultChecks
+            val contentChecks = listOfNotNull(directContentCheck) + storedJobResultChecks
             val requireContentAccess = if (contentChecks.isEmpty()) null else forDelivery { binding ->
                 contentChecks.forEach { it(binding) }
             }
             return phonePluginResult(entry, result).copy(
                 requireContentAccess = requireContentAccess,
-                contentUnavailableResult = pluginHost.remoteJobStatusContentFallback(entry, result),
-                requireContentUnavailableAccess = requireContentUnavailableAccess,
             )
         } catch (failure: CapabilityDenied) {
             // 只公开可由本机处理的固定错误码，原语参数和插件异常正文不进入回执。
@@ -262,6 +258,7 @@ private val phonePermissionErrors = setOf(
     "NOTIFICATION_ACCESS_REQUIRED", "NOTIFICATION_LISTENER_UNAVAILABLE", "LOCAL_POLICY_CORRUPTED", "LOCAL_GRANT_REQUIRED",
     "FIELD_ACCESS_NOT_GRANTED", "PACKAGE_NOT_ALLOWED", "POLICY_REVISION_STALE", "AUTHORIZATION_REVISION_STALE",
     "BACKGROUND_PERMISSION_REQUIRED", "REMOTE_BACKGROUND_AUTHORIZATION_CHANGED", "READ_SMS_REQUIRED", "SEND_SMS_REQUIRED",
+    "READ_PHONE_STATE_REQUIRED",
     "READ_CALL_LOG_REQUIRED", "SMS_SUBSCRIPTION_REQUIRED", "SMS_SUBSCRIPTION_CHANGED", "SMS_SUBSCRIPTION_UNAVAILABLE",
 )
 

@@ -22,15 +22,12 @@ class NativePhoneControlKernel(
     }
     private fun scope(primitive: String, digest: String) = CapabilityRequestScope("native.remote.$primitive",
         if (primitive == "kernel.screen.control") DeviceOperation.CONTROL else DeviceOperation.READ, digest)
-    private fun effectivePolicy(primitive: String): CapabilityPolicy = policy(primitive).let { local ->
-        if (primitive == "kernel.screen.control") local.copy(mode = CapabilityAuthorizationMode.MANUAL) else local
-    }
     fun evaluate(context: PhoneExecutionContext, binding: RemoteCapabilityBinding, operation: ControlOperation): CapabilityAuthorization {
         checkBinding(binding, operation)
         var awaiting = false
         var approval: LocalCapabilityApproval? = null
         for (primitive in primitives(operation)) when (val decision = authorization.evaluate(binding.requestKey(context.scope.requestId),
-            scope(primitive, context.parameterDigest), effectivePolicy(primitive), grants.state.value?.revision ?: -1)) {
+            scope(primitive, context.parameterDigest), policy(primitive), grants.state.value?.revision ?: -1)) {
             is CapabilityAuthorization.Denied -> return decision
             CapabilityAuthorization.AwaitingConfirmation -> awaiting = true
             is CapabilityAuthorization.Allowed -> approval = approval ?: decision.approval

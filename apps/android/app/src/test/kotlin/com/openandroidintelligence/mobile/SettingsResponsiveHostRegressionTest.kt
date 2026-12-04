@@ -5,11 +5,13 @@ import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
@@ -17,8 +19,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusManager
-import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -35,7 +35,6 @@ import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.encrypted.store.InMemoryOutboxPersistence
-import com.openandroidintelligence.kernel.SmsScopeMode
 import com.openandroidintelligence.kernel.*
 import com.openandroidintelligence.mobile.push.DevicePushRuntime
 import com.openandroidintelligence.mobile.push.EncryptedPushStateStore
@@ -261,59 +260,31 @@ class SettingsResponsiveHostRegressionTest {
         var open by mutableStateOf(false)
         var disposals = 0
         lateinit var navigation: NavHostController
-        lateinit var focusManager: FocusManager
         compose.setContent {
             CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion)) {
                 MaterialTheme {
-                    Box(Modifier.size(width, 700.dp)) {
-                        PlatformSettingsDrawer(
-                            open = open,
-                            onDismiss = { open = false },
-                            settingsContent = { presentation, onBack ->
-                                val navController = rememberNavController()
-                                val focus = LocalFocusManager.current
-                                SideEffect { navigation = navController; focusManager = focus }
-                                DisposableEffect(Unit) { onDispose { disposals++ } }
-                                NavHost(navController, startDestination = "overview") {
-                                    composable("overview") {
-                                        Column {
-                                            TextButton(onClick = { navController.navigate("push") }) { Text("进入主动推送") }
-                                            TextButton(onClick = onBack) { Text("关闭设置") }
-                                        }
-                                    }
-                                    composable("push") {
-                                        DevicePushSubScreen(
-                                            runtime = push, endpoints = emptyList(), onRefreshEndpoints = {},
-                                            onBack = { navController.popBackStack() }, presentation = presentation,
-                                        )
-                                    }
-                                }
-                            },
-                        ) {
+                    Box(Modifier.size(width, 320.dp)) {
+                        PlatformSettingsDrawer(open = open, onDismiss = { open = false }, settingsContent = { presentation, onBack ->
+                            PushResizeNavigation(push, presentation, onBack, { navigation = it }) { disposals++ }
+                        }) {
                             TextButton(onClick = { open = true }) { Text("打开设置") }
                         }
                     }
                 }
             }
         }
-        compose.onNodeWithText("打开设置").performClick()
-        compose.onNodeWithText("进入主动推送").performClick()
-        compose.waitUntil(5_000) { compose.onAllNodesWithTag("push-sms-mode-keywords").fetchSemanticsNodes().isNotEmpty() }
-        // 用短信关键词草稿验证：它同样只在保存时提交，且不会因输入焦点自动滚动。
-        compose.onNodeWithTag("push-sms-mode-keywords").performScrollTo().performClick()
-        compose.waitUntil(5_000) { compose.onAllNodesWithTag("push-sms-keywords").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithTag("push-sms-keywords").performScrollTo().performTextReplacement("跨断点保留的草稿")
+        enterPushKeywordDraft()
         val currentOffset = scrollOffset()
         compose.onNode(hasScrollAction()).performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 120f - currentOffset) }
         val originalNavigation = compose.runOnIdle { navigation }
         val offset = scrollOffset()
         assertTrue("编辑前必须滚到下方生产表单", offset > 0f)
-        assertEquals("未提交前不能保存范围草稿", SmsScopeMode.ALL, push.snapshot().configuration.sms.scope.mode)
+        assertTrue(push.snapshot().configuration.sms.scope.keywords.isEmpty())
         for (nextWidth in widths) {
             compose.runOnIdle { width = nextWidth }
             compose.onNodeWithTag("push-sms-enabled").assertExists()
             // 不调用 performScrollTo，防止测试自己恢复丢失的滚动位置。
-            compose.onNodeWithTag("push-sms-keywords").assertTextContains("跨断点保留的草稿")
+            compose.onNodeWithTag("push-sms-input").assertTextContains("跨断点保留的草稿")
             assertEquals("跨断点必须保持同一滚动位置", offset, scrollOffset(), 1f)
             compose.runOnIdle {
                 assertSame("必须保留同一个导航控制器", originalNavigation, navigation)
@@ -321,7 +292,7 @@ class SettingsResponsiveHostRegressionTest {
                 assertEquals("设置内容不能被销毁重建", 0, disposals)
                 assertTrue("打开状态必须保留", open)
             }
-            assertEquals("缩放不能偷偷提交草稿", SmsScopeMode.ALL, push.snapshot().configuration.sms.scope.mode)
+            assertTrue(push.snapshot().configuration.sms.scope.keywords.isEmpty())
         }
         compose.onNodeWithContentDescription("返回").performClick()
         compose.onNodeWithText("进入主动推送").assertIsDisplayed()
@@ -333,6 +304,46 @@ class SettingsResponsiveHostRegressionTest {
             compose.onNodeWithText("打开设置").assertIsDisplayed()
             compose.onNodeWithText("短信与通知主动推送").assertDoesNotExist()
             compose.runOnIdle { assertFalse("已关闭设置不能因跨断点重新打开", open) }
+        }
+    }
+
+    private fun enterPushKeywordDraft() {
+        compose.onNodeWithText("打开设置").performClick()
+        compose.onNodeWithText("进入主动推送").performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("push-sms-enabled").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("push-sms-enabled").performScrollTo().performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("push-sms-mode-keywords").fetchSemanticsNodes().isNotEmpty() }
+        // 改变筛选模式立即生效，未添加的标签文本仍是草稿。
+        compose.onNodeWithTag("push-sms-mode-keywords").performScrollTo().performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("push-sms-input").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("push-sms-input").performScrollTo().performTextReplacement("跨断点保留的草稿")
+    }
+
+    @Composable
+    private fun PushResizeNavigation(
+        push: DevicePushRuntime,
+        presentation: SettingsPresentation,
+        onBack: () -> Unit,
+        onNavigation: (NavHostController) -> Unit,
+        onDisposed: () -> Unit,
+    ) {
+        val navController = rememberNavController()
+        SideEffect { onNavigation(navController) }
+        DisposableEffect(Unit) { onDispose { onDisposed() } }
+        NavHost(navController, startDestination = "overview") {
+            composable("overview") {
+                Column {
+                    TextButton(onClick = { navController.navigate("push") }) { Text("进入主动推送") }
+                    TextButton(onClick = onBack) { Text("关闭设置") }
+                }
+            }
+            composable("push") {
+                com.openandroidintelligence.mobile.settings.SettingsPageScaffold(
+                    "短信主动推送", presentation = presentation, onBack = { navController.popBackStack() },
+                ) { padding ->
+                    com.openandroidintelligence.mobile.push.PushSettingsScreen(push, null, Modifier.padding(padding), presentation)
+                }
+            }
         }
     }
 

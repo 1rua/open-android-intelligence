@@ -5,7 +5,6 @@ import com.openandroidintelligence.control.remote.ControlOperation
 import com.openandroidintelligence.control.remote.RemoteControlPrincipal
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.kernel.SmsScopeMatcher
-import com.openandroidintelligence.kernel.SmsScopeMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -68,7 +67,7 @@ class DevicePushRuntime(
     /** 仅配置与白名单参与授权摘要，入队、固定reader或ACK清理不会伪装成用户撤销。 */
     internal fun authorizationDigest(): String = synchronized(lock) {
         checkHealthy()
-        val bytes=PushStateCodec.encode(PushStoredState(state.installationId,configuration=state.configuration,authorizationGeneration=state.authorizationGeneration))
+        val bytes = PushStateCodec.encodeAuthorization(state)
         try { "sha256:"+java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) } }
         finally { bytes.fill(0) }
     }
@@ -186,18 +185,18 @@ class DevicePushRuntime(
         if (!systemAccess.isGranted(PushKind.NOTIFICATION)) return@synchronized PushCaptureResult(PushCaptureStatus.DISABLED)
         val settings = state.configuration.notifications
         if (!settings.enabled || settings.endpoints.isEmpty()) return@synchronized PushCaptureResult(PushCaptureStatus.DISABLED)
-        if (notification.packageName !in settings.scope.packageIds) return@synchronized PushCaptureResult(PushCaptureStatus.OUT_OF_SCOPE)
+        if (!settings.scope.matches(notification.packageName, notification.title, notification.body)) {
+            return@synchronized PushCaptureResult(PushCaptureStatus.OUT_OF_SCOPE)
+        }
         val record = linkedMapOf<String, Any?>(
             "notificationKey" to notification.notificationKey,
             "packageName" to notification.packageName,
             "postedAtEpochMs" to notification.postedAtEpochMs,
             "appLabel" to notification.appLabel,
             "channelId" to notification.channelId,
+            "title" to notification.title,
+            "body" to notification.body,
         )
-        if (settings.scope.includeContent) {
-            record["title"] = notification.title
-            record["body"] = notification.body
-        }
         // Changes to a notification get distinct IDs; reconnecting the same OS record does not.
         val eligible=settings.endpoints.filterTo(linkedSetOf(),::accountPermits)
         if (eligible.isEmpty()) return@synchronized PushCaptureResult(PushCaptureStatus.DISABLED)
@@ -218,23 +217,23 @@ class DevicePushRuntime(
                 sms.senderAddress, sms.body, sms.matchedKeywords)) {
             return@synchronized PushCaptureResult(PushCaptureStatus.OUT_OF_SCOPE)
         }
+        enqueueSms(sms, settings)
+    }.also { if (it.status == PushCaptureStatus.ENQUEUED) wakeWork() }
+
+    private fun enqueueSms(sms: PushSms, settings: SmsPushSettings): PushCaptureResult {
+        val eligible = settings.endpoints.filterTo(linkedSetOf(), ::accountPermits)
+        if (eligible.isEmpty()) return PushCaptureResult(PushCaptureStatus.DISABLED)
         val record = linkedMapOf<String, Any?>(
             "providerId" to sms.providerId,
             "senderAddress" to sms.senderAddress,
             "receivedAtEpochMs" to sms.receivedAtEpochMs,
             "threadId" to sms.threadId,
             "subscriptionId" to sms.subscriptionId,
+            "body" to sms.body,
         )
-        if (settings.scope.includeContent) record["body"] = sms.body
-        val proof = if (settings.scope.mode == SmsScopeMode.KEYWORDS)
-            SmsScopeMatcher.matchingKeywords(sms.body, settings.scope.keywords) + sms.matchedKeywords.filter { matched ->
-                settings.scope.keywords.any { it.equals(matched, ignoreCase = true) }
-            } else emptySet()
-        val eligible=settings.endpoints.filterTo(linkedSetOf(),::accountPermits)
-        if (eligible.isEmpty()) return@synchronized PushCaptureResult(PushCaptureStatus.DISABLED)
-        enqueue(PushKind.SMS, sms.receivedAtEpochMs, listOf(sms.providerId, sms.receivedAtEpochMs, sms.subscriptionId),
-            record, eligible, PushSmsCursor(sms.providerId, sms.receivedAtEpochMs), proof)
-    }.also { if (it.status == PushCaptureStatus.ENQUEUED) wakeWork() }
+        return enqueue(PushKind.SMS, sms.receivedAtEpochMs, listOf(sms.providerId, sms.receivedAtEpochMs, sms.subscriptionId),
+            record, eligible, PushSmsCursor(sms.providerId, sms.receivedAtEpochMs), settings.scope.matchedKeywordProof(sms))
+    }
 
     fun smsCursor(): PushSmsCursor? = synchronized(lock) { checkHealthy(); state.smsCursor }
 
@@ -396,7 +395,7 @@ class DevicePushRuntime(
 
     private fun requireRemoteEnabled(receipt: RemotePushReceiptRecord) {
         val queued=state.events.firstOrNull { it.event.eventId == receipt.eventId && receipt.endpoint in it.targets }
-        val kind=receipt.kind ?: queued?.event?.kind ?: error("PUSH_LEGACY_RECEIPT_AUTHORIZATION_REQUIRED")
+        val kind = checkNotNull(receipt.kind)
         check(loggedIn && accountPermits(receipt.endpoint) && systemAccess.isGranted(kind) && receipt.endpoint in endpoints(state.configuration,kind)) { "PUSH_AUTHORIZATION_CHANGED" }
         if (!receipt.consumed) {
             check(queued != null && authorized(PushDelivery(queued.event,receipt.endpoint),loginEpoch)) { "PUSH_DELIVERY_REVOKED" }
@@ -598,13 +597,13 @@ class DevicePushRuntime(
         val record = JsonFields.obj(JsonFields.field(payload, "record")) ?: throw PushStateUnavailable()
         return when (queued.event.kind) {
             PushKind.NOTIFICATION -> config.notifications.let { settings ->
-                settings.enabled && JsonFields.string(record, "packageName") in settings.scope.packageIds &&
-                    (settings.scope.includeContent || (JsonFields.field(record, "title") == null && JsonFields.field(record, "body") == null))
+                settings.enabled && settings.scope.matches(
+                    JsonFields.string(record, "packageName"), JsonFields.string(record, "title"), JsonFields.string(record, "body"),
+                )
             }
             PushKind.SMS -> config.sms.let { settings ->
                 settings.enabled && SmsScopeMatcher.matches(settings.scope.mode, settings.scope.senderAddresses, settings.scope.keywords,
-                    JsonFields.string(record, "senderAddress"), JsonFields.string(record, "body"), queued.smsMatchedKeywords) &&
-                    (settings.scope.includeContent || JsonFields.field(record, "body") == null)
+                    JsonFields.string(record, "senderAddress"), JsonFields.string(record, "body"), queued.smsMatchedKeywords)
             }
         }
     }
@@ -621,7 +620,7 @@ class DevicePushRuntime(
     private fun receiptReserve(value: PushStoredState): Int = value.events.sumOf { queued ->
         queued.targets.entries.sumOf { (endpoint,id) ->
             (if (id == null) 516 else 512-id.toByteArray().size) +
-                (if (id == null) endpoint.remoteTarget?.let { Json.canonical(it.encode()).toByteArray().size+768 } ?: 0 else 0)
+                (if (id == null) endpoint.remoteTarget?.let { Json.canonical(it.encodeStored()).toByteArray().size + 768 } ?: 0 else 0)
         }
     }
 

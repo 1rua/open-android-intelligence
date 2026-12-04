@@ -21,7 +21,6 @@ import com.openandroidintelligence.capability.DevicePushSmsQuery
 import com.openandroidintelligence.kernel.SmsScopeMode
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -32,8 +31,7 @@ class DevicePushComposition(private val app: OpenAndroidIntelligenceApplication,
     private val cycle = Mutex()
     @Volatile private var started = false
     private val identity = RemotePushIdentity(app)
-    private val _endpoints = MutableStateFlow<List<PushEndpointOption>>(emptyList())
-    val endpoints: StateFlow<List<PushEndpointOption>> = _endpoints
+    val targetDirectory: PushTargetDirectory get() = app.backgroundRemoteRuntime.pushDirectory
     val issue = MutableStateFlow<String?>(null)
     private var observedAccount: com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount? = null
     private var visibleJob: Job? = null
@@ -48,7 +46,9 @@ class DevicePushComposition(private val app: OpenAndroidIntelligenceApplication,
             }
         })
     }.getOrElse { issue.value = "PUSH_ENCRYPTED_STATE_UNAVAILABLE"; null }
-    private val transport = runtime?.let { RemotePushTransport(it,app.backgroundRemoteRuntime::borrowPushSession,identity::isCurrent) }
+    private val transport = runtime?.let {
+        RemotePushTransport(it, app.backgroundRemoteRuntime.pushDirectory::withSession, identity::isCurrent)
+    }
     private val recipientAuthorizer=runtime?.let(::RemotePushRecipientAuthorizer)
     private val emergencyObserver=com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry.observeEmergencyStop {
         runtime?.revokeRemoteRecipients()
@@ -128,7 +128,7 @@ class DevicePushComposition(private val app: OpenAndroidIntelligenceApplication,
         override fun accepts(packageName: String): Boolean = synchronizeLogin() && runtime?.let {
             it.isCollectionAllowed(PushKind.NOTIFICATION) && packageName in it.snapshot().configuration.notifications.scope.packageIds
         } == true
-        override fun includesContent(): Boolean = runtime?.snapshot()?.configuration?.notifications?.scope?.includeContent == true
+        override fun includesContent(): Boolean = true
         override fun onPosted(notification: DevicePushNotification) {
             if (!accepts(notification.packageName)) return
             val result = runtime?.onNotification(PushNotification(notification.notificationKey, notification.packageName,
@@ -201,15 +201,11 @@ class DevicePushComposition(private val app: OpenAndroidIntelligenceApplication,
         runtime?.onRevocationAvailable = null
     }
 
-    fun refreshEndpoints() { scope.launch { runCatching { runCycle(discover = true) }.onFailure { issue.value = "PUSH_ENDPOINT_DISCOVERY_FAILED" } } }
-
-    suspend fun runCycle(discover: Boolean = false): Boolean = cycle.withLock {
+    suspend fun runCycle(): Boolean = cycle.withLock {
         val local=runtime ?: return@withLock true
         val loggedIn=synchronizeLogin()
         local.maintain()
-        if (!loggedIn) { _endpoints.value=emptyList();return@withLock true }
-        val current=app.backgroundRemoteRuntime.borrowPushSession()
-        _endpoints.value=current?.let { listOf(PushEndpointOption(it.target.endpoint(),it.label,it.isCurrent())) }.orEmpty()
+        if (!loggedIn) return@withLock true
         var moreSmsPages=false
         if (local.isCollectionAllowed(PushKind.NOTIFICATION)) DevicePushSourcesRegistry.current?.captureActiveNotifications()
         if (local.isCollectionAllowed(PushKind.SMS)) {
@@ -238,7 +234,7 @@ internal fun captureSmsPage(local: DevicePushRuntime, sources: DevicePushSources
         afterId = cursor?.providerId, afterEpochMs = cursor?.receivedAtEpochMs,
         senders = scope.senderAddresses.takeIf { scope.mode == SmsScopeMode.PHONE_NUMBERS }.orEmpty(),
         allSenders = scope.mode == SmsScopeMode.ALL,
-        includeContent = scope.includeContent,
+        includeContent = true,
         keywords = scope.keywords.takeIf { scope.mode == SmsScopeMode.KEYWORDS }.orEmpty(),
     ), isCurrent = { loginCurrent() && local.isCollectionAllowed(PushKind.SMS) &&
         local.snapshot().configuration.sms.scope == scope }, advanceSkippedCursor = { id, receivedAt ->

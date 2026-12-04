@@ -77,13 +77,18 @@ control('android_scroll', '滚动手机节点', 'ui.scroll', z.object({ snapshot
 control('android_system_nav', '手机系统导航', 'ui.global_action', z.object({ snapshotId: snapshot, globalAction: z.enum(['back', 'home', 'recents', 'notifications', 'quickSettings']) }).strict());
 control('android_launch_app', '启动手机应用', 'ui.launch_app', z.object({ snapshotId: snapshot, packageName: id }).strict());
 control('android_invoke_capability', '调用已验证手机能力', 'plugin.invoke', z.object({ pluginId: id, capabilityId: id, method: id, params: z.record(z.string(), z.unknown()) }).strict());
-for (const [name, plugin, capability, title, readOnly] of [
+const smsSendParams = z.object({
+  recipient: z.string().min(1).max(256),
+  text: z.string().min(1).max(65535),
+  subscriptionId: z.number().int().min(0).max(2147483646).optional().describe('指定短信订阅 ID，省略时使用手机的系统默认短信卡。'),
+}).strict();
+for (const [name, plugin, capability, title, readOnly, paramsSchema = z.record(z.string(), z.unknown())] of [
   ['android_query_sms', 'sms', 'sms.query', '查询手机短信', true],
   ['android_read_notifications', 'notifications', 'notifications.query', '读取手机通知', true],
   ['android_query_call_log', 'call-log', 'call-log.query', '查询手机通话记录', true],
-  ['android_send_sms', 'sms', 'sms.send', '请求手机发送短信', false],
+  ['android_send_sms', 'sms', 'sms.send', '请求手机发送短信', false, smsSendParams],
 ]) register(name, title, `${title}。参数严格由手机已验证 schema 校验；缺少真实能力时明确不可用。`,
-  z.object({ ...task, request_id: requestId, params: z.record(z.string(), z.unknown()) }), 'start', ({ request_id, params, ...target }) => ({ ...target,
+  z.object({ ...task, request_id: requestId, params: paramsSchema }), 'start', ({ request_id, params, ...target }) => ({ ...target,
     request: { request_id, op: 'plugin.invoke', args: { pluginId: `org.openandroidintelligence.${plugin}`,
       capabilityId: `org.openandroidintelligence.${capability}@1.0.0`, method: capability.split('.').at(-1), params } } }), readOnly);
 await server.connect(new StdioServerTransport());

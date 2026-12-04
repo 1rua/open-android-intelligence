@@ -12,8 +12,8 @@ import org.junit.Test
 class DevicePushCompositionSmsTest {
     private val endpoint = PushEndpoint("core", "account", "endpoint", 1)
     private val now = System.currentTimeMillis()
-    private val scope = SmsPushScope(senderAddresses = setOf("retained-phone-draft"), allSenders = false,
-        includeContent = false, mode = SmsScopeMode.KEYWORDS, keywords = setOf("code", "parcel"))
+    private val scope = SmsPushScope(senderAddresses = setOf("retained-phone-draft"),
+        mode = SmsScopeMode.KEYWORDS, keywords = setOf("code", "parcel"))
     private fun runtime() = DevicePushRuntime(
         EncryptedPushStateStore("composition-sms", InMemoryOutboxPersistence(), SecretKeySpec(ByteArray(32) { 3 }, "AES")),
         PushSystemAccess { true },
@@ -31,7 +31,7 @@ class DevicePushCompositionSmsTest {
                 queries += query
                 assertTrue(isCurrent())
                 assertFalse(query.allSenders)
-                assertFalse(query.includeContent)
+                assertTrue(query.includeContent)
                 assertTrue(query.senders.isEmpty())
                 assertEquals(setOf("code", "parcel"), query.keywords)
                 if (query.afterId == null) {

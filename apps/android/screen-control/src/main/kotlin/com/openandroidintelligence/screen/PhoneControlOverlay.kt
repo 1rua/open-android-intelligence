@@ -118,22 +118,7 @@ class PhoneControlOverlay(
         try {
             retained = withContext(Dispatchers.Main.immediate) {
                 requireActive()
-                val detail = if (capability == "org.openandroidintelligence.sms.send") {
-                    val parameters = confirmationParameters(localParameters)
-                    val text = JsonFields.string(parameters, "text") ?: unavailableParameters()
-                    service.getString(R.string.remote_phone_sms_confirmation,
-                        JsonFields.string(parameters, "recipient") ?: unavailableParameters(),
-                        JsonFields.int(parameters, "subscriptionId") ?: unavailableParameters(),
-                        text.take(240), text.length)
-                } else if (capability == "push.bind_recipient") {
-                    val parameters = confirmationParameters(localParameters)
-                    val keys = listOf("controllerDeviceId", "controllerKeyFingerprint", "origin", "accountId", "hostDeviceId",
-                        "hostKeyFingerprint", "backend", "workspaceId", "sessionId")
-                    val values = keys.map { JsonFields.string(parameters, it) ?: unavailableParameters() }
-                    service.getString(R.string.remote_phone_push_recipient_confirmation, *values.toTypedArray())
-                } else null
-                val title = if (capability == "push.bind_recipient") service.getString(R.string.remote_phone_push_recipient_title)
-                    else service.getString(R.string.remote_phone_confirm, capability)
+                val (title, detail) = confirmationCopy(capability, localParameters)
                 requirePresentationCurrent()
                 owner = request
                 mount(title, detail, requirePresentationCurrent) { pending.complete(it) }
@@ -154,6 +139,32 @@ class PhoneControlOverlay(
         } finally {
             if (!retained) withContext(NonCancellable + Dispatchers.Main.immediate) { release(request) }
         }
+    }
+
+    private fun confirmationCopy(capability: String, parameters: String?): Pair<String, String?> = when (capability) {
+        "org.openandroidintelligence.sms.send" -> service.getString(R.string.remote_phone_sms_confirmation_title) to smsConfirmation(parameters)
+        "push.bind_recipient" -> service.getString(R.string.remote_phone_push_recipient_title) to pushRecipientConfirmation(parameters)
+        else -> service.getString(R.string.remote_phone_confirm, capability) to null
+    }
+
+    private fun smsConfirmation(raw: String?): String {
+        val parameters = confirmationParameters(raw)
+        val recipient = JsonFields.string(parameters, "recipient") ?: unavailableParameters()
+        val text = JsonFields.string(parameters, "text") ?: unavailableParameters()
+        val subscription = JsonFields.int(parameters, "subscriptionId")
+        val label = subscription?.toString() ?: service.getString(R.string.remote_phone_sms_default_sim)
+        return service.getString(R.string.remote_phone_sms_confirmation, recipient, label, text.take(240), text.length)
+    }
+
+    private fun pushRecipientConfirmation(raw: String?): String {
+        val parameters = confirmationParameters(raw)
+        val readerKey = JsonFields.string(parameters, "readerKeyFingerprint") ?: unavailableParameters()
+        val hostKey = JsonFields.string(parameters, "targetHostKeyFingerprint") ?: unavailableParameters()
+        val names = listOf("targetHostName", "targetAgentName", "workspaceName", "sessionName").map { key ->
+            JsonFields.string(parameters, key) ?: service.getString(R.string.remote_phone_push_unnamed_target)
+        }
+        return service.getString(R.string.remote_phone_push_recipient_confirmation,
+            readerKey, hostKey, names[0], names[1], names[2], names[3])
     }
 
     private fun confirmationParameters(raw: String?): JsonValue.JObject {

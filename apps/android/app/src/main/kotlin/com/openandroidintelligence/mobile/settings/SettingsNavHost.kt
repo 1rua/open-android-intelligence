@@ -65,12 +65,14 @@ import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.SettingsRoutes
 import com.openandroidintelligence.mobile.SettingsViewModel
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogStore
+import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
 import com.openandroidintelligence.mobile.plugins.PluginManagementScreen
 import com.openandroidintelligence.mobile.settings.appearance.AppearanceSettingsScreen
 import com.openandroidintelligence.mobile.settings.advanced.AdvancedSettingsScreen
 import com.openandroidintelligence.mobile.settings.advanced.BuildDetailsScreen
 import com.openandroidintelligence.mobile.settings.advanced.OpenSourceNoticesScreen
 import com.openandroidintelligence.mobile.settings.backup.SettingsBackupRoute
+import com.openandroidintelligence.mobile.settings.capabilities.BuiltInCapabilitySettingsScreen
 import com.openandroidintelligence.mobile.settings.capabilities.DeviceCapabilitiesScreen
 import com.openandroidintelligence.mobile.settings.capabilities.CapabilitySettingsScreen
 import com.openandroidintelligence.mobile.settings.logs.SettingsLogRoute
@@ -286,10 +288,11 @@ internal fun SettingsNavHost(
                 NotificationSettingsScreen(uiState, presentation, ::back, ::setNotifications)
             }
             settingsComposable(SettingsRoutes.PAIRING, containerColor, roleProvider, reduce) {
-                DeviceCapabilitiesScreen(environment, localRuntime, presentation, ::back,
-                    onOpenCapability = { plugin, capability -> open(capabilitySettingsRoute(plugin, capability)) },
+                DeviceCapabilitiesScreen(environment, presentation, ::back,
+                    onOpenCapability = { open(builtInCapabilityRoute(it.routeKey)) },
                     onOpenPlugins = { open(SettingsRoutes.PLUGINS) })
             }
+            addBuiltInDeviceCapabilityPages(containerColor, roleProvider, reduce, environment, localRuntime, presentation, ::back)
             settingsComposable(
                 route = SettingsRoutes.CAPABILITY,
                 containerColor = containerColor,
@@ -301,37 +304,12 @@ internal fun SettingsNavHost(
                     environment, localRuntime, presentation, ::back, onRequestScreenCaptureAuthorization,
                     onOpenPlugins = { open(SettingsRoutes.PLUGINS) })
             }
-            settingsComposable(SettingsRoutes.SCREEN_CAPABILITY, containerColor, roleProvider, reduce) {
-                CapabilitySettingsScreen("org.openandroidintelligence.screen-reader", "org.openandroidintelligence.screen-reader.read",
-                    environment, localRuntime, presentation, ::back, onRequestScreenCaptureAuthorization,
-                    onOpenPlugins = { open(SettingsRoutes.PLUGINS) }, showAllScreenCapabilities = true)
-            }
             settingsComposable(SettingsRoutes.PLUGINS, containerColor, roleProvider, reduce) {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
                 PluginManagementScreen(uiState.allowRuntimePlugins, uiState.pluginRuntimesWired, ::back,
                     onOpenNotificationSettings = { open(SettingsRoutes.NOTIFICATIONS) }, presentation = presentation,
                     onOpenCapability = { plugin, capability -> open(capabilitySettingsRoute(plugin, capability)) },
                     onOpenScreen = { open(SettingsRoutes.SCREEN_CAPABILITY) }, onOpenAuthorizations = { open(SettingsRoutes.PAIRING) })
-            }
-            composable(SettingsRoutes.NOTIFICATIONS) {
-                Box(Modifier.fillMaxSize().background(containerColor))
-                LaunchedEffect(Unit) {
-                    nav.navigate(notificationReadingRoute) {
-                        popUpTo(SettingsRoutes.NOTIFICATIONS) { inclusive = true }
-                        launchSingleTop = true
-                    }
-                }
-            }
-            // 主动推送不再是独立页面：配置就在各能力详情里。旧路由仍可达，但只做重定向，
-            // 避免外部深链或旧返回栈落到一个不存在的页面。
-            composable(SettingsRoutes.DEVICE_PUSH) {
-                Box(Modifier.fillMaxSize().background(containerColor))
-                LaunchedEffect(Unit) {
-                    nav.navigate(notificationReadingRoute) {
-                        popUpTo(SettingsRoutes.DEVICE_PUSH) { inclusive = true }
-                        launchSingleTop = true
-                    }
-                }
             }
             settingsComposable(SettingsRoutes.SECURITY, containerColor, roleProvider, reduce) {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -393,6 +371,22 @@ private fun NavGraphBuilder.settingsLogDestinations(
 }
 
 /** 统一注入设置子路由的 [ProvideSharedVisibilityScope] 与分层导航视差阴影修饰。 */
+private fun NavGraphBuilder.addBuiltInDeviceCapabilityPages(
+    containerColor: Color,
+    roleProvider: (String) -> NavPageTransitionRole?,
+    reduced: Boolean,
+    environment: PlatformSettingsEnvironment,
+    runtime: com.openandroidintelligence.mobile.LocalSettingsRuntime?,
+    presentation: SettingsPresentation,
+    onBack: () -> Unit,
+) {
+    for (group in BuiltInDeviceCapability.entries) {
+        settingsComposable(builtInCapabilityRoute(group.routeKey), containerColor, roleProvider, reduced) {
+            BuiltInCapabilitySettingsScreen(group, environment, runtime, presentation, onBack)
+        }
+    }
+}
+
 private fun NavGraphBuilder.settingsComposable(
     route: String,
     containerColor: Color,

@@ -31,7 +31,6 @@ internal fun CapabilityAuthorizationControls(
     policy: CapabilityPolicy,
     onPolicyChange: (CapabilityPolicy) -> Unit,
     modifier: Modifier = Modifier,
-    draftIdentity: String = "$pluginId:$capability",
 ) {
     val identity = "$pluginId:$capability"
     Column(
@@ -80,14 +79,6 @@ internal fun CapabilityAuthorizationControls(
                 }
             }
         }
-        if (capability.substringBefore('@') == "org.openandroidintelligence.sms.query") {
-            SmsPassiveScopeSettings(
-                identity = identity,
-                policy = policy,
-                onPolicyChange = onPolicyChange,
-                draftIdentity = draftIdentity,
-            )
-        }
         if (readOnly) {
             Text(
                 "此能力仅提供读取；「允许只读」和「自动允许」不会产生额外权限差异。",
@@ -121,9 +112,6 @@ internal fun capabilityAuthorizationTitle(capability: String): String = when {
     capability.startsWith("org.openandroidintelligence.screen-capture.") -> "屏幕截图"
     capability.startsWith("org.openandroidintelligence.screen-control.") -> "屏幕控制"
     capability.startsWith("org.openandroidintelligence.sms.query@") -> "短信读取"
-    capability.startsWith("org.openandroidintelligence.sms.schedule@") -> "短信定时任务设置"
-    capability.startsWith("org.openandroidintelligence.sms.job-status@") -> "短信任务状态查询"
-    capability.startsWith("org.openandroidintelligence.sms.cancel@") -> "短信任务取消"
     capability.startsWith("org.openandroidintelligence.notifications.query") -> "通知读取"
     capability.startsWith("org.openandroidintelligence.call-log.query") -> "通话记录读取"
     else -> "设备能力授权"

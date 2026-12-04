@@ -1,8 +1,9 @@
 package com.openandroidintelligence.mobile.push
 
+import com.openandroidintelligence.kernel.SmsScopeMatcher
 import com.openandroidintelligence.kernel.SmsScopeMode
 
-/** Names are deliberately absent: a display name is never a routing authority. */
+/** 投递端点的相等性只取决于经过校验的路由身份。 */
 data class PushEndpoint(
     val coreInstanceId: String,
     val accountScope: String,
@@ -16,40 +17,63 @@ data class PushEndpoint(
         }
         require(if (remoteTarget == null) generation != null && generation > 0 else generation == null) { "PUSH_ENDPOINT_GENERATION_INVALID" }
         if (remoteTarget != null) require(coreInstanceId == remoteTarget.origin && accountScope == remoteTarget.accountId &&
-            endpointId == com.openandroidintelligence.gateway.schema.Json.sha256(remoteTarget.encode())) {
+            endpointId == remoteTarget.identity) {
             "PUSH_REMOTE_ENDPOINT_MISMATCH"
         }
     }
 }
 
+private fun Set<PushEndpoint>.requireOneSessionPerAgent() {
+    val agents = mapNotNull { it.remoteTarget?.agentKey }
+    require(agents.size == agents.toSet().size) { "PUSH_MULTIPLE_SESSIONS_PER_AGENT" }
+}
+
 data class NotificationPushScope(
     val packageIds: Set<String> = emptySet(),
-    val includeContent: Boolean = true,
+    val keywords: Set<String> = emptySet(),
 ) {
-    init { require(packageIds.all { it.isNotBlank() && it.length <= 256 }) }
-    internal fun frozen() = copy(packageIds = packageIds.toSet())
+    init {
+        require(packageIds.all { it.isNotBlank() && it.length <= 256 })
+        require(keywords.all(String::isNotBlank))
+    }
+    internal fun matches(packageId: String?, title: String?, body: String?): Boolean =
+        packageId in packageIds && (keywords.isEmpty() || keywords.any { keyword ->
+            title.orEmpty().contains(keyword, ignoreCase = true) || body.orEmpty().contains(keyword, ignoreCase = true)
+        })
+
+    internal fun frozen() = copy(packageIds = packageIds.toSet(), keywords = keywords.toSet())
 }
 
 data class SmsPushScope(
     val senderAddresses: Set<String> = emptySet(),
-    val allSenders: Boolean = senderAddresses.isEmpty(),
-    val includeContent: Boolean = true,
-    val mode: SmsScopeMode = if (allSenders) SmsScopeMode.ALL else SmsScopeMode.PHONE_NUMBERS,
+    val mode: SmsScopeMode = if (senderAddresses.isEmpty()) SmsScopeMode.ALL else SmsScopeMode.PHONE_NUMBERS,
     val keywords: Set<String> = emptySet(),
 ) {
     init {
-        require(senderAddresses.size <= 256 && senderAddresses.all { it.isNotBlank() && it.length <= 256 })
-        require(keywords.size <= 256 && keywords.all { it.isNotBlank() && it.length <= 256 })
+        require(senderAddresses.validSmsPushFilters() && keywords.validSmsPushFilters())
     }
+    internal fun matchedKeywordProof(sms: PushSms): Set<String> {
+        if (mode != SmsScopeMode.KEYWORDS) return emptySet()
+        return SmsScopeMatcher.matchingKeywords(sms.body, keywords) + sms.matchedKeywords.filter { matched ->
+            keywords.any { it.equals(matched, ignoreCase = true) }
+        }
+    }
+
     internal fun frozen() = copy(senderAddresses = senderAddresses.toSet(), keywords = keywords.toSet())
 }
+
+private fun Set<String>.validSmsPushFilters() = size <= MAX_SMS_PUSH_FILTER_ENTRIES &&
+    all { it.isNotBlank() && it.length <= MAX_SMS_PUSH_FILTER_ENTRY_LENGTH }
 
 data class NotificationPushSettings(
     val enabled: Boolean = false,
     val scope: NotificationPushScope = NotificationPushScope(),
     val endpoints: Set<PushEndpoint> = emptySet(),
 ) {
-    init { require(endpoints.size <= MAX_PUSH_ENDPOINTS) }
+    init {
+        require(endpoints.size <= MAX_PUSH_ENDPOINTS)
+        endpoints.requireOneSessionPerAgent()
+    }
     internal fun frozen() = copy(scope = scope.frozen(), endpoints = endpoints.toSet())
 }
 
@@ -58,7 +82,10 @@ data class SmsPushSettings(
     val scope: SmsPushScope = SmsPushScope(),
     val endpoints: Set<PushEndpoint> = emptySet(),
 ) {
-    init { require(endpoints.size <= MAX_PUSH_ENDPOINTS) }
+    init {
+        require(endpoints.size <= MAX_PUSH_ENDPOINTS)
+        endpoints.requireOneSessionPerAgent()
+    }
     internal fun frozen() = copy(scope = scope.frozen(), endpoints = endpoints.toSet())
 }
 
@@ -204,6 +231,8 @@ data class PushDeliveryResult(
     val paused: Boolean,
 )
 
+internal const val MAX_SMS_PUSH_FILTER_ENTRIES = 256
+internal const val MAX_SMS_PUSH_FILTER_ENTRY_LENGTH = 256
 internal const val MAX_PUSH_ENDPOINTS = 32
 internal const val MAX_PUSH_RECIPIENTS = MAX_PUSH_ENDPOINTS * 2
 internal const val MAX_PUSH_SEEN_EVENTS = 16_384

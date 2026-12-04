@@ -448,9 +448,8 @@ class PhoneControlOverlayTest {
         val service=Robolectric.buildService(ScreenAccessibilityService::class.java).create().get()
         val overlay=PhoneControlOverlay(service)
         try {
-            val fields=mapOf("controllerDeviceId" to "desktop-client","controllerKeyFingerprint" to "sha256:client-pin",
-                "origin" to "https://remote.example","accountId" to "owner","hostDeviceId" to "target-host",
-                "hostKeyFingerprint" to "sha256:host-pin","backend" to "codex","workspaceId" to "workspace-42","sessionId" to "session-77")
+            val fields = mapOf("readerKeyFingerprint" to "sha256:client-pin", "targetHostKeyFingerprint" to "sha256:host-pin",
+                "targetHostName" to "电脑", "targetAgentName" to "Codex", "workspaceName" to "项目", "sessionName" to "维护")
             val parameters=com.openandroidintelligence.gateway.schema.Json.canonical(com.openandroidintelligence.gateway.schema.Json.of(fields))
             val waiting=async { overlay.confirm("push-recipient-owner","push.bind_recipient",parameters) };runCurrent()
             val confirmation=view(overlay)
@@ -458,7 +457,6 @@ class PhoneControlOverlayTest {
             val detail=((confirmation.getChildAt(1) as ScrollView).getChildAt(0) as TextView).text.toString()
             assertTrue(title.contains("授权此设备读取这个目标的推送"))
             fields.values.forEach { assertTrue(detail.contains(it)) }
-            assertTrue(detail.contains("不代表已证明请求来自该会话"))
             val params=confirmation.layoutParams as android.view.WindowManager.LayoutParams
             assertEquals(android.view.WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,params.type)
             assertTrue(params.flags and android.view.WindowManager.LayoutParams.FLAG_SECURE != 0)

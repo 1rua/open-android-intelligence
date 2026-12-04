@@ -9,19 +9,21 @@ import com.openandroidintelligence.ui.resources.R as UiR
 
 internal fun deviceRequestAction(capability: String, operation: String, parameters: String, context: Context? = null): String {
     val ctx = context ?: currentApplicationContext() ?: error("Context required")
-    return when {
-        capability.startsWith("org.openandroidintelligence.screen-control.") || capability == "kernel.screen.control" ->
-            summarizeDeviceControl(capability, parameters).action
-        capability.contains("screen-capture") || capability == "kernel.screen.capture" -> ctx.getString(UiR.string.perm_auth_cap_screen_capture)
-        capability.contains("screen-reader") || capability == "kernel.screen.read" -> ctx.getString(UiR.string.perm_auth_cap_screen_read)
-        capability.contains("sms.query") -> ctx.getString(UiR.string.perm_auth_cap_sms_read)
-        capability.contains("sms.schedule") -> ctx.getString(UiR.string.perm_auth_cap_sms_sync)
-        capability.contains("sms.job-status") -> ctx.getString(UiR.string.perm_auth_cap_sms_status)
-        capability.contains("sms.cancel") -> ctx.getString(UiR.string.perm_auth_cap_sms_cancel)
-        capability.contains("notifications.query") -> ctx.getString(UiR.string.perm_auth_cap_notifications_read)
-        capability.contains("call-log.query") -> ctx.getString(UiR.string.perm_auth_cap_call_log_read)
-        else -> ctx.getString(UiR.string.perm_auth_operation_format, operation.take(160).ifBlank { ctx.getString(UiR.string.perm_auth_unspecified) })
+    if (capability.startsWith("org.openandroidintelligence.screen-control.") || capability == "kernel.screen.control") {
+        return summarizeDeviceControl(capability, parameters).action
     }
+    val label = deviceReadActionLabel(capability)
+    return if (label != null) ctx.getString(label)
+    else ctx.getString(UiR.string.perm_auth_operation_format, operation.take(160).ifBlank { ctx.getString(UiR.string.perm_auth_unspecified) })
+}
+
+private fun deviceReadActionLabel(capability: String): Int? = when {
+    capability.contains("screen-capture") || capability == "kernel.screen.capture" -> UiR.string.perm_auth_cap_screen_capture
+    capability.contains("screen-reader") || capability == "kernel.screen.read" -> UiR.string.perm_auth_cap_screen_read
+    capability.contains("sms.query") -> UiR.string.perm_auth_cap_sms_read
+    capability.contains("notifications.query") -> UiR.string.perm_auth_cap_notifications_read
+    capability.contains("call-log.query") -> UiR.string.perm_auth_cap_call_log_read
+    else -> null
 }
 
 /** 展示实际请求参数，不据展示文本推断或扩大授权范围。输入正文保留在技术详情中。 */

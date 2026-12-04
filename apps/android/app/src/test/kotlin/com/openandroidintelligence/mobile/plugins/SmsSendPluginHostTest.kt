@@ -2,6 +2,7 @@ package com.openandroidintelligence.mobile.plugins
 
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.capability.SmsSendSubscriptionBinding
 import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.remote.facade.PhoneControlBus
@@ -143,6 +144,7 @@ class SmsSendPluginHostTest {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val old = KernelPrimitiveRegistry.provider("kernel.sms.send")
         val handler = Thread.getDefaultUncaughtExceptionHandler()
+        val request = """{"recipient":"+15550001","text":"敏感正文"}"""
         var subscription = "sim:2:card-a"
         var sends = 0
         var beforeFinal: () -> Unit = {}
@@ -150,6 +152,8 @@ class SmsSendPluginHostTest {
             override val primitiveId = "kernel.sms.send"
             override fun confirmationBinding(input: ByteArray) = subscription
             override suspend fun invoke(context: LocalGrantContext, input: ByteArray): ByteArray {
+                assertArrayEquals(request.encodeToByteArray(), input)
+                assertEquals("sim:2:card-a", currentCoroutineContext()[SmsSendSubscriptionBinding]?.binding)
                 beforeFinal()
                 requireNotNull(context.beforeSystemEffect).invoke(input)
                 sends++
@@ -158,15 +162,7 @@ class SmsSendPluginHostTest {
         }
         KernelPrimitiveRegistry.register(provider)
         try {
-            val audit = AndroidAuditStore()
-            val grants = PairingGrantStateHolder(InMemoryPairingGrantStore(), audit)
-            val trust = DeveloperTrustMode()
-            val host = thirdPartyOnlyHost(app, grants, trust, NativePluginLoader(trust), "sms-send-test")
-            host.installStore.install(TestAlpPackages.compiledSmsPackage())
-            val kernel = PluginKernel(HostEnvelope(host.hostCapabilities), PhoneLimits(host.phoneCapabilities),
-                host.runtimes, audit, trust, host.nativeLoader, host.selector, grants::currentKernelGrant,
-                mediate = host::mediate, authorizeInvocation = host::authorizeKernelInvocation)
-            host.attach(kernel)
+            val (host, kernel, grants) = signedSmsHost(app)
             val entry = host.entries(SMS_PLUGIN_ID).single { it.id.endsWith(".send") }
             host.enable(SMS_PLUGIN_ID, true)
             val access = ControlAccessBinding(RemoteControlPrincipal(ControlOrigin.fromCanonical("https://sms.example"),
@@ -174,15 +170,15 @@ class SmsSendPluginHostTest {
             val remote = RemoteCapabilityBinding(access) { true }
             val registration = grants.attachRemoteConnection(remote)
             try {
-                val params = Json.parse("""{"subscriptionId":2,"recipient":"+15550001","text":"敏感正文"}""")
-                host.setCapabilityPolicy(SMS_PLUGIN_ID, entry.key, CapabilityPolicy(mode = CapabilityAuthorizationMode.AUTOMATIC))
+                val params = Json.parse(request)
+                host.setCapabilityPolicy(SMS_PLUGIN_ID, entry.key, CapabilityPolicy(mode = CapabilityAuthorizationMode.MANUAL))
                 assertEquals(CapabilityAuthorization.AwaitingConfirmation, host.requestRemoteAuthorization("sms-request-a", entry, params, remote))
                 host.approveRemoteRequest("sms-request-a", entry, params, remote)
                 var fences = 0
                 assertTrue(host.invokeRemote(entry, params, "sms-request-a", remote,
                     beforeSystemEffect = { fences++ }).decodeToString().contains("sent"))
                 assertEquals(1, sends); assertEquals(1, fences)
-                val changed = Json.parse("""{"subscriptionId":2,"recipient":"+15550002","text":"敏感正文"}""")
+                val changed = Json.parse("""{"recipient":"+15550002","text":"敏感正文"}""")
                 assertTrue(runCatching { host.invokeRemote(entry, changed, "sms-request-a", remote, beforeSystemEffect = {}) }.isFailure)
                 assertEquals(1, sends)
                 assertEquals(CapabilityAuthorization.AwaitingConfirmation, host.requestRemoteAuthorization("sms-request-b", entry, params, remote))
@@ -200,5 +196,18 @@ class SmsSendPluginHostTest {
             if (old != null) KernelPrimitiveRegistry.register(old)
             Thread.setDefaultUncaughtExceptionHandler(handler)
         }
+    }
+
+    private fun signedSmsHost(app: Application): Triple<ProductionPluginHost, PluginKernel, PairingGrantStateHolder> {
+        val audit = AndroidAuditStore()
+        val grants = PairingGrantStateHolder(InMemoryPairingGrantStore(), audit)
+        val trust = DeveloperTrustMode()
+        val host = thirdPartyOnlyHost(app, grants, trust, NativePluginLoader(trust), "sms-send-test")
+        host.installStore.install(TestAlpPackages.compiledSmsPackage())
+        val kernel = PluginKernel(HostEnvelope(host.hostCapabilities), PhoneLimits(host.phoneCapabilities),
+            host.runtimes, audit, trust, host.nativeLoader, host.selector, grants::currentKernelGrant,
+            mediate = host::mediate, authorizeInvocation = host::authorizeKernelInvocation)
+        host.attach(kernel)
+        return Triple(host, kernel, grants)
     }
 }

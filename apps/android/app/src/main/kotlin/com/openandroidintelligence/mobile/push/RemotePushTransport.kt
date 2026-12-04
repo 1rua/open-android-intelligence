@@ -1,41 +1,77 @@
 package com.openandroidintelligence.mobile.push
 
+import java.io.IOException
+import java.util.logging.Logger
 import kotlinx.coroutines.CancellationException
 
-/** 当前选中的明确会话主动接收通知；其他白名单目标留在原加密队列，绝不自动切换。 */
+/** 按持久会话身份投递引用，收件状态由本机账本和 ACK 决定。 */
 class RemotePushTransport(
     private val runtime: DevicePushRuntime,
-    private val session: () -> RemotePushSession?,
+    private val withSession: suspend (RemotePushTarget, suspend (RemotePushSession) -> PushReceipt) -> PushReceipt?,
     private val identityCurrent: (RemotePushTarget) -> Boolean,
 ) : PushTransport {
     override suspend fun verifyEndpoint(endpoint: PushEndpoint): EndpointVerification {
-        val target=endpoint.remoteTarget ?: return EndpointVerification.UNAVAILABLE
-        if (!identityCurrent(target)) return EndpointVerification.UNAVAILABLE
-        val borrowed=session() ?: return EndpointVerification.UNAVAILABLE
-        return if (borrowed.target == target && borrowed.isCurrent()) EndpointVerification.VALID else EndpointVerification.UNAVAILABLE
+        val target = endpoint.remoteTarget ?: return EndpointVerification.UNAVAILABLE
+        // 回执轮询只读本机账本，目标暂时断线也可核对已有回执。
+        return if (identityCurrent(target)) EndpointVerification.VALID else EndpointVerification.UNAVAILABLE
     }
+
     override suspend fun send(delivery: PushDelivery,stillAuthorized: () -> Boolean): PushReceipt {
-        val target=delivery.endpoint.remoteTarget ?: error("PUSH_REMOTE_TARGET_REQUIRED")
-        val borrowed=session()?.takeIf { it.target == target && it.isCurrent() } ?: error("PUSH_SESSION_UNAVAILABLE")
-        fun beforeSend() { if (!stillAuthorized() || !borrowed.isCurrent() || !identityCurrent(target)) throw CancellationException("PUSH_AUTHORIZATION_CHANGED") }
+        val target = delivery.endpoint.remoteTarget ?: error("PUSH_REMOTE_TARGET_REQUIRED")
+        check(stillAuthorized() && identityCurrent(target)) { "PUSH_AUTHORIZATION_CHANGED" }
+        return withSession(target) { session ->
+            check(session.target.sameIdentity(target) && session.isCurrent()) { "PUSH_SESSION_UNAVAILABLE" }
+            sendReference(delivery, target, session, stillAuthorized)
+        } ?: error("PUSH_SESSION_UNAVAILABLE")
+    }
+
+    private suspend fun sendReference(
+        delivery: PushDelivery,
+        target: RemotePushTarget,
+        session: RemotePushSession,
+        stillAuthorized: () -> Boolean,
+    ): PushReceipt {
+        fun beforeSend() {
+            if (!stillAuthorized() || !session.isCurrent() || !identityCurrent(target)) {
+                throw CancellationException("PUSH_AUTHORIZATION_CHANGED")
+            }
+        }
         beforeSend()
         val dispatch=runtime.prepareRemoteDelivery(delivery)
         if (dispatch.shouldNotify) {
             // 会话历史只能得到非秘密引用；它本身不授予读取或ACK权限。
             val notification=RemotePushReference(target.phoneHostDeviceId,dispatch.receipt.deliveryId,dispatch.receipt.eventId,
                 dispatch.receipt.payloadDigest,dispatch.receipt.expiresAt)
-            runtime.remoteDispatchState(dispatch.receipt.deliveryId,"dispatched")
-            try {
-                borrowed.notifyReference(dispatch.receipt.deliveryId,notification,::beforeSend)
-                runtime.remoteDispatchState(dispatch.receipt.deliveryId,"accepted")
-            } catch (cancelled: CancellationException) {
-                runtime.remoteDispatchState(dispatch.receipt.deliveryId,"outcome_unknown");throw cancelled
-            } catch (_: Exception) { runtime.remoteDispatchState(dispatch.receipt.deliveryId,"outcome_unknown") }
+            dispatchReference(session, notification, ::beforeSend)
         } else if (dispatch.receipt.dispatchState in setOf("prepared","dispatched")) {
             runtime.remoteDispatchState(dispatch.receipt.deliveryId,"outcome_unknown")
         }
         return poll(delivery,dispatch.receipt.deliveryId,stillAuthorized)
     }
+
+    private suspend fun dispatchReference(session: RemotePushSession, reference: RemotePushReference, beforeSend: () -> Unit) {
+        var accepted = false
+        runtime.remoteDispatchState(reference.deliveryId, "dispatched")
+        try {
+            session.notifyReference(reference.deliveryId, reference, beforeSend)
+            accepted = true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: IllegalStateException) {
+            logDispatchFailure(failure)
+        } catch (failure: IllegalArgumentException) {
+            logDispatchFailure(failure)
+        } catch (failure: IOException) {
+            logDispatchFailure(failure)
+        } finally {
+            runtime.remoteDispatchState(reference.deliveryId, if (accepted) "accepted" else "outcome_unknown")
+        }
+    }
+
+    private fun logDispatchFailure(failure: Exception) {
+        Logger.getLogger("RemotePushTransport").warning("PUSH_OUTCOME_UNKNOWN:${failure.javaClass.simpleName}")
+    }
+
     override suspend fun poll(delivery: PushDelivery,deliveryId: String,stillAuthorized: () -> Boolean): PushReceipt {
         val target=delivery.endpoint.remoteTarget ?: error("PUSH_REMOTE_TARGET_REQUIRED")
         fun requireCurrent() {

@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
 import android.telephony.SmsManager
+import com.openandroidintelligence.capability.MAX_SMS_SUBSCRIPTION_ID
 import com.openandroidintelligence.capability.SmsSendRequest
 import com.openandroidintelligence.capability.SmsSendResult
 import com.openandroidintelligence.capability.SmsSendStatus
@@ -28,15 +29,16 @@ interface SmsSendPort {
     fun sendMultipartTextMessage(recipient: String, parts: List<String>, beforeSystemEffect: SmsSendBeforeSystemEffect, callback: SmsSegmentCallback): AutoCloseable
 }
 
-/** Android SmsManager 的窄适配器；subscriptionId 在构造时固定，不从系统默认订阅推断。 */
+/** Android 短信管理器适配器，整个发送过程固定使用传入的订阅。 */
 class AndroidSmsManagerPort(
     private val context: Context,
-    private val subscriptionId: Int,
+    subscriptionId: Int,
 ) : SmsSendPort {
     init {
-        require(subscriptionId >= 0) { "subscription ID must be explicit and non-negative" }
+        require(subscriptionId in 0..MAX_SMS_SUBSCRIPTION_ID) { "invalid SMS subscription ID" }
     }
 
+    @Suppress("DEPRECATION")
     private val manager: SmsManager = SmsManager.getSmsManagerForSubscriptionId(subscriptionId)
 
     override fun divideMessage(text: String): List<String> = manager.divideMessage(text).toList()
@@ -80,18 +82,19 @@ class AndroidSmsManagerPort(
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
         }
+        val registration = AutoCloseable {
+            sentIntents.forEach { it.cancel() }
+            runCatching { context.unregisterReceiver(receiver) }
+        }
+        var sentToSystem = false
         try {
             beforeSystemEffect.check()
             @Suppress("DEPRECATION")
             manager.sendMultipartTextMessage(recipient, null, ArrayList(parts), sentIntents, null)
-        } catch (failure: Throwable) {
-            sentIntents.forEach { it.cancel() }
-            runCatching { context.unregisterReceiver(receiver) }
-            throw failure
-        }
-        return AutoCloseable {
-            sentIntents.forEach { it.cancel() }
-            runCatching { context.unregisterReceiver(receiver) }
+            sentToSystem = true
+            return registration
+        } finally {
+            if (!sentToSystem) registration.close()
         }
     }
 

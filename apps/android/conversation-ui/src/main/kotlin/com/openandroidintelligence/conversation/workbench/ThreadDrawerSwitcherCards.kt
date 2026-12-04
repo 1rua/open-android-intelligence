@@ -44,6 +44,8 @@ import com.openandroidintelligence.conversation.components.rememberExpandChevron
 import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.LocalAppStateColors
+import com.openandroidintelligence.ui.design.LocalMotionPolicy
+import com.openandroidintelligence.ui.design.isReduced
 import com.openandroidintelligence.ui.resources.R as UiR
 
 @Composable
@@ -338,14 +340,17 @@ internal fun DrawerAgentMenuCard(
     }
 }
 
+/** 抽屉与推送目标共用同一选项样式，支持附加原地展开箭头。 */
 @Composable
-private fun DrawerSwitcherOptionRow(
+fun DrawerSwitcherOptionRow(
     label: String,
     online: Boolean,
     selected: Boolean,
     switching: Boolean,
     enabled: Boolean,
     testTag: String,
+    expanded: Boolean? = null,
+    offlineLabel: String? = null,
     onClick: () -> Unit,
 ) {
     val stateColors = LocalAppStateColors.current
@@ -384,13 +389,43 @@ private fun DrawerSwitcherOptionRow(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            when {
-                switching -> CircularProgressIndicator(modifier = Modifier.size(DrawerInlineProgressSize), strokeWidth = Dimensions.StrokeStitch)
-                selected -> Icon(Icons.Default.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(Dimensions.SmallIcon))
-                !online -> Text(stringResource(UiR.string.common_status_offline), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
+            DrawerSwitcherOptionAccessories(online, selected, switching, expanded, offlineLabel)
         }
     }
+}
+
+@Composable
+private fun DrawerSwitcherOptionAccessories(
+    online: Boolean,
+    selected: Boolean,
+    switching: Boolean,
+    expanded: Boolean?,
+    offlineLabel: String?,
+) {
+    if (switching) {
+        CircularProgressIndicator(modifier = Modifier.size(DrawerInlineProgressSize), strokeWidth = Dimensions.StrokeStitch)
+    } else {
+        if (!online && (offlineLabel != null || !selected)) {
+            Text(offlineLabel ?: stringResource(UiR.string.common_status_offline),
+                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (selected) {
+            Icon(Icons.Default.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(Dimensions.SmallIcon))
+        }
+    }
+    if (expanded != null) DrawerSwitcherDisclosureChevron(expanded)
+}
+
+@Composable
+private fun DrawerSwitcherDisclosureChevron(expanded: Boolean) {
+    val rotation = rememberExpandChevronRotation(expanded, LocalMotionPolicy.current.isReduced, "drawer-option-chevron")
+    Icon(
+        Icons.Default.ExpandMore,
+        contentDescription = stringResource(if (expanded) UiR.string.drawer_collapse_cd else UiR.string.drawer_expand_cd),
+        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.size(Dimensions.SmallIcon).graphicsLayer { rotationZ = rotation },
+    )
 }
 
 private val DrawerCardActionSize = 32.dp

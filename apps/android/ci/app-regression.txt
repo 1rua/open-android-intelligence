@@ -108,9 +108,8 @@ AppearanceSettingsScreenTest
 AssistantRoleTest
 ButtonRevealGeometryTest
 CapabilityCatalogTest
+BuiltInCapabilityPagesTest
 CapabilityGrantStatusChainTest
-CapabilitySettingsTest
-CapabilityStateTest
 CapabilityTemporaryApprovalsTest
 MessageProcessingSettingsTest
 NotificationScopeOwnershipTest
@@ -126,7 +125,6 @@ SettingsLogExportStoreTest
 SettingsLogViewModelTest
 SettingsLogScreenTest
 SettingsShortcutsTest
-SmsBackgroundConsentTest
 
 [conversations]
 TurnFileChangesMirrorTest
@@ -162,9 +160,10 @@ PluginPackageInputTest
 ProductionPluginHostTest
 ProductionPluginCrashRecoveryTest
 ScreenCaptureGrantRoutingTest
-SmsPassiveScopeSettingsTest
 
 [push-notifications]
+PushTargetTreeTest
+RemotePushChannelAccessTest
 RemotePushTransportTest
 RemotePushRecipientAuthorizationTest
 RemoteCompletionNotificationTest
@@ -179,7 +178,7 @@ NotificationPushScopePersistenceTest
 NotificationPushScopeSettingsTest
 PushRevocationTest
 PushSettingsScreenTest
-PushStateCodecMigrationTest
+PushStateCodecTest
 ScreenCapabilityPresentationTest
 ScreenCaptureSystemConsentTest
 ScreenControlConfirmationDialogTest
