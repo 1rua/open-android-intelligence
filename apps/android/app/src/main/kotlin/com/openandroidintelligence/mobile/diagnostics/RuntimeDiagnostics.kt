@@ -100,3 +100,11 @@ private fun RtcWarning.toLogCode(): RuntimeLogCode = when (this) {
     RtcWarning.RTC_CLOSE_CALLBACK_FAILED -> RuntimeLogCode.RTC_CLOSE_CALLBACK_FAILED
     RtcWarning.SECURE_RTC_CLOSE_FAILED -> RuntimeLogCode.SECURE_RTC_CLOSE_FAILED
 }
+
+/** 已准备的交接继续由实际接管终态记录，准备阶段只记录当前请求的拒绝。 */
+internal inline fun RuntimeDiagnostics?.recordHandoffPreparation(
+    isRequestCurrent: () -> Boolean,
+    prepare: () -> AssistantHandoffResult,
+): AssistantHandoffResult = prepare().also { result ->
+    if (this != null && result is AssistantHandoffResult.Rejected && isRequestCurrent()) handoff(result)
+}

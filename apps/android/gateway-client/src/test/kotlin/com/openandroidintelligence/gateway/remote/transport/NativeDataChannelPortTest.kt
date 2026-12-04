@@ -119,6 +119,28 @@ class NativeDataChannelPortTest {
     }
 
     @Test
+    fun rtcDiagnosticsDoesNotExposeSinkErrorAndPropagatesCancellation() {
+        val previousSink = GatewayLog.sink
+        val previousWarnings = GatewayLog.rtcWarningSink
+        val messages = mutableListOf<String>()
+        GatewayLog.sink = { _, message -> messages += message }
+        try {
+            GatewayLog.rtcWarningSink = { error("私有异常文本") }
+            GatewayLog.rtcWarning(GatewayLog.RtcWarning.RTC_PORT_CLOSE_FAILED)
+            assertEquals(listOf("RTC_PORT_CLOSE_FAILED", "RTC_DIAGNOSTIC_SINK_FAILED"), messages)
+
+            val cancelled = CancellationException()
+            GatewayLog.rtcWarningSink = { throw cancelled }
+            assertSame(cancelled, assertThrows(CancellationException::class.java) {
+                GatewayLog.rtcWarning(GatewayLog.RtcWarning.RTC_PORT_CLOSE_FAILED)
+            })
+        } finally {
+            GatewayLog.rtcWarningSink = previousWarnings
+            GatewayLog.sink = previousSink
+        }
+    }
+
+    @Test
     fun send返回native结果且只发送binary字节() {
         val handle = Handle()
         val port = NativeDataChannelPort(handle, FakeRtcPort().identity, Executor { it.run() })

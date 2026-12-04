@@ -1,5 +1,6 @@
 package com.openandroidintelligence.mobile.diagnostics
 
+import java.io.IOException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -14,6 +15,20 @@ import org.junit.rules.TemporaryFolder
 
 class RuntimeLogStoreTest {
     @get:Rule val temporary = TemporaryFolder()
+
+    @Test
+    fun clearDoesNotReportSuccessWhenReplacementDirectoryCannotBeSynced() {
+        var directorySyncs = 0
+        val directory = temporary.newFolder()
+        val store = RuntimeLogStore(directory, RuntimeLogProcess.MAIN) {
+            directorySyncs++
+            if (directorySyncs == 2) throw IOException("示例目录同步失败")
+        }
+        store.record(RuntimeLogLevel.ERROR, RuntimeLogEvent.CONNECTION_FAILED)
+        assertFalse(store.clear())
+        assertEquals(2, directorySyncs)
+        assertEquals(RuntimeLogIssue.WRITE_FAILED, store.snapshot().issue)
+    }
 
     @Test
     fun regularWritesNotifyAfterAppendAndErrorsAreVisibleOnReturn() = runBlocking {

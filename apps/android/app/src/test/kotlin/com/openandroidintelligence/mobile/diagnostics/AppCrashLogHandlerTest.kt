@@ -1,6 +1,8 @@
 package com.openandroidintelligence.mobile.diagnostics
 
 import com.openandroidintelligence.mobile.plugins.installNativeCrashQuarantine
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -39,6 +41,30 @@ class AppCrashLogHandlerTest {
 
             assertSame(quarantineFailure, assertThrows(UnsupportedOperationException::class.java) { dispatch(cause) })
             assertEquals(listOf("插件隔离", "系统处理"), steps)
+        }
+    }
+
+    @Test
+    fun blockedPluginQuarantineStillReachesSystemHandlerWithCrashRecord() {
+        val store = RuntimeLogStore(temporary.newFolder(), RuntimeLogProcess.MAIN)
+        val systemCalled = CountDownLatch(1)
+        val enteredQuarantine = CountDownLatch(1)
+        val monitorHeldByOtherThread = Any()
+        withPrevious({ _, _ -> systemCalled.countDown() }) {
+            AppCrashLogHandler.install(store)
+            installNativeCrashQuarantine {
+                enteredQuarantine.countDown()
+                synchronized(monitorHeldByOtherThread) { Unit }
+            }
+
+            val crashing = Thread { dispatch(IllegalStateException()) }.apply { isDaemon = true }
+            synchronized(monitorHeldByOtherThread) {
+                crashing.start()
+                assertTrue(enteredQuarantine.await(3, TimeUnit.SECONDS))
+                assertTrue(systemCalled.await(3, TimeUnit.SECONDS))
+                assertEquals(RuntimeLogEvent.UNCAUGHT_EXCEPTION, store.snapshot().records.single().event)
+            }
+            crashing.join(3_000)
         }
     }
 

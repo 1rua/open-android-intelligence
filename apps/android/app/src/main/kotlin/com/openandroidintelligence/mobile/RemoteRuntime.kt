@@ -4,6 +4,7 @@ import android.content.Context
 import com.openandroidintelligence.mobile.assistant.AssistantHandoffRejectKind
 import com.openandroidintelligence.mobile.diagnostics.RuntimeDiagnostics
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogEvent
+import com.openandroidintelligence.mobile.diagnostics.recordHandoffPreparation
 import android.os.SystemClock
 import android.util.Log
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_HANDOFF_ATTACHMENT_WAIT_MILLIS
@@ -2038,7 +2039,6 @@ class RemoteRuntime(
 
     private suspend fun openDiagnosticChannel(hostId: String): RemoteRpcChannel =
         diagnostics?.connect { accountRuntime.connect(hostId) } ?: accountRuntime.connect(hostId)
-
     private fun publishMainChannel(opened: RemoteRpcChannel, available: List<RemoteSessionCarrier>) {
         synchronized(stateLock) {
             channel = opened
@@ -3060,33 +3060,33 @@ class RemoteRuntime(
         key: AssistantHandoffKey,
         deadlineElapsedRealtimeMs: Long = SystemClock.elapsedRealtime() + ASSISTANT_HANDOFF_RESULT_TIMEOUT_MILLIS,
         isRequestCurrent: () -> Boolean = { true },
-    ): AssistantHandoffResult {
+    ): AssistantHandoffResult = diagnostics.recordHandoffPreparation(isRequestCurrent) preparation@{
         val token = key.sessionToken
-        if (!key.isValid() || !isRequestCurrent()) return handoffNotReady()
+        if (!key.isValid() || !isRequestCurrent()) return@preparation handoffNotReady()
         val previous = synchronized(assistantHandoffLock) { preparedHandoffs[token] }
         if (previous?.key == key) {
-            return if (SystemClock.elapsedRealtime() < previous.deadline) AssistantHandoffResult.Prepared(previous.target)
+            return@preparation if (SystemClock.elapsedRealtime() < previous.deadline) AssistantHandoffResult.Prepared(previous.target)
             else handoffTimedOut()
         }
         previous?.let { cancelAssistantHandoff(it.key) }
         fun remaining() = deadlineElapsedRealtimeMs - SystemClock.elapsedRealtime()
-        val sender = assistantControllers[token] ?: return handoffNotReady()
-        val receiver = controller.value ?: return handoffNotReady()
-        val workspace = assistantWorkspace ?: return handoffNotReady()
+        val sender = assistantControllers[token] ?: return@preparation handoffNotReady()
+        val receiver = controller.value ?: return@preparation handoffNotReady()
+        val workspace = assistantWorkspace ?: return@preparation handoffNotReady()
         val access = assistantAccess()
-        if (!access.connected) return AssistantHandoffResult.Rejected(AssistantHandoffReasons.notConnected(context))
-        val identity = access.identity ?: return handoffNotReady()
-        val profile = connectedProfileId ?: return handoffNotReady()
+        if (!access.connected) return@preparation AssistantHandoffResult.Rejected(AssistantHandoffReasons.notConnected(context))
+        val identity = access.identity ?: return@preparation handoffNotReady()
+        val profile = connectedProfileId ?: return@preparation handoffNotReady()
         fun stillCurrent() = isRequestCurrent() && assistantControllers[token] === sender &&
             controller.value === receiver && assistantWorkspace === workspace && assistantAccess() == access
-        if (!stillCurrent()) return handoffNotReady()
-        if (remaining() <= 0L) return handoffTimedOut()
+        if (!stillCurrent()) return@preparation handoffNotReady()
+        if (remaining() <= 0L) return@preparation handoffTimedOut()
         val initial = sender.state.value
         val initialReceiverThread = initial.activeThreadId ?: receiver.state.value.activeThreadId
         // 附件或首发可能在准备阶段超时。记录第一次请求时的草稿，重试才能识别期间的独立编辑。
-        val initialReceiverEditor = receiver.assistantHandoffEditorSnapshot(initialReceiverThread) ?: return handoffNotReady()
+        val initialReceiverEditor = receiver.assistantHandoffEditorSnapshot(initialReceiverThread) ?: return@preparation handoffNotReady()
         synchronized(assistantHandoffLock) {
-            if (!stillCurrent()) return handoffNotReady()
+            if (!stillCurrent()) return@preparation handoffNotReady()
             pinHandoffReceiver(token, receiver, initialReceiverThread, initialReceiverEditor)
         }
 
@@ -3097,13 +3097,13 @@ class RemoteRuntime(
             withTimeoutOrNull(remaining()) { sender.state.first { state ->
                 state.activeThreadId != null || !stillCurrent() ||
                     (state.pendingBatch.isEmpty() && !state.creatingThread)
-            }.activeThreadId } ?: return if (remaining() <= 0L) handoffTimedOut() else handoffNotReady()
+            }.activeThreadId } ?: return@preparation if (remaining() <= 0L) handoffTimedOut() else handoffNotReady()
         } else initial.activeThreadId
         val attachmentWait = minOf(remaining(), ASSISTANT_HANDOFF_ATTACHMENT_WAIT_MILLIS)
-        if (attachmentWait <= 0L) return handoffTimedOut()
-        if (!sender.awaitHandoffAttachments(attachmentWait)) return handoffAttachmentsNotReady()
+        if (attachmentWait <= 0L) return@preparation handoffTimedOut()
+        if (!sender.awaitHandoffAttachments(attachmentWait)) return@preparation handoffAttachmentsNotReady()
 
-        return selection.withLock {
+        selection.withLock {
             if (remaining() <= 0L) return@withLock handoffTimedOut()
             val current = sender.state.value
             if (!stillCurrent() || current.activeThreadId != conversation ||

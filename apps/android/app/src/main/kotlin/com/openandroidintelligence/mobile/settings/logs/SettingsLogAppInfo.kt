@@ -7,7 +7,8 @@ import com.openandroidintelligence.mobile.updates.InstalledAppBuild
 import com.openandroidintelligence.mobile.updates.installedAppBuild
 
 private const val UNKNOWN = "UNKNOWN"
-private val versionPattern = Regex("[0-9][A-Za-z0-9._+-]{0,63}")
+// 版本名沿用构建配置允许的字符，导出文件头额外限制为 64 个字符。
+private val versionPattern = Regex("[0-9A-Za-z.+-]{1,64}")
 private val commitPattern = Regex("[A-Fa-f0-9]{7,64}")
 private val deviceLabelPattern = Regex("[\\p{L}\\p{M}\\p{Nd} ._+()\\-]{1,64}")
 private val controlCharacters = Regex("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]+")
@@ -32,7 +33,7 @@ internal class SettingsLogAppInfo private constructor(val fields: List<Pair<Stri
             api: Int,
         ): SettingsLogAppInfo = SettingsLogAppInfo(
             listOf(
-                "app_version" to approved(installed?.versionName, versionPattern),
+                "app_version" to (installed?.versionName?.takeIf(versionPattern::matches) ?: UNKNOWN),
                 "app_version_code" to (installed?.versionCode?.toString() ?: UNKNOWN),
                 "build_channel" to approved(installed?.channel, buildChannels),
                 "distribution" to approved(installed?.distribution, appDistributions),

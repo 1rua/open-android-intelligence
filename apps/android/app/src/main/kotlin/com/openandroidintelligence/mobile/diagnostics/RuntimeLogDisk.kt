@@ -4,15 +4,20 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.NoSuchFileException
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.nio.file.StandardOpenOption.READ
 import java.nio.file.attribute.BasicFileAttributes
 
 // 文件操作由 RuntimeLogStore 在进程锁和文件锁内串行调用。
-internal class RuntimeLogDisk(directory: File) {
+internal class RuntimeLogDisk(
+    private val directory: File,
+    private val syncDirectory: (File) -> Unit,
+) {
     private val file = directory.resolve("runtime-log-v1.jsonl")
     private val temporary = directory.resolve("runtime-log-v1.tmp")
 
@@ -28,9 +33,10 @@ internal class RuntimeLogDisk(directory: File) {
             output.write(incoming)
             if (sync) output.fd.sync()
         }
+        if (sync && length == 0) syncDirectory(directory)
     }
 
-    fun clear() = replace(byteArrayOf(), 0, 0, byteArrayOf())
+    fun clear(onReplaced: () -> Unit) = replace(byteArrayOf(), 0, 0, byteArrayOf(), onReplaced)
 
     fun read(): ByteArray = read(length())
 
@@ -85,13 +91,17 @@ internal class RuntimeLogDisk(directory: File) {
         return minOf(start + 1, end)
     }
 
-    private fun replace(previous: ByteArray, offset: Int, count: Int, incoming: ByteArray) {
+    private fun replace(
+        previous: ByteArray, offset: Int, count: Int, incoming: ByteArray, onReplaced: (() -> Unit)? = null,
+    ) {
         FileOutputStream(temporary).use { output ->
             output.write(previous, offset, count)
             output.write(incoming)
             output.fd.sync()
         }
         Files.move(temporary.toPath(), file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+        onReplaced?.invoke()
+        syncDirectory(directory)
     }
 
     private companion object {
@@ -100,4 +110,9 @@ internal class RuntimeLogDisk(directory: File) {
         const val ROLL_TARGET_BYTES = 448 * 1024
         const val NEWLINE: Byte = 10
     }
+}
+
+/** 本地 JVM 使用目录文件描述符同步替换后的目录项。 */
+internal fun syncLogDirectoryJvm(directory: File) {
+    FileChannel.open(directory.toPath(), READ).use { it.force(true) }
 }

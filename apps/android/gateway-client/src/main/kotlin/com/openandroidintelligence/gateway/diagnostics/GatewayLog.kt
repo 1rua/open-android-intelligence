@@ -1,5 +1,7 @@
 package com.openandroidintelligence.gateway.diagnostics
 
+import kotlin.coroutines.cancellation.CancellationException
+
 /**
  * Diagnostic outlet for the Gateway transport.
  *
@@ -26,7 +28,13 @@ object GatewayLog {
 
     internal fun rtcWarning(warning: RtcWarning) {
         w("RtcTransport", warning.name)
-        runCatching { rtcWarningSink?.invoke(warning) }
+        runCatching { rtcWarningSink?.invoke(warning) }.onFailure { failure ->
+            when (failure) {
+                is CancellationException -> throw failure
+                is Exception -> w("RtcTransport", "RTC_DIAGNOSTIC_SINK_FAILED")
+                else -> throw failure
+            }
+        }
     }
 
     private val bootId = java.util.UUID.randomUUID().toString()

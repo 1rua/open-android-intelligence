@@ -1,5 +1,8 @@
 package com.openandroidintelligence.mobile.diagnostics
 
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -24,6 +27,23 @@ class RuntimeLogCrossProcessTest {
         assertNull(snapshot.issue)
         assertEquals(80, snapshot.records.count { it.process == RuntimeLogProcess.MAIN })
         assertEquals(80, snapshot.records.count { it.process == RuntimeLogProcess.ASSISTANT_KEEPER })
+    }
+
+    @Test
+    fun queuedRecordPersistsAfterCrossProcessLockTimeoutWithoutNewEvents() {
+        val directory = temporary.newFolder()
+        val store = RuntimeLogStore(directory, RuntimeLogProcess.MAIN)
+        RuntimeLogProcessProbe.withChild("lock", directory) { child ->
+            store.record(RuntimeLogLevel.INFO, RuntimeLogEvent.CONNECTION_ATTEMPT)
+            val failedRevision = runBlocking { withTimeout(5_000) { store.changes.first { it > 0 } } }
+            RuntimeLogProcessProbe.releaseChild(child)
+            RuntimeLogProcessProbe.assertChildFinished(child)
+            runBlocking { withTimeout(5_000) { store.changes.first { it > failedRevision } } }
+        }
+
+        val snapshot = store.snapshot()
+        assertNull(snapshot.issue)
+        assertEquals(RuntimeLogEvent.CONNECTION_ATTEMPT, snapshot.records.single().event)
     }
 
     @Test

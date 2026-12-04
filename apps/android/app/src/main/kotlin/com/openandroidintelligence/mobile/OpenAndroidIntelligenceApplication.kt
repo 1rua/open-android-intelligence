@@ -14,6 +14,7 @@ import com.openandroidintelligence.mobile.diagnostics.AppCrashLogHandler
 import com.openandroidintelligence.mobile.diagnostics.RuntimeDiagnostics
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogProcess
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogStore
+import com.openandroidintelligence.mobile.diagnostics.syncLogDirectoryAndroid
 import com.openandroidintelligence.kernel.PairingGrantStateHolder
 import com.openandroidintelligence.kernel.AndroidAuditStore
 import com.openandroidintelligence.kernel.DeveloperTrustMode
@@ -274,7 +275,7 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
             "$packageName:assistant_keeper" -> RuntimeLogProcess.ASSISTANT_KEEPER
             else -> return null
         }
-        val store = RuntimeLogStore(File(noBackupFilesDir, "diagnostics"), process)
+        val store = RuntimeLogStore(File(noBackupFilesDir, "diagnostics"), process, ::syncLogDirectoryAndroid)
         runtimeLogStore = store
         AppCrashLogHandler.install(store)
         return process

@@ -88,6 +88,28 @@ class SettingsLogDocumentTest {
         assertTrue(text.contains("UNKNOWN PLATFORM kernel.screen.read DENIED\n"))
     }
 
+    @Test
+    fun exportKeepsVersionNamesAcceptedByTheBuildWithinTheLengthLimit() {
+        listOf("preview.1", "Preview+rc-1", "v".repeat(64)).forEach { name ->
+            assertTrue(exportWithVersion(name).lineSequence().any { it == "app_version=$name" })
+        }
+    }
+
+    @Test
+    fun exportRejectsVersionNamesThatCouldBreakTheHeaderOrExceedItsLimit() {
+        listOf("", "preview_1", "preview.1\r\n", "preview.1\nrecord_count=999", "v".repeat(65)).forEach { name ->
+            val text = exportWithVersion(name)
+            assertTrue(text.contains("app_version=UNKNOWN\n"))
+            assertFalse(text.contains("record_count=999"))
+        }
+    }
+
+    private fun exportWithVersion(name: String): String {
+        val info = SettingsLogAppInfo.from(build.copy(versionName = name), "OEM", "Device", "15", 35)
+        val payload = SettingsLogPayload.Runtime(emptyList(), null, false, null)
+        return SettingsLogDocument.freeze(payload, time, info).readText()
+    }
+
     private fun entry(level: RuntimeLogLevel, event: RuntimeLogEvent, code: RuntimeLogCode? = null) =
         RuntimeLogRecord(time, level, event, RuntimeLogProcess.MAIN, code)
 

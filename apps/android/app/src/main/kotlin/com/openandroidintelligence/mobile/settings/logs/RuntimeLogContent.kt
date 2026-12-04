@@ -154,19 +154,18 @@ private fun runtimeProcessLabel(process: RuntimeLogProcess): Int = when (process
 }
 
 private val runtimeEventLabelResources = mapOf(
-    "CONNECTION_ATTEMPT" to UiR.string.settings_log_event_connection_attempt,
-    "CONNECTION_ESTABLISHED" to UiR.string.settings_log_event_connection_established,
-    "CONNECTION_READY" to UiR.string.settings_log_event_connection_ready,
-    "CONNECTION_FAILED" to UiR.string.settings_log_event_connection_failed,
-    "CONNECTION_REUSED" to UiR.string.settings_log_event_connection_reused,
-    "CONNECTION_DISCONNECTED" to UiR.string.settings_log_event_connection_disconnected,
-    "SESSION_ACTIVATED" to UiR.string.settings_log_event_session_activated,
-    "SESSION_SWITCHED" to UiR.string.settings_log_event_session_switched,
-    "CAPABILITY_DISPATCHED" to UiR.string.settings_log_event_capability_dispatched,
-    "CAPABILITY_RESULT" to UiR.string.settings_log_event_capability_result,
-    "ASSISTANT_HANDOFF_RESULT" to UiR.string.settings_log_event_assistant_handoff,
-    "RTC_DIAGNOSTIC" to UiR.string.settings_log_event_rtc,
-    "UNCAUGHT_EXCEPTION" to UiR.string.settings_log_event_crash,
+    RuntimeLogEvent.CONNECTION_ATTEMPT to UiR.string.settings_log_event_connection_attempt,
+    RuntimeLogEvent.CONNECTION_ESTABLISHED to UiR.string.settings_log_event_connection_established,
+    RuntimeLogEvent.CONNECTION_FAILED to UiR.string.settings_log_event_connection_failed,
+    RuntimeLogEvent.CONNECTION_REUSED to UiR.string.settings_log_event_connection_reused,
+    RuntimeLogEvent.CONNECTION_DISCONNECTED to UiR.string.settings_log_event_connection_disconnected,
+    RuntimeLogEvent.SESSION_ACTIVATED to UiR.string.settings_log_event_session_activated,
+    RuntimeLogEvent.SESSION_SWITCHED to UiR.string.settings_log_event_session_switched,
+    RuntimeLogEvent.CAPABILITY_DISPATCHED to UiR.string.settings_log_event_capability_dispatched,
+    RuntimeLogEvent.CAPABILITY_RESULT to UiR.string.settings_log_event_capability_result,
+    RuntimeLogEvent.ASSISTANT_HANDOFF_RESULT to UiR.string.settings_log_event_assistant_handoff,
+    RuntimeLogEvent.RTC_DIAGNOSTIC to UiR.string.settings_log_event_rtc,
+    RuntimeLogEvent.UNCAUGHT_EXCEPTION to UiR.string.settings_log_event_crash,
 )
 
 @Composable
@@ -175,7 +174,7 @@ internal fun runtimeEventLabels(): Map<RuntimeLogEvent, String> {
     val configuration = LocalConfiguration.current
     return remember(resources, configuration) {
         RuntimeLogEvent.entries.associateWith { event ->
-            resources.getString(runtimeEventLabelResources[event.name] ?: UiR.string.settings_log_event_other)
+            resources.getString(runtimeEventLabelResources.getValue(event))
         }
     }
 }

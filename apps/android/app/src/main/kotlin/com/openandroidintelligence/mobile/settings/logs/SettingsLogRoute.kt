@@ -13,6 +13,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
@@ -32,7 +33,7 @@ internal fun SettingsLogRoute(
     onBack: () -> Unit,
 ) {
     val appContext = LocalContext.current.applicationContext
-    val factory = remember(store) { viewModelFactory { initializer { SettingsLogViewModel(store) } } }
+    val factory = remember(store) { viewModelFactory { initializer { SettingsLogViewModel(store, createSavedStateHandle()) } } }
     val model: SettingsLogViewModel = viewModel(viewModelStoreOwner = entry, factory = factory)
     var tab by rememberSaveable { mutableStateOf(SettingsLogTab.RUNTIME) }
     val page = collectLogPage(model, auditSummary, tab)

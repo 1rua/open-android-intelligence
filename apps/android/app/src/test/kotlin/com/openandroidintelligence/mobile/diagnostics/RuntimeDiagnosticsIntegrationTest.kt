@@ -46,6 +46,19 @@ class RuntimeDiagnosticsIntegrationTest {
         assertNoPrivateFields()
     }
 
+    @Test fun recordsOnlyCurrentAssistantPreparationFailures() {
+        val store = RuntimeLogStore(directory.root, RuntimeLogProcess.MAIN)
+        val diagnostics = RuntimeDiagnostics(store)
+        val conflict = AssistantHandoffResult.Rejected("草稿原文", AssistantHandoffRejectKind.CONFLICT)
+        assertSame(conflict, diagnostics.recordHandoffPreparation({ false }) { conflict })
+        assertSame(conflict, diagnostics.recordHandoffPreparation({ true }) { conflict })
+        store.record(RuntimeLogLevel.ERROR, RuntimeLogEvent.CONNECTION_FAILED)
+
+        val recorded = store.snapshot().records.filter { it.event == RuntimeLogEvent.ASSISTANT_HANDOFF_RESULT }
+        assertEquals(listOf(RuntimeLogCode.CONFLICT), recorded.map { it.code })
+        assertFalse(directory.root.listFiles().orEmpty().any { it.readText().contains("草稿原文") })
+    }
+
     @Test fun phoneLogsOneDispatchAndPreservesUnknownSendOutcome() = runTest {
         val store = RuntimeLogStore(directory.root, RuntimeLogProcess.MAIN)
         var dispatches = 0

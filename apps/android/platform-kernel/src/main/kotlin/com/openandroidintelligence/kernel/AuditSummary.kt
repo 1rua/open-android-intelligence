@@ -23,7 +23,7 @@ data class AuditEventSummary(
 
 /**
  * 同一份文件生成的安全记录与校验结果。
- * [verifiedRecords] 包括文件里已验证的过期记录。
+ * [verifiedRecords] 包括文件里已验证的过期记录和时间无效的记录。
  * [firstBrokenRecord] 从 1 开始，按非空文件行计数，包含保留锚点。
  */
 data class AuditSummarySnapshot(
@@ -92,8 +92,11 @@ internal fun summarizeAuditFile(lines: List<String>, cutoff: Instant): AuditSumm
             is AuditLineCodec.Decoded.Legacy -> decoded.event
             else -> null
         }
-        // 时间确定且早于保留期限的记录仅参与校验。非法时间固定为 null。
-        event?.toSummary()?.takeUnless { it.timestamp?.isBefore(cutoff) == true }
+        // 沿用持久化保留规则，过期或时间无法解析的记录仅参与链校验。
+        event?.toSummary()?.takeIf { summary ->
+            val timestamp = summary.timestamp
+            timestamp != null && !timestamp.isBefore(cutoff)
+        }
     }
     return AuditSummarySnapshot(
         records = records,

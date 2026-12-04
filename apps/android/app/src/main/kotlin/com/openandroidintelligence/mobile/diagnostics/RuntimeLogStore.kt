@@ -13,8 +13,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
-internal class RuntimeLogStore(directory: File, private val process: RuntimeLogProcess) {
-    private val disk = RuntimeLogDisk(directory)
+internal class RuntimeLogStore(
+    directory: File,
+    private val process: RuntimeLogProcess,
+    syncDirectory: (File) -> Unit = ::syncLogDirectoryJvm,
+) {
+    private val disk = RuntimeLogDisk(directory, syncDirectory)
     private val fileLock = RuntimeLogFileLock(directory)
     private val queueLock = Any()
     private val pending = ArrayDeque<RuntimeLogRecord>(PENDING_LIMIT)
@@ -50,8 +54,7 @@ internal class RuntimeLogStore(directory: File, private val process: RuntimeLogP
     }
 
     fun clear(): Boolean = write(IO_LOCK_MILLIS) {
-        disk.clear()
-        synchronized(queueLock) { pending.clear() }
+        disk.clear { synchronized(queueLock) { pending.clear() } }
         true
     }
 
@@ -70,15 +73,20 @@ internal class RuntimeLogStore(directory: File, private val process: RuntimeLogP
 
     private fun scheduleFlush() {
         ioScope.launch {
-            delay(BATCH_WINDOW_MILLIS)
-            val hasPending = synchronized(queueLock) { pending.isNotEmpty() }
-            val succeeded = !hasPending || write(IO_LOCK_MILLIS) { appendPending() }
-            val next = synchronized(queueLock) {
-                flushScheduled = succeeded && pending.isNotEmpty()
-                flushScheduled
-            }
-            if (next) scheduleFlush()
+            var pause = BATCH_WINDOW_MILLIS
+            do {
+                delay(pause)
+                val hasPending = synchronized(queueLock) { pending.isNotEmpty() }
+                val succeeded = !hasPending || write(IO_LOCK_MILLIS) { appendPending() }
+                pause = if (succeeded) BATCH_WINDOW_MILLIS else minOf(pause * 2, MAX_FLUSH_RETRY_MILLIS)
+            } while (continueFlush())
         }
+    }
+
+    private fun continueFlush(): Boolean = synchronized(queueLock) {
+        // 等待锁超时尚未取走记录。保留同一任务并重试，避免依赖下一条事件唤醒。
+        flushScheduled = pending.isNotEmpty()
+        flushScheduled
     }
 
     private fun appendPending(): Boolean {
@@ -110,8 +118,7 @@ internal class RuntimeLogStore(directory: File, private val process: RuntimeLogP
         }
 
     private fun reportFailure(fatal: Boolean): Boolean {
-        writeFailed.set(true)
-        notifyChanged(fatal)
+        if (writeFailed.compareAndSet(false, true)) notifyChanged(fatal)
         return false
     }
 
@@ -136,6 +143,7 @@ internal class RuntimeLogStore(directory: File, private val process: RuntimeLogP
     private companion object {
         const val PENDING_LIMIT = 256
         const val BATCH_WINDOW_MILLIS = 40L
+        const val MAX_FLUSH_RETRY_MILLIS = 2_000L
         const val IO_LOCK_MILLIS = 500L
         const val CRASH_LOCK_MILLIS = 120L
         val ioScope = CoroutineScope(Dispatchers.IO)

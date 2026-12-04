@@ -138,6 +138,29 @@ class AuditSummarySnapshotTest {
     }
 
     @Test
+    fun readHidesInvalidTimestampsWithoutChangingTheChain() {
+        val file = directory.root.resolve("audit-events.log")
+        val sink = PersistentAuditSink(file, clock = { now })
+        val store = AndroidAuditStore(sink, clock = { now })
+        val first = store.recordPlatformAction("capability.policy.changed")
+        // 模拟链中已有的历史记录：哈希有效，时间无法解析。
+        sink.write(first.copy(action = "emergency.stop", timestampUtc = "invalid-date"))
+        store.recordPlatformAction("capability.policy.recovered")
+        val evidence = file.readBytes()
+
+        val summary = store.readSummary()
+
+        assertEquals(
+            listOf("capability.policy.changed", "capability.policy.recovered"),
+            summary.records.map { it.action },
+        )
+        assertEquals(AuditSummaryStatus.INTACT, summary.status)
+        assertEquals(3, summary.verifiedRecords)
+        assertEquals(null, summary.firstBrokenRecord)
+        assertArrayEquals(evidence, file.readBytes())
+    }
+
+    @Test
     fun persistedSummaryAndRendererExposeOnlyAllowlistedMetadata() {
         val file = directory.root.resolve("audit-events.log")
         val sink = PersistentAuditSink(file, clock = { now })
@@ -153,7 +176,7 @@ class AuditSummarySnapshotTest {
             action = "kernel.sms.read.fixture-secret",
             outcome = AuditOutcome.DENIED,
             correlationId = "对话原文\n短信原文\n通知原文",
-            timestampUtc = "invalid date\nfixture-private-key",
+            timestampUtc = now.toString(),
         )
         // 模拟已存在的历史原始记录，验证安全边界覆盖直接读取持久化数据。
         sink.write(historic)
@@ -162,7 +185,7 @@ class AuditSummarySnapshotTest {
             AuditSummarySnapshot(
                 records = listOf(
                     AuditEventSummary(now, AuditSummarySource.BUILT_IN, "kernel.sms.read", AuditOutcome.ALLOWED),
-                    AuditEventSummary(null, AuditSummarySource.PLUGIN, "unknown", AuditOutcome.DENIED),
+                    AuditEventSummary(now, AuditSummarySource.PLUGIN, "unknown", AuditOutcome.DENIED),
                 ),
                 status = AuditSummaryStatus.INTACT,
                 verifiedRecords = 2,
@@ -170,7 +193,10 @@ class AuditSummarySnapshotTest {
             ),
             store.readSummary(),
         )
-        assertEquals("ts=unknown source=PLUGIN action=unknown outcome=DENIED", store.render(historic))
+        assertEquals(
+            "ts=unknown source=PLUGIN action=unknown outcome=DENIED",
+            store.render(historic.copy(timestampUtc = "invalid date\nfixture-private-key")),
+        )
     }
 
     @Test
