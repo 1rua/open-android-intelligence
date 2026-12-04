@@ -237,6 +237,31 @@ class WorkbenchNativeHistoryUiTest {
     }
 
     @Test
+    fun `冷打开遇到坏镜像仍显示在线历史正文`() {
+        disk.timelineFailure = IllegalStateException("MIRROR_CORRUPTED")
+        repository.replies[HISTORY] = Result.success(historyPage())
+        showWorkbench()
+
+        open(HISTORY)
+
+        assertHistoryVisible()
+    }
+
+    @Test
+    fun `坏镜像仍在时可重试读取在线历史`() {
+        disk.timelineFailure = IllegalStateException("MIRROR_CORRUPTED")
+        repository.replies[HISTORY] = historyNotReturned()
+        showWorkbench()
+        open(HISTORY)
+
+        assertNoHistoryVisible()
+        compose.runOnIdle { repository.replies[HISTORY] = Result.success(historyPage()) }
+        compose.onNodeWithText("重试").performClick()
+
+        assertHistoryVisible()
+    }
+
+    @Test
     fun `其他历史读取错误继续使用原兜底文案`() {
         repository.replies[HISTORY] = Result.failure(IllegalStateException("REMOTE_RESPONSE_UNAVAILABLE"))
         showWorkbench()
@@ -325,10 +350,15 @@ class WorkbenchNativeHistoryUiTest {
 
     private class HistoryDisk : AwaitableWorkbenchPersistence {
         var page: TimelinePage? = null
+        var timelineFailure: IllegalStateException? = null
         private var checkpoint: WorkbenchCheckpoint? = null
         override fun load() = checkpoint
         override fun save(checkpoint: WorkbenchCheckpoint) { this.checkpoint = checkpoint }
-        override suspend fun loadTimeline(conversationId: String) = page.takeIf { conversationId == HISTORY }
+        override suspend fun loadTimeline(conversationId: String): TimelinePage? {
+            if (conversationId != HISTORY) return null
+            timelineFailure?.let { throw it }
+            return page
+        }
         override suspend fun loadKnownMediaMessages() = emptyList<TimelineMessage>()
         override suspend fun saveCheckpoint(checkpoint: WorkbenchCheckpoint) = save(checkpoint)
         override fun loadSendAtoms(conversationId: String) = emptyList<LocalSendAtom>()

@@ -2407,7 +2407,8 @@ class WorkbenchController(
         if (!canOpenThread(threadId)) return
         val openEpoch = prepareThreadOpening(threadId, clickedAt)
         timelineJob = workScope.launch {
-            if (!restoreLocalTimeline(threadId) || !canContinueRemoteHistory(openEpoch)) return@launch
+            restoreLocalTimeline(threadId)
+            if (!canContinueRemoteHistory(openEpoch)) return@launch
             if (isObservedHistory(threadId)) return@launch
             loadPendingDeliveries(threadId)
             restoreOpeningApprovalFallbacks(threadId, openEpoch)
@@ -5915,7 +5916,8 @@ class WorkbenchController(
         val remoteEpoch = threadEpoch
         timelineJob?.cancel()
         timelineJob = workScope.launch {
-            if (!restoreLocalTimeline(threadId) || !canContinueRemoteHistory(remoteEpoch)) return@launch
+            restoreLocalTimeline(threadId)
+            if (!canContinueRemoteHistory(remoteEpoch)) return@launch
             reloadRemoteHistory(threadId, remoteEpoch)
         }
     }
@@ -6068,7 +6070,7 @@ class WorkbenchController(
                 true
             }.getOrElse { failure ->
                 reportLocalHistoryFailure(threadId, expectedEpoch, failure)
-                false
+                true
             }
         }
 
