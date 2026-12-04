@@ -66,4 +66,6 @@ class RemoteRpcException(
     val deliveryOutcome: RemoteDeliveryOutcome = RemoteDeliveryOutcome.REJECTED,
     val origin: RemoteRpcFailureOrigin = RemoteRpcFailureOrigin.LOCAL,
     val diagnostic: RemoteRpcDiagnostic? = null,
+    /** 本地 HTTP 传输超时标记，用于诊断并保留原有业务错误码。 */
+    val localTransportTimedOut: Boolean = false,
 ) : IllegalStateException(code)

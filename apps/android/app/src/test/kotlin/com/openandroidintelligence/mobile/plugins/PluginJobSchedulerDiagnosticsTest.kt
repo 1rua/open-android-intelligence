@@ -1,6 +1,9 @@
 package com.openandroidintelligence.mobile.plugins
 
 import android.app.Application
+import android.app.job.JobInfo
+import android.app.job.JobScheduler
+import android.content.ComponentName
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
 import com.openandroidintelligence.gateway.schema.Json
@@ -75,6 +78,47 @@ class PluginJobSchedulerDiagnosticsTest {
             result(RuntimeLogLevel.WARN, RuntimeLogCode.UNKNOWN),
         ), job.logs())
         job.assertSafeBytes()
+    }
+
+    @Test fun maintenanceCancelsAndDeletesExpiredPendingJobsAndRecordsEachTimeoutOnce() = withSmsDiagnosticsHost { host ->
+        val job = job(host, expiresAt = 1_000L)
+        val timeout = result(RuntimeLogLevel.WARN, RuntimeLogCode.TIMEOUT)
+        listOf("scheduled", "authorization_unavailable").forEachIndexed { index, state ->
+            job.persist(expiresAt = 1_000L, state = state)
+            job.scheduleOsJob()
+            assertEquals(state, job.state())
+            assertTrue(job.hasPendingOsJob())
+
+            job.maintain(nowMillis = 1_000L)
+            assertNull(job.persistedBytes())
+            assertFalse(job.hasPendingOsJob())
+            assertFalse(job.run())
+            job.maintain(nowMillis = 1_000L)
+            assertEquals(List(index + 1) { timeout }, job.logs())
+        }
+        assertEquals(0, host.reads())
+        job.assertSafeBytes()
+    }
+
+    @Test fun maintenanceDoesNotRelogExpiryAlreadySettledByExecution() = withSmsDiagnosticsHost { host ->
+        val job = job(host, expiresAt = 1_000L)
+        job.scheduleOsJob()
+        assertFalse(job.run())
+        assertEquals("expired", job.state())
+        assertNull(job.field("query"))
+        val retentionEnd = requireNotNull(job.retentionEnd())
+        val timeout = result(RuntimeLogLevel.WARN, RuntimeLogCode.TIMEOUT)
+        assertEquals(listOf(timeout), job.logs())
+
+        job.maintain(nowMillis = retentionEnd - 1)
+        assertEquals("expired", job.state())
+        assertTrue(job.hasPendingOsJob())
+
+        job.maintain(nowMillis = retentionEnd)
+        assertNull(job.persistedBytes())
+        assertFalse(job.hasPendingOsJob())
+        assertEquals(listOf(timeout), job.logs())
+        assertEquals(0, host.reads())
     }
 
     @Test fun interruptionAfterCheckpointButBeforeStartRestoresRetryWithoutPhantomDispatch() = withSmsDiagnosticsHost { host ->
@@ -152,11 +196,12 @@ class PluginJobSchedulerDiagnosticsTest {
         private val docs = EncryptedDocuments(fixture.app, "diagnostics-scheduled-query", keys)
         private val store = RuntimeLogStore(directory, RuntimeLogProcess.MAIN)
         private val diagnostics = RuntimeDiagnostics(store)
+        private val scheduler = fixture.app.getSystemService(JobScheduler::class.java)
 
         fun persist(expiresAt: Long = 2_000L, state: String = "scheduled", targetVersion: String = fixture.entry.version) {
             val entry = fixture.entry
             val content = Json.of(mapOf(
-                "jobId" to PRIVATE_JOB, "state" to state, "pluginId" to entry.identity.pluginId,
+                "jobId" to PRIVATE_JOB, "osId" to OS_JOB, "state" to state, "pluginId" to entry.identity.pluginId,
                 "author" to entry.identity.authorKeyFingerprint, "version" to entry.identity.version,
                 "accountId" to subject.principal.accountId, "grantRevision" to subject.localGrantRevision,
                 "remoteSubject" to subject.encode(), "capabilityId" to entry.id, "capabilityVersion" to targetVersion,
@@ -169,7 +214,17 @@ class PluginJobSchedulerDiagnosticsTest {
         fun run(authority: RemoteBackgroundAuthority = RemoteBackgroundAuthority { RemoteBackgroundAdmission.Ready }): Boolean =
             PluginJobScheduler.runStoredJob(fixture.host, fixture.grants, authority, docs, PRIVATE_JOB, 1_000L, diagnostics)
 
-        fun bytes(): ByteArray = requireNotNull(docs.read(PRIVATE_JOB))
+        fun scheduleOsJob() {
+            val info = JobInfo.Builder(OS_JOB, ComponentName(fixture.app, PluginTimerService::class.java))
+                .setMinimumLatency(60_000L).build()
+            assertEquals(JobScheduler.RESULT_SUCCESS, scheduler.schedule(info))
+        }
+
+        fun hasPendingOsJob(): Boolean = scheduler.getPendingJob(OS_JOB) != null
+        fun maintain(nowMillis: Long) = PluginJobScheduler.maintain(fixture.app, docs, diagnostics) { nowMillis }
+        fun persistedBytes(): ByteArray? = docs.read(PRIVATE_JOB)
+        fun bytes(): ByteArray = requireNotNull(persistedBytes())
+        fun retentionEnd(): Long? = JsonFields.long(JsonFields.obj(Json.parse(bytes().decodeToString())), "expiresAt")
         fun field(name: String): JsonValue? = JsonFields.field(JsonFields.obj(Json.parse(bytes().decodeToString())), name)
         fun state(): String? = (field("state") as? JsonValue.JString)?.value
 
@@ -190,6 +245,7 @@ class PluginJobSchedulerDiagnosticsTest {
     }
 
     private companion object {
+        const val OS_JOB = 9271
         const val PRIVATE_ACCOUNT = "private-scheduled-account"
         const val PRIVATE_JOB = "private-scheduled-request"
         const val PRIVATE_QUERY = "private-scheduled-query"

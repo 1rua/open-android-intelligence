@@ -26,12 +26,15 @@ import java.util.zip.ZipOutputStream
 import org.example.crashrecovery.ResidentPlugin
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
 
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class, sdk = [34], manifest = Config.NONE)
@@ -72,6 +75,71 @@ class ProductionPluginCrashRecoveryTest {
         }
     }
 
+    @Test
+    fun startupKeepsAffectedPluginsDisabledWhenRecoveryCommitFails() {
+        assumeTrue(BuildConfig.ALLOW_RUNTIME_PLUGINS)
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        try {
+            val host = boot(context)
+            host.installStore.install(signedNativePackage())
+            host.reload()
+            host.enable(ResidentPlugin.ID, true)
+            val durable = context.getSharedPreferences(RECOVERY_PREFERENCES, Context.MODE_PRIVATE)
+            check(durable.edit().putBoolean("pending:${ResidentPlugin.ID}", true)
+                .putBoolean("loading:$IN_FLIGHT_ID", true).commit())
+
+            var recoveryWritesFail = true
+            val restarted = boot(contextWithRecoveryWriteFailure(contextFromDisk(context)) { recoveryWritesFail })
+            assertTrue(restarted.isQuarantined(ResidentPlugin.ID))
+            assertTrue(restarted.isQuarantined(IN_FLIGHT_ID))
+            assertFalse(restarted.isEnabled(ResidentPlugin.ID))
+            assertFalse(restarted.nativeLoader.isLoaded(ResidentPlugin.ID))
+
+            val failed = assertThrows(IllegalStateException::class.java) { restarted.recoverNative(ResidentPlugin.ID) }
+            assertEquals("NATIVE_PLUGIN_RECOVERY_WRITE_FAILED", failed.message)
+            assertTrue(restarted.isQuarantined(ResidentPlugin.ID))
+            assertTrue(durable.getBoolean("pending:${ResidentPlugin.ID}", false))
+            assertTrue(durable.getBoolean("loading:$IN_FLIGHT_ID", false))
+            val warning = ShadowLog.getLogsForTag("NativePluginRecovery").single()
+            assertEquals("NATIVE_PLUGIN_RECOVERY_WRITE_FAILED", warning.msg)
+            assertNull(warning.throwable)
+
+            recoveryWritesFail = false
+            restarted.recoverNative(ResidentPlugin.ID)
+            assertFalse(restarted.isQuarantined(ResidentPlugin.ID))
+            assertFalse(restarted.isEnabled(ResidentPlugin.ID))
+            assertTrue(restarted.isQuarantined(IN_FLIGHT_ID))
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(previous)
+        }
+    }
+
+    // 只更新磁盘副本，模拟 Android 返回失败时其进程内视图已更新、原盘状态仍保留。
+    private fun contextWithRecoveryWriteFailure(context: Context, fails: () -> Boolean): Context = object : ContextWrapper(context) {
+        override fun getSharedPreferences(name: String, mode: Int): SharedPreferences {
+            val preferences = super.getSharedPreferences(name, mode)
+            if (name != RECOVERY_PREFERENCES) return preferences
+            return object : SharedPreferences by preferences {
+                override fun edit(): SharedPreferences.Editor =
+                    if (fails()) failedCommitEditor(preferences.edit()) else preferences.edit()
+            }
+        }
+    }
+
+    private fun failedCommitEditor(editor: SharedPreferences.Editor): SharedPreferences.Editor =
+        object : SharedPreferences.Editor by editor {
+            override fun remove(key: String): SharedPreferences.Editor {
+                editor.remove(key)
+                return this
+            }
+
+            override fun commit(): Boolean {
+                check(editor.commit())
+                return false
+            }
+        }
+
     private fun crashWhileReloadWaits(reload: Thread, delegated: AtomicReference<Pair<Throwable, Boolean>>) {
         val cause = IllegalStateException()
         val crashing = Thread {
@@ -103,7 +171,7 @@ class ProductionPluginCrashRecoveryTest {
 
     private fun contextFromDisk(context: Context): Context {
         val directory = context.dataDir.resolve("shared_prefs")
-        val names = listOf("native-plugin-recovery-v1", "verified-plugin-enablement-v1")
+        val names = listOf(RECOVERY_PREFERENCES, "verified-plugin-enablement-v1")
         // 从磁盘复制到新名称，确保模拟重启时不会读到旧进程的 SharedPreferences 缓存。
         val restored = names.associateWith { name ->
             val destination = "restarted-$name"
@@ -176,6 +244,7 @@ class ProductionPluginCrashRecoveryTest {
     }
 
     private companion object {
+        const val RECOVERY_PREFERENCES = "native-plugin-recovery-v1"
         const val IN_FLIGHT_ID = "org.example.other"
     }
 }

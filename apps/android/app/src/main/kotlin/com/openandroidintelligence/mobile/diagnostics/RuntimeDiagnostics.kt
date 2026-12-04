@@ -76,6 +76,7 @@ internal class RuntimeDiagnostics(private val store: RuntimeLogStore) {
 private fun connectionCode(failure: Exception, callerActive: Boolean): RuntimeLogCode = when {
     failure is TimeoutCancellationException && callerActive -> RuntimeLogCode.TIMEOUT
     failure is CancellationException -> RuntimeLogCode.CANCELLED
+    failure is RemoteRpcException && failure.localTransportTimedOut -> RuntimeLogCode.TIMEOUT
     failure is RemoteRpcException -> knownConnectionCode(failure.code)
     else -> RuntimeLogCode.FAILED
 }
@@ -83,7 +84,8 @@ private fun connectionCode(failure: Exception, callerActive: Boolean): RuntimeLo
 internal fun knownConnectionCode(code: String): RuntimeLogCode = when (code) {
     "ACCOUNT_AUTH_REQUIRED", "AUTH_INVALID", "DEVICE_REVOKED", "TOKEN_EXPIRED" -> RuntimeLogCode.AUTH_REQUIRED
     "HOST_UNAVAILABLE", "HOST_OFFLINE", "DEVICE_NOT_ONLINE", "PEER_OFFLINE" -> RuntimeLogCode.HOST_UNAVAILABLE
-    "TIMEOUT", "CONNECT_TIMEOUT", "DATA_CHANNEL_TIMEOUT", "REQUEST_TIMEOUT", "RPC_TIMEOUT", "HEARTBEAT_TIMEOUT" -> RuntimeLogCode.TIMEOUT
+    "TIMEOUT", "CONNECT_TIMEOUT", "HELLO_TIMEOUT", "DATA_CHANNEL_TIMEOUT", "REQUEST_TIMEOUT", "RPC_TIMEOUT", "HEARTBEAT_TIMEOUT" ->
+        RuntimeLogCode.TIMEOUT
     else -> RuntimeLogCode.FAILED
 }
 

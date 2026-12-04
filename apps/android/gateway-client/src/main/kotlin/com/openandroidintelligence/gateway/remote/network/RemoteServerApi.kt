@@ -13,6 +13,8 @@ import com.openandroidintelligence.gateway.remote.runtime.*
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -195,8 +197,7 @@ class RemoteServerApi(origin: String, internal val http: OkHttpClient = defaultH
     } catch (failure: IOException) {
         currentCoroutineContext().ensureActive()
         // 正文中途断开按网络故障上报，由调用方按既有恢复规则决定是否重试。
-        logHttpIoFailure(method, failure)
-        throw RemoteRpcException("CONNECTION_FAILED")
+        throw httpIoFailure(method, failure)
     }
     companion object {
         const val DEFAULT_ORIGIN = "https://dsh.r2049.cn"
@@ -206,28 +207,36 @@ class RemoteServerApi(origin: String, internal val http: OkHttpClient = defaultH
         private fun encode(value: String) = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
     }
 }
-private fun logHttpIoFailure(method: String, e: IOException) {
+private fun httpIoFailure(method: String, failure: IOException): RemoteRpcException {
+    val code = httpIoFailureCode(failure)
     // 只记录固定故障类别，不带 URL、票据或系统返回的异常正文。
-    val failure = when (e) {
-        is java.net.SocketTimeoutException -> "SOCKET_TIMEOUT"
-        is java.io.InterruptedIOException -> "CALL_TIMEOUT"
-        is javax.net.ssl.SSLException -> "TLS_FAILED"
-        is java.net.ConnectException -> "CONNECT_FAILED"
-        is java.net.UnknownHostException -> "DNS_FAILED"
-        is java.net.SocketException -> "SOCKET_FAILED"
-        is java.net.ProtocolException -> "PROTOCOL_FAILED"
-        is java.io.EOFException -> "PEER_CLOSED"
-        else -> "IO_FAILED"
-    }
-    java.util.logging.Logger.getLogger("RemoteServerApi").warning("HTTP_$method $failure")
+    java.util.logging.Logger.getLogger("RemoteServerApi").warning("HTTP_$method $code")
+    val timedOut = code == "SOCKET_TIMEOUT" || code == "CALL_TIMEOUT"
+    return RemoteRpcException("CONNECTION_FAILED", localTransportTimedOut = timedOut)
 }
+
+private fun httpIoFailureCode(failure: IOException): String = when (failure) {
+    is SocketTimeoutException -> "SOCKET_TIMEOUT"
+    is InterruptedIOException -> interruptedHttpFailureCode(failure)
+    is javax.net.ssl.SSLException -> "TLS_FAILED"
+    is java.net.ConnectException -> "CONNECT_FAILED"
+    is java.net.UnknownHostException -> "DNS_FAILED"
+    is java.net.SocketException -> "SOCKET_FAILED"
+    is java.net.ProtocolException -> "PROTOCOL_FAILED"
+    is java.io.EOFException -> "PEER_CLOSED"
+    else -> "IO_FAILED"
+}
+
+// OkHttp 的整次请求超时使用 InterruptedIOException 和固定的 timeout 标记。
+private fun interruptedHttpFailureCode(failure: InterruptedIOException): String =
+    if (failure.message == "timeout") "CALL_TIMEOUT" else "IO_INTERRUPTED"
+
 internal suspend fun Call.await(): Response = suspendCancellableCoroutine { continuation ->
     continuation.invokeOnCancellation { cancel() }
     enqueue(object : Callback {
         override fun onFailure(call: Call, e: IOException) {
             if (!continuation.isActive) return
-            logHttpIoFailure(call.request().method, e)
-            continuation.resumeWithException(RemoteRpcException("CONNECTION_FAILED"))
+            continuation.resumeWithException(httpIoFailure(call.request().method, e))
         }
         override fun onResponse(call: Call, response: Response) {
             if (continuation.isActive) continuation.resume(response, onCancellation = { _, value, _ -> value.close() }) else response.close()

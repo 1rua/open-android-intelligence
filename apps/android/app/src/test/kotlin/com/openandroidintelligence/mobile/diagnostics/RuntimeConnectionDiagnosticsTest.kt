@@ -1,5 +1,8 @@
 package com.openandroidintelligence.mobile.diagnostics
 
+import com.openandroidintelligence.gateway.remote.network.RemoteServerApi
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
+import java.net.SocketTimeoutException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.TimeoutCancellationException
@@ -7,6 +10,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
+import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -31,6 +35,31 @@ class RuntimeConnectionDiagnosticsTest {
         assertEquals(listOf(RuntimeLogEvent.CONNECTION_ATTEMPT, RuntimeLogEvent.CONNECTION_FAILED), saved.map { it.event })
         assertEquals(RuntimeLogLevel.ERROR, saved.last().level)
         assertEquals(RuntimeLogCode.TIMEOUT, saved.last().code)
+    }
+
+    @Test fun `身份查询的 HTTP 超时在返回后可读到错误日志`() = runTest {
+        val client = OkHttpClient.Builder().addInterceptor { throw SocketTimeoutException("fixture-private-http-failure") }.build()
+        val api = RemoteServerApi("https://timeout.example", client)
+        var original: RemoteRpcException? = null
+        val failure = runCatching {
+            RuntimeDiagnostics(newStore()).connect {
+                try {
+                    api.peer("a".repeat(32), "fixture-private-host")
+                    error("测试请求应当超时")
+                } catch (cause: RemoteRpcException) {
+                    original = cause
+                    throw cause
+                }
+            }
+        }.exceptionOrNull()
+
+        assertNotNull(original)
+        assertSame(original, failure)
+        assertEquals("CONNECTION_FAILED", original?.code)
+        val error = newStore().snapshot().records.single { it.event == RuntimeLogEvent.CONNECTION_FAILED }
+        assertEquals(RuntimeLogLevel.ERROR, error.level)
+        assertEquals(RuntimeLogCode.TIMEOUT, error.code)
+        assertFalse(directory.root.resolve("runtime-log-v1.jsonl").readText().contains("fixture-private"))
     }
 
     @Test fun `主动取消保留同一异常且按取消记录`() = runTest {

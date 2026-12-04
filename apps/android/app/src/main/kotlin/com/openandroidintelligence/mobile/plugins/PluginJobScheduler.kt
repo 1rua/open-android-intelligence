@@ -304,15 +304,26 @@ object PluginJobScheduler {
         record(level, RuntimeLogEvent.CAPABILITY_RESULT, code)
     }
 
+    fun maintain(context: Context) = maintain(context, documents(context), RuntimeDiagnostics.from(context))
+
     @Synchronized
-    fun maintain(context: Context) {
-        val docs=documents(context)
+    internal fun maintain(
+        context: Context,
+        docs: EncryptedDocuments,
+        diagnostics: RuntimeDiagnostics?,
+        nowMillis: () -> Long = System::currentTimeMillis,
+    ) {
         docs.keys().forEach { id ->
-            val doc=load(docs,id) ?: return@forEach
-            if (JsonFields.string(doc,"state") == "executing") {
-                save(docs,id,doc,"outcome_unknown",diagnostics = RuntimeDiagnostics.from(context))
-            } else if (invocationExpired(doc,System.currentTimeMillis())) {
-                context.getSystemService(JobScheduler::class.java).cancel(JsonFields.int(doc,"osId") ?: return@forEach); docs.delete(id)
+            val doc = load(docs, id) ?: return@forEach
+            val state = JsonFields.string(doc, "state")
+            if (state == "executing") {
+                save(docs, id, doc, "outcome_unknown", diagnostics = diagnostics)
+            } else if (invocationExpired(doc, nowMillis())) {
+                val osId = JsonFields.int(doc, "osId") ?: return@forEach
+                context.getSystemService(JobScheduler::class.java).cancel(osId)
+                docs.delete(id)
+                // 维护首次清理待执行的过期任务时，补记超时终态。
+                if (state in pendingStates) diagnostics?.recordScheduledResult("expired")
             }
         }
     }

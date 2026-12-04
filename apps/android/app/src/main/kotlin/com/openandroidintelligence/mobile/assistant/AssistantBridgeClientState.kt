@@ -1,10 +1,8 @@
 package com.openandroidintelligence.mobile.assistant
 
-import android.os.Message
 import android.os.Messenger
-import com.openandroidintelligence.conversation.assistant.AssistantHandoffState
+import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
 import com.openandroidintelligence.conversation.assistant.AssistantSendReceiptDto
-import com.openandroidintelligence.conversation.assistant.decodeState
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.mobile.RemoteRuntime
@@ -33,38 +31,29 @@ internal class AssistantBridgeClientState(
     /** 上述结果所属的请求代次；与客户端这一次上滑带来的 `handoffId` 对应。 */
     var handoffId: String? = null,
 ) {
-    private var pendingBridgeRejection: AssistantHandoffResult.Rejected? = null
-
     /** 最近一次交接尝试的结果；没有请求时不随帧发送。 */
     var handoff: AssistantHandoffResult? = null
-        set(value) {
-            if (field !== value) pendingBridgeRejection = null
-            field = value
+
+    private val loggedEarlyRejections = linkedSetOf<String>()
+
+    fun shouldLogEarlyRejection(handoffId: String): Boolean {
+        val session = sessionToken ?: return false
+        if (!AssistantHandoffKey(session, handoffId).isValid()) return false
+        if (!loggedEarlyRejections.add(handoffId)) return false
+        // 在同一会话内只记近期各次早拒；请求代次只用于内存去重。
+        if (loggedEarlyRejections.size > MAX_LOGGED_EARLY_REJECTIONS) {
+            loggedEarlyRejections.remove(loggedEarlyRejections.first())
         }
-
-    fun rejectBeforePreparation(handoffId: String, reason: String) {
-        val rejection = AssistantHandoffResult.Rejected(reason)
-        handoff = rejection
-        this.handoffId = handoffId
-        pendingBridgeRejection = rejection
+        return true
     }
 
-    fun sendStateFrame(
-        frame: Message,
-        send: (Message) -> Unit = reply::send,
-        onBridgeRejectionSent: (AssistantHandoffResult.Rejected) -> Unit,
-    ) {
-        val rejection = bridgeRejectionIn(frame)
-        send(frame)
-        if (rejection == null) return
-        // 只有成功发送包含当前拒绝的帧才消费标记，重复回执与后续发布沿用已有结果。
-        pendingBridgeRejection = null
-        onBridgeRejectionSent(rejection)
+    fun resetHandoff() {
+        handoff = null
+        handoffId = null
+        loggedEarlyRejections.clear()
     }
 
-    private fun bridgeRejectionIn(frame: Message): AssistantHandoffResult.Rejected? {
-        val pending = pendingBridgeRejection ?: return null
-        val receipt = frame.data.getString("state")?.let(::decodeState)?.handoff ?: return null
-        return pending.takeIf { receipt.handoffId == handoffId && receipt.state == AssistantHandoffState.REJECTED.wireValue }
+    private companion object {
+        const val MAX_LOGGED_EARLY_REJECTIONS = 64
     }
 }

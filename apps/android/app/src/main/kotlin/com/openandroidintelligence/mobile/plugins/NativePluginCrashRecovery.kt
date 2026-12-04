@@ -1,11 +1,13 @@
 package com.openandroidintelligence.mobile.plugins
 
 import android.content.SharedPreferences
+import android.util.Log
 import java.util.concurrent.ConcurrentHashMap
 
 /** 原生插件的恢复状态只在宿主私有设置中使用。 */
 internal class NativePluginCrashRecovery(private val preferences: SharedPreferences) {
     private val resident = ConcurrentHashMap<String, Any>()
+    private val unconfirmedQuarantines = ConcurrentHashMap.newKeySet<String>()
 
     fun markLoaded(pluginId: String) {
         resident[pluginId] = Any()
@@ -36,7 +38,7 @@ internal class NativePluginCrashRecovery(private val preferences: SharedPreferen
         if (affected.isEmpty()) return
         val edit = preferences.edit()
         affected.forEach { edit.putBoolean(PENDING + it, true) }
-        check(edit.commit()) { "NATIVE_PLUGIN_RECOVERY_WRITE_FAILED" }
+        check(edit.commit()) { WRITE_FAILED }
     }
 
     fun restoreAtStartup() {
@@ -50,16 +52,20 @@ internal class NativePluginCrashRecovery(private val preferences: SharedPreferen
             edit.remove(LOADING + id).remove(PENDING + id)
         }
         // 同一次提交接管待隔离标记与旧版在途标记，重启重放不会重复计数。
-        check(edit.commit()) { "NATIVE_PLUGIN_RECOVERY_WRITE_FAILED" }
+        if (!edit.commit()) {
+            unconfirmedQuarantines.addAll(affected)
+            Log.w(LOG_TAG, WRITE_FAILED)
+        }
     }
 
-    fun isQuarantined(pluginId: String): Boolean = preferences.getBoolean(QUARANTINED + pluginId, false) ||
+    fun isQuarantined(pluginId: String): Boolean = pluginId in unconfirmedQuarantines ||
+        preferences.getBoolean(QUARANTINED + pluginId, false) ||
         preferences.getBoolean(PENDING + pluginId, false) || preferences.getBoolean(LOADING + pluginId, false)
 
     fun crashCount(pluginId: String): Int = preferences.getInt(CRASHES + pluginId, 0)
 
     fun selectUiProvider(pluginId: String?) {
-        check(preferences.edit().putString(UI_PROVIDER, pluginId).commit()) { "NATIVE_PLUGIN_RECOVERY_WRITE_FAILED" }
+        check(preferences.edit().putString(UI_PROVIDER, pluginId).commit()) { WRITE_FAILED }
     }
 
     fun selectedUiProvider(): String? = preferences.getString(UI_PROVIDER, null)
@@ -73,12 +79,15 @@ internal class NativePluginCrashRecovery(private val preferences: SharedPreferen
     fun quarantine(pluginId: String) {
         val edit = preferences.edit()
         markQuarantined(edit, pluginId)
-        check(edit.commit()) { "NATIVE_PLUGIN_RECOVERY_WRITE_FAILED" }
+        check(edit.commit()) { WRITE_FAILED }
     }
 
     fun clear(pluginId: String) {
+        // 写盘失败时进程内的偏好仍可能已更新，只有明确落盘后才解除隔离。
+        if (isQuarantined(pluginId)) unconfirmedQuarantines.add(pluginId)
         check(preferences.edit().remove(QUARANTINED + pluginId).remove(PENDING + pluginId)
-            .remove(LOADING + pluginId).commit()) { "NATIVE_PLUGIN_RECOVERY_WRITE_FAILED" }
+            .remove(LOADING + pluginId).commit()) { WRITE_FAILED }
+        unconfirmedQuarantines.remove(pluginId)
     }
 
     private fun markQuarantined(edit: SharedPreferences.Editor, pluginId: String) {
@@ -95,6 +104,8 @@ internal class NativePluginCrashRecovery(private val preferences: SharedPreferen
     }
 
     private companion object {
+        const val LOG_TAG = "NativePluginRecovery"
+        const val WRITE_FAILED = "NATIVE_PLUGIN_RECOVERY_WRITE_FAILED"
         const val LOADING = "loading:"
         const val PENDING = "pending:"
         const val QUARANTINED = "quarantined:"

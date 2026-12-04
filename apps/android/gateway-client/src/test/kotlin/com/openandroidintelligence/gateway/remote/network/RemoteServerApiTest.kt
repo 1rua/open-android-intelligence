@@ -7,12 +7,14 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.runtime.*
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
+import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.SocketPolicy
 import okhttp3.mockwebserver.RecordedRequest
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -330,6 +332,30 @@ class RemoteServerApiTest {
             assertEquals("CONNECTION_FAILED", failureCode { api.loginProviders() })
         }
     }
+    @Test fun `身份查询整体超时保留业务错误码和本地超时标记`(): Unit = runBlocking {
+        val client = OkHttpClient.Builder().readTimeout(0, TimeUnit.MILLISECONDS)
+            .callTimeout(300, TimeUnit.MILLISECONDS).build()
+        assertPeerTransportTimeout(client, MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+    }
+
+    @Test fun `身份查询读取正文超时保留本地超时标记`(): Unit = runBlocking {
+        val client = OkHttpClient.Builder().readTimeout(300, TimeUnit.MILLISECONDS).build()
+        val response = MockResponse().setBody("{}").setBodyDelay(1, TimeUnit.SECONDS)
+        assertPeerTransportTimeout(client, response)
+    }
+
+    private suspend fun assertPeerTransportTimeout(client: OkHttpClient, response: MockResponse) {
+        MockWebServer().use { server ->
+            server.enqueue(response)
+            val api = RemoteServerApi(server.url("/").toString().removeSuffix("/"), client)
+            val failure = runCatching { api.peer("a".repeat(32), "host-fixture") }.exceptionOrNull() as RemoteRpcException
+            assertEquals("/api/v1/devices/host-fixture", server.takeRequest(2, TimeUnit.SECONDS)?.path)
+            assertEquals("CONNECTION_FAILED", failure.code)
+            assertTrue(failure.localTransportTimedOut)
+            assertNull(failure.cause)
+        }
+    }
+
     private suspend fun failureCode(block: suspend () -> Unit): String =
         (runCatching { block() }.exceptionOrNull() as RemoteRpcException).code
 }
