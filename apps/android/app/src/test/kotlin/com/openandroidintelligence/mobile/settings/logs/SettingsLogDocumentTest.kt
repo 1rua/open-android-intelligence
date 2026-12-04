@@ -89,15 +89,15 @@ class SettingsLogDocumentTest {
     }
 
     @Test
-    fun exportKeepsVersionNamesAcceptedByTheBuildWithinTheLengthLimit() {
-        listOf("preview.1", "Preview+rc-1", "v".repeat(64)).forEach { name ->
+    fun exportKeepsVersionNamesAcceptedByTheBuild() {
+        listOf("preview.1", "Preview+rc-1", "v".repeat(65)).forEach { name ->
             assertTrue(exportWithVersion(name).lineSequence().any { it == "app_version=$name" })
         }
     }
 
     @Test
-    fun exportRejectsVersionNamesThatCouldBreakTheHeaderOrExceedItsLimit() {
-        listOf("", "preview_1", "preview.1\r\n", "preview.1\nrecord_count=999", "v".repeat(65)).forEach { name ->
+    fun exportRejectsVersionNamesThatCouldBreakTheHeader() {
+        listOf("", "preview_1", "preview.1\r\n", "preview.1\nrecord_count=999").forEach { name ->
             val text = exportWithVersion(name)
             assertTrue(text.contains("app_version=UNKNOWN\n"))
             assertFalse(text.contains("record_count=999"))

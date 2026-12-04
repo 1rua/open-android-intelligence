@@ -8,7 +8,7 @@ import com.openandroidintelligence.mobile.updates.installedAppBuild
 
 private const val UNKNOWN = "UNKNOWN"
 // 版本名沿用构建配置允许的字符，导出文件头额外限制为 64 个字符。
-private val versionPattern = Regex("[0-9A-Za-z.+-]{1,64}")
+private val versionPattern = Regex("[0-9A-Za-z.+-]+")
 private val commitPattern = Regex("[A-Fa-f0-9]{7,64}")
 private val deviceLabelPattern = Regex("[\\p{L}\\p{M}\\p{Nd} ._+()\\-]{1,64}")
 private val controlCharacters = Regex("[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]+")

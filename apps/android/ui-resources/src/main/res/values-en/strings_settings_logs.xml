@@ -35,7 +35,6 @@
     <string name="settings_log_process_keeper">Assistant keeper process</string>
     <string name="settings_log_event_connection_attempt">Connecting</string>
     <string name="settings_log_event_connection_established">Connection established</string>
-    <string name="settings_log_event_connection_ready">Connection ready</string>
     <string name="settings_log_event_connection_failed">Connection failed</string>
     <string name="settings_log_event_connection_reused">Existing connection reused</string>
     <string name="settings_log_event_connection_disconnected">Disconnected</string>

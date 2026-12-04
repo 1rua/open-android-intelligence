@@ -35,7 +35,6 @@
     <string name="settings_log_process_keeper">助手守护进程</string>
     <string name="settings_log_event_connection_attempt">正在建立连接</string>
     <string name="settings_log_event_connection_established">连接已建立</string>
-    <string name="settings_log_event_connection_ready">连接已就绪</string>
     <string name="settings_log_event_connection_failed">连接失败</string>
     <string name="settings_log_event_connection_reused">已复用现有连接</string>
     <string name="settings_log_event_connection_disconnected">连接已断开</string>
