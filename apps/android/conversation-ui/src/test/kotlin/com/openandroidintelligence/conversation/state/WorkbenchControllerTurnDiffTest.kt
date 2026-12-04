@@ -1,5 +1,10 @@
 package com.openandroidintelligence.conversation.state
 
+import com.openandroidintelligence.conversation.assistant.AssistantStateDto
+import com.openandroidintelligence.conversation.assistant.AssistantStateFrames
+import com.openandroidintelligence.conversation.assistant.decodeState
+import com.openandroidintelligence.conversation.assistant.decodeTurnFileChanges
+import com.openandroidintelligence.conversation.assistant.toAssistantDto
 import com.openandroidintelligence.conversation.model.CatalogVersion
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.ConversationId
@@ -31,11 +36,75 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
 @OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
 class WorkbenchControllerTurnDiffTest {
+    @Test
+    fun livePureDiffKeepsItsBodyAfterOlderHistoryBackfill() = runTest {
+        val host = HistoryHost(history())
+        val controller = openController(host)
+        try {
+            val live = diff("live-patch")
+            host.events.emit(update(TURN, live))
+            runCurrent()
+            assertEquals(listOf(TURN), controller.state.value.turnFileChangesByGeneration.keys.toList())
+
+            // 六份各 8 KiB 的旧补丁会用完共享正文额度。
+            val patchPrefixLength = requireNotNull(diff("").files.single().unifiedDiff).length
+            val largePatch = diff("x".repeat(8 * 1024 - patchPrefixLength))
+            val older = List(6) { "earlier-$it" to largePatch }
+            host.readHistory = { history(*older.toTypedArray()) }
+            controller.retryTimeline()
+            runCurrent()
+
+            val state = controller.state.value
+            assertNull(state.generationId)
+            assertEquals(listOf(TURN), state.recentLiveTurnFileChangeGenerationIds)
+            val displayOrder = listOf(TURN) + older.map { it.first }
+            assertEquals(displayOrder, state.turnFileChangesByGeneration.keys.toList())
+
+            val decoded = readAssistantFileChanges(state)
+            assertEquals(displayOrder, decoded.keys.toList())
+            assertEquals(live.files.single().unifiedDiff, decoded.getValue(TURN).files.single().unifiedDiff)
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun laterPatchRevisionsDoNotPromoteEarlierTurns() = runTest {
+        val historical = "historical-turn"
+        val host = HistoryHost(history(historical to diff("history")))
+        val controller = openController(host)
+        try {
+            host.events.emit(update(OLDER_TURN, diff("earlier-live")))
+            host.events.emit(update(TURN, diff("later-live")))
+            runCurrent()
+
+            val updated = diff("earlier-live-revised")
+            val updatedHistory = diff("history-revised")
+            host.events.emit(update(OLDER_TURN, updated).copy(eventId = "late-update", occurredAt = 400))
+            host.events.emit(update(historical, updatedHistory).copy(occurredAt = 500))
+            runCurrent()
+
+            val state = controller.state.value
+            assertEquals(listOf(TURN, OLDER_TURN), state.recentLiveTurnFileChangeGenerationIds)
+            assertEquals(listOf(historical, OLDER_TURN, TURN), state.turnFileChangesByGeneration.keys.toList())
+            assertEquals(updated, state.turnFileChangesByGeneration.getValue(OLDER_TURN))
+            assertEquals(updatedHistory, state.turnFileChangesByGeneration.getValue(historical))
+        } finally {
+            controller.close()
+        }
+    }
+
     @Test
     fun reloadKeepsLivePatchAcrossGenerationAlias() = runTest {
         val host = HistoryHost(history())
@@ -74,6 +143,7 @@ class WorkbenchControllerTurnDiffTest {
             assertEquals(live, summaries[TURN])
             assertEquals(earlier, summaries[OLDER_TURN])
             assertFalse(PROVISIONAL_TURN in summaries)
+            assertEquals(listOf(OLDER_TURN, TURN), controller.state.value.recentLiveTurnFileChangeGenerationIds)
         } finally {
             controller.close()
         }
@@ -189,6 +259,23 @@ class WorkbenchControllerTurnDiffTest {
     private fun history(vararg summaries: Pair<String, TurnFileChangeSummary>) = TimelinePage(
         messages = emptyList(), nextCursor = null, turnFileChanges = mapOf(*summaries),
     )
+
+    private fun readAssistantFileChanges(state: WorkbenchUiState): Map<String, TurnFileChangeSummary> {
+        val entries = (state.displayedTimeline as? Loadable.Ready)?.value.orEmpty()
+        assertTrue(entries.isEmpty())
+        val dto = AssistantStateDto(
+            generationId = state.generationId,
+            turnFileChangesByGeneration = state.turnFileChangesByGeneration.mapValues { (_, summary) -> summary.toAssistantDto() },
+            recentLiveTurnFileChangeGenerationIds = state.recentLiveTurnFileChangeGenerationIds,
+        )
+        val frame = requireNotNull(AssistantStateFrames.build("test-session", dto, entries, protectedMessageId = null))
+        return try {
+            val payload = requireNotNull(frame.data.getString("state"))
+            decodeTurnFileChanges(requireNotNull(decodeState(payload)))
+        } finally {
+            frame.recycle()
+        }
+    }
 
     private class HistoryHost(initialHistory: TimelinePage) : ConversationRepository {
         val events = MutableSharedFlow<VerifiedConversationEvent>()

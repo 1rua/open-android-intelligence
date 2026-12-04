@@ -297,9 +297,6 @@ data class AssistantHandoffDto(
  * [revision] 单调递增，供接收方丢弃乱序帧；[timelineTruncated] 表示
  * **时间线条目被整个丢弃过**（单条正文截断由每条自己的 `textTruncated` 标记）。
  */
-/** 主进程已接纳的本地消息身份，空值表示该次发送未进入提交队列。 */
-data class AssistantSendReceiptDto(val requestId: String, val clientMessageId: String? = null)
-
 data class AssistantStateDto(
     val version: Int = ASSISTANT_BRIDGE_VERSION,
     val revision: Long = 0L,
@@ -331,6 +328,8 @@ data class AssistantStateDto(
     val bridgeComposerOmitted: Boolean = false,
     /** 当前会话的事件订阅失败，可请求重新加载时间线。 */
     val canRetryTimeline: Boolean = false,
+    /** 仅供发送端分配正文，不写入助手帧。 */
+    val recentLiveTurnFileChangeGenerationIds: List<String> = emptyList(),
 )
 
 // ---------------------------------------------------------------------------

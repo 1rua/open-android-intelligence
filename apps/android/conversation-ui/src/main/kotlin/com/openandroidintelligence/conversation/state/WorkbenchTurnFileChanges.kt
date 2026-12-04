@@ -4,11 +4,14 @@ import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 
 internal class WorkbenchTurnFileChanges(private val maxSummaries: Int) {
     private class HistoryRead(val threadId: String, val baseVersion: Long)
+    private data class FirstObservation(val order: Long, val live: Boolean)
 
     private val summaries = linkedMapOf<Pair<String, String>, TurnFileChangeSummary>()
     private val liveVersions = mutableMapOf<Pair<String, String>, Long>()
+    private val firstObservations = mutableMapOf<Pair<String, String>, FirstObservation>()
     private val pendingReads = mutableSetOf<HistoryRead>()
     private var liveVersion = 0L
+    private var observationOrder = 0L
 
     /** 版本从读取前一直保留到应用完成，包括期间的本地落盘。 */
     suspend fun <T> withHistoryRead(threadId: String, readAndApply: suspend (Long) -> T): T {
@@ -41,9 +44,12 @@ internal class WorkbenchTurnFileChanges(private val maxSummaries: Int) {
             return
         }
         summaries[key] = merged
+        // 记录轮次首次出现的位置，之后的回填和补丁修订都沿用这个位置。
+        firstObservations.getOrPut(key) { FirstObservation(++observationOrder, live = snapshotBaseVersion == null) }
         while (summaries.size > maxSummaries) {
             val oldest = oldestEvictableSummary(key, snapshotBaseVersion)
             summaries.remove(oldest)
+            firstObservations.remove(oldest)
             pruneVersion(oldest)
         }
     }
@@ -62,19 +68,36 @@ internal class WorkbenchTurnFileChanges(private val maxSummaries: Int) {
             current != null -> workbenchMergeTurnFileChangeSummary(provisional, current)
             else -> null
         }
-        if (merged != null) summaries[targetKey] = merged
+        val provisionalObservation = firstObservations.remove(provisionalKey)
+        if (merged == null) return
+        summaries[targetKey] = merged
+        moveFirstObservation(targetKey, provisionalObservation)
+    }
+
+    private fun moveFirstObservation(targetKey: Pair<String, String>, earlierAlias: FirstObservation?) {
+        if (earlierAlias == null) return
+        val target = firstObservations[targetKey]
+        if (target == null || earlierAlias.order < target.order) firstObservations[targetKey] = earlierAlias
     }
 
     fun project(threadId: String?): Map<String, TurnFileChangeSummary> =
         workbenchProjectTurnFileChanges(threadId, summaries)
 
+    fun recentLiveGenerationIds(threadId: String?): List<String> = firstObservations.asSequence()
+        .filter { (key, first) -> key.first == threadId && first.live }
+        .sortedByDescending { it.value.order }
+        .map { it.key.second }
+        .toList()
+
     fun removeThread(threadId: String) {
         summaries.keys.removeAll { it.first == threadId }
+        firstObservations.keys.removeAll { it.first == threadId }
         liveVersions.keys.removeAll { it.first == threadId }
     }
 
     fun clear() {
         summaries.clear()
+        firstObservations.clear()
         liveVersions.clear()
     }
 

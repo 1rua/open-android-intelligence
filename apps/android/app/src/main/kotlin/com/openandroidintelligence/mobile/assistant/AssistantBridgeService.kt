@@ -9,7 +9,6 @@ import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSI
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_HANDOFF_RESULT_TIMEOUT_MILLIS
 import com.openandroidintelligence.conversation.assistant.AssistantSendReceiptDto
 import com.openandroidintelligence.conversation.assistant.AssistantAccountDto
-import com.openandroidintelligence.conversation.assistant.AssistantAppearanceDto
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffDto
 import com.openandroidintelligence.conversation.assistant.AssistantStateDto
@@ -651,15 +650,10 @@ class AssistantBridgeService : Service() {
             agentQuestions = state?.agentQuestions.orEmpty(),
             turnFileChangesByGeneration = state?.turnFileChangesByGeneration.orEmpty()
                 .mapValues { (_, summary) -> summary.toAssistantDto() },
+            recentLiveTurnFileChangeGenerationIds = state?.recentLiveTurnFileChangeGenerationIds.orEmpty(),
             attachments = if (shared) state?.attachments.orEmpty().map { it.toAssistantDto() } else emptyList(),
             notice = notice,
-            appearance = AssistantAppearanceDto(
-                theme = appearance.theme.name,
-                dynamicColor = appearance.dynamicColor,
-                palette = appearance.palette.name,
-                reduceMotion = appearance.reduceMotion,
-                streamingHapticFeedback = appearance.streamingHapticFeedback,
-            ),
+            appearance = appearance.toAssistantDto(),
             // 交接结果随状态帧下发：浮层据此决定打开主 App 还是保留自己。
             // 代次一并下发，客户端才能区分「这一轮的回执」与「上一轮残留的终态」。
             handoff = assistantHandoff(client, retired, accountId, profileId),

@@ -146,6 +146,8 @@ data class WorkbenchUiState(
     val openingSubmissionRows: List<TimelineEntry> = emptyList(),
     /** 当前会话各轮次（按 generationId 索引）的文件变动汇总，供时间线后处理挂载。 */
     val turnFileChangesByGeneration: Map<String, TurnFileChangeSummary> = emptyMap(),
+    /** 当前会话中先经实时事件看到的摘要轮次，从最近到最早，供助手分配补丁正文预算。 */
+    val recentLiveTurnFileChangeGenerationIds: List<String> = emptyList(),
 ) {
     val displayedTimeline: Loadable<List<TimelineEntry>> get() =
         if (openingSubmissionRows.isEmpty()) timeline else Loadable.Ready(openingSubmissionRows)

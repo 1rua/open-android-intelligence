@@ -194,6 +194,7 @@ private fun JSONObject.intOrNull(key: String): Int? =
 /** 当前轮次优先，摘要尾部无消息的轮次也按最近轮次分配正文。 */
 internal fun AssistantStateDto.fileChangeGenerationPriority(): Set<String> = buildSet {
     generationId?.takeIf(String::isNotBlank)?.let(::add)
+    addAll(recentLiveTurnFileChangeGenerationIds.filter(turnFileChangesByGeneration::containsKey))
     val visibleIds = timeline.asReversed().mapNotNull { it.generationId?.takeIf(String::isNotBlank) }.toSet()
     val summaryIds = turnFileChangesByGeneration.keys.toList().asReversed()
     // 摘要顺序只用于补足没有时间线锚点的最近轮次，可见轮次继续以时间线为准。
@@ -204,6 +205,7 @@ internal fun AssistantStateDto.fileChangeGenerationPriority(): Set<String> = bui
 
 internal class AssistantBridgeFileChangesBudget(private val metadataOnly: Boolean = false) {
     private var remainingBytes = AssistantWireBudget.MAX_FRAME_FILE_CHANGES_BYTES
+    private var bodiesOmitted = false
 
     fun applyToState(state: AssistantStateDto): AssistantStateDto {
         val summaries = state.turnFileChangesByGeneration.toMutableMap()
@@ -224,7 +226,7 @@ internal class AssistantBridgeFileChangesBudget(private val metadataOnly: Boolea
         return state.copy(
             timeline = entries,
             turnFileChangesByGeneration = summaries,
-            bridgeContentOmitted = state.bridgeContentOmitted || summaries.values.any { it.filesTruncated },
+            bridgeContentOmitted = state.bridgeContentOmitted || bodiesOmitted || summaries.values.any { it.filesTruncated },
         )
     }
 
@@ -245,25 +247,29 @@ internal class AssistantBridgeFileChangesBudget(private val metadataOnly: Boolea
         if (step.fileChanges.isEmpty()) step else step.copy(fileChanges = applyToFiles(step.fileChanges))
 
     private fun applyToFiles(files: List<AssistantFileChangeDto>): List<AssistantFileChangeDto> = files.map { file ->
-        val counted = file.withLineCounts()
-        val limit = minOf(remainingBytes, AssistantWireBudget.MAX_FILE_CHANGE_DIFF_BYTES)
-        when {
-            metadataOnly -> counted.copy(unifiedDiff = null, oldText = null, newText = null)
-            !file.unifiedDiff.isNullOrBlank() -> {
-                val diff = file.unifiedDiff.fitDiffWithin(limit)
-                remainingBytes -= diff.utf8SizeWithin(limit)
-                counted.copy(unifiedDiff = diff, oldText = null, newText = null)
-            }
-            else -> {
-                val bytes = file.oldText.utf8SizeWithin(limit) + file.newText.utf8SizeWithin(limit)
-                if (bytes > limit) {
-                    counted.copy(unifiedDiff = null, oldText = null, newText = null)
-                } else {
-                    remainingBytes -= bytes
-                    counted.copy(unifiedDiff = null)
-                }
-            }
+        val stripped = budgetFile(file)
+        if (file.unifiedDiff.isNullOrBlank()) {
+            bodiesOmitted = bodiesOmitted || stripped.oldText != file.oldText || stripped.newText != file.newText
+        } else {
+            bodiesOmitted = bodiesOmitted || stripped.unifiedDiff != file.unifiedDiff
         }
+        stripped
+    }
+
+    private fun budgetFile(file: AssistantFileChangeDto): AssistantFileChangeDto {
+        val counted = file.withLineCounts()
+        if (metadataOnly) return counted.copy(unifiedDiff = null, oldText = null, newText = null)
+        val limit = minOf(remainingBytes, AssistantWireBudget.MAX_FILE_CHANGE_DIFF_BYTES)
+        val unifiedDiff = file.unifiedDiff
+        if (!unifiedDiff.isNullOrBlank()) {
+            val retained = unifiedDiff.fitDiffWithin(limit)
+            remainingBytes -= retained.utf8SizeWithin(limit)
+            return counted.copy(unifiedDiff = retained, oldText = null, newText = null)
+        }
+        val bytes = file.oldText.utf8SizeWithin(limit) + file.newText.utf8SizeWithin(limit)
+        if (bytes > limit) return counted.copy(unifiedDiff = null, oldText = null, newText = null)
+        remainingBytes -= bytes
+        return counted.copy(unifiedDiff = null)
     }
 }
 
@@ -296,17 +302,24 @@ private fun String.fitDiffWithin(limit: Int): String? {
     if (utf8SizeWithin(limit) <= limit) return this
     var remaining = limit
     var end = 0
-    var inHunk = false
+    var completeHunkEnd = 0
+    var sawHunk = false
     var hasChange = false
-    while (end < length && remaining > 0) {
+    while (end < length) {
+        if (startsWith("@@ ", end)) {
+            // 下一块开始时，上一块才可作为完整补丁复制。
+            if (hasChange) completeHunkEnd = end
+            sawHunk = true
+            hasChange = false
+        } else if (sawHunk && isChangedDiffLine(end)) {
+            hasChange = true
+        }
         val next = diffLineEnd(end)
         val bytes = diffLineBytesWithin(end, next, remaining) ?: break
-        if (startsWith("@@ ", end)) inHunk = true
-        if (inHunk && isChangedDiffLine(end)) hasChange = true
         end = next
         remaining -= bytes
     }
-    return diffPrefix(end, hasChange)
+    return if (completeHunkEnd > 0) substring(0, completeHunkEnd) else null
 }
 
 private val DIFF_LINE_ENDINGS = charArrayOf('\r', '\n')
@@ -325,9 +338,3 @@ private fun String.diffLineBytesWithin(start: Int, end: Int, limit: Int): Int? {
 }
 
 private fun String.isChangedDiffLine(start: Int): Boolean = this[start] == '+' || this[start] == '-'
-
-private fun String.diffPrefix(end: Int, hasChange: Boolean): String? {
-    val isPatch = startsWith("diff --git ") || startsWith("--- ") || startsWith("@@ ")
-    // 仅剩补丁头时没有可展示的变更，保留文件元数据即可。
-    return if (end == 0 || (isPatch && !hasChange)) null else substring(0, end)
-}

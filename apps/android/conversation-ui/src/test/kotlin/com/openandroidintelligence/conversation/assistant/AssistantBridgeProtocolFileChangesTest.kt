@@ -20,7 +20,7 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class AssistantBridgeProtocolFileChangesTest {
-    private val changedLine = "🙂".repeat(400)
+    private val changedLine = "🙂".repeat(750)
 
     @Test
     fun oversizedFileDiffKeepsMetadataAndComputesCountsBeforeClearingBodies() {
@@ -69,6 +69,7 @@ class AssistantBridgeProtocolFileChangesTest {
         val payload = encodeState(state)
         val decoded = requireNotNull(decodeState(payload))
         val actualFiles = files(decoded)
+        assertTrue(decoded.bridgeContentOmitted)
         assertEquals(files(AssistantWireBudget.applyFileChangesBudget(state)), actualFiles)
         assertEquals(originalFiles.map { it.withoutBodies() }, actualFiles.map { it.withoutBodies() })
         val bodyBytes = actualFiles.sumOf { it.unifiedDiff.sizeInBytes() + it.oldText.sizeInBytes() + it.newText.sizeInBytes() }
@@ -81,7 +82,7 @@ class AssistantBridgeProtocolFileChangesTest {
             actual.unifiedDiff?.let { diff ->
                 assertTrue(diff.sizeInBytes() <= AssistantWireBudget.MAX_FILE_CHANGE_DIFF_BYTES)
                 assertTrue(requireNotNull(original.unifiedDiff).startsWith(diff))
-                assertTrue(diff.endsWith('\n'))
+                assertEquals(requireNotNull(original.unifiedDiff).substringBefore("@@ -5,0 +6,23 @@"), diff)
             }
         }
         val metadataOnly = AssistantWireBudget.applyFileChangesBudget(state, metadataOnly = true)
@@ -254,8 +255,8 @@ class AssistantBridgeProtocolFileChangesTest {
         kind = "RENAME",
         addedLines = 24,
         removedLines = 1,
-        unifiedDiff = "--- a/old/$id.txt\n+++ b/src/$id.txt\n@@ -1 +1,24 @@\n-$changedLine\n" +
-            "+$changedLine\n".repeat(24),
+        unifiedDiff = "--- a/old/$id.txt\n+++ b/src/$id.txt\n@@ -1 +1 @@\n-$changedLine\n+$changedLine\n" +
+            "@@ -5,0 +6,23 @@\n" + "+$changedLine\n".repeat(23),
         oldText = changedLine,
         newText = "duplicated text",
         sourceStepId = "edit-$id",

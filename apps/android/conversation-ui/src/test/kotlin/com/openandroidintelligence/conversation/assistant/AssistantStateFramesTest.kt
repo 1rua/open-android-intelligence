@@ -208,6 +208,45 @@ class AssistantStateFramesTest {
         assertNull(aggregateOlderFiles(decoded))
     }
 
+    @Test fun `文件元数据超限时优先保留整条流式回复`() {
+        val text = "x".repeat(212 * 1024)
+        val files = List(40) { index -> FileChangeEntry("src/" + "a".repeat(240) + "$index.kt", kind = FileChangeKind.MODIFY) }
+        val reply = entry(text).copy(executionSteps = listOf(toolStep(files)))
+        assertTrue(jsonLength(state(), listOf(reply)) > AssistantStateFrames.MAX_JSON_CHARS)
+
+        val decoded = buildAndDecode(state(), listOf(reply), reply.key)
+        val retained = decodeTimeline(decoded).single()
+
+        assertEquals(text, retained.text)
+        assertTrue(retained.isStreaming)
+        assertEquals(reply.executionSteps.single().stepId, retained.executionSteps.single().stepId)
+        assertTrue(retained.executionSteps.single().fileChanges.isEmpty())
+        assertTrue(decoded.bridgeContentOmitted)
+    }
+
+    @Test fun `权威摘要标记超限时保留正文并移除工具文件`() {
+        val gen = "latest-${"a".repeat(48)}"
+        val authority = olderSummary(fileCount = 1, directory = "src")
+        val state = state().copy(turnFileChangesByGeneration = mapOf(gen to authority))
+        val base = entry("").copy(generationId = gen, executionSteps = listOf(toolStep(emptyList())))
+        val text = "x".repeat(AssistantStateFrames.MAX_JSON_CHARS - jsonLength(state(), listOf(base)) - 110)
+        val rowWithFiles = base.copy(text = text, executionSteps = listOf(toolStep(listOf(
+            FileChangeEntry("tmp/intermediate.txt", kind = FileChangeKind.MODIFY),
+        ))))
+        assertTrue(jsonLength(state.copy(turnFileChangesByGeneration = mapOf(gen to authority.copy(
+            files = emptyList(), filesTruncated = true,
+        ))), listOf(base.copy(text = text))) > AssistantStateFrames.MAX_JSON_CHARS)
+
+        val withoutSummary = buildAndDecode(state(), listOf(base.copy(text = text)), base.key)
+        assertEquals(text, decodeTimeline(withoutSummary).single().text)
+        val decoded = buildAndDecode(state, listOf(rowWithFiles), rowWithFiles.key)
+        val retained = decodeTimeline(decoded).single()
+
+        assertEquals(text, retained.text)
+        assertTrue(retained.executionSteps.single().fileChanges.isEmpty())
+        assertTrue(decoded.bridgeContentOmitted)
+    }
+
     private fun aggregateOlderFiles(decoded: AssistantStateDto) = TurnFileChangeAggregator.aggregateTurn(
         decodeTimeline(decoded).single { it.generationId == "older" }.executionSteps,
         decodeTurnFileChanges(decoded).getValue("older"),

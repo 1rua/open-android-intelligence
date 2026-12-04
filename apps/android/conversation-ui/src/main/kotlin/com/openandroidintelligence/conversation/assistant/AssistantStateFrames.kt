@@ -7,6 +7,9 @@ import com.openandroidintelligence.conversation.model.AgentQuestionCard
 import com.openandroidintelligence.conversation.model.AgentQuestionState
 import com.openandroidintelligence.conversation.state.TimelineEntry
 
+/** 主进程已接纳的本地消息身份，空值表示该次发送未进入提交队列。 */
+data class AssistantSendReceiptDto(val requestId: String, val clientMessageId: String? = null)
+
 /** 状态 JSON 和 Messenger 信封使用同一整帧预算。 */
 object AssistantStateFrames {
     // 单向 Binder 事务共享异步缓冲区，给事务头和同时投递的消息留出空间。
@@ -158,7 +161,7 @@ private class FrameSelection(
     fun timeline(): List<AssistantTimelineEntryDto> = selected.filterNotNull()
 
     fun fileSummaries(): Map<String, AssistantTurnFileChangeSummaryDto> = buildMap {
-        summaryPriority.forEach { id -> retainedSummaries[id]?.let { put(id, it) } }
+        summaries.keys.forEach { id -> retainedSummaries[id]?.let { put(id, it) } }
     }
 
     fun retainRequiredRows(protectedMessageId: String?) {
@@ -236,16 +239,25 @@ private class FrameSelection(
     private fun retainRequiredRow(index: Int) {
         val row = rows[index]
         if (retainRow(index, row)) return
-        // 受保护的正文与待处理审批优先于附带的补丁正文。
+        requiredOmitted = true
+        // 受保护的正文与待处理审批优先于附带的文件正文及元数据。
         val metadata = AssistantBridgeFileChangesBudget(metadataOnly = true).applyToEntry(row)
-        if (metadata == row || !retainRow(index, metadata)) requiredOmitted = true
+        if (metadata != row && retainRow(index, metadata)) return
+        val withoutFiles = row.withoutToolFileChanges()
+        if (withoutFiles != metadata && retainRow(index, withoutFiles)) return
+        // 极限容量下舍弃 Diff 标记与工具文件，避免覆盖权威结果的回退。
+        retainRow(index, withoutFiles, preserveFileAuthority = false)
     }
 
-    private fun retainRow(index: Int, row: AssistantTimelineEntryDto = rows[index]): Boolean {
+    private fun retainRow(
+        index: Int,
+        row: AssistantTimelineEntryDto = rows[index],
+        preserveFileAuthority: Boolean = true,
+    ): Boolean {
         // 数组括号已计入基础帧，多留一个逗号的空间。
         val size = row.toJson().toString().length + 1
         if (size > remaining) return false
-        if (row.generationId?.let { !reserveRowAuthority(it, remaining - size) } == true) return false
+        if (preserveFileAuthority && row.generationId?.let { !reserveRowAuthority(it, remaining - size) } == true) return false
         selected[index] = row
         remaining -= size
         return true
@@ -261,3 +273,8 @@ private class FrameSelection(
         return true
     }
 }
+
+private fun AssistantTimelineEntryDto.withoutToolFileChanges(): AssistantTimelineEntryDto = copy(
+    executionSteps = executionSteps.map { it.copy(fileChanges = emptyList()) },
+    timelineSteps = timelineSteps.map { it.copy(tool = it.tool?.copy(fileChanges = emptyList())) },
+)

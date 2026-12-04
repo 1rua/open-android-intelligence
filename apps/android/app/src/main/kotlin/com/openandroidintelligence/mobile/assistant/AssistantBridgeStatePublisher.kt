@@ -5,6 +5,7 @@ import android.os.Message
 import android.os.RemoteException
 import android.os.TransactionTooLargeException
 import android.util.Log
+import com.openandroidintelligence.conversation.assistant.AssistantAppearanceDto
 import com.openandroidintelligence.conversation.assistant.AssistantAttachmentDto
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffDto
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffState
@@ -15,6 +16,7 @@ import com.openandroidintelligence.conversation.model.AttachmentLocalState
 import com.openandroidintelligence.conversation.model.AttachmentState
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import com.openandroidintelligence.conversation.state.WorkbenchUiState
+import com.openandroidintelligence.mobile.AppearanceSettings
 import org.json.JSONException
 
 private const val ASSISTANT_BRIDGE_LOG_TAG = "AssistantBridgeService"
@@ -62,6 +64,7 @@ private fun AssistantStateDto.isolateConversationContent(): AssistantStateDto {
         agentQuestions = emptyList(),
         agentQuestionsTruncated = false,
         turnFileChangesByGeneration = emptyMap(),
+        recentLiveTurnFileChangeGenerationIds = emptyList(),
     )
 }
 
@@ -99,6 +102,15 @@ internal fun AssistantHandoffResult.toDto(
         accountId = accountId.orEmpty(),
     )
 }
+
+/** 将应用外观偏好投影成助理帧字段。 */
+internal fun AppearanceSettings.toAssistantDto(): AssistantAppearanceDto = AssistantAppearanceDto(
+    theme = theme.name,
+    dynamicColor = dynamicColor,
+    palette = palette.name,
+    reduceMotion = reduceMotion,
+    streamingHapticFeedback = streamingHapticFeedback,
+)
 
 /** 草稿附件投影；线上只传元数据，不传字节或路径。 */
 internal fun AttachmentDraft.toAssistantDto(): AssistantAttachmentDto =

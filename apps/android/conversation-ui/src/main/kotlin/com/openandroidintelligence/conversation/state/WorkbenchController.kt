@@ -637,9 +637,6 @@ class WorkbenchController(
         return matched
     }
 
-    private fun projectTurnFileChanges(threadId: String?): Map<String, TurnFileChangeSummary> =
-        turnFileChanges.project(threadId)
-
     private fun rememberExecutionTerminal(threadId: String, generationId: String,
         terminal: GenerationState = GenerationState.COMPLETED): Boolean {
         val changed = finishedGenerations.putIfAbsent(threadId to generationId, terminal) == null
@@ -5582,7 +5579,6 @@ class WorkbenchController(
                         timeline = if (state.timeline is Loadable.Ready) {
                             Loadable.Ready(renderTimeline(state.pendingBatch, state.pendingDeliveries))
                         } else state.timeline,
-                        turnFileChangesByGeneration = projectTurnFileChanges(threadId),
                     )
                 }
             }
@@ -7095,7 +7091,7 @@ class WorkbenchController(
         )
         val stableTurnFileChanges = reuseIfEqual(
             current.turnFileChangesByGeneration,
-            projectTurnFileChanges(transformed.activeThreadId),
+            turnFileChanges.project(transformed.activeThreadId),
         )
         val next = transformed.copy(
             agentQuestions = questionCardsForPublication(current, transformed),
@@ -7104,6 +7100,7 @@ class WorkbenchController(
             catalog = catalog,
             openingSubmissionRows = reuseIfEqual(current.openingSubmissionRows, openingRows),
             turnFileChangesByGeneration = stableTurnFileChanges,
+            recentLiveTurnFileChangeGenerationIds = turnFileChanges.recentLiveGenerationIds(transformed.activeThreadId),
             timelineDataSource = transformed.publishedTimelineSource(),
             isOnline = allowSending && remoteConversationOnline,
             sendSupported = remoteSendSupported,
