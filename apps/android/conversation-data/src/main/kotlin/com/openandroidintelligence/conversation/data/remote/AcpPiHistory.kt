@@ -9,7 +9,7 @@ internal fun List<JsonValue>.withPiHistorySources(sessionId: String): List<JsonV
 }
 
 private fun JsonValue.JObject.withPiHistorySource(messagePrefix: String): JsonValue.JObject {
-    if (text("type") != "event") return this
+    if (!isPiDurableRecord()) return this
     val event = requiredPiHistoryObject("event")
     val role = event.piHistoryRole() ?: return this
     val data = event.requiredPiHistoryObject("data")
@@ -22,6 +22,13 @@ private fun JsonValue.JObject.withPiHistorySource(messagePrefix: String): JsonVa
     if (updatedMessage === message) return this
     val updatedData = if (role == "user") updatedMessage else data.withField("message", updatedMessage)
     return withField("event", event.withField("data", updatedData))
+}
+
+/** 旧版 ACP 原始通知和有类型的扩展记录仍走现有投影。 */
+private fun JsonValue.JObject.isPiDurableRecord(): Boolean {
+    val type = nonBlankText("type")
+    if (type == null && nonBlankText("method") == null) throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
+    return type == "event"
 }
 
 private fun JsonValue.piHistoryRole(): String? = when (requiredText("type")) {

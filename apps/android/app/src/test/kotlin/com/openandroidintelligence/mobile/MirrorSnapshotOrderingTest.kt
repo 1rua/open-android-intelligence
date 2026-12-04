@@ -65,7 +65,7 @@ class MirrorSnapshotOrderingTest {
         val workspace = RemoteWorkspace(AgentEndpoint(endpoint, "测试工作区"), "/fixture")
         val repository = RemoteConversationRepository(CodexSessionCarrier(channel), workspace, this, { local },
             allocateProjectionRevision = reopened.openRemoteProjectionSource(),
-        ).apply { bindHistoryRetractions { reopened.loadTimeline(it)?.projectionRetractions.orEmpty() } }
+        ).apply { bindHistoryRetractions(reopened::readProjectionRetractions) }
         try {
             val page = MirroredConversationRepository(repository, reopened).timeline(local, PageRequest())
             assertEquals(listOf("visible-item"), page.messages.map { it.id })
@@ -73,6 +73,26 @@ class MirrorSnapshotOrderingTest {
         } finally {
             repository.close()
             reopened.wipe()
+        }
+    }
+
+    @Test fun `归档只读取候选行仍然生效的可见性撤回`() = runBlocking {
+        val store = mirror(scope("read_candidate_retractions"))
+        val conversation = ConversationId("candidate")
+        try {
+            for (id in listOf("still-hidden", "restored", "not-requested")) {
+                store.applyAndCommit(VerifiedConversationEvent.TimelineTombstoned(
+                    "hide-$id", 1, id, 15, conversation, projectionOnly = true,
+                ))
+            }
+            store.applyAndCommit(VerifiedConversationEvent.TimelineUpsert(
+                "visible", 2, 16, TimelineMessage("restored", "assistant", listOf(MessagePart.Text("后续可见正文")), 2,
+                    conversationId = conversation, bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE),
+            ))
+            assertEquals(mapOf("still-hidden" to 15L),
+                store.readProjectionRetractions(conversation.value, setOf("still-hidden", "restored", "missing")))
+        } finally {
+            store.wipe()
         }
     }
 

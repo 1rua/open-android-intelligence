@@ -455,7 +455,7 @@ class WorkbenchLocalFirstTest {
         override suspend fun get(gatewayId: String, languageCode: String) =
             AgentCommandCatalog(CatalogVersion("test"), emptyList())
     }
-    private class MemoryStore(var checkpoint: WorkbenchCheckpoint?) : AwaitableWorkbenchPersistence {
+    internal class MemoryStore(var checkpoint: WorkbenchCheckpoint?) : AwaitableWorkbenchPersistence {
         var localConversations: ConversationPage? = null
         val cachedTimelines = mutableMapOf<String, TimelinePage>()
         override suspend fun loadConversations() = localConversations
@@ -471,7 +471,7 @@ class WorkbenchLocalFirstTest {
         override fun loadSendAtoms(conversationId: String) = atoms[conversationId].orEmpty()
         override fun saveSendAtoms(conversationId: String, atoms: List<LocalSendAtom>) { this.atoms[conversationId] = atoms }
     }
-    private class Host : ConversationRepository {
+    internal class Host : ConversationRepository {
         var conversations = ConversationPage(emptyList(), null)
         val messages = mutableMapOf<String, List<TimelineMessage>>()
         var historyGate: CompletableDeferred<Unit>? = null

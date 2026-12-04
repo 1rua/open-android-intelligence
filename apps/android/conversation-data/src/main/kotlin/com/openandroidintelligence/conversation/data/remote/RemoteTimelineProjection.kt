@@ -406,8 +406,8 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     private val codexContent = mutableMapOf<String, AssistantContent>()
     private val codexAgentMessages = mutableMapOf<String, StringBuilder>()
     internal val hiddenCodexItems = CodexHiddenItems()
-    /** 记录行首先来自历史还是实时；无 seq 的实时流也不能被迟到历史回写。 */
     private val rowHistorical = mutableMapOf<String, Boolean>()
+    internal fun hasLiveTimelineRow(id: String): Boolean = rowHistorical[id] == false
     private val rowSequences = mutableMapOf<String, Long>()
     private val rowOrderSequences = mutableMapOf<String, Long>()
     private data class PendingToolResult(
@@ -1971,7 +1971,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         mayBeArchived: Boolean = false,
         retractLiveBody: Boolean = false,
     ): List<VerifiedConversationEvent> {
-        if (source.historical && rowHistorical[id] == false && !retractLiveBody) return emptyList()
+        if (source.historical && hasLiveTimelineRow(id) && !retractLiveBody) return emptyList()
         liveContent.remove(id)
         // 历史分页和带原生消息身份的明确隐藏帧都可能指向当前投影尚未加载的存档。
         if (rows.remove(id) == null && !source.historical && !mayBeArchived) return emptyList()
@@ -2577,7 +2577,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val nativeId = message.nonBlankText("id")
         val id = nativeId ?: seq?.let { "event-message:$it" } ?: throw RemoteSessionException("REMOTE_MESSAGE_ID_MISSING")
         if (persistentMessageSequence && seq != null && rowSequences[id]?.let { it > seq } == true) return emptyList()
-        if (source.historical && source.historyRead == null && rowHistorical[id] == false) return emptyList()
+        if (source.historical && source.historyRead == null && hasLiveTimelineRow(id)) return emptyList()
         if (seq != null) rowSequences[id] = seq
 
         val rowOrder = if (seq != null) {
@@ -3195,7 +3195,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
 private val ACP_CONTENT_AFTER_FAILURE_KINDS = setOf(
     "agent_message_chunk", "agent_message", "agent_thought_chunk", "agent_thought", "tool_call",
 )
-private val ATTACHMENT_BLOCK_TYPES = setOf("image", "file")
+internal val ATTACHMENT_BLOCK_TYPES = setOf("image", "file")
 private val TEXT_BLOCK_TYPES = setOf("text", "input_text", "output_text")
 private val ASSISTANT_BODY_BLOCK_TYPES = TEXT_BLOCK_TYPES + setOf("reasoning", "thinking", "thought")
 private val ASSISTANT_BODY_DELTA_TYPES = setOf("text-delta", "reasoning-delta", "thinking-delta", "thought-delta")

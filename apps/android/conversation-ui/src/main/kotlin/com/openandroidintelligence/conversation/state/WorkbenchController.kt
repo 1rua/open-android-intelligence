@@ -425,7 +425,10 @@ class WorkbenchController(
         val previousRevision = if (replacesUnverifiedProjection(projected)) 0L else mirroredRevisions[projected.id] ?: 0L
         val origin = displayOrigin(threadId, presentationOrigin, projected.id,
             projected.generationId, projected.clientMessageId?.value)
-        rememberPresentation(projected, targetRevision, origin)
+        streamPresentations[projected.id] = updatedMessageStreamPresentation(
+            projected, targetRevision, origin, presentationOrigin,
+            mirrored[projected.id], streamPresentations[projected.id],
+        )
         recordMessageArrival(threadId, projected.id)
         mirrored[projected.id] = preserveOrderSequence(projected)
         mirroredRevisions[projected.id] = maxOf(previousRevision, targetRevision)
@@ -886,7 +889,7 @@ class WorkbenchController(
     private val mirroredRevisions = LinkedHashMap<String, Long>()
     private val timelineEvents = WorkbenchTimelineEvents(mirrored, mirroredRevisions)
     private val timelineReplies = WorkbenchTimelineReplies(mirrored, timelineEvents, authoritativeMessageIds) { _state.value.pendingBatch }
-    private val streamPresentations = mutableMapOf<String, StreamPresentationMetadata>()
+    private val streamPresentations = mutableMapOf<String, MessageStreamPresentation>()
     private var threadEpoch = 0L
     private var openingHistoryEpoch: Long? = null
     private var incompleteHistoryEpoch: Long? = null
@@ -930,50 +933,10 @@ class WorkbenchController(
     }
 
     private fun presentationOf(message: TimelineMessage): StreamPresentationMetadata =
-        streamPresentations[message.id] ?: StreamPresentationMetadata(
+        streamPresentations[message.id]?.metadata ?: StreamPresentationMetadata(
             StreamPresentationOrigin.SNAPSHOT, message.contentRevision ?: mirroredRevisions[message.id] ?: 0L,
         )
 
-    private fun rememberPresentation(message: TimelineMessage, revision: Long, origin: StreamPresentationOrigin) {
-        val previous = streamPresentations[message.id]
-        val previousMessage = mirrored[message.id]
-        // 同修订、同正文的历史确认不能把刚收到的实时来源降级成恢复。
-        val textOrigin = if (origin == StreamPresentationOrigin.SNAPSHOT && previous?.origin == StreamPresentationOrigin.LIVE &&
-            previous.revision == revision && previousMessage?.let { messageTextOf(it) == messageTextOf(message) } == true
-        ) previous.origin else origin
-        val previousToolOrigins = previous?.toolOrigins.orEmpty()
-        val cachedMessage = previousMessage?.takeIf { previous == null && it.hasExecutionSteps }
-        val toolOrigins = if (cachedMessage == null && !message.hasExecutionSteps) previousToolOrigins else buildMap {
-            fun rememberTools(row: TimelineMessage, source: StreamPresentationOrigin) {
-                row.executionSteps.forEach { step ->
-                    if (step.toolName.isNotBlank()) putIfAbsent(canonicalStepId(step.stepId), source)
-                }
-                row.timelineSteps.forEach { step ->
-                    if (step is ExecutionTimelineStep.ToolCallStep && step.step.toolName.isNotBlank()) {
-                        putIfAbsent(canonicalStepId(step.stepId), source)
-                    }
-                }
-            }
-
-            putAll(previousToolOrigins)
-            cachedMessage?.let { rememberTools(it, StreamPresentationOrigin.SNAPSHOT) }
-            rememberTools(message, origin)
-        }
-        val snapshotTextLength = when {
-            textOrigin == StreamPresentationOrigin.SNAPSHOT -> messageTextOf(message).length
-            previous?.snapshotTextLength == 0 || previousMessage == null -> 0
-            else -> {
-                val previousText = messageTextOf(previousMessage)
-                val prefixLength = previous?.snapshotTextLength ?: previousText.length
-                val newText = messageTextOf(message)
-                val limit = minOf(prefixLength, previousText.length, newText.length)
-                var end = 0
-                while (end < limit && previousText[end] == newText[end]) end++
-                end
-            }
-        }
-        streamPresentations[message.id] = StreamPresentationMetadata(textOrigin, revision, toolOrigins, snapshotTextLength)
-    }
     private val messageStatusRevisions = LinkedHashMap<String, Long>()
     private val messageStatusesById = LinkedHashMap<String, MessageStatusReceipt>()
     private val messageStatusesByClientId = LinkedHashMap<String, MessageStatusReceipt>()
@@ -7070,7 +7033,9 @@ class WorkbenchController(
         val opening = openingHistoryEpoch == threadEpoch && candidate.activeThreadId == activeThreadId
         val openingRows = openingRowsFor(candidate, opening)
         val transformed = candidate.retainingOpeningTimeline(current, opening)
-            .withStaticIncompleteHistory(showingIncompleteHistoryFallback)
+            .withStaticIncompleteHistory(showingIncompleteHistoryFallback) { messageId ->
+                streamPresentations[messageId]?.receivedLiveUpdate == true
+            }
         if (transformed.startsPublishingTimeline(current)) rememberOpeningPresentation(transformed)
         val nextDraftEpoch = transformed.nextDraftEpoch(current, userDraftUpdate)
         val recoverable = hasRecoverableSubmissions(transformed.activeThreadId)

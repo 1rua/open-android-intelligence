@@ -9,8 +9,10 @@ import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcDiagnostic
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.Base64
@@ -141,10 +143,37 @@ class AcpAntigravityHistoryRepositoryTest {
     }
 
     @Test fun `提示词受理会消耗回执且重建连接后空包仍可重试`() = runTest {
+        assertPromptConsumesReceipt { obj("stopReason" to "end_turn") }
+    }
+
+    @Test fun `缺少未受理证据的RPC错误使空包可重试`() = runTest {
+        val failures = listOf(
+            rpcFailure("CURSOR_UNAVAILABLE", "The requested ACP backend is disabled or unavailable on this Host."),
+            rpcFailure("INVALID_MESSAGE", origin = RemoteRpcFailureOrigin.LOCAL),
+            rpcFailure("INVALID_MESSAGE", outcome = RemoteDeliveryOutcome.UNKNOWN),
+            rpcFailure("PROMPT_IN_PROGRESS"),
+            rpcFailure("RPC_TIMEOUT"),
+        )
+        for (failure in failures) assertPromptConsumesReceipt { throw failure }
+    }
+
+    @Test fun `分片提示词提交后读回执失败使空包可重试`() = runTest {
+        val channel = HistoryChannel(SESSION, createdSession = NEW_SESSION,
+            promptReceiptReadError = rpcFailure("INVALID_MESSAGE")) { emptyHistory }
+        val carrier = AcpSessionCarrier(channel, BACKEND)
+        val created = carrier.create(carrier.workspaces().single()).id
+        val image = obj("type" to "image", "mimeType" to "image/png", "data" to "AA==")
+        val failure = assertFailsWith<RemoteSessionException> {
+            carrier.prompt(created, "chunked", listOf(image))
+        }
+        assertEquals(RemoteDeliveryOutcome.UNKNOWN, failure.deliveryOutcome)
+        assertEquals("INVALID_MESSAGE", failure.failure?.code)
+        assertEquals(false, carrier.history(created, PageRequest()).historyAvailable)
+    }
+
+    private suspend fun TestScope.assertPromptConsumesReceipt(prompt: suspend () -> JsonValue) {
         val factory = AcpSessionCarrier.Factory()
-        val original = HistoryChannel(SESSION, createdSession = NEW_SESSION, promptResult = {
-            obj("stopReason" to "end_turn")
-        }) { emptyHistory }
+        val original = HistoryChannel(SESSION, createdSession = NEW_SESSION, promptResult = prompt) { emptyHistory }
         withRepository(original, factory) { repository, _ ->
             val created = repository.createConversation(conversationScope, "local-new").id.value
             repository.submitMessage(created, OutgoingMessage(ClientMessageId("accepted"), "发送提示。"))
@@ -230,12 +259,22 @@ class AcpAntigravityHistoryRepositoryTest {
     }
 
     @Test fun `拒绝提示词保留新建凭据且受理后迟到的空历史可重试`() = runTest {
+        assertRejectionKeepsReceipt { obj("accepted" to false) }
+    }
+
+    @Test fun `宿主在受理前明确拒绝时保留新建凭据`() = runTest {
+        val codes = listOf("INVALID_MESSAGE", "METHOD_NOT_ALLOWED", "METHOD_NOT_FOUND", "FEATURE_NOT_SUPPORTED")
+        for (code in codes) assertRejectionKeepsReceipt { throw rpcFailure(code) }
+        assertRejectionKeepsReceipt { throw RemoteRpcException("RPC_NOT_SENT", RemoteDeliveryOutcome.NOT_SENT) }
+    }
+
+    private suspend fun TestScope.assertRejectionKeepsReceipt(reject: () -> JsonValue) {
         val emptyRequest = CompletableDeferred<Unit>()
         val releaseEmpty = CompletableDeferred<Unit>()
         var historyCalls = 0
         var accepted = false
         val channel = HistoryChannel(SESSION, createdSession = NEW_SESSION, promptResult = {
-            if (accepted) obj("stopReason" to "end_turn") else obj("accepted" to false)
+            if (accepted) obj("accepted" to true, "stopReason" to "end_turn") else reject()
         }) {
             if (++historyCalls == 2) {
                 emptyRequest.complete(Unit)
@@ -247,7 +286,7 @@ class AcpAntigravityHistoryRepositoryTest {
             val created = repository.createConversation(conversationScope, "local-new").id.value
             repository.submitMessage(created, OutgoingMessage(ClientMessageId("rejected"), "第一次提示。"))
             runCurrent()
-            assertTrue(repository.timeline(created, PageRequest()).messages.isEmpty())
+            assertCompleteEmptyHistory(repository, created)
             val lateRead = async { assertHistoryNotReturned(repository, created) }
             emptyRequest.await()
             accepted = true
@@ -258,6 +297,13 @@ class AcpAntigravityHistoryRepositoryTest {
             assertHistoryNotReturned(repository, created)
         }
     }
+
+    private fun rpcFailure(
+        code: String,
+        message: String? = null,
+        origin: RemoteRpcFailureOrigin = RemoteRpcFailureOrigin.REMOTE,
+        outcome: RemoteDeliveryOutcome = RemoteDeliveryOutcome.REJECTED,
+    ): RemoteRpcException = RemoteRpcException(code, outcome, origin, RemoteRpcDiagnostic(code, obj("message" to message)))
 
     private fun RemoteRpcConnectionScope.reconnected(): RemoteRpcConnectionScope =
         copy(connectionId = "connection-${generation + 1}", generation = generation + 1)
@@ -380,6 +426,7 @@ class AcpAntigravityHistoryRepositoryTest {
         private val createdSession: String? = null,
         private val promptResult: suspend () -> JsonValue = { error("未预期的测试提示词") },
         private val beforeCreate: (suspend () -> Unit)? = null,
+        private val promptReceiptReadError: RemoteRpcException? = null,
         override val scope: RemoteRpcConnectionScope = RemoteRpcConnectionScope(
             "https://remote.example", "account", "host", "client", "connection", 1,
         ),
@@ -397,7 +444,8 @@ class AcpAntigravityHistoryRepositoryTest {
                         Json.parse(Base64.getDecoder().decode(params.requiredText("data")).decodeToString())
                     obj()
                 }
-                "agent.acp.transfer.commit" -> historyResponse(params.requiredText("transferId"))
+                "agent.acp.transfer.commit" -> transferResponse(params.requiredText("transferId"))
+                "agent.acp.transfer.read" -> throw requireNotNull(promptReceiptReadError)
                 "agent.acp.transfer.close" -> {
                     requests.remove(params.requiredText("transferId"))
                     obj()
@@ -406,8 +454,11 @@ class AcpAntigravityHistoryRepositoryTest {
                 else -> error("未预期的测试 RPC 方法 $method")
             }
 
-        private suspend fun historyResponse(transferId: String): JsonValue {
+        private suspend fun transferResponse(transferId: String): JsonValue {
             val request = requests.getValue(transferId)
+            if (request.text("method") == "session/prompt") {
+                return obj("kind" to "chunked", "transferId" to transferId, "totalBytes" to 42, "totalChunks" to 1)
+            }
             assertEquals("dsh/sessionHistory", request.text("method"))
             val params = requireNotNull(request.at("params"))
             val requestedSession = params.requiredText("sessionId")

@@ -212,6 +212,7 @@ class AcpPiHistoryInteropTest {
     @Test fun `Pi 历史中的畸形事件报告格式错误`() = runTest {
         val malformed = listOf(
             JsonValue.JNumber("42"),
+            obj(),
             obj("type" to "event", "event" to 42),
             obj("type" to "event", "event" to obj("type" to "assistant/message", "data" to obj())),
         )

@@ -77,15 +77,29 @@ internal fun WorkbenchUiState.withRestoredLocalHistory(
     )
 }
 
-internal fun WorkbenchUiState.withStaticIncompleteHistory(showingFallback: Boolean): WorkbenchUiState {
-    if (!showingFallback || generation.isTurnProgress() || generation == GenerationState.CANCEL_REQUESTED) return this
+internal fun WorkbenchUiState.withStaticIncompleteHistory(
+    showingFallback: Boolean,
+    receivedLiveUpdate: (String) -> Boolean,
+): WorkbenchUiState {
+    if (!showingFallback) return this
     val rows = (timeline as? Loadable.Ready)?.value ?: return this
-    if (rows.none(TimelineEntry::isStreaming)) return this
-    // 缓存里的旧流式正文照常展示，生成中的光标由当前轮次的事实决定。
+    val turnInProgress = generation.keepsFallbackStream()
+    val trackedTurn = generationSnapshot?.takeIf {
+        it.conversationId == activeThreadId && it.state.keepsFallbackStream()
+    }?.generationId
+    fun shouldSettle(row: TimelineEntry): Boolean =
+        row.isStreaming && !(turnInProgress && row.hasFallbackStreamEvidence(trackedTurn, receivedLiveUpdate))
+    if (rows.none(::shouldSettle)) return this
     return copy(timeline = Loadable.Ready(rows.map { row ->
-        if (row.isStreaming) row.copy(isStreaming = false) else row
+        if (shouldSettle(row)) row.copy(isStreaming = false) else row
     }))
 }
+
+// 执行过程由独立状态收敛。消息正文须有当前轮次身份或同一消息的实时更新事实。
+private fun TimelineEntry.hasFallbackStreamEvidence(trackedTurn: String?, receivedLiveUpdate: (String) -> Boolean): Boolean =
+    executionFact || (trackedTurn != null && generationId == trackedTurn) || receivedLiveUpdate(key)
+
+private fun GenerationState.keepsFallbackStream(): Boolean = isTurnProgress() || this == GenerationState.CANCEL_REQUESTED
 
 internal fun String?.withoutHistoryReadNotice(): String? = takeUnless { WorkbenchHistoryFailure.fromNotice(it) != null }
 

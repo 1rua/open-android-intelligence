@@ -41,7 +41,7 @@ class RemoteConversationRepository(
     private val lifetime = SupervisorJob(parentScope.coroutineContext[Job])
     private val scope = CoroutineScope(parentScope.coroutineContext + lifetime)
     private val projections = ConcurrentHashMap<String, RemoteTimelineProjection>()
-    private var historyRetractions: (suspend (String) -> Map<String, Long>)? = null
+    private var historyRetractions: (suspend (String, Set<String>) -> Map<String, Long>)? = null
     private val follows = RemoteFollowBindings(scope)
     private enum class IdentityResolution { PROMPT_FINISHED, TURN_ENDED }
     private data class PendingTurn(
@@ -375,8 +375,8 @@ class RemoteConversationRepository(
         val history = carrier.readTimelineHistory(RemoteLocalIds.decode(conversationId), page)
         current()
         if (!history.historyAvailable) throw RemoteSessionException("REMOTE_HISTORY_NOT_RETURNED")
-        val retractions = historyRetractions?.takeIf { history.inheritedCodexBodyIndexes.isNotEmpty() }
-            ?.invoke(conversationId)?.also { current() }.orEmpty()
+        val candidates = history.codexArchiveFallbackIndexes.mapNotNull(history::codexArchiveFallbackMessageId).toSet()
+        val retractions = historyRetractions?.takeIf { candidates.isNotEmpty() }?.invoke(conversationId, candidates)?.also { current() }.orEmpty()
         val target = projection(conversationId)
         val replay = withSessionLock(conversationId) {
             synchronized(target) {
@@ -389,7 +389,7 @@ class RemoteConversationRepository(
     }
 
     /** 装配同一工作区的镜像后，再通过此仓储读取远端历史。 */
-    fun bindHistoryRetractions(reader: suspend (String) -> Map<String, Long>) {
+    fun bindHistoryRetractions(reader: suspend (String, Set<String>) -> Map<String, Long>) {
         check(historyRetractions == null) { "REMOTE_HISTORY_RETRACTIONS_ALREADY_BOUND" }
         historyRetractions = reader
     }

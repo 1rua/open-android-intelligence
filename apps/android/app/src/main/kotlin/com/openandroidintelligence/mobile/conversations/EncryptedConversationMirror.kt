@@ -60,9 +60,6 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
     private fun isUserSender(sender: String?): Boolean =
         ContextInjectionFilter.classifySender(sender) == ContextInjectionFilter.SenderRole.USER
 
-    private fun isAssistantSender(sender: String?): Boolean =
-        ContextInjectionFilter.classifySender(sender) == ContextInjectionFilter.SenderRole.ASSISTANT
-
     init {
         documents.transaction {
             load()?.let { checkpoint ->
@@ -652,16 +649,6 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         row.bodyOrigin != MessageBodyOrigin.LOCAL_SUBMISSION &&
             projectionRetraction(id,row.id) >= row.bodyVisibilityRevision
 
-    /** 标记为不完整的行中，较新的附件修订不能替代正文通过校验时的修订。 */
-    private fun retractionVisibilityRevision(row: TimelineMessage?, recordedRevision: Long): Long = when {
-        row == null -> recordedRevision
-        row.hasUnverifiedBody || row.bodyOrigin == MessageBodyOrigin.UNVERIFIED -> row.bodyVisibilityRevision
-        else -> maxOf(recordedRevision,row.bodyVisibilityRevision)
-    }
-
-    private fun incompleteAssistantBody(row: TimelineMessage): Boolean = row.hasUnverifiedBody &&
-        !row.isDeleted && row.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE && isAssistantSender(row.sender)
-
     /** 附件或工具更新无法解除已撤下正文的展示屏障。 */
     private fun incompleteBodyIsRetracted(id: String, row: TimelineMessage, previous: TimelineMessage?, pageRetraction: Long? = null): Boolean {
         if (!incompleteAssistantBody(row)) return false
@@ -713,6 +700,25 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
 
     private fun projectionRetractionIds(id: String): List<String> =
         read("projection-retraction-index:$id")?.let { JsonFields.strings(it,"ids") }.orEmpty()
+
+    /** 历史回放仅查询候选行的可见性，不合并或写回镜像。 */
+    internal suspend fun readProjectionRetractions(id: String, messageIds: Set<String>): Map<String, Long> =
+        withContext(ioDispatcher) {
+            synchronized(this@EncryptedConversationMirror) { documents.transaction { activeProjectionRetractions(id, messageIds) } }
+        }
+
+    private fun activeProjectionRetractions(
+        id: String, messageIds: Collection<String>, currentRows: Map<String, TimelineMessage> = emptyMap(),
+    ): Map<String, Long> {
+        val archivedRows by lazy { timeline(id)?.messages.orEmpty().associateBy { it.id } }
+        return messageIds.mapNotNull { messageId ->
+            val revision = projectionRetraction(id, messageId)
+            if (revision < 0L) return@mapNotNull null
+            val content = contentRevision(id, messageId)
+            val currentRevision = retractionVisibilityRevision(currentRows[messageId] ?: archivedRows[messageId], content.revision)
+            if (!content.tombstoned && !content.snapshotDeleted && revision >= currentRevision) messageId to revision else null
+        }.toMap()
+    }
 
     private fun retractProjection(id: String, retractions: Map<String, Long>) {
         if (retractions.isEmpty()) return
@@ -1032,14 +1038,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         canonical.messages.forEach { rows[it.id]=it }
         val deletedIds = canonical.deletedMessageIds + canonical.messages.filter { it.isDeleted ||
             contentRevision(conversationId,it.id).snapshotDeleted }.map { it.id }
-        val archivedRows by lazy { timeline(conversationId)?.messages.orEmpty().associateBy { it.id } }
-        val retractions = (rows.keys + projectionRetractionIds(conversationId)).mapNotNull { id ->
-            val revision = projectionRetraction(conversationId,id)
-            if (revision < 0L || id in deletedIds) return@mapNotNull null
-            val content = contentRevision(conversationId,id)
-            val currentRevision = retractionVisibilityRevision(rows[id] ?: archivedRows[id],content.revision)
-            if (!content.tombstoned && !content.snapshotDeleted && revision >= currentRevision) id to revision else null
-        }.toMap()
+        val retractions = activeProjectionRetractions(conversationId, rows.keys + projectionRetractionIds(conversationId) - deletedIds, rows)
         val visible = rows.values.filterNot { it.id in deletedIds || isTombstoned(conversationId,it.id) ||
             (it.id in retractions && it.bodyOrigin != MessageBodyOrigin.LOCAL_SUBMISSION) }
             .map { settleFailedStreamingRow(conversationId,withDurableStatus(conversationId,it)) }

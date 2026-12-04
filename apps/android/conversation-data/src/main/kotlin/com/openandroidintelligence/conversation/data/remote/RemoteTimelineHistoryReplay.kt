@@ -27,8 +27,11 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
     val acceptedPageIds = linkedSetOf<String>()
     val retractions = linkedMapOf<String, Long>()
     history.records.forEachIndexed { index, record ->
-        val id = history.inheritedCodexBodyMessageId(index)
-        if (id != null && keepCodexRetraction(id, persistedRetractions, retractions)) return@forEachIndexed
+        val id = history.codexArchiveFallbackMessageId(index)
+        // 旧归档只能补历史缺口，不能覆盖同 ID 的实时正文或撤回。
+        if (id != null && (keepCodexRetraction(id, persistedRetractions, retractions) || hasLiveTimelineRow(id))) {
+            return@forEachIndexed
+        }
         accept(record, history = true, historyRead = mediaRead, historyOrigin = history.origin, projectQuickControl = firstPage)
             .forEach { event -> recordPageVisibility(event, acceptedPageIds, retractions) }
     }

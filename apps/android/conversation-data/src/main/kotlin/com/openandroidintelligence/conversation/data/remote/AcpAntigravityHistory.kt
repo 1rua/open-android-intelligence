@@ -3,6 +3,7 @@ package com.openandroidintelligence.conversation.data.remote
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -54,7 +55,7 @@ internal class AcpAntigravityHistory {
             keepReceipt = result.flag("accepted") == false
             return result
         } catch (failure: RemoteRpcException) {
-            keepReceipt = failure.deliveryOutcome == RemoteDeliveryOutcome.NOT_SENT
+            keepReceipt = failure.deliveryOutcome == RemoteDeliveryOutcome.NOT_SENT || failure.isPromptRejectedBeforeAcceptance()
             throw failure
         } catch (failure: RemoteSessionException) {
             keepReceipt = failure.deliveryOutcome == RemoteDeliveryOutcome.NOT_SENT
@@ -83,6 +84,15 @@ internal class AcpAntigravityHistory {
     // Host 把带与不带 acp: 的请求路由到同一份转录，回执以这份转录的身份记录。
     private fun historyKey(sessionId: String): String = sessionId.removePrefix("acp:")
 }
+
+// 固定 Host eef232d2 在派发前返回这些校验或路由错误。CURSOR_UNAVAILABLE 也可能出现在派发后的检查中。
+private val promptRejectedBeforeAcceptance = setOf(
+    "INVALID_MESSAGE", "METHOD_NOT_ALLOWED", "METHOD_NOT_FOUND", "FEATURE_NOT_SUPPORTED",
+)
+
+private fun RemoteRpcException.isPromptRejectedBeforeAcceptance(): Boolean =
+    deliveryOutcome == RemoteDeliveryOutcome.REJECTED && origin == RemoteRpcFailureOrigin.REMOTE &&
+        code in promptRejectedBeforeAcceptance
 
 private val userHistorySource = obj("kind" to "user")
 private val assistantHistorySource = obj("kind" to "model", "provider" to "antigravity")
