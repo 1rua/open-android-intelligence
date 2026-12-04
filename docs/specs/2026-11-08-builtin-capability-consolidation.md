@@ -1,5 +1,7 @@
 # 内建设备能力与「设备能力与授权」页面重构
 
+> **2026-12-04** 修订第三、五、六节的能力入口、详情、短信任务及主动推送组织。现行规则见[一级页](2026-12-04-device-capability-authorization-ui-and-sms-send.md#一级页)、[详情页骨架](2026-12-04-device-capability-authorization-ui-and-sms-send.md#详情页骨架)、[策略矩阵](2026-12-04-device-capability-authorization-ui-and-sms-send.md#策略矩阵)、[主动推送](2026-12-04-device-capability-authorization-ui-and-sms-send.md#主动推送)和[退役范围](2026-12-04-device-capability-authorization-ui-and-sms-send.md#退役范围)。
+
 日期：2026-11-08。状态：已确认需求，待实现。
 适用基线：`dev@a688dd63`。
 关联：[ADR-0059](../../adr/0059-android-is-the-sole-device-capability-authority.md)、

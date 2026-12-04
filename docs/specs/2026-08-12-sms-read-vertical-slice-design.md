@@ -1,5 +1,7 @@
 # SMS Read Vertical Slice Design
 
+> **2026-12-04** 将周期读取与旧 Bridge 投递标记为历史方案。收件箱读取采用请求级筛选，授权范围内始终包含正文。见[短信能力](2026-12-04-device-capability-authorization-ui-and-sms-send.md#短信发送)和[主动推送](2026-12-04-device-capability-authorization-ui-and-sms-send.md#主动推送)。
+
 **Date:** 2026-08-12  
 **Status:** Ready for written review
 

@@ -1,5 +1,7 @@
 # Notification Vertical Slice Design
 
+> **2026-12-04** 将应用黑名单、正文开关及旧 Bridge/Gateway 投递标记为历史方案。现行读取使用应用白名单，授权范围内始终含正文。主动推送使用独立白名单与固定 Remote 会话。见[通知读取](2026-12-04-device-capability-authorization-ui-and-sms-send.md#通知读取)和[主动推送](2026-12-04-device-capability-authorization-ui-and-sms-send.md#主动推送)。
+
 **Date:** 2026-08-12  
 **Status:** Approved for implementation planning
 

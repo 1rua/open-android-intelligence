@@ -73,11 +73,15 @@ _Avoid_: Remote 账号授权、设备发现、Agent 请求同意
 _Avoid_: 登录 token、远程审批、永久设备开放
 
 **主动设备推送（Proactive Device Delivery）**:
-用户允许 Android 按本机选定的数据范围，把短信或通知主动交给指定的 Agent 端点；它与 Agent 按需读取设备数据是不同的许可。
+用户允许 Android 按本机选定的数据范围，将短信或通知主动交给已选会话的独立许可。
 _Avoid_: 被动查询、默认同步、Remote 账号授权
 
+**主动推送目标（Proactive Delivery Target）**:
+同一 Remote 账号下已选定的 Host、Agent、工作区及会话。每类推送可选多个 Agent，每个 Agent 只选一个目标会话。
+_Avoid_: 当前聊天、临时会话、显示名称、收件人凭据
+
 **能力授权模式（Capability Authorization Mode）**:
-本机用户对能力选择逐次手动批准或在已允许范围内免逐次确认的规则；敏感操作仍须本机手动确认。
+本机用户为能力选择的只读、手动或自动规则。屏幕控制和短信发送在只读下关闭，手动需本机确认，自动由本机策略与实际系统权限裁决。
 _Avoid_: Android 系统权限、插件启用、自动扩大许可
 
 **设备发现（Device Discovery）**:

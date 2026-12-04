@@ -1,5 +1,9 @@
 # SMS read vertical-slice readiness
 
+> **2026-12-04** 将本页标记为早期收件箱读取、Bridge 工具与定时读取模型的历史证据。新版运行证据待记录，相关规则见[短信发送及系统权限](../specs/2026-12-04-device-capability-authorization-ui-and-sms-send.md#短信发送)、[退役范围](../specs/2026-12-04-device-capability-authorization-ui-and-sms-send.md#退役范围)和[验收条件](../specs/2026-12-04-device-capability-authorization-ui-and-sms-send.md#验收)。
+>
+> Android 清单中的 `RECEIVE_BOOT_COMPLETED` 用于 `RemoteHostBootReceiver` 的主机恢复。下文关于旧短信 JobScheduler 的结论限于历史路径。
+
 Status: **host and TypeScript contract evidence only; Android SDK, device, and
 native AAR validation remain outstanding.**
 
@@ -71,5 +75,3 @@ Periodic work is best-effort `JobScheduler` scheduling (`.setPersisted(false)`).
 Jobs are not persisted across reboots. When the app starts, `OpenAndroidIntelligenceApplication`
 reads the persisted SMS settings and restores the periodic job if auto-send is
 enabled with a non-manual interval.
-
-Android 的私有 `RemoteHostBootReceiver` 在解锁启动后恢复已授权的手机 Host。短信读取模块的周期任务仍使用 `.setPersisted(false)`，由本机短信设置决定后续调度。

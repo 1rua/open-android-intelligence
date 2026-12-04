@@ -1,5 +1,7 @@
 # SMS Scheduling Reboot Resilience Design
 
+> **2026-12-04** 起，本页只记录旧短信读取周期任务的恢复方案。现行规格退役短信专用调度、状态与取消路径。见[退役范围](2026-12-04-device-capability-authorization-ui-and-sms-send.md#退役范围)。
+
 Status: **accepted**
 
 ## Problem

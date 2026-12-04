@@ -7,6 +7,8 @@ acceptance_status: pending
 
 # 全局设备授权架构重构与 Android 运行验收
 
+> **2026-12-04** 修订内建四页的授权与生效判定，并更新本文第五节的短信范围、正文及推送规则。能力策略与推送的旧格式迁移保留为历史条款。见[策略矩阵](2026-12-04-device-capability-authorization-ui-and-sms-send.md#策略矩阵)、[通知读取](2026-12-04-device-capability-authorization-ui-and-sms-send.md#通知读取)、[短信发送](2026-12-04-device-capability-authorization-ui-and-sms-send.md#短信发送)、[主动推送](2026-12-04-device-capability-authorization-ui-and-sms-send.md#主动推送)及[退役范围](2026-12-04-device-capability-authorization-ui-and-sms-send.md#退役范围)。
+
 > **2026-11-13 目标范围更新**：本机全局授权、数据范围、默认手动与功能保真继续有效；Core 路由、旧 grant/身份数据迁移和旧线协议要求由新规格取代。 见[新架构文档](2026-11-13-dsh-remote-architecture-refactor.md)。本次只更新文档，既有运行代码及历史证据不因此改变。
 
 本文件完整保存用户于 2026-11-01 确认的任务要求。需求已接受不代表功能已实现。
