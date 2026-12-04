@@ -330,7 +330,7 @@ class CapabilityGrantStatusChainTest {
             compose.runOnIdle { owner.resumeFromBackground() }
 
             compose.waitUntil(timeoutMillis = 5_000) { policyPort.snapshot().granted }
-            compose.onNodeWithText("已就绪").performScrollTo().assertIsDisplayed()
+            compose.waitForCapabilityStatus("capability-inventory:${entry.key}", "已就绪")
 
             // 关闭能力总开关后，后续回到前台仍保留本机决定。
             compose.onNodeWithTag("capability-enabled:$thirdParty:${entry.key}").performScrollTo().performClick()
