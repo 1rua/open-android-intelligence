@@ -8,6 +8,8 @@ import com.openandroidintelligence.gateway.remote.facade.*
 import com.openandroidintelligence.gateway.remote.rpc.closeRemoteConnectionResources
 import com.openandroidintelligence.gateway.schema.*
 import com.openandroidintelligence.kernel.*
+import com.openandroidintelligence.mobile.diagnostics.DiagnosticPhoneControlExecutor
+import com.openandroidintelligence.mobile.diagnostics.RuntimeDiagnostics
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -56,7 +58,8 @@ class RemotePhoneControlComposition(
     private val metadataKeys = AndroidKeystoreOutboxKeyProvider("oai_remote_control_metadata_v1")
     private val ledger = ControlMetadataStore(AesGcmEncryptedBlobStore(FileEncryptedOutboxPersistence(metadataFile),
         metadataKeyProvider?.getOrCreate() ?: if (metadataFile.exists()) metadataKeys.existing() ?: error("CONTROL_LEDGER_KEY_UNAVAILABLE") else metadataKeys.getOrCreate()))
-    val bus = PhoneControlBus(scope, ledger, this, PhoneFacadeStrings.from(context))
+    private val executor = RuntimeDiagnostics.from(context)?.let { DiagnosticPhoneControlExecutor(this, it) } ?: this
+    val bus = PhoneControlBus(scope, ledger, executor, PhoneFacadeStrings.from(context))
     val router = PhoneVirtualHostRouter(bus)
     private val stopObserver = PhoneLocalControlUiRegistry.observeEmergencyStop {
         stopPhone()

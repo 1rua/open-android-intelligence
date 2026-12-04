@@ -9,6 +9,26 @@ package com.openandroidintelligence.gateway.diagnostics
  * keeps the module usable from tests and from non-Android hosts.
  */
 object GatewayLog {
+    /** 只允许调用点显式选择已审核的传输事件。 */
+    enum class RtcWarning {
+        RTC_TEXT_DECODE_FAILED,
+        RTC_CLOSE_NOTIFICATION_FAILED,
+        RTC_PORT_UNREGISTER_FAILED,
+        RTC_PORT_CLOSE_FAILED,
+        RTC_PORT_DISPOSE_FAILED,
+        RTC_CHANNEL_CREATE_FAILED,
+        RTC_CHANNEL_LABEL_INVALID,
+        RTC_CLOSE_CALLBACK_FAILED,
+        SECURE_RTC_CLOSE_FAILED,
+    }
+
+    @Volatile var rtcWarningSink: ((RtcWarning) -> Unit)? = null
+
+    internal fun rtcWarning(warning: RtcWarning) {
+        w("RtcTransport", warning.name)
+        runCatching { rtcWarningSink?.invoke(warning) }
+    }
+
     private val bootId = java.util.UUID.randomUUID().toString()
     /** 只记录内部状态、计数与耗时；调用处不得传入凭据、正文、原始游标或异常消息。 */
     fun connectionEvent(

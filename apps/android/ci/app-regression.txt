@@ -77,6 +77,11 @@ RevisionedMediaRecoveryTest
 SettingsCapabilityUiTest
 SettingsHonestyCopyTest
 SettingsNavigationTest
+RuntimeDiagnosticsIntegrationTest
+RuntimeLogStoreTest
+RuntimeLogSanitizerTest
+RuntimeLogCrossProcessTest
+AppCrashLogHandlerTest
 SettingsResponsiveHostRegressionTest
 SettingsStateIntegrityTest
 SettingsTextLayoutSignalTest
@@ -113,6 +118,9 @@ PushConfigurationSerializationTest
 SettingsBackupCodecTest
 SettingsBackupCoordinatorTest
 SettingsBackupScreenTest
+SettingsLogDocumentTest
+SettingsLogViewModelTest
+SettingsLogScreenTest
 SettingsShortcutsTest
 SmsBackgroundConsentTest
 

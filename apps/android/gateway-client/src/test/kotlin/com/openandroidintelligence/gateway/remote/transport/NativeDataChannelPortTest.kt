@@ -100,14 +100,20 @@ class NativeDataChannelPortTest {
         }
         val port = NativeDataChannelPort(disposed, FakeRtcPort().identity, Executor { it.run() })
         val diagnostics = mutableListOf<String>()
+        val recorded = mutableListOf<GatewayLog.RtcWarning>()
         val previousSink = GatewayLog.sink
+        val previousWarnings = GatewayLog.rtcWarningSink
         GatewayLog.sink = { tag, message -> if (tag == "RtcTransport") diagnostics += message }
+        GatewayLog.rtcWarningSink = { recorded += it }
         try {
             port.closeAndAwaitRelease()
             assertEquals(RtcChannelState.CLOSED, port.state)
             assertEquals(listOf("unregister", "close", "dispose"), handle.steps)
-            assertEquals(listOf("RTC_PORT_UNREGISTER_FAILED"), diagnostics)
+            GatewayLog.w("RtcTransport", "Authorization: Bearer 测试凭据")
+            assertEquals(listOf(GatewayLog.RtcWarning.RTC_PORT_UNREGISTER_FAILED), recorded)
+            assertEquals("RTC_PORT_UNREGISTER_FAILED", diagnostics.first())
         } finally {
+            GatewayLog.rtcWarningSink = previousWarnings
             GatewayLog.sink = previousSink
         }
     }

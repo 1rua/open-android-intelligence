@@ -1,6 +1,7 @@
 package com.openandroidintelligence.kernel
 
 import com.openandroidintelligence.plugin.pkg.PluginIdentity
+import java.time.Instant
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -483,11 +484,9 @@ class KernelIsolationTest {
 
         val event = sink.events().single()
         val rendered = store.render(event)
-        assertTrue(rendered.contains("plugin=org.openandroidintelligence.sms"))
-        assertTrue(rendered.contains("action=invoke"))
-        assertTrue(rendered.contains("outcome=ALLOWED"))
-        assertTrue(rendered.contains("correlation=corr-1"))
-        assertFalse(rendered.contains("hello"))
+        assertEquals(listOf("org.openandroidintelligence.sms", "account-a", "pairing-a", "corr-1"),
+            listOf(event.pluginId, event.accountId, event.pairingId, event.correlationId))
+        assertEquals("ts=${Instant.parse(event.timestampUtc)} source=BUILT_IN action=invoke outcome=ALLOWED", rendered)
     }
 
     @Test

@@ -114,11 +114,7 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
                 check(result.size <= budget.maxOutputBytes) { "BUDGET_EXCEEDED:OUTPUT" }; result
             }
         }
-        val previous = Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler { thread, cause ->
-            (nativeInFlight + nativeLoader.loaded()).forEach(::quarantineNative)
-            previous?.uncaughtException(thread,cause)
-        }
+        installNativeCrashQuarantine { (nativeInFlight + nativeLoader.loaded()).forEach(::quarantineNative) }
         reload()
         trustMode.onChange { enabled ->
             if (!enabled) { capabilities.keys.filter { kernel.registrationFor(it)?.runtimeType == "developer-native" }.forEach { kernel.disable(it) }; notifyCapabilityStateChanged() }

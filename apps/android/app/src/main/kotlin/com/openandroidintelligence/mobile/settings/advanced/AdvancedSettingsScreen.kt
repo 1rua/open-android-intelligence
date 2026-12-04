@@ -40,6 +40,7 @@ internal fun AdvancedSettingsScreen(
     onOpenBuildDetails: () -> Unit,
     onOpenLicenses: () -> Unit,
     onOpenBackup: () -> Unit,
+    onOpenLogs: () -> Unit,
     onReplayOnboarding: () -> Unit,
     remoteRuntime: com.openandroidintelligence.mobile.RemoteRuntime? = null,
 ) {
@@ -47,13 +48,14 @@ internal fun AdvancedSettingsScreen(
     val installed = remember(context) { installedAppBuild(context.applicationContext) }
     var failedUrls by remember { mutableStateOf(emptySet<String>()) }
     fun openUrl(url: String) {
-        failedUrls = try {
+        failedUrls = runCatching {
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
             failedUrls - url
-        } catch (_: ActivityNotFoundException) {
-            failedUrls + url
-        } catch (_: SecurityException) {
-            failedUrls + url
+        }.getOrElse { failure ->
+            when (failure) {
+                is ActivityNotFoundException, is SecurityException -> failedUrls + url
+                else -> throw failure
+            }
         }
     }
 
@@ -62,19 +64,7 @@ internal fun AdvancedSettingsScreen(
             SectionLabel(stringResource(UiR.string.settings_section_message_processing))
             MessageProcessingSettings(runtime = runtime, remoteRuntime = remoteRuntime)
 
-            SectionLabel(stringResource(UiR.string.settings_section_app_maintenance))
-            SettingsSectionCard {
-                SettingsNavigationItem(
-                    headline = stringResource(UiR.string.settings_update_app),
-                    supporting = stringResource(UiR.string.settings_update_app_desc),
-                    onClick = onOpenUpdates,
-                )
-                SettingsNavigationItem(
-                    headline = stringResource(UiR.string.settings_backup_restore),
-                    supporting = stringResource(UiR.string.settings_backup_restore_desc),
-                    onClick = onOpenBackup,
-                )
-            }
+            AppMaintenanceSettings(onOpenUpdates, onOpenBackup, onOpenLogs)
 
             SectionLabel(stringResource(UiR.string.settings_help_feedback))
             SettingsSectionCard {
@@ -102,6 +92,28 @@ internal fun AdvancedSettingsScreen(
                 if (PROJECT_URL in failedUrls) ExternalLinkFailure()
             }
         }
+    }
+}
+
+@Composable
+private fun AppMaintenanceSettings(onOpenUpdates: () -> Unit, onOpenBackup: () -> Unit, onOpenLogs: () -> Unit) {
+    SectionLabel(stringResource(UiR.string.settings_section_app_maintenance))
+    SettingsSectionCard {
+        SettingsNavigationItem(
+            headline = stringResource(UiR.string.settings_update_app),
+            supporting = stringResource(UiR.string.settings_update_app_desc),
+            onClick = onOpenUpdates,
+        )
+        SettingsNavigationItem(
+            headline = stringResource(UiR.string.settings_backup_restore),
+            supporting = stringResource(UiR.string.settings_backup_restore_desc),
+            onClick = onOpenBackup,
+        )
+        SettingsNavigationItem(
+            headline = stringResource(UiR.string.settings_log_title),
+            supporting = stringResource(UiR.string.settings_log_entry_desc),
+            onClick = onOpenLogs,
+        )
     }
 }
 
