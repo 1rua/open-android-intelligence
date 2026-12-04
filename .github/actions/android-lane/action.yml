@@ -97,6 +97,11 @@ runs:
       shell: bash
       run: sdkmanager 'platforms;android-35' 'platforms;android-36' 'build-tools;35.0.0'
 
+    - name: 配置 Gradle 官方分发地址
+      shell: bash
+      working-directory: apps/android
+      run: bash tools/prepare_ci_gradle.sh
+
     - name: Set up Gradle
       uses: gradle/actions/setup-gradle@v6
       with:
@@ -136,10 +141,7 @@ runs:
     - name: Install the Gradle wrapper
       shell: bash
       working-directory: apps/android
-      run: |
-        # GitHub Runner 使用官方地址下载同一版本的 Gradle。
-        sed -i 's#mirrors\.cloud\.tencent\.com/gradle/#services.gradle.org/distributions/#' gradle/wrapper/gradle-wrapper.properties
-        chmod +x gradlew
+      run: chmod +x gradlew
 
     - name: Run the lane
       shell: bash

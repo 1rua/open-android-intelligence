@@ -118,6 +118,10 @@ jobs:
           distribution: temurin
           java-version: "21"
 
+      - name: 配置 Gradle 官方分发地址
+        working-directory: apps/android
+        run: bash tools/prepare_ci_gradle.sh
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
         with:
@@ -163,8 +167,6 @@ jobs:
           LC_ALL: C.UTF-8
         run: |
           trap 'if [ -n "$OAI_RELEASE_KEYSTORE" ] && [ -f "$OAI_RELEASE_KEYSTORE" ]; then mkdir -p "$RUNNER_TEMP/open-android-intelligence-trash"; mv "$OAI_RELEASE_KEYSTORE" "$RUNNER_TEMP/open-android-intelligence-trash/oai-release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.keystore"; fi' EXIT
-          # GitHub Runner 使用官方地址下载同一版本的 Gradle。
-          sed -i 's#mirrors\.cloud\.tencent\.com/gradle/#services.gradle.org/distributions/#' gradle/wrapper/gradle-wrapper.properties
           chmod +x gradlew
           ./gradlew :app:assembleFullDebug -Poai.requireBundledPlugins=true --stacktrace
 
