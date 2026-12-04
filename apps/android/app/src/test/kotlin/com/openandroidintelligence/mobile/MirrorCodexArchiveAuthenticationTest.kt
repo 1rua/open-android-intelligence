@@ -11,6 +11,7 @@ import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
+import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.remote.AgentEndpoint
@@ -25,6 +26,7 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
+import com.openandroidintelligence.mobile.conversations.MirroredConversationRepository
 import com.openandroidintelligence.mobile.conversations.SqliteConversationRecords
 import java.io.File
 import java.io.IOException
@@ -56,6 +58,53 @@ class MirrorCodexArchiveAuthenticationTest {
     }
 
     @Test fun `单条密文认证失败时通知对账仍读取后续候选`() = runBlocking {
+        assertCorruptCandidateIsolated { payload ->
+            // 只翻转认证标签末字节，保留密文长度和行头。
+            payload[payload.lastIndex] = (payload.last().toInt() xor 1).toByte()
+            payload
+        }
+    }
+
+    @Test fun `单条密文尾部截断时通知对账仍读取后续候选`() = runBlocking {
+        assertCorruptCandidateIsolated { it.copyOf(it.size - 1) }
+    }
+
+    @Test fun `单条密文头部损坏时通知对账仍读取后续候选`() = runBlocking {
+        assertCorruptCandidateIsolated { payload ->
+            // 改写密文格式版本的最高位字节。
+            payload[0] = 1
+            payload
+        }
+    }
+
+    @Test fun `单条密文完全截断时通知对账仍读取后续候选`() = runBlocking {
+        assertCorruptCandidateIsolated { byteArrayOf() }
+    }
+
+    @Test fun `已撤回的历史候选密文损坏后不会重现于同一仓储的对账快照`() = runBlocking {
+        val store = mirror()
+        val ids = listOf("damaged", "healthy")
+        val repository = codexRepository(store, session, ids)
+        try {
+            val initial = MirroredConversationRepository(repository, store).timeline(local, PageRequest())
+            assertEquals(ids, initial.messages.map { it.id })
+            val revision = initial.messages.single { it.id == "damaged" }.bodyVisibilityRevision + 1L
+            // 撤回只写入磁盘镜像，仓储内仍保留首次历史回放的投影。
+            store.applyAndCommit(VerifiedConversationEvent.TimelineTombstoned(
+                "mirror-only", 3, "damaged", revision, ConversationId(local), projectionOnly = true,
+            ))
+            assertEquals(listOf("healthy"), repository.fetchReconciliationSnapshot(local).messages.map { it.id })
+
+            replaceCiphertext("damaged") { it.copyOf(it.size - 1) }
+            assertEquals(setOf("damaged"), store.readCodexArchiveEvidence(local, ids.toSet()).unavailableRows)
+            assertEquals(listOf("healthy"), repository.fetchReconciliationSnapshot(local).messages.map { it.id })
+        } finally {
+            repository.close()
+            store.wipe()
+        }
+    }
+
+    private suspend fun CoroutineScope.assertCorruptCandidateIsolated(transform: (ByteArray) -> ByteArray) {
         val store = mirror()
         try {
             storeVerifiedBody(store, "damaged", "镜像中的待校验正文", 14)
@@ -66,7 +115,7 @@ class MirrorCodexArchiveAuthenticationTest {
         } finally {
             store.closeStore()
         }
-        corruptAuthenticationTag("damaged")
+        replaceCiphertext("damaged", transform)
         val reopened = mirror()
         val ids = listOf("damaged", "healthy", "hidden", "uncached")
         val repository = codexRepository(reopened, session, ids)
@@ -93,8 +142,13 @@ class MirrorCodexArchiveAuthenticationTest {
             store.closeStore()
         }
         try {
-            val failures = listOf(KeyStoreException("测试密钥不可用"), IOException("测试密钥读取失败"),
-                CancellationException("测试取消读取"), AEADBadTagException("测试密钥存储标签不可验证"))
+            val failures = listOf(
+                KeyStoreException("测试密钥不可用"),
+                IOException("测试密钥读取失败"),
+                CancellationException("测试取消读取"),
+                AEADBadTagException("测试密钥存储标签不可验证"),
+                IllegalStateException("MIRROR_CORRUPTED"),
+            )
             for (failure in failures) assertKeyReadFailure(failure)
         } finally {
             mirror().wipe()
@@ -127,7 +181,7 @@ class MirrorCodexArchiveAuthenticationTest {
         store.applyAndCommit(VerifiedConversationEvent.TimelineUpsert("upsert-$id", revision, revision, message))
     }
 
-    private fun corruptAuthenticationTag(id: String) {
+    private fun replaceCiphertext(id: String, transform: (ByteArray) -> ByteArray) {
         val scopeParts = listOf(account.profileId, account.gatewayId, account.accountId, account.installId)
         val scopeHash = SqliteConversationRecords.digest("conversation-mirror-v1:" + Json.canonical(Json.of(scopeParts)))
         val path = File(context.noBackupFilesDir, "conversation-mirror/$scopeHash/mirror-v1.db")
@@ -137,9 +191,7 @@ class MirrorCodexArchiveAuthenticationTest {
                 assertTrue(it.moveToFirst())
                 it.getBlob(0)
             }
-            // 只翻转认证标签末字节，保留密文长度和行头。
-            payload[payload.lastIndex] = (payload.last().toInt() xor 1).toByte()
-            val values = ContentValues().apply { put("payload", payload) }
+            val values = ContentValues().apply { put("payload", transform(payload)) }
             assertEquals(1, db.update("records", values, "lookup_key=?", keyFilter))
         }
     }

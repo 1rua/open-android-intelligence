@@ -21,7 +21,8 @@ import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 
-internal class MirrorRecordAuthenticationException(cause: AEADBadTagException) :
+/** 单条记录的密文格式或认证标签无法验证。 */
+internal class MirrorRecordCorruptionException(cause: AEADBadTagException? = null) :
     IllegalStateException("MIRROR_CORRUPTED", cause)
 
 /** SQLite 是持久权威；只缓存有界的近期明文，未读取的其他会话不参与打开存储。 */
@@ -197,7 +198,7 @@ internal class SqliteConversationRecords(
 
     /** 每个游标行只携带有界密文块，内容长度不受游标窗口或缓存预算限制。 */
     private fun readPayload(header: Header): ByteArray {
-        check(!header.tombstone && header.payloadBytes>0) { "MIRROR_CORRUPTED" }
+        check(!header.tombstone) { "MIRROR_CORRUPTED" }
         val payload=ByteArray(header.payloadBytes)
         var offset=0
         try {
@@ -361,27 +362,25 @@ internal class SqliteConversationRecords(
 
     private fun decrypt(value: ByteArray, type: String, lookup: String, revision: Long): ByteArray =
         DataInputStream(ByteArrayInputStream(value)).use { input ->
-            check(value.size >= Int.SIZE_BYTES * 3 + GCM_IV_BYTES) { "MIRROR_CORRUPTED" }
-            check(input.readInt() == 1) { "MIRROR_CORRUPTED" }
-            check(input.readInt() == GCM_IV_BYTES) { "MIRROR_CORRUPTED" }
+            if (value.size < Int.SIZE_BYTES * 3 + GCM_IV_BYTES) throw MirrorRecordCorruptionException()
+            if (input.readInt() != 1 || input.readInt() != GCM_IV_BYTES) throw MirrorRecordCorruptionException()
             val iv = ByteArray(GCM_IV_BYTES).also(input::readFully)
             val length = input.readInt()
-            check(length >= 16 && length <= input.available()) { "MIRROR_CORRUPTED" }
+            if (length < GCM_TAG_BYTES || length != input.available()) throw MirrorRecordCorruptionException()
             val ciphertext = ByteArray(length).also(input::readFully)
-            check(input.available() == 0) { "MIRROR_CORRUPTED" }
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, encryptionKey, GCMParameterSpec(128, iv))
             cipher.updateAAD(aad(type, lookup, revision))
-            // 只有此条密文的标签校验失败才可作为候选行损坏处理。
             try {
                 cipher.doFinal(ciphertext)
             } catch (failure: AEADBadTagException) {
-                throw MirrorRecordAuthenticationException(failure)
+                throw MirrorRecordCorruptionException(failure)
             }
         }
 
     companion object {
         private const val GCM_IV_BYTES = 12
+        private const val GCM_TAG_BYTES = 16
         private val databaseLocks = mutableMapOf<String, java.lang.ref.WeakReference<Any>>()
         /** 实例强持有锁；注册表不延长已关闭分区的生命周期，异数据库互不等待。 */
         @Synchronized private fun lockForDatabase(path: String): Any {

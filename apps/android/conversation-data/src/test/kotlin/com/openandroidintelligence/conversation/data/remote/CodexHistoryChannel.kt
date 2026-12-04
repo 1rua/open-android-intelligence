@@ -1,5 +1,11 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
+import com.openandroidintelligence.conversation.remote.AgentEndpoint
+import com.openandroidintelligence.conversation.remote.BackendId
+import com.openandroidintelligence.conversation.remote.EndpointKey
+import com.openandroidintelligence.conversation.remote.RemoteServiceOrigin
+import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
@@ -7,6 +13,7 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.Base64
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.test.TestScope
 import org.junit.Assert.assertEquals
 
 internal const val CODEX_HISTORY_TEST_THREAD = "fixture-thread"
@@ -44,4 +51,35 @@ internal class CodexHistoryChannel(generation: Long = 1L, private val history: (
     }
 
     override suspend fun close() = Unit
+}
+
+internal suspend fun TestScope.withCodexRepository(
+    historyReply: (JsonValue) -> JsonValue,
+    test: suspend (RemoteConversationRepository) -> Unit,
+) = withCodexRepository(CodexHistoryChannel(history = historyReply), test = test)
+
+internal suspend fun TestScope.withCodexRepository(
+    channel: CodexHistoryChannel,
+    onEvent: (VerifiedConversationEvent) -> Unit = {},
+    allocateRevision: (() -> Long)? = null,
+    withMediaSource: Boolean = true,
+    readCodexArchiveEvidence: suspend (String, Set<String>) -> CodexArchiveEvidence = { _, _ -> CodexArchiveEvidence() },
+    test: suspend (RemoteConversationRepository) -> Unit,
+) {
+    val endpoint = AgentEndpoint(
+        EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(channel.scope.origin), "account", "host", BackendId("codex"), "workspace"),
+        "工作区",
+    )
+    val carrier = CodexSessionCarrier(channel)
+    val workspace = RemoteWorkspace(endpoint, "/fixture", setOf(CODEX_HISTORY_TEST_THREAD))
+    val repository = RemoteConversationRepository(
+        carrier, workspace, backgroundScope, { RemoteLocalIds.encode(CODEX_HISTORY_TEST_THREAD) },
+        mediaSource = if (withMediaSource) RemoteAuthenticatedMediaSource(carrier, workspace) { true } else null,
+        onEvent = { _, event -> onEvent(event) }, allocateProjectionRevision = allocateRevision,
+    ).apply { bindCodexArchiveEvidence(readCodexArchiveEvidence) }
+    try {
+        test(repository)
+    } finally {
+        repository.close()
+    }
 }

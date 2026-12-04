@@ -2278,7 +2278,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 timelineSteps = newTimelineSteps,
                 generationId = message.generationId ?: generationId,
                 rawParts = null,
-            )
+            ).withCodexHistoricalPrefix(message, backend, source.historical, completed)
             rows[message.id] = confirmed
             VerifiedConversationEvent.TimelineUpsert(source.id("$eventId:${message.id}"), source.time, revision, confirmed)
         }

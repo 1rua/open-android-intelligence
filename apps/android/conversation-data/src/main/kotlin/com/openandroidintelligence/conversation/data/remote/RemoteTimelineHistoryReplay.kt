@@ -21,6 +21,8 @@ data class CodexArchiveEvidence(
     val retractions: Map<String, Long> = emptyMap(),
     val visibleRows: Map<String, TimelineMessage> = emptyMap(),
     val unavailableRows: Set<String> = emptySet(),
+    /** 后续证据只恢复已核验的内容，旧归档中无独立来源的块仍受历史撤回保护。 */
+    val previouslyRetractedIds: Set<String> = emptySet(),
 )
 
 /** 在仓储的会话锁和投影锁内回放历史，并读取同一时点的可见消息和轮次补丁。 */
@@ -56,7 +58,8 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
 
     val pageIds = acceptedPageIds + history.records.flatMap { durableMessageIds(it) }
     retractions.entries.removeAll { (id, revision) -> rows[id]?.let { it.bodyVisibilityRevision > revision } == true }
-    val visibleRows = rows.values.filterNot { it.id in retractions }
+    val unavailableRows = archiveEvidence?.unavailableRows.orEmpty()
+    val visibleRows = rows.values.filterNot { it.id in retractions || it.id in unavailableRows }
     return ReplayedRemoteTimeline(
         TimelinePage(visibleRows.filter { it.id in pageIds }, history.nextCursor, history.revision,
             projectionRetractions = retractions, turnFileChanges = authoritativeTurnFileChanges()),
@@ -74,22 +77,40 @@ private fun RemoteTimelineProjection.replayCodexArchiveFallback(
     archiveCompletion: CodexArchiveCompletion?,
     replay: (JsonValue) -> List<VerifiedConversationEvent>,
 ): List<VerifiedConversationEvent> {
-    // 单行镜像无法核验时不靠旧归档推断可见性，已有实时行仍由实时证据决定。
+    // 单行镜像无法核验时，回放和对账都不能重新展示该候选。
     if (evidence?.unavailableRows?.contains(id) == true) return emptyList()
     val previous = verifiedCodexArchiveBaseline(id, evidence?.visibleRows?.get(id))
     val revision = codexArchiveRetraction(id, evidence, retractions)
     if (revision >= 0L) {
         // 只用已验证正文的原版本比较撤回，避免附件补齐抬高可见性版本。
         retractions[id] = revision
-        if (revision >= (previous?.bodyVisibilityRevision ?: 0L)) return independentlySourced?.let(replay).orEmpty()
+        if (revision >= (previous?.bodyVisibilityRevision ?: 0L)) {
+            return independentlySourced?.let(replay).orEmpty().filterNot { it is TimelineTombstoned && it.projectionOnly }
+        }
+    }
+    val canUseFallback = revision < 0L && id !in evidence?.previouslyRetractedIds.orEmpty()
+    val sourceRecord = if (canUseFallback) record else independentlySourced
+    return applyCodexArchiveRecord(previous, sourceRecord, mediaRead, archiveCompletion, replay)
+}
+
+private fun RemoteTimelineProjection.applyCodexArchiveRecord(
+    previous: TimelineMessage?,
+    sourceRecord: JsonValue?,
+    mediaRead: Long?,
+    archiveCompletion: CodexArchiveCompletion?,
+    replay: (JsonValue) -> List<VerifiedConversationEvent>,
+): List<VerifiedConversationEvent> {
+    if (sourceRecord == null) {
+        if (previous != null) rows[previous.id] = previous
+        return emptyList()
     }
     // 明确隐藏正文时沿用普通历史的逐块过滤，不沿用此前的已验证正文。
-    if (previous == null || record.hasHiddenCodexArchiveBody()) return replay(record)
-    if (previous.lacksVerifiedCodexBody() && record.verifiedCodexArchiveText().isNotBlank()) {
-        return replayCodexArchiveBody(previous) { replay(record) }
+    if (previous == null || sourceRecord.hasHiddenCodexArchiveBody()) return replay(sourceRecord)
+    if (previous.lacksVerifiedCodexBody() && sourceRecord.verifiedCodexArchiveText().isNotBlank()) {
+        return replayCodexArchiveBody(previous) { replay(sourceRecord) }
     }
-    val completed = completeCodexArchiveStream(previous, record, archiveCompletion)
-    rows[id] = mergeCodexArchiveAttachments(completed ?: previous, record, mediaRead)
+    val completed = completeCodexArchiveStream(previous, sourceRecord, archiveCompletion)
+    rows[previous.id] = mergeCodexArchiveAttachments(completed ?: previous, sourceRecord, mediaRead)
     return emptyList()
 }
 

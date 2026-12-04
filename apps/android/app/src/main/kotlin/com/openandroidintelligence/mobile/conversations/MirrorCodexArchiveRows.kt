@@ -22,7 +22,7 @@ internal fun SqliteConversationRecords.readCodexArchiveRows(
         val row = try {
             val bytes = readTimelineMessageRecord(conversationId, messageId) ?: continue
             decodeArchiveRow(bytes, conversationId, messageId, decodeMessage)
-        } catch (failure: MirrorRecordAuthenticationException) {
+        } catch (failure: MirrorRecordCorruptionException) {
             unavailableArchiveRow(failure)
         }
         if (row == null) {

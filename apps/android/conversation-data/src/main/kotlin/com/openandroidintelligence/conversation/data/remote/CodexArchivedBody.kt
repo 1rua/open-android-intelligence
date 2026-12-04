@@ -32,14 +32,14 @@ internal fun RemoteHistoryPage.codexArchiveFallbackMessageId(index: Int): String
     return (data.at("message") ?: data).nonBlankText("id")
 }
 
-/** 归档兜底受撤回限制时，仍可按普通来源校验重放已明确声明身份的正文块。 */
+/** 归档兜底受撤回限制时，仍可重放能够独立核验来源的正文和附件。 */
 private fun JsonValue.independentlySourcedCodexArchive(): JsonValue? {
     val envelope = objectValue()
     val event = envelope.at("event")?.objectValue() ?: return null
     val data = event.at("data")?.objectValue() ?: return null
     val isUser = event.text("type") == "user/message"
     val message = if (isUser) data else data.at("message")?.objectValue() ?: return null
-    val blocks = message.archiveBlocks().filter { it.isIndependentlySourcedCodexBody(isUser) }
+    val blocks = message.archiveBlocks().filter { it.isIndependentCodexBlock(isUser) }
     if (blocks.isEmpty()) return null
     val field = if (message.array("content") != null) "content" else "input"
     val body = message.replacingArchiveField(field, JsonValue.JArray(blocks))
@@ -47,8 +47,11 @@ private fun JsonValue.independentlySourcedCodexArchive(): JsonValue? {
     return envelope.replacingArchiveField("event", event.replacingArchiveField("data", projected))
 }
 
-private fun JsonValue.isIndependentlySourcedCodexBody(isUser: Boolean): Boolean =
-    text("type") in ASSISTANT_BODY_BLOCK_TYPES && hasCodexBodySource(isUser)
+private fun JsonValue.isIndependentCodexBlock(isUser: Boolean): Boolean = when {
+    text("type") in ASSISTANT_BODY_BLOCK_TYPES -> RemoteBodyVisibility.isHidden(this) || hasCodexBodySource(isUser)
+    isVisibleArchiveAttachment() -> hasCodexBodySource(isUser)
+    else -> false
+}
 
 private fun JsonValue.hasCodexBodySource(isUser: Boolean): Boolean = if (isUser) {
     RemoteBodyVisibility.allowsUserBlock(this, inheritsHumanSource = false)
@@ -194,7 +197,7 @@ internal fun RemoteTimelineProjection.completeCodexArchiveStream(
     record: JsonValue,
     completion: CodexArchiveCompletion?,
 ): TimelineMessage? {
-    if (previous.state != "STREAMING" || completion?.confirms(record, previous) != true) return null
+    if (!previous.isCodexArchivePrefix() || completion?.confirms(record, previous) != true) return null
     val prefix = previous.parts.codexBodyText()
     if (prefix.isBlank()) return null
     val body = record.verifiedCodexArchiveText()
@@ -206,6 +209,21 @@ internal fun RemoteTimelineProjection.completeCodexArchiveStream(
     }
     return previous.copy(parts = parts, rawParts = null, state = "CONFIRMED", contentRevision = nextRevision(),
         hasUnverifiedBody = false, verifiedBodyRevision = null)
+}
+
+private fun TimelineMessage.isCodexArchivePrefix(): Boolean =
+    state == "STREAMING" || (state == "CONFIRMED" && hasUnverifiedBody && verifiedBodyRevision != null)
+
+/** 轮次可以先结束，消息的最终正文仍可能位于旧页。保留半句原有的可见性修订。 */
+internal fun TimelineMessage.withCodexHistoricalPrefix(
+    previous: TimelineMessage,
+    backend: String,
+    historical: Boolean,
+    completed: Boolean,
+): TimelineMessage {
+    if (backend != "codex" || !historical || !completed || sender != "assistant") return this
+    if (previous.parts.codexBodyText().isBlank()) return this
+    return copy(hasUnverifiedBody = true, verifiedBodyRevision = previous.bodyVisibilityRevision)
 }
 
 internal fun TimelineMessage.withPriorCodexAttachments(previous: TimelineMessage): TimelineMessage {

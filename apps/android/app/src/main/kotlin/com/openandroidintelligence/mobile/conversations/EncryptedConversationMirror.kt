@@ -688,16 +688,16 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
     private fun projectionRetractionIds(id: String): List<String> =
         read("projection-retraction-index:$id")?.let { JsonFields.strings(it,"ids") }.orEmpty()
 
-    /** 仅解码当前 Codex 归档涉及的镜像行，供正文和附件合并使用。 */
-    internal suspend fun readCodexArchiveEvidence(id: String, messageIds: Set<String>): CodexArchiveEvidence =
+    /** 按归档候选读取已核验的正文和撤回。 */
+    internal suspend fun readCodexArchiveEvidence(id: String, messageIds: Set<String>) =
         withContext(ioDispatcher) { documents.transaction { codexArchiveEvidence(id, messageIds) } }
-
     private fun codexArchiveEvidence(id: String, messageIds: Set<String>): CodexArchiveEvidence {
         val (rows, unavailableRows) = documents.readCodexArchiveRows(id, messageIds, ::decodeMessage)
         val retractions = activeProjectionRetractions(id, messageIds - unavailableRows, rows::get)
         val visibleRows = rows.filterValues { it.id !in retractions && !isTombstoned(id, it.id) }
             .mapNotNull { (messageId, row) -> row.codexArchiveBaseline(id)?.let { messageId to it } }.toMap()
-        return CodexArchiveEvidence(retractions, visibleRows, unavailableRows = unavailableRows)
+        val restoredIds = visibleRows.keys.filterTo(mutableSetOf()) { projectionRetraction(id, it) >= 0L }
+        return CodexArchiveEvidence(retractions, visibleRows, unavailableRows, previouslyRetractedIds = restoredIds)
     }
 
     private fun activeProjectionRetractions(

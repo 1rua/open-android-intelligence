@@ -104,6 +104,7 @@ class MirrorSnapshotOrderingTest {
             assertEquals(setOf("damaged-hidden", "damaged-unmarked", "foreign"), evidence.unavailableRows)
             assertEquals(mapOf("still-hidden" to 15L), evidence.retractions)
             assertEquals(mapOf("restored" to liveBody), evidence.visibleRows.mapValues { it.value.parts })
+            assertEquals(setOf("restored"), evidence.previouslyRetractedIds)
         } finally {
             store.wipe()
         }
