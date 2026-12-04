@@ -19,16 +19,16 @@ internal class AcpAntigravityHistory {
         if (receipt != null) creations.remove(historyKey(sessionId), receipt)
     }
 
-    fun accept(sessionId: String, receipt: CreationReceipt?, records: List<JsonValue>): List<JsonValue> {
-        if (records.isNotEmpty()) {
-            consumeCreation(sessionId, receipt)
-            return records.withAntigravityHistorySources(sessionId)
-        }
+    fun page(sessionId: String, receipt: CreationReceipt?, records: List<JsonValue>): RemoteHistoryPage {
+        if (records.isNotEmpty()) consumeCreation(sessionId, receipt)
         // 空包返回时再核对回执，防止迟到的响应覆盖已受理提示词或已读取历史的状态。
-        if (receipt == null || creationReceipt(sessionId) !== receipt) {
-            throw RemoteSessionException("REMOTE_HISTORY_NOT_RETURNED")
-        }
-        return records
+        val available = records.isNotEmpty() || (receipt != null && creationReceipt(sessionId) === receipt)
+        return RemoteHistoryPage(
+            records.withAntigravityHistorySources(sessionId),
+            activityKnown = false,
+            origin = RemoteHistoryOrigin.ACP_SESSION_HISTORY,
+            historyAvailable = available,
+        )
     }
 
     // Host 把带与不带 acp: 的请求路由到同一份转录，回执以这份转录的身份记录。

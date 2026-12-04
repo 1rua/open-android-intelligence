@@ -278,6 +278,21 @@ class RemotePermissionPresetsTest {
         }
     }
 
+    @Test fun `Antigravity 未返回正文时权限快照仍使用宿主已声明的状态`() = runTest {
+        val channel = Channel(ACP, acpReleaseCapabilities("antigravity")).apply {
+            reply = { method, _ ->
+                when (method) {
+                    "initialize" -> acpInitializeReply(listOf("dsh/selectPermission"))
+                    "dsh/sessionHistory" -> obj("events" to emptyList<JsonValue>(), "permissionPreset" to FULL_ACCESS)
+                    else -> error("意外的 ACP 方法 $method")
+                }
+            }
+        }
+        val carrier = AcpSessionCarrier(channel, "antigravity")
+        assertTrue(carrier.history("existing", PageRequest()).records.isEmpty())
+        assertEquals(standardPermissionState(FULL_ACCESS), carrier.readQuickControlSnapshot("existing").permission)
+    }
+
     @Test fun `ACP历史确认权限并推送更新 缺字段不覆盖缓存`() = runTest {
         var historyHasPreset = true
         var selectionHasPreset = true

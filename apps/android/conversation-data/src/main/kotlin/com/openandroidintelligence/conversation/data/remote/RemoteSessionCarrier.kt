@@ -129,6 +129,8 @@ data class RemoteHistoryPage(
     /** Codex Host 提供的末轮数字序号，仅在响应覆盖最新日志尾端时携带。 */
     val latestTurnNumber: Long? = null,
     val origin: RemoteHistoryOrigin = RemoteHistoryOrigin.DEFAULT,
+    /** 宿主响应缺少历史时，时间线不能把空结果写成完整快照。 */
+    val historyAvailable: Boolean = true,
 )
 data class RemoteModelSelection(val key: ModelKey, val effortId: String? = null)
 data class RemoteModelCatalog(val models: List<SessionModelOption>,

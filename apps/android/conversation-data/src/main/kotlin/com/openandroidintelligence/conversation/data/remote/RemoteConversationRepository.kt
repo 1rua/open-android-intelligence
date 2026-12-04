@@ -363,10 +363,8 @@ class RemoteConversationRepository(
         loadTimeline(conversationId, page, notifySnapshot = true).first
 
     /** 仅拉取并合并第 1 页权威快照，供通知对账器读取远端活跃轮次、元数据确定性与最新消息。 */
-    suspend fun fetchReconciliationSnapshot(conversationId: String): RemoteReconciliationSnapshot {
-        val (_, snapshot) = loadTimeline(conversationId, PageRequest(), notifySnapshot = false)
-        return snapshot
-    }
+    suspend fun fetchReconciliationSnapshot(conversationId: String): RemoteReconciliationSnapshot =
+        loadTimeline(conversationId, PageRequest(), notifySnapshot = false).second
 
     private suspend fun loadTimeline(
         conversationId: String,
@@ -382,6 +380,7 @@ class RemoteConversationRepository(
         val mediaRead = mediaSource?.beginHistoryRead()
         val history = carrier.readTimelineHistory(RemoteLocalIds.decode(conversationId), page)
         current()
+        if (!history.historyAvailable) throw RemoteSessionException("REMOTE_HISTORY_NOT_RETURNED")
         val target = projection(conversationId)
         val replay = withSessionLock(conversationId) {
             val replayed = synchronized(target) {
