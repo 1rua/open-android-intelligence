@@ -413,6 +413,7 @@ abstract class RemoteRuntimeRedesignTestSupport {
             val args = requireNotNull(envelope.child("params"))
             calls += RpcCall(method, args)
             return when (method) {
+                "initialize" -> obj("capabilities" to obj("methods" to listOf("dsh/selectPermission")))
                 "dsh/workspaceList" -> Json.of(listOf(obj("path" to "/pi")))
                 "dsh/sessionList" -> obj("items" to listOf(obj("conversationId" to ACP_SESSION, "title" to "Pi")))
                 "dsh/sessionHistory" -> obj("events" to emptyList<Any>(), "permissionPreset" to owner.acpHistoryHook())

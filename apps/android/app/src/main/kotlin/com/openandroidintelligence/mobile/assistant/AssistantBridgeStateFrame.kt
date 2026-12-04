@@ -1,66 +1,7 @@
 package com.openandroidintelligence.mobile.assistant
 
-import android.os.Bundle
-import android.os.Message
-import android.os.RemoteException
-import android.os.TransactionTooLargeException
-import android.util.Log
-import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSION
 import com.openandroidintelligence.conversation.assistant.AssistantNoticeDto
-import com.openandroidintelligence.conversation.assistant.AssistantStateDto
-import com.openandroidintelligence.conversation.assistant.encodeState
-import com.openandroidintelligence.conversation.assistant.toAssistantDto
 import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
-import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
-import org.json.JSONException
-
-private const val BRIDGE_LOG_TAG = "AssistantBridgeService"
-
-/** 发送同一会话的状态投影，Binder 超限时用更小的整帧预算重发同一修订。 */
-internal fun publishAssistantStateFrame(
-    dto: AssistantStateDto,
-    token: String,
-    turnFileChanges: Map<String, TurnFileChangeSummary>,
-    send: (Message) -> Unit,
-    protectedMessageId: String? = null,
-    onSendFailure: () -> Unit,
-) {
-    val state = dto.copy(
-        turnFileChangesByGeneration = if (dto.sessionReady) {
-            turnFileChanges.mapValues { (_, summary) -> summary.toAssistantDto() }
-        } else emptyMap(),
-    )
-    try {
-        sendWithBudgetFallback(state, token, protectedMessageId, send)
-    } catch (failure: TransactionTooLargeException) {
-        // Binder 缓冲区跨事务共享，等待下一次发布即可，客户端仍有效。
-        Log.w(BRIDGE_LOG_TAG, "ASSISTANT_STATE_RETRY_TOO_LARGE", failure)
-    } catch (failure: RemoteException) {
-        Log.w(BRIDGE_LOG_TAG, "ASSISTANT_STATE_SEND_FAILED", failure)
-        onSendFailure()
-    } catch (failure: JSONException) {
-        Log.w(BRIDGE_LOG_TAG, "ASSISTANT_STATE_ENCODE_FAILED", failure)
-    }
-}
-
-private fun sendWithBudgetFallback(
-    state: AssistantStateDto, token: String, protectedMessageId: String?, send: (Message) -> Unit,
-) {
-    try {
-        send(stateFrame(token, encodeState(state, protectedMessageId)))
-    } catch (failure: TransactionTooLargeException) {
-        Log.w(BRIDGE_LOG_TAG, "ASSISTANT_STATE_TRANSACTION_TOO_LARGE", failure)
-        send(stateFrame(token, encodeState(state, protectedMessageId, retry = true)))
-    }
-}
-
-private fun stateFrame(token: String, payload: String): Message = Message.obtain().apply {
-    data = Bundle().apply {
-        putInt("version", ASSISTANT_BRIDGE_VERSION)
-        putString("token", token)
-        putString("state", payload)
-    }
-}
 
 /**
  * 文件附件批次的校验与去重（纯函数，便于直接单测）。

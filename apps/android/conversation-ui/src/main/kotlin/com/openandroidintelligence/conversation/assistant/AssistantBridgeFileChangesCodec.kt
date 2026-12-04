@@ -191,11 +191,15 @@ internal fun JSONObject?.toTurnFileChangeSummaryDtos(): Map<String, AssistantTur
 private fun JSONObject.intOrNull(key: String): Int? =
     if (!has(key) || isNull(key)) null else optInt(key)
 
-/** 轮次按当前、可见历史、窗口外历史的顺序取预算，输出顺序由各自投影保持。 */
+/** 当前轮次优先，摘要尾部无消息的轮次也按最近轮次分配正文。 */
 internal fun AssistantStateDto.fileChangeGenerationPriority(): Set<String> = buildSet {
     generationId?.takeIf(String::isNotBlank)?.let(::add)
-    timeline.asReversed().forEach { row -> row.generationId?.takeIf(String::isNotBlank)?.let(::add) }
-    addAll(turnFileChangesByGeneration.keys.toList().asReversed())
+    val visibleIds = timeline.asReversed().mapNotNull { it.generationId?.takeIf(String::isNotBlank) }.toSet()
+    val summaryIds = turnFileChangesByGeneration.keys.toList().asReversed()
+    // 摘要顺序只用于补足没有时间线锚点的最近轮次，可见轮次继续以时间线为准。
+    addAll(summaryIds.asSequence().filterNot { it == generationId }.takeWhile { it !in visibleIds })
+    addAll(visibleIds)
+    addAll(summaryIds)
 }
 
 internal class AssistantBridgeFileChangesBudget(private val metadataOnly: Boolean = false) {
@@ -207,7 +211,7 @@ internal class AssistantBridgeFileChangesBudget(private val metadataOnly: Boolea
         val indicesByGeneration = state.timeline.indices.groupBy { state.timeline[it].generationId }
         val visitedEntries = BooleanArray(entries.size)
         for (id in state.fileChangeGenerationPriority()) {
-            summaries[id]?.let { summaries[id] = it.copy(files = applyToFiles(it.files)) }
+            summaries[id]?.let { summaries[id] = applyToSummary(it) }
             for (index in indicesByGeneration[id].orEmpty().asReversed()) {
                 entries[index] = applyToEntry(entries[index])
                 visitedEntries[index] = true
@@ -227,7 +231,10 @@ internal class AssistantBridgeFileChangesBudget(private val metadataOnly: Boolea
     fun applyToTimeline(entries: List<AssistantTimelineEntryDto>): List<AssistantTimelineEntryDto> =
         entries.asReversed().map(::applyToEntry).asReversed()
 
-    private fun applyToEntry(entry: AssistantTimelineEntryDto): AssistantTimelineEntryDto = entry.copy(
+    fun applyToSummary(summary: AssistantTurnFileChangeSummaryDto): AssistantTurnFileChangeSummaryDto =
+        summary.copy(files = applyToFiles(summary.files))
+
+    fun applyToEntry(entry: AssistantTimelineEntryDto): AssistantTimelineEntryDto = entry.copy(
         executionSteps = entry.executionSteps.map(::applyToStep),
         timelineSteps = entry.timelineSteps.map { step ->
             step.tool?.let { step.copy(tool = applyToStep(it)) } ?: step

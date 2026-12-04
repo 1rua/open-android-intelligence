@@ -10,6 +10,7 @@ import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.ComposeContentTestRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.model.AgentQuestionCard
 import com.openandroidintelligence.conversation.model.ApprovalChoice
@@ -115,6 +116,7 @@ internal fun renderAssistantRootFixture(
 internal fun withRenderedAssistantSessionContent(
     compose: ComposeContentTestRule,
     state: AssistantState,
+    viewportHeight: Dp = 640.dp,
     block: () -> Unit,
 ) {
     val client = AssistantBridgeClient(RuntimeEnvironment.getApplication())
@@ -123,7 +125,7 @@ internal fun withRenderedAssistantSessionContent(
     )
     val previews = AssistantLocalPreviews()
     compose.setContent {
-        Box(Modifier.size(360.dp, 640.dp)) {
+        Box(Modifier.size(360.dp, viewportHeight)) {
             AssistantSessionContentWithState(
                 state = state,
                 client = client,

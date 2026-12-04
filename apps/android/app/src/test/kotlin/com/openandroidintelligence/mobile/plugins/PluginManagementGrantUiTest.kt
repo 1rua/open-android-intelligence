@@ -10,6 +10,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -236,7 +237,8 @@ class PluginManagementGrantUiTest {
     fun capabilityDialogRendersEnglishCopyAfterOpeningFromPluginEntry() {
         install()
         val runtimeAvailable = mutableStateOf(true)
-        compose.setContent {
+        val restoration = StateRestorationTester(compose)
+        restoration.setContent {
             MaterialTheme {
                 PluginManagementScreen(true, runtimeAvailable.value, {}, store = store, onOpenCapability = { _, _ -> })
             }
@@ -246,8 +248,9 @@ class PluginManagementGrantUiTest {
         compose.onNodeWithTag("plugin-capability-choice:$pluginId:$first@1.0.0")
             .assertIsDisplayed().assertTextContains("Risk: write; requires: kernel.screen.read, kernel.screen.control")
 
-        // 弹窗保持打开时，宿主不可用应回显空状态。
+        // 宿主不可用后恢复仍打开的弹窗，应回显空状态。
         compose.runOnIdle { runtimeAvailable.value = false }
+        restoration.emulateSavedInstanceStateRestore()
         compose.onNodeWithText("This plugin has no configurable capabilities.").assertIsDisplayed()
         compose.onNodeWithText("Close").performClick()
         compose.onNodeWithText("Permissions and capabilities").assertDoesNotExist()

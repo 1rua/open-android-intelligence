@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.workbench
 
+import android.content.ClipboardManager
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
@@ -26,6 +27,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -178,6 +180,9 @@ class TurnFileChangesCardTest {
         compose.onNodeWithTag(FileDiffSheetTags.COPY_BUTTON).assertIsDisplayed()
         compose.onNodeWithText("+newLine").assertIsDisplayed()
         compose.onNodeWithText("-oldLine").assertIsDisplayed()
+        compose.onNodeWithTag(FileDiffSheetTags.COPY_BUTTON).performClick()
+        val clipboard = RuntimeEnvironment.getApplication().getSystemService(ClipboardManager::class.java)
+        assertEquals(summary.files[1].unifiedDiff, clipboard?.primaryClip?.getItemAt(0)?.text?.toString())
 
         // 切换到无 diff 正文的第 5 个文件，诚实提示且隐藏复制按钮
         compose.onNodeWithTag(FileDiffSheetTags.FILE_CHIP_ROW).performScrollToIndex(4)

@@ -1,5 +1,9 @@
 package com.openandroidintelligence.conversation.workbench
 
+import android.content.Context
+import android.util.Log
+import android.view.View
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -330,6 +334,22 @@ private fun FileDiffLinesCard(
     }
 }
 
+// 复制已完成。某一种系统反馈不可用时仍尝试另一种反馈。
+private fun announceDiffCopied(view: View, context: Context, announcement: String, toast: String) {
+    try {
+        view.announceForAccessibility(announcement)
+    } catch (failure: IllegalStateException) {
+        Log.w("FileDiffCopy", "DIFF_COPY_ACCESSIBILITY_FAILED", failure)
+    }
+    try {
+        Toast.makeText(context, toast, Toast.LENGTH_SHORT).show()
+    } catch (failure: WindowManager.BadTokenException) {
+        Log.w("FileDiffCopy", "DIFF_COPY_TOAST_FAILED", failure)
+    } catch (failure: IllegalStateException) {
+        Log.w("FileDiffCopy", "DIFF_COPY_TOAST_FAILED", failure)
+    }
+}
+
 @Composable
 private fun CopyDiffButton(diffText: String) {
     val clipboardManager = LocalClipboardManager.current
@@ -351,8 +371,7 @@ private fun CopyDiffButton(diffText: String) {
             .clickable(role = Role.Button, onClickLabel = copyLabel) {
                 clipboardManager.setText(AnnotatedString(diffText))
                 copied = true
-                runCatching { view.announceForAccessibility(announced) }
-                runCatching { Toast.makeText(context, toast, Toast.LENGTH_SHORT).show() }
+                announceDiffCopied(view, context, announced, toast)
                 coroutineScope.launch {
                     delay(1500)
                     copied = false

@@ -12,10 +12,18 @@ import com.openandroidintelligence.conversation.model.ApprovalId
 import com.openandroidintelligence.conversation.model.ApprovalOption
 import com.openandroidintelligence.conversation.model.ApprovalOptionStyle
 import com.openandroidintelligence.conversation.model.ApprovalRequest
+import com.openandroidintelligence.conversation.model.FileChangeEntry
+import com.openandroidintelligence.conversation.model.FileChangeKind
+import com.openandroidintelligence.conversation.model.NativeExecutionStatus
+import com.openandroidintelligence.conversation.model.NativeExecutionStep
+import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
+import com.openandroidintelligence.conversation.model.TurnFileChangeAggregator
 import com.openandroidintelligence.conversation.state.ApprovalCardState
+import com.openandroidintelligence.conversation.state.StreamPresentationMetadata
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -109,13 +117,154 @@ class AssistantStateFramesTest {
         assertFalse(result.bridgeContentOmitted)
     }
 
+    @Test fun `受保护流式正文在工具补丁导致整帧超限时仍完整传递`() {
+        val state = state().copy(generationId = "current")
+        val text = "x".repeat(212 * 1024)
+        val changes = List(2) { index ->
+            FileChangeEntry("src/file-$index.kt", kind = FileChangeKind.CREATE, addedLines = 1,
+                removedLines = 0, unifiedDiff = fullPatch())
+        }
+        val step = toolStep(changes)
+        val live = entry(text).copy(
+            generationId = state.generationId,
+            presentation = StreamPresentationMetadata(StreamPresentationOrigin.LIVE, 3L, snapshotTextLength = 1024),
+        )
+        val withOnePatch = live.copy(executionSteps = listOf(step.copy(fileChanges = changes.take(1))))
+        val withTwoPatches = live.copy(executionSteps = listOf(step))
+        assertTrue(jsonLength(state, listOf(withOnePatch)) < AssistantStateFrames.MAX_JSON_CHARS)
+        assertTrue(jsonLength(state, listOf(withTwoPatches)) > AssistantStateFrames.MAX_JSON_CHARS)
+
+        val decoded = buildAndDecode(state, listOf(withTwoPatches), "live")
+
+        assertFalse(decoded.timelineTruncated)
+        assertFalse(decoded.timeline.single().textTruncated)
+        val reply = decodeTimeline(decoded).single()
+        assertEquals(live.key, reply.key)
+        assertEquals(text, reply.text)
+        assertTrue(reply.isStreaming)
+        assertEquals(live.presentation, reply.presentation)
+        assertEquals(changes.map { it.copy(unifiedDiff = null) }, reply.executionSteps.single().fileChanges)
+    }
+
+    @Test fun `无活动轮次时最新纯补丁轮次从六个有消息的旧轮之前取得正文额度`() {
+        val oldIds = List(6) { "old-$it" }
+        val entries = oldIds.map { completedReply(it) }
+        val newestId = "latest-diff-only"
+        val summaries = (oldIds + newestId).associateWith { id ->
+            val file = AssistantFileChangeDto("src/$id.kt", kind = "CREATE",
+                addedLines = 1, removedLines = 0, unifiedDiff = fullPatch())
+            AssistantTurnFileChangeSummaryDto(listOf(file), 1, 0, authoritativeTurnDiff = true)
+        }
+        val state = state().copy(generation = "COMPLETED", turnFileChangesByGeneration = summaries)
+        val decoded = buildAndDecode(state, entries)
+
+        assertNull(decoded.generationId)
+        assertEquals(oldIds, decoded.timeline.map { it.generationId })
+        assertEquals(summaries.getValue(newestId), decoded.turnFileChangesByGeneration.getValue(newestId))
+        val oldest = decoded.turnFileChangesByGeneration.getValue(oldIds.first())
+        assertEquals(summaries.getValue(oldIds.first()).files.single().copy(unifiedDiff = null), oldest.files.single())
+        assertEquals(48 * 1024, decoded.turnFileChangesByGeneration.values.sumOf { summary ->
+            summary.files.sumOf { it.unifiedDiff.orEmpty().toByteArray(Charsets.UTF_8).size }
+        })
+    }
+
+    @Test fun `保留的较早回复使用裁剪后的权威摘要并保留整轮统计`() {
+        val entries = listOf(olderReplyWithToolChange(), entry("x".repeat(212 * 1024)))
+        val older = olderSummary(fileCount = 48, directory = "a".repeat(192))
+        val state = stateWithHistorySummary(older)
+        assertTrue(jsonLength(stateWithHistorySummary(older.copy(files = older.files.take(1))), entries) <
+            AssistantStateFrames.MAX_JSON_CHARS)
+        assertTrue(jsonLength(state, entries) > AssistantStateFrames.MAX_JSON_CHARS)
+
+        val decoded = buildAndDecode(state, entries, "live")
+        val preview = decoded.turnFileChangesByGeneration.getValue("older")
+
+        assertFalse(decoded.timelineTruncated)
+        assertTrue(decoded.bridgeContentOmitted)
+        assertTrue(preview.files.size in 1 until older.files.size)
+        assertEquals(older.copy(files = older.files.take(preview.files.size), filesTruncated = true), preview)
+        val displayed = requireNotNull(aggregateOlderFiles(decoded))
+        assertEquals(preview.files.map { it.path }, displayed.files.map { it.path })
+        assertTrue(displayed.authoritativeTurnDiff)
+        assertTrue(displayed.filesTruncated)
+        assertEquals(older.totalAddedLines, displayed.totalAddedLines)
+    }
+
+    @Test fun `保留的较早回复在权威摘要裁空后不会聚合工具临时文件`() {
+        val entries = listOf(olderReplyWithToolChange(), entry("x".repeat(220 * 1024)))
+        val older = olderSummary(fileCount = 1, directory = ("a".repeat(120) + "/").repeat(15).dropLast(1))
+        val state = stateWithHistorySummary(older)
+        val emptyPreview = older.copy(files = emptyList(), filesTruncated = true)
+        assertTrue(jsonLength(stateWithHistorySummary(emptyPreview), entries) < AssistantStateFrames.MAX_JSON_CHARS)
+        assertTrue(jsonLength(state, entries) > AssistantStateFrames.MAX_JSON_CHARS)
+
+        val decoded = buildAndDecode(state, entries, "live")
+
+        assertFalse(decoded.timelineTruncated)
+        assertTrue(decoded.bridgeContentOmitted)
+        assertEquals(emptyPreview, decoded.turnFileChangesByGeneration.getValue("older"))
+        val toolSteps = decodeTimeline(decoded).single { it.generationId == "older" }.executionSteps
+        assertEquals("tmp/temporary.txt", TurnFileChangeAggregator.aggregateSteps(toolSteps)?.files?.single()?.path)
+        assertNull(aggregateOlderFiles(decoded))
+    }
+
+    private fun aggregateOlderFiles(decoded: AssistantStateDto) = TurnFileChangeAggregator.aggregateTurn(
+        decodeTimeline(decoded).single { it.generationId == "older" }.executionSteps,
+        decodeTurnFileChanges(decoded).getValue("older"),
+    )
+
+    private fun stateWithHistorySummary(older: AssistantTurnFileChangeSummaryDto) = state().copy(
+        generationId = "current",
+        turnFileChangesByGeneration = linkedMapOf(
+            "older" to older,
+            "current" to AssistantTurnFileChangeSummaryDto(
+                files = listOf(AssistantFileChangeDto("current.kt", kind = "CREATE", addedLines = 1, removedLines = 0)),
+                totalAddedLines = 1, totalRemovedLines = 0, authoritativeTurnDiff = true,
+            ),
+        ),
+    )
+
+    private fun completedReply(id: String) = entry("reply-$id").copy(key = "reply-$id", generationId = id, isStreaming = false)
+
+    private fun olderReplyWithToolChange() = completedReply("older").copy(executionSteps = listOf(toolStep(listOf(
+        FileChangeEntry("tmp/temporary.txt", kind = FileChangeKind.CREATE, addedLines = 1, removedLines = 0),
+    ))))
+
+    private fun olderSummary(fileCount: Int, directory: String) = AssistantTurnFileChangeSummaryDto(
+        files = List(fileCount) { index ->
+            AssistantFileChangeDto("src/$directory/file-$index.kt", kind = "CREATE", addedLines = 2, removedLines = 0)
+        },
+        totalAddedLines = fileCount * 2, totalRemovedLines = 0, authoritativeTurnDiff = true,
+    )
+
+    private fun toolStep(files: List<FileChangeEntry>) = NativeExecutionStep(
+        "edit", "edit", "apply_patch", "{}", status = NativeExecutionStatus.COMPLETED, fileChanges = files,
+    )
+
+    private fun fullPatch(): String {
+        val prefix = "@@ -0,0 +1,1 @@\n+"
+        return prefix + "x".repeat(8 * 1024 - prefix.length - 1) + "\n"
+    }
+
+    private fun jsonLength(state: AssistantStateDto, entries: List<TimelineEntry>) =
+        stateToJson(state.copy(timeline = entries.map(TimelineEntry::toDto))).toString().length
+
+    private fun buildAndDecode(state: AssistantStateDto, entries: List<TimelineEntry>, protectedId: String? = null) =
+        decodeAndCheck(requireNotNull(AssistantStateFrames.build(TOKEN, state, entries, protectedId)))
+
     private fun decodeAndCheck(message: Message): AssistantStateDto {
         val parcel = Parcel.obtain()
         return try {
             message.writeToParcel(parcel, 0)
             assertTrue("整帧实测 ${parcel.dataSize()} 字节", parcel.dataSize() <= AssistantStateFrames.MAX_MESSAGE_BYTES)
-            assertEquals(TOKEN, message.data.getString("token"))
-            requireNotNull(decodeState(requireNotNull(message.data.getString("state"))))
+            parcel.setDataPosition(0)
+            val received = Message.CREATOR.createFromParcel(parcel)
+            try {
+                assertEquals(TOKEN, received.data.getString("token"))
+                requireNotNull(decodeState(requireNotNull(received.data.getString("state"))))
+            } finally {
+                received.recycle()
+            }
         } finally {
             parcel.recycle()
             message.recycle()

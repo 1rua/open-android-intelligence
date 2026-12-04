@@ -628,7 +628,6 @@ class AssistantBridgeService : Service() {
     private fun buildAssistantState(
         client: Client, state: WorkbenchUiState?, shared: Boolean, retired: Boolean, connected: Boolean, error: String?,
     ): AssistantStateDto {
-        val questions = state?.agentQuestions.orEmpty().filter { it.conversationId == state?.activeThreadId }
         val appearance = (application as OpenAndroidIntelligenceApplication).appearancePreferences.settings.value
         val profileId = runtime.connectedProfileId
         val accountId = runtime.connectedAccountId
@@ -649,7 +648,7 @@ class AssistantBridgeService : Service() {
             activeThread = if (shared) state?.activeThreadId else null,
             canRetryTimeline = state?.assistantTimelineRetryAvailable() == true,
             questionNavigationEpoch = state?.takeIf { it.isOnline && it.activeThreadId != null }?.timelineRequestEpoch,
-            agentQuestions = questions,
+            agentQuestions = state?.agentQuestions.orEmpty(),
             turnFileChangesByGeneration = state?.turnFileChangesByGeneration.orEmpty()
                 .mapValues { (_, summary) -> summary.toAssistantDto() },
             attachments = if (shared) state?.attachments.orEmpty().map { it.toAssistantDto() } else emptyList(),

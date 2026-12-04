@@ -42,7 +42,7 @@ internal class WorkbenchTurnFileChanges(private val maxSummaries: Int) {
         }
         summaries[key] = merged
         while (summaries.size > maxSummaries) {
-            val oldest = oldestEvictableSummary(snapshotBaseVersion)
+            val oldest = oldestEvictableSummary(key, snapshotBaseVersion)
             summaries.remove(oldest)
             pruneVersion(oldest)
         }
@@ -78,10 +78,10 @@ internal class WorkbenchTurnFileChanges(private val maxSummaries: Int) {
         liveVersions.clear()
     }
 
-    // 历史回填优先腾出旧摘要的空间，保留读取期间新到达的实时结果。
-    private fun oldestEvictableSummary(snapshotBaseVersion: Long?): Pair<String, String> =
+    // 历史回填只淘汰未受保护的摘要，全部受保护时舍弃本次回填。
+    private fun oldestEvictableSummary(key: Pair<String, String>, snapshotBaseVersion: Long?): Pair<String, String> =
         if (snapshotBaseVersion == null) summaries.keys.first()
-        else summaries.keys.firstOrNull { !isProtectedByHistoryRead(it, versionOf(it)) } ?: summaries.keys.first()
+        else summaries.keys.firstOrNull { !isProtectedByHistoryRead(it, versionOf(it)) } ?: key
 
     private fun versionOf(key: Pair<String, String>): Long = liveVersions[key] ?: 0L
 

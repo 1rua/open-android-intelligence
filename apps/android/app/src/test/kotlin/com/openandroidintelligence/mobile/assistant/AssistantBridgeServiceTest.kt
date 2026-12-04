@@ -8,20 +8,19 @@ import android.os.RemoteException
 import android.os.TransactionTooLargeException
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSION
 import com.openandroidintelligence.conversation.assistant.AssistantAccountDto
-import com.openandroidintelligence.conversation.assistant.AssistantExecutionStepDto
-import com.openandroidintelligence.conversation.assistant.AssistantFileChangeDto
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffDto
+import com.openandroidintelligence.conversation.assistant.AssistantQuestionCommand
 import com.openandroidintelligence.conversation.assistant.AssistantSendReceiptDto
 import com.openandroidintelligence.conversation.assistant.AssistantStateDto
-import com.openandroidintelligence.conversation.assistant.AssistantTimelineEntryDto
-import com.openandroidintelligence.conversation.assistant.AssistantTimelineStepDto
+import com.openandroidintelligence.conversation.assistant.AssistantWireBudget
 import com.openandroidintelligence.conversation.assistant.decodeState
-import com.openandroidintelligence.conversation.assistant.decodeTimeline
 import com.openandroidintelligence.conversation.assistant.toAssistantDto
 import com.openandroidintelligence.conversation.assistant.toDto
-import com.openandroidintelligence.conversation.assistant.AssistantQuestionCommand
 import com.openandroidintelligence.conversation.model.AgentQuestionAction
+import com.openandroidintelligence.conversation.model.AgentQuestionCard
+import com.openandroidintelligence.conversation.model.AgentQuestionForm
 import com.openandroidintelligence.conversation.model.AgentQuestionId
+import com.openandroidintelligence.conversation.model.AgentQuestionItem
 import com.openandroidintelligence.conversation.model.ConversationFailure
 import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.conversation.model.ConversationStreamFailure
@@ -29,9 +28,11 @@ import com.openandroidintelligence.conversation.model.AttachmentDraft
 import com.openandroidintelligence.conversation.model.AttachmentDraftId
 import com.openandroidintelligence.conversation.model.AttachmentLocalState
 import com.openandroidintelligence.conversation.model.AttachmentState
+import com.openandroidintelligence.conversation.model.ExecutionTimelineStep
 import com.openandroidintelligence.conversation.model.FileChangeEntry
 import com.openandroidintelligence.conversation.model.FileChangeKind
 import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
+import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.model.TimelineAttachment
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.state.TimelineEntry
@@ -188,8 +189,9 @@ class AssistantBridgeServiceTest {
             sourceStepId = "large-step",
         )
         val changes = turnChanges + ("turn-large" to TurnFileChangeSummary(listOf(largeFile), 1, 0, true))
+        val state = AssistantStateDto(sessionReady = true, turnFileChangesByGeneration = changes.mapValues { it.value.toAssistantDto() })
         val frames = mutableListOf<Message>()
-        publishAssistantStateFrame(AssistantStateDto(sessionReady = true), "token", changes, { frames.add(it) }) {
+        sendAssistantStateFrame(TOKEN, state, emptyList(), null, send = { frames += it }) {
             error("状态帧发送失败")
         }
 
@@ -220,32 +222,38 @@ class AssistantBridgeServiceTest {
         assertTrue(payload.toByteArray().size < 32 * 1024)
     }
 
-    @Test fun 路径元数据过多时原帧和重试帧均适合发送并保留最新轮次() {
+    @Test fun 路径元数据过多时首帧和补发帧限长并保留最新轮次() {
         val changes = (0 until 100).associate { turn ->
             val files = (0 until 40).map { index ->
                 changedFile.copy(path = "$turn/$index/" + "a".repeat(160), oldPath = "$turn/$index/" + "b".repeat(160))
             }
             "turn-$turn" to TurnFileChangeSummary(files, 80, 40, true)
         } + ("turn-empty" to turnChanges.getValue("turn-empty"))
-        val dto = AssistantStateDto(revision = 42L, sessionReady = true, generationId = "turn-empty")
-        val frames = mutableListOf<Message>()
-        publishAssistantStateFrame(dto, "b3f3d35f-3138-4fb9-bf73-e8115d612859", changes, send = { frame ->
-            frames.add(frame)
-            if (frames.size == 1) throw TransactionTooLargeException()
-        }) { error("容量受限不能移除客户端") }
+        val state = AssistantStateDto(
+            revision = 42L, sessionReady = true, generationId = "turn-empty",
+            turnFileChangesByGeneration = changes.mapValues { it.value.toAssistantDto() },
+        )
+        val protectedReply = TimelineEntry(
+            key = "reply", sender = "assistant", text = "x".repeat(AssistantWireBudget.MAX_TEXT_CHARS + 1), isUser = false,
+            timestamp = 1L, pendingAcceptance = false, batchGroupId = null,
+        )
+        val entries = listOf(protectedReply) + List(AssistantWireBudget.MAX_ENTRIES) { index ->
+            protectedReply.copy(key = "history-$index", text = "older reply")
+        }
 
-        val (first, retry) = frames
-        assertEquals(2, frames.size)
-        assertTrue(first.parcelBytes() < 512 * 1024)
-        assertTrue(retry.parcelBytes() < 128 * 1024)
+        val (first, retry) = sendStateWithFallback(state, entries, protectedReply.key)
+
+        assertTrue(first.parcelBytes() <= 448 * 1024)
+        assertTrue(retry.parcelBytes() <= 192 * 1024)
         val firstState = first.decodeStateFrame()
         val retryState = retry.decodeStateFrame()
-        assertEquals(dto.revision, retryState.revision)
+        assertEquals(protectedReply.text, firstState.timeline.single { it.id == protectedReply.key }.text)
+        assertEquals(state.revision, retryState.revision)
         assertTrue(retryState.turnFileChangesByGeneration.size < firstState.turnFileChangesByGeneration.size)
-        listOf(firstState, retryState).forEach { state ->
-            assertFalse(state.turnFileChangesByGeneration.containsKey("turn-0"))
-            assertEquals(40, state.turnFileChangesByGeneration.getValue("turn-99").files.size)
-            val empty = state.turnFileChangesByGeneration.getValue("turn-empty")
+        listOf(firstState, retryState).forEach { frame ->
+            assertFalse(frame.turnFileChangesByGeneration.containsKey("turn-0"))
+            assertEquals(40, frame.turnFileChangesByGeneration.getValue("turn-99").files.size)
+            val empty = frame.turnFileChangesByGeneration.getValue("turn-empty")
             assertTrue(empty.files.isEmpty() && empty.authoritativeTurnDiff)
         }
     }
@@ -260,133 +268,131 @@ class AssistantBridgeServiceTest {
         }
     }
 
-    @Test fun 未共享时不发布轮次补丁即使连接仍在线() {
-        val frames = mutableListOf<Message>()
-        publishAssistantStateFrame(
-            AssistantStateDto(connected = true, sessionReady = false), "token", turnChanges, { frames.add(it) },
-        ) { error("状态帧发送失败") }
+    @Test fun 在线但未共享时首帧和补发帧均省略时间线问卷及补丁() {
+        val state = AssistantStateDto(
+            connected = true, sessionReady = false, sessionId = "assistant-session", canRetryTimeline = true,
+            questionNavigationEpoch = 4L, agentQuestions = listOf(question("conversation")),
+            turnFileChangesByGeneration = turnChanges.mapValues { it.value.toAssistantDto() },
+        )
+        val entries = listOf(replyEntry())
 
-        assertTrue(frames.single().decodeStateFrame().turnFileChangesByGeneration.isEmpty())
+        val frames = sendStateWithFallback(state, entries, entries.single().key)
+
+        frames.map { it.decodeStateFrame() }.forEach { frame ->
+            assertTrue(frame.connected)
+            assertFalse(frame.sessionReady)
+            assertEquals(state.sessionId, frame.sessionId)
+            assertTrue(frame.timeline.isEmpty())
+            assertFalse(frame.timelineTruncated)
+            assertFalse(frame.canRetryTimeline)
+            assertTrue(frame.agentQuestions.isEmpty())
+            assertFalse(frame.agentQuestionsTruncated)
+            assertNull(frame.questionNavigationEpoch)
+            assertTrue(frame.turnFileChangesByGeneration.isEmpty())
+        }
     }
 
-    @Test fun 仅有正文需要腾出空间时保留原身份版本和回执重发() {
-        val dto = retryState()
+    @Test fun 共享帧只发布活动会话问卷且超限补发仍保留身份回执和权威补丁() {
+        val state = retryState()
+        val entry = replyEntry()
+        val (first, retry) = sendStateWithFallback(state, listOf(entry), entry.key).map { it.decodeStateFrame() }
+
+        assertEquals(requireNotNull(state.activeThread), first.agentQuestions.single().conversationId)
+        assertEquals(state.questionNavigationEpoch, first.questionNavigationEpoch)
+        val firstEntry = first.timeline.single()
+        val firstExecution = firstEntry.executionSteps.single().fileChanges.single()
+        val firstTool = requireNotNull(firstEntry.timelineSteps.single().tool).fileChanges.single()
+        assertEquals("old", firstExecution.oldText)
+        assertEquals("new", firstExecution.newText)
+        assertEquals(changedFile.unifiedDiff, firstTool.unifiedDiff)
+        assertEquals(changedFile.unifiedDiff, first.turnFileChangesByGeneration.getValue("turn-1").files.single().unifiedDiff)
+        listOf(first, retry).forEach { frame ->
+            assertEquals(state.revision, frame.revision)
+            assertEquals(state.account, frame.account)
+            assertEquals(state.sessionId, frame.sessionId)
+            assertEquals(state.activeThread, frame.activeThread)
+            assertEquals(state.sendReceipt, frame.sendReceipt)
+            assertEquals(state.handoff, frame.handoff)
+            assertEquals(state.draft, frame.draft)
+        }
+        assertTrue(retry.timelineTruncated)
+        assertTrue(retry.timeline.isEmpty())
+        assertTrue(retry.agentQuestionsTruncated)
+        assertTrue(retry.agentQuestions.isEmpty())
+        assertTrue(retry.bridgeContentOmitted)
+        val summary = retry.turnFileChangesByGeneration.getValue("turn-1")
+        assertTrue(summary.authoritativeTurnDiff)
+        assertEquals(changedFile.path, summary.files.single().path)
+        assertNull(summary.files.single().unifiedDiff)
+        assertEquals(state.turnFileChangesByGeneration.getValue("turn-empty"), retry.turnFileChangesByGeneration["turn-empty"])
+    }
+
+    private fun retryState() = AssistantStateDto(
+        revision = 42L, connected = true, account = AssistantAccountDto(profileId = "profile", accountId = "account"),
+        sessionId = "assistant-session", activeThread = "conversation", generationId = "turn-1", draft = "draft",
+        questionNavigationEpoch = 4L, agentQuestions = listOf(question("conversation"), question("other-conversation")),
+        turnFileChangesByGeneration = turnChanges.mapValues { it.value.toAssistantDto() },
+        sendReceipt = AssistantSendReceiptDto("request", "sent-message"),
+        handoff = AssistantHandoffDto(handoffId = "handoff", state = "PREPARED", conversationId = "conversation"),
+    )
+
+    private fun replyEntry(): TimelineEntry {
+        val edit = NativeExecutionStep("edit", "edit-event", "edit", "{}", fileChanges = listOf(
+            FileChangeEntry(path = "raw.txt", kind = FileChangeKind.MODIFY, oldText = "old", newText = "new"),
+        ))
+        val patch = NativeExecutionStep("patch", "patch-event", "apply_patch", "{}", fileChanges = listOf(changedFile))
+        return TimelineEntry(
+            key = "reply", sender = "assistant", text = "streaming answer", isUser = false, timestamp = 1L,
+            pendingAcceptance = false, batchGroupId = null, isStreaming = true, generationId = "turn-1",
+            executionSteps = listOf(edit), timelineSteps = listOf(ExecutionTimelineStep.ToolCallStep(patch)),
+        )
+    }
+
+    private fun question(conversationId: String) = AgentQuestionCard(
+        AgentQuestionId("question-$conversationId"), conversationId,
+        AgentQuestionForm(questions = listOf(AgentQuestionItem("item", "Confirm conversation"))), requestedAt = 1L, canSubmit = true,
+    )
+
+    private fun sendStateWithFallback(state: AssistantStateDto, entries: List<TimelineEntry>, protectedReplyId: String?): List<Message> {
         val frames = mutableListOf<Message>()
-        var sendFailures = 0
-        publishAssistantStateFrame(dto, "token", turnChanges, send = {
-            frames.add(it)
+        sendAssistantStateFrame(TOKEN, state, entries, protectedReplyId, send = {
+            frames += it
             if (frames.size == 1) throw TransactionTooLargeException()
-        }) { sendFailures++ }
+        }) { error("容量受限不能移除客户端") }
 
         assertEquals(2, frames.size)
-        assertEquals(0, sendFailures)
         frames.forEach { frame ->
             assertEquals(setOf("version", "token", "state"), frame.data.keySet())
             assertEquals(ASSISTANT_BRIDGE_VERSION, frame.data.getInt("version"))
-            assertEquals("token", frame.data.getString("token"))
+            assertEquals(TOKEN, frame.data.getString("token"))
         }
-        val (first, retry) = frames.map { it.decodeStateFrame() }
-        assertEquals(dto.revision, first.revision)
-        assertEquals(dto.sendReceipt, first.sendReceipt)
-        assertEquals(dto.handoff, first.handoff)
-        val firstEntry = first.timeline.single()
-        val firstExecution = firstEntry.executionSteps.single()
-        val firstToolCall = firstEntry.timelineSteps.single()
-        val firstTool = requireNotNull(firstToolCall.tool)
-        assertEquals("old", firstExecution.fileChanges.single().oldText)
-        assertEquals("new", firstExecution.fileChanges.single().newText)
-        assertEquals(changedFile.unifiedDiff, firstTool.fileChanges.single().unifiedDiff)
-        assertEquals(changedFile.unifiedDiff, first.turnFileChangesByGeneration.getValue("turn-1").files.single().unifiedDiff)
-        assertEquals(
-            first.copy(
-                timeline = listOf(firstEntry.copy(
-                    executionSteps = listOf(firstExecution.withoutFileBodies()),
-                    timelineSteps = listOf(firstToolCall.copy(tool = firstTool.withoutFileBodies())),
-                )),
-                turnFileChangesByGeneration = first.turnFileChangesByGeneration.mapValues { (_, summary) ->
-                    summary.copy(files = summary.files.map { it.withoutBody() })
-                },
-            ),
-            retry,
-        )
-        assertTrue(retry.turnFileChangesByGeneration.getValue("turn-empty").authoritativeTurnDiff)
+        return frames
     }
 
-    private fun retryState(): AssistantStateDto {
-        val fileWithText = AssistantFileChangeDto(path = "raw.txt", kind = "MODIFY", oldText = "old", newText = "new")
-        val fileWithDiff = AssistantFileChangeDto(path = "tool.txt", kind = "MODIFY", unifiedDiff = changedFile.unifiedDiff)
-        val execution = AssistantExecutionStepDto(stepId = "edit", toolName = "edit", fileChanges = listOf(fileWithText))
-        val toolCall = AssistantTimelineStepDto("tool_call", "patch", tool = execution.copy(
-            stepId = "patch", toolName = "apply_patch", fileChanges = listOf(fileWithDiff),
-        ))
-        val entry = AssistantTimelineEntryDto(
-            id = "reply", text = "streaming answer", streaming = true, generationId = "turn-1",
-            executionSteps = listOf(execution), timelineSteps = listOf(toolCall),
-        )
-        return AssistantStateDto(
-            revision = 42L, connected = true, account = AssistantAccountDto(profileId = "profile", accountId = "account"),
-            sessionId = "assistant-session", activeThread = "conversation", generationId = "turn-1", draft = "draft",
-            timeline = listOf(entry), sendReceipt = AssistantSendReceiptDto("request", "sent-message"),
-            handoff = AssistantHandoffDto(handoffId = "handoff", state = "PREPARED", conversationId = "conversation"),
-        )
+    @Test fun 普通远端异常不重发也不移除客户端() {
+        assertSendFailure(attemptsExpected = 1, dropsExpected = 0) { RemoteException() }
     }
 
-    @Test fun 普通发送异常不重发并触发现有清理() {
-        assertSendFailure(attemptsExpected = 1, failuresExpected = 1) { RemoteException() }
+    @Test fun 已死亡的客户端立即移除且不重发() {
+        assertSendFailure(attemptsExpected = 1, dropsExpected = 1) { DeadObjectException() }
     }
 
-    @Test fun 两次超限只重发一次并保留客户端() {
-        assertSendFailure(attemptsExpected = 2, failuresExpected = 0) { TransactionTooLargeException() }
+    @Test fun 两次超限只补发一次并保留客户端() {
+        assertSendFailure(attemptsExpected = 2, dropsExpected = 0) { TransactionTooLargeException() }
     }
 
-    private fun assertSendFailure(attemptsExpected: Int, failuresExpected: Int, failure: () -> RemoteException) {
+    private fun assertSendFailure(attemptsExpected: Int, dropsExpected: Int, failure: () -> RemoteException) {
         var attempts = 0
-        var sendFailures = 0
-        publishAssistantStateFrame(AssistantStateDto(sessionReady = true), "token", turnChanges, send = {
+        var dropped = 0
+        sendAssistantStateFrame(TOKEN, AssistantStateDto(sessionReady = true), emptyList(), null, send = {
             attempts++
             throw failure()
-        }) { sendFailures++ }
+        }) { dropped++ }
         assertEquals(attemptsExpected, attempts)
-        assertEquals(failuresExpected, sendFailures)
-    }
-
-    @Test fun 实际发送超限后仍保留会话回执和权威补丁元数据() {
-        val state = retryState().copy(turnFileChangesByGeneration = turnChanges.mapValues { it.value.toAssistantDto() })
-        val frames = mutableListOf<Message>()
-        var dropped = false
-        sendAssistantStateFrame("token", state, decodeTimeline(state), "reply", send = { frame ->
-            frames += frame
-            if (frames.size == 1) throw TransactionTooLargeException()
-        }) { dropped = true }
-
-        assertFalse(dropped)
-        assertEquals(2, frames.size)
-        val (primary, fallback) = frames.map { it.decodeStateFrame() }
-        assertEquals(changedFile.unifiedDiff, primary.turnFileChangesByGeneration.getValue("turn-1").files.single().unifiedDiff)
-        assertEquals(state.revision, fallback.revision)
-        assertEquals(state.sendReceipt, fallback.sendReceipt)
-        assertEquals(state.handoff, fallback.handoff)
-        assertTrue(fallback.bridgeContentOmitted)
-        val summary = fallback.turnFileChangesByGeneration.getValue("turn-1")
-        assertTrue(summary.authoritativeTurnDiff)
-        assertNull(summary.files.single().unifiedDiff)
-        assertEquals(state.turnFileChangesByGeneration.getValue("turn-empty"), fallback.turnFileChangesByGeneration["turn-empty"])
-    }
-
-    @Test fun 实际发送区分暂时的远端失败和已死亡的客户端() {
-        val state = AssistantStateDto(sessionReady = true)
-        var dropped = 0
-        sendAssistantStateFrame("token", state, emptyList(), null, send = { throw RemoteException() }) { dropped++ }
-        assertEquals(0, dropped)
-        sendAssistantStateFrame("token", state, emptyList(), null, send = { throw DeadObjectException() }) { dropped++ }
-        assertEquals(1, dropped)
+        assertEquals(dropsExpected, dropped)
     }
 
     private fun Message.decodeStateFrame() = requireNotNull(decodeState(requireNotNull(data.getString("state"))))
-
-    private fun AssistantExecutionStepDto.withoutFileBodies() = copy(fileChanges = fileChanges.map { it.withoutBody() })
-
-    private fun AssistantFileChangeDto.withoutBody() = copy(unifiedDiff = null, oldText = null, newText = null)
 
     private val changedFile = FileChangeEntry(
         path = "src/current.txt",
@@ -403,4 +409,8 @@ class AssistantBridgeServiceTest {
         "turn-1" to TurnFileChangeSummary(listOf(changedFile), 2, 1, authoritativeTurnDiff = true),
         "turn-empty" to TurnFileChangeSummary(emptyList(), null, null, authoritativeTurnDiff = true),
     )
+
+    private companion object {
+        const val TOKEN = "b3f3d35f-3138-4fb9-bf73-e8115d612859"
+    }
 }

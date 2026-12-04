@@ -110,7 +110,7 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
     }
 
     @Test
-    fun `ACP 历史确认后权限状态自动升级且旧宿主拒绝后永久隐藏`(): Unit = runBlocking {
+    fun `ACP 协商后展示权限入口 历史回填预设且宿主拒绝后隐藏`(): Unit = runBlocking {
         connection.primaryCapabilities = setOf("agent.acp.v1", "agent.acp.pi.v1")
         val historyRequested = CompletableDeferred<Unit>()
         val releaseHistory = CompletableDeferred<Unit>()
@@ -123,9 +123,8 @@ class RemoteRuntimeRedesignQuickControlTest : RemoteRuntimeRedesignTestSupport()
         val channel = connection.channel(PRIMARY)
         try {
             withTimeout(TEST_TIMEOUT) { historyRequested.await() }
-            awaitQuick { it.snapshot.permission?.supported == false }
-            runtime.selectPermissionPreset("workspace-write").finish()
-            assertTrue(channel.calls.none { it.endpoint == "dsh/selectPermission" })
+            awaitQuick { it.snapshot.permission?.supported == true }
+            assertTrue(channel.calls.any { it.endpoint == "initialize" })
         } finally {
             releaseHistory.complete(Unit)
         }

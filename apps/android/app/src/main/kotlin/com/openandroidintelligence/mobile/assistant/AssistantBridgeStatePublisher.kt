@@ -28,13 +28,15 @@ internal fun sendAssistantStateFrame(
     send: (Message) -> Unit,
     onClientDied: () -> Unit,
 ) {
+    val state = dto.isolateConversationContent()
+    val visibleEntries = if (state.sessionReady) entries else emptyList()
     try {
-        val frame = AssistantStateFrames.build(token, dto, entries, protectedMessageId) ?: return
+        val frame = AssistantStateFrames.build(token, state, visibleEntries, protectedMessageId) ?: return
         try {
             send(frame)
         } catch (failure: TransactionTooLargeException) {
             Log.w(ASSISTANT_BRIDGE_LOG_TAG, "ASSISTANT_STATE_TRANSACTION_TOO_LARGE", failure)
-            val fallback = AssistantStateFrames.fallback(token, dto, entries.isNotEmpty()) ?: return
+            val fallback = AssistantStateFrames.fallback(token, state, visibleEntries.isNotEmpty()) ?: return
             send(fallback)
         }
     } catch (failure: DeadObjectException) {
@@ -45,6 +47,22 @@ internal fun sendAssistantStateFrame(
     } catch (failure: JSONException) {
         Log.w(ASSISTANT_BRIDGE_LOG_TAG, "ASSISTANT_STATE_ENCODE_FAILED", failure)
     }
+}
+
+/** 首帧与补发帧共用同一份会话投影，未共享时丢弃残留的会话内容。 */
+private fun AssistantStateDto.isolateConversationContent(): AssistantStateDto {
+    if (sessionReady) {
+        return copy(agentQuestions = agentQuestions.filter { it.conversationId == activeThread })
+    }
+    return copy(
+        timeline = emptyList(),
+        timelineTruncated = false,
+        canRetryTimeline = false,
+        questionNavigationEpoch = null,
+        agentQuestions = emptyList(),
+        agentQuestionsTruncated = false,
+        turnFileChangesByGeneration = emptyMap(),
+    )
 }
 
 internal fun WorkbenchUiState.assistantTimelineRetryAvailable(): Boolean =

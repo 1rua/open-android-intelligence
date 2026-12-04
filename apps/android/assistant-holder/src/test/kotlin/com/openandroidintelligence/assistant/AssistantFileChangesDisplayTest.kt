@@ -10,6 +10,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.assistant.AssistantStateDto
 import com.openandroidintelligence.conversation.assistant.AssistantStateFrames
 import com.openandroidintelligence.conversation.assistant.AssistantWireBudget
@@ -61,10 +62,10 @@ class AssistantFileChangesDisplayTest {
         assertTrue(preview.files.size in 1 until excess.size + 1)
         val truncationNotice = RuntimeEnvironment.getApplication().getString(UiR.string.assistant_bridge_content_omitted)
 
-        withRenderedAssistantSessionContent(compose, state) {
+        withRenderedAssistantSessionContent(compose, state, viewportHeight = 840.dp) {
             compose.onNodeWithText(truncationNotice).assertIsDisplayed()
             compose.onNodeWithText(reply.text).assertIsDisplayed()
-            openFirstFileAndAssertDiff()
+            openFirstRetainedFile()
             compose.onNode(
                 hasText("tool-only.kt") and hasAnyAncestor(hasTestTag(FileDiffSheetTags.FILE_CHIP_ROW)),
             ).assertDoesNotExist()
@@ -90,17 +91,19 @@ class AssistantFileChangesDisplayTest {
         assertTrue(state.timelineTruncated)
         assertEquals(recent.unifiedDiff, state.turnFileChangesByGeneration.getValue(LATEST).files.single().unifiedDiff)
 
-        withRenderedAssistantSessionContent(compose, state) { openFirstFileAndAssertDiff() }
+        withRenderedAssistantSessionContent(compose, state) {
+            openFirstRetainedFile()
+            compose.onNodeWithTag(FileDiffSheetTags.DIFF_LIST).assertIsDisplayed()
+            compose.onNodeWithTag(FileDiffSheetTags.EMPTY_DIFF).assertDoesNotExist()
+        }
     }
 
-    private fun openFirstFileAndAssertDiff() {
+    private fun openFirstRetainedFile() {
         val retainedFile = hasText(FINAL_PATH.substringAfterLast('/'))
         compose.onNode(hasTestTag(TurnFileChangesCardTags.CARD) and hasAnyDescendant(retainedFile)).assertIsDisplayed()
         compose.onNode(hasTestTag(TurnFileChangesCardTags.fileRow(0)) and (retainedFile or hasAnyDescendant(retainedFile)))
             .performClick()
         compose.onNodeWithTag(FileDiffSheetTags.SELECTED_PATH).assertTextContains(FINAL_PATH)
-        compose.onNodeWithTag(FileDiffSheetTags.DIFF_LIST).assertIsDisplayed()
-        compose.onNodeWithTag(FileDiffSheetTags.EMPTY_DIFF).assertDoesNotExist()
     }
 
     private fun oldSummary(index: Int): Pair<String, TurnFileChangeSummary> {
