@@ -60,6 +60,8 @@
     <string name="conv_failure_close">Close</string>
 
     <string name="conv_workspace_switch_cd">Switch to workspace %1$s</string>
+    <string name="conv_workspace_no_sessions">No sessions in this workspace</string>
+    <string name="conv_workspace_empty_switch_hint">Tap to switch to this workspace</string>
 
     <!-- Agent 问答时间线卡 -->
     <string name="agent_question_title">Question from the agent</string>

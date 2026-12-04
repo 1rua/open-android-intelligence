@@ -1,6 +1,8 @@
 package com.openandroidintelligence.conversation.workbench
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -114,9 +116,7 @@ fun CommandAutocompletePopup(
     var lastQuery by remember { mutableStateOf(query) }
 
     if (query != lastQuery) {
-        if (!query.startsWith("/") || (lastQuery.startsWith("/") && query.length < lastQuery.length)) {
-            dismissedLocally = false
-        }
+        if (shouldResetCommandDismissal(lastQuery, query)) dismissedLocally = false
         lastQuery = query
     }
 
@@ -125,31 +125,12 @@ fun CommandAutocompletePopup(
 
     AnimatedVisibility(
         visible = isVisible,
-        enter = if (reduced) {
-            // 减少动态也要有一次淡化：直接出现比 150ms 渐变更生硬，也更难察觉上下文变化。
-            fadeIn(animationSpec = MotionSpecs.reducedFade())
-        } else {
-            fadeIn(
-                animationSpec = MotionSpecs.effectsFast(false),
-            ) + slideInVertically(
-                animationSpec = MotionSpecs.spatialFast(false),
-                initialOffsetY = { risePx },
-            )
-        },
-        exit = if (reduced) {
-            fadeOut(animationSpec = MotionSpecs.reducedFade())
-        } else {
-            fadeOut(
-                animationSpec = MotionSpecs.effectsFast(false),
-            ) + slideOutVertically(
-                animationSpec = MotionSpecs.spatialFast(false),
-                targetOffsetY = { risePx },
-            )
-        },
+        enter = commandMenuEnterTransition(reduced, risePx),
+        exit = commandMenuExitTransition(reduced, risePx),
         modifier = modifier,
     ) {
         Surface(
-            shape = RoundedCornerShape(AppRadius.Medium),
+            shape = RoundedCornerShape(AppRadius.Card),
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             tonalElevation = 2.dp,
             shadowElevation = 4.dp,
@@ -158,64 +139,106 @@ fun CommandAutocompletePopup(
                 .padding(horizontal = Dimensions.SpaceMedium)
                 .heightIn(max = Dimensions.CommandMenuHeight),
         ) {
-            val matchedCommands = remember(commands, query) {
-                filterCommands(commands, query)
-            }
+            val matchedCommands = remember(commands, query) { filterCommands(commands, query) }
+            CommandAutocompletePopupContent(
+                catalogStatus = catalogStatus,
+                matchedCommands = matchedCommands,
+                retryAvailable = retryAvailable,
+                onRetry = onRetry,
+                onSelect = { selectedCmd ->
+                    dismissedLocally = true
+                    onSelect(selectedCmd)
+                    onDismissRequest?.invoke()
+                },
+            )
+        }
+    }
+}
 
-            Box(
+private fun shouldResetCommandDismissal(lastQuery: String, query: String): Boolean =
+    !query.startsWith("/") || (lastQuery.startsWith("/") && query.length < lastQuery.length)
+
+private fun commandMenuEnterTransition(reduced: Boolean, risePx: Int): EnterTransition =
+    if (reduced) {
+        // 减少动态也要有一次淡化：直接出现比 150ms 渐变更生硬，也更难察觉上下文变化。
+        fadeIn(animationSpec = MotionSpecs.reducedFade())
+    } else {
+        fadeIn(animationSpec = MotionSpecs.effectsFast(false)) + slideInVertically(
+            animationSpec = MotionSpecs.spatialFast(false),
+            initialOffsetY = { risePx },
+        )
+    }
+
+private fun commandMenuExitTransition(reduced: Boolean, risePx: Int): ExitTransition =
+    if (reduced) {
+        fadeOut(animationSpec = MotionSpecs.reducedFade())
+    } else {
+        fadeOut(animationSpec = MotionSpecs.effectsFast(false)) + slideOutVertically(
+            animationSpec = MotionSpecs.spatialFast(false),
+            targetOffsetY = { risePx },
+        )
+    }
+
+@Composable
+private fun CommandAutocompletePopupContent(
+    catalogStatus: String?,
+    matchedCommands: List<AgentCommand>,
+    retryAvailable: Boolean,
+    onRetry: (() -> Unit)?,
+    onSelect: (String) -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(Dimensions.SpaceSmall),
+    ) {
+        when {
+            catalogStatus != null -> CommandCatalogStatusRow(catalogStatus, retryAvailable, onRetry)
+            matchedCommands.isEmpty() -> Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(Dimensions.SpaceSmall),
+                    .padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceCompact),
+                contentAlignment = Alignment.CenterStart,
             ) {
-                if (catalogStatus != null) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = Dimensions.SpaceCompact, end = Dimensions.SpaceTiny, top = 2.dp, bottom = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = catalogStatus,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (retryAvailable && onRetry != null) {
-                            TextButton(onClick = onRetry) { Text("重试") }
-                        }
-                    }
-                } else if (matchedCommands.isEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceCompact),
-                        contentAlignment = Alignment.CenterStart,
-                    ) {
-                        Text(
-                            text = "Agent 目录中没有匹配命令，回车可原样发送",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                } else {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
-                    ) {
-                        items(matchedCommands, key = { it.command }) { command ->
-                            CommandItemRow(
-                                command = command,
-                                onSelect = { selectedCmd ->
-                                    dismissedLocally = true
-                                    onSelect(selectedCmd)
-                                    onDismissRequest?.invoke()
-                                },
-                            )
-                        }
-                    }
+                Text(
+                    text = "Agent 目录中没有匹配命令，回车可原样发送",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            else -> LazyColumn(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
+            ) {
+                items(matchedCommands, key = { it.command }) { command ->
+                    CommandItemRow(command = command, onSelect = onSelect)
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun CommandCatalogStatusRow(
+    catalogStatus: String,
+    retryAvailable: Boolean,
+    onRetry: (() -> Unit)?,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = Dimensions.SpaceCompact, end = Dimensions.SpaceTiny, top = 2.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = catalogStatus,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f),
+        )
+        if (retryAvailable && onRetry != null) {
+            TextButton(onClick = onRetry) { Text("重试") }
         }
     }
 }

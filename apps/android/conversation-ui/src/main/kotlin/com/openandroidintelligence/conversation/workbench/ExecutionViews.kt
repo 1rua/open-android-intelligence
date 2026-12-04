@@ -52,122 +52,6 @@ import com.openandroidintelligence.ui.design.isReduced
 import com.openandroidintelligence.ui.resources.R as UiR
 
 /**
- * 单条助手消息的正文内容（附件、元数据、复制由宿主渲染，规格 §4.4）。
- *
- * - 正文为空且仍在流式：只显示流式光标；
- * - 正文为空、已结束且无步骤：不渲染占位空气泡；
- * - 没有执行块：保持既有 [MarkdownDocumentView] 的普通正文渲染；
- * - 有执行块时使用默认收起的过程卡，展开后仍按真实顺序渲染，最终正文独立显示。
- */
-@Composable
-fun AssistantMessageContent(
-    entry: TimelineEntry,
-    modifier: Modifier = Modifier,
-    presentations: StreamingPresentationRegistry? = null,
-) {
-    val text = entry.text
-    if (text.isBlank() && !entry.hasExecutionSteps && !entry.hasReasoningSteps) {
-        if (entry.isStreaming && (presentations == null || presentations.frameFor(entry)?.active == true)) {
-            StreamingCursor(
-                modifier = modifier.padding(vertical = Dimensions.SpaceTiny),
-            )
-        }
-        return
-    }
-
-    if (!entry.hasPotentialExecutionBlocks()) {
-        StreamingReplyBody(entry, presentations, modifier = modifier) { shownBlocks, presenting ->
-            MarkdownDocumentView(blocks = shownBlocks, isStreaming = presenting)
-        }
-        return
-    }
-
-    val entryStreaming = entry.isStreaming && entry.executionGenerationState?.isTerminal() != true
-    val orderedBlocks = remember(entry) { entry.orderedAssistantBlocks() }
-
-    val lastExecutionIndex = orderedBlocks.indexOfLast { isExecutionBlock(it.block) }
-    if (lastExecutionIndex < 0) {
-        StreamingReplyBody(entry, presentations, modifier = modifier) { shownBlocks, presenting ->
-            MarkdownDocumentView(blocks = shownBlocks, isStreaming = presenting)
-        }
-        return
-    }
-
-    val stepBlocks = remember(orderedBlocks, lastExecutionIndex) {
-        orderedBlocks.subList(0, lastExecutionIndex + 1)
-    }
-    val finalBlocks = remember(orderedBlocks, lastExecutionIndex) {
-        if (lastExecutionIndex + 1 < orderedBlocks.size) {
-            orderedBlocks.subList(lastExecutionIndex + 1, orderedBlocks.size)
-                .map { it.block }
-                .filter { it !is TimelineBlock.Paragraph || it.text.isNotBlank() }
-        } else {
-            emptyList()
-        }
-    }
-    val groups = remember(stepBlocks) { groupRealtimeOrderedBlocks(stepBlocks) }
-    val toolCallCount = remember(stepBlocks) { stepBlocks.count { it is OrderedTimelineBlock.ToolCall } }
-    val hasFailure = remember(stepBlocks, entryStreaming) {
-        stepBlocks.any { item ->
-            when (item) {
-                is OrderedTimelineBlock.ToolCall -> {
-                    val stepStreaming = item.entryStreamingOverride ?: entryStreaming
-                    !item.block.isSuccess || (item.block.isRunning && !stepStreaming)
-                }
-                is OrderedTimelineBlock.Thought -> !item.block.isComplete && !entryStreaming
-                else -> false
-            }
-        }
-    }
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-    ) {
-        val lastStep = stepBlocks.last()
-        val lastShowsLiveIndicator = when (lastStep) {
-            is OrderedTimelineBlock.Thought -> entryStreaming && !lastStep.block.isComplete
-            is OrderedTimelineBlock.ToolCall -> lastStep.hasVisibleCard && lastStep.block.isRunningForDisplay(
-                lastStep.entryStreamingOverride ?: entryStreaming,
-            )
-            is OrderedTimelineBlock.Other -> false
-        }
-        ObserveOrderedStepTimings(entry.key, groups, entryStreaming)
-        TurnProcessCollapseCard(
-            segmentKey = entry.key,
-            toolCallCount = toolCallCount,
-            hasFailure = hasFailure,
-            streamingWithoutFinalAnswer = entryStreaming && finalBlocks.isEmpty(),
-            lastShowsLiveIndicator = lastShowsLiveIndicator,
-        ) { allowChildEntrance ->
-            OrderedRealtimeGroupsContent(
-                entryKey = entry.key,
-                groups = groups,
-                entryStreaming = entryStreaming,
-                allowChildEntrance = allowChildEntrance,
-                presentations = presentations,
-            )
-        }
-
-        if (finalBlocks.isNotEmpty()) {
-            // 尾部最终回答保持非紧凑正文样式，并接入 StreamingReplyBody 流式逐字渐显与触觉反馈。
-            if (presentations != null) {
-                StreamingReplyBody(entry, presentations, finalOnly = true) { shownBlocks, presenting ->
-                    MarkdownDocumentView(
-                        blocks = if (shownBlocks.isNotEmpty() || presenting) shownBlocks else finalBlocks,
-                        isStreaming = presenting,
-                    )
-                }
-            } else {
-                MarkdownDocumentView(
-                    blocks = finalBlocks,
-                    isStreaming = entryStreaming,
-                )
-            }
-        }
-    }
-}
-
-/**
  * 历史与实时执行段共用默认收起的过程卡。展开后按 [AssistantExecutionRun.steps] 的顺序
  * 显示思考、已命名工具、中间叙述与过程附件，最终回答仍独立显示。
  */
@@ -233,7 +117,7 @@ fun AssistantExecutionTurnBody(
  * `rememberExpandChevronRotation`），展开状态随 [segmentKey] 持久化避免滚动回收丢失。
  */
 @Composable
-private fun TurnProcessCollapseCard(
+internal fun TurnProcessCollapseCard(
     segmentKey: String,
     toolCallCount: Int,
     hasFailure: Boolean,
@@ -242,14 +126,48 @@ private fun TurnProcessCollapseCard(
     content: @Composable ColumnScope.(allowChildEntrance: Boolean) -> Unit,
 ) {
     val reduceMotion = LocalMotionPolicy.current.isReduced
-    val stateColors = LocalAppStateColors.current
     var expanded by rememberSaveable(segmentKey) { mutableStateOf(false) }
     val bodyEntranceGate = remember(segmentKey) { ProcessBodyEntranceGate() }
     val tracker = LocalToolCardRevealTracker.current
     val animateEntrance = remember(tracker, segmentKey) {
         tracker?.consumeProcessEntranceAnimation(segmentKey) == true
     }
+    val chevronRotation = rememberExpandChevronRotation(expanded, reduceMotion, label = "turn-process-chevron")
 
+    ExecutionCardEntrance(cardKey = segmentKey, animateEntrance = animateEntrance, modifier = Modifier.fillMaxWidth()) {
+        M3ExpandableExpressiveCard(
+            expanded = expanded,
+            onExpandedChange = { bodyEntranceGate.reset(); expanded = it },
+            modifier = Modifier
+                .fillMaxWidth()
+                .onGloballyPositioned { bodyEntranceGate.cardCoordinates = it }
+                .testTag(processRevealKey(segmentKey)),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
+            collapsedCornerRadius = AppRadius.Card,
+            expandedCornerRadius = AppRadius.Card,
+            pressedCornerRadius = AppRadius.Large,
+            toggleClickLabel = stringResource(
+                if (expanded) UiR.string.conv_turn_process_collapse_label else UiR.string.conv_turn_process_expand_label,
+            ),
+            toggleStateDescription = stringResource(
+                if (expanded) UiR.string.conv_turn_process_state_expanded else UiR.string.conv_turn_process_state_collapsed,
+            ),
+            header = { TurnProcessCollapseHeader(toolCallCount, hasFailure, chevronRotation) },
+            expandedContent = {
+                TurnProcessCollapseBody(expanded, bodyEntranceGate) { content(expanded && bodyEntranceGate.fullyOpen) }
+            },
+        )
+    }
+    if (streamingWithoutFinalAnswer && (!expanded || !lastShowsLiveIndicator)) {
+        StreamingCursor(modifier = Modifier.padding(top = Dimensions.SpaceTiny))
+    }
+}
+
+@Composable
+private fun TurnProcessCollapseHeader(toolCallCount: Int, hasFailure: Boolean, chevronRotation: Float) {
+    val stateColors = LocalAppStateColors.current
     val title = if (toolCallCount >= 1) {
         pluralStringResource(UiR.plurals.conv_turn_process_tool_calls, toolCallCount, toolCallCount)
     } else {
@@ -261,103 +179,56 @@ private fun TurnProcessCollapseCard(
         else -> Icons.Default.Psychology
     }
     val leadingTint = if (hasFailure) stateColors.warning else MaterialTheme.colorScheme.onSurfaceVariant
-    val chevronRotation = rememberExpandChevronRotation(
-        expanded = expanded,
-        reduced = reduceMotion,
-        label = "turn-process-chevron",
-    )
-
-    ExecutionCardEntrance(
-        cardKey = segmentKey,
-        animateEntrance = animateEntrance,
-        modifier = Modifier.fillMaxWidth(),
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceSmall),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
     ) {
-        M3ExpandableExpressiveCard(
-            expanded = expanded,
-            onExpandedChange = {
-                bodyEntranceGate.reset()
-                expanded = it
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .onGloballyPositioned { bodyEntranceGate.cardCoordinates = it }
-                .testTag(processRevealKey(segmentKey)),
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            contentColor = MaterialTheme.colorScheme.onSurface,
-            border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
-            collapsedCornerRadius = AppRadius.Compact,
-            expandedCornerRadius = AppRadius.Medium,
-            pressedCornerRadius = AppRadius.Medium,
-            toggleClickLabel = stringResource(
-                if (expanded) UiR.string.conv_turn_process_collapse_label else UiR.string.conv_turn_process_expand_label,
-            ),
-            toggleStateDescription = stringResource(
-                if (expanded) UiR.string.conv_turn_process_state_expanded else UiR.string.conv_turn_process_state_collapsed,
-            ),
-            header = {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceSmall),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-                ) {
-                    Icon(
-                        imageVector = leadingIcon,
-                        contentDescription = null,
-                        tint = leadingTint,
-                        modifier = Modifier.size(Dimensions.SmallIcon),
-                    )
-                    Text(
-                        text = title,
-                        style = AppTextStyles.Thought,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Icon(
-                        imageVector = Icons.Default.ExpandMore,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier
-                            .size(Dimensions.SmallIcon)
-                            .rotate(chevronRotation),
-                    )
-                }
-            },
-            expandedContent = {
-                Column(
-                    modifier = Modifier.fillMaxWidth().onGloballyPositioned {
-                        if (expanded) bodyEntranceGate.onBodyPositioned(it)
-                    },
-                    verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(Dimensions.StrokeHairline)
-                            .background(MaterialTheme.colorScheme.outlineVariant),
-                    )
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(
-                                start = Dimensions.SpaceCompact,
-                                end = Dimensions.SpaceCompact,
-                                bottom = Dimensions.SpaceCompact,
-                            ),
-                        verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-                    ) {
-                        content(expanded && bodyEntranceGate.fullyOpen)
-                    }
-                }
-            },
+        Icon(leadingIcon, contentDescription = null, tint = leadingTint, modifier = Modifier.size(Dimensions.SmallIcon))
+        Text(
+            text = title,
+            style = AppTextStyles.Thought,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Icon(
+            imageVector = Icons.Default.ExpandMore,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(Dimensions.SmallIcon).rotate(chevronRotation),
         )
     }
+}
 
-    if (streamingWithoutFinalAnswer && (!expanded || !lastShowsLiveIndicator)) {
-        StreamingCursor(modifier = Modifier.padding(top = Dimensions.SpaceTiny))
+@Composable
+private fun TurnProcessCollapseBody(
+    expanded: Boolean,
+    bodyEntranceGate: ProcessBodyEntranceGate,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth().onGloballyPositioned {
+            if (expanded) bodyEntranceGate.onBodyPositioned(it)
+        },
+        verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(Dimensions.StrokeHairline)
+                .background(MaterialTheme.colorScheme.outlineVariant),
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = Dimensions.SpaceCompact, end = Dimensions.SpaceCompact, bottom = Dimensions.SpaceCompact),
+            verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+            content = content,
+        )
     }
 }
 
@@ -448,7 +319,7 @@ private fun ExecutionStepsList(
 }
 
 @Composable
-private fun OrderedRealtimeGroupsContent(
+internal fun OrderedRealtimeGroupsContent(
     entryKey: String,
     groups: List<RealtimeGroup>,
     entryStreaming: Boolean,
@@ -459,57 +330,62 @@ private fun OrderedRealtimeGroupsContent(
     groups.forEachIndexed { groupIndex, group ->
         when (group) {
             is RealtimeGroup.Card -> {
-                val item = group.item
-                if (item is OrderedTimelineBlock.ToolCall && !item.hasVisibleCard) return@forEachIndexed
-                val timingKey = group.timingKey(entryKey)
-                val currentThoughtKey = if (item is OrderedTimelineBlock.Thought) {
-                    "$entryKey:thought:${thoughtOrdinal++}"
-                } else null
-                key(timingKey) {
-                    when (item) {
-                        is OrderedTimelineBlock.Thought -> MarkdownThoughtBlockView(
-                            block = item.block,
-                            isStreaming = entryStreaming,
-                            timingKey = timingKey,
-                            thoughtKey = currentThoughtKey,
-                            presentations = presentations,
-                            observeTiming = false,
-                        )
-
-                        is OrderedTimelineBlock.ToolCall -> MarkdownToolCallView(
-                            block = item.block,
-                            isStreaming = item.entryStreamingOverride ?: entryStreaming,
-                            timingKey = timingKey,
-                            animateEntrance = if (allowChildEntrance) null else false,
-                            observeTiming = false,
-                        )
-
-                        is OrderedTimelineBlock.Other -> Unit
-                    }
-                }
+                val thoughtKey = if (group.item is OrderedTimelineBlock.Thought) "$entryKey:thought:${thoughtOrdinal++}" else null
+                OrderedRealtimeCardItem(entryKey, group, thoughtKey, entryStreaming, allowChildEntrance, presentations)
             }
 
             is RealtimeGroup.Narrative -> key("$entryKey:narrative:$groupIndex") {
-                CompositionLocalProvider(
-                    LocalMarkdownCompact provides true,
-                ) {
-                    MarkdownDocumentView(
-                        blocks = group.blocks,
-                        isStreaming = false,
-                    )
+                CompositionLocalProvider(LocalMarkdownCompact provides true) {
+                    MarkdownDocumentView(blocks = group.blocks, isStreaming = false)
                 }
             }
         }
     }
 }
 
+@Composable
+private fun OrderedRealtimeCardItem(
+    entryKey: String,
+    group: RealtimeGroup.Card,
+    thoughtKey: String?,
+    entryStreaming: Boolean,
+    allowChildEntrance: Boolean,
+    presentations: StreamingPresentationRegistry?,
+) {
+    val item = group.item
+    if (item is OrderedTimelineBlock.ToolCall && !item.hasVisibleCard) return
+    val timingKey = group.timingKey(entryKey)
+    key(timingKey) {
+        when (item) {
+            is OrderedTimelineBlock.Thought -> MarkdownThoughtBlockView(
+                block = item.block,
+                isStreaming = entryStreaming,
+                timingKey = timingKey,
+                thoughtKey = thoughtKey,
+                presentations = presentations,
+                observeTiming = false,
+            )
+
+            is OrderedTimelineBlock.ToolCall -> MarkdownToolCallView(
+                block = item.block,
+                isStreaming = item.entryStreamingOverride ?: entryStreaming,
+                timingKey = timingKey,
+                animateEntrance = if (allowChildEntrance) null else false,
+                observeTiming = false,
+            )
+
+            is OrderedTimelineBlock.Other -> Unit
+        }
+    }
+}
+
 /** 实时渲染的分组：思维链/工具卡各占一组，连续的非执行块合并成一段紧凑叙述。 */
-private sealed interface RealtimeGroup {
+internal sealed interface RealtimeGroup {
     data class Card(val item: OrderedTimelineBlock, val blockIndex: Int) : RealtimeGroup
     data class Narrative(val blocks: List<TimelineBlock>) : RealtimeGroup
 }
 
-private fun groupRealtimeOrderedBlocks(blocks: List<OrderedTimelineBlock>): List<RealtimeGroup> {
+internal fun groupRealtimeOrderedBlocks(blocks: List<OrderedTimelineBlock>): List<RealtimeGroup> {
     val groups = mutableListOf<RealtimeGroup>()
     val narrative = mutableListOf<TimelineBlock>()
 
@@ -569,7 +445,7 @@ private fun ObserveRunStepTimings(run: AssistantExecutionRun) {
 }
 
 @Composable
-private fun ObserveOrderedStepTimings(entryKey: String, groups: List<RealtimeGroup>, entryStreaming: Boolean) {
+internal fun ObserveOrderedStepTimings(entryKey: String, groups: List<RealtimeGroup>, entryStreaming: Boolean) {
     groups.forEach { group ->
         if (group !is RealtimeGroup.Card) return@forEach
         val running = when (val item = group.item) {

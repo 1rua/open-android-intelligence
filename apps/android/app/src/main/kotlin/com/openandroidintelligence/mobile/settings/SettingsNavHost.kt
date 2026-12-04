@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Hub
@@ -361,11 +362,11 @@ internal fun SettingsNavHost(
     }
     // Register after NavHost only for same-depth shortcuts; normal predictive back stays with NavHost.
     BackHandler(enabled = hostOpen && shortcutSources.isNotEmpty()) { back() }
-    if (trustDialog) AlertDialog(onDismissRequest = { trustDialog = false }, title = { Text("开启开发者信任模式？") },
+    if (trustDialog) AlertDialog(onDismissRequest = { trustDialog = false }, shape = RoundedCornerShape(com.openandroidintelligence.conversation.theme.AppRadius.Card), title = { Text("开启开发者信任模式？") },
         text = { Text("原生插件将使用本应用的权限并访问全部数据。请仅在信任插件来源时开启。\n\n${DeveloperTrustMode.Acknowledgement.REQUIRED_TEXT}") },
         confirmButton = { TextButton(onClick = { viewModel.enableTrustMode(); trustDialog = false }) { Text("我已知晓并开启") } },
         dismissButton = { TextButton(onClick = { trustDialog = false }) { Text("取消") } })
-    if (emergencyDialog) AlertDialog(onDismissRequest = { emergencyDialog = false }, title = { Text("紧急停止所有插件？") },
+    if (emergencyDialog) AlertDialog(onDismissRequest = { emergencyDialog = false }, shape = RoundedCornerShape(com.openandroidintelligence.conversation.theme.AppRadius.Card), title = { Text("紧急停止所有插件？") },
         text = { Text("将立即停止所有插件并撤销临时授权，需重启应用恢复。保存的设置与系统权限不变。") },
         confirmButton = { TextButton(onClick = { viewModel.emergencyStop(); emergencyDialog = false }) { Text("确认停止", color = MaterialTheme.colorScheme.error) } },
         dismissButton = { TextButton(onClick = { emergencyDialog = false }) { Text("取消") } })

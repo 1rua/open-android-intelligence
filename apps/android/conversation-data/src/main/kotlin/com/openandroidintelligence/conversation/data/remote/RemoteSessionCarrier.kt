@@ -6,15 +6,22 @@ import com.openandroidintelligence.conversation.model.ConversationFailure
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.remote.AgentEndpoint
+import com.openandroidintelligence.conversation.remote.AgentTeamSnapshot
+import com.openandroidintelligence.conversation.remote.BackgroundJobItem
 import com.openandroidintelligence.conversation.remote.ModelKey
 import com.openandroidintelligence.conversation.remote.ReasoningEffortOption
 import com.openandroidintelligence.conversation.remote.SessionCapability
 import com.openandroidintelligence.conversation.remote.SessionModelOption
+import com.openandroidintelligence.conversation.remote.SessionPermissionState
+import com.openandroidintelligence.conversation.remote.SessionQuickControlSnapshot
+import com.openandroidintelligence.conversation.remote.SessionTaskItem
+import com.openandroidintelligence.conversation.remote.SubagentSummary
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.shareIn
@@ -68,7 +75,37 @@ interface RemoteSessionCarrier {
     suspend fun selectModel(sessionId: String, selection: RemoteModelSelection): RemoteModelSelection
     suspend fun rename(sessionId: String, title: String): Unit = throw RemoteSessionException("RENAME_UNSUPPORTED")
     suspend fun archive(sessionId: String, archived: Boolean): Unit = throw RemoteSessionException("ARCHIVE_UNSUPPORTED")
+
+    suspend fun readQuickControlSnapshot(sessionId: String): SessionQuickControlSnapshot = SessionQuickControlSnapshot()
+    fun observeQuickControl(sessionId: String): Flow<RemoteQuickControlUpdate> = emptyFlow()
+    fun observeBackgroundJobs(sessionId: String): Flow<List<BackgroundJobItem>> = emptyFlow()
+    fun followBackgroundJob(sessionId: String, jobId: String, fromOffset: Long? = null): Flow<RemoteBackgroundJobLogEvent> = emptyFlow()
+    suspend fun killBackgroundJob(sessionId: String, jobId: String): Unit = throw RemoteSessionException("BACKGROUND_JOBS_UNSUPPORTED")
+    suspend fun setAgentTeamsEnabled(sessionId: String, enabled: Boolean): Unit = throw RemoteSessionException("AGENT_TEAMS_UNSUPPORTED")
+    suspend fun listSubagents(sessionId: String): List<SubagentSummary> = emptyList()
+    suspend fun subagentHistory(parentSessionId: String, childSessionId: String, page: PageRequest = PageRequest()): RemoteHistoryPage =
+        throw RemoteSessionException("AGENT_TEAMS_UNSUPPORTED")
+    fun followSubagent(parentSessionId: String, childSessionId: String): Flow<JsonValue> = emptyFlow()
+    suspend fun selectPermissionPreset(sessionId: String, preset: String): SessionPermissionState =
+        throw RemoteSessionException("PERMISSION_PRESETS_UNSUPPORTED")
 }
+
+/** 快捷控制的完整快照或单个区域的更新。 */
+sealed interface RemoteQuickControlUpdate {
+    data class SnapshotUpdated(val snapshot: SessionQuickControlSnapshot) : RemoteQuickControlUpdate
+    data class TasksUpdated(val tasks: List<SessionTaskItem>) : RemoteQuickControlUpdate
+    data class AgentTeamUpdated(val team: AgentTeamSnapshot?) : RemoteQuickControlUpdate
+    data class PermissionUpdated(val permission: SessionPermissionState?) : RemoteQuickControlUpdate
+}
+
+/** 后台任务日志的断点位置与新增内容。 */
+data class RemoteBackgroundJobLogEvent(
+    val openedFromOffset: Long? = null,
+    val contentDelta: String = "",
+    val truncatedBefore: Boolean = false,
+    val lossy: Boolean = false,
+    val nextOffset: Long? = null,
+)
 
 class RemoteSessionFollows(
     val open: (String) -> Flow<RemoteFollowFrame>,

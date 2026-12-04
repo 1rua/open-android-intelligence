@@ -5,7 +5,7 @@ import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
-import com.openandroidintelligence.gateway.remote.question.HarnessQuestionAdapter
+import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
@@ -15,27 +15,29 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /** Harness 只走官方 Session V3；不经过 Codex 或 ACP 的虚拟 Harness。 */
 class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessionCarrier {
     override val backend = "harness"
     private val wire = RemoteCarrierWire(channel, "harness.remote")
+    private val sessionFollow = HarnessSessionFollow(channel, wire, ::stream)
     private val modelWrites = ConcurrentHashMap<String, CompletableDeferred<Exception?>>()
+    private val sessionRowsLock = Mutex()
+    @Volatile private var cachedSessionRows: List<JsonValue> = emptyList()
+    private val permissionOptionsBySession = ConcurrentHashMap<String, List<PermissionPresetOption>>()
     override val capabilities: Set<SessionCapability> = if ("harness.remote.v3" in channel.capabilities) setOf(SessionCapability.LIST, SessionCapability.HISTORY,
         SessionCapability.CREATE, SessionCapability.SEND, SessionCapability.STREAM, SessionCapability.CANCEL,
         SessionCapability.STEER, SessionCapability.APPROVAL, SessionCapability.MODEL_SELECTION,
-        SessionCapability.EFFORT_SELECTION, SessionCapability.RENAME) else emptySet()
+        SessionCapability.EFFORT_SELECTION, SessionCapability.RENAME, SessionCapability.SESSION_TASKS,
+        SessionCapability.BACKGROUND_JOBS, SessionCapability.AGENT_TEAMS, SessionCapability.PERMISSION_PRESETS) else emptySet()
 
     override val supportsAgentQuestions: Boolean get() = "harness.remote.v3" in channel.capabilities
 
@@ -64,11 +66,16 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         if (page.cursor != null) throw RemoteSessionException("CURSOR_EXPIRED")
         val allowed = workspaces().firstOrNull { it.endpoint.key == workspace.endpoint.key }?.sessionIds
             ?: throw RemoteSessionException("REMOTE_WORKSPACE_NOT_FOUND")
-        val rows = invoke("session/list", obj("_request" to obj())).requiredArray("items")
+        val rows = refreshSessionRows()
             .filter { it.text("sessionId") in allowed && it.text("parentSessionId") == null && it.text("origin") != "subagent" }
             .map { row -> RemoteSessionRow(row.requiredText("sessionId"), ContextInjectionFilter.sanitizeTitleText(row.text("title")),
                 millis(row, "createdAt"), millis(row, "updatedAt"), row.flag("archived") == true) }
         return RemoteSessionPage(rows)
+    }
+
+    private suspend fun refreshSessionRows(): List<JsonValue> = sessionRowsLock.withLock {
+        // 先保存完整目录，主列表过滤不会影响子会话归属和团队运行状态的核对。
+        invoke("session/list", obj("_request" to obj())).requiredArray("items").also { cachedSessionRows = it }
     }
 
     override suspend fun create(workspace: RemoteWorkspace): RemoteSessionRow {
@@ -76,11 +83,13 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         return RemoteSessionRow(result.requiredText("sessionId"), "", 0, 0)
     }
 
-    override suspend fun history(sessionId: String, page: PageRequest): RemoteHistoryPage {
-        val request = mutableListOf<Pair<String, Any?>>("address" to obj("kind" to "session", "sessionId" to sessionId),
-            "maxMessages" to page.limit)
+    override suspend fun history(sessionId: String, page: PageRequest): RemoteHistoryPage =
+        historyAt(obj("kind" to "session", "sessionId" to sessionId), page)
+
+    private suspend fun historyAt(address: JsonValue.JObject, page: PageRequest): RemoteHistoryPage {
+        val request = mutableListOf<Pair<String, Any?>>("address" to address, "maxMessages" to page.limit)
         page.cursor?.let { cursor ->
-            val parsed = com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson.parse(cursor)
+            val parsed = RemoteWireJson.parse(cursor)
             request += "throughSeq" to (parsed.number("throughSeq") ?: throw RemoteSessionException("CURSOR_EXPIRED"))
             request += "beforeSeq" to (parsed.number("beforeSeq") ?: throw RemoteSessionException("CURSOR_EXPIRED"))
         }
@@ -92,6 +101,152 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         followWithApprovalSource(sessionId).filter {
             it.questionUpdate == null && it.sharedEventsStatus == null && it.questionControlStatus == null
         }.map { it.value }
+
+    private fun followAt(address: JsonValue.JObject): Flow<JsonValue> =
+        stream("session/follow", obj("request" to obj("address" to address, "assistantStream" to true)))
+
+    override suspend fun readQuickControlSnapshot(sessionId: String): SessionQuickControlSnapshot {
+        val projection = invoke("session/projections", obj("request" to obj("sessionId" to sessionId)))
+        val snapshot = parseHarnessQuickControl(projection.at("values"))
+        val permission = snapshot.permission?.let { current ->
+            val options = current.options.ifEmpty {
+                optionalHarnessEndpoint { parseHarnessPermissionOptions(invoke("permissionPresets/catalog")) }.orEmpty()
+            }
+            retainPermissionOptions(sessionId, current.copy(options = options))
+        }
+        val rows = readQuickControlSessionRows()
+        return snapshot.copy(permission = permission, agentTeam = enrichTeam(sessionId, snapshot.agentTeam, rows))
+    }
+
+    override fun observeQuickControl(sessionId: String): Flow<RemoteQuickControlUpdate> = flow {
+        stream("session/control", obj()).collect { frame ->
+            when (frame.text("type")) {
+                "baseline" -> {
+                    val values = frame.at("value")?.at("projections")?.at(sessionId)?.at("values") as? JsonValue.JObject
+                        ?: return@collect
+                    val snapshot = parseHarnessQuickControl(values)
+                    emit(RemoteQuickControlUpdate.SnapshotUpdated(snapshot.copy(
+                        agentTeam = enrichTeam(sessionId, snapshot.agentTeam, cachedSessionRows),
+                        permission = retainPermissionOptions(sessionId, snapshot.permission),
+                    )))
+                }
+                "projection" -> {
+                    if (frame.text("sessionId") != sessionId) return@collect
+                    val changes = frame.array("changes")
+                    if (changes != null) {
+                        changes.forEach { change ->
+                            quickControlUpdate(sessionId, change.text("key"), change.at("val"))?.let { emit(it) }
+                        }
+                    } else {
+                        quickControlUpdate(sessionId, frame.text("key"), frame.at("value"))?.let { emit(it) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun quickControlUpdate(sessionId: String, key: String?, value: JsonValue?): RemoteQuickControlUpdate? {
+        if (value == null) return null
+        return when (key) {
+            "todos" -> RemoteQuickControlUpdate.TasksUpdated(parseHarnessTaskItems(value))
+            "agentTeam" -> RemoteQuickControlUpdate.AgentTeamUpdated(enrichTeam(sessionId, parseHarnessAgentTeam(value), cachedSessionRows))
+            "permissions" -> RemoteQuickControlUpdate.PermissionUpdated(retainPermissionOptions(sessionId, parseHarnessPermission(value)))
+            else -> null
+        }
+    }
+
+    override fun observeBackgroundJobs(sessionId: String): Flow<List<BackgroundJobItem>> =
+        stream("job/list", obj("request" to obj("sessionId" to sessionId))).mapNotNull { frame ->
+            if (frame.text("type") != "rows") null
+            else frame.array("jobs")?.mapNotNull { parseHarnessBackgroundJob(it, sessionId) }
+        }
+
+    override fun followBackgroundJob(sessionId: String, jobId: String, fromOffset: Long?): Flow<RemoteBackgroundJobLogEvent> {
+        val request = mutableListOf<Pair<String, Any?>>("sessionId" to sessionId, "jobId" to jobId)
+        fromOffset?.let { request.add("from" to it) }
+        return stream("job/follow", obj("request" to obj(*request.toTypedArray()))).mapNotNull(::parseHarnessJobLog)
+    }
+
+    override suspend fun killBackgroundJob(sessionId: String, jobId: String) {
+        invoke("job/kill", obj("request" to obj("sessionId" to sessionId, "jobId" to jobId)))
+    }
+
+    override suspend fun setAgentTeamsEnabled(sessionId: String, enabled: Boolean) {
+        invoke("agentTeams/setEnabled", obj("agentId" to sessionId, "enabled" to enabled))
+    }
+
+    override suspend fun listSubagents(sessionId: String): List<SubagentSummary> =
+        subagentsFrom(sessionId, readQuickControlSessionRows())
+
+    private suspend fun readQuickControlSessionRows(): List<JsonValue> =
+        optionalHarnessEndpoint { refreshSessionRows() } ?: cachedSessionRows
+
+    private fun subagentsFrom(sessionId: String, rows: List<JsonValue>): List<SubagentSummary> = rows.mapNotNull { row ->
+        if (row.text("parentSessionId") != sessionId || row.text("origin") == "fork") return@mapNotNull null
+        val id = row.nonBlankText("sessionId") ?: return@mapNotNull null
+        val title = row.nonBlankText("title") ?: row.at("projections")?.at("values")?.text("title")
+        SubagentSummary(id, sessionId, ContextInjectionFilter.sanitizeTitleText(title), row.text("role"),
+            row.flag("running") == true, row.harnessTimestamp("updatedAt"), canFollow = true)
+    }
+
+    private fun enrichTeam(
+        sessionId: String,
+        team: AgentTeamSnapshot?,
+        rows: List<JsonValue>,
+    ): AgentTeamSnapshot? {
+        val owner = rows.firstOrNull { it.text("sessionId") == sessionId }
+        val isRoot = owner?.text("parentSessionId") == null && owner?.text("origin") != "subagent"
+        val canToggle = isRoot && SessionCapability.AGENT_TEAMS in capabilities
+        val subagents = subagentsFrom(sessionId, rows)
+        val state = team ?: if (canToggle || subagents.isNotEmpty()) AgentTeamSnapshot() else return null
+        val runningIds = rows.filter { it.flag("running") == true }.mapNotNull { it.text("sessionId") }.toSet()
+        return state.copy(canToggle = canToggle, subagents = subagents,
+            members = state.members.map { member -> member.copy(running = member.id in runningIds) })
+    }
+
+    override suspend fun subagentHistory(parentSessionId: String, childSessionId: String, page: PageRequest): RemoteHistoryPage =
+        historyAt(subagentAddress(parentSessionId, childSessionId), page)
+
+    override fun followSubagent(parentSessionId: String, childSessionId: String): Flow<JsonValue> =
+        followAt(subagentAddress(parentSessionId, childSessionId))
+
+    /** 子会话只能通过所属父会话寻址，复用分页和观察逻辑时也保留这个约束。 */
+    private fun subagentAddress(parentSessionId: String, childSessionId: String): JsonValue.JObject =
+        obj("kind" to "subagent", "parentSessionId" to parentSessionId, "childSessionId" to childSessionId, "mode" to "unknown")
+
+    override suspend fun selectPermissionPreset(sessionId: String, preset: String): SessionPermissionState {
+        if (!harnessPresetId.matches(preset)) {
+            throw RemoteSessionException("REMOTE_INVALID_PERMISSION_PRESET", deliveryOutcome = RemoteDeliveryOutcome.NOT_SENT)
+        }
+        val result = invoke("commands/execute", obj("agentId" to sessionId, "line" to "/permission $preset",
+            "submittedAttachments" to emptyList<Any>())).at("result")
+            ?: throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
+        when (result.text("kind")) {
+            "success" -> Unit
+            "error" -> throw RemoteSessionException("COMMAND_FAILED", remoteConversationFailure(result, "COMMAND_FAILED"),
+                RemoteDeliveryOutcome.REJECTED)
+            else -> throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
+        }
+        val permission = readQuickControlSnapshot(sessionId).permission ?: SessionPermissionState(supported = true)
+        return permission.copy(currentPreset = permission.currentPreset ?: preset)
+    }
+
+    private fun retainPermissionOptions(sessionId: String, permission: SessionPermissionState?): SessionPermissionState? {
+        if (permission == null) return null
+        if (permission.options.isNotEmpty()) {
+            permissionOptionsBySession[sessionId] = permission.options
+            return permission
+        }
+        return permission.copy(options = permissionOptionsBySession[sessionId].orEmpty())
+    }
+
+    private suspend fun <T> optionalHarnessEndpoint(call: suspend () -> T): T? = try {
+        call()
+    } catch (cause: RemoteRpcException) {
+        if (cause.code in unavailableHarnessEndpoints || cause.diagnostic?.wireCode in unavailableHarnessEndpoints) null else throw cause
+    } catch (cause: RemoteSessionException) {
+        if (cause.code in unavailableHarnessEndpoints || cause.failure?.code in unavailableHarnessEndpoints) null else throw cause
+    }
 
     override fun questionControlFrames(): Flow<JsonValue> = flow {
         questionConnectionLocks(channel).harnessControl.withLock {
@@ -108,9 +263,9 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
 
     override fun sessionFollows(scope: CoroutineScope): RemoteSessionFollows {
         val controls = HarnessControlSubscriptions(scope, ::questionControlFrames)
-        val events = eventSubscriptions(scope)
+        val events = sessionFollow.eventSubscriptions(scope)
         return RemoteSessionFollows(
-            open = { sessionId -> followSession(sessionId, controls.subscribe(), events) },
+            open = { sessionId -> sessionFollow.open(sessionId, controls.subscribe(), events) },
             restoreSharedSubscriptions = {
                 events.restore()
                 controls.restore()
@@ -119,64 +274,7 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
     }
 
     override fun followWithApprovalSource(sessionId: String, questionControls: Flow<JsonValue>?): Flow<RemoteFollowFrame> =
-        followSession(sessionId, questionControls?.map { RemoteFollowFrame(it) })
-
-    private fun eventSubscriptions(scope: CoroutineScope) = HarnessEventSubscriptions(
-        scope, channel, frames = { stream("\$events", obj()) },
-        sendResult = { args, beforeDispatch ->
-            wire.call(obj("endpoint" to "\$events/result", "payload" to obj("args" to args)), beforeDispatch = beforeDispatch)
-        },
-    )
-
-    private fun followSession(
-        sessionId: String,
-        questionControls: Flow<RemoteFollowFrame>?,
-        sharedEvents: HarnessEventSubscriptions? = null,
-    ): Flow<RemoteFollowFrame> = channelFlow {
-        val questionLifetime = SupervisorJob(coroutineContext[Job])
-        val questionScope = CoroutineScope(coroutineContext + questionLifetime)
-        val localEventLifetime = if (sharedEvents == null) Job(coroutineContext[Job]) else null
-        val subscriptions = sharedEvents ?: eventSubscriptions(CoroutineScope(coroutineContext + checkNotNull(localEventLifetime)))
-        val questions = HarnessQuestionAdapter(
-            sessionId,
-            questionScope,
-            call = { endpoint, args ->
-                if (endpoint == "\$events/result") subscriptions.replyQuestion(sessionId, args) { questionLifetime.isActive }
-                else wire.call(obj("endpoint" to endpoint, "payload" to obj("args" to args)))
-            },
-            attachWait = { args -> stream("userQuestions/attachWait", args).filter { !it.isCarrierMarker() } },
-            emit = { send(RemoteFollowFrame(JsonValue.JNull, questionUpdate = it)) },
-        )
-        val control = questionControls?.let { controls ->
-            launch(start = CoroutineStart.UNDISPATCHED) {
-                controls.collect { frame ->
-                    questions.acceptProjection(frame.value)
-                    frame.questionControlStatus?.let { send(RemoteFollowFrame(JsonValue.JNull, questionControlStatus = it)) }
-                }
-            }
-        }
-        val events = launch(start = CoroutineStart.UNDISPATCHED) {
-            subscriptions.forSession(sessionId).collect { frame ->
-                questions.acceptEvent(frame.value)
-                if (frame.sharedEventsStatus != null || !frame.value.isCarrierMarker()) send(frame)
-            }
-            questions.closeEventSource()
-        }
-        try {
-            stream("session/follow", obj("request" to obj("address" to obj("kind" to "session", "sessionId" to sessionId),
-                "assistantStream" to true))).collect { value ->
-                questions.acceptProjection(value, fromSessionFollow = true)
-                send(RemoteFollowFrame(value, approvalJournal = true))
-            }
-        } finally {
-            questionLifetime.cancel()
-            localEventLifetime?.cancel()
-            events.cancel()
-            control?.cancel()
-        }
-    }
-
-    private fun JsonValue.isCarrierMarker(): Boolean = text("type") in setOf("remote-stream-ready", "remote-stream-closed")
+        sessionFollow.open(sessionId, questionControls?.map { RemoteFollowFrame(it) })
 
     override suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?): JsonValue {
         // 原生 DSH 的消息使用 Host 已安装的会话模型，发送不会改写会话选择。
@@ -278,6 +376,12 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
         invoke("session/rename", obj("request" to obj("sessionId" to sessionId, "title" to title)))
     }
 }
+
+private val harnessPresetId = Regex("[a-z0-9]+(?:-[a-z0-9]+)*")
+private val unavailableHarnessEndpoints = setOf(
+    "METHOD_NOT_FOUND", "METHOD_NOT_ALLOWED",
+    "gateway/invocation-unavailable", "gateway/method-unavailable", "gateway/definition-unavailable",
+)
 
 internal fun sessionHistoryPage(result: JsonValue): RemoteHistoryPage {
     val records = result.requiredArray("records")

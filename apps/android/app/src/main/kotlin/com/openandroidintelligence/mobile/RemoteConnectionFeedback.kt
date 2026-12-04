@@ -5,6 +5,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Warning
@@ -16,6 +17,7 @@ import androidx.compose.ui.res.stringResource
 import com.openandroidintelligence.conversation.components.CONNECTION_FAILURE_FALLBACK
 import com.openandroidintelligence.conversation.components.readableFailure
 import com.openandroidintelligence.conversation.motion.MotionSpecs
+import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
@@ -42,7 +44,7 @@ internal fun RemoteLoginPhase(busy: Boolean, error: String?, onRetry: (() -> Uni
                 Text(stringResource(UiR.string.conn_status_connecting), style = MaterialTheme.typography.bodySmall)
             }
             failure != null -> Surface(color = MaterialTheme.colorScheme.errorContainer,
-                contentColor = MaterialTheme.colorScheme.onErrorContainer, shape = MaterialTheme.shapes.medium,
+                contentColor = MaterialTheme.colorScheme.onErrorContainer, shape = RoundedCornerShape(AppRadius.Card),
                 modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(Dimensions.SpaceCompact), verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -63,7 +65,7 @@ internal fun RemoteLoginPhase(busy: Boolean, error: String?, onRetry: (() -> Uni
 @Composable
 internal fun RemotePlaintextConnectionNotice() {
     Surface(color = MaterialTheme.colorScheme.errorContainer, contentColor = MaterialTheme.colorScheme.onErrorContainer,
-        shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
+        shape = RoundedCornerShape(AppRadius.Card), modifier = Modifier.fillMaxWidth()) {
         Row(Modifier.padding(Dimensions.SpaceCompact), verticalAlignment = Alignment.Top) {
             Icon(Icons.Default.Warning, contentDescription = null, modifier = Modifier.size(Dimensions.SmallIcon))
             Spacer(Modifier.width(Dimensions.SpaceSmall))

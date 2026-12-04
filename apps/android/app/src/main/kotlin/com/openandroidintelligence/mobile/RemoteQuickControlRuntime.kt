@@ -1,0 +1,460 @@
+package com.openandroidintelligence.mobile
+
+import android.util.Log
+import com.openandroidintelligence.conversation.data.remote.RemoteBackgroundJobLogEvent
+import com.openandroidintelligence.conversation.data.remote.RemoteConversationRepository
+import com.openandroidintelligence.conversation.data.remote.RemoteQuickControlUpdate
+import com.openandroidintelligence.conversation.data.remote.RemoteSessionException
+import com.openandroidintelligence.conversation.remote.AgentTeamSnapshot
+import com.openandroidintelligence.conversation.remote.BackgroundJobItem
+import com.openandroidintelligence.conversation.remote.BackgroundJobLogState
+import com.openandroidintelligence.conversation.remote.BackgroundJobStatus
+import com.openandroidintelligence.conversation.remote.RemoteLocalIds
+import com.openandroidintelligence.conversation.remote.SessionCapability
+import com.openandroidintelligence.conversation.remote.SessionPermissionState
+import com.openandroidintelligence.conversation.remote.SessionQuickControlSnapshot
+import com.openandroidintelligence.conversation.remote.SessionTaskItem
+import com.openandroidintelligence.gateway.remote.protocol.RemoteProtocolException
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.channels.ClosedSendChannelException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
+
+/** 管理当前会话的快捷控制。上下文回调在锁内同步读取连接归属。 */
+internal class RemoteQuickControlRuntime(
+    private val scope: CoroutineScope,
+    private val currentThread: () -> String?,
+    private val onlineRepository: () -> RemoteConversationRepository?,
+    private val ownsConversation: (RemoteConversationRepository, String) -> Boolean,
+    private val errorCodeOf: (Throwable) -> String,
+) {
+    private enum class Field { TASKS, TEAM, PERMISSION }
+
+    private class Binding(
+        val repo: RemoteConversationRepository,
+        val conversationId: String,
+        val nativeSessionId: String,
+        val owner: Job,
+        val worker: CoroutineScope,
+    ) {
+        val carrier get() = repo.carrier
+        val observedFields = mutableSetOf<Field>()
+        val carrierFields = mutableSetOf<Field>()
+        var teamRevision = 0L
+
+        fun accepts(field: Field, fromCarrier: Boolean): Boolean {
+            if (!fromCarrier && field in carrierFields) return false
+            if (fromCarrier) carrierFields += field
+            observedFields += field
+            return true
+        }
+    }
+
+    private val lock = Any()
+    private val mutableState = MutableStateFlow(SessionQuickControlState())
+    val quickControlState: StateFlow<SessionQuickControlState> = mutableState.asStateFlow()
+    private var binding: Binding? = null
+    private var jobLogObserver: Job? = null
+    private var previewObserver: Job? = null
+
+    fun refreshQuickControlBinding(threadId: String?) {
+        val (previous, observer) = synchronized(lock) {
+            // 迟到的控制器通知只能操作自己所属的会话。
+            if (currentThread() != threadId) return
+            val repo = onlineRepository()
+            val existing = binding
+            if (existing != null && existing.repo === repo && existing.conversationId == threadId) return
+            val previous = resetBindingLocked()
+            previous to bindLocked(repo, threadId)
+        }
+        previous?.cancel()
+        observer?.start()
+    }
+
+    fun clearQuickControlBinding() {
+        val previous = synchronized(lock) {
+            resetBindingLocked().also { mutableState.value = SessionQuickControlState() }
+        }
+        previous?.cancel()
+    }
+
+    private fun resetBindingLocked(): Job? {
+        val previous = binding?.owner
+        binding = null
+        jobLogObserver = null
+        previewObserver = null
+        return previous
+    }
+
+    private fun bindLocked(repo: RemoteConversationRepository?, threadId: String?): Job? {
+        val nativeId = if (repo != null && threadId != null) decodeThreadId(threadId) else null
+        if (repo == null || threadId == null || nativeId == null) {
+            mutableState.value = SessionQuickControlState()
+            return null
+        }
+        val owner = SupervisorJob(scope.coroutineContext[Job])
+        val worker = CoroutineScope(scope.coroutineContext + owner)
+        val next = Binding(repo, threadId, nativeId, owner, worker)
+        binding = next
+        mutableState.value = SessionQuickControlState(conversationId = threadId)
+        return worker.launch(start = CoroutineStart.LAZY) { observeQuickControl(next) }
+    }
+
+    private fun decodeThreadId(threadId: String): String? = try {
+        RemoteLocalIds.decode(threadId)
+    } catch (failure: IllegalArgumentException) {
+        logFailure("QUICK_CONTROL_INVALID_THREAD_ID", failure)
+        null
+    }
+
+    private fun ownsBindingLocked(candidate: Binding): Boolean =
+        binding === candidate && ownsConversation(candidate.repo, candidate.conversationId)
+
+    private fun activeBindingLocked(): Binding? = binding?.takeIf(::ownsBindingLocked)
+
+    private fun update(candidate: Binding, transform: (SessionQuickControlState) -> SessionQuickControlState) {
+        synchronized(lock) {
+            if (ownsBindingLocked(candidate)) mutableState.value = transform(mutableState.value)
+        }
+    }
+
+    private fun launchBound(action: suspend (Binding) -> Unit): Job {
+        val job = synchronized(lock) {
+            val active = activeBindingLocked() ?: return CompletableDeferred(Unit)
+            active.worker.launch(start = CoroutineStart.LAZY) { action(active) }
+        }
+        job.start()
+        return job
+    }
+
+    private suspend fun observeQuickControl(active: Binding): Unit = supervisorScope {
+        launch { loadInitialSnapshot(active) }
+        launch { observeProjection(active) }
+        launch { observeCarrier(active) }
+        if (SessionCapability.BACKGROUND_JOBS in active.carrier.capabilities) launch { observeJobs(active) }
+    }
+
+    private suspend fun loadInitialSnapshot(active: Binding) = readQuickControl {
+        val initial = active.carrier.readQuickControlSnapshot(active.nativeSessionId)
+        update(active) { state ->
+            val seen = active.observedFields
+            val current = state.snapshot
+            state.copy(snapshot = current.copy(
+                tasks = if (Field.TASKS in seen) current.tasks else initial.tasks,
+                agentTeam = if (Field.TEAM in seen) current.agentTeam else initial.agentTeam,
+                permission = if (Field.PERMISSION in seen) current.permission else initial.permission,
+            ))
+        }
+    }
+
+    private suspend fun observeProjection(active: Binding) {
+        var previous = SessionQuickControlSnapshot()
+        active.repo.projectedQuickControl(active.conversationId).collect { projected ->
+            if (projected == previous) return@collect
+            update(active) { state -> state.copy(snapshot = active.mergeProjection(state.snapshot, previous, projected)) }
+            previous = projected
+        }
+    }
+
+    private suspend fun observeCarrier(active: Binding) = readQuickControl {
+        active.carrier.observeQuickControl(active.nativeSessionId).collect { event ->
+            update(active) { state -> state.copy(snapshot = active.mergeCarrierUpdate(state.snapshot, event)) }
+        }
+    }
+
+    private suspend fun observeJobs(active: Binding) = readQuickControl {
+        active.carrier.observeBackgroundJobs(active.nativeSessionId).collect { jobs ->
+            update(active) { it.withJobRows(jobs) }
+        }
+    }
+
+    private fun SessionQuickControlState.withJobRows(jobs: List<BackgroundJobItem>): SessionQuickControlState {
+        val running = jobs.filter { it.status == BackgroundJobStatus.RUNNING }.mapTo(hashSetOf()) { it.id }
+        val errors = jobErrorsById.filterKeys { it in running }
+        return copy(snapshot = snapshot.copy(jobs = jobs), jobErrorsById = errors,
+            jobError = if (errors == jobErrorsById) jobError else errors.values.lastOrNull())
+    }
+
+    private fun Binding.mergeProjection(
+        current: SessionQuickControlSnapshot,
+        previous: SessionQuickControlSnapshot,
+        projected: SessionQuickControlSnapshot,
+    ): SessionQuickControlSnapshot = current.copy(
+        tasks = if (projected.tasks == previous.tasks) current.tasks
+        else mergeTasks(current.tasks, projected.tasks, fromCarrier = false),
+        agentTeam = if (projected.agentTeam == previous.agentTeam) current.agentTeam
+        else mergeTeam(current.agentTeam, projected.agentTeam, fromCarrier = false),
+        permission = if (projected.permission == previous.permission) current.permission
+        else mergePermission(current.permission, projected.permission, fromCarrier = false),
+    )
+
+    private fun Binding.mergeCarrierUpdate(
+        current: SessionQuickControlSnapshot,
+        event: RemoteQuickControlUpdate,
+    ): SessionQuickControlSnapshot = when (event) {
+        is RemoteQuickControlUpdate.TasksUpdated -> current.copy(tasks = mergeTasks(current.tasks, event.tasks, fromCarrier = true))
+        is RemoteQuickControlUpdate.AgentTeamUpdated -> current.copy(agentTeam = mergeTeam(current.agentTeam, event.team, fromCarrier = true))
+        is RemoteQuickControlUpdate.PermissionUpdated -> current.copy(permission = mergePermission(current.permission, event.permission, fromCarrier = true))
+        is RemoteQuickControlUpdate.SnapshotUpdated -> mergeCarrierSnapshot(current, event.snapshot)
+    }
+
+    private fun Binding.mergeCarrierSnapshot(
+        current: SessionQuickControlSnapshot,
+        incoming: SessionQuickControlSnapshot,
+    ): SessionQuickControlSnapshot = current.copy(
+        tasks = mergeTasks(current.tasks, incoming.tasks, fromCarrier = true),
+        // 流的基线可省略团队或权限，保留主动读取补齐的目录。
+        agentTeam = incoming.agentTeam?.let { mergeTeam(current.agentTeam, it, fromCarrier = true) } ?: current.agentTeam,
+        permission = incoming.permission?.let { mergePermission(current.permission, it, fromCarrier = true) } ?: current.permission,
+    )
+
+    private fun Binding.mergeTasks(
+        current: List<SessionTaskItem>, incoming: List<SessionTaskItem>, fromCarrier: Boolean,
+    ): List<SessionTaskItem> = if (accepts(Field.TASKS, fromCarrier)) incoming else current
+
+    private fun Binding.mergeTeam(
+        current: AgentTeamSnapshot?, incoming: AgentTeamSnapshot?, fromCarrier: Boolean,
+    ): AgentTeamSnapshot? {
+        if (!accepts(Field.TEAM, fromCarrier)) return current
+        teamRevision++
+        return incoming
+    }
+
+    private fun Binding.mergePermission(
+        current: SessionPermissionState?, incoming: SessionPermissionState?, fromCarrier: Boolean,
+    ): SessionPermissionState? {
+        if (current?.busy == true) return current
+        if (current?.supported == false && (!fromCarrier || incoming?.supported != true)) return current
+        if (!accepts(Field.PERMISSION, fromCarrier)) return current
+        if (incoming != null && incoming.options.isEmpty() && current != null) return incoming.copy(options = current.options)
+        return incoming
+    }
+
+    fun followBackgroundJob(jobId: String): Job {
+        val (previous, job) = synchronized(lock) {
+            val active = activeBindingLocked() ?: return CompletableDeferred(Unit)
+            val previous = jobLogObserver
+            val next = active.worker.launch(start = CoroutineStart.LAZY) { observeJobLog(active, jobId) }
+            jobLogObserver = next
+            mutableState.value = mutableState.value.copy(activeJobLog = BackgroundJobLogState(jobId, loading = true))
+            previous to next
+        }
+        previous?.cancel()
+        job.start()
+        return job
+    }
+
+    private suspend fun observeJobLog(active: Binding, jobId: String) {
+        val observer = currentCoroutineContext().job
+        handleRemoteFailure(onFailure = { failure ->
+            updateJobLog(active, observer, jobId) { it.copy(loading = false, error = errorCodeOf(failure)) }
+        }) {
+            active.carrier.followBackgroundJob(active.nativeSessionId, jobId).collect { event ->
+                updateJobLog(active, observer, jobId) { it.appendEvent(event) }
+            }
+            updateJobLog(active, observer, jobId) { it.copy(loading = false) }
+        }
+    }
+
+    private fun updateJobLog(
+        active: Binding, observer: Job, jobId: String, transform: (BackgroundJobLogState) -> BackgroundJobLogState,
+    ) = update(active) { state ->
+        val log = state.activeJobLog?.takeIf { it.jobId == jobId }
+        if (jobLogObserver !== observer || log == null) state else state.copy(activeJobLog = transform(log))
+    }
+
+    private fun BackgroundJobLogState.appendEvent(event: RemoteBackgroundJobLogEvent): BackgroundJobLogState = copy(
+        content = content + event.contentDelta,
+        truncatedBefore = truncatedBefore || event.truncatedBefore,
+        lossy = lossy || event.lossy,
+        nextOffset = event.nextOffset ?: event.openedFromOffset ?: nextOffset,
+        loading = false,
+    )
+
+    fun stopFollowingBackgroundJob() {
+        val previous = synchronized(lock) {
+            val previous = jobLogObserver
+            jobLogObserver = null
+            mutableState.value = mutableState.value.copy(activeJobLog = null)
+            previous
+        }
+        previous?.cancel()
+    }
+
+    fun clearJobError(jobId: String? = null) {
+        synchronized(lock) {
+            val state = mutableState.value
+            val errors = if (jobId == null) emptyMap() else state.jobErrorsById - jobId
+            mutableState.value = state.copy(jobError = errors.values.lastOrNull(), jobErrorsById = errors)
+        }
+    }
+
+    fun killBackgroundJob(jobId: String): Job = launchBound { active ->
+        if (!beginJobStop(active, jobId)) return@launchBound
+        var error: String? = null
+        try {
+            handleRemoteFailure(onFailure = { error = errorCodeOf(it) }) {
+                active.carrier.killBackgroundJob(active.nativeSessionId, jobId)
+            }
+        } finally {
+            update(active) { it.finishJobStop(jobId, error) }
+        }
+    }
+
+    private fun beginJobStop(active: Binding, jobId: String): Boolean = synchronized(lock) {
+        val state = mutableState.value
+        if (!ownsBindingLocked(active) || jobId in state.killingJobIds) return@synchronized false
+        mutableState.value = state.copy(
+            killingJobIds = state.killingJobIds + jobId, jobErrorsById = state.jobErrorsById - jobId, jobError = null,
+        )
+        true
+    }
+
+    private fun SessionQuickControlState.finishJobStop(jobId: String, error: String?): SessionQuickControlState {
+        val errors = if (error == null) jobErrorsById - jobId else jobErrorsById + (jobId to error)
+        val currentLog = activeJobLog
+        val log = if (error != null && currentLog?.jobId == jobId) currentLog.copy(error = error) else currentLog
+        return copy(
+            activeJobLog = log, killingJobIds = killingJobIds - jobId,
+            jobErrorsById = errors, jobError = error ?: errors.values.lastOrNull(),
+        )
+    }
+
+    fun setAgentTeamsEnabled(enabled: Boolean): Job = launchBound { active ->
+        readQuickControl {
+            active.carrier.setAgentTeamsEnabled(active.nativeSessionId, enabled)
+            val revision = synchronized(lock) { active.teamRevision }
+            val team = active.carrier.readQuickControlSnapshot(active.nativeSessionId).agentTeam
+            update(active) { state ->
+                if (revision != active.teamRevision) state else {
+                    active.observedFields += Field.TEAM
+                    state.copy(snapshot = state.snapshot.copy(agentTeam = team))
+                }
+            }
+        }
+    }
+
+    fun selectPermissionPreset(preset: String): Job = launchBound { active ->
+        val previous = beginPermissionSelection(active) ?: return@launchBound
+        var confirmed = previous.copy(error = null)
+        var error: String? = null
+        try {
+            handleRemoteFailure(onFailure = { error = errorCodeOf(it) }) {
+                confirmed = active.carrier.selectPermissionPreset(active.nativeSessionId, preset)
+            }
+        } finally {
+            // 在同一次写入中发布结果并解除忙碌，避免清掉后续请求的忙碌标记。
+            val permission = error?.let { previous.copy(error = it) } ?: confirmed
+            update(active) { state ->
+                state.copy(snapshot = state.snapshot.copy(permission = permission.copy(busy = false)), permissionError = error)
+            }
+        }
+    }
+
+    private fun beginPermissionSelection(active: Binding): SessionPermissionState? = synchronized(lock) {
+        if (!ownsBindingLocked(active)) return@synchronized null
+        val state = mutableState.value
+        val current = state.snapshot.permission ?: SessionPermissionState(supported = true)
+        if (current.busy || !current.supported) return@synchronized null
+        active.observedFields += Field.PERMISSION
+        mutableState.value = state.copy(
+            snapshot = state.snapshot.copy(permission = current.copy(busy = true, error = null)), permissionError = null,
+        )
+        current
+    }
+
+    fun openSubagentPreview(childSessionId: String): Job {
+        val (previous, job) = synchronized(lock) {
+            val active = activeBindingLocked() ?: return CompletableDeferred(Unit)
+            val state = mutableState.value
+            val previous = previewObserver
+            val next = active.worker.launch(start = CoroutineStart.LAZY) { observePreview(active, childSessionId) }
+            previewObserver = next
+            val title = state.snapshot.agentTeam?.subagents?.firstOrNull { it.sessionId == childSessionId }?.title
+            mutableState.value = state.copy(
+                subagentPreviewId = childSessionId, subagentPreviewTitle = title ?: childSessionId,
+                subagentPreviewLines = emptyList(), subagentPreviewLoading = true,
+            )
+            previous to next
+        }
+        previous?.cancel()
+        job.start()
+        return job
+    }
+
+    private suspend fun observePreview(active: Binding, childSessionId: String) {
+        val observer = currentCoroutineContext().job
+        val transcript = RemoteSubagentPreviewTranscript(childSessionId)
+        val publish = { publishPreview(active, observer, childSessionId, transcript) }
+        try {
+            handleRemoteFailure(onFailure = { logFailure("SUBAGENT_PREVIEW_UNAVAILABLE", it) }) {
+                val page = active.carrier.subagentHistory(active.nativeSessionId, childSessionId)
+                page.records.forEach(transcript::accept)
+                publish()
+                active.carrier.followSubagent(active.nativeSessionId, childSessionId).collect { record ->
+                    if (transcript.accept(record)) publish()
+                }
+            }
+        } finally {
+            publish()
+        }
+    }
+
+    private fun publishPreview(active: Binding, observer: Job, childSessionId: String, transcript: RemoteSubagentPreviewTranscript) =
+        update(active) { state ->
+            if (previewObserver !== observer || state.subagentPreviewId != childSessionId) state
+            else state.copy(subagentPreviewLines = transcript.lines(), subagentPreviewLoading = false)
+        }
+
+    fun closeSubagentPreview() {
+        val previous = synchronized(lock) {
+            val previous = previewObserver
+            previewObserver = null
+            mutableState.value = mutableState.value.copy(
+                subagentPreviewId = null, subagentPreviewTitle = null,
+                subagentPreviewLines = emptyList(), subagentPreviewLoading = false,
+            )
+            previous
+        }
+        previous?.cancel()
+    }
+
+    private suspend fun readQuickControl(action: suspend () -> Unit) =
+        handleRemoteFailure(onFailure = { logFailure("QUICK_CONTROL_REQUEST_FAILED", it) }, action = action)
+
+    private suspend fun handleRemoteFailure(onFailure: (Throwable) -> Unit, action: suspend () -> Unit) {
+        try {
+            action()
+        } catch (failure: TimeoutCancellationException) {
+            // 请求自己的超时可呈现为错误，调用方取消时继续传播取消。
+            currentCoroutineContext().ensureActive()
+            onFailure(failure)
+        } catch (failure: RemoteRpcException) {
+            onFailure(failure)
+        } catch (failure: RemoteSessionException) {
+            onFailure(failure)
+        } catch (failure: RemoteProtocolException) {
+            onFailure(failure)
+        } catch (failure: ArithmeticException) {
+            onFailure(failure)
+        } catch (failure: ClosedSendChannelException) {
+            onFailure(failure)
+        }
+    }
+
+    private fun logFailure(operation: String, failure: Throwable) {
+        Log.w("RemoteRuntime", "$operation: ${errorCodeOf(failure)}")
+    }
+}

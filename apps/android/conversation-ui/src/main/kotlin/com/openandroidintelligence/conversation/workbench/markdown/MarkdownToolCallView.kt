@@ -105,9 +105,9 @@ fun MarkdownToolCallView(
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             contentColor = MaterialTheme.colorScheme.onSurface,
             border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
-            collapsedCornerRadius = AppRadius.Compact,
-            expandedCornerRadius = AppRadius.Medium,
-            pressedCornerRadius = AppRadius.Medium,
+            collapsedCornerRadius = AppRadius.Card,
+            expandedCornerRadius = AppRadius.Card,
+            pressedCornerRadius = AppRadius.Large,
             toggleClickLabel = stringResource(
                 if (expanded) UiR.string.conv_tool_action_collapse_label else UiR.string.conv_tool_action_expand_label,
             ),

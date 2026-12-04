@@ -2,101 +2,94 @@ package com.openandroidintelligence.conversation.workbench
 
 import android.net.Uri
 import android.os.Bundle
-import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.content.ReceiveContentListener
-import androidx.compose.foundation.content.consume
-import androidx.compose.foundation.content.contentReceiver
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.input.TextFieldLineLimits
-import androidx.compose.foundation.text.input.TextFieldState
-import androidx.compose.foundation.text.input.InputTransformation
-import androidx.compose.foundation.text.input.rememberTextFieldState
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material.icons.filled.Cancel
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.HourglassTop
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Send
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import kotlin.math.ceil
-import com.openandroidintelligence.conversation.components.M3MorphingButtonDefaults
-import com.openandroidintelligence.conversation.components.M3MorphingIconButton
-import com.openandroidintelligence.conversation.components.bouncyClickable
+import com.openandroidintelligence.conversation.composer.ComposerModelSelectorState
+import com.openandroidintelligence.conversation.composer.UnifiedComposer
+import com.openandroidintelligence.conversation.composer.UnifiedComposerAppearance
+import com.openandroidintelligence.conversation.composer.UnifiedComposerCallbacks
+import com.openandroidintelligence.conversation.composer.UnifiedComposerState
 import com.openandroidintelligence.conversation.model.AttachmentDraft
 import com.openandroidintelligence.conversation.model.AttachmentState
+import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.motion.MotionSpecs
-import com.openandroidintelligence.conversation.motion.ProvideSharedVisibilityScope
-import com.openandroidintelligence.conversation.motion.SharedTransitionKeys
-import com.openandroidintelligence.conversation.motion.m3SharedBounds
+import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.ports.PendingDelivery
 import com.openandroidintelligence.conversation.ports.PendingDeliveryState
-import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.LocalAppStateColors
 import com.openandroidintelligence.conversation.voice.ActiveVoiceRecording
 import com.openandroidintelligence.conversation.voice.VoiceRecordingRow
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
-import com.openandroidintelligence.ui.resources.R as UiR
 import com.openandroidintelligence.ui.design.isReduced
-import kotlinx.coroutines.flow.collect
+import com.openandroidintelligence.ui.resources.R as UiR
 
 /** Keep the IME's URI permission token alive until the host has staged the selected images. */
 data class PastedImageContent(val uris: List<Uri>, val permissionOwner: Bundle? = null)
 
 /**
- * 共享消息输入底栏：
- * 1. 附件加号按钮打开系统选择菜单（拍照、相册选择、文档选择）；
- * 2. 附件暂存草稿横条（M14：高度形变，状态文字 + 图标双通道）；
- * 3. 动态伸缩输入框（支持多行展开与形变动效）；
- * 4. 语音输入入口与发送/停止按钮（M07：容器尺寸、颜色与图标一起过渡）；
- * 5. 状态机严格受控，无虚假快捷项。
- *
- * 底部安全区：输入坞自己承担 `navigationBarsPadding()`，宿主只在坞外层加
- * 水平/垂直边距。导航栏 inset 随后被消费，`imePadding()` 只补键盘超出导航栏的高度，
- * 键盘弹出时不会出现「导航栏高度加键盘高度」的双重留白。
+ * 主聊天与悬浮气泡窗口的底部输入栏薄封装，直接委托给 [UnifiedComposer]：
+ * 1. 单行紧凑态与展开多行一体态共享统一 `20.dp` 容器；
+ * 2. 展开态工具栏内置 `+` 附件入口、按后端能力动态展示的模型/思考强度胶囊与右侧单一动态主按钮；
+ * 3. 挂载主 App 专属的待发队列条、附件草稿条、排队/引导切换条、生成状态行与 [ComposerAttachmentSheet]。
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class, ExperimentalSharedTransitionApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ComposerBar(
     draft: String,
@@ -137,416 +130,161 @@ fun ComposerBar(
     draftEpoch: Long = 0L,
     onDraftEdit: ((String, Long) -> Unit)? = null,
     onSubmitDraft: ((String, Long, MessageDeliveryMode) -> Long?)? = null,
+    modelSelector: ComposerModelSelectorState? = null,
 ) {
-    val reduced = LocalMotionPolicy.current.isReduced
-    val editor = key(editorKey) { rememberTextFieldState(draft) }
-    var editorEpoch by remember(editorKey) { mutableLongStateOf(draftEpoch) }
-    var reportedValue by remember(editorKey) { mutableStateOf(draft) }
-    val currentDraft by rememberUpdatedState(draft)
-    val currentDraftEpoch by rememberUpdatedState(draftEpoch)
-    val currentOnDraftChange by rememberUpdatedState(onDraftChange)
-    val currentOnDraftEdit by rememberUpdatedState(onDraftEdit)
-
-    fun reportEdit(text: String, epoch: Long) {
-        reportedValue = text
-        currentOnDraftEdit?.invoke(text, epoch) ?: currentOnDraftChange(text)
-    }
-    // Read the last report during composition as well: edit and external clear can
-    // happen in one input callback without changing the last composed draft string.
-    val restoreExternalDraft = draftEpoch > editorEpoch ||
-        (draftEpoch == editorEpoch && draft != reportedValue)
-    SideEffect {
-        // A successful submit advances locally before the host's next render arrives.
-        // Never restore text from props that still belong to the frozen draft.
-        if (restoreExternalDraft && draftEpoch >= editorEpoch) {
-            val changedEpoch = draftEpoch != editorEpoch
-            editorEpoch = draftEpoch
-            reportedValue = draft
-            if (changedEpoch || editor.text.toString() != draft) {
-                editor.edit { replace(0, length, draft) }
-            }
-        }
-    }
-    LaunchedEffect(editor) {
-        // Undo/redo bypass InputTransformation. Each observed edit belongs to its
-        // captured epoch; pending observations cannot revive an already sent draft.
-        snapshotFlow {
-            Triple(editor.text.toString(), editorEpoch, currentDraft to currentDraftEpoch)
-        }.collect { (text, epoch, external) ->
-            if (epoch == editorEpoch && text == editor.text.toString() && text != reportedValue &&
-                (external.second < epoch ||
-                    (external.second == epoch && external.first == reportedValue))) {
-                reportEdit(text, epoch)
-            }
-        }
-    }
-    val reportUserEdits = remember(editor) {
-        InputTransformation {
-            val text = asCharSequence().toString()
-            if (text != reportedValue) reportEdit(text, editorEpoch)
-        }
-    }
     val running = generation == GenerationState.RUNNING || generation == GenerationState.QUEUED
-    val waitingCancel = generation == GenerationState.CANCEL_REQUESTED
-    val hasPendingInput = draft.isNotBlank() || attachments.any { it.id.value !in inFlightAttachmentIds }
-    val showBusyDeliveryChoice = running && hasPendingInput
+    val hasPendingAttachments = attachments.any { it.id.value !in inFlightAttachmentIds }
+    val showBusyDeliveryChoice = running && (draft.isNotBlank() || hasPendingAttachments)
     var deliveryMode by remember(editorKey, running) { mutableStateOf(MessageDeliveryMode.STEER) }
-    val legacySubmitDraft = if (showBusyDeliveryChoice) {
-        when (deliveryMode) {
-            MessageDeliveryMode.QUEUE -> onQueue
-            MessageDeliveryMode.STEER -> onSteer
-            MessageDeliveryMode.NORMAL -> onSend
-        }
-    } else onSend
-    val submitDraft: () -> Unit = {
-        if (onSubmitDraft != null) {
-            val acceptedEpoch = onSubmitDraft(
-                editor.text.toString(), editorEpoch,
-                if (showBusyDeliveryChoice) deliveryMode else MessageDeliveryMode.NORMAL,
-            )
-            if (acceptedEpoch != null) {
-                editorEpoch = acceptedEpoch
-                reportedValue = ""
-                editor.edit { replace(0, length, "") }
-            }
-        } else {
-            legacySubmitDraft()
-        }
-    }
-    // A populated composer submits through the selected delivery mode.
-    // Keep cancellation visible when the user has no pending input.
-    val showStop = waitingCancel || (running && !hasPendingInput)
-    val actionEnabled = when {
-        waitingCancel -> false
-        showStop -> running && !hasPendingInput
-        else -> hasPendingInput && canSend
-    }
-
-    var focused by remember(editorKey) { mutableStateOf(false) }
     var showAttachmentsSheet by remember { mutableStateOf(false) }
 
-    val insetModifier = Modifier
-        .navigationBarsPadding()
-        .consumeWindowInsets(WindowInsets.navigationBars)
-        .then(if (applyImePadding) Modifier.imePadding() else Modifier)
-
-    Column(modifier = modifier.fillMaxWidth().then(insetModifier)) {
-        PendingDeliveryStrip(
-            deliveries = pendingDeliveries,
-            onRetry = onRetryPendingDelivery,
-        )
-        // ===== 1. 附件草稿横条：显隐用同一个临界阻尼形变（M14）=====
-        AnimatedVisibility(
-            visible = attachments.isNotEmpty(),
-            enter = fadeIn(MotionSpecs.fade(reduced)) +
-                expandVertically(animationSpec = MotionSpecs.morph(reduced)),
-            exit = fadeOut(MotionSpecs.fade(reduced)) +
-                shrinkVertically(animationSpec = MotionSpecs.morph(reduced)),
-        ) {
-            AttachmentDraftStrip(
-                attachments = attachments,
-                inFlightAttachmentIds = inFlightAttachmentIds,
-                onRemove = onRemoveAttachment,
-                onRetry = onRetryAttachment,
-                modifier = Modifier.padding(bottom = Dimensions.SpaceSmall),
+    UnifiedComposer(
+        state = UnifiedComposerState(
+            draft = draft,
+            draftEpoch = draftEpoch,
+            editorKey = editorKey,
+            placeholder = stringResource(UiR.string.conv_composer_hint),
+            enabled = true,
+            maxLines = 4,
+            hasAttachments = attachments.isNotEmpty(),
+            hasPendingAttachments = hasPendingAttachments,
+            generation = generation,
+            canSend = canSend,
+            voiceEnabled = voiceInputEnabled,
+            supportsBusyDelivery = true,
+            showBusyDeliveryChoice = showBusyDeliveryChoice,
+            recording = recording,
+            modelSelector = modelSelector,
+        ),
+        callbacks = buildComposerBarCallbacks(
+            onDraftChange, onDraftEdit, onSubmitDraft, showBusyDeliveryChoice, deliveryMode,
+            onSend, onQueue, onSteer, onStop, { showAttachmentsSheet = true }, onVoiceInput,
+            onCancelRecording, onFinishRecording, onPasteImages,
+        ),
+        appearance = composerBarAppearance(applyImePadding),
+        modifier = modifier,
+        topSlot = {
+            ComposerBarTopSlot(
+                pendingDeliveries, onRetryPendingDelivery, attachments, inFlightAttachmentIds,
+                onRemoveAttachment, onRetryAttachment, showBusyDeliveryChoice, deliveryMode,
+                onSelectDeliveryMode = { deliveryMode = it },
             )
-        }
+        },
+        bottomSlot = {
+            generationLabel(generation)?.let { label -> ComposerGenerationStatus(label = label, generation = generation) }
+        },
+    )
 
-        if (showBusyDeliveryChoice) {
-            BusyDeliveryChoice(
-                selectedMode = deliveryMode,
-                onSelect = { deliveryMode = it },
-            )
-        }
-
-        // ===== 2. 输入坞主行：视觉 44dp / 触摸 48dp，主操作 48dp，行距 8dp =====
-        // 录音态原地替换主行而不遮挡会话：波形/计时/取消/发送与默认数字助手是同一份实现。
-        AnimatedContent(
-            targetState = recording,
-            // 每秒的计时更新只是同一段录音的新数据，不应重复播放进入/退出动画。
-            contentKey = { it != null },
-            contentAlignment = Alignment.BottomCenter,
-            transitionSpec = {
-                fadeIn(MotionSpecs.fade(reduced)) togetherWith
-                    fadeOut(MotionSpecs.fade(reduced))
-            },
-            label = "composer-recording-mode",
-        ) { activeRecording ->
-            ProvideSharedVisibilityScope {
-                val containerBounds = Modifier.m3SharedBounds(
-                    key = SharedTransitionKeys.composerContainer(),
-                    clipShape = RoundedCornerShape(AppRadius.Bubble),
-                )
-                if (activeRecording != null) {
-                    // 录音态与输入态并列保留「添加附件」：录音是独立的附件型消息，但录制期间
-                    // 仍然要能继续挑选附件，不能因为换了主行就把附件操作锁死。
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .then(containerBounds)
-                            .padding(vertical = Dimensions.SpaceTiny),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-                    ) {
-                        ComposerIconAction(
-                            icon = Icons.Default.Add,
-                            contentDescription = "添加附件",
-                            onClick = { showAttachmentsSheet = true },
-                        )
-                        VoiceRecordingRow(
-                            elapsedMs = activeRecording.elapsedMs,
-                            level = activeRecording.level,
-                            onCancel = onCancelRecording,
-                            onSend = onFinishRecording,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                } else {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .then(containerBounds)
-                            .padding(vertical = Dimensions.SpaceTiny),
-                        verticalAlignment = Alignment.Bottom,
-                        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-                    ) {
-                        ComposerIconAction(
-                            icon = Icons.Default.Add,
-                            contentDescription = "添加附件",
-                            onClick = { showAttachmentsSheet = true },
-                            modifier = Modifier.testTag("chat-composer-attach"),
-                        )
-
-                        key(editorKey) {
-                            ComposerInputField(
-                                editor = editor,
-                                inputTransformation = reportUserEdits,
-                                isFocused = focused,
-                                onFocusChange = { focused = it },
-                                onPasteImages = onPasteImages,
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-
-                        ComposerIconAction(
-                            icon = Icons.Default.Mic,
-                            contentDescription = "语音输入",
-                            modifier = Modifier.testTag("chat-composer-voice"),
-                            enabled = voiceInputEnabled,
-                            onClick = onVoiceInput,
-                        )
-
-                        ComposerSendStopAction(
-                            showStop = showStop,
-                            waitingCancel = waitingCancel,
-                            enabled = actionEnabled,
-                            onSend = submitDraft,
-                            onStop = onStop,
-                            modifier = Modifier.testTag("chat-composer-send"),
-                        )
-                    }
-                }
-            }
-        }
-
-        // ===== 3. 生成状态行：输入坞内部左对齐，紧贴输入框下方 =====
-        generationLabel(generation)?.let { label ->
-            ComposerGenerationStatus(label = label, generation = generation)
-        }
-    }
-
-    // ===== 4. 多模态附件选择底部弹层 =====
-    // 与默认数字助手共用同一份实现（ComposerAttachmentSheet）：两处附件入口的
-    // 圆角、背景、间距与进出场动画必须一致，不能各维护一套视觉相似但独立的菜单。
     if (showAttachmentsSheet) {
         ComposerAttachmentSheet(
             onDismiss = { showAttachmentsSheet = false },
-            onPick = { source ->
-                when (source) {
-                    ComposerAttachmentSource.CAMERA -> onPickCamera()
-                    ComposerAttachmentSource.GALLERY -> onPickGallery()
-                    ComposerAttachmentSource.DOCUMENT -> onPickDocument()
-                }
-            },
+            onPick = { source -> dispatchAttachmentSourcePick(source, onPickCamera, onPickGallery, onPickDocument) },
         )
     }
 }
 
-/**
- * 自绘圆形入口：视觉直径 [Dimensions.ComposerControl]，触摸目标由外圈
- * [Dimensions.MinimumTouchTarget] 兜底；按压走 `bouncyClickable` 的 0.97 内收。
- */
-@Composable
-private fun ComposerIconAction(
-    icon: ImageVector,
-    contentDescription: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-) {
-    Box(
-        modifier = modifier
-            .size(Dimensions.MinimumTouchTarget)
-            .clip(CircleShape)
-            .bouncyClickable(
-                enabled = enabled,
-                role = Role.Button,
-                onClick = onClick,
-            ),
-        contentAlignment = Alignment.Center,
-    ) {
-        Surface(
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.surfaceContainer,
-            modifier = Modifier.size(Dimensions.ComposerControl),
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = contentDescription,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        .copy(alpha = if (enabled) 1f else 0.38f),
-                    modifier = Modifier.size(Dimensions.Icon),
-                )
-            }
-        }
-    }
-}
-
-/** 输入框容器：`surfaceContainer` + 20dp 圆角 + 48dp 最小高度，聚焦时描边渐显。 */
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun ComposerInputField(
-    editor: TextFieldState,
-    inputTransformation: InputTransformation,
-    isFocused: Boolean,
-    onFocusChange: (Boolean) -> Unit,
-    onPasteImages: ((PastedImageContent) -> Unit)?,
-    modifier: Modifier = Modifier,
-) {
-    LocalWorkbenchCompositionObserver.current?.invoke("composer_input")
-    val reduced = LocalMotionPolicy.current.isReduced
-    val shape = RoundedCornerShape(AppRadius.Bubble)
-    // The state-based editor supports Android's image paste/IME content contract.
-    // The caller keys this editor by controller/thread so editing state cannot cross conversations.
-    val resolver = LocalContext.current.contentResolver
-    val currentOnPasteImages by rememberUpdatedState(onPasteImages)
-    val receiver = remember(resolver) {
-        ReceiveContentListener { content ->
-            if (currentOnPasteImages == null) content else {
-                val images = mutableListOf<Uri>()
-                val remaining = content.consume { item ->
-                    val uri = item.uri
-                    val type = uri?.let { runCatching { resolver.getType(it) }.getOrNull() }
-                    val image = uri?.scheme == "content" &&
-                        (type?.startsWith("image/") ?: content.clipMetadata.clipDescription.hasMimeType("image/*"))
-                    if (image) images += checkNotNull(uri)
-                    image
-                }
-                if (images.isNotEmpty()) currentOnPasteImages?.invoke(
-                    PastedImageContent(images.distinct(), content.platformTransferableContent?.extras),
-                )
-                remaining
-            }
-        }
-    }
-    val borderColorState = animateColorAsState(
-        targetValue = if (isFocused) {
-            MaterialTheme.colorScheme.primary
-        } else {
-            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0f)
-        },
-        animationSpec = MotionSpecs.effectsFast(reduced),
-        label = "composer-field-border",
-    )
-    Surface(
-        shape = shape,
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        modifier = modifier
-            .heightIn(min = Dimensions.ComposerMinHeight)
-            .animateContentSize(MotionSpecs.morph(reduced))
-            .drawWithContent {
-                drawContent()
-                val color = borderColorState.value
-                if (color.alpha > 0f) {
-                    val strokePx = if (Dimensions.StrokeHairline == Dp.Hairline) {
-                        1f
-                    } else {
-                        ceil(Dimensions.StrokeHairline.toPx())
-                    }
-                    val halfStroke = strokePx / 2f
-                    val radiusPx = (AppRadius.Bubble.toPx() - halfStroke).coerceAtLeast(0f)
-                    drawRoundRect(
-                        color = color,
-                        topLeft = Offset(halfStroke, halfStroke),
-                        size = Size(
-                            width = (size.width - strokePx).coerceAtLeast(0f),
-                            height = (size.height - strokePx).coerceAtLeast(0f),
-                        ),
-                        cornerRadius = CornerRadius(radiusPx, radiusPx),
-                        style = Stroke(width = strokePx),
-                    )
-                }
-            },
-    ) {
-        BasicTextField(
-            state = editor,
-            inputTransformation = inputTransformation,
-            modifier = Modifier
-                .fillMaxWidth()
-                .then(if (onPasteImages != null) Modifier.contentReceiver(receiver) else Modifier)
-                .onFocusChanged { onFocusChange(it.isFocused) }
-                .testTag("chat-composer-input"),
-            lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 1, maxHeightInLines = 4),
-            textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
-            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-            decorator = { innerTextField ->
-                Box(Modifier.padding(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceCompact)) {
-                    if (editor.text.isEmpty()) Text(
-                        "输入消息或 / 命令...",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                    )
-                    innerTextField()
-                }
-            },
-        )
-    }
-}
-
-/**
- * 发送 / 停止主操作（M07）：
- * 基于 [M3MorphingIconButton] 实现容器宽度、圆角百分比、底色与图标在同一物理弹簧下
- * 同步形变（48dp -> 56dp、50% -> 36%），并挂载共享边界；减少动态时自动降级。
- */
-@OptIn(ExperimentalSharedTransitionApi::class)
-@Composable
-private fun ComposerSendStopAction(
-    showStop: Boolean,
-    waitingCancel: Boolean,
-    enabled: Boolean,
+private fun buildComposerBarCallbacks(
+    onDraftChange: (String) -> Unit,
+    onDraftEdit: ((String, Long) -> Unit)?,
+    onSubmitDraft: ((String, Long, MessageDeliveryMode) -> Long?)?,
+    showBusyDeliveryChoice: Boolean,
+    deliveryMode: MessageDeliveryMode,
     onSend: () -> Unit,
+    onQueue: () -> Unit,
+    onSteer: () -> Unit,
     onStop: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    M3MorphingIconButton(
-        onClick = if (showStop) onStop else onSend,
-        icon = Icons.Default.ArrowUpward,
-        contentDescription = "发送",
-        modifier = modifier,
-        morphed = showStop,
-        morphedIcon = Icons.Default.Stop,
-        morphedContentDescription = if (waitingCancel) "等待取消确认" else "停止生成",
-        enabled = enabled,
-        restingWidth = Dimensions.ComposerPrimaryAction,
-        morphedWidth = StopActionWidth,
-        height = Dimensions.ComposerPrimaryAction,
-        restingCornerPercent = 50f,
-        morphedCornerPercent = StopActionCornerPercent,
-        colors = M3MorphingButtonDefaults.sendStopColors(),
-        iconSize = Dimensions.Icon,
-        sharedBoundsKey = SharedTransitionKeys.composerAction("send-stop"),
+    onAttachClick: () -> Unit,
+    onVoiceInput: () -> Unit,
+    onCancelRecording: () -> Unit,
+    onFinishRecording: () -> Unit,
+    onPasteImages: ((PastedImageContent) -> Unit)?,
+): UnifiedComposerCallbacks {
+    val activeMode = if (showBusyDeliveryChoice) deliveryMode else MessageDeliveryMode.NORMAL
+    return UnifiedComposerCallbacks(
+        onDraftChange = onDraftChange,
+        onDraftEdit = onDraftEdit,
+        onSubmitDraft = onSubmitDraft?.let { submit -> { text, epoch -> submit(text, epoch, activeMode) } },
+        onSend = { dispatchLegacyDelivery(activeMode, onSend, onQueue, onSteer) },
+        onStop = onStop,
+        onAttachClick = onAttachClick,
+        onVoiceClick = onVoiceInput,
+        onCancelRecording = onCancelRecording,
+        onFinishRecording = onFinishRecording,
+        onPasteImages = onPasteImages,
     )
+}
+
+private fun dispatchLegacyDelivery(
+    mode: MessageDeliveryMode,
+    onSend: () -> Unit,
+    onQueue: () -> Unit,
+    onSteer: () -> Unit,
+) {
+    when (mode) {
+        MessageDeliveryMode.QUEUE -> onQueue()
+        MessageDeliveryMode.STEER -> onSteer()
+        MessageDeliveryMode.NORMAL -> onSend()
+    }
+}
+
+private fun dispatchAttachmentSourcePick(
+    source: ComposerAttachmentSource,
+    onPickCamera: () -> Unit,
+    onPickGallery: () -> Unit,
+    onPickDocument: () -> Unit,
+) {
+    when (source) {
+        ComposerAttachmentSource.CAMERA -> onPickCamera()
+        ComposerAttachmentSource.GALLERY -> onPickGallery()
+        ComposerAttachmentSource.DOCUMENT -> onPickDocument()
+    }
+}
+
+@Composable
+private fun composerBarAppearance(applyImePadding: Boolean): UnifiedComposerAppearance = UnifiedComposerAppearance(
+    applyWindowInsets = true,
+    applyImePadding = applyImePadding,
+    showFocusBorder = true,
+    showGenerationStatus = true,
+    keepAttachDuringRecording = true,
+    useSharedBounds = true,
+    attachContentDescription = stringResource(UiR.string.conv_composer_cd_add_attachment),
+    sendContentDescription = stringResource(UiR.string.conv_action_send),
+    stopContentDescription = stringResource(UiR.string.conv_action_stop_generating),
+    stoppingContentDescription = stringResource(UiR.string.conv_composer_action_wait_cancel),
+    voiceContentDescription = stringResource(UiR.string.conv_composer_cd_voice_input),
+)
+
+@Composable
+private fun ComposerBarTopSlot(
+    pendingDeliveries: List<PendingDelivery>,
+    onRetryPendingDelivery: () -> Unit,
+    attachments: List<AttachmentDraft>,
+    inFlightAttachmentIds: Set<String>,
+    onRemoveAttachment: (String) -> Unit,
+    onRetryAttachment: (String) -> Unit,
+    showBusyDeliveryChoice: Boolean,
+    deliveryMode: MessageDeliveryMode,
+    onSelectDeliveryMode: (MessageDeliveryMode) -> Unit,
+) {
+    val reduced = LocalMotionPolicy.current.isReduced
+    PendingDeliveryStrip(deliveries = pendingDeliveries, onRetry = onRetryPendingDelivery)
+    AnimatedVisibility(
+        visible = attachments.isNotEmpty(),
+        enter = fadeIn(MotionSpecs.fade(reduced)) + expandVertically(animationSpec = MotionSpecs.morph(reduced)),
+        exit = fadeOut(MotionSpecs.fade(reduced)) + shrinkVertically(animationSpec = MotionSpecs.morph(reduced)),
+    ) {
+        AttachmentDraftStrip(
+            attachments = attachments,
+            inFlightAttachmentIds = inFlightAttachmentIds,
+            onRemove = onRemoveAttachment,
+            onRetry = onRetryAttachment,
+            modifier = Modifier.padding(bottom = Dimensions.SpaceSmall),
+        )
+    }
+    if (showBusyDeliveryChoice) {
+        BusyDeliveryChoice(selectedMode = deliveryMode, onSelect = onSelectDeliveryMode)
+    }
 }
 
 /** 生成状态行：文案来自真实 [GenerationState]，颜色只是第二通道。 */
@@ -570,7 +308,7 @@ private fun ComposerGenerationStatus(
         modifier = Modifier
             .fillMaxWidth()
             .padding(
-                start = Dimensions.ComposerControl + Dimensions.SpaceSmall,
+                start = Dimensions.SpaceSmall,
                 end = Dimensions.SpaceSmall,
                 top = Dimensions.SpaceTiny,
             )
@@ -591,7 +329,6 @@ private fun ComposerGenerationStatus(
         )
     }
 }
-
 
 @Composable
 private fun AttachmentDraftStrip(
@@ -632,17 +369,55 @@ fun AttachmentDraftChip(
     removeEnabled: Boolean = true,
 ) {
     val reduced = LocalMotionPolicy.current.isReduced
-    val stateColors = LocalAppStateColors.current
-    val state = draft.state
+    val style = rememberAttachmentChipStyle(draft.state)
+    Surface(
+        shape = RoundedCornerShape(AppRadius.Card),
+        color = style.container,
+        contentColor = style.content,
+        modifier = modifier.animateContentSize(MotionSpecs.morph(reduced)),
+    ) {
+        AttachmentDraftChipRow(draft, style, onRemove, onRetry, removeEnabled)
+    }
+}
+
+private data class AttachmentChipStyle(
+    val container: androidx.compose.ui.graphics.Color,
+    val content: androidx.compose.ui.graphics.Color,
+    val stateTint: androidx.compose.ui.graphics.Color,
+    val working: Boolean,
+    val canRetry: Boolean,
+    val unknown: Boolean,
+)
+
+@Composable
+private fun rememberAttachmentChipStyle(state: AttachmentState): AttachmentChipStyle {
     val failed = state == AttachmentState.RETRYABLE_FAILURE || state == AttachmentState.TERMINAL_FAILURE
     val unknown = state == AttachmentState.OUTCOME_UNKNOWN
-    val canRetry = state == AttachmentState.RETRYABLE_FAILURE || state == AttachmentState.OUTCOME_UNKNOWN
-    val verifying = state == AttachmentState.VERIFYING
-    val working = state == AttachmentState.LOCAL_PREPARING ||
+    val working = isAttachmentStateWorking(state)
+    val (container, content, stateTint) = attachmentChipColors(state, failed, unknown)
+    return AttachmentChipStyle(
+        container = container,
+        content = content,
+        stateTint = stateTint,
+        working = working,
+        canRetry = state == AttachmentState.RETRYABLE_FAILURE || unknown,
+        unknown = unknown,
+    )
+}
+
+private fun isAttachmentStateWorking(state: AttachmentState): Boolean =
+    state == AttachmentState.LOCAL_PREPARING ||
         state == AttachmentState.CREATE_PENDING ||
         state == AttachmentState.UPLOADING ||
-        verifying
+        state == AttachmentState.VERIFYING
 
+@Composable
+private fun attachmentChipColors(
+    state: AttachmentState,
+    failed: Boolean,
+    unknown: Boolean,
+): Triple<androidx.compose.ui.graphics.Color, androidx.compose.ui.graphics.Color, androidx.compose.ui.graphics.Color> {
+    val stateColors = LocalAppStateColors.current
     val container = when {
         failed -> MaterialTheme.colorScheme.errorContainer
         unknown -> stateColors.warningContainer
@@ -653,98 +428,125 @@ fun AttachmentDraftChip(
         unknown -> stateColors.onWarningContainer
         else -> MaterialTheme.colorScheme.onSurface
     }
-    val stateTint = when {
+    return Triple(container, content, attachmentChipStateTint(state, failed, unknown))
+}
+
+@Composable
+private fun attachmentChipStateTint(
+    state: AttachmentState,
+    failed: Boolean,
+    unknown: Boolean,
+): androidx.compose.ui.graphics.Color {
+    val stateColors = LocalAppStateColors.current
+    return when {
         failed -> MaterialTheme.colorScheme.error
         unknown -> stateColors.warning
         state == AttachmentState.VERIFIED -> stateColors.success
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
+}
 
-    Surface(
-        shape = RoundedCornerShape(AppRadius.Medium),
-        color = container,
-        contentColor = content,
-        modifier = modifier.animateContentSize(MotionSpecs.morph(reduced)),
+@Composable
+private fun AttachmentDraftChipRow(
+    draft: AttachmentDraft,
+    style: AttachmentChipStyle,
+    onRemove: () -> Unit,
+    onRetry: () -> Unit,
+    removeEnabled: Boolean,
+) {
+    Row(
+        modifier = Modifier.padding(
+            start = Dimensions.SpaceCompact,
+            end = Dimensions.SpaceTiny,
+            top = Dimensions.SpaceTiny,
+            bottom = Dimensions.SpaceTiny,
+        ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
     ) {
-        Row(
-            modifier = Modifier.padding(
-                start = Dimensions.SpaceCompact,
-                end = Dimensions.SpaceTiny,
-                top = Dimensions.SpaceTiny,
-                bottom = Dimensions.SpaceTiny,
-            ),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-        ) {
+        Icon(
+            imageVector = if (draft.mediaType.startsWith("image/")) Icons.Default.Image else Icons.AutoMirrored.Filled.InsertDriveFile,
+            contentDescription = null,
+            tint = style.stateTint,
+            modifier = Modifier.size(Dimensions.SmallIcon),
+        )
+        AttachmentDraftChipLabels(draft, style.content)
+        AttachmentDraftChipStatus(draft.state, style)
+        AttachmentDraftChipActions(style, removeEnabled, onRetry, onRemove)
+    }
+}
+
+@Composable
+private fun AttachmentDraftChipLabels(draft: AttachmentDraft, content: androidx.compose.ui.graphics.Color) {
+    Column(modifier = Modifier.widthIn(max = AttachmentNameWidth)) {
+        Text(
+            text = draft.filename,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = attachmentProgressLabel(draft),
+            style = MaterialTheme.typography.labelSmall,
+            color = content.copy(alpha = 0.8f),
+        )
+        draft.errorMessage?.let { code ->
+            Text(
+                text = attachmentErrorLabel(code),
+                style = MaterialTheme.typography.labelSmall,
+                color = content.copy(alpha = 0.9f),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun AttachmentDraftChipStatus(state: AttachmentState, style: AttachmentChipStyle) {
+    if (style.working) {
+        CircularProgressIndicator(
+            modifier = Modifier.size(AttachmentProgressSize),
+            strokeWidth = 2.dp,
+            color = style.stateTint,
+        )
+    } else {
+        Icon(
+            imageVector = attachmentStatusIcon(state),
+            contentDescription = null,
+            tint = style.stateTint,
+            modifier = Modifier.size(Dimensions.SmallIcon),
+        )
+    }
+}
+
+@Composable
+private fun AttachmentDraftChipActions(
+    style: AttachmentChipStyle,
+    removeEnabled: Boolean,
+    onRetry: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    if (style.canRetry) {
+        IconButton(onClick = onRetry) {
             Icon(
-                imageVector = when {
-                    draft.mediaType.startsWith("image/") -> Icons.Default.Image
-                    else -> Icons.AutoMirrored.Filled.InsertDriveFile
-                },
-                contentDescription = null,
-                tint = stateTint,
+                imageVector = Icons.Default.Refresh,
+                contentDescription = stringResource(
+                    if (style.unknown) UiR.string.conv_composer_cd_verify_upload else UiR.string.conv_composer_cd_retry_upload,
+                ),
+                tint = style.stateTint,
                 modifier = Modifier.size(Dimensions.SmallIcon),
             )
-
-            Column(modifier = Modifier.widthIn(max = AttachmentNameWidth)) {
-                Text(
-                    text = draft.filename,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = attachmentProgressLabel(draft),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = content.copy(alpha = 0.8f),
-                )
-                draft.errorMessage?.let { code ->
-                    Text(
-                        text = attachmentErrorLabel(code),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = content.copy(alpha = 0.9f),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            if (working) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(AttachmentProgressSize),
-                    strokeWidth = 2.dp,
-                    color = stateTint,
-                )
-            } else {
-                Icon(
-                    imageVector = attachmentStatusIcon(state),
-                    contentDescription = null,
-                    tint = stateTint,
-                    modifier = Modifier.size(Dimensions.SmallIcon),
-                )
-            }
-
-            if (canRetry) {
-                IconButton(onClick = onRetry) {
-                    Icon(
-                        imageVector = Icons.Default.Refresh,
-                        contentDescription = if (unknown) "核实附件上传结果" else "重试上传",
-                        tint = stateTint,
-                        modifier = Modifier.size(Dimensions.SmallIcon),
-                    )
-                }
-            }
-
-            IconButton(onClick = onRemove, enabled = removeEnabled) {
-                Icon(
-                    imageVector = Icons.Default.Close,
-                    contentDescription = "移除附件",
-                    tint = content.copy(alpha = if (removeEnabled) 0.8f else 0.38f),
-                    modifier = Modifier.size(Dimensions.SmallIcon),
-                )
-            }
         }
+    }
+    IconButton(onClick = onRemove, enabled = removeEnabled) {
+        Icon(
+            imageVector = Icons.Default.Close,
+            contentDescription = stringResource(UiR.string.conv_composer_cd_remove_attachment),
+            tint = style.content.copy(alpha = if (removeEnabled) 0.8f else 0.38f),
+            modifier = Modifier.size(Dimensions.SmallIcon),
+        )
     }
 }
 
@@ -777,11 +579,11 @@ fun attachmentStateLabel(state: AttachmentState): String = when (state) {
 private fun attachmentProgressLabel(draft: AttachmentDraft): String {
     val totalBytes = draft.totalBytes
     return when {
-    draft.state == AttachmentState.LOCAL_PREPARING && draft.transferredBytes > 0L ->
-        "正在准备文件 · 已读 ${formatAttachmentSize(draft.transferredBytes)}"
-    draft.state == AttachmentState.UPLOADING && totalBytes != null ->
-        "正在上传 · ${formatAttachmentSize(draft.transferredBytes)} / ${formatAttachmentSize(totalBytes)}"
-    else -> attachmentStateLabel(draft.state)
+        draft.state == AttachmentState.LOCAL_PREPARING && draft.transferredBytes > 0L ->
+            "正在准备文件 · 已读 ${formatAttachmentSize(draft.transferredBytes)}"
+        draft.state == AttachmentState.UPLOADING && totalBytes != null ->
+            "正在上传 · ${formatAttachmentSize(draft.transferredBytes)} / ${formatAttachmentSize(totalBytes)}"
+        else -> attachmentStateLabel(draft.state)
     }
 }
 
@@ -813,6 +615,8 @@ private fun BusyDeliveryChoice(
     selectedMode: MessageDeliveryMode,
     onSelect: (MessageDeliveryMode) -> Unit,
 ) {
+    val queueCd = stringResource(UiR.string.conv_composer_queue_cd)
+    val steerCd = stringResource(UiR.string.conv_composer_steer_cd)
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -827,8 +631,8 @@ private fun BusyDeliveryChoice(
             FilterChip(
                 selected = selectedMode == MessageDeliveryMode.QUEUE,
                 onClick = { onSelect(MessageDeliveryMode.QUEUE) },
-                modifier = Modifier.weight(1f).semantics { contentDescription = "排队等待当前任务完成" },
-                label = { Text("排队") },
+                modifier = Modifier.weight(1f).semantics { contentDescription = queueCd },
+                label = { Text(stringResource(UiR.string.conv_composer_queue_label)) },
                 leadingIcon = {
                     Icon(
                         if (selectedMode == MessageDeliveryMode.QUEUE) Icons.Default.Check else Icons.Default.Schedule,
@@ -840,8 +644,8 @@ private fun BusyDeliveryChoice(
             FilterChip(
                 selected = selectedMode == MessageDeliveryMode.STEER,
                 onClick = { onSelect(MessageDeliveryMode.STEER) },
-                modifier = Modifier.weight(1f).semantics { contentDescription = "引导当前任务" },
-                label = { Text("引导") },
+                modifier = Modifier.weight(1f).semantics { contentDescription = steerCd },
+                label = { Text(stringResource(UiR.string.conv_composer_steer_label)) },
                 leadingIcon = {
                     Icon(
                         if (selectedMode == MessageDeliveryMode.STEER) Icons.Default.Check else Icons.Default.Send,
@@ -852,7 +656,7 @@ private fun BusyDeliveryChoice(
             )
         }
         Text(
-            text = "选择方式后点击发送。排队等待本轮结束；引导发送给当前任务。",
+            text = stringResource(UiR.string.conv_composer_mode_hint),
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -873,110 +677,66 @@ fun PendingDeliveryStrip(
         verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
     ) {
         deliveries.forEach { delivery ->
-            Surface(
-                shape = RoundedCornerShape(AppRadius.Small),
-                color = MaterialTheme.colorScheme.secondaryContainer,
-                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = Dimensions.SpaceSmall, vertical = Dimensions.SpaceTiny),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Schedule,
-                        contentDescription = null,
-                        modifier = Modifier.size(Dimensions.SmallIcon),
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = delivery.text.ifBlank { "${delivery.attachmentCount} 个附件" },
-                            style = MaterialTheme.typography.bodySmall,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = when (delivery.state) {
-                                PendingDeliveryState.QUEUED -> "排队中，当前任务结束后发送"
-                                PendingDeliveryState.SENDING -> "正在发送"
-                                PendingDeliveryState.FAILED -> if (delivery.failure?.origin == com.openandroidintelligence.conversation.model.ConversationFailureOrigin.LOCAL_TRANSPORT) {
-                                    stringResource(UiR.string.conv_failure_local_transport)
-                                } else stringResource(UiR.string.conv_composer_delivery_failed)
-                                PendingDeliveryState.OUTCOME_UNKNOWN -> "发送结果未知，不会自动重发"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                        )
-                        if (delivery.state == PendingDeliveryState.OUTCOME_UNKNOWN) delivery.failure?.let { failure ->
-                            ConversationFailureRow(key = "pending:${delivery.clientMessageId.value}", failure = failure)
-                        }
-                    }
-                    if (delivery.state == PendingDeliveryState.FAILED) {
-                        TextButton(onClick = onRetry) { Text("重试") }
+            PendingDeliveryItemRow(delivery = delivery, onRetry = onRetry)
+        }
+    }
+}
+
+@Composable
+private fun PendingDeliveryItemRow(delivery: PendingDelivery, onRetry: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(AppRadius.Small),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = Dimensions.SpaceSmall, vertical = Dimensions.SpaceTiny),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+        ) {
+            Icon(
+                imageVector = Icons.Default.Schedule,
+                contentDescription = null,
+                modifier = Modifier.size(Dimensions.SmallIcon),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = delivery.text.ifBlank {
+                        stringResource(UiR.string.conv_composer_delivery_attachments, delivery.attachmentCount)
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(text = pendingDeliveryStateLabel(delivery), style = MaterialTheme.typography.labelSmall)
+                if (delivery.state == PendingDeliveryState.OUTCOME_UNKNOWN) {
+                    delivery.failure?.let { failure ->
+                        ConversationFailureRow(key = "pending:${delivery.clientMessageId.value}", failure = failure)
                     }
                 }
             }
-        }
-    }
-}
-
-/**
- * 同一批次的待合并消息条：紧凑一行到多行，左侧 3dp 主色指示条，
- * 右侧 `labelSmall` 计数。不再用 `surfaceVariant` 铺一整块色。
- */
-@Composable
-fun PendingBatchStrip(
-    members: List<com.openandroidintelligence.conversation.state.TimelineEntry>,
-    modifier: Modifier = Modifier,
-) {
-    if (members.isEmpty()) return
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(IntrinsicSize.Min)
-            .padding(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceTiny),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-    ) {
-        Box(
-            modifier = Modifier
-                .width(PendingBatchIndicatorWidth)
-                .fillMaxHeight()
-                .clip(RoundedCornerShape(AppRadius.ExtraSmall))
-                .background(MaterialTheme.colorScheme.primary),
-        )
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
-        ) {
-            members.forEach { member ->
-                Text(
-                    text = member.text.ifBlank { "（空消息）" },
-                    style = MaterialTheme.typography.bodySmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            if (delivery.state == PendingDeliveryState.FAILED) {
+                TextButton(onClick = onRetry) { Text(stringResource(UiR.string.conv_composer_delivery_retry)) }
             }
         }
-        Text(
-            text = "${members.size} 条 · 等待合并",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
     }
 }
 
-/** 发送/停止形变宽度：停止态略宽，形成可见的容器尺寸变化。 */
-private val StopActionWidth = 56.dp
-
-/** 停止态的圆角百分比（相对短边），由圆形渐变到胶囊。 */
-private const val StopActionCornerPercent = 36f
+@Composable
+private fun pendingDeliveryStateLabel(delivery: PendingDelivery): String = when (delivery.state) {
+    PendingDeliveryState.QUEUED -> stringResource(UiR.string.conv_composer_delivery_queued)
+    PendingDeliveryState.SENDING -> stringResource(UiR.string.conv_composer_delivery_sending)
+    PendingDeliveryState.FAILED -> if (delivery.failure?.origin == ConversationFailureOrigin.LOCAL_TRANSPORT) {
+        stringResource(UiR.string.conv_failure_local_transport)
+    } else {
+        stringResource(UiR.string.conv_composer_delivery_failed)
+    }
+    PendingDeliveryState.OUTCOME_UNKNOWN -> stringResource(UiR.string.conv_composer_delivery_unknown)
+}
 
 /** 附件卡片文件名区域的最大宽度，避免长文件名把操作按钮挤出屏幕。 */
 private val AttachmentNameWidth = 150.dp
 
 /** 附件卡片上传中的不定进度直径。 */
 private val AttachmentProgressSize = 14.dp
-
-/** 批次条左侧指示条宽度。 */
-private val PendingBatchIndicatorWidth = 3.dp

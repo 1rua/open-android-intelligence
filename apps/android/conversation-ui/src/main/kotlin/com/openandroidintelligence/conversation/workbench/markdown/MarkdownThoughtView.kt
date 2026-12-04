@@ -267,9 +267,9 @@ fun MarkdownThoughtBlockView(
         enabled = expandable,
         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-        collapsedCornerRadius = AppRadius.Compact,
-        expandedCornerRadius = AppRadius.Medium,
-        pressedCornerRadius = AppRadius.Medium,
+        collapsedCornerRadius = AppRadius.Card,
+        expandedCornerRadius = AppRadius.Card,
+        pressedCornerRadius = AppRadius.Large,
         toggleClickLabel = if (expandable) {
             if (expanded) "收起思考过程" else "展开思考过程"
         } else {

@@ -9,11 +9,17 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.capability.RemoteScreenCaptureRegistry
 import com.openandroidintelligence.capability.ScreenCaptureSource
+import com.openandroidintelligence.conversation.data.remote.RemoteModelCatalog
+import com.openandroidintelligence.conversation.data.remote.RemoteModelSelection
+import com.openandroidintelligence.conversation.remote.ModelKey
+import com.openandroidintelligence.conversation.remote.ReasoningEffortOption
+import com.openandroidintelligence.conversation.remote.SessionModelOption
 import com.openandroidintelligence.kernel.*
 import com.openandroidintelligence.mobile.plugins.thirdPartyOnlyHost
 import com.openandroidintelligence.mobile.screen.ScreenCaptureConsentTicket
@@ -74,12 +80,12 @@ class RemoteLocalEntryPointsTest {
     }
 
     @Test @Config(qualifiers = "w411dp-h891dp-420dpi")
-    fun `窄屏工作台退出按钮只触发退出不会打开设置`() = assertWorkbenchLogout(narrow = true)
+    fun `窄屏工作台抽屉移除退出与附件库且保留设置入口`() = assertWorkbenchDrawerEntries(narrow = true)
 
     @Test @Config(qualifiers = "w1000dp-h891dp-420dpi")
-    fun `宽屏工作台退出按钮只触发退出不会打开设置`() = assertWorkbenchLogout(narrow = false)
+    fun `宽屏工作台抽屉移除退出与附件库且保留设置入口`() = assertWorkbenchDrawerEntries(narrow = false)
 
-    private fun assertWorkbenchLogout(narrow: Boolean) {
+    private fun assertWorkbenchDrawerEntries(narrow: Boolean) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         val repo = object : ConversationRepository {
             override suspend fun listConversations(scope: ConversationScope, page: PageRequest) = ConversationPage(emptyList(), null)
@@ -104,9 +110,62 @@ class RemoteLocalEntryPointsTest {
                 }
             } }
             if (narrow) compose.onNodeWithContentDescription("打开会话抽屉").performClick()
-            compose.onNodeWithText("退出登录").performClick()
-            compose.runOnIdle { assertEquals(1, logout); assertEquals(0, settings) }
+            compose.onNodeWithText("退出登录").assertDoesNotExist()
+            compose.onNodeWithText("附件库").assertDoesNotExist()
+            compose.onNodeWithTag("drawer-settings-button").performClick()
+            compose.runOnIdle { assertEquals(1, settings); assertEquals(0, logout) }
         } finally { controller.close(); scope.cancel() }
+    }
+
+    @Test fun `输入框模型与思考强度映射按非空能力动态显隐并透传选择`() {
+        val modelA = ModelKey("gpt-5", "openai")
+        val modelB = ModelKey("claude-sonnet", "anthropic")
+        val selected = mutableListOf<RemoteModelSelection>()
+        val state = requireNotNull(
+            buildComposerModelSelectorState(
+                catalog = RemoteModelCatalog(
+                    models = listOf(
+                        SessionModelOption(modelA, "GPT-5"),
+                        SessionModelOption(modelB, "Claude Sonnet"),
+                    ),
+                    efforts = mapOf(
+                        modelA to listOf(
+                            ReasoningEffortOption("medium", "均衡思考"),
+                            ReasoningEffortOption("high", ""),
+                        ),
+                    ),
+                    selected = RemoteModelSelection(modelA, effortId = "medium"),
+                ),
+                busy = false,
+                onSelect = selected::add,
+            ),
+        )
+        assertEquals("GPT-5", state.currentModelLabel)
+        assertEquals("均衡思考", state.currentEffortLabel)
+        assertEquals(listOf("GPT-5", "Claude Sonnet"), state.models.map { it.label })
+        assertEquals(listOf("均衡思考", "high"), state.efforts.map { it.label })
+        state.onSelectModel(state.models[1].key)
+        state.onSelectEffort("high")
+        assertEquals(
+            listOf(RemoteModelSelection(modelB), RemoteModelSelection(modelA, effortId = "high")),
+            selected,
+        )
+
+        val noEffortState = requireNotNull(
+            buildComposerModelSelectorState(
+                catalog = RemoteModelCatalog(
+                    models = listOf(SessionModelOption(modelB, "Claude Sonnet")),
+                    efforts = emptyMap(),
+                    selected = RemoteModelSelection(modelB, effortId = "custom_raw"),
+                ),
+                busy = true,
+                onSelect = {},
+            ),
+        )
+        assertTrue(noEffortState.busy)
+        assertTrue(noEffortState.efforts.isEmpty())
+        assertEquals("custom_raw", noEffortState.currentEffortLabel)
+        assertNull(buildComposerModelSelectorState(RemoteModelCatalog(emptyList(), emptyMap(), null), false) {})
     }
 
     @Test fun `Remote原生全屏插件展示且仍能打开设置或恢复宿主`() {

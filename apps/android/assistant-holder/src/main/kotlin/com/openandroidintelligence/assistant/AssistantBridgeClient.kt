@@ -587,6 +587,7 @@ internal class AssistantBridgeClient(
             activeThread = null,
             timeline = emptyList(),
             timelineTruncated = false,
+            turnFileChangesByGeneration = emptyMap(),
             canRetryTimeline = false,
             questionNavigationEpoch = null,
             agentQuestions = emptyList(),
@@ -672,6 +673,5 @@ internal enum class AssistantRetryTarget(val wireValue: String) {
     /** 未确认的发送：重试待确认的提交。 */
     SUBMISSION("submission"),
 }
-
 /** 草稿长度上限与主进程 `AssistantBridgeService` 的校验保持一致。 */
 internal const val MAX_ASSISTANT_DRAFT_CHARS = 50_000

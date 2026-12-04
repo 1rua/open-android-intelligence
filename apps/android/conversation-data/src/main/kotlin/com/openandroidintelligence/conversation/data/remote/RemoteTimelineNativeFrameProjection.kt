@@ -1,0 +1,217 @@
+package com.openandroidintelligence.conversation.data.remote
+
+import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.TurnFileChangeAggregator
+import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
+import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
+import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
+import com.openandroidintelligence.gateway.schema.JsonValue
+
+internal typealias TimelineFrameHandler<S> = (JsonValue, S) -> List<VerifiedConversationEvent>
+
+/** 先核对会话身份，再按帧的职责调用投影，保留调用方选定的工具轮次。 */
+internal class RemoteTimelineNativeFrameProjection<S>(
+    private val nativeSessionId: String,
+    private val turns: NativeTurnFrames<S>,
+    private val items: NativeItemFrames<S>,
+    private val acp: NativeAcpFrames<S>,
+) {
+    fun project(method: String, params: JsonValue, source: S): List<VerifiedConversationEvent> {
+        if (!matchesTimelineNativeSession(params, nativeSessionId)) return emptyList()
+        return when {
+            method.startsWith("item/") -> items.project(method, params, source)
+            method == "session/update" -> acp.projectUpdate(params, source)
+            method == "cursor/update_todos" -> acp.projectTodos(params, source)
+            else -> turns.project(method, params, source)
+        }
+    }
+}
+
+internal class NativeTurnFrames<S>(
+    private val diff: TimelineFrameHandler<S>,
+    private val plan: (JsonValue, S) -> Unit,
+    private val settings: (JsonValue, S) -> Unit,
+    private val started: (JsonValue, S) -> Unit,
+    private val completed: TimelineFrameHandler<S>,
+    private val threadStatus: TimelineFrameHandler<S>,
+    private val error: TimelineFrameHandler<S>,
+) {
+    fun project(method: String, params: JsonValue, source: S): List<VerifiedConversationEvent> {
+        when (method) {
+            "turn/diff/updated" -> return diff(params, source)
+            "turn/plan/updated" -> plan(params, source)
+            "thread/settings/updated" -> settings(params, source)
+            "turn/started" -> started(params, source)
+            "turn/completed" -> return completed(params, source)
+            "thread/status/changed" -> return threadStatus(params, source)
+            "error" -> return error(params, source)
+        }
+        return emptyList()
+    }
+}
+
+internal class NativeItemFrames<S>(
+    private val agentDelta: TimelineFrameHandler<S>,
+    private val reasoningDelta: (JsonValue, S, Boolean) -> List<VerifiedConversationEvent>,
+    private val toolProgress: (String, JsonValue, S) -> List<VerifiedConversationEvent>,
+    private val item: (JsonValue, S, Boolean) -> List<VerifiedConversationEvent>,
+) {
+    fun project(method: String, params: JsonValue, source: S): List<VerifiedConversationEvent> = when (method) {
+        "item/agentMessage/delta" -> agentDelta(params, source)
+        "item/reasoning/summaryTextDelta" -> reasoningDelta(params, source, true)
+        "item/reasoning/textDelta", "item/plan/delta" -> reasoningDelta(params, source, false)
+        "item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/mcpToolCall/progress",
+        "item/fileChange/patchUpdated" -> toolProgress(method, params, source)
+        "item/started" -> item(params, source, false)
+        "item/completed" -> item(params, source, true)
+        else -> emptyList()
+    }
+}
+
+internal class NativeAcpFrames<S>(
+    private val tasks: (JsonValue, S) -> Unit,
+    private val assistant: (String, String, S) -> List<VerifiedConversationEvent>,
+    private val user: (JsonValue, JsonValue, S) -> List<VerifiedConversationEvent>,
+    private val tool: (JsonValue, S, Boolean) -> List<VerifiedConversationEvent>,
+    private val title: (String, S) -> List<VerifiedConversationEvent>,
+    private val terminal: (JsonValue, JsonValue, S) -> List<VerifiedConversationEvent>,
+) {
+    fun projectUpdate(params: JsonValue, source: S): List<VerifiedConversationEvent> {
+        val update = params.at("update") ?: params
+        return when (val kind = acpTimelineUpdateKind(update)) {
+            "plan", "cursor/update_todos" -> projectTasks(params, update, source)
+            "agent_message_chunk", "agent_message", "agent_thought_chunk", "agent_thought" ->
+                projectAssistant(params, update, kind, source)
+            "user_message_chunk" -> projectUser(params, update, source)
+            "tool_call", "tool_call_update" -> projectTool(params, update, kind, source)
+            "session_info_update" -> projectTitle(update, source)
+            "prompt_completed", "prompt_failed" -> terminal(params, update, source)
+            else -> emptyList()
+        }
+    }
+
+    fun projectTodos(params: JsonValue, source: S): List<VerifiedConversationEvent> =
+        projectTasks(params, params.at("update") ?: params, source)
+
+    private fun projectTasks(params: JsonValue, update: JsonValue, source: S): List<VerifiedConversationEvent> {
+        if (!RemoteBodyVisibility.isHidden(params)) tasks(update, source)
+        return emptyList()
+    }
+
+    private fun projectAssistant(params: JsonValue, update: JsonValue, kind: String, source: S): List<VerifiedConversationEvent> {
+        val content = update.at("content")
+        if (!allowsAcpAssistantDelta(params, update, content)) return emptyList()
+        val text = content?.text("text") ?: (content as? JsonValue.JString)?.value
+            ?: update.text("delta") ?: update.text("text") ?: return emptyList()
+        val blockKind = if (kind == "agent_thought_chunk" || kind == "agent_thought") "reasoning" else "text"
+        return assistant(blockKind, text, source)
+    }
+
+    private fun projectUser(params: JsonValue, update: JsonValue, source: S): List<VerifiedConversationEvent> {
+        if (isHiddenAcpTimelineUpdate(params, update)) return emptyList()
+        return user(params, update, source)
+    }
+
+    private fun projectTool(params: JsonValue, update: JsonValue, kind: String, source: S): List<VerifiedConversationEvent> {
+        if (isHiddenAcpTimelineUpdate(params, update)) return emptyList()
+        return tool(update, source, kind == "tool_call_update")
+    }
+
+    private fun projectTitle(update: JsonValue, source: S): List<VerifiedConversationEvent> {
+        val rawTitle = update.text("title") ?: return emptyList()
+        val cleanTitle = ContextInjectionFilter.sanitizeTitleText(rawTitle)
+        if (cleanTitle.isEmpty()) return emptyList()
+        return title(cleanTitle, source)
+    }
+}
+
+internal fun matchesTimelineNativeSession(params: JsonValue, nativeSessionId: String): Boolean =
+    params.text("threadId")?.let { it != nativeSessionId } != true &&
+        params.text("sessionId")?.let { it != nativeSessionId } != true
+
+internal fun acpTimelineUpdateKind(update: JsonValue): String? = update.text("sessionUpdate") ?: update.text("type")
+
+internal fun isHiddenAcpTimelineUpdate(params: JsonValue, update: JsonValue): Boolean =
+    RemoteBodyVisibility.isHidden(params) || RemoteBodyVisibility.isHidden(update)
+
+private fun allowsAcpAssistantDelta(params: JsonValue, update: JsonValue, content: JsonValue?): Boolean {
+    if (!RemoteBodyVisibility.allowsAssistantBody(params) || !RemoteBodyVisibility.allowsAssistantBody(update)) return false
+    if (content == null) return true
+    return RemoteBodyVisibility.allowsAssistantBody(content) &&
+        (content.text("type") == "text" || content is JsonValue.JString)
+}
+
+internal fun readCodexTurnDiff(params: JsonValue): TurnFileChangeSummary? {
+    val diff = params.text("diff").orEmpty()
+    val files = TurnFileChangeAggregator.parseUnifiedDiff(diff)
+    if (diff.isNotBlank() && files.isEmpty()) return null
+    return TurnFileChangeAggregator.aggregateEntries(files, authoritativeTurnDiff = true)
+        ?: TurnFileChangeSummary(emptyList(), null, null, authoritativeTurnDiff = true)
+}
+
+internal fun codexTimelineTerminalState(turn: JsonValue?): GenerationState = when (turn?.text("status")) {
+    "failed" -> GenerationState.FAILED
+    "interrupted", "cancelled" -> GenerationState.CANCELLED
+    else -> GenerationState.COMPLETED
+}
+
+internal fun acpTimelineTerminalState(update: JsonValue): GenerationState {
+    val stopReason = update.text("stopReason")
+    return when {
+        update.text("sessionUpdate") == "prompt_failed" || stopReason == "error" -> GenerationState.FAILED
+        stopReason == "cancelled" -> GenerationState.CANCELLED
+        stopReason in setOf("end_turn", "max_tokens", "max_turn_requests", "refusal") -> GenerationState.COMPLETED
+        else -> GenerationState.OUTCOME_UNKNOWN
+    }
+}
+
+internal fun codexFrameItemId(params: JsonValue): String? =
+    params.nonBlankText("itemId") ?: params.nonBlankText("item_id")
+
+internal fun codexSnapshotResultCallIds(item: JsonValue): Sequence<String> =
+    (extractToolCallIdsForDurableEvent("tool/result", item) +
+        listOfNotNull(codexFrameItemId(item)?.takeUnless { it == item.nonBlankText("id") })).asSequence()
+
+internal fun acceptsCodexTurnToolItem(item: JsonValue, historical: Boolean): Boolean {
+    val type = item.text("type")
+    if (type !in CODEX_TOOL_ITEM_TYPES) return false
+    if (!historical || type == "fileChange" || type in CODEX_TEAM_ITEM_TYPES) return true
+    return type in CODEX_FUNCTION_CALL_TYPES && item.text("name") == "apply_patch"
+}
+
+internal fun isCompletedCodexSnapshotTool(item: JsonValue, type: String?, bareResult: Boolean): Boolean =
+    bareResult || isToolBlockCompleted(item) || (type == "dynamicToolCall" && item.flag("success") != null)
+
+/** 完整正文优先于摘要，原生内容数组中的隐藏块不会进入正文。 */
+internal fun codexItemText(item: JsonValue): String? {
+    val fullText = item.text("text") ?: item.text("content") ?: item.text("summary")
+    if (fullText != null) return fullText
+    val content = item.array("content") ?: item.array("input")
+    val body = content?.filter(RemoteBodyVisibility::allowsAssistantBody)?.mapNotNull(::codexItemPartText)
+    if (!body.isNullOrEmpty()) return body.joinToString("\n")
+    return item.array("summary")?.takeIf { parts -> parts.all { it is JsonValue.JString } }
+        ?.joinToString("\n") { (it as JsonValue.JString).value }
+}
+
+private fun codexItemPartText(part: JsonValue): String? =
+    (part as? JsonValue.JString)?.value ?: part.text("text") ?: part.text("content")
+
+internal fun includesKnownAcpUserChunks(snapshot: List<JsonValue>, known: List<JsonValue>): Boolean {
+    // 补帧可能被截断，只有按顺序覆盖已收分片时才替换正文。
+    var included = 0
+    for (chunk in snapshot) {
+        if (included < known.size && chunk == known[included]) included++
+    }
+    return included == known.size
+}
+
+/** 固定版 Codex ThreadItem 中能够提供可见执行步骤的类型。 */
+private val CODEX_EXECUTION_ITEM_TYPES = setOf(
+    "commandExecution", "mcpToolCall", "dynamicToolCall", "fileChange", "collabAgentToolCall",
+    "subAgentActivity", "webSearch", "imageView", "imageGeneration", "sleep", "enteredReviewMode", "exitedReviewMode",
+)
+
+internal val CODEX_FUNCTION_CALL_TYPES = setOf("functionCall", "function_call")
+internal val CODEX_FUNCTION_RESULT_TYPES = setOf("functionCallOutput", "function_call_output")
+internal val CODEX_TOOL_ITEM_TYPES = CODEX_EXECUTION_ITEM_TYPES + CODEX_FUNCTION_CALL_TYPES + CODEX_FUNCTION_RESULT_TYPES
+internal val CODEX_TEAM_ITEM_TYPES = setOf("collabAgentToolCall", "subAgentActivity")

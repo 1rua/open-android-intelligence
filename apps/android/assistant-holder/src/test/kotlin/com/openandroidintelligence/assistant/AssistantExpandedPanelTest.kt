@@ -107,15 +107,15 @@ class AssistantExpandedPanelTest {
     }
 
     @Test fun conversationBoxAndInputBarShareOneRoundedCard() {
-        assertEquals(CornerSize(AppRadius.ExtraLarge), ConversationBoxShape.topStart)
-        assertEquals(CornerSize(AppRadius.ExtraLarge), ConversationBoxShape.topEnd)
+        assertEquals(CornerSize(AppRadius.Card), ConversationBoxShape.topStart)
+        assertEquals(CornerSize(AppRadius.Card), ConversationBoxShape.topEnd)
         assertEquals(CornerSize(0.dp), ConversationBoxShape.bottomStart)
         assertEquals(CornerSize(0.dp), ConversationBoxShape.bottomEnd)
 
         assertEquals(CornerSize(0.dp), InputBarShape.topStart)
         assertEquals(CornerSize(0.dp), InputBarShape.topEnd)
-        assertEquals(CornerSize(AppRadius.ExtraLarge), InputBarShape.bottomStart)
-        assertEquals(CornerSize(AppRadius.ExtraLarge), InputBarShape.bottomEnd)
+        assertEquals(CornerSize(AppRadius.Card), InputBarShape.bottomStart)
+        assertEquals(CornerSize(AppRadius.Card), InputBarShape.bottomEnd)
     }
 
     /**

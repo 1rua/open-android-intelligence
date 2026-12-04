@@ -28,6 +28,8 @@ object AppRadius {
     val Medium = 16.dp
     /** 20dp：聊天/输入类容器（气泡、撰写栏）。 */
     val Bubble = 20.dp
+    /** 20dp：全局统一主级卡片、输入框与弹窗圆角（与 [Bubble] 同值，保持 7 档单调性不变）。 */
+    val Card: Dp = Bubble
     /** 24dp：设置分组大卡片。 */
     val Large = 24.dp
     val ExtraLarge = 28.dp

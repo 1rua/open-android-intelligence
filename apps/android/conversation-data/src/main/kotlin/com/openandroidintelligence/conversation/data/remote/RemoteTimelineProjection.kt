@@ -29,6 +29,13 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     private var revision = 0L
     private fun nextRevision(): Long = (allocateRevision?.invoke() ?: (revision + 1L)).also { revision = it }
     private var lastSeq: Long? = null
+    private val quickControl = RemoteQuickControlProjection(nativeSessionId)
+    val projectedQuickControl = quickControl.snapshot
+    private val turnFileChanges = mutableMapOf<String, TurnFileChangeSummary>()
+    private val liveTurnDiffs = mutableSetOf<String>()
+
+    fun authoritativeTurnFileChanges(): Map<String, TurnFileChangeSummary> = turnFileChanges.toMap()
+
     data class TerminalReceipt(
         val generationId: String,
         val state: GenerationState,
@@ -50,7 +57,17 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         generationAliases[localId] = nativeId
         terminals[localId]?.let { receipt -> terminals.putIfAbsent(nativeId, receipt.copy(generationId = nativeId)) }
         failureRowIds[localId]?.let { failureRowIds.putIfAbsent(nativeId, it) }
+        moveSubmittedTurnDiff(localId, nativeId)
         if (generationId == localId) confirmGeneration(nativeId)
+    }
+
+    private fun moveSubmittedTurnDiff(localId: String, nativeId: String) {
+        if (localId == nativeId) return
+        val previousDiff = turnFileChanges.remove(localId)
+        val wasLiveDiff = liveTurnDiffs.remove(localId)
+        if (previousDiff == null || (nativeId in turnFileChanges && (!wasLiveDiff || nativeId in liveTurnDiffs))) return
+        turnFileChanges[nativeId] = previousDiff
+        if (wasLiveDiff) liveTurnDiffs += nativeId
     }
 
     fun acceptPromptGeneration(localId: String, nativeId: String): Pair<List<VerifiedConversationEvent>, TerminalReceipt?> {
@@ -75,7 +92,9 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val time: Long,
         val historyRead: Long? = null,
         val catchUpReplay: Boolean = false,
+        val projectQuickControl: Boolean = true,
     ) {
+        val quickControlReplay: Boolean get() = historical || catchUpReplay
         val presentationOrigin: StreamPresentationOrigin =
             if (historical || catchUpReplay) StreamPresentationOrigin.SNAPSHOT else StreamPresentationOrigin.LIVE
 
@@ -396,6 +415,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val failed: Boolean,
         val status: NativeExecutionStatus,
         val occurredAt: Long,
+        val fileChanges: List<FileChangeEntry>,
     )
     private var toolTurn: String? = null
     private val knownTools = TurnToolRecords<NativeExecutionStep>()
@@ -462,7 +482,8 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         pendingResults.remove(previous)?.let { incoming ->
             val current = pendingResults[canonical]
             if (current == null || !ToolCallPairing.isTerminalStatus(current.status) || ToolCallPairing.isTerminalStatus(incoming.status)) {
-                bufferPendingToolResult(canonical, incoming.output, incoming.failed, incoming.status, incoming.occurredAt)
+                bufferPendingToolResult(canonical, incoming.output, incoming.failed, incoming.status, incoming.occurredAt,
+                    fileChanges = incoming.fileChanges)
             }
         }
         codexFileChanges.remove(previous)?.let { codexFileChanges.putIfAbsent(canonical, it) }
@@ -517,6 +538,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         status: NativeExecutionStatus,
         occurredAt: Long,
         unclaimedAcp: Boolean = false,
+        fileChanges: List<FileChangeEntry> = emptyList(),
     ) {
         val canonical = ToolCallPairing.normalizeCallId(callId) ?: return
         val existing = if (unclaimedAcp) unclaimedAcpResults[canonical] else pendingResults[canonical]
@@ -531,6 +553,8 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             failed = failed || existing?.failed == true,
             status = mergedStatus,
             occurredAt = existing?.occurredAt?.takeIf { it > 0L } ?: occurredAt,
+            fileChanges = keepConfirmedFileEvidence(existing?.fileChanges.orEmpty(), fileChanges)
+                .ifEmpty { existing?.fileChanges.orEmpty() },
         )
         if (unclaimedAcp) unclaimedAcpResults[canonical] = result else pendingResults[canonical] = result
     }
@@ -547,6 +571,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 output = pending.output,
                 status = pendingStatus,
                 occurredAt = pending.occurredAt.takeIf { it > 0L } ?: step.occurredAt,
+                fileChanges = pending.fileChanges,
             )
             return mergeExecutionStep(deltaBaseline, step)
         }
@@ -560,6 +585,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 output = ToolCallPairing.chooseOutput(pending.output, step.output),
                 status = resolvedStatus,
                 occurredAt = pending.occurredAt.takeIf { it > 0L } ?: step.occurredAt,
+                fileChanges = keepConfirmedFileEvidence(pending.fileChanges, step.fileChanges).ifEmpty { pending.fileChanges },
             )
         }
         return mergeExecutionStep(
@@ -568,6 +594,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 output = pending.output,
                 status = pendingStatus,
                 revision = nextRevision(),
+                fileChanges = pending.fileChanges,
             ),
         )
     }
@@ -635,6 +662,10 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
 
     private fun flushTrailingHistoricalAcpTurn(source: Source): List<VerifiedConversationEvent> {
         val previousId = acpMessageId?.takeIf { it.startsWith("history-acp:") } ?: return emptyList()
+        return finishAcpContent(previousId, source)
+    }
+
+    private fun finishAcpContent(previousId: String, source: Source): List<VerifiedConversationEvent> {
         val previousContent = acpContent
         val previousTime = acpMessageTimestamp
         val previousOrder = acpMessageOrder
@@ -826,8 +857,9 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         history: Boolean = false,
         historyRead: Long? = null,
         historyOrigin: RemoteHistoryOrigin = RemoteHistoryOrigin.DEFAULT,
+        projectQuickControl: Boolean = true,
     ): List<VerifiedConversationEvent> {
-        return accept(value, history, clock(), historyRead, historyOrigin = historyOrigin)
+        return accept(value, history, clock(), historyRead, historyOrigin = historyOrigin, projectQuickControl = projectQuickControl)
     }
 
     private fun accept(
@@ -837,141 +869,182 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         historyRead: Long? = null,
         catchUpReplay: Boolean = false,
         historyOrigin: RemoteHistoryOrigin = RemoteHistoryOrigin.DEFAULT,
+        projectQuickControl: Boolean = true,
     ): List<VerifiedConversationEvent> {
         if (!history) terminalGeneration = null
-        val source = Source(history, if (history) 0 else receivedAt, historyRead, catchUpReplay)
-        if (value.text("type") == "snapshot") {
-            val events = value.array("records").orEmpty().flatMap { accept(it, history = true, receivedAt, historyRead) }.toMutableList()
-            val streamSnapshot = value.at("assistantStream")
-            val activeAttempt = streamSnapshot?.at("activeAttempt")
-            val activeAttemptTurn = activeAttempt?.let { attempt ->
-                attempt.nonBlankText("turnId") ?: attempt.number("turn")?.toString()
-            }
-            val streamActiveTurn = activeAttemptTurn ?: streamSnapshot?.let { snapshot ->
-                snapshot.array("entries")?.mapNotNull { entry ->
-                    entry.nonBlankText("turnId") ?: entry.number("turn")?.toString()
-                }?.lastOrNull()
-                    ?: snapshot.at("message")?.let { msg ->
-                        msg.nonBlankText("turnId") ?: msg.number("turn")?.toString()
-                    }
-            }
-            val hasActiveStream = streamSnapshot != null && (
-                activeAttempt != null ||
-                    streamSnapshot.array("entries")?.isNotEmpty() == true ||
-                    streamSnapshot.at("message") != null
-            )
-            val snapshotActiveTurn = value.nonBlankText("activeGenerationId")
-                ?: value.nonBlankText("activeTurnId")
-                ?: streamActiveTurn
-                ?: if (hasActiveStream) historicalTurnId else null
-            events += finishHistoricalReplay(historyRead = historyRead, activeGenerationId = snapshotActiveTurn)
-            value.number("cursor")?.let { cursor -> if (lastSeq == null || cursor > lastSeq!!) lastSeq = cursor }
-            streamSnapshot?.let { snapshot ->
-                val allowed = RemoteBodyVisibility.allowsAssistantBody(value) && RemoteBodyVisibility.allowsAssistantBody(snapshot)
-                snapshot.array("entries")?.forEach { entry ->
-                    events += inToolTurn(explicitTurn(entry) ?: snapshotActiveTurn) {
-                        assistantSnapshot(entry, Source(true, 0, historyRead), allowed)
-                    }
-                }
-                snapshot.at("message")?.let { message ->
-                    val source = Source(true, 0, historyRead)
-                    if (allowed) {
-                        events += inToolTurn(explicitTurn(message) ?: snapshotActiveTurn) {
-                            upsert(message, "assistant", true, null, source, toolTurn)
-                        }
-                    } else {
-                        message.nonBlankText("id")?.let { events += hideTimelineRow(it, source) }
-                    }
-                }
-                activeAttempt?.let { attempt ->
-                    events += inToolTurn(activeAttemptTurn ?: snapshotActiveTurn) {
-                        assistantActiveAttempt(
-                            activeAttempt = attempt,
-                            source = Source(history, if (history) 0L else receivedAt, historyRead),
-                            fallbackTurn = snapshotActiveTurn,
-                            allowsEnvelope = allowed,
-                        )
-                    }
-                }
-            }
-            return events
-        }
-        if (value.text("type") == "assistant-stream") {
-            val frame = value.at("frame") ?: return emptyList()
-            val turn = explicitTurn(frame) ?: attemptTurns[frame.text("attemptId")] ?: generationId
-            if (!history && turn?.let(::terminal)?.state == GenerationState.FAILED) return emptyList()
-            return inToolTurn(turn) { assistantStream(frame, source, value) }
-        }
+        val source = Source(history, if (history) 0 else receivedAt, historyRead, catchUpReplay, projectQuickControl)
+        val type = value.text("type")
+        if (type == "snapshot") return acceptSnapshot(value, receivedAt, source)
+        if (type == "assistant-stream") return acceptAssistantStream(value, source)
         val wrappedEvent = value.at("event")
-        if (value.text("type") == "event" || wrappedEvent != null) {
-            val event = wrappedEvent ?: value
-            val seq = event.number("seq")
-            if (!history && seq != null && lastSeq != null) {
-                if (seq <= lastSeq!!) return emptyList()
-                if (seq != lastSeq!! + 1) throw RemoteSessionException("REMOTE_HISTORY_GAP")
-            }
-            if (seq != null && !history) lastSeq = seq
-            val eventTime = event.number("time")?.takeIf { it > 0 }
-            val effectiveTime = if (history) {
-                if (eventTime != null) {
-                    lastHistoricalTimestamp = eventTime
-                    eventTime
-                } else {
-                    lastHistoricalTimestamp
-                }
-            } else {
-                eventTime ?: source.time
-            }
-            val turn = event.at("data")?.let(::explicitTurn) ?: if (history) historicalTurnId else generationId
-            val durableSource = source.copy(time = effectiveTime)
-            if (RemoteBodyVisibility.isHidden(value) || RemoteBodyVisibility.isHidden(event)) {
-                val data = event.at("data")
-                return (data?.at("message") ?: data)?.nonBlankText("id")
-                    ?.let { hideTimelineRow(it, durableSource, mayBeArchived = true) }.orEmpty()
-            }
-            // 来源由客户端读取路径确定，消息角色与来源由 Host 归档消息自身声明。
-            val acpArchive = history && historyOrigin == RemoteHistoryOrigin.ACP_SESSION_HISTORY &&
-                value.text("type") == "event" && wrappedEvent != null && seq != null && seq >= 0L &&
-                event.text("surfaceOp") == "append" && !RemoteBodyVisibility.declaresBodySource(value) &&
-                !RemoteBodyVisibility.declaresBodySource(event)
-            return inToolTurn(turn) { durable(event, durableSource, acpArchive) }
+        if (type == "event" || wrappedEvent != null) return acceptDurableEvent(value, wrappedEvent, source, historyOrigin)
+        val method = value.text("method") ?: return emptyList()
+        return acceptNativeFrame(value, method, source)
+    }
+
+    private fun acceptSnapshot(value: JsonValue, receivedAt: Long, source: Source): List<VerifiedConversationEvent> {
+        projectHarnessSnapshotControls(value, source)
+        val events = value.array("records").orEmpty().flatMap { record ->
+            accept(record, history = true, receivedAt, source.historyRead, projectQuickControl = source.projectQuickControl)
+        }.toMutableList()
+        val stream = RemoteTimelineStreamSnapshot(value)
+        val activeTurn = stream.activeTurn(historicalTurnId)
+        events += finishHistoricalReplay(historyRead = source.historyRead, activeGenerationId = activeTurn)
+        value.number("cursor")?.let { cursor ->
+            if (lastSeq?.let { cursor > it } != false) lastSeq = cursor
         }
-        value.text("method")?.let { method ->
-            val params = value.at("params") ?: obj()
-            if (RemoteBodyVisibility.isHidden(value) ||
-                params.text("threadId")?.let { it != nativeSessionId } == true ||
-                params.text("sessionId")?.let { it != nativeSessionId } == true) return emptyList()
-            val update = params.at("update") ?: params
-            val explicit = explicitTurn(params) ?: params.at("item")?.let(::explicitTurn) ?: explicitTurn(update)
-            val active = if (history) historicalTurnId else generationId
-            val acpKind = (update.text("sessionUpdate") ?: update.text("type")).takeIf { method == "session/update" }
-            if (!history && (explicit ?: active)?.let(::terminal)?.state == GenerationState.FAILED &&
-                (method.endsWith("/delta") || acpKind in setOf("agent_message_chunk", "agent_message", "agent_thought_chunk", "agent_thought", "tool_call"))
-            ) return emptyList()
-            val priorCallTurn = if (explicit == null && acpKind == "tool_call_update") {
-                // 旧 ACP 的更新不带轮次。只有此前已收到且仍唯一的调用才能回写旧轮次。
-                extractToolCallId(update)?.takeUnless { inToolTurn(active) { it in knownTools } }?.let { id ->
-                    inToolTurn(null) { toolGenerationByCallId[id] }
-                }
-            } else null
-            val acpCallId = if (acpKind == "tool_call" || acpKind == "tool_call_update") {
-                if (RemoteBodyVisibility.isHidden(params) || RemoteBodyVisibility.isHidden(update)) return emptyList()
-                extractToolCallId(update)
-            } else null
-            if (!history && explicit == null && acpCallId != null && acpKind == "tool_call_update" &&
-                priorCallTurn == null && (active == null || terminal(active) != null) &&
-                !inToolTurn(active) { acpCallId in knownTools }) {
-                // 没有正在执行的回合时，结果等到同 ID 的开始帧到达再认领。
-                bufferAcpToolUpdate(update, acpCallId, source, unclaimed = true)
-                return emptyList()
-            }
-            val acpCallTurn = if (!history && explicit == null && acpKind == "tool_call" && acpCallId != null) {
-                ensureAcpLiveGeneration()
-            } else null
-            val turn = explicit ?: priorCallTurn ?: acpCallTurn ?: active
-            return inToolTurn(turn) { nativeFrame(method, params, source) }
+        events += projectStreamSnapshot(stream, activeTurn, source)
+        return events
+    }
+
+    private fun projectHarnessSnapshotControls(value: JsonValue, source: Source) {
+        if (backend != "harness" || !source.projectQuickControl || RemoteBodyVisibility.isHidden(value)) return
+        val projections = value.at("projections") ?: value.at("snapshot")?.at("projections")
+        projections?.at("values")?.let { quickControl.harnessSnapshot(it, source.quickControlReplay) }
+    }
+
+    private fun projectStreamSnapshot(
+        stream: RemoteTimelineStreamSnapshot,
+        activeTurn: String?,
+        source: Source,
+    ): List<VerifiedConversationEvent> = buildList {
+        val replay = Source(true, 0, source.historyRead, projectQuickControl = source.projectQuickControl)
+        val allowed = stream.allowsEnvelope
+        for (entry in stream.entries) {
+            addAll(inToolTurn(explicitTurn(entry) ?: activeTurn) { assistantSnapshot(entry, replay, allowed) })
         }
-        return emptyList()
+        stream.message?.let { addAll(projectSnapshotMessage(it, activeTurn, replay, allowed)) }
+        stream.activeAttempt?.let { attempt ->
+            addAll(inToolTurn(stream.activeAttemptTurn ?: activeTurn) {
+                assistantActiveAttempt(attempt, source, fallbackTurn = activeTurn, allowsEnvelope = allowed)
+            })
+        }
+    }
+
+    private fun projectSnapshotMessage(
+        message: JsonValue,
+        activeTurn: String?,
+        source: Source,
+        allowed: Boolean,
+    ): List<VerifiedConversationEvent> {
+        if (!allowed) {
+            val id = message.nonBlankText("id") ?: return emptyList()
+            return hideTimelineRow(id, source)
+        }
+        return inToolTurn(explicitTurn(message) ?: activeTurn) {
+            upsert(message, "assistant", true, null, source, toolTurn)
+        }
+    }
+
+    private fun acceptAssistantStream(value: JsonValue, source: Source): List<VerifiedConversationEvent> {
+        val frame = value.at("frame") ?: return emptyList()
+        val turn = explicitTurn(frame) ?: attemptTurns[frame.text("attemptId")] ?: generationId
+        if (!source.historical && turn?.let(::terminal)?.state == GenerationState.FAILED) return emptyList()
+        return inToolTurn(turn) { assistantStream(frame, source, value) }
+    }
+
+    private fun acceptDurableEvent(
+        envelope: JsonValue,
+        wrappedEvent: JsonValue?,
+        source: Source,
+        historyOrigin: RemoteHistoryOrigin,
+    ): List<VerifiedConversationEvent> {
+        val event = wrappedEvent ?: envelope
+        val seq = event.number("seq")
+        if (!acceptDurableSequence(seq, source.historical)) return emptyList()
+        val durableSource = source.copy(time = durableEventTime(event, source))
+        val data = event.at("data")
+        val turn = data?.let(::explicitTurn) ?: currentTurn(source)
+        if (RemoteBodyVisibility.isHidden(envelope) || RemoteBodyVisibility.isHidden(event)) {
+            val id = (data?.at("message") ?: data)?.nonBlankText("id") ?: return emptyList()
+            return hideTimelineRow(id, durableSource, mayBeArchived = true)
+        }
+        val acpArchive = isAcpArchivedTimelineEvent(envelope, wrappedEvent, event, seq, source.historical, historyOrigin)
+        return inToolTurn(turn) { durable(event, durableSource, acpArchive) }
+    }
+
+    private fun acceptDurableSequence(seq: Long?, historical: Boolean): Boolean {
+        if (historical || seq == null) return true
+        val previous = lastSeq
+        if (previous != null) {
+            if (seq <= previous) return false
+            if (seq != previous + 1) throw RemoteSessionException("REMOTE_HISTORY_GAP")
+        }
+        lastSeq = seq
+        return true
+    }
+
+    private fun durableEventTime(event: JsonValue, source: Source): Long {
+        val time = event.number("time")?.takeIf { it > 0 }
+        if (!source.historical) return time ?: source.time
+        if (time != null) lastHistoricalTimestamp = time
+        return lastHistoricalTimestamp
+    }
+
+    private fun currentTurn(source: Source): String? = if (source.historical) historicalTurnId else generationId
+
+    private fun acceptNativeFrame(value: JsonValue, method: String, source: Source): List<VerifiedConversationEvent> {
+        val params = value.at("params") ?: obj()
+        if (RemoteBodyVisibility.isHidden(value) || !matchesTimelineNativeSession(params, nativeSessionId)) return emptyList()
+        val update = params.at("update") ?: params
+        val explicit = explicitNativeFrameTurn(params, update)
+        val active = currentTurn(source)
+        val kind = if (method == "session/update") acpTimelineUpdateKind(update) else null
+        val turn = explicit ?: active
+        if (dropsFailedNativeContent(method, kind, turn, source)) return emptyList()
+        if (kind == "tool_call" || kind == "tool_call_update") {
+            return acceptNativeAcpToolFrame(params, update, source, explicit, active, isUpdate = kind == "tool_call_update")
+        }
+        return inToolTurn(turn) { nativeFrame(method, params, source) }
+    }
+
+    private fun explicitNativeFrameTurn(params: JsonValue, update: JsonValue): String? =
+        explicitTurn(params) ?: params.at("item")?.let(::explicitTurn) ?: explicitTurn(update)
+
+    private fun dropsFailedNativeContent(method: String, acpKind: String?, turn: String?, source: Source): Boolean =
+        !source.historical && turn?.let(::terminal)?.state == GenerationState.FAILED &&
+            (method.endsWith("/delta") || acpKind in ACP_CONTENT_AFTER_FAILURE_KINDS)
+
+    private fun acceptNativeAcpToolFrame(
+        params: JsonValue,
+        update: JsonValue,
+        source: Source,
+        explicit: String?,
+        active: String?,
+        isUpdate: Boolean,
+    ): List<VerifiedConversationEvent> {
+        if (isHiddenAcpTimelineUpdate(params, update)) return emptyList()
+        val callId = extractToolCallId(update)
+        val prior = if (isUpdate && explicit == null) priorAcpCallTurn(callId, active) else null
+        if (!source.historical && explicit == null && callId != null) {
+            return acceptLiveImplicitAcpToolFrame(params, update, source, callId, active, prior, isUpdate)
+        }
+        return inToolTurn(explicit ?: prior ?: active) { nativeFrame("session/update", params, source) }
+    }
+
+    private fun priorAcpCallTurn(callId: String?, active: String?): String? {
+        // 旧 ACP 更新不带轮次，只有已知且仍唯一的调用才能回写旧轮次。
+        if (callId == null || inToolTurn(active) { callId in knownTools }) return null
+        return inToolTurn(null) { toolGenerationByCallId[callId] }
+    }
+
+    private fun acceptLiveImplicitAcpToolFrame(
+        params: JsonValue,
+        update: JsonValue,
+        source: Source,
+        callId: String,
+        active: String?,
+        prior: String?,
+        isUpdate: Boolean,
+    ): List<VerifiedConversationEvent> {
+        if (isUpdate && prior == null && (active == null || terminal(active) != null) &&
+            !inToolTurn(active) { callId in knownTools }) {
+            // 没有活跃轮次时，等同 ID 的开始帧到达后再认领结果。
+            bufferAcpToolUpdate(update, callId, source, unclaimed = true)
+            return emptyList()
+        }
+        val turn = if (isUpdate) prior ?: active else ensureAcpLiveGeneration()
+        return inToolTurn(turn) { nativeFrame("session/update", params, source) }
     }
 
     private fun explicitTurn(value: JsonValue): String? =
@@ -984,7 +1057,8 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             isToolBlockCompleted(update) -> NativeExecutionStatus.COMPLETED
             else -> NativeExecutionStatus.RUNNING
         }
-        bufferPendingToolResult(callId, extractToolOutput(update), failed, status, source.time, unclaimedAcp = unclaimed)
+        bufferPendingToolResult(callId, extractToolOutput(update), failed, status, source.time, unclaimedAcp = unclaimed,
+            fileChanges = RemoteFileChangeExtractor.toolChanges(update, extractToolName(update, allowGenericFallback = false), toolArgumentsNode(update), callId))
     }
 
     private fun durable(event: JsonValue, source: Source, acpArchive: Boolean): List<VerifiedConversationEvent> {
@@ -1146,7 +1220,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                         block = block,
                         fallbackId = callId,
                         completed = isToolBlockCompleted(block),
-                        sourceTime = source.time,
+                        source = source,
                         sourceMessageId = rowId,
                         orderSeq = allocateOrder(null, historical = source.historical),
                     ),
@@ -1244,7 +1318,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                             block = chunk,
                             fallbackId = callId,
                             completed = false,
-                            sourceTime = source.time,
+                            source = source,
                             sourceMessageId = rowId,
                             orderSeq = knownTools[callId]?.orderSequence ?: allocateOrder(null, historical = source.historical),
                         ),
@@ -1468,336 +1542,426 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         return emptyList()
     }
 
-    private fun nativeFrame(method: String, params: JsonValue, source: Source): List<VerifiedConversationEvent> {
-        if (params.text("threadId")?.let { it != nativeSessionId } == true || params.text("sessionId")?.let { it != nativeSessionId } == true) return emptyList()
-        when (method) {
-            "turn/started" -> {
-                val startedTurnId = params.at("turn")?.text("id") ?: params.text("turnId")
-                if (source.historical) {
-                    if (startedTurnId != null) historicalTurnId = startedTurnId
-                } else {
-                    startedTurnId?.takeUnless { terminal(it) != null }?.let(::confirmGeneration)
-                }
-            }
-            "thread/status/changed" -> {
-                if (backend != "codex" || params.text("threadId") != nativeSessionId || params.at("status")?.text("type") !in setOf("systemError", "failed")) return emptyList()
-                val turnId = params.nonBlankText("turnId") ?: return emptyList()
-                val failure = remoteConversationFailure(if (params.at("error") != null) params else params.at("status") ?: params)
-                val diagnostic = recordTerminal(turnId, GenerationState.FAILED, source, failure)
-                return if (!source.historical && generationId == turnId) finalizeStreaming("turn-system-error:$turnId", source) + diagnostic else diagnostic
-            }
-            "error" -> {
-                if (backend != "codex" || params.flag("willRetry") != false || params.text("threadId") != nativeSessionId) return emptyList()
-                val turnId = params.nonBlankText("turnId") ?: return emptyList()
-                val diagnostic = recordTerminal(turnId, GenerationState.FAILED, source, remoteConversationFailure(params))
-                if (!source.historical && turnId == generationId) return finalizeStreaming("turn-error:$turnId", source) + diagnostic
-                return diagnostic
-            }
-            "turn/completed" -> {
-                val turn = params.at("turn")
-                val terminalId = turn?.text("id") ?: params.text("turnId") ?: if (source.historical) historicalTurnId else generationId
-                val snapshotTurnId = (turn?.nonBlankText("id") ?: params.nonBlankText("turnId"))?.takeIf {
-                    backend == "codex" && !source.historical && !RemoteBodyVisibility.isHidden(params)
-                }
-                val toolUpdates = if (snapshotTurnId != null && turn != null && !RemoteBodyVisibility.isHidden(turn) &&
-                    turn.text("threadId")?.let { it != nativeSessionId } != true
-                ) {
-                    inToolTurn(snapshotTurnId) { codexTurnToolResults(turn, snapshotTurnId, source) }
-                } else emptyList()
-                val terminal = when (turn?.text("status")) {
-                    "failed" -> GenerationState.FAILED
-                    "interrupted", "cancelled" -> GenerationState.CANCELLED
-                    else -> GenerationState.COMPLETED
-                }
-                val failure = if (terminal == GenerationState.FAILED) turn?.let { remoteConversationFailure(it) } else null
-                val diagnostic = terminalId?.let { recordTerminal(it, terminal, source, failure) } ?: emptyList()
-                if (source.historical) {
-                    val settled = if (terminalId != null) settleHistoricalRunningTools(terminalId, source) else emptyList()
-                    if (terminalId == null || terminalId == historicalTurnId) historicalTurnId = null
-                    return settled + diagnostic
-                }
-                // 冷打开可能错过 turn/started；已对齐的历史工具仍应随原生轮结束。
-                val settled = if (terminalId != null && terminalId in historicalTurnAliases.values) {
-                    settleHistoricalRunningTools(terminalId, source)
-                } else emptyList()
-                val updates = toolUpdates + settled
-                if (terminalId == null || resolveGeneration(terminalId) != generationId) return updates + diagnostic
-                return updates + finalizeStreaming("turn-end:${++liveSequence}", source) + diagnostic
-            }
-            "item/agentMessage/delta" -> {
-                if (!RemoteBodyVisibility.allowsAssistantBody(params)) return emptyList()
-                val id = params.requiredText("itemId")
-                if (id in hiddenCodexItems) return emptyList()
-                val buffer = codexAgentMessages.getOrPut(id) { StringBuilder() }
-                buffer.append(params.text("delta").orEmpty())
-                val turnGen = params.text("turnId") ?: if (source.historical) historicalTurnId else generationId
-                return upsert(obj("id" to id, "content" to listOf(obj("type" to "text", "text" to buffer.toString()))), "assistant", true, null, source, turnGen)
-            }
-            "item/reasoning/summaryTextDelta", "item/reasoning/textDelta", "item/plan/delta" -> {
-                if (!RemoteBodyVisibility.allowsAssistantBody(params)) return emptyList()
-                val id = params.requiredText("itemId")
-                if (id in hiddenCodexItems) return emptyList()
-                val content = codexContent.getOrPut(id) { AssistantContent() }
-                val part = if (method.endsWith("summaryTextDelta")) "summary:${params.number("summaryIndex") ?: 0}"
-                    else "content:${params.number("contentIndex") ?: 0}"
-                content.append(part, "reasoning", params.text("delta").orEmpty())
-                val turnGen = params.text("turnId") ?: if (source.historical) historicalTurnId else generationId
-                return upsertContent(id, content, source, explicitGeneration = turnGen)
-            }
-            "item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/mcpToolCall/progress",
-            "item/fileChange/patchUpdated" -> return codexToolProgress(method, params, source)
-            "item/started", "item/completed" -> {
-                val item = params.at("item") ?: return emptyList()
-                if (RemoteBodyVisibility.isHidden(params) || RemoteBodyVisibility.isHidden(item)) {
-                    val id = item.nonBlankText("id") ?: return emptyList()
-                    hiddenCodexItems += id
-                    codexAgentMessages.remove(id)
-                    codexContent.remove(id)
-                    return hideTimelineRow(id, source, mayBeArchived = true)
-                }
-                if (item.nonBlankText("id") in hiddenCodexItems) return emptyList()
-                val turnGen = params.nonBlankText("turnId") ?: item.nonBlankText("turnId") ?: if (source.historical) historicalTurnId else generationId
-                val itemType = item.text("type")
-                if (isHiddenProtocolToolPayload(item)) {
-                    extractToolCallId(item, allowRecordIdFallback = true)?.let { hiddenToolCallIds[it] = Unit }
-                    return emptyList()
-                }
-                return when (itemType) {
-                    "agentMessage" -> {
-                        val itemId = item.requiredText("id")
-                        if (!RemoteBodyVisibility.allowsAssistantBody(params) || !RemoteBodyVisibility.allowsAssistantBody(item)) {
-                            hiddenCodexItems += itemId
-                            codexAgentMessages.remove(itemId)
-                            return hideTimelineRow(itemId, source)
-                        }
-                        if (method == "item/completed") {
-                            codexAgentMessages.remove(itemId)
-                        }
-                        upsert(obj("id" to itemId, "content" to listOf(obj("type" to "text", "text" to (item.text("text") ?: "")))), "assistant", method == "item/started", null, source, turnGen)
-                    }
-                    "userMessage" -> upsert(item, "user", false, null, source, turnGen)
-                    "reasoning", "plan" -> {
-                        val id = item.requiredText("id")
-                        if (!RemoteBodyVisibility.allowsAssistantBody(params) || !RemoteBodyVisibility.allowsAssistantBody(item)) {
-                            hiddenCodexItems += id
-                            codexContent.remove(id)
-                            return hideTimelineRow(id, source)
-                        }
-                        val completeText = codexItemText(item)
-                        val existingKey = codexContent[id]?.firstReasoningKey() ?: "content:0"
-                        val content = if (completeText != null) {
-                            // 完整条目是该 item 的权威快照，替换增量内容并继承原思考块 key，避免 UI stepKey 突变。
-                            AssistantContent().also { snapshot ->
-                                snapshot.append(existingKey, "reasoning", completeText)
-                                codexContent[id] = snapshot
-                            }
-                        } else codexContent.getOrPut(id) { AssistantContent() }
-                        if (method == "item/completed") content.finish()
-                        upsertContent(id, content, source, method == "item/started", explicitGeneration = turnGen)
-                    }
-                    in CODEX_TOOL_ITEM_TYPES ->
-                        codexToolItem(item, method == "item/completed", source, explicitTurn(params) ?: turnGen, params)
-                    else -> emptyList()
-                }
-            }
-            "session/update" -> {
-                val update = params.at("update") ?: params
-                when (update.text("sessionUpdate") ?: update.text("type")) {
-                    "agent_message_chunk", "agent_message", "agent_thought_chunk", "agent_thought" -> {
-                        val content = update.at("content")
-                        if (!RemoteBodyVisibility.allowsAssistantBody(params) || !RemoteBodyVisibility.allowsAssistantBody(update) ||
-                            (content != null && !RemoteBodyVisibility.allowsAssistantBody(content))) return emptyList()
-                        if (content != null && content.text("type") != "text" && content !is JsonValue.JString) return emptyList()
-                        val textDelta = content?.text("text") ?: (content as? JsonValue.JString)?.value
-                            ?: update.text("delta") ?: update.text("text") ?: return emptyList()
-                        val msgId = ensureAcpAssistantMessage(source)
-                        val kind = if ((update.text("sessionUpdate") ?: update.text("type")) in setOf("agent_thought_chunk", "agent_thought")) "reasoning" else "text"
-                        acpContent.append(kind, textDelta)
-                        acpTurnHadContent = true
-                        if (!source.historical) generationState = GenerationState.RUNNING
-                        return upsertContent(
-                            id = msgId,
-                            content = acpContent,
-                            source = source,
-                            streaming = !source.historical,
-                            messageTimestamp = acpMessageTimestamp,
-                            explicitOrder = acpMessageOrder,
-                        )
-                    }
-                    "user_message_chunk" -> {
-                        if (RemoteBodyVisibility.isHidden(params) || RemoteBodyVisibility.isHidden(update)) return emptyList()
-                        val messageId = update.text("messageId")?.takeIf { it.isNotBlank() }
-                        val finalizedEvents = if (source.historical && acpTurnHadContent && acpMessageId != null &&
-                            (messageId == null || messageId != lastAcpHistoricalUserId)) {
-                            val previousId = requireNotNull(acpMessageId)
-                            val previousContent = acpContent
-                            val previousTime = acpMessageTimestamp
-                            val previousOrder = acpMessageOrder
-                            previousContent.finish(terminalToolsAsUnknown = true)
-                            resetAcpTurnContent()
-                            upsertContent(
-                                id = previousId,
-                                content = previousContent,
-                                source = source,
-                                streaming = false,
-                                messageTimestamp = previousTime,
-                                explicitOrder = previousOrder,
-                            )
-                        } else emptyList()
-                        if (source.historical) lastAcpHistoricalUserId = messageId
-                        val chunk = visibleAcpUserBlock(params, update) ?: return finalizedEvents
-                        // 只合并后端明确标为同一消息的分片；旧协议缺少身份时不能猜测消息边界。
-                        val id = messageId?.let { "remote-acp-user:message:$it" } ?: nextAcpId("remote-acp-user")
-                        // ACP 无轮次 ID 的流以新用户输入为下一轮边界，同一条用户消息的迟到分片不能重开上一轮。
-                        if (!source.historical && generationState == GenerationState.FAILED && id !in rows) {
-                            ensureAcpLiveGeneration()
-                            generationState = GenerationState.RUNNING
-                        }
-                        val content = if (messageId != null) {
-                            acpUserContent.getOrPut(id) { mutableListOf() }.apply { add(chunk) }
-                        } else listOf(chunk)
-                        return finalizedEvents + upsert(obj("id" to id, "content" to content), "user", false, null, source,
-                            messageTimestamp = rows[id]?.timestamp?.takeIf { it > 0L } ?: source.time)
-                    }
-                    "tool_call", "tool_call_update" -> {
-                        if (RemoteBodyVisibility.isHidden(params) || RemoteBodyVisibility.isHidden(update)) return emptyList()
-                        val updateKind = update.text("sessionUpdate") ?: update.text("type")
-                        val isUpdate = updateKind == "tool_call_update"
-                        val extractedId = extractToolCallId(update, allowRecordIdFallback = true)
-                        val statusText = update.text("status")?.lowercase()
-                        val completed = isToolBlockCompleted(update) || statusText in TERMINAL_TOOL_STATUSES
-                        val activeGen = toolTurn
-                        if (isUpdate) {
-                            val canonicalId = extractedId ?: return emptyList()
-                            val existing = knownTools[canonicalId]
-                            if (existing != null) {
-                                val updated = parseToolBlockStep(
-                                    block = update,
-                                    fallbackId = canonicalId,
-                                    completed = completed,
-                                    sourceTime = source.time,
-                                    sourceMessageId = existing.sourceMessageId,
-                                    orderSeq = existing.orderSequence ?: allocateOrder(null, historical = source.historical),
-                                )
-                                knownTools[canonicalId] = updated
-                                val ownerId = toolOwnerMessageId[canonicalId]
-                                if (ownerId != null && ownerId != acpMessageId) {
-                                    return listOfNotNull(applyToolUpdateToOwnerRow(updated, source))
-                                }
-                                val msgId = ownerId ?: ensureAcpAssistantMessage(source)
-                                val merged = acpContent.upsertTool(updated)
-                                knownTools[merged.stepId] = merged
-                                toolOwnerMessageId[merged.stepId] = msgId
-                                if (activeGen != null) toolGenerationByCallId.putIfAbsent(merged.stepId, activeGen)
-                                acpTurnHadContent = true
-                                if (!source.historical) generationState = GenerationState.RUNNING
-                                return upsertContent(
-                                    id = msgId,
-                                    content = acpContent,
-                                    source = source,
-                                    streaming = !source.historical,
-                                    messageTimestamp = acpMessageTimestamp,
-                                    explicitOrder = acpMessageOrder,
-                                )
-                            }
-                            if (ToolCallPairing.isPlaceholderToolName(extractToolName(update, allowGenericFallback = false))) {
-                                // 尚未收到对应 tool_call 且缺少真实工具定义的裸 tool_call_update：先按 ID 缓冲，绝不造孤立 [tool] 卡。
-                                bufferAcpToolUpdate(update, canonicalId, source)
-                                return emptyList()
-                            }
-                        }
-                        val eventId = extractedId ?: return emptyList()
-                        if (!isUpdate && !source.historical) {
-                            unclaimedAcpResults.remove(eventId)?.let { pending ->
-                                bufferPendingToolResult(eventId, pending.output, pending.failed, pending.status, pending.occurredAt)
-                            }
-                        }
-                        val msgId = ensureAcpAssistantMessage(source)
-                        val rawStep = applyBufferedResultToCall(
-                            parseToolBlockStep(
-                                block = update,
-                                fallbackId = eventId,
-                                completed = completed,
-                                sourceTime = source.time,
-                                sourceMessageId = msgId,
-                                orderSeq = knownTools[eventId]?.orderSequence ?: allocateOrder(null, historical = source.historical),
-                            ),
-                        )
-                        val merged = acpContent.upsertTool(rawStep)
-                        knownTools[merged.stepId] = merged
-                        toolOwnerMessageId[merged.stepId] = msgId
-                        if (activeGen != null) toolGenerationByCallId.putIfAbsent(merged.stepId, activeGen)
-                        acpTurnHadContent = true
-                        if (!source.historical) generationState = GenerationState.RUNNING
-                        return upsertContent(
-                            id = msgId,
-                            content = acpContent,
-                            source = source,
-                            streaming = !source.historical,
-                            messageTimestamp = acpMessageTimestamp,
-                            explicitOrder = acpMessageOrder,
-                        )
-                    }
-                    "session_info_update" -> update.text("title")?.let { rawTitle ->
-                        val cleanTitle = ContextInjectionFilter.sanitizeTitleText(rawTitle)
-                        if (cleanTitle.isEmpty()) return emptyList()
-                        return listOf(VerifiedConversationEvent.TitleUpdated(source.id("title:${nextRevision()}"), source.time, ConversationId(sessionId), cleanTitle))
-                    }
-                    "prompt_completed", "prompt_failed" -> {
-                        val explicitId = update.nonBlankText("turnId") ?: params.nonBlankText("turnId")
-                        // 已结算的 Cursor 终态重放时，补帧仍属于旧轮正文，不能交给当前投影。
-                        if (backend == "cursor" && !source.historical && explicitId?.let(::terminal) != null) return emptyList()
-                        val recovered = recoverAcpCatchUp(update.array("catchUp").orEmpty(), source)
-                        val stopReason = update.text("stopReason")
-                        val state = when {
-                            update.text("sessionUpdate") == "prompt_failed" || stopReason == "error" -> GenerationState.FAILED
-                            stopReason == "cancelled" -> GenerationState.CANCELLED
-                            stopReason in setOf("end_turn", "max_tokens", "max_turn_requests", "refusal") -> GenerationState.COMPLETED
-                            else -> GenerationState.OUTCOME_UNKNOWN
-                        }
-                        val failure = if (state == GenerationState.FAILED) remoteConversationFailure(update) else null
-                        if (source.historical) {
-                            val ended = explicitId ?: acpMessageId ?: historicalTurnId
-                            return recovered + finalizeStreaming("turn-end:${++liveSequence}", source) +
-                                (ended?.let { recordTerminal(it, state, source, failure) } ?: emptyList())
-                        }
-                        val previousGeneration = generationId
-                        val request = update.nonBlankText("clientRequestId")?.let { "request:$it" }
-                        if (explicitId != null && request != null && request == submittedGenerationId && request == previousGeneration) {
-                            bindSubmittedGeneration(request, explicitId)
-                        } else if (backend == "cursor" && explicitId != null && previousGeneration != null &&
-                            previousGeneration.startsWith("acp-turn:$acpProjectionId:") &&
-                            terminal(previousGeneration) == null && terminal(explicitId) == null
-                        ) {
-                            // 接管后的正文没有轮次 ID，首个对应终态才携带 Host 的轮次 ID。
-                            bindSubmittedGeneration(previousGeneration, explicitId)
-                        }
-                        val terminalId = explicitId ?: generationId ?: acpMessageId ?: nextAcpId("acp-turn")
-                        if (generationId == null) generationId = terminalId
-                        val diagnostic = recordTerminal(terminalId, state, source, failure)
-                        if (resolveGeneration(terminalId) != generationId) return recovered + diagnostic
-                        unclaimedAcpResults.clear()
-                        return recovered + finalizeStreaming("turn-end:${++liveSequence}", source, previousGeneration) + diagnostic
-                    }
-                }
-            }
-        }
-        return emptyList()
+    private val nativeFrames = RemoteTimelineNativeFrameProjection(
+        nativeSessionId = nativeSessionId,
+        turns = NativeTurnFrames(
+            diff = ::projectCodexTurnDiff,
+            plan = ::projectCodexTurnPlan,
+            settings = ::projectCodexThreadSettings,
+            started = ::projectTurnStarted,
+            completed = ::projectCodexTurnCompleted,
+            threadStatus = ::projectCodexThreadStatus,
+            error = ::projectCodexError,
+        ),
+        items = NativeItemFrames(
+            agentDelta = ::projectCodexAgentDelta,
+            reasoningDelta = ::projectCodexReasoningDelta,
+            toolProgress = ::codexToolProgress,
+            item = ::projectCodexItem,
+        ),
+        acp = NativeAcpFrames(
+            tasks = ::projectAcpTasks,
+            assistant = ::projectAcpAssistantDelta,
+            user = ::projectAcpUserChunk,
+            tool = ::projectAcpTool,
+            title = ::projectAcpTitle,
+            terminal = ::projectAcpTerminal,
+        ),
+    )
+
+    private fun nativeFrame(method: String, params: JsonValue, source: Source): List<VerifiedConversationEvent> =
+        nativeFrames.project(method, params, source)
+
+    private fun projectCodexTurnDiff(params: JsonValue, source: Source): List<VerifiedConversationEvent> {
+        if (backend != "codex" || RemoteBodyVisibility.isHidden(params)) return emptyList()
+        val id = params.nonBlankText("turnId") ?: currentTurn(source) ?: return emptyList()
+        val turnId = resolveGeneration(id)
+        if (source.historical && turnId in liveTurnDiffs) return emptyList()
+        val summary = readCodexTurnDiff(params) ?: return emptyList()
+        turnFileChanges[turnId] = summary
+        if (source.historical) return emptyList()
+        liveTurnDiffs += turnId
+        return listOf(VerifiedConversationEvent.TurnFileChangesUpdated(
+            source.id("turn-diff:$turnId:${nextRevision()}"), source.time, ConversationId(sessionId), turnId, summary,
+        ))
     }
+
+    private fun allowsCodexQuickControl(params: JsonValue, source: Source): Boolean =
+        backend == "codex" && source.projectQuickControl && !RemoteBodyVisibility.isHidden(params)
+
+    private fun projectCodexTurnPlan(params: JsonValue, source: Source) {
+        if (!allowsCodexQuickControl(params, source)) return
+        params.array("plan")?.let { quickControl.codexTasks(it, source.quickControlReplay) }
+    }
+
+    private fun projectCodexThreadSettings(params: JsonValue, source: Source) {
+        if (!allowsCodexQuickControl(params, source)) return
+        codexPermissionPreset(params)?.let { quickControl.codexPermission(it, source.quickControlReplay) }
+    }
+
+    private fun projectTurnStarted(params: JsonValue, source: Source) {
+        val id = params.at("turn")?.text("id") ?: params.text("turnId") ?: return
+        if (source.historical) historicalTurnId = id
+        else if (terminal(id) == null) confirmGeneration(id)
+    }
+
+    private fun projectCodexThreadStatus(params: JsonValue, source: Source): List<VerifiedConversationEvent> {
+        if (backend != "codex" || params.text("threadId") != nativeSessionId) return emptyList()
+        val status = params.at("status") ?: return emptyList()
+        if (status.text("type") !in setOf("systemError", "failed")) return emptyList()
+        val id = params.nonBlankText("turnId") ?: return emptyList()
+        val failure = remoteConversationFailure(if (params.at("error") != null) params else status)
+        return projectCodexFailure(id, "turn-system-error:$id", failure, source)
+    }
+
+    private fun projectCodexError(params: JsonValue, source: Source): List<VerifiedConversationEvent> {
+        if (backend != "codex" || params.flag("willRetry") != false || params.text("threadId") != nativeSessionId) return emptyList()
+        val id = params.nonBlankText("turnId") ?: return emptyList()
+        return projectCodexFailure(id, "turn-error:$id", remoteConversationFailure(params), source)
+    }
+
+    private fun projectCodexFailure(
+        turnId: String,
+        eventId: String,
+        failure: ConversationFailure?,
+        source: Source,
+    ): List<VerifiedConversationEvent> {
+        val diagnostic = recordTerminal(turnId, GenerationState.FAILED, source, failure)
+        if (source.historical || generationId != turnId) return diagnostic
+        return finalizeStreaming(eventId, source) + diagnostic
+    }
+
+    private fun projectCodexTurnCompleted(params: JsonValue, source: Source): List<VerifiedConversationEvent> {
+        val turn = params.at("turn")
+        val terminalId = turn?.text("id") ?: params.text("turnId") ?: currentTurn(source)
+        val toolUpdates = projectCodexTurnToolSnapshot(params, turn, terminalId, source)
+        val state = codexTimelineTerminalState(turn)
+        val failure = if (state == GenerationState.FAILED) turn?.let(::remoteConversationFailure) else null
+        val diagnostic = terminalId?.let { recordTerminal(it, state, source, failure) }.orEmpty()
+        return toolUpdates + settleCodexCompletedTurn(terminalId, source) + diagnostic
+    }
+
+    private fun projectCodexTurnToolSnapshot(
+        params: JsonValue,
+        turn: JsonValue?,
+        terminalId: String?,
+        source: Source,
+    ): List<VerifiedConversationEvent> {
+        if (backend != "codex" || turn == null || RemoteBodyVisibility.isHidden(params)) return emptyList()
+        if (RemoteBodyVisibility.isHidden(turn) || turn.text("threadId")?.let { it != nativeSessionId } == true) return emptyList()
+        val id = turn.nonBlankText("id") ?: params.nonBlankText("turnId") ?: terminalId.takeIf { source.historical }
+            ?: return emptyList()
+        return inToolTurn(id) { codexTurnToolResults(turn, id, source) }
+    }
+
+    private fun settleCodexCompletedTurn(id: String?, source: Source): List<VerifiedConversationEvent> {
+        if (source.historical) return settleHistoricalCodexTurn(id, source)
+        if (id == null) return emptyList()
+        // 冷打开可能错过 turn/started，已对齐的历史工具仍应随原生轮结束。
+        val settled = if (id in historicalTurnAliases.values) settleHistoricalRunningTools(id, source) else emptyList()
+        if (resolveGeneration(id) != generationId) return settled
+        return settled + finalizeStreaming("turn-end:${++liveSequence}", source)
+    }
+
+    private fun settleHistoricalCodexTurn(id: String?, source: Source): List<VerifiedConversationEvent> {
+        val settled = if (id != null) settleHistoricalRunningTools(id, source) else emptyList()
+        if (id == null || id == historicalTurnId) historicalTurnId = null
+        return settled
+    }
+
+    private fun projectCodexAgentDelta(params: JsonValue, source: Source): List<VerifiedConversationEvent> {
+        if (!RemoteBodyVisibility.allowsAssistantBody(params)) return emptyList()
+        val id = params.requiredText("itemId")
+        if (id in hiddenCodexItems) return emptyList()
+        val buffer = codexAgentMessages.getOrPut(id) { StringBuilder() }
+        buffer.append(params.text("delta").orEmpty())
+        val turn = params.text("turnId") ?: currentTurn(source)
+        return upsertCodexAgentText(id, buffer.toString(), source, turn, streaming = true)
+    }
+
+    private fun projectCodexReasoningDelta(params: JsonValue, source: Source, summary: Boolean): List<VerifiedConversationEvent> {
+        if (!RemoteBodyVisibility.allowsAssistantBody(params)) return emptyList()
+        val id = params.requiredText("itemId")
+        if (id in hiddenCodexItems) return emptyList()
+        val content = codexContent.getOrPut(id) { AssistantContent() }
+        val part = if (summary) "summary:${params.number("summaryIndex") ?: 0}" else "content:${params.number("contentIndex") ?: 0}"
+        content.append(part, "reasoning", params.text("delta").orEmpty())
+        return upsertContent(id, content, source, explicitGeneration = params.text("turnId") ?: currentTurn(source))
+    }
+
+    private fun projectCodexItem(params: JsonValue, source: Source, completed: Boolean): List<VerifiedConversationEvent> {
+        val item = params.at("item") ?: return emptyList()
+        if (RemoteBodyVisibility.isHidden(params) || RemoteBodyVisibility.isHidden(item)) {
+            return hideCodexItem(item, source)
+        }
+        if (item.nonBlankText("id") in hiddenCodexItems) return emptyList()
+        if (isHiddenProtocolToolPayload(item)) {
+            extractToolCallId(item, allowRecordIdFallback = true)?.let { hiddenToolCallIds[it] = Unit }
+            return emptyList()
+        }
+        val turn = params.nonBlankText("turnId") ?: item.nonBlankText("turnId") ?: currentTurn(source)
+        return projectVisibleCodexItem(params, item, source, completed, turn)
+    }
+
+    private fun hideCodexItem(item: JsonValue, source: Source): List<VerifiedConversationEvent> {
+        val id = item.nonBlankText("id") ?: return emptyList()
+        hiddenCodexItems += id
+        codexAgentMessages.remove(id)
+        codexContent.remove(id)
+        return hideTimelineRow(id, source, mayBeArchived = true)
+    }
+
+    private fun projectVisibleCodexItem(
+        params: JsonValue,
+        item: JsonValue,
+        source: Source,
+        completed: Boolean,
+        turn: String?,
+    ): List<VerifiedConversationEvent> = when (item.text("type")) {
+        "agentMessage" -> projectCodexAgentItem(params, item, source, completed, turn)
+        "userMessage" -> upsert(item, "user", false, null, source, turn)
+        "reasoning", "plan" -> projectCodexReasoningItem(params, item, source, completed, turn)
+        in CODEX_TOOL_ITEM_TYPES -> codexToolItem(item, completed, source, explicitTurn(params) ?: turn, params)
+        else -> emptyList()
+    }
+
+    private fun allowsCodexItemBody(params: JsonValue, item: JsonValue): Boolean =
+        RemoteBodyVisibility.allowsAssistantBody(params) && RemoteBodyVisibility.allowsAssistantBody(item)
+
+    private fun projectCodexAgentItem(
+        params: JsonValue,
+        item: JsonValue,
+        source: Source,
+        completed: Boolean,
+        turn: String?,
+    ): List<VerifiedConversationEvent> {
+        val id = item.requiredText("id")
+        if (!allowsCodexItemBody(params, item)) {
+            hiddenCodexItems += id
+            codexAgentMessages.remove(id)
+            return hideTimelineRow(id, source)
+        }
+        if (completed) codexAgentMessages.remove(id)
+        return upsertCodexAgentText(id, item.text("text").orEmpty(), source, turn, streaming = !completed)
+    }
+
+    private fun upsertCodexAgentText(
+        id: String,
+        text: String,
+        source: Source,
+        turn: String?,
+        streaming: Boolean,
+    ): List<VerifiedConversationEvent> =
+        upsert(obj("id" to id, "content" to listOf(obj("type" to "text", "text" to text))), "assistant", streaming, null, source, turn)
+
+    private fun projectCodexReasoningItem(
+        params: JsonValue,
+        item: JsonValue,
+        source: Source,
+        completed: Boolean,
+        turn: String?,
+    ): List<VerifiedConversationEvent> {
+        val id = item.requiredText("id")
+        if (!allowsCodexItemBody(params, item)) {
+            hiddenCodexItems += id
+            codexContent.remove(id)
+            return hideTimelineRow(id, source)
+        }
+        val completeText = codexItemText(item)
+        val content = if (completeText != null) replaceCodexReasoning(id, completeText)
+            else codexContent.getOrPut(id) { AssistantContent() }
+        if (completed) content.finish()
+        return upsertContent(id, content, source, streaming = !completed, explicitGeneration = turn)
+    }
+
+    private fun replaceCodexReasoning(id: String, text: String): AssistantContent {
+        // 权威快照替换增量内容时继承首个思考块的 key，避免步骤身份改变。
+        val key = codexContent[id]?.firstReasoningKey() ?: "content:0"
+        val replacement = AssistantContent()
+        replacement.append(key, "reasoning", text)
+        codexContent[id] = replacement
+        return replacement
+    }
+
+    private fun projectAcpTasks(update: JsonValue, source: Source) {
+        if (source.projectQuickControl) quickControl.acpTasks(update, source.quickControlReplay)
+    }
+
+    private fun projectAcpAssistantDelta(kind: String, text: String, source: Source): List<VerifiedConversationEvent> {
+        val id = ensureAcpAssistantMessage(source)
+        acpContent.append(kind, text)
+        return upsertAcpAssistantContent(id, source)
+    }
+
+    private fun upsertAcpAssistantContent(id: String, source: Source): List<VerifiedConversationEvent> {
+        acpTurnHadContent = true
+        if (!source.historical) generationState = GenerationState.RUNNING
+        return upsertContent(
+            id = id,
+            content = acpContent,
+            source = source,
+            streaming = !source.historical,
+            messageTimestamp = acpMessageTimestamp,
+            explicitOrder = acpMessageOrder,
+        )
+    }
+
+    private fun projectAcpUserChunk(params: JsonValue, update: JsonValue, source: Source): List<VerifiedConversationEvent> {
+        val messageId = update.text("messageId")?.takeIf { it.isNotBlank() }
+        val finalized = beforeAcpUserChunk(messageId, source)
+        val chunk = visibleAcpUserBlock(params, update) ?: return finalized
+        // 缺少明确的消息 ID 时不能猜测分片的消息边界。
+        val id = messageId?.let { "remote-acp-user:message:$it" } ?: nextAcpId("remote-acp-user")
+        // 迟到的同 ID 用户分片不能重开上一轮。
+        if (!source.historical && generationState == GenerationState.FAILED && id !in rows) {
+            ensureAcpLiveGeneration()
+            generationState = GenerationState.RUNNING
+        }
+        val content = if (messageId != null) acpUserContent.getOrPut(id) { mutableListOf() }.apply { add(chunk) }
+            else listOf(chunk)
+        return finalized + upsertAcpUserContent(id, content, source)
+    }
+
+    private fun beforeAcpUserChunk(messageId: String?, source: Source): List<VerifiedConversationEvent> {
+        if (!source.historical) return emptyList()
+        val previousId = acpMessageId
+        val finalized = if (acpTurnHadContent && previousId != null && (messageId == null || messageId != lastAcpHistoricalUserId)) {
+            finishAcpContent(previousId, source)
+        } else emptyList()
+        lastAcpHistoricalUserId = messageId
+        return finalized
+    }
+
+    private fun upsertAcpUserContent(id: String, content: List<JsonValue>, source: Source): List<VerifiedConversationEvent> =
+        upsert(obj("id" to id, "content" to content), "user", false, null, source,
+            messageTimestamp = rows[id]?.timestamp?.takeIf { it > 0L } ?: source.time)
+
+    private fun projectAcpTool(update: JsonValue, source: Source, isUpdate: Boolean): List<VerifiedConversationEvent> {
+        val id = extractToolCallId(update, allowRecordIdFallback = true) ?: return emptyList()
+        val completed = isToolBlockCompleted(update)
+        if (isUpdate) {
+            val existing = knownTools[id]
+            if (existing != null) return projectKnownAcpToolUpdate(id, update, existing, completed, source)
+            if (ToolCallPairing.isPlaceholderToolName(extractToolName(update, allowGenericFallback = false))) {
+                // 缺少对应开始帧和真实工具定义的更新先按 ID 缓冲。
+                bufferAcpToolUpdate(update, id, source)
+                return emptyList()
+            }
+        } else if (!source.historical) {
+            claimUnassignedAcpToolResult(id)
+        }
+        return projectAcpToolCall(id, update, completed, source)
+    }
+
+    private fun claimUnassignedAcpToolResult(id: String) {
+        val pending = unclaimedAcpResults.remove(id) ?: return
+        bufferPendingToolResult(id, pending.output, pending.failed, pending.status, pending.occurredAt, fileChanges = pending.fileChanges)
+    }
+
+    private fun projectKnownAcpToolUpdate(
+        id: String,
+        update: JsonValue,
+        existing: NativeExecutionStep,
+        completed: Boolean,
+        source: Source,
+    ): List<VerifiedConversationEvent> {
+        val step = parseToolBlockStep(
+            block = update,
+            fallbackId = id,
+            completed = completed,
+            source = source,
+            sourceMessageId = existing.sourceMessageId,
+            orderSeq = existing.orderSequence ?: allocateOrder(null, historical = source.historical),
+        )
+        knownTools[id] = step
+        val ownerId = toolOwnerMessageId[id]
+        if (ownerId != null && ownerId != acpMessageId) return listOfNotNull(applyToolUpdateToOwnerRow(step, source))
+        return upsertAcpTool(step, ownerId ?: ensureAcpAssistantMessage(source), source)
+    }
+
+    private fun projectAcpToolCall(id: String, update: JsonValue, completed: Boolean, source: Source): List<VerifiedConversationEvent> {
+        val messageId = ensureAcpAssistantMessage(source)
+        val step = parseToolBlockStep(
+            block = update,
+            fallbackId = id,
+            completed = completed,
+            source = source,
+            sourceMessageId = messageId,
+            orderSeq = knownTools[id]?.orderSequence ?: allocateOrder(null, historical = source.historical),
+        )
+        return upsertAcpTool(applyBufferedResultToCall(step), messageId, source)
+    }
+
+    private fun upsertAcpTool(step: NativeExecutionStep, messageId: String, source: Source): List<VerifiedConversationEvent> {
+        val merged = acpContent.upsertTool(step)
+        knownTools[merged.stepId] = merged
+        toolOwnerMessageId[merged.stepId] = messageId
+        toolTurn?.let { toolGenerationByCallId.putIfAbsent(merged.stepId, it) }
+        return upsertAcpAssistantContent(messageId, source)
+    }
+
+    private fun projectAcpTitle(title: String, source: Source): List<VerifiedConversationEvent> =
+        listOf(VerifiedConversationEvent.TitleUpdated(source.id("title:${nextRevision()}"), source.time, ConversationId(sessionId), title))
+
+    private fun projectAcpTerminal(params: JsonValue, update: JsonValue, source: Source): List<VerifiedConversationEvent> {
+        val explicitId = update.nonBlankText("turnId") ?: params.nonBlankText("turnId")
+        // 已结算的 Cursor 终态重放时，补帧仍属于旧轮正文，不能交给当前投影。
+        if (backend == "cursor" && !source.historical && explicitId?.let(::terminal) != null) return emptyList()
+        val recovered = recoverAcpCatchUp(update.array("catchUp").orEmpty(), source)
+        val state = acpTimelineTerminalState(update)
+        val failure = if (state == GenerationState.FAILED) remoteConversationFailure(update) else null
+        if (source.historical) {
+            val ended = explicitId ?: acpMessageId ?: historicalTurnId
+            val finalized = finalizeStreaming("turn-end:${++liveSequence}", source)
+            return recovered + finalized + ended?.let { recordTerminal(it, state, source, failure) }.orEmpty()
+        }
+        return recovered + finishLiveAcpTurn(explicitId, update, state, failure, source)
+    }
+
+    private fun finishLiveAcpTurn(
+        explicitId: String?,
+        update: JsonValue,
+        state: GenerationState,
+        failure: ConversationFailure?,
+        source: Source,
+    ): List<VerifiedConversationEvent> {
+        val previousGeneration = generationId
+        bindLiveAcpTurnRequest(explicitId, update, previousGeneration)
+        val id = explicitId ?: generationId ?: acpMessageId ?: nextAcpId("acp-turn")
+        if (generationId == null) generationId = id
+        val diagnostic = recordTerminal(id, state, source, failure)
+        if (resolveGeneration(id) != generationId) return diagnostic
+        unclaimedAcpResults.clear()
+        return finalizeStreaming("turn-end:${++liveSequence}", source, previousGeneration) + diagnostic
+    }
+
+    private fun bindLiveAcpTurnRequest(explicitId: String?, update: JsonValue, previousGeneration: String?) {
+        if (explicitId == null || previousGeneration == null) return
+        val request = update.nonBlankText("clientRequestId")?.let { "request:$it" }
+        val matchesRequest = request == previousGeneration && request == submittedGenerationId
+        // 接管后的正文没有轮次 ID，首个对应终态才携带 Host 的轮次 ID。
+        if (matchesRequest || canAdoptCursorTurn(previousGeneration, explicitId)) {
+            bindSubmittedGeneration(previousGeneration, explicitId)
+        }
+    }
+
+    private fun canAdoptCursorTurn(previous: String, explicit: String): Boolean =
+        backend == "cursor" && previous.startsWith("acp-turn:$acpProjectionId:") &&
+            terminal(previous) == null && terminal(explicit) == null
 
     private fun identifiedAcpUserChunk(frame: JsonValue): Pair<String, JsonValue>? {
         if (frame.text("method") != "session/update") return null
         val params = frame.at("params") ?: return null
-        if (params.text("threadId")?.let { it != nativeSessionId } == true || params.text("sessionId")?.let { it != nativeSessionId } == true) return null
+        if (!matchesTimelineNativeSession(params, nativeSessionId)) return null
         val update = params.at("update") ?: params
-        if ((update.text("sessionUpdate") ?: update.text("type")) != "user_message_chunk") return null
+        if (acpTimelineUpdateKind(update) != "user_message_chunk") return null
         val messageId = update.text("messageId")?.takeIf { it.isNotBlank() } ?: return null
         val content = visibleAcpUserBlock(params, update) ?: return null
         return "remote-acp-user:message:$messageId" to content
     }
 
     private fun visibleAcpUserBlock(params: JsonValue, update: JsonValue): JsonValue? {
-        if (RemoteBodyVisibility.isHidden(params) || RemoteBodyVisibility.isHidden(update)) return null
+        if (isHiddenAcpTimelineUpdate(params, update)) return null
         return update.at("content")?.takeIf { RemoteBodyVisibility.allowsUserBlock(it, inheritsHumanSource = false) }
     }
 
@@ -1817,9 +1981,6 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             projectionOnly = true,
         ))
     }
-
-    private fun codexFrameItemId(params: JsonValue): String? =
-        params.nonBlankText("itemId") ?: params.nonBlankText("item_id")
 
     private fun codexToolEventId(turnId: String?, id: String, phase: String, revision: Long): String =
         "codex-tool:$sessionId:${turnId.orEmpty()}:$phase:$id:$revision"
@@ -1843,7 +2004,11 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val updated = if (method == "item/fileChange/patchUpdated") {
             val changes = params.at("changes") as? JsonValue.JArray ?: return emptyList()
             codexFileChanges[callId] = changes
-            existing?.copy(arguments = Json.canonical(changes), revision = nextRevision()) ?: return emptyList()
+            existing?.copy(
+                arguments = Json.canonical(changes),
+                fileChanges = RemoteFileChangeExtractor.codexChanges(changes.items, existing.stepId),
+                revision = nextRevision(),
+            ) ?: return emptyList()
         } else {
             val delta = params.text("delta") ?: params.text("message") ?: params.text("text") ?: return emptyList()
             if (delta.isEmpty()) return emptyList()
@@ -1872,30 +2037,43 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
 
     private fun codexTurnToolResults(turn: JsonValue, turnId: String, source: Source): List<VerifiedConversationEvent> {
         val items = turn.array("items").orEmpty().filter { item ->
-            item.text("type") in CODEX_TOOL_ITEM_TYPES && !isHiddenCodexToolItem(item) &&
-                explicitTurn(item)?.let { !matchesTurnIdentity(it, turnId) } != true
+            acceptsCodexTurnToolItem(item, source.historical) && !isHiddenCodexToolItem(item) &&
+                explicitTurn(item)?.let { matchesTurnIdentity(it, turnId) } != false
         }
-        val resultIds = items.asSequence().filter { it.text("type") in CODEX_FUNCTION_RESULT_TYPES }
-            .flatMap { item ->
-                (extractToolCallIdsForDurableEvent("tool/result", item) +
-                    listOfNotNull(codexFrameItemId(item)?.takeUnless { it == item.nonBlankText("id") })).asSequence()
-            }.map(::canonicalToolId).filterNot { it in hiddenToolCallIds }.toSet()
-        return items.flatMap { item ->
-            val type = item.text("type")
-            val running = item.text("status")?.lowercase() in NON_TERMINAL_TOOL_STATUSES
-            val bareResult = type in CODEX_FUNCTION_RESULT_TYPES
-            val completed = !running && (bareResult || isToolBlockCompleted(item) ||
-                (type == "dynamicToolCall" && item.flag("success") != null))
-            val ids = listOfNotNull(extractToolCallId(item, allowRecordIdFallback = false), item.nonBlankText("id"))
-                .map(::canonicalToolId)
-            val paired = type in CODEX_FUNCTION_CALL_TYPES && ids.any { id ->
-                id in resultIds || pendingResults[id]?.status?.let(ToolCallPairing::isTerminalStatus) == true
-            }
-            // 终帧可以补漏收的调用或更新文件列表。无完成依据时由既有回合终态显示为未知。
-            val runningSnapshot = running && !bareResult &&
-                (ids.none { it in knownTools } || (type == "fileChange" && item.array("changes") != null))
-            if (completed || paired || runningSnapshot) codexToolItem(item, completed, source, turnId) else emptyList()
-        }
+        val resultIds = codexSnapshotResultIds(items)
+        return items.flatMap { item -> projectCodexTurnToolItem(item, resultIds, turnId, source) }
+    }
+
+    private fun codexSnapshotResultIds(items: List<JsonValue>): Set<String> = items.asSequence()
+        .filter { it.text("type") in CODEX_FUNCTION_RESULT_TYPES }
+        .flatMap(::codexSnapshotResultCallIds)
+        .map(::canonicalToolId)
+        .filterNot { it in hiddenToolCallIds }
+        .toSet()
+
+    private fun projectCodexTurnToolItem(
+        item: JsonValue,
+        resultIds: Set<String>,
+        turnId: String,
+        source: Source,
+    ): List<VerifiedConversationEvent> {
+        val type = item.text("type")
+        val running = item.text("status")?.lowercase() in NON_TERMINAL_TOOL_STATUSES
+        val bareResult = type in CODEX_FUNCTION_RESULT_TYPES
+        val completed = !running && isCompletedCodexSnapshotTool(item, type, bareResult)
+        val ids = listOfNotNull(extractToolCallId(item, allowRecordIdFallback = false), item.nonBlankText("id"))
+            .map(::canonicalToolId)
+        // 终帧可补漏收的调用和文件列表，没有完成依据的步骤仍按回合终态收尾。
+        val paired = type in CODEX_FUNCTION_CALL_TYPES && hasSettledCodexFunctionResult(ids, resultIds)
+        val fileSnapshot = type == "fileChange" && item.array("changes") != null
+        val runningSnapshot = running && !bareResult && ids.none { it in knownTools }
+        if (completed || paired || runningSnapshot || fileSnapshot) return codexToolItem(item, completed, source, turnId)
+        projectCodexTeam(item, source)
+        return emptyList()
+    }
+
+    private fun hasSettledCodexFunctionResult(ids: List<String>, resultIds: Set<String>): Boolean = ids.any { id ->
+        id in resultIds || pendingResults[id]?.status?.let(ToolCallPairing::isTerminalStatus) == true
     }
 
     private fun isHiddenCodexToolItem(item: JsonValue): Boolean =
@@ -1929,6 +2107,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         // 独立结果项的 id 标识结果本身。只用明确的调用或条目引用配对。
         val pairingId = callId ?: referenceId
         if (!bareResult && pairingId == null) return emptyList()
+        projectCodexTeam(item, source)
         val overrides = buildMap {
             if (itemCallId == null && pairingId != null && (bareResult || callId != null)) put("callId", JsonValue.JString(pairingId))
             if (!bareResult && itemId == null && referenceId != null) put("id", JsonValue.JString(referenceId))
@@ -1961,50 +2140,61 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         return execution(normalized, eventId, source, completed = settled, explicitTurn = turnId, isBareResult = bareResult)
     }
 
+    private fun projectCodexTeam(item: JsonValue, source: Source) {
+        if (backend == "codex" && source.projectQuickControl && item.text("type") in CODEX_TEAM_ITEM_TYPES) {
+            quickControl.codexTeam(item, source.quickControlReplay)
+        }
+    }
+
     private fun isAcpToolCatchUpFrame(frame: JsonValue): Boolean {
         if (frame.text("method") != "session/update") return false
         val params = frame.at("params") ?: return false
-        if (params.text("threadId")?.let { it != nativeSessionId } == true || params.text("sessionId")?.let { it != nativeSessionId } == true) return false
+        if (!matchesTimelineNativeSession(params, nativeSessionId)) return false
         val update = params.at("update") ?: params
-        val kind = update.text("sessionUpdate") ?: update.text("type")
+        val kind = acpTimelineUpdateKind(update)
         if (kind == "tool_call_update") return true
-        if (kind == "tool_call") {
-            val callId = extractToolCallId(update, allowRecordIdFallback = true)
-            return callId == null || callId !in knownTools || isToolBlockCompleted(update)
-        }
-        return false
+        if (kind != "tool_call") return false
+        val callId = extractToolCallId(update, allowRecordIdFallback = true)
+        return callId == null || callId !in knownTools || isToolBlockCompleted(update)
     }
 
     private fun recoverAcpCatchUp(frames: List<JsonValue>, source: Source): List<VerifiedConversationEvent> {
         val flushedHistory = if (!source.historical && acpMessageId?.startsWith("history-acp:") == true) {
             flushTrailingHistoricalAcpTurn(Source(historical = true, time = acpMessageTimestamp))
         } else emptyList()
-        val users = linkedMapOf<String, MutableList<JsonValue>>()
-        frames.forEach { frame -> identifiedAcpUserChunk(frame)?.let { (id, chunk) ->
-            users.getOrPut(id) { mutableListOf() }.add(chunk)
-        } }
+        val users = collectAcpUserChunks(frames)
         val recoverOtherContent = !acpTurnHadContent
         if (recoverOtherContent && frames.isNotEmpty()) resetAcpTurnContent()
-        // 补帧沿用原事件的事实投影，只把展示来源标为快照。
+        // 补帧沿用原事件投影，只把展示来源标为快照。
         val catchUpSource = source.copy(catchUpReplay = true)
-        return flushedHistory + frames.flatMap { frame ->
-            val user = identifiedAcpUserChunk(frame)
-            if (user != null) {
-                val (id, _) = user
-                val snapshot = users.remove(id) ?: return@flatMap emptyList()
-                val known = acpUserContent[id].orEmpty()
-                // 补帧可能被截断；仅在按顺序包含全部已收分片时替换，避免丢失已知正文。
-                var included = 0
-                snapshot.forEach { chunk -> if (included < known.size && chunk == known[included]) included++ }
-                if (included != known.size) return@flatMap emptyList()
-                acpUserContent[id] = snapshot
-                upsert(obj("id" to id, "content" to snapshot), "user", false, null, catchUpSource,
-                    messageTimestamp = rows[id]?.timestamp?.takeIf { it > 0L } ?: source.time)
-            } else if (recoverOtherContent || isAcpToolCatchUpFrame(frame)) {
-                // 即使本轮已收到部分正文/工具开始帧，仍须回放补帧中的 tool_call_update 与终态工具结果，防止误判为未返回结果。
-                accept(frame, source.historical, source.time, catchUpReplay = true)
-            } else emptyList()
+        return flushedHistory + frames.flatMap { replayAcpCatchUpFrame(it, users, recoverOtherContent, catchUpSource) }
+    }
+
+    private fun collectAcpUserChunks(frames: List<JsonValue>): MutableMap<String, MutableList<JsonValue>> {
+        val users = linkedMapOf<String, MutableList<JsonValue>>()
+        for (frame in frames) {
+            val (id, chunk) = identifiedAcpUserChunk(frame) ?: continue
+            users.getOrPut(id) { mutableListOf() }.add(chunk)
         }
+        return users
+    }
+
+    private fun replayAcpCatchUpFrame(
+        frame: JsonValue,
+        users: MutableMap<String, MutableList<JsonValue>>,
+        recoverOtherContent: Boolean,
+        source: Source,
+    ): List<VerifiedConversationEvent> {
+        val id = identifiedAcpUserChunk(frame)?.first
+        if (id != null) {
+            val snapshot = users.remove(id) ?: return emptyList()
+            if (!includesKnownAcpUserChunks(snapshot, acpUserContent[id].orEmpty())) return emptyList()
+            acpUserContent[id] = snapshot
+            return upsertAcpUserContent(id, snapshot, source)
+        }
+        // 即使实时正文已到达，仍需补收终态工具结果与任务更新。
+        if (!(recoverOtherContent || isAcpToolCatchUpFrame(frame) || frame.isAcpTaskUpdate())) return emptyList()
+        return accept(frame, source.historical, source.time, catchUpReplay = true, projectQuickControl = source.projectQuickControl)
     }
 
     private fun finalizeStreaming(
@@ -2224,7 +2414,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                     block = block,
                     fallbackId = fallbackId,
                     completed = isToolBlockCompleted(block),
-                    sourceTime = source.time,
+                    source = source,
                     sourceMessageId = rowId,
                     orderSeq = rowOrder,
                 ),
@@ -2606,226 +2796,26 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         if (it.text("type") == "text" && RemoteBodyVisibility.allowsAssistantBody(it)) it.text("text") else null
     }.joinToString("")
 
-    /** 与固定上游的 itemText/textArray 一致，完整正文优先于摘要。 */
-    private fun codexItemText(item: JsonValue): String? {
-        item.text("text")?.let { return it }
-        item.text("content")?.let { return it }
-        item.text("summary")?.let { return it }
-        val content = item.array("content") ?: item.array("input")
-        content?.filter(RemoteBodyVisibility::allowsAssistantBody)
-            ?.mapNotNull { part -> (part as? JsonValue.JString)?.value ?: part.text("text") ?: part.text("content") }
-            ?.takeIf { it.isNotEmpty() }?.let { return it.joinToString("\n") }
-        return item.array("summary")?.takeIf { parts -> parts.all { it is JsonValue.JString } }
-            ?.joinToString("\n") { (it as JsonValue.JString).value }
-    }
-
-    private fun extractToolValue(value: JsonValue, key: String): JsonValue? {
-        val target = if (key.contains('.')) {
-            val parts = key.split('.')
-            var current: JsonValue? = value
-            for (part in parts) {
-                current = current?.at(part)
-                if (current == null) break
-            }
-            current ?: value.at(key)
-        } else {
-            value.at(key)
-        }
-        return target?.takeUnless { it is JsonValue.JNull }
-    }
-
-    private fun extractToolString(value: JsonValue, vararg keys: String): String? {
-        for (key in keys) {
-            val target = extractToolValue(value, key) ?: continue
-            val result = when (target) {
-                is JsonValue.JString -> target.value
-                is JsonValue.JObject, is JsonValue.JArray -> Json.canonical(target)
-                is JsonValue.JNumber -> target.raw
-                is JsonValue.JBool -> if (target.value) "true" else "false"
-                is JsonValue.JNull -> null
-            }
-            if (result != null) return result
-        }
-        return null
-    }
-
-    // extractToolCallId 已提升为同包顶层 internal 辅助函数，供 RemoteConversationRepository 复用。
-
-    private fun extractToolName(value: JsonValue, allowGenericFallback: Boolean = true): String {
-        val mcpServer = value.nonBlankText("server")
-        val mcpTool = value.nonBlankText("tool")
-        if (mcpServer != null && mcpTool != null) return "$mcpServer: $mcpTool"
-        val primary = extractToolString(
-            value,
-            "toolName",
-            "tool_name",
-            "name",
-            "tool",
-            "title",
-            "function.name",
-            "toolCall.name",
-            "toolCall.title",
-            "tool_call.name",
-        )?.trim()?.takeUnless { ToolCallPairing.isPlaceholderToolName(it) }
-        if (primary != null) return primary
-        val rawType = extractToolString(value, "kind", "type")?.trim()?.takeIf { it.isNotEmpty() }
-        if (rawType != null && rawType !in GENERIC_TOOL_WRAPPER_TYPES && !ToolCallPairing.isPlaceholderToolName(rawType)) {
-            return rawType
-        }
-        return if (allowGenericFallback) "tool" else ""
-    }
-
-    private fun formatTextContentNode(node: JsonValue): String? = when (node) {
-        is JsonValue.JString -> node.value.takeIf { it.isNotEmpty() }
-        is JsonValue.JObject -> {
-            val type = node.text("type")?.lowercase()
-            when {
-                type in setOf("text", "input_text", "output_text", "inputtext", "outputtext") ->
-                    (node.text("text") ?: node.text("value"))?.takeIf { it.isNotEmpty() }
-                type in setOf("error-text", "error_text") ->
-                    (node.text("value") ?: node.text("text"))?.takeIf { it.isNotEmpty() }
-                type == "content" -> node.at("content")?.let(::formatTextContentNode)
-                else -> null
-            }
-        }
-        else -> null
-    }
-
-    private fun formatToolOutputValue(target: JsonValue): String? = when (target) {
-        is JsonValue.JString -> target.value.takeIf { it.isNotEmpty() }
-        is JsonValue.JArray -> {
-            if (target.items.isEmpty()) {
-                null
-            } else {
-                val extractedTexts = target.items.map(::formatTextContentNode)
-                if (extractedTexts.all { it != null }) {
-                    extractedTexts.filterNotNull().joinToString("\n").takeIf { it.isNotEmpty() }
-                } else {
-                    Json.canonical(target)
-                }
-            }
-        }
-        is JsonValue.JObject -> {
-            formatTextContentNode(target)
-                ?: extractMcpContentEnvelopeText(target)
-                ?: Json.canonical(target)
-        }
-        is JsonValue.JNumber -> target.raw
-        is JsonValue.JBool -> if (target.value) "true" else "false"
-        is JsonValue.JNull -> null
-    }
-
-    private fun extractMcpContentEnvelopeText(obj: JsonValue.JObject): String? {
-        val wrapperKeys = setOf("content", "contentItems", "content_items", "isError", "is_error", "type")
-        if (obj.fields.isEmpty() || !obj.fields.all { (key, _) -> key in wrapperKeys }) return null
-        val contentArray = (obj.at("contentItems") ?: obj.at("content_items") ?: obj.at("content")) as? JsonValue.JArray
-            ?: return null
-        if (contentArray.items.isEmpty()) return null
-        val extractedTexts = contentArray.items.map(::formatTextContentNode)
-        if (!extractedTexts.all { it != null }) return null
-        return extractedTexts.filterNotNull().joinToString("\n").takeIf { it.isNotEmpty() }
-    }
-
-    private fun extractToolOutput(block: JsonValue, includeDataField: Boolean = false): String? {
-        val outputKeys = arrayOf(
-            "rawOutput",
-            "raw_output",
-            "aggregatedOutput",
-            "aggregated_output",
-            "formattedOutput",
-            "formatted_output",
-            "output",
-            "result",
-            "contentItems",
-            "content_items",
-            "content",
-            "response",
-            "error",
-            "text",
-            "value",
-        )
-        for (key in outputKeys) {
-            val target = extractToolValue(block, key) ?: continue
-            val formatted = formatToolOutputValue(target)
-            if (formatted != null) return formatted
-        }
-        val stdout = extractToolValue(block, "stdout")?.let(::formatToolOutputValue)
-        val stderr = extractToolValue(block, "stderr")?.let(::formatToolOutputValue)
-        val combinedStd = when {
-            stdout != null && stderr != null -> "$stdout\n$stderr"
-            stdout != null -> stdout
-            stderr != null -> stderr
-            else -> null
-        }
-        if (combinedStd != null) return combinedStd
-        if (includeDataField) {
-            extractToolValue(block, "data")?.let(::formatToolOutputValue)?.let { return it }
-        }
-        return null
-    }
-
-    private fun isToolResultFailed(block: JsonValue): Boolean {
-        if (block.flag("isError") == true || block.flag("is_error") == true) return true
-        val status = block.text("status")?.lowercase()
-        if (status in FAILED_TOOL_STATUSES) return true
-        val exitCode = block.number("exitCode") ?: block.number("exit_code")
-        if (exitCode != null && exitCode != 0L) return true
-        val errorVal = block.at("error")
-        if (errorVal != null && errorVal !is JsonValue.JNull) {
-            when (errorVal) {
-                is JsonValue.JBool -> if (errorVal.value) return true
-                is JsonValue.JString -> if (errorVal.value.isNotBlank()) return true
-                else -> return true
-            }
-        }
-        return false
-    }
-
-    private fun isToolBlockCompleted(block: JsonValue): Boolean {
-        val status = block.text("status")?.lowercase()
-        if (status in TERMINAL_TOOL_STATUSES) return true
-        if (isToolResultFailed(block)) return true
-        if (status in NON_TERMINAL_TOOL_STATUSES) return false
-        return extractToolOutput(block) != null
-    }
-
     private fun parseToolBlockStep(
         block: JsonValue,
         fallbackId: String,
         completed: Boolean,
-        sourceTime: Long,
+        source: Source,
         sourceMessageId: String?,
         orderSeq: Long,
     ): NativeExecutionStep {
-        val id = (extractToolCallId(block, allowRecordIdFallback = true)
-            ?: ToolCallPairing.normalizeCallId(fallbackId)
-            ?: fallbackId).let(::canonicalToolId)
+        val id = canonicalToolId(extractToolCallId(block, allowRecordIdFallback = true)
+            ?: ToolCallPairing.normalizeCallId(fallbackId) ?: fallbackId)
         val previous = knownTools[id]
         val extractedName = extractToolName(block, allowGenericFallback = false)
         val toolName = ToolCallPairing.chooseToolName(previous?.toolName, extractedName).asToolDisplayName()
-        val rawArgs = extractToolString(
-            block,
-            "arguments",
-            "rawInput",
-            "raw_input",
-            "input",
-            "args",
-            "command",
-            "parameters",
-            "params",
-            "function.arguments",
-            "changes",
-        )
-        val arguments = ToolCallPairing.chooseArguments(previous?.arguments.orEmpty(), rawArgs.orEmpty())
+        val arguments = ToolCallPairing.chooseArguments(previous?.arguments.orEmpty(), toolArgumentsText(block).orEmpty())
         val output = ToolCallPairing.chooseOutput(previous?.output, extractToolOutput(block, includeDataField = completed))
         val rawStatus = block.text("status")?.lowercase()
-        val isFailed = isToolResultFailed(block)
-        val status = when {
-            isFailed -> NativeExecutionStatus.FAILED
-            completed || rawStatus in SUCCEEDED_TOOL_STATUSES -> NativeExecutionStatus.COMPLETED
-            previous != null && ToolCallPairing.isTerminalStatus(previous.status) -> previous.status
-            else -> NativeExecutionStatus.RUNNING
-        }
+        val status = resolveTimelineToolStatus(block, completed, rawStatus, previous?.status)
+        val input = toolArgumentsNode(block)
+        val files = toolStepFileChanges(block, id, toolName, input, previous?.fileChanges.orEmpty())
+        projectToolQuickControl(toolName, input, status, rawStatus, source)
         val step = NativeExecutionStep(
             stepId = id,
             eventId = fallbackId,
@@ -2835,10 +2825,29 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             status = status,
             revision = nextRevision(),
             sourceMessageId = NativeExecutionStep.resolveSourceMessageId(previous?.sourceMessageId, sourceMessageId),
-            occurredAt = previous?.occurredAt?.takeIf { it > 0L } ?: sourceTime,
+            occurredAt = previous?.occurredAt?.takeIf { it > 0L } ?: source.time,
             orderSequence = previous?.orderSequence ?: orderSeq,
+            fileChanges = files,
         )
-        return previous?.let { mergeExecutionStep(it, step) } ?: step
+        return if (previous == null) step else mergeExecutionStep(previous, step)
+    }
+
+    private fun projectToolQuickControl(
+        toolName: String,
+        input: JsonValue?,
+        status: NativeExecutionStatus,
+        rawStatus: String?,
+        source: Source,
+    ) {
+        if (!source.projectQuickControl) return
+        if (backend == "harness" && toolName.lowercase() in HARNESS_TODO_TOOLS &&
+            status != NativeExecutionStatus.FAILED && !TurnFileChangeAggregator.isExcludedStatus(rawStatus)
+        ) {
+            toolArgumentsObject(input)?.let { quickControl.harnessToolTodos(it, source.quickControlReplay) }
+        }
+        if (backend == "codex" && toolName == "codex.subagent") {
+            toolArgumentsObject(input)?.let { quickControl.codexTeam(it, source.quickControlReplay) }
+        }
     }
 
     private fun applyToolResultBlockToContent(
@@ -3086,7 +3095,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 block = value,
                 fallbackId = eventId,
                 completed = completed,
-                sourceTime = source.time,
+                source = source,
                 sourceMessageId = previous?.sourceMessageId,
                 orderSeq = orderSeq,
             ),
@@ -3183,6 +3192,9 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
 
 }
 
+private val ACP_CONTENT_AFTER_FAILURE_KINDS = setOf(
+    "agent_message_chunk", "agent_message", "agent_thought_chunk", "agent_thought", "tool_call",
+)
 private val ATTACHMENT_BLOCK_TYPES = setOf("image", "file")
 private val TEXT_BLOCK_TYPES = setOf("text", "input_text", "output_text")
 private val ASSISTANT_BODY_BLOCK_TYPES = TEXT_BLOCK_TYPES + setOf("reasoning", "thinking", "thought")
@@ -3197,76 +3209,12 @@ private val TOOL_USE_BLOCK_TYPES = setOf(
     "functionCall",
 )
 
-/** 固定版 Codex ThreadItem 中能够提供可见执行步骤的类型。 */
-private val CODEX_EXECUTION_ITEM_TYPES = setOf(
-    "commandExecution", "mcpToolCall", "dynamicToolCall", "fileChange", "collabAgentToolCall",
-    "subAgentActivity", "webSearch", "imageView", "imageGeneration", "sleep", "enteredReviewMode", "exitedReviewMode",
-)
-
-private val CODEX_FUNCTION_CALL_TYPES = setOf("functionCall", "function_call")
-private val CODEX_FUNCTION_RESULT_TYPES = setOf("functionCallOutput", "function_call_output")
-private val CODEX_TOOL_ITEM_TYPES = CODEX_EXECUTION_ITEM_TYPES + CODEX_FUNCTION_CALL_TYPES + CODEX_FUNCTION_RESULT_TYPES
+private val HARNESS_TODO_TOOLS = setOf("todo_write", "todowrite")
 
 private val TOOL_RESULT_BLOCK_TYPES = setOf(
     "tool_result",
     "toolResult",
     "tool-result",
-    "function_response",
-    "functionResponse",
-)
-
-private val FAILED_TOOL_STATUSES = setOf(
-    "failed",
-    "error",
-    "declined",
-    "rejected",
-    "denied",
-    "cancelled",
-    "canceled",
-)
-
-private val SUCCEEDED_TOOL_STATUSES = setOf(
-    "completed",
-    "done",
-    "succeeded",
-    "success",
-)
-
-private val TERMINAL_TOOL_STATUSES = FAILED_TOOL_STATUSES + SUCCEEDED_TOOL_STATUSES
-
-private val NON_TERMINAL_TOOL_STATUSES = setOf(
-    "running",
-    "in_progress",
-    "inprogress",
-    "pending",
-    "queued",
-    "started",
-    "executing",
-    "calling",
-)
-
-private val GENERIC_TOOL_WRAPPER_TYPES = setOf(
-    "tool",
-    "result",
-    "tool_use",
-    "tool_call",
-    "toolCall",
-    "tool_start",
-    "tool_delta",
-    "tool_call_update",
-    "tool-call",
-    "tool-call-delta",
-    "tool_call_delta",
-    "block-start",
-    "block_start",
-    "tool_result",
-    "toolResult",
-    "tool-result",
-    "function",
-    "function_call",
-    "functionCall",
-    "function_call_output",
-    "functionCallOutput",
     "function_response",
     "functionResponse",
 )
@@ -3333,8 +3281,13 @@ internal fun extractToolCallIdsForDurableEvent(eventType: String?, data: JsonVal
     return emptyList()
 }
 
-private fun mergeExecutionStep(existing: NativeExecutionStep, incoming: NativeExecutionStep): NativeExecutionStep =
-    existing.mergeWith(incoming)
+private fun mergeExecutionStep(existing: NativeExecutionStep, incoming: NativeExecutionStep): NativeExecutionStep {
+    val merged = existing.mergeWith(incoming)
+    // Codex 的空 changes 数组是明确的预览撤回；其他工具的缺省列表仍沿用通用合并规则。
+    return if (incoming.toolName == "fileChange" && incoming.arguments == "[]" &&
+        (!ToolCallPairing.isTerminalStatus(existing.status) || ToolCallPairing.isTerminalStatus(incoming.status))
+    ) merged.copy(fileChanges = emptyList()) else merged
+}
 
 private fun String.asToolDisplayName(): String = takeUnless(ToolCallPairing::isPlaceholderToolName).orEmpty()
 

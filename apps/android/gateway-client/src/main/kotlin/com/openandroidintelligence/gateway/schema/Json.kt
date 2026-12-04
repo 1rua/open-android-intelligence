@@ -225,21 +225,32 @@ object Json {
             val char = text[position]
             position += 1
             return when (char) {
-                '"' -> '"'
-                '\\' -> '\\'
-                '/' -> '/'
+                '"', '\\', '/' -> char
                 'b' -> '\b'
                 'f' -> '\u000C'
                 'n' -> '\n'
                 'r' -> '\r'
                 't' -> '\t'
-                'u' -> {
-                    val hex = text.substring(position, position + 4)
-                    position += 4
-                    hex.toIntOrNull(16)?.toChar() ?: throw JsonError("bad unicode escape")
-                }
+                'u' -> readUnicodeEscape()
                 else -> throw JsonError("bad escape \\$char")
             }
+        }
+
+        private fun readUnicodeEscape(): Char {
+            if (text.length - position < 4) throw JsonError("Truncated unicode escape at offset $position")
+            val end = position + 4
+            var value = 0
+            while (position < end) {
+                val char = text[position++]
+                val digit = when (char) {
+                    in '0'..'9' -> char - '0'
+                    in 'a'..'f' -> char - 'a' + 10
+                    in 'A'..'F' -> char - 'A' + 10
+                    else -> throw JsonError("bad unicode escape")
+                }
+                value = (value shl 4) or digit
+            }
+            return value.toChar()
         }
 
         private fun readNumber(): JsonValue.JNumber {

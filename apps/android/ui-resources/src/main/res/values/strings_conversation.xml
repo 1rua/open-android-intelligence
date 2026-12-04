@@ -204,6 +204,7 @@
     <string name="conv_workspace_switch_cd">切换到工作区 %1$s</string>
     <string name="conv_workspace_new_session_cd">在 %1$s 中新建会话</string>
     <string name="conv_workspace_no_sessions">该工作区暂无会话</string>
+    <string name="conv_workspace_empty_switch_hint">点击切换到此工作区</string>
     <string name="conv_workspace_catalog_empty">暂无可用工作区</string>
     <string name="conv_workspace_catalog_failed">工作区列表加载失败，请重试</string>
     <string name="conv_workspace_header_hint">按工作区查看与切换会话</string>

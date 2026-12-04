@@ -95,6 +95,7 @@ fun ComposerAttachmentSheet(
 ) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(topStart = AppRadius.Card, topEnd = AppRadius.Card),
         modifier = modifier.testTag(ComposerAttachmentSheetTags.SHEET),
     ) {
         ComposerAttachmentSheetContent(onDismiss = onDismiss, onPick = onPick)
@@ -203,7 +204,7 @@ fun ComposerAttachmentOverlay(
                 .pointerInput(Unit) { detectTapGestures { onDismiss() } },
         )
         Surface(
-            shape = RoundedCornerShape(topStart = AppRadius.ExtraLarge, topEnd = AppRadius.ExtraLarge),
+            shape = RoundedCornerShape(topStart = AppRadius.Card, topEnd = AppRadius.Card),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
             contentColor = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier

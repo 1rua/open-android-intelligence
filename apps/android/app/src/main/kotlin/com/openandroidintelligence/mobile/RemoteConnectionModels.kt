@@ -2,11 +2,15 @@ package com.openandroidintelligence.mobile
 
 import com.openandroidintelligence.conversation.data.remote.RemoteModelCatalog
 import com.openandroidintelligence.conversation.data.remote.RemoteWorkspace
+import com.openandroidintelligence.conversation.model.RemoteTransportRoute
+import com.openandroidintelligence.conversation.ports.ConversationOrganization
 import com.openandroidintelligence.conversation.ports.ConversationSummary
 import com.openandroidintelligence.conversation.remote.BackendId
+import com.openandroidintelligence.conversation.remote.BackgroundJobLogState
 import com.openandroidintelligence.conversation.remote.EndpointAvailability
 import com.openandroidintelligence.conversation.remote.EndpointKey
 import com.openandroidintelligence.conversation.remote.RemoteServiceOrigin
+import com.openandroidintelligence.conversation.remote.SessionQuickControlSnapshot
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.network.RemoteHostDevice
@@ -72,6 +76,10 @@ data class AgentConnectionState(
     val accountAvatarBase64: String? = null,
     /** 正在浏览的 Host，只决定选择页的列表，与当前会话的连接目标独立。 */
     val browsedHostId: String? = null,
+    /** 当前主通道实际承载的传输路由；未选路或通道关闭时为 null。 */
+    val activeTransport: RemoteTransportRoute? = null,
+    /** 正在切换的目标 Host 身份；仅用于切换期间的界面反馈。 */
+    val switchingHostId: String? = null,
 ) {
     internal val selectedHostId: String?
         get() = browsedHostId?.takeIf { id -> hosts.any { it.deviceId == id } }
@@ -104,6 +112,23 @@ data class WorkspaceContextState(
     val sessionsByWorkspace: Map<EndpointKey, Loadable<List<ConversationSummary>>> = emptyMap(),
     val models: RemoteModelCatalog? = null,
     val modelBusy: Boolean = false,
+    /** 各工作区最近读取的会话组织信息，供全局排序与离线切换一致使用。 */
+    val organizationsByWorkspace: Map<EndpointKey, ConversationOrganization> = emptyMap(),
+)
+
+/** 会话级快捷控制独立状态（与输入草稿物理隔离，避免打字与键盘动画重组）。 */
+data class SessionQuickControlState(
+    val conversationId: String? = null,
+    val snapshot: SessionQuickControlSnapshot = SessionQuickControlSnapshot(),
+    val activeJobLog: BackgroundJobLogState? = null,
+    val subagentPreviewId: String? = null,
+    val subagentPreviewTitle: String? = null,
+    val subagentPreviewLines: List<String> = emptyList(),
+    val subagentPreviewLoading: Boolean = false,
+    val permissionError: String? = null,
+    val jobError: String? = null,
+    val killingJobIds: Set<String> = emptySet(),
+    val jobErrorsById: Map<String, String> = emptyMap(),
 )
 
 /** 冷启动宽限期与后台静默重连策略（支持测试注入）。 */

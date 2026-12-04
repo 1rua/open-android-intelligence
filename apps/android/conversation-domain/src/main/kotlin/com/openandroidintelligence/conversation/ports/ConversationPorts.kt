@@ -35,6 +35,8 @@ data class TimelinePage(
     val projectionRetractions: Map<String, Long> = emptyMap(),
     /** 仅由本地镜像标记为 false，表示返回的缓存缺少一次完整的历史读取。 */
     val hasCompleteHistory: Boolean = true,
+    /** 轮次级文件变动权威快照（键为 generationId），供冷启动、离线镜像与历史同步回填。 */
+    val turnFileChanges: Map<String, TurnFileChangeSummary> = emptyMap(),
 )
 
 /** 正文来源由 Android 的构造入口或加密镜像确定，与消息身份和修订号独立。 */
@@ -483,6 +485,15 @@ sealed interface VerifiedConversationEvent {
         val presentationOrigin: StreamPresentationOrigin = StreamPresentationOrigin.SNAPSHOT,
     ) : VerifiedConversationEvent
 
+    /** 单轮次文件变动汇总更新（支持协议原生权威 Diff 或聚合结果）。 */
+    data class TurnFileChangesUpdated(
+        override val eventId: String,
+        override val occurredAt: Long,
+        val conversationId: ConversationId,
+        val generationId: String,
+        val summary: TurnFileChangeSummary,
+    ) : VerifiedConversationEvent
+
     data class TimelineTombstoned(
         override val eventId: String,
         override val occurredAt: Long,
@@ -684,49 +695,15 @@ suspend fun ConversationRepository.completeConversations(scope: ConversationScop
     error("CONVERSATIONS_RESYNC_FAILED")
 }
 
-/** Complete a snapshot before exposing it. A changing snapshot is restarted, never mixed. */
+/** 顺序读取完整时间轴，分页快照失效时从首页重读。 */
 suspend fun ConversationRepository.completeTimeline(conversationId: String): TimelinePage {
     repeat(3) { attempt ->
-        val messages = linkedMapOf<String, TimelineMessage>()
-        val deletedMessageIds = linkedSetOf<String>()
-        val projectionRetractions = linkedMapOf<String, Long>()
-        val cursors = mutableSetOf<String>()
-        var cursor: String? = null
-        var revision: Long? = null
-        var idleGenerationRevision: Long? = null
-        var hasCompleteHistory = true
-        try {
-            do {
-                val page = timeline(conversationId, PageRequest(cursor, 100))
-                if (revision != null && page.snapshotRevision != revision) error("CURSOR_EXPIRED")
-                revision = page.snapshotRevision
-                idleGenerationRevision = page.idleGenerationRevision
-                hasCompleteHistory = hasCompleteHistory && page.hasCompleteHistory
-                page.messages.forEach { messages[it.id] = it }
-                deletedMessageIds.addAll(page.deletedMessageIds)
-                page.projectionRetractions.forEach { (id, hiddenRevision) ->
-                    projectionRetractions[id] = maxOf(projectionRetractions[id] ?: -1L, hiddenRevision)
-                }
-                page.messages.filter { it.isDeleted }.forEach { deletedMessageIds.add(it.id) }
-                cursor = page.nextCursor
-                check(cursor == null || cursors.add(cursor)) { "TIMELINE_CURSOR_CYCLE" }
-            } while (cursor != null)
-            val idleReceiptIsCurrent = idleGenerationRevision?.let {
-                isIdleGenerationReceiptCurrent(conversationId, it)
-            } == true
-            val completeMessages = messages.values.map { message ->
-                if (idleReceiptIsCurrent && message.sender == "assistant" && message.state == "STREAMING")
-                    message.copy(state = "CONFIRMED") else message
-            }
-            return TimelinePage(completeMessages, null, revision, deletedMessageIds, idleGenerationRevision,
-                projectionRetractions.filter { (id, hiddenRevision) ->
-                    val row = messages[id]
-                    id !in deletedMessageIds && (row?.bodyVisibilityRevision ?: -1L) <= hiddenRevision
-                }, hasCompleteHistory = hasCompleteHistory)
-        } catch (cancelled: kotlinx.coroutines.CancellationException) {
-            throw cancelled
-        } catch (cause: Exception) {
-            if (attempt == 2 || !cause.message.orEmpty().contains("CURSOR_EXPIRED")) throw cause
+        val snapshot = runCatching { readTimelineSnapshot(conversationId) }
+        val cause = snapshot.exceptionOrNull() ?: return snapshot.getOrThrow()
+        if (cause is kotlinx.coroutines.CancellationException || cause !is Exception ||
+            attempt == 2 || !cause.message.orEmpty().contains("CURSOR_EXPIRED")
+        ) {
+            throw cause
         }
     }
     error("TIMELINE_RESYNC_FAILED")

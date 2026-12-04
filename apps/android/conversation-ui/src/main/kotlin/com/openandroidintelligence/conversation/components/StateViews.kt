@@ -230,14 +230,27 @@ fun specificFailureText(code: String): String? {
     }
 }
 
-/** 顶栏副标题用的通道状态短标签：始终有值，让「连着」和「断了」一眼可分。 */
-fun connectionLabel(health: com.openandroidintelligence.conversation.model.StreamHealth): String =
+/** 将底层 Remote 传输路由类型映射为顶栏/抽屉展示的简短协议标识。 */
+fun transportRouteLabel(route: com.openandroidintelligence.conversation.model.RemoteTransportRoute): String =
+    when (route) {
+        com.openandroidintelligence.conversation.model.RemoteTransportRoute.LAN -> "LAN"
+        com.openandroidintelligence.conversation.model.RemoteTransportRoute.P2P -> "P2P"
+        com.openandroidintelligence.conversation.model.RemoteTransportRoute.TURN -> "TURN"
+        com.openandroidintelligence.conversation.model.RemoteTransportRoute.RELAY -> "Relay"
+    }
+
+/** 顶栏副标题用的通道状态短标签：已连接且已知真实路由时直接展示传输方式，否则兜底原有文案。 */
+fun connectionLabel(
+    health: com.openandroidintelligence.conversation.model.StreamHealth,
+    transportRoute: com.openandroidintelligence.conversation.model.RemoteTransportRoute? = null,
+): String =
     when (health) {
         // IDLE 表示「实时通道还没建立」，不是「已连接」。把它说成已连接会在离线镜像
         // 状态下与页面顶部的离线横幅自相矛盾，用户无法判断现在到底能不能收发。
         com.openandroidintelligence.conversation.model.StreamHealth.IDLE -> "实时通道未建立"
         com.openandroidintelligence.conversation.model.StreamHealth.CONNECTING -> "正在连接…"
-        com.openandroidintelligence.conversation.model.StreamHealth.LIVE -> "已连接"
+        com.openandroidintelligence.conversation.model.StreamHealth.LIVE ->
+            transportRoute?.let(::transportRouteLabel) ?: "已连接"
         com.openandroidintelligence.conversation.model.StreamHealth.RECONNECTING -> "重连中…"
         com.openandroidintelligence.conversation.model.StreamHealth.FAILED -> "通道已断开"
     }

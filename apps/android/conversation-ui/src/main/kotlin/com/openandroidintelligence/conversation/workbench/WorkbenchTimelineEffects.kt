@@ -1,0 +1,366 @@
+package com.openandroidintelligence.conversation.workbench
+
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableIntState
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.res.stringResource
+import com.openandroidintelligence.conversation.components.noticeText
+import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.state.Loadable
+import com.openandroidintelligence.conversation.state.TimelineEntry
+import com.openandroidintelligence.conversation.state.WorkbenchController
+import com.openandroidintelligence.conversation.state.WorkbenchUiState
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import com.openandroidintelligence.ui.resources.R as UiR
+import kotlinx.coroutines.flow.distinctUntilChanged
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** 主工作台时间线派生态与读写句柄，避免顶层组合堆积零散状态。 */
+internal class WorkbenchTimelineHandles(
+    val readingPosition: TimelineReadingPosition,
+    val entries: List<TimelineEntry>,
+    val hasDiffOnlyHistory: Boolean,
+    val displayItems: List<TimelineDisplayItem>,
+    val presentations: StreamingPresentationRegistry,
+    val executionTiming: ExecutionTimingStore,
+    val fileDiffSheetState: FileDiffSheetState,
+    val freshEntryKeys: Set<String>,
+    val toolCardRevealTracker: ToolCardRevealTracker,
+    val timelineReady: Boolean,
+    val isThinking: Boolean,
+    val creatingThreadInThisThread: Boolean,
+    val itemCount: Int,
+    val lastItemIndex: Int,
+    val latestItemVisible: State<Boolean>,
+    val timelineDragged: State<Boolean>,
+    val firstFrameModifier: Modifier,
+) {
+    val listState: LazyListState get() = readingPosition.listState
+    val followLatestState: MutableState<Boolean> get() = readingPosition.followLatest
+
+    fun latestScrollTarget(): Int? {
+        val total = listState.layoutInfo.totalItemsCount
+        if (total <= 0) return lastItemIndex.takeIf { it >= 0 }
+        return minOf(lastItemIndex, total - 1).takeIf { it >= 0 }
+    }
+}
+
+private data class TimelineTailMetrics(
+    val timelineReady: Boolean,
+    val isThinking: Boolean,
+    val creatingThreadInThisThread: Boolean,
+    val itemCount: Int,
+    val lastItemIndex: Int,
+)
+
+private fun computeTimelineTailMetrics(
+    state: WorkbenchUiState,
+    entries: List<TimelineEntry>,
+    displayItemCount: Int,
+    hasDiffOnlyHistory: Boolean,
+): TimelineTailMetrics {
+    val timelineReady = state.timeline is Loadable.Ready || hasDiffOnlyHistory
+    val isThinking = (state.generation == GenerationState.QUEUED || state.generation == GenerationState.RUNNING) &&
+        entries.none { !it.isUser && it.isStreaming }
+    val creatingHere = state.creatingThread && state.creationSourceThreadId == state.activeThreadId
+    val itemCount = 1 + displayItemCount + (if (creatingHere) 1 else 0) + (if (isThinking) 1 else 0)
+    return TimelineTailMetrics(timelineReady, isThinking, creatingHere, itemCount, itemCount - 1)
+}
+
+@Composable
+internal fun rememberWorkbenchTimelineHandles(
+    controller: WorkbenchController,
+    state: WorkbenchUiState,
+    settingsOpen: Boolean,
+): WorkbenchTimelineHandles {
+    val readingPositions = remember(controller.localConversationScope) { mutableMapOf<String?, TimelineReadingPosition>() }
+    val readingPosition = remember(controller.localConversationScope, state.activeThreadId) {
+        readingPositions.getOrPut(state.activeThreadId) { TimelineReadingPosition() }
+    }
+    val entries = (state.displayedTimeline as? Loadable.Ready)?.value.orEmpty()
+    val displayItems = rememberTimelineDisplayItems(
+        entries, state.activeThreadId, state.generation, state.generationId,
+        turnFileChangesByGeneration = state.turnFileChangesByGeneration,
+        agentQuestions = state.agentQuestions,
+    )
+    val presentations = rememberStreamingPresentations(
+        entries, controller to state.activeThreadId, enabled = !settingsOpen, generation = state.generation,
+    )
+    // 仅在历史读取结束且展示模型生成了独立 Diff 卡时，将无消息历史当作可阅读的列表。
+    val hasDiffOnlyHistory = state.displayedTimeline is Loadable.Empty && displayItems.any {
+        it is TimelineDisplayItem.Single && it.turnFileChanges != null
+    }
+    val metrics = computeTimelineTailMetrics(state, entries, displayItems.size, hasDiffOnlyHistory)
+    val displayKeyList = remember(displayItems) { displayItems.map { it.key } }
+    val freshEntryKeys = rememberFreshTimelineKeys(
+        threadId = state.activeThreadId,
+        keys = displayKeyList.takeIf { metrics.timelineReady || state.timeline is Loadable.Empty },
+    )
+    val toolCardRevealTracker = rememberToolCardRevealTracker(
+        threadId = state.activeThreadId,
+        displayItems = displayItems,
+        ready = metrics.timelineReady || state.timeline is Loadable.Empty,
+    )
+    val latestItemVisible = remember(readingPosition.listState, metrics.lastItemIndex) {
+        derivedStateOf { readingPosition.listState.layoutInfo.visibleItemsInfo.any { it.index == metrics.lastItemIndex } }
+    }
+    val fileDiffSheetState = rememberFileDiffSheetState()
+    LaunchedEffect(state.activeThreadId) { fileDiffSheetState.dismiss() }
+
+    return WorkbenchTimelineHandles(
+        readingPosition = readingPosition, entries = entries, hasDiffOnlyHistory = hasDiffOnlyHistory,
+        displayItems = displayItems, presentations = presentations,
+        executionTiming = rememberExecutionTimingStore(state.activeThreadId), fileDiffSheetState = fileDiffSheetState,
+        freshEntryKeys = freshEntryKeys, toolCardRevealTracker = toolCardRevealTracker,
+        timelineReady = metrics.timelineReady, isThinking = metrics.isThinking,
+        creatingThreadInThisThread = metrics.creatingThreadInThisThread,
+        itemCount = metrics.itemCount, lastItemIndex = metrics.lastItemIndex,
+        latestItemVisible = latestItemVisible,
+        timelineDragged = readingPosition.listState.interactionSource.collectIsDraggedAsState(),
+        firstFrameModifier = rememberFirstFrameEvidenceModifier(controller, state),
+    )
+}
+
+@Composable
+private fun rememberFirstFrameEvidenceModifier(
+    controller: WorkbenchController,
+    state: WorkbenchUiState,
+): Modifier {
+    val firstFrameRecorded = remember(controller, state.activeThreadId, state.timelineRequestEpoch) {
+        AtomicBoolean(false)
+    }
+    return Modifier.drawWithContent {
+        drawContent()
+        if (state.timelineOpenedAtNs > 0 && state.timelineDataSource != null && firstFrameRecorded.compareAndSet(false, true)) {
+            GatewayLog.protocolEvidence(
+                "timeline.first_draw",
+                mapOf(
+                    "conversationId" to state.activeThreadId,
+                    "epoch" to state.timelineRequestEpoch,
+                    "source" to state.timelineDataSource,
+                    "elapsedNs" to System.nanoTime() - state.timelineOpenedAtNs,
+                ),
+            )
+        }
+    }
+}
+
+@Composable
+internal fun ObserveWorkbenchTimelineEffects(
+    controller: WorkbenchController,
+    state: WorkbenchUiState,
+    handles: WorkbenchTimelineHandles,
+    snackbar: SnackbarHostState,
+    bottomDockHeightPx: MutableIntState,
+    reduceMotion: Boolean,
+) {
+    ObserveTimelineLayoutEvidence(state.activeThreadId, handles.displayItems, handles.listState)
+    ObserveReadingAnchor(handles.readingPosition, handles.displayItems)
+    ObserveWorkbenchNoticeSnackbar(controller, state, snackbar)
+    ObserveTimelineFollowState(state, handles, bottomDockHeightPx, reduceMotion)
+}
+
+@Composable
+private fun ObserveTimelineLayoutEvidence(
+    activeThreadId: String?,
+    displayItems: List<TimelineDisplayItem>,
+    listState: LazyListState,
+) {
+    LaunchedEffect(activeThreadId, displayItems, listState) {
+        if (!GatewayLog.protocolEvidenceEnabled) return@LaunchedEffect
+        val userRows = displayItems.filterIsInstance<TimelineDisplayItem.Single>()
+            .filter { it.entry.isUser }.takeLast(64).map { item ->
+                mapOf(
+                    "uiKey" to item.key, "messageId" to item.entry.key,
+                    "clientMessageId" to item.entry.clientMessageId?.value,
+                    "generationId" to item.entry.generationId,
+                    "state" to item.entry.messageStatus?.name,
+                    "pendingAcceptance" to item.entry.pendingAcceptance,
+                )
+            }
+        snapshotFlow {
+            val layout = listState.layoutInfo
+            Triple(
+                layout.viewportStartOffset,
+                layout.viewportEndOffset,
+                layout.visibleItemsInfo.take(64).map { item ->
+                    mapOf("uiKey" to item.key.toString(), "index" to item.index, "offset" to item.offset, "size" to item.size)
+                },
+            )
+        }.distinctUntilChanged().collect { (start, end, visible) ->
+            GatewayLog.protocolEvidence(
+                "T9.list_layout",
+                mapOf(
+                    "conversationId" to activeThreadId, "itemCount" to displayItems.size,
+                    "viewportStart" to start, "viewportEnd" to end,
+                    "userRows" to userRows, "visibleItems" to visible,
+                ),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ObserveReadingAnchor(
+    readingPosition: TimelineReadingPosition,
+    displayItems: List<TimelineDisplayItem>,
+) {
+    val displayKeySet = remember(displayItems) { displayItems.mapTo(hashSetOf()) { it.key } }
+    val currentDisplayKeys by rememberUpdatedState(displayKeySet)
+    LaunchedEffect(readingPosition) {
+        snapshotFlow {
+            readingPosition.listState.layoutInfo.visibleItemsInfo.firstOrNull { item ->
+                val key = item.key as? String
+                key != null && key in currentDisplayKeys
+            }?.let { item -> TimelineReadingAnchor(item.key as String, -item.offset) }
+        }.distinctUntilChanged().collect { anchor ->
+            if (anchor != null) readingPosition.anchor = anchor
+        }
+    }
+}
+
+@Composable
+private fun ObserveWorkbenchNoticeSnackbar(
+    controller: WorkbenchController,
+    state: WorkbenchUiState,
+    snackbar: SnackbarHostState,
+) {
+    val subscriptionFailure = state.streamFailureDetail?.takeIf { it.conversationId == state.activeThreadId }
+    val visibleNotice = state.notice?.takeUnless { it.startsWith("EVENTS_FAILED:") && subscriptionFailure != null }
+    val noticeLabel = when (visibleNotice) {
+        "EVENTS_FAILED:EVENT_STREAM_FAILED" -> stringResource(UiR.string.conv_failure_subscription)
+        null -> null
+        else -> noticeText(visibleNotice)
+    }
+    LaunchedEffect(visibleNotice, noticeLabel) {
+        if (visibleNotice != null && noticeLabel != null) {
+            snackbar.showSnackbar(noticeLabel)
+            if (controller.state.value.notice == visibleNotice) controller.dismissNotice()
+        }
+    }
+}
+
+@Composable
+private fun ObserveTimelineFollowState(
+    state: WorkbenchUiState,
+    handles: WorkbenchTimelineHandles,
+    bottomDockHeightPx: MutableIntState,
+    reduceMotion: Boolean,
+) {
+    val listState = handles.listState
+    var followLatest by handles.followLatestState
+    val dragged = handles.timelineDragged.value
+    LaunchedEffect(dragged) { if (dragged) followLatest = false }
+    LaunchedEffect(state.activeThreadId, listState) {
+        snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }
+            .distinctUntilChanged()
+            .collect { (scrolling, below) -> if (!scrolling && !below) followLatest = true }
+    }
+    ApplyInitialReadingPosition(state, handles)
+    ObserveTailGrowthFollow(state, handles, reduceMotion)
+    ObserveBottomDockHeightFollow(handles, bottomDockHeightPx)
+}
+
+@Composable
+private fun ApplyInitialReadingPosition(state: WorkbenchUiState, handles: WorkbenchTimelineHandles) {
+    var applied by remember(handles.readingPosition, state.timelineRequestEpoch, handles.timelineReady) {
+        mutableStateOf(false)
+    }
+    SideEffect {
+        if (!handles.timelineReady || applied) return@SideEffect
+        val savedAnchor = handles.readingPosition.anchor
+        if (!handles.readingPosition.opened || handles.followLatestState.value) {
+            val target = if (handles.readingPosition.opened) handles.lastItemIndex else handles.displayItems.size
+            if (target > 0) handles.listState.requestScrollToItem(target)
+        } else if (savedAnchor != null) {
+            val index = handles.displayItems.indexOfFirst { it.key == savedAnchor.key }
+            if (index >= 0) handles.listState.requestScrollToItem(index + 1, savedAnchor.offset)
+        }
+        handles.readingPosition.opened = true
+        applied = true
+    }
+}
+
+@Composable
+private fun ObserveTailGrowthFollow(
+    state: WorkbenchUiState,
+    handles: WorkbenchTimelineHandles,
+    reduceMotion: Boolean,
+) {
+    val tailKey = resolveTimelineTailKey(handles)
+    val tailSignature = handles.itemCount to tailKey
+    var previousTailSignature by remember(state.activeThreadId, handles.timelineReady) {
+        mutableStateOf<Pair<Int, String>?>(null)
+    }
+    LaunchedEffect(state.activeThreadId, handles.timelineReady, tailSignature) {
+        val previous = previousTailSignature
+        previousTailSignature = tailSignature
+        if (!canFollowTailChange(handles, previous)) return@LaunchedEffect
+        val liveTailChange = isLiveTailTransition(handles, previous?.second, tailKey)
+        if (reduceMotion || !liveTailChange) handles.listState.requestScrollToItem(handles.lastItemIndex)
+        else handles.listState.animateScrollToItem(handles.lastItemIndex)
+    }
+}
+
+private fun resolveTimelineTailKey(handles: WorkbenchTimelineHandles): String = when {
+    handles.isThinking -> "thinking_indicator"
+    handles.creatingThreadInThisThread -> "creating_thread"
+    else -> handles.displayItems.lastOrNull()?.key ?: "protected_plugin_cards"
+}
+
+private fun canFollowTailChange(handles: WorkbenchTimelineHandles, previous: Pair<Int, String>?): Boolean =
+    handles.timelineReady && previous != null && handles.followLatestState.value && handles.lastItemIndex > 0
+
+private fun isLiveTailTransition(
+    handles: WorkbenchTimelineHandles,
+    previousKey: String?,
+    tailKey: String,
+): Boolean = handles.isThinking || handles.creatingThreadInThisThread ||
+    (previousKey != tailKey && handles.displayItems.lastOrNull()?.hasLiveEntrance() == true)
+
+@Composable
+private fun ObserveBottomDockHeightFollow(
+    handles: WorkbenchTimelineHandles,
+    bottomDockHeightPx: MutableIntState,
+) {
+    LaunchedEffect(handles.readingPosition) {
+        var previousHeight = bottomDockHeightPx.intValue
+        snapshotFlow { bottomDockHeightPx.intValue }
+            .distinctUntilChanged()
+            .collect { height ->
+                val previous = previousHeight
+                previousHeight = height
+                val delta = height - previous
+                if (previous > 0 && delta > 0 && handles.followLatestState.value) {
+                    withFrameNanos { }
+                    scrollForDockGrowth(handles, delta)
+                }
+            }
+    }
+}
+
+private suspend fun scrollForDockGrowth(handles: WorkbenchTimelineHandles, delta: Int) {
+    if (!handles.followLatestState.value || !handles.listState.canScrollForward) return
+    if (handles.listState.isScrollInProgress && !handles.timelineDragged.value) {
+        handles.latestScrollTarget()?.takeIf { it > 0 }?.let { handles.listState.scrollToItem(it) }
+    } else {
+        handles.listState.scrollBy(delta.toFloat())
+    }
+}

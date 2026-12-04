@@ -4,10 +4,12 @@ import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
+import com.openandroidintelligence.gateway.remote.question.RemoteQuestionUpdate
 import com.openandroidintelligence.gateway.schema.JsonValue
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -195,6 +197,18 @@ class RemoteConversationRepository(
             allocateRevision = allocateProjectionRevision,
         )
     }
+
+    /** 从当前连接的会话投影读取最近一次快捷控制快照。 */
+    fun projectedQuickControl(conversationId: String): StateFlow<SessionQuickControlSnapshot> =
+        projection(conversationId).projectedQuickControl
+
+    fun observeProjectedQuickControl(conversationId: String): Flow<RemoteQuickControlUpdate> =
+        projectedQuickControl(conversationId).map { RemoteQuickControlUpdate.SnapshotUpdated(it) }
+
+    /** 返回已捕获的轮次原生 Diff 快照，键为原生轮次标识。 */
+    fun authoritativeTurnFileChanges(conversationId: String): Map<String, TurnFileChangeSummary> =
+        projections[conversationId]?.let { target -> synchronized(target) { target.authoritativeTurnFileChanges() } }.orEmpty()
+
     /** 断流失败按当前会话发布，业务提示走原有诊断流。 */
     private fun streamHealthFor(failure: Flow<ConversationStreamFailure?>): Flow<StreamHealth> =
         combine(sharedStreamHealth, failure) { shared, detail ->
@@ -365,246 +379,48 @@ class RemoteConversationRepository(
     ): Pair<TimelinePage, RemoteReconciliationSnapshot> {
         current()
         ensureFollow(conversationId)
-        val shouldNotifySnapshot = notifySnapshot && page.cursor == null && carrier.backend in setOf("harness", "codex")
-        // 身份围栏必须在远端历史读取前捕获，防止旧在途快照晚于新事件或主动对账返回时误吞配额。
-        val preparedSnapshotCallback = if (shouldNotifySnapshot) {
-            prepareTimelineSnapshot?.invoke(workspace.endpoint.key, conversationId)
-        } else null
+        val firstPage = page.cursor == null
+        val shouldNotify = notifySnapshot && firstPage && carrier.backend in setOf("harness", "codex")
+        // 身份围栏必须在远端历史读取前捕获，防止在途的旧快照覆盖更新的状态。
+        val prepared = if (shouldNotify) prepareTimelineSnapshot?.invoke(workspace.endpoint.key, conversationId) else null
         val mediaRead = mediaSource?.beginHistoryRead()
-        val result = carrier.history(RemoteLocalIds.decode(conversationId), page)
+        val history = carrier.history(RemoteLocalIds.decode(conversationId), page)
         current()
         val target = projection(conversationId)
-        val acceptedPageIds = linkedSetOf<String>()
-        val projectionRetractions = linkedMapOf<String, Long>()
-        val (snapshotRows, snapshotMessages) = withSessionLock(conversationId) {
-            val rows = synchronized(target) {
-                result.records.forEach { record ->
-                    target.accept(record, history = true, historyRead = mediaRead, historyOrigin = result.origin).forEach { event ->
-                        when (event) {
-                            is VerifiedConversationEvent.TimelineUpsert -> acceptedPageIds += event.message.id
-                            is VerifiedConversationEvent.TimelineTombstoned -> if (event.projectionOnly) {
-                                projectionRetractions[event.messageId] = event.revision
-                            }
-                            else -> Unit
-                        }
-                    }
-                }
-                val activeTurnId = result.activeGenerationId
-                    ?: target.generationId?.takeIf {
-                        !result.activityKnown &&
-                            target.generationState in setOf(GenerationState.QUEUED, GenerationState.RUNNING)
-                    }
-                target.finishHistoricalReplay(
-                    historyRead = mediaRead,
-                    activeGenerationId = activeTurnId,
-                    inferTrailingActiveTurnAlias = carrier.backend != "codex",
-                    latestTurnNumber = result.latestTurnNumber.takeIf { result.activityKnown && page.cursor == null },
-                )
-                    .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>()
-                    .forEach { acceptedPageIds += it.message.id }
-                val pageIds = acceptedPageIds + result.records.flatMap { record ->
-                    val event = record.at("event") ?: record
-                    val eventType = event.text("type")
-                    val data = event.at("data") ?: return@flatMap emptyList()
-                    if (eventType == "tool/call" || eventType == "tool/result") {
-                        val turn = data.nonBlankText("turnId") ?: data.number("turn")?.toString()
-                        extractToolCallIdsForDurableEvent(eventType, data).mapNotNull { callId ->
-                            target.ownerMessageIdForTool(callId, turn)
-                        }
-                    } else {
-                        listOfNotNull((data.at("message") ?: data).nonBlankText("id"))
-                    }
-                }
-                projectionRetractions.entries.removeAll { (id, hiddenRevision) ->
-                    target.rows[id]?.let { it.bodyVisibilityRevision > hiddenRevision } == true
-                }
-                val visibleRows = target.rows.values.filterNot { it.id in projectionRetractions }
-                visibleRows.filter { it.id in pageIds } to visibleRows
+        val replay = withSessionLock(conversationId) {
+            val replayed = synchronized(target) {
+                target.replayTimelinePage(history, mediaRead, firstPage, inferTrailingActiveTurnAlias = carrier.backend != "codex")
             }
             activeConversationChanged()
-            rows
+            replayed
         }
-        val snapshot = RemoteReconciliationSnapshot(result.activeGenerationId, result.activityKnown, snapshotMessages)
-        if (shouldNotifySnapshot) {
-            val hasPending = pending[conversationId]?.let { turns -> synchronized(turns) { turns.isNotEmpty() } } == true
-            val currentState = synchronized(target) { target.generationState }
-            val authoritativeSnapshot = (result.revision != null && result.activityKnown) || result.activeGenerationId != null
-            if (!hasPending && (authoritativeSnapshot || currentState !in setOf(GenerationState.QUEUED, GenerationState.RUNNING))) {
-                if (prepareTimelineSnapshot != null) {
-                    preparedSnapshotCallback?.invoke(snapshot)
-                } else {
-                    onTimelineSnapshot(workspace.endpoint.key, conversationId, snapshot)
-                }
-            }
-        }
-        return TimelinePage(snapshotRows, result.nextCursor, result.revision, projectionRetractions = projectionRetractions) to snapshot
+        val snapshot = RemoteReconciliationSnapshot(history.activeGenerationId, history.activityKnown, replay.messages)
+        if (shouldNotify) notifyTimelineSnapshot(conversationId, target, history, snapshot, prepared)
+        return replay.page to snapshot
     }
-    private fun JsonValue.isAcpTurnUpdate(): Boolean {
-        if (text("method") != "session/update") return false
-        val params = at("params") ?: return false
-        val update = params.at("update") ?: params
-        return (update.text("sessionUpdate") ?: update.text("type")) in setOf(
-            "user_message_chunk", "agent_message_chunk", "agent_message", "agent_thought_chunk", "agent_thought",
-            "tool_call", "tool_call_update", "prompt_completed", "prompt_failed",
-        )
+
+    private fun notifyTimelineSnapshot(
+        id: String,
+        target: RemoteTimelineProjection,
+        history: RemoteHistoryPage,
+        snapshot: RemoteReconciliationSnapshot,
+        prepared: ((RemoteReconciliationSnapshot) -> Unit)?,
+    ) {
+        val hasPending = hasPendingTurns(id)
+        val state = synchronized(target) { target.generationState }
+        val authoritative = (history.revision != null && history.activityKnown) || history.activeGenerationId != null
+        if (hasPending || (!authoritative && state in setOf(GenerationState.QUEUED, GenerationState.RUNNING))) return
+        if (prepareTimelineSnapshot != null) prepared?.invoke(snapshot) else onTimelineSnapshot(workspace.endpoint.key, id, snapshot)
     }
 
     private suspend fun ensureFollow(id: String) {
         sessionFollows.restoreSharedSubscriptions?.invoke()
         val binding = follows.computeIfAbsent(id) {
             val follow = SessionFollow()
-            val opened = follow.ready
             follow.job = scope.launch(start = CoroutineStart.LAZY) {
-                sharedStreamHealth.value = StreamHealth.CONNECTING
-                var openFailure: Throwable? = null
-                try {
-                    // 先接上连接的移除通知，再让 Host 重发待答请求。
-                    questionRemovalsReady.await()
-                    val sessionId = RemoteLocalIds.decode(id)
-                    sessionFollows.open(sessionId).collect { frame ->
-                        current()
-                        frame.sharedEventsStatus?.let { status ->
-                            updateSharedFailure(id, status, sharedEventFailures)
-                            return@collect
-                        }
-                        frame.questionControlStatus?.let { status ->
-                            updateSharedFailure(id, status, questionControlFailures)
-                            return@collect
-                        }
-                        frame.questionUpdate?.let { update ->
-                            val target = projection(id)
-                            val started = withSessionLock(id) {
-                                synchronized(target) {
-                                    val turn = target.generationId?.takeIf {
-                                        target.generationState in setOf(GenerationState.RUNNING, GenerationState.QUEUED)
-                                    }
-                                    val offered = questions.accept(id, update, turn)
-                                    // 接管时问卷可能是当前轮次的第一帧，后续终态才能认领此轮。
-                                    (offered && turn == null && carrier.backend == "cursor").also { started ->
-                                        if (started) questions.bindTurn(id, target.markAcpQuestionRequested())
-                                    }
-                                }
-                            }
-                            if (started) activeConversationChanged()
-                            return@collect
-                        }
-                        if (frame.value.text("type") == "remote-stream-closed") questions.disconnect(id)
-                        if (frame.value.text("type") == "remote-stream-ready") {
-                            streamFailures.remove(id)
-                            activeConversationChanged()
-                            sharedStreamHealth.value = StreamHealth.LIVE
-                            opened.complete(Unit)
-                            return@collect
-                        }
-                        val sessionNotice = frame.value.takeIf {
-                            it.text("type") == "emit" && it.text("event") == "api-session/error"
-                        }?.array("args")
-                        if (sessionNotice?.getOrNull(0)?.stringValue() == sessionId) {
-                            val detail = sessionNotice.getOrNull(1)?.let { remoteConversationFailure(it) }
-                            if (detail != null) {
-                                val target = projection(id)
-                                val terminal = synchronized(target) { target.generationId?.let(target::terminal) }
-                                if (terminal?.failure?.containsNotice(detail) != true) {
-                                    streamFailures[id] = ConversationStreamFailure(id, detail, sessionNotice = true)
-                                    activeConversationChanged()
-                                }
-                            }
-                            return@collect
-                        }
-                        withSessionLock(id) {
-                            val target = projection(id)
-                            if (frame.value.isAcpTurnUpdate()) {
-                                val active = synchronized(target) { target.generationId }
-                                val preparing = pending[id]?.let { turns -> synchronized(turns) {
-                                    turns.values.any { it.awaitingDispatch && it.requestGeneration == active }
-                                } } == true
-                                // 本轮尚未发出 prompt。加载重放及旧轮迟到帧由历史读取处理。
-                                if (preparing) return@withSessionLock
-                            }
-                            val approvalEvents = if (SessionCapability.APPROVAL in carrier.capabilities) {
-                                approvals.accept(id, sessionId, frame)
-                            } else emptyList()
-                            val (decoded, ended) = synchronized(target) {
-                                val previousTurn = target.generationId
-                                val wasTerminal = previousTurn?.let(target::terminal) != null
-                                val decoded = target.accept(frame.value)
-                                if (approvalEvents.any { it is VerifiedConversationEvent.ApprovalRequested || it is VerifiedConversationEvent.ApprovalTextFallback }) {
-                                    target.markApprovalRequested()
-                                }
-                                val ended = target.terminalGeneration?.takeIf { it.first == target.generationId }
-                                    ?.let { (turnId, _) ->
-                                        val adoptedAlias = previousTurn?.takeIf {
-                                            it != turnId && target.resolveGeneration(it) == turnId
-                                        }
-                                        turnId to (adoptedAlias ?: target.submittedGenerationId)
-                                    }
-                                if (carrier.supportsAgentQuestions) {
-                                    if (ended != null) {
-                                        val (turnId, alias) = ended
-                                        // 同一终态的回放不能认领后来到达且尚未绑定轮次的新题。
-                                        if (!wasTerminal || turnId != previousTurn) {
-                                            questions.endTurn(id, turnId, target.generationState == GenerationState.CANCELLED, alias)
-                                        }
-                                    } else if (target.generationState == GenerationState.RUNNING) {
-                                        target.generationId?.let { questions.bindTurn(id, it) }
-                                    }
-                                }
-                                decoded to ended
-                            }
-                            if (ended != null) {
-                                val notice = streamFailures[id]
-                                val terminal = synchronized(target) { target.terminal(ended.first) }
-                                if (notice?.sessionNotice == true && terminal?.failure?.containsNotice(notice.failure) == true) {
-                                    streamFailures.remove(id, notice)
-                                }
-                            }
-                            if (ended != null) pending[id]?.let { turns -> synchronized(turns) {
-                                turns.values.filter { turn -> turn.generation == ended.first ||
-                                    turn.requestGeneration == ended.second }
-                                    .forEach { it.identityReady.complete(IdentityResolution.TURN_ENDED) }
-                            } }
-                            target.clientRequestId?.let { request -> pending[id]?.let { turns -> synchronized(turns) {
-                                turns[request]?.let { turn -> target.generationId?.let { turn.generation = it } }
-                            } } }
-                            decoded.forEach { publish(id, it) }
-                            approvalEvents.forEach { publish(id, it) }
-                            val settledCount = settlePending(id, target)
-                            if (ended != null && settledCount == 0) {
-                                val hasPending = pending[id]?.let { turns -> synchronized(turns) { turns.isNotEmpty() } } == true
-                                if (!hasPending) {
-                                    synchronized(target) { target.terminal(ended.first) }?.let { terminal ->
-                                        publishRemoteTurnTerminal(id, terminal)
-                                    }
-                                }
-                            }
-                            activeConversationChanged()
-                        }
-                        // 队列跟随原生任务状态，不依赖该轮是否由本机提交。
-                        retryPendingDeliveries(id)
-                    }
-                    if (carrier.supportsAgentQuestions) {
-                        // 正常关闭通知也会停止接收待答和终态，需要保留时间线的重试入口。
-                        throw RemoteSessionException("REMOTE_STREAM_CLOSED")
-                    }
-                } catch (cancelled: CancellationException) {
-                    openFailure = cancelled
-                    throw cancelled
-                } catch (cause: Exception) {
-                    val detail = if (cause is RemoteRpcException && cause.origin == RemoteRpcFailureOrigin.LOCAL_TRANSPORT && cause.code == "RPC_TIMEOUT") {
-                        ConversationFailure(ConversationFailureOrigin.UNKNOWN, cause.code)
-                    } else cause.conversationFailure() ?: ConversationFailure(ConversationFailureOrigin.UNKNOWN)
-                    streamFailures[id] = ConversationStreamFailure(id, detail, canRetry = carrier.supportsAgentQuestions)
-                    openFailure = ConversationFailureException(detail)
-                } finally {
-                    questions.disconnect(id)
-                    // 先释放旧绑定，再唤醒等待开流的调用方。重试可让 Host 重新发送待答请求。
-                    if (carrier.supportsAgentQuestions) follows.remove(id, follow)
-                    if (openFailure is ConversationFailureException) activeConversationChanged()
-                    if (!opened.isCompleted) {
-                        opened.completeExceptionally(openFailure ?: RemoteSessionException("REMOTE_STREAM_CLOSED"))
-                    }
-                }
+                followConversation(id, follow)
             }
+            follow.job.invokeOnCompletion { cause -> if (cause != null) follow.ready.completeExceptionally(cause) }
             follow
         }
         binding.job.start()
@@ -614,6 +430,183 @@ class RemoteConversationRepository(
         }
         binding.ready.await()
     }
+
+    private suspend fun followConversation(id: String, follow: SessionFollow) {
+        sharedStreamHealth.value = StreamHealth.CONNECTING
+        var failure: Exception? = null
+        try {
+            // 先接上连接的移除通知，再让 Host 重发待答请求。
+            questionRemovalsReady.await()
+            val sessionId = RemoteLocalIds.decode(id)
+            sessionFollows.open(sessionId).collect { acceptFollowFrame(id, sessionId, follow.ready, it) }
+            if (carrier.supportsAgentQuestions) throw RemoteSessionException("REMOTE_STREAM_CLOSED")
+        } catch (cancelled: CancellationException) {
+            failure = cancelled
+            throw cancelled
+        } catch (cause: IllegalStateException) {
+            failure = cause
+        } catch (cause: IllegalArgumentException) {
+            failure = cause
+        } catch (cause: IOException) {
+            failure = cause
+        } catch (cause: ArithmeticException) {
+            failure = cause
+        } finally {
+            finishFollow(id, follow, failure)
+        }
+    }
+
+    private fun finishFollow(id: String, follow: SessionFollow, failure: Exception?) {
+        questions.disconnect(id)
+        // 先释放旧绑定，再唤醒等待开流的调用方；重试可接收 Host 重发的待答请求。
+        if (carrier.supportsAgentQuestions) follows.remove(id, follow)
+        val outcome = when (failure) {
+            null -> RemoteSessionException("REMOTE_STREAM_CLOSED")
+            is CancellationException -> failure
+            else -> {
+                val detail = failure.followFailure()
+                streamFailures[id] = ConversationStreamFailure(id, detail, canRetry = carrier.supportsAgentQuestions)
+                activeConversationChanged()
+                ConversationFailureException(detail).apply { initCause(failure) }
+            }
+        }
+        follow.ready.completeExceptionally(outcome)
+    }
+
+    private suspend fun acceptFollowFrame(id: String, sessionId: String, opened: CompletableDeferred<Unit>, frame: RemoteFollowFrame) {
+        current()
+        if (acceptFollowControl(id, frame)) return
+        if (frame.value.text("type") == "remote-stream-ready") {
+            streamFailures.remove(id)
+            activeConversationChanged()
+            sharedStreamHealth.value = StreamHealth.LIVE
+            opened.complete(Unit)
+            return
+        }
+        val notice = frame.value.sessionErrorArgs(sessionId)
+        if (notice != null) {
+            acceptSessionNotice(id, notice)
+            return
+        }
+        withSessionLock(id) { acceptTurnFrame(id, sessionId, frame) }
+        // 队列跟随原生任务状态，不依赖该轮是否由本机提交。
+        retryPendingDeliveries(id)
+    }
+
+    private suspend fun acceptFollowControl(id: String, frame: RemoteFollowFrame): Boolean {
+        val eventsStatus = frame.sharedEventsStatus
+        val controlStatus = frame.questionControlStatus
+        val question = frame.questionUpdate
+        when {
+            eventsStatus != null -> updateSharedFailure(id, eventsStatus, sharedEventFailures)
+            controlStatus != null -> updateSharedFailure(id, controlStatus, questionControlFailures)
+            question != null -> {
+                val started = withSessionLock(id) { acceptFollowQuestion(id, question) }
+                if (started) activeConversationChanged()
+            }
+            else -> {
+                if (frame.value.text("type") == "remote-stream-closed") questions.disconnect(id)
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun acceptFollowQuestion(id: String, update: RemoteQuestionUpdate): Boolean {
+        val target = projection(id)
+        return synchronized(target) {
+            val turn = target.generationId?.takeIf {
+                target.generationState in setOf(GenerationState.RUNNING, GenerationState.QUEUED)
+            }
+            val offered = questions.accept(id, update, turn)
+            // 接管时问卷可能是当前轮次的第一帧，后续终态再确认轮次身份。
+            if (!offered || turn != null || carrier.backend != "cursor") return@synchronized false
+            questions.bindTurn(id, target.markAcpQuestionRequested())
+            true
+        }
+    }
+
+    private fun acceptSessionNotice(id: String, args: List<JsonValue>) {
+        val detail = args.getOrNull(1)?.let { remoteConversationFailure(it) } ?: return
+        val target = projection(id)
+        val terminal = synchronized(target) { target.generationId?.let(target::terminal) }
+        if (terminal?.failure?.containsNotice(detail) == true) return
+        streamFailures[id] = ConversationStreamFailure(id, detail, sessionNotice = true)
+        activeConversationChanged()
+    }
+
+    private suspend fun acceptTurnFrame(id: String, sessionId: String, frame: RemoteFollowFrame) {
+        val target = projection(id)
+        if (isStalePreloadFrame(id, target, frame.value)) return
+        val approvalEvents = if (SessionCapability.APPROVAL in carrier.capabilities) {
+            approvals.accept(id, sessionId, frame)
+        } else emptyList()
+        val (decoded, ended) = projectFollowFrame(id, target, frame.value, approvalEvents)
+        if (ended != null) recordTurnEnd(id, target, ended)
+        updatePendingGeneration(id, target)
+        decoded.forEach { publish(id, it) }
+        approvalEvents.forEach { publish(id, it) }
+        val settled = settlePending(id, target)
+        if (ended != null && settled == 0 && !hasPendingTurns(id)) {
+            synchronized(target) { target.terminal(ended.generationId) }?.let { publishRemoteTurnTerminal(id, it) }
+        }
+        activeConversationChanged()
+    }
+
+    private fun projectFollowFrame(
+        id: String, target: RemoteTimelineProjection, frame: JsonValue, approvals: List<VerifiedConversationEvent>,
+    ): Pair<List<VerifiedConversationEvent>, RemoteFollowTurnEnd?> = synchronized(target) {
+        val result = target.applyFollowFrame(frame, approvals)
+        if (carrier.supportsAgentQuestions) syncFollowQuestions(id, target, result.second)
+        result
+    }
+
+    private fun syncFollowQuestions(id: String, target: RemoteTimelineProjection, ended: RemoteFollowTurnEnd?) {
+        if (ended == null) {
+            if (target.generationState == GenerationState.RUNNING) target.generationId?.let { questions.bindTurn(id, it) }
+            return
+        }
+        // 终态重放不能认领后来到达、尚未绑定轮次的新题。
+        if (ended.newTerminal) {
+            questions.endTurn(id, ended.generationId, target.generationState == GenerationState.CANCELLED, ended.submittedGenerationId)
+        }
+    }
+
+    // 预加载只接收会话级待办，旧轮的正文和工具仍由历史读取处理。
+    private fun isStalePreloadFrame(id: String, target: RemoteTimelineProjection, frame: JsonValue): Boolean {
+        if (frame.isAcpTaskUpdate() || !frame.isAcpTurnUpdate()) return false
+        val active = synchronized(target) { target.generationId }
+        val turns = pending[id] ?: return false
+        return synchronized(turns) { turns.values.any { it.awaitingDispatch && it.requestGeneration == active } }
+    }
+
+    private fun recordTurnEnd(id: String, target: RemoteTimelineProjection, ended: RemoteFollowTurnEnd) {
+        val notice = streamFailures[id]
+        val terminal = synchronized(target) { target.terminal(ended.generationId) }
+        if (notice?.sessionNotice == true && terminal?.failure?.containsNotice(notice.failure) == true) {
+            streamFailures.remove(id, notice)
+        }
+        val turns = pending[id] ?: return
+        synchronized(turns) {
+            turns.values.filter { it.generation == ended.generationId || it.requestGeneration == ended.submittedGenerationId }
+                .forEach { it.identityReady.complete(IdentityResolution.TURN_ENDED) }
+        }
+    }
+
+    private fun updatePendingGeneration(id: String, target: RemoteTimelineProjection) {
+        val request = target.clientRequestId ?: return
+        val turns = pending[id] ?: return
+        synchronized(turns) {
+            val turn = turns[request] ?: return
+            target.generationId?.let { turn.generation = it }
+        }
+    }
+
+    private fun hasPendingTurns(id: String): Boolean {
+        val turns = pending[id] ?: return false
+        return synchronized(turns) { turns.isNotEmpty() }
+    }
+
     private suspend fun publish(id: String, event: VerifiedConversationEvent) {
         current()
         if (event is VerifiedConversationEvent.MessageAccepted) {
@@ -1097,10 +1090,4 @@ class RemoteConversationRepository(
         sessionLocks.clear()
         deliveryLocks.clear()
     }
-}
-
-/** 只合并显示内容，从会话提示文本绝不推导轮次归属或执行结果。 */
-private fun ConversationFailure.containsNotice(notice: ConversationFailure): Boolean {
-    val text = notice.message ?: notice.rawText ?: return false
-    return text == message || text == rawText || text == details
 }

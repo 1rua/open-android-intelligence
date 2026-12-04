@@ -264,7 +264,7 @@ class WorkspaceConversationBrowserTest {
     }
 
     @Test
-    fun `离线时可从会话抽屉切换到空工作区且不新建会话`() {
+    fun `工作区头部移除快捷切换按钮且离线空工作区禁用新建`() {
         val events = mutableListOf<String>()
         val activeWorkspace = sampleGroups().first()
         val emptyWorkspace = WorkspaceConversationGroup(
@@ -301,19 +301,16 @@ class WorkspaceConversationBrowserTest {
         val activeSwitchLabel = resources.getString(UiR.string.conv_workspace_switch_cd, activeWorkspace.title)
         val emptySwitchLabel = resources.getString(UiR.string.conv_workspace_switch_cd, emptyWorkspace.title)
         val emptyNotice = resources.getString(UiR.string.conv_workspace_no_sessions)
+        val emptySwitchHint = resources.getString(UiR.string.conv_workspace_empty_switch_hint)
 
         compose.onNodeWithContentDescription(activeSwitchLabel).assertDoesNotExist()
+        compose.onNodeWithContentDescription(emptySwitchLabel).assertDoesNotExist()
         compose.onNodeWithText(emptyNotice).assertIsDisplayed()
-        compose.onNodeWithTag("workspace-group-create:ws-empty").assertIsNotEnabled()
-        compose.onNodeWithContentDescription(emptySwitchLabel)
-            .assertIsDisplayed()
-            .assertIsEnabled()
-            .performTouchInput { click() }
-
-        compose.onNodeWithText(emptyNotice).assertIsDisplayed()
-        compose.runOnIdle {
-            assertEquals(listOf("切换:ws-empty", "关闭抽屉"), events)
-        }
+        compose.onNodeWithText(emptySwitchHint).assertIsDisplayed()
+        compose.onNodeWithTag("workspace-group-create:ws-empty").assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithTag("workspace-empty-select:ws-one").assertDoesNotExist()
+        compose.onNodeWithTag("workspace-empty-select:ws-empty").assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals(listOf("切换:ws-empty", "关闭抽屉"), events) }
     }
 
     @Test

@@ -1,5 +1,7 @@
 package com.openandroidintelligence.mobile
 
+import android.util.Log
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Hub
@@ -20,6 +22,7 @@ import com.openandroidintelligence.conversation.components.SettingsListItem
 import com.openandroidintelligence.conversation.components.SettingsNavigationItem
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
 import com.openandroidintelligence.conversation.components.SettingsTone
+import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountConnectionState
 import com.openandroidintelligence.gateway.remote.runtime.RemoteHostConnectionState
 import com.openandroidintelligence.gateway.remote.authproduction.AndroidRemoteIdentityProtector
@@ -29,6 +32,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
+import java.io.IOException
+import java.security.GeneralSecurityException
 import com.openandroidintelligence.mobile.settings.SectionLabel
 import com.openandroidintelligence.mobile.settings.SettingsPageColumn
 import com.openandroidintelligence.mobile.settings.SettingsPageScaffold
@@ -177,26 +182,48 @@ internal fun RemoteConnectionSettingsScreen(
                     tone = SettingsTone.DANGER, onClick = { confirmLogout = true })
             }
             SectionLabel(stringResource(UiR.string.conn_section_security))
-            SettingsSectionCard {
-                val connected = client == RemoteAccountConnectionState.CONNECTED || host == RemoteHostConnectionState.ONLINE
-                val address = agentConn.account?.origin?.let(ServiceAddress::parse).takeIf { connected }
-                SettingsListItem(stringResource(UiR.string.conn_item_transport_encryption), supporting = stringResource(when {
+            RemoteTransportSecurityCard(agentConn.account?.origin, client, host)
+        }
+    }
+    if (confirmLogout) {
+        RemoteLogoutConfirmDialog(
+            onConfirm = { confirmLogout = false; runtime.logout() },
+            onDismiss = { confirmLogout = false },
+        )
+    }
+}
+
+@Composable
+private fun RemoteTransportSecurityCard(
+    origin: String?,
+    client: RemoteAccountConnectionState,
+    host: RemoteHostConnectionState,
+) {
+    SettingsSectionCard {
+        val connected = client == RemoteAccountConnectionState.CONNECTED || host == RemoteHostConnectionState.ONLINE
+        val address = origin?.let(ServiceAddress::parse).takeIf { connected }
+        SettingsListItem(
+            stringResource(UiR.string.conn_item_transport_encryption),
+            supporting = stringResource(
+                when {
                     address == null -> UiR.string.conn_encryption_none
                     address.scheme.equals("https", ignoreCase = true) -> UiR.string.conn_encryption_system_ca
                     else -> UiR.string.conn_encryption_http_warning
-                }))
-
-            }
-        }
+                },
+            ),
+        )
     }
-    if (confirmLogout) AlertDialog(
-        onDismissRequest = { confirmLogout = false },
+}
+
+@Composable
+private fun RemoteLogoutConfirmDialog(onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(AppRadius.Card),
         title = { Text(stringResource(UiR.string.conn_dialog_logout_title)) },
         text = { Text(stringResource(UiR.string.conn_dialog_logout_message)) },
-        confirmButton = { TextButton(onClick = { confirmLogout = false; runtime.logout() }) {
-            Text(stringResource(UiR.string.common_action_logout))
-        } },
-        dismissButton = { TextButton(onClick = { confirmLogout = false }) { Text(stringResource(UiR.string.common_action_cancel)) } },
+        confirmButton = { TextButton(onClick = onConfirm) { Text(stringResource(UiR.string.common_action_logout)) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(UiR.string.common_action_cancel)) } },
     )
 }
 
@@ -212,6 +239,7 @@ internal fun RemoteDeviceNameSetting(name: String?, onSave: suspend (String) -> 
         enabled = name != null && !saving, onClick = { draft = name.orEmpty(); failed = false; editing = true })
     if (editing) AlertDialog(
         onDismissRequest = { if (!saving) editing = false },
+        shape = RoundedCornerShape(AppRadius.Card),
         title = { Text(stringResource(UiR.string.remote_device_name)) },
         text = {
             OutlinedTextField(value = draft, onValueChange = { draft = it; failed = false }, singleLine = true,
@@ -224,14 +252,42 @@ internal fun RemoteDeviceNameSetting(name: String?, onSave: suspend (String) -> 
             onClick = {
                 saving = true
                 scope.launch {
-                    try { onSave(draft); editing = false }
-                    catch (cancelled: CancellationException) { throw cancelled }
-                    catch (_: Exception) { failed = true }
-                    finally { saving = false }
+                    try {
+                        if (saveRemoteDeviceName(draft, onSave)) editing = false else failed = true
+                    } finally {
+                        saving = false
+                    }
                 }
             }) { Text(stringResource(UiR.string.common_action_save)) } },
         dismissButton = { TextButton(enabled = !saving, onClick = { editing = false }) { Text(stringResource(UiR.string.common_action_cancel)) } },
     )
+}
+
+private const val REMOTE_SETTINGS_LOG_TAG = "RemoteConnectionSettings"
+
+private suspend fun saveRemoteDeviceName(
+    draft: String,
+    onSave: suspend (String) -> Unit,
+): Boolean = try {
+    onSave(draft)
+    true
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (cause: IllegalArgumentException) {
+    Log.w(REMOTE_SETTINGS_LOG_TAG, "REMOTE_DEVICE_NAME_SAVE_FAILED", cause)
+    false
+} catch (cause: IllegalStateException) {
+    Log.w(REMOTE_SETTINGS_LOG_TAG, "REMOTE_DEVICE_NAME_SAVE_FAILED", cause)
+    false
+} catch (cause: IOException) {
+    Log.w(REMOTE_SETTINGS_LOG_TAG, "REMOTE_DEVICE_NAME_SAVE_FAILED", cause)
+    false
+} catch (cause: GeneralSecurityException) {
+    Log.w(REMOTE_SETTINGS_LOG_TAG, "REMOTE_DEVICE_NAME_SAVE_FAILED", cause)
+    false
+} catch (cause: SecurityException) {
+    Log.w(REMOTE_SETTINGS_LOG_TAG, "REMOTE_DEVICE_NAME_SAVE_FAILED", cause)
+    false
 }
 
 @Composable

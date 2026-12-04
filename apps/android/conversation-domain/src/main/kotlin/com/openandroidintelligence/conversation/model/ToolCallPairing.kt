@@ -67,6 +67,23 @@ object ToolCallPairing {
         else -> existing
     }
 
+    /**
+     * 选择工具步骤的文件变动快照：
+     * - 新快照为空时绝不抹除已有文件变动；
+     * - 旧快照为空时接纳新的非空文件变动；
+     * - 已终态步骤收到非终态快照时保留终态文件变动；
+     * - 其余情况采用新的非空快照。
+     */
+    fun chooseFileChanges(
+        existing: NativeExecutionStep,
+        incoming: NativeExecutionStep,
+    ): List<FileChangeEntry> = when {
+        incoming.fileChanges.isEmpty() -> existing.fileChanges
+        existing.fileChanges.isEmpty() -> incoming.fileChanges
+        isTerminalStatus(existing.status) && !isTerminalStatus(incoming.status) -> existing.fileChanges
+        else -> incoming.fileChanges
+    }
+
     /** 判断步骤是否已处于终态（已收到结果或明确失败）。 */
     fun isTerminalStatus(status: NativeExecutionStatus): Boolean =
         status == NativeExecutionStatus.COMPLETED || status == NativeExecutionStatus.FAILED
@@ -114,6 +131,7 @@ object ToolCallPairing {
             sourceMessageId = NativeExecutionStep.resolveSourceMessageId(existing.sourceMessageId, incoming.sourceMessageId),
             occurredAt = existing.occurredAt?.takeIf { it > 0L } ?: incoming.occurredAt,
             orderSequence = existing.orderSequence ?: incoming.orderSequence,
+            fileChanges = chooseFileChanges(existing, incoming),
         )
     }
 

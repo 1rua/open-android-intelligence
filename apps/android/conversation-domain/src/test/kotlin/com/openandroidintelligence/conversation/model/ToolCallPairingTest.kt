@@ -217,4 +217,143 @@ class ToolCallPairingTest {
         assertEquals(NativeExecutionStatus.COMPLETED, backfilled.status)
         assertEquals("终态缺少输出时应回填非终态累计增量", "第一行", backfilled.output)
     }
+
+    @Test
+    fun `NativeExecutionStep默认fileChanges为空以保持向后兼容`() {
+        val step = NativeExecutionStep(
+            stepId = "call-default",
+            eventId = "ev-default",
+            toolName = "read_file",
+            arguments = """{"path":"Main.kt"}""",
+        )
+
+        assertTrue(step.fileChanges.isEmpty())
+    }
+
+    @Test
+    fun `mergeWith保留空快照前已有文件变动并接纳新的非空快照`() {
+        val existingChange = fileChange(path = "src/Existing.kt")
+        val incomingChange = fileChange(path = "src/Incoming.kt", kind = FileChangeKind.CREATE)
+        val existing = stepWithFileChanges(
+            status = NativeExecutionStatus.RUNNING,
+            revision = 1L,
+            fileChanges = listOf(existingChange),
+        )
+
+        val preserved = existing.mergeWith(
+            existing.copy(eventId = "ev-empty", fileChanges = emptyList()),
+        )
+        assertEquals(listOf(existingChange), preserved.fileChanges)
+
+        val accepted = existing.mergeWith(
+            existing.copy(
+                eventId = "ev-completed",
+                output = "done",
+                status = NativeExecutionStatus.COMPLETED,
+                revision = 2L,
+                fileChanges = listOf(incomingChange),
+            ),
+        )
+        assertEquals(listOf(incomingChange), accepted.fileChanges)
+        assertEquals(NativeExecutionStatus.COMPLETED, accepted.status)
+        assertEquals("done", accepted.output)
+        assertEquals(2L, accepted.revision)
+    }
+
+    @Test
+    fun `applyNewerSnapshot保留空快照前已有文件变动并接纳新的非空快照`() {
+        val existingChange = fileChange(path = "src/Existing.kt")
+        val incomingChange = fileChange(path = "src/Incoming.kt", kind = FileChangeKind.CREATE)
+        val existing = stepWithFileChanges(
+            status = NativeExecutionStatus.RUNNING,
+            revision = 1L,
+            fileChanges = listOf(existingChange),
+        )
+
+        val preserved = existing.applyNewerSnapshot(
+            existing.copy(eventId = "ev-empty", fileChanges = emptyList()),
+        )
+        assertEquals(listOf(existingChange), preserved.fileChanges)
+
+        val accepted = existing.applyNewerSnapshot(
+            existing.copy(
+                eventId = "ev-completed",
+                output = "done",
+                status = NativeExecutionStatus.COMPLETED,
+                revision = 2L,
+                fileChanges = listOf(incomingChange),
+            ),
+        )
+        assertEquals(listOf(incomingChange), accepted.fileChanges)
+        assertEquals(NativeExecutionStatus.COMPLETED, accepted.status)
+        assertEquals("done", accepted.output)
+        assertEquals(2L, accepted.revision)
+    }
+
+    @Test
+    fun `两个合并入口在已终态收到非终态非空快照时保留终态文件变动且不改变既有字段语义`() {
+        val terminalChange = fileChange(path = "src/Final.kt", sourceStepId = "step-final")
+        val partialChange = fileChange(path = "src/Partial.kt", sourceStepId = "step-partial")
+        val terminal = stepWithFileChanges(
+            toolName = "grep",
+            arguments = """{"q":"final"}""",
+            output = "final output",
+            status = NativeExecutionStatus.COMPLETED,
+            revision = 5L,
+            fileChanges = listOf(terminalChange),
+        )
+        val nonTerminal = terminal.copy(
+            eventId = "ev-running",
+            toolName = "tool",
+            arguments = "",
+            output = "partial output",
+            status = NativeExecutionStatus.RUNNING,
+            revision = 9L,
+            fileChanges = listOf(partialChange),
+        )
+
+        val mergedBySteps = terminal.mergeWith(nonTerminal)
+        assertEquals(listOf(terminalChange), mergedBySteps.fileChanges)
+        assertEquals(NativeExecutionStatus.COMPLETED, mergedBySteps.status)
+        assertEquals("final output", mergedBySteps.output)
+        assertEquals("grep", mergedBySteps.toolName)
+        assertEquals("""{"q":"final"}""", mergedBySteps.arguments)
+        assertEquals(9L, mergedBySteps.revision)
+
+        val mergedBySnapshot = terminal.applyNewerSnapshot(nonTerminal)
+        assertEquals(listOf(terminalChange), mergedBySnapshot.fileChanges)
+        assertEquals(NativeExecutionStatus.COMPLETED, mergedBySnapshot.status)
+        assertEquals("final output", mergedBySnapshot.output)
+        assertEquals("grep", mergedBySnapshot.toolName)
+        assertEquals("""{"q":"final"}""", mergedBySnapshot.arguments)
+        assertEquals(9L, mergedBySnapshot.revision)
+    }
+
+    private fun stepWithFileChanges(
+        toolName: String = "bash",
+        arguments: String = """{"cmd":"ls"}""",
+        output: String? = null,
+        status: NativeExecutionStatus,
+        revision: Long,
+        fileChanges: List<FileChangeEntry>,
+    ): NativeExecutionStep = NativeExecutionStep(
+        stepId = "call-files",
+        eventId = "ev-files-$revision",
+        toolName = toolName,
+        arguments = arguments,
+        output = output,
+        status = status,
+        revision = revision,
+        fileChanges = fileChanges,
+    )
+
+    private fun fileChange(
+        path: String,
+        kind: FileChangeKind = FileChangeKind.MODIFY,
+        sourceStepId: String? = null,
+    ): FileChangeEntry = FileChangeEntry(
+        path = path,
+        kind = kind,
+        sourceStepId = sourceStepId,
+    )
 }
