@@ -275,10 +275,12 @@ class SettingsResponsiveHostRegressionTest {
         }
         enterPushKeywordDraft()
         val currentOffset = scrollOffset()
-        compose.onNode(hasScrollAction()).performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 120f - currentOffset) }
+        // 选择两种宿主都能到达的位置，避免内容变短后切换宿主触发合法的滚动上限钳制。
+        val targetOffset = 24f
+        compose.onNode(hasScrollAction()).performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, targetOffset - currentOffset) }
         val originalNavigation = compose.runOnIdle { navigation }
         val offset = scrollOffset()
-        assertTrue("编辑前必须滚到下方生产表单", offset > 0f)
+        assertEquals("编辑前须滚动生产表单", targetOffset, offset, 1f)
         assertTrue(push.snapshot().configuration.sms.scope.keywords.isEmpty())
         for (nextWidth in widths) {
             compose.runOnIdle { width = nextWidth }
@@ -302,7 +304,7 @@ class SettingsResponsiveHostRegressionTest {
         for (nextWidth in widths) {
             compose.runOnIdle { width = nextWidth }
             compose.onNodeWithText("打开设置").assertIsDisplayed()
-            compose.onNodeWithText("短信与通知主动推送").assertDoesNotExist()
+            compose.onNodeWithText("短信主动推送").assertDoesNotExist()
             compose.runOnIdle { assertFalse("已关闭设置不能因跨断点重新打开", open) }
         }
     }

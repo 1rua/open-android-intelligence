@@ -15,6 +15,7 @@ import com.openandroidintelligence.gateway.remote.network.RemoteSignalTestFrames
 import com.openandroidintelligence.gateway.remote.protocol.RemoteConnectionBinding
 import com.openandroidintelligence.gateway.remote.protocol.RemoteControlCodec
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteTransportType
 import com.openandroidintelligence.gateway.remote.runtime.obj
 import com.openandroidintelligence.gateway.remote.runtime.objectValue
@@ -53,6 +54,39 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [35])
 class RemoteSignalServiceClientTransportTest {
+    @Test fun 控制握手后发现Host已失去推送资格时阻止连接请求() = runBlocking {
+        val client = RemoteStaticIdentityFactory.generate(RemoteDeviceId(UUID.randomUUID().toString()))
+        val host = RemoteStaticIdentityFactory.generate(RemoteDeviceId(UUID.randomUUID().toString()))
+        val peer = RemoteAuthorizedPeer(RemoteHostDevice(host.deviceId.value, "电脑", "linux", "member", true), RemoteRole.HOST, host.publicKey)
+        val frames = java.util.concurrent.CopyOnWriteArrayList<String>()
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    val type = RemoteControlCodec.decode(text.encodeToByteArray()).type
+                    frames += type
+                    if (type == "hello") webSocket.send(text(ack()))
+                }
+            }))
+            val api = RemoteServerApi(server.url("/").toString().removeSuffix("/"))
+            val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val service = RemoteSignalService(RuntimeEnvironment.getApplication(), parent, api, RemoteIdentityScope(api.origin, "owner", RemoteRole.CLIENT),
+                RemoteRoleCredential(client, token()), {}, { _, _ -> peer })
+            try {
+                val failure = runCatching {
+                    service.connect(peer) {
+                        assertEquals(listOf("hello"), frames)
+                        throw RemoteRpcException("REMOTE_PUSH_HOST_UNAVAILABLE")
+                    }
+                }.exceptionOrNull() as RemoteRpcException
+                assertEquals("REMOTE_PUSH_HOST_UNAVAILABLE", failure.code)
+                assertEquals(listOf("hello"), frames)
+            } finally {
+                service.close()
+                parent.cancel()
+            }
+        }
+    }
+
     @Test fun Client真实选路LAN_P2P_TURN均暴露对应传输类型() = runBlocking {
         for (expected in listOf(RemoteTransportType.LAN, RemoteTransportType.P2P, RemoteTransportType.TURN)) {
             assertClientInitialTransport(expected)

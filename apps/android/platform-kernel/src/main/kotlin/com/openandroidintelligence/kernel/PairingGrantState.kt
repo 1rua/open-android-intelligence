@@ -173,7 +173,7 @@ class PairingGrantStateHolder(
             throw cancelled
         } catch (failure: IllegalStateException) {
             java.util.logging.Logger.getLogger(PairingGrantStateHolder::class.java.name)
-                .log(java.util.logging.Level.WARNING, "未能恢复中断的本机能力策略写入", failure)
+                .log(java.util.logging.Level.WARNING, "LOCAL_AUTHORIZATION_RECOVERY_FAILED", failure)
             state
         }
     }

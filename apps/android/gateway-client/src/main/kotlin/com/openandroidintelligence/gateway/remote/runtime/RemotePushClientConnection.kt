@@ -78,7 +78,11 @@ internal class RemotePushClientConnection(
         val authenticated = AtomicReference<AuthenticatedRemotePeer?>(null)
         val signal = signal(account, api, local, authenticated)
         return try {
-            val channel = signal.connect(remote).withRemoteCapabilities()
+            val channel = signal.connect(remote) {
+                // 等待控制握手期间 Host 可能重连；发出连接请求前复核在线版本和已绑定公钥。
+                val live = eligibleHost(api, local, hostId)
+                if (!live.publicKey.contentEquals(remote.publicKey)) throw RemoteRpcException("PEER_IDENTITY_MISMATCH")
+            }.withRemoteCapabilities()
             checkNotNull(authenticated.get()).let { peer ->
                 check(peer.scope == channel.scope) { "REMOTE_PUSH_PEER_MISMATCH" }
                 val lease = RemotePushPeerChannel(channel, peer) { isCurrent(account, signal, authenticated, peer) }
@@ -182,11 +186,16 @@ internal class RemotePushClientConnection(
         local: RemoteRoleCredential,
         id: String,
     ): RemoteAuthorizedPeer {
+        val remote = eligibleHost(api, local, id)
+        bindHost(account, local, remote)
+        return remote
+    }
+
+    private suspend fun eligibleHost(api: RemoteServerApi, local: RemoteRoleCredential, id: String): RemoteAuthorizedPeer {
         val remote = api.peer(local.tokens.accessToken, id)
         if (remote.role != RemoteRole.HOST || remote.device.deviceId != id) throw RemoteRpcException("MEMBERSHIP_REQUIRED")
         if (!remote.device.online) throw RemoteRpcException("HOST_OFFLINE")
         if (!supportsConcurrentRemoteClients(remote.device.clientVersion)) throw RemoteRpcException("REMOTE_PUSH_HOST_UNAVAILABLE")
-        bindHost(account, local, remote)
         return remote
     }
 
