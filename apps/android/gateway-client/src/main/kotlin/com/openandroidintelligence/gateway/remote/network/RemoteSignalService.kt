@@ -92,10 +92,9 @@ internal class RemoteSignalService(
         }
         sendControl("connect.request", obj("hostDeviceId" to peer.device.deviceId, "preferredTransports" to negotiatedTransports()))
         try { withTimeout(60_000) { result.await() } }
-        catch (failure: Exception) {
+        finally {
             // accepted 不含 Host 身份；取消未完成选择后必须换控制连接，拒绝迟到回包借用新目标。
             if (!result.isCompleted) close()
-            throw failure
         }
     }
     private fun start() {

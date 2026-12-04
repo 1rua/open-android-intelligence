@@ -181,7 +181,7 @@ class CapabilityGrantStatusChainTest {
             host.capabilitySnapshot().inventory.single { it["pluginId"] == NOTIFICATION_PLUGIN_ID }
 
         // 1. 未授系统通知使用权时：绝不自动打开 policy-engine 授权，状态为 NOTIFICATION_ACCESS_REQUIRED。
-        assertTrue(host.reconcileNotificationPolicyGrant())
+        assertFalse(host.reconcileNotificationPolicyGrant())
         assertEquals(NotificationFieldAccess.CONTENT, policyPort.snapshot().fieldAccess)
         assertFalse(policyPort.snapshot().granted)
         assertEquals("ANDROID_PERMISSION_REQUIRED", notificationInventory()["status"])
