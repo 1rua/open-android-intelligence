@@ -1,5 +1,7 @@
 package com.openandroidintelligence.mobile.push
 
+import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.kernel.SmsScopeMatcher
 import com.openandroidintelligence.kernel.SmsScopeMode
 
@@ -107,6 +109,41 @@ data class PushConfiguration(
 
 enum class PushKind { NOTIFICATION, SMS }
 
+/** 查询和事件回调绑定开始采集时的安装决定、登录与推送配置。 */
+@ConsistentCopyVisibility
+data class PushCollectionRevision internal constructor(val installation: Long, val login: Long, val configuration: Long)
+
+/** 限定本轮可以打开系统数据源的类型和应用。 */
+internal fun PushConfiguration.allowsCollection(kind: PushKind, packageName: String?, accountPermits: (PushEndpoint) -> Boolean): Boolean =
+    endpointsFor(kind).any(accountPermits) && when (kind) {
+        PushKind.NOTIFICATION -> notifications.scope.packageIds.let { packages ->
+            if (packageName == null) packages.isNotEmpty() else packageName in packages
+        }
+        PushKind.SMS -> sms.scope.let { SmsScopeMatcher.hasConditions(it.mode, it.senderAddresses, it.keywords) }
+    }
+
+/** 已入队正文也必须满足当前目标类型的独立筛选。 */
+internal fun PushConfiguration.permitsQueued(queued: QueuedPushEvent): Boolean {
+    val payload = JsonFields.obj(Json.parse(queued.event.payloadJson)) ?: throw PushStateUnavailable()
+    val record = JsonFields.obj(JsonFields.field(payload, "record")) ?: throw PushStateUnavailable()
+    return when (queued.event.kind) {
+        PushKind.NOTIFICATION -> notifications.let { settings ->
+            settings.enabled && settings.scope.matches(
+                JsonFields.string(record, "packageName"), JsonFields.string(record, "title"), JsonFields.string(record, "body"),
+            )
+        }
+        PushKind.SMS -> sms.let { settings ->
+            settings.enabled && SmsScopeMatcher.matches(settings.scope.mode, settings.scope.senderAddresses, settings.scope.keywords,
+                JsonFields.string(record, "senderAddress"), JsonFields.string(record, "body"), queued.smsMatchedKeywords)
+        }
+    }
+}
+
+internal fun PushConfiguration.endpointsFor(kind: PushKind) = when (kind) {
+    PushKind.NOTIFICATION -> if (notifications.enabled) notifications.endpoints else emptySet()
+    PushKind.SMS -> if (sms.enabled) sms.endpoints else emptySet()
+}
+
 data class PushNotification(
     val notificationKey: String,
     val packageName: String,
@@ -186,9 +223,10 @@ interface PushTransport {
     suspend fun poll(delivery: PushDelivery, deliveryId: String, stillAuthorized: () -> Boolean): PushReceipt
 }
 
-/** Must reflect current Android system permission/special-access state, never remote grants. */
+/** 反映本机访问决定。决策可变的来源同时报告安装策略的变更版本。 */
 fun interface PushSystemAccess {
     fun isGranted(kind: PushKind): Boolean
+    fun authorizationRevision(kind: PushKind): Long? = 0L.takeIf { isGranted(kind) }
 }
 
 data class PushSmsCursor(val providerId: Long, val receivedAtEpochMs: Long) : Comparable<PushSmsCursor> {
@@ -268,3 +306,10 @@ internal data class PushStoredState(
     val remoteRecipients: Map<PushEndpoint,RemotePushRecipientBinding> = emptyMap(),
     val authorizationGeneration: Long = 0,
 )
+
+internal fun PushEndpoint.inScope(scope: Pair<String, String>?): Boolean =
+    scope == null || (coreInstanceId == scope.first && accountScope == scope.second)
+
+internal fun PushReceipt.matches(delivery: PushDelivery, pendingId: String?): Boolean =
+    endpoint == delivery.endpoint && eventId == delivery.event.eventId && deliveryId.isNotBlank() &&
+        deliveryId.toByteArray().size <= 512 && (pendingId == null || deliveryId == pendingId)

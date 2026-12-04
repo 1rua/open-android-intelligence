@@ -343,7 +343,7 @@ class SettingsResponsiveHostRegressionTest {
                 com.openandroidintelligence.mobile.settings.SettingsPageScaffold(
                     "短信主动推送", presentation = presentation, onBack = { navController.popBackStack() },
                 ) { padding ->
-                    com.openandroidintelligence.mobile.push.PushSettingsScreen(push, null, Modifier.padding(padding), presentation)
+                    com.openandroidintelligence.mobile.push.PushSectionsTestContent(push, null, Modifier.padding(padding), presentation)
                 }
             }
         }

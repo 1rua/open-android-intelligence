@@ -86,9 +86,9 @@ class NotificationCollectionAccessTest {
         assertFalse(session.posted { raw() })
         var pushed = 0
         val observer = object : NotificationPushObserver {
-            override fun accepts(packageName: String) = packageName == "test.app"
-            override fun includesContent() = true
-            override fun onPosted(notification: RawNotification) { pushed++ }
+            override fun capture(packageName: String, read: () -> RawNotification?) {
+                if (packageName == "test.app" && read() != null) pushed++
+            }
         }
         NotificationPushSource.install(observer)
         try {

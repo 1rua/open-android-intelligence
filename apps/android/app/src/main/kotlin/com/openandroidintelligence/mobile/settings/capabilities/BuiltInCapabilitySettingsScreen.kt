@@ -47,6 +47,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.openandroidintelligence.control.ScreenHostRegistry
+import com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry
 import com.openandroidintelligence.conversation.components.ExpandableRegion
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
 import com.openandroidintelligence.conversation.components.rememberExpandChevronRotation
@@ -197,9 +198,20 @@ private fun ModeOption(mode: CapabilityAuthorizationMode, selected: Boolean, ena
     }
 }
 
+private fun needsSmsConfirmation(group: BuiltInDeviceCapability, mode: CapabilityAuthorizationMode): Boolean =
+    group == BuiltInDeviceCapability.SMS && mode == CapabilityAuthorizationMode.MANUAL
+
+private val smsConfirmationPermission = AndroidPermissionRequirement(
+    key = "accessibility",
+    labelRes = UiR.string.capability_permission_accessibility,
+    grantKind = DeviceCapabilityGrantKind.ACCESSIBILITY_SERVICE,
+    purposeRes = UiR.string.capability_mode_manual_desc,
+)
+
 internal fun pagePermissionRequirements(group: BuiltInDeviceCapability, mode: CapabilityAuthorizationMode): List<AndroidPermissionRequirement> =
     androidPermissionRequirements(group.requiredOperations(mode).map { it.primitive }.toSet())
-        .filterNot { it.grantKind == DeviceCapabilityGrantKind.MEDIA_PROJECTION }
+        .filterNot { it.grantKind == DeviceCapabilityGrantKind.MEDIA_PROJECTION } +
+        listOfNotNull(smsConfirmationPermission.takeIf { needsSmsConfirmation(group, mode) })
 
 internal data class DeviceCapabilityReadiness(val available: Boolean, val permissions: Set<String>)
 
@@ -214,7 +226,10 @@ private fun rememberDeviceCapabilityReadiness(group: BuiltInDeviceCapability, ho
     val hostRevision = host?.revision?.collectAsState()?.value
     val accessibility by ScreenHostRegistry.accessibilityConnected.collectAsState()
     val listenerConnected by rememberNotificationListenerConnected(refreshKey = resumeGeneration)
-    return key(group, host, policy.mode, policy.enabled) {
+    val confirmationRevision = if (needsSmsConfirmation(group, policy.mode)) {
+        PhoneLocalControlUiRegistry.changes.collectAsState().value to resumeGeneration
+    } else null
+    return key(group, host, policy.mode, policy.enabled, confirmationRevision) {
         val facts by produceState(DeviceCapabilityReadiness(false, emptySet()), hostRevision, resumeGeneration, accessibility, listenerConnected) {
             value = withContext(Dispatchers.IO) { readDeviceCapabilityReadiness(context, group, host, policy.mode) }
         }
@@ -239,10 +254,12 @@ private fun rememberCapabilityResume(context: Context): Int {
     return generation
 }
 
-private fun readDeviceCapabilityReadiness(
+internal fun readDeviceCapabilityReadiness(
     context: Context, group: BuiltInDeviceCapability, host: ProductionPluginHost?, mode: CapabilityAuthorizationMode,
 ): DeviceCapabilityReadiness {
-    val inspector = DeviceCapabilityGrantInspector(context, ::isNotificationListenerReady, { accessibilityServiceReady(context) }, { false })
+    val inspector = DeviceCapabilityGrantInspector(context, ::isNotificationListenerReady, accessibilityEnabled = {
+        accessibilityServiceReady(context) && (!needsSmsConfirmation(group, mode) || PhoneLocalControlUiRegistry.current != null)
+    }, captureAuthorized = { false })
     val permissions = pagePermissionRequirements(group, mode).filter { inspector.state(it) == DeviceCapabilityGrantState.GRANTED }
         .mapTo(linkedSetOf()) { it.key }
     if (group == BuiltInDeviceCapability.NOTIFICATION) host?.reconcileNotificationPolicyGrant()

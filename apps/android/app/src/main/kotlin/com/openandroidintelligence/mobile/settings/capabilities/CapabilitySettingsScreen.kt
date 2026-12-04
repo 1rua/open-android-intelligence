@@ -47,7 +47,6 @@ import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import com.openandroidintelligence.mobile.PlatformSettingsEnvironment
 import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.deviceCapabilityReasonLabel
-import com.openandroidintelligence.mobile.notifications.NotificationCollectionScreen
 import com.openandroidintelligence.kernel.CapabilityPolicy
 import com.openandroidintelligence.mobile.plugins.AndroidPermissionRequirement
 import com.openandroidintelligence.mobile.plugins.CapabilityAuthorizationControls
@@ -220,7 +219,7 @@ private fun CapabilityDetailContent(
     )
 
     PluginRuntimeStatus(entries, snapshot, effectiveSync, runtime?.capabilitySync != null)
-    PluginNotificationScope(entries, host, pluginId, presentation, ::refresh)
+    PluginNotificationScope(entries, presentation)
 }
 
 private fun VerifiedCapability.matchesRouteCapability(capability: String): Boolean =
@@ -234,30 +233,8 @@ private fun isPluginCaptureAvailable(): Boolean = try {
 }
 
 @Composable
-private fun PluginNotificationScope(
-    entries: List<VerifiedCapability>, host: ProductionPluginHost, pluginId: String,
-    presentation: SettingsPresentation, onRefresh: () -> Unit,
-) {
-    // 采集范围按**原语**判定，而不是按插件 ID。
-    //
-    // `NotificationsReadPrimitive` 实际执行的是这一份全安装共享的采集策略，任何声明了
-    // `kernel.notifications.read` 的提供者都受它约束。只按官方插件 ID 判定会让第三方通知
-    // 提供者的详情页失去这个编辑入口，用户将无法配置真正生效的范围。
-    if (entries.none { "kernel.notifications.read" in it.primitives }) return
-    SectionLabel("通知采集范围")
-    SettingsSectionCard {
-        NotificationCollectionScreen(
-            policy = NotificationControlRegistry.policyPort(),
-            binding = NotificationControlRegistry.bindingPort(),
-            onBack = {},
-            presentation = presentation,
-            embedded = true,
-            onGrantChanged = { granted ->
-                runCatching { host.syncNotificationCapabilitiesWithPolicyGrant(granted, targetPluginId = pluginId) }
-                onRefresh()
-            },
-        )
-    }
+private fun PluginNotificationScope(entries: List<VerifiedCapability>, presentation: SettingsPresentation) {
+    if (entries.any { "kernel.notifications.read" in it.primitives }) NotificationReadConfiguration(presentation)
 }
 
 private data class PluginPermissionRequests(val denied: Set<String>, val request: (String) -> Unit)

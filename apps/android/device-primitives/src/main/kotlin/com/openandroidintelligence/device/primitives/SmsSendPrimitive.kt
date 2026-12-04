@@ -48,10 +48,8 @@ internal class SmsSendPrimitive(
         val fence = context.beforeSystemEffect ?: throw CapabilityDenied("SYSTEM_EFFECT_FENCE_UNAVAILABLE")
         val result = sender.send(sms) {
             requireCurrentSubscription(requestedId, expected)
-            // 栅栏校验的是原请求字节，缺省卡仅在本地解析。
-            fence(input)
-            // 持久化栅栏期间系统权限和默认卡都可能变化。
-            requireCurrentSubscription(requestedId, expected)
+            // 保留原请求字节，待派发栅栏落盘后重新读取权限和订阅。
+            fence(input) { requireCurrentSubscription(requestedId, expected) }
         }
         return encodeResult(result)
     }

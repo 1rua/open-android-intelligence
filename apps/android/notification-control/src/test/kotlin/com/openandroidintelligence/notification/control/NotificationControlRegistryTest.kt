@@ -1,6 +1,5 @@
 package com.openandroidintelligence.notification.control
 
-import com.openandroidintelligence.core.model.NotificationDeliveryMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
@@ -18,7 +17,6 @@ class NotificationControlRegistryTest {
                 granted = true,
                 packageIds = listOf("com.example.mail"),
                 fieldAccess = com.openandroidintelligence.core.model.NotificationFieldAccess.CONTENT,
-                mode = NotificationDeliveryMode.AUTO_SEND,
                 revision = 3u,
             ),
         )

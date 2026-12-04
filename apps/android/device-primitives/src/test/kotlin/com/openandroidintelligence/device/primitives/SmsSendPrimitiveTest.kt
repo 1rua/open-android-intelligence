@@ -197,9 +197,10 @@ class SmsSendPrimitiveTest {
         fun send(input: ByteArray, binding: String = primitive.confirmationBinding(input)) = runBlocking { call(input, binding) }
 
         suspend fun call(input: ByteArray, binding: String = primitive.confirmationBinding(input)): ByteArray {
-            val context = LocalGrantContext("sms", "account", "pairing", "request", beforeSystemEffect = { bytes ->
+            val context = LocalGrantContext("sms", "account", "pairing", "request", beforeSystemEffect = { bytes, recheck ->
                 fenceInputs += bytes.copyOf()
                 afterFence()
+                recheck()
             })
             return withContext(SmsSendSubscriptionBinding(binding)) { primitive.invoke(context, input) }
         }

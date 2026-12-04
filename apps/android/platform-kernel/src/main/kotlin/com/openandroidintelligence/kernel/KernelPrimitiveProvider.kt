@@ -9,8 +9,8 @@ data class LocalGrantContext(
     val accountId: String,
     val pairingId: String,
     val correlationId: String,
-    /** 宿主给本次调用铸造的最终执行检查器，不能从远端参数解码。 */
-    val beforeSystemEffect: ((ByteArray) -> Unit)? = null,
+    /** 由宿主持久消费派发许可，再复核原语的系统目标和本机授权。 */
+    val beforeSystemEffect: ((ByteArray, recheckSystemTarget: () -> Unit) -> Unit)? = null,
 )
 
 /**

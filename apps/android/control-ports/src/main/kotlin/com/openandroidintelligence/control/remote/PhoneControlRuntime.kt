@@ -18,8 +18,8 @@ enum class ControlExecutionStatus(val wire: String) {
 /** 可信手机执行器在进入插件运行时之前确认缺少后台许可。 */
 class PluginBackgroundPermissionDeniedBeforeStart : IllegalArgumentException("BACKGROUND_PERMISSION_REQUIRED")
 
-/** 可信短信发送路径已消费派发许可，复核后台权限后确认未进入系统发送。 */
-class SmsSendBackgroundPermissionDeniedBeforeSystemEffect : IllegalArgumentException("BACKGROUND_PERMISSION_REQUIRED")
+/** 可信短信发送路径已消费派发许可，最终检查拒绝后确认未进入系统发送。 */
+class SmsSendDeniedBeforeSystemEffect(val code: String) : IllegalArgumentException(code)
 
 /** 该记录只能包含最小执行元数据；正文、树、输入和产物字节没有持久入口。 */
 data class ControlRequestMetadata(

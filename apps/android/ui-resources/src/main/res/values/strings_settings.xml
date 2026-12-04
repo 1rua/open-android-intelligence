@@ -75,6 +75,7 @@
     <string name="settings_dev_trust_mode">开发者信任模式</string>
 
     <string name="settings_backup_msg_merge_val">消息合并：%1$s</string>
+    <string name="settings_backup_notification_read_scope">通知读取范围（%1$d 个应用）</string>
     <string name="settings_backup_msg_merge_unchanged">保持本机现值</string>
     <string name="settings_backup_msg_merge_immediate">立即发送</string>
     <string name="settings_backup_msg_merge_seconds">%1$s 秒</string>

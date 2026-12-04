@@ -17,7 +17,7 @@ import com.openandroidintelligence.kernel.SmsScopeMode
 import com.openandroidintelligence.mobile.push.DevicePushRuntime
 import com.openandroidintelligence.mobile.push.EncryptedPushStateStore
 import com.openandroidintelligence.mobile.push.PushSystemAccess
-import com.openandroidintelligence.mobile.push.PushSettingsScreen
+import com.openandroidintelligence.mobile.push.PushSectionsTestContent
 import com.openandroidintelligence.mobile.push.PushConfiguration
 import com.openandroidintelligence.mobile.push.NotificationPushScope
 import com.openandroidintelligence.mobile.push.NotificationPushSettings
@@ -96,7 +96,7 @@ class PushConfigurationSerializationTest {
     fun addingSmsChipPersistsItThroughTheProductionSettingsWriter() {
         val runtime = runtime()
         runtime.configure(PushConfiguration(sms = SmsPushSettings(enabled = true)))
-        compose.setContent { MaterialTheme { PushSettingsScreen(runtime, directory = null) } }
+        compose.setContent { MaterialTheme { PushSectionsTestContent(runtime, directory = null) } }
         compose.waitUntil(5_000) { compose.onAllNodesWithTag("push-sms-mode-keywords").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("push-sms-mode-keywords").performScrollTo().performClick()
         compose.waitUntil(5_000) { compose.onAllNodesWithTag("push-sms-input").fetchSemanticsNodes().isNotEmpty() }

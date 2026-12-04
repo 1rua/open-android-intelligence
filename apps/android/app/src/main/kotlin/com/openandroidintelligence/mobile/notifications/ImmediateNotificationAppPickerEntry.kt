@@ -55,10 +55,14 @@ private fun ImmediateNotificationAppPicker(
             failed = apps == null
         }
     }
-    val selection = packageIds.toList()
     NotificationAppPicker(
-        apps = apps, loadFailed = failed, savedPackages = selection, selectedPackages = selection,
-        rejection = null, onSelectionChanged = { onChange(it.toSet()) }, onRetry = { reload++ },
-        onReloadSelection = { reload++ }, onCancel = onClose, onSave = null, saving = !enabled, presentation = presentation,
+        apps = apps,
+        loadFailed = failed,
+        selectedPackages = packageIds,
+        enabled = enabled,
+        presentation = presentation,
+        onSelectionChanged = onChange,
+        onRetry = { reload++ },
+        onClose = onClose,
     )
 }

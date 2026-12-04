@@ -46,11 +46,7 @@ class SettingsBackupCodecTest {
                 ),
             ),
             updates = UpdatesSection("STABLE"),
-            notificationCollection = NotificationCollectionSection(
-                packageIds = listOf("com.example.mail"),
-                fieldAccess = "METADATA",
-                mode = "ON_DEMAND",
-            ),
+            notificationCollection = NotificationCollectionSection(packageIds = listOf("com.example.mail")),
             devicePush = DevicePushSection(
                 scope = PushScopeValue(
                     packageIds = listOf("com.example.chat"),
@@ -80,6 +76,8 @@ class SettingsBackupCodecTest {
         assertFalse(text.contains("\"smsContent\""))
         assertFalse(text.contains("\"allowedSources\""))
         assertFalse(text.contains("\"includeContent\""))
+        val collection = document.sections.getValue(BackupSection.NOTIFICATION_COLLECTION.wireName)
+        assertEquals(listOf("packageIds" to Json.of(listOf("com.example.mail"))), collection.fields)
 
         val restored = SettingsBackupSections.decode(document, setOf("EMBER", "INDIGO"))
         assertEquals(sections, restored)

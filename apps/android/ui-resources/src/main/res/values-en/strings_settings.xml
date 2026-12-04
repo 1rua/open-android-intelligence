@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="settings_backup_notification_read_scope">Notification reading scope (%1$d apps)</string>
     <!-- ================================================================= -->
     <!-- Settings Plugin Dialogs (English)                                 -->
     <!-- ================================================================= -->

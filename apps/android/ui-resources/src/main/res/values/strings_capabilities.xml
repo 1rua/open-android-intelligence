@@ -36,6 +36,8 @@
     <string name="capability_permission_call_log">读取通话记录</string>
     <string name="capability_permission_accessibility">无障碍服务</string>
     <string name="capability_app_search">搜索应用名称或包名</string>
+    <string name="capability_apps_close">关闭</string>
+    <string name="capability_apps_retry">重试</string>
     <string name="capability_apps_clear_selection">取消全选</string>
     <string name="capability_apps_select_all">全选</string>
     <string name="capability_apps_invert_selection">反选</string>

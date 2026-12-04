@@ -1,7 +1,6 @@
 package com.openandroidintelligence.notification.host
 
 import com.openandroidintelligence.core.model.NotificationCollectionPolicyV1
-import com.openandroidintelligence.core.model.NotificationDeliveryMode
 import com.openandroidintelligence.core.model.NotificationFieldAccess
 import com.openandroidintelligence.core.model.NotificationRuleMode
 import com.openandroidintelligence.notification.control.NotificationPolicySnapshot
@@ -71,7 +70,6 @@ class PersistentNotificationPolicyPortTest {
             policy,
             authorizationRevision = 7u,
             granted = true,
-            deliveryMode = NotificationDeliveryMode.AUTO_SEND,
         )
 
         val authoritySnapshot = authority.snapshot()
@@ -79,7 +77,6 @@ class PersistentNotificationPolicyPortTest {
         assertEquals(authoritySnapshot.granted, portSnapshot.granted)
         assertEquals(authoritySnapshot.policy.packageIds, portSnapshot.packageIds)
         assertEquals(authoritySnapshot.policy.fieldAccess, portSnapshot.fieldAccess)
-        assertEquals(authoritySnapshot.deliveryMode, portSnapshot.mode)
         assertEquals(authoritySnapshot.authorizationRevision, portSnapshot.revision)
         assertTrue(portSnapshot.installed)
     }
@@ -104,17 +101,14 @@ class PersistentNotificationPolicyPortTest {
     }
 
     @Test
-    fun update_rewrites_package_ids_field_access_and_mode() {
+    fun update_rewrites_only_the_allowlist_and_uses_content() {
         val port = PersistentNotificationPolicyPort(authorityOn())
         val revision = port.snapshot().revision
 
         val outcome = port.update(
             NotificationPolicyUpdate(
                 expectedRevision = revision,
-                granted = true,
                 packageIds = listOf("com.example.mail", "com.example.chat"),
-                fieldAccess = NotificationFieldAccess.CONTENT,
-                mode = NotificationDeliveryMode.AUTO_SEND,
             ),
         )
 
@@ -123,7 +117,7 @@ class PersistentNotificationPolicyPortTest {
         // 包名按 Unicode 码点重排
         assertEquals(listOf("com.example.chat", "com.example.mail"), snapshot.packageIds)
         assertEquals(NotificationFieldAccess.CONTENT, snapshot.fieldAccess)
-        assertEquals(NotificationDeliveryMode.AUTO_SEND, snapshot.mode)
+        assertFalse(snapshot.granted)
     }
 
     @Test

@@ -1,7 +1,6 @@
 package com.openandroidintelligence.notification.control
 
 import android.content.Context
-import com.openandroidintelligence.core.model.NotificationDeliveryMode
 import com.openandroidintelligence.core.model.NotificationFieldAccess
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
@@ -19,12 +18,7 @@ data class NotificationPolicySnapshot(
     val granted: Boolean,
     val packageIds: List<String>,
     val fieldAccess: NotificationFieldAccess,
-    val mode: NotificationDeliveryMode,
     val revision: ULong,
-    /** 旧加密队列是否已装配，不代表队列可写。 */
-    val outboxAvailable: Boolean = false,
-    /** 最近创建的旧通知运行时是否持有投递组件；不代表运行、联网或成功投递。 */
-    val deliveryDispatcherWired: Boolean = false,
 ) {
     companion object {
         /** 未装配时的诚实快照：deny-first 的每一位都是 false/默认/零。 */
@@ -33,7 +27,6 @@ data class NotificationPolicySnapshot(
             granted = false,
             packageIds = emptyList(),
             fieldAccess = NotificationFieldAccess.METADATA,
-            mode = NotificationDeliveryMode.ON_DEMAND,
             revision = 0u,
         )
     }
@@ -47,8 +40,6 @@ data class NotificationPolicyUpdate(
     val expectedRevision: ULong,
     val granted: Boolean? = null,
     val packageIds: List<String>? = null,
-    val fieldAccess: NotificationFieldAccess? = null,
-    val mode: NotificationDeliveryMode? = null,
 )
 
 /** 更新的显式结果：拒绝必须携带机器可读原因，不允许静默假成功。 */

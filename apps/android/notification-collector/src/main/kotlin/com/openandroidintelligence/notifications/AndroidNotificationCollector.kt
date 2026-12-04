@@ -15,10 +15,6 @@ import com.openandroidintelligence.policy.NotificationPolicyEvaluator
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.channels.BufferOverflow
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 
 typealias PolicyRevisionRace = com.openandroidintelligence.core.model.PolicyRevisionRace
 
@@ -241,16 +237,13 @@ class AndroidNotificationCollector(
 class OpenAndroidIntelligenceNotificationListenerService : android.service.notification.NotificationListenerService() {
     private var collector: AndroidNotificationCollector? = null
     private var runtime: NotificationRuntime? = null
-    private var runtimeScope: CoroutineScope? = null
     private var preinstalledCollector: AndroidNotificationCollector? = null
     private var session: NotificationListenerSession? = null
     @Volatile private var listenerConnected = false
 
     override fun onCreate() {
         super.onCreate()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        runtimeScope = scope
-        val created = NotificationRuntimeFactoryRegistry.create(scope)
+        val created = NotificationRuntimeFactoryRegistry.create()
         runtime = created
         preinstalledCollector?.let(created::replaceCollector)
         collector = created.currentCollector()
@@ -292,7 +285,7 @@ class OpenAndroidIntelligenceNotificationListenerService : android.service.notif
             val notifications = NotificationCollectionAccess.capture { activeNotifications } ?: return@snapshot
             notifications.forEach { notification ->
                 if (!NotificationCollectionAccess.isAllowed()) return@snapshot
-                NotificationPushSource.posted(notification.packageName) { includeContent -> notification.toRawNotification(includeContent) }
+                NotificationPushSource.posted(notification.packageName) { notification.toRawNotification() }
             }
         }
         NotificationPushSource.captureActive()
@@ -316,13 +309,11 @@ class OpenAndroidIntelligenceNotificationListenerService : android.service.notif
         runtime = null
         collector = null
         preinstalledCollector = null
-        runtimeScope?.cancel()
-        runtimeScope = null
         super.onDestroy()
     }
 
     override fun onNotificationPosted(sbn: android.service.notification.StatusBarNotification) {
-        NotificationPushSource.posted(sbn.packageName) { includeContent -> sbn.toRawNotification(includeContent) }
+        NotificationPushSource.posted(sbn.packageName) { sbn.toRawNotification() }
         session?.posted { sbn.toRawNotification() }
     }
 

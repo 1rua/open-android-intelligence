@@ -630,7 +630,7 @@ class RemoteRuntimeTest {
             override fun snapshot() = com.openandroidintelligence.notification.control.NotificationPolicySnapshot(
                 installed = true, granted = true, packageIds = emptyList(),
                 fieldAccess = com.openandroidintelligence.core.model.NotificationFieldAccess.METADATA,
-                mode = com.openandroidintelligence.core.model.NotificationDeliveryMode.ON_DEMAND, revision = 1uL)
+                revision = 1uL)
             override fun observe() = flowOf(snapshot())
             override fun update(request: com.openandroidintelligence.notification.control.NotificationPolicyUpdate) =
                 com.openandroidintelligence.notification.control.NotificationPolicyUpdateOutcome.Rejected("TEST_REJECT")

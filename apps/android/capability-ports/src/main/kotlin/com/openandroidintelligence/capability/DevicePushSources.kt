@@ -10,9 +10,8 @@ data class DevicePushSmsQuery(val fromEpochMs: Long, val afterId: Long?, val aft
     val keywords: Set<String> = emptySet())
 
 interface DevicePushNotificationObserver {
-    fun accepts(packageName: String): Boolean
-    fun includesContent(): Boolean
-    fun onPosted(notification: DevicePushNotification)
+    /** 在授权有效时调用系统读取，直到入队前都使用同一次授权。 */
+    fun capture(packageName: String, read: () -> DevicePushNotification?)
 }
 
 /** Host-owned policy crosses this port; collector implementations stay outside the App dependency surface. */

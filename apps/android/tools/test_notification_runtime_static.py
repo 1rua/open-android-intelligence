@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SDK-free checks for the notification listener/runtime composition seam."""
+"""无需 Android SDK 即可检查通知监听与读取策略装配。"""
 
 from pathlib import Path
 import re
@@ -22,20 +22,13 @@ class NotificationRuntimeStaticTest(unittest.TestCase):
         self.assertTrue(path.is_file(), path)
         return path.read_text(encoding="utf-8")
 
-    def test_runtime_has_typed_outbox_injection_and_lifecycle(self):
+    def test_runtime_binds_read_policy_to_the_listener_lifecycle(self):
         source = self.read(RUNTIME) + "\n" + self.read(SERVICE)
         self.assertIn("class NotificationRuntime", source)
-        self.assertIn("NotificationOutbox", source)
-        self.assertIn("observeAutoSend", source)
-        self.assertIn("enqueueAccepted", source)
+        self.assertIn("policyRegistration", source)
+        self.assertIn("applyPolicyBlocking", source)
         self.assertIn("fun start", source)
         self.assertIn("fun stop", source)
-        self.assertIn("CoroutineScope", source)
-        self.assertIn("SupervisorJob", source)
-        self.assertIn("import kotlinx.coroutines.CoroutineScope", source)
-        self.assertIn("import kotlinx.coroutines.Dispatchers", source)
-        self.assertIn("import kotlinx.coroutines.SupervisorJob", source)
-        self.assertIn("import kotlinx.coroutines.cancel", source)
         self.assertIn("NotificationAuthorization", source)
         self.assertIn("AuthorizationDecision.deny", source)
         self.assertIn("NotificationRuntimeFactory", source)
@@ -51,29 +44,23 @@ class NotificationRuntimeStaticTest(unittest.TestCase):
         self.assertIn("runtime?.stop", source)
         self.assertIn("installCollector", source)
 
-    def test_runtime_module_installs_no_backup_keystore_and_paired_bridge_composition(self):
+    def test_runtime_module_installs_read_policy_without_the_retired_delivery_channel(self):
         application = self.read(APPLICATION)
         host = self.read(HOST)
         manifest = self.read(MANIFEST)
-        key_provider = self.read(KEY_PROVIDER)
         self.assertIn('android:name=".OpenAndroidIntelligenceApplication"', manifest)
         self.assertIn('android:allowBackup="false"', manifest)
-        # The modular App deliberately cannot import collectors. Their
-        # ContentProvider composes the host before Application.onCreate.
+        # 库内 ContentProvider 在 Application.onCreate 前装配宿主。
         self.assertIn('runtimeOnly(project(":notification-host"))', self.read(ROOT / "app/build.gradle.kts"))
         self.assertNotIn("import com.openandroidintelligence.notifications.", application)
         self.assertIn("NotificationHostInstaller.install", self.read(BOOTSTRAP))
         self.assertIn("noBackupFilesDir", host)
         self.assertIn("FileNotificationPolicyPersistence", host)
         self.assertIn("PersistentNotificationPolicyAuthority", host)
-        self.assertIn("FileEncryptedOutboxPersistence", host)
-        self.assertIn("AndroidKeyStoreOutboxKeySource", host)
-        self.assertIn("NotificationOutboxStore", host)
-        self.assertIn("NotificationBridgeDispatcher", host)
-        self.assertIn("PairedBridgeTransport", host)
         self.assertIn("NotificationRuntimeFactoryRegistry.install", host)
-        self.assertIn('KeyStore.getInstance("AndroidKeyStore")', key_provider)
-        self.assertIn('KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")', key_provider)
+        retired_symbols = ("attachBridge", "NotificationBridgeDispatcher", "NotificationOutbox", "enqueueAccepted")
+        for name in retired_symbols:
+            self.assertNotIn(name, host + self.read(RUNTIME))
 
     def test_application_composition_has_no_public_or_generic_network_fallback(self):
         source = self.read(APPLICATION) + "\n" + self.read(KEY_PROVIDER) + "\n" + self.read(HOST)

@@ -1,6 +1,5 @@
 package com.openandroidintelligence.notification.control
 
-import com.openandroidintelligence.core.model.NotificationDeliveryMode
 import com.openandroidintelligence.core.model.NotificationFieldAccess
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
@@ -25,7 +24,6 @@ class NotificationPolicyPortDenyFirstTest {
         assertFalse("未装配的快照不得假装已授权", snapshot.granted)
         assertEquals("未装配的快照不得伪造白名单", emptyList<String>(), snapshot.packageIds)
         assertEquals(NotificationFieldAccess.METADATA, snapshot.fieldAccess)
-        assertEquals(NotificationDeliveryMode.ON_DEMAND, snapshot.mode)
         assertEquals(0uL, snapshot.revision)
     }
 

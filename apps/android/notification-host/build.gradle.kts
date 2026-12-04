@@ -24,8 +24,6 @@ dependencies {
     implementation(project(":core-model"))
     implementation(project(":policy-engine"))
     implementation(project(":notification-collector"))
-    // NotificationOutboxStore（任务书要求的真实 outbox 组合）位于 encrypted-store。
-    implementation(project(":encrypted-store"))
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0")
 
     testImplementation("junit:junit:4.13.2")

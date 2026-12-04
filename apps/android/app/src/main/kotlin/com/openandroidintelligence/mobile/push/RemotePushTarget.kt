@@ -86,7 +86,7 @@ interface RemotePushSession {
     suspend fun notifyReference(requestId: String, reference: RemotePushReference, beforeSend: () -> Unit)
 }
 
-/** 收件回执只保存投递状态；旧版凭证摘要仅供审计，不能继承为新授权。 */
+/** 收件回执保存精确投递状态和取件主体。 */
 internal data class RemotePushReceiptRecord(
     val deliveryId: String,
     val endpoint: PushEndpoint,
@@ -96,10 +96,11 @@ internal data class RemotePushReceiptRecord(
     val consumed: Boolean = false,
     val readerKey: String? = null,
     val dispatchState: String = "prepared",
-    val legacyTokenHash: String? = null,
-    val legacyReaderKey: String? = null,
     val kind: PushKind? = null,
 )
+internal fun RemotePushReceiptRecord.isConsumedFor(delivery: PushDelivery): Boolean =
+    consumed && endpoint == delivery.endpoint && eventId == delivery.event.eventId && kind == delivery.event.kind
+
 internal class RemotePushDispatch(val receipt: RemotePushReceiptRecord,val shouldNotify: Boolean)
 
 /** 普通会话允许持久化的非秘密通知；读取权仅由手机当前可信主体与本机授权授予。 */
@@ -124,6 +125,7 @@ internal data class RemotePushRecipientApproval(
     val endpoint: PushEndpoint,
     val reader: com.openandroidintelligence.control.remote.RemoteControlPrincipal,
     val configurationDigest: String,
+    val readAuthorizationRevision: Long,
 ) {
     fun localParameters(): String {
         val target = checkNotNull(endpoint.remoteTarget)

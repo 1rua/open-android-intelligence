@@ -39,8 +39,9 @@ internal fun BuiltInCapabilityConfiguration(group: BuiltInDeviceCapability, pres
     }
 }
 
+/** 内建通知与声明通知读取原语的插件共用同一份读取白名单。 */
 @Composable
-private fun NotificationReadConfiguration(presentation: SettingsPresentation) {
+internal fun NotificationReadConfiguration(presentation: SettingsPresentation) {
     val policy = NotificationControlRegistry.policyPort()
     val current by remember(policy) { policy.observe() }.collectAsState(initial = policy.snapshot())
     val scope = rememberCoroutineScope()

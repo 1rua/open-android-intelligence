@@ -162,7 +162,7 @@ class DeviceReadPrimitivesTest {
     }
 
     private fun notifications(granted: Boolean = true, fieldAccess: NotificationFieldAccess = NotificationFieldAccess.CONTENT): Pair<PersistentNotificationPolicyAuthority, AndroidNotificationCollector> {
-        val authority = PersistentNotificationPolicyAuthority(InMemoryNotificationPolicyPersistence())
+        val authority = PersistentNotificationPolicyAuthority(InMemoryNotificationPolicyPersistence(), fieldAccess)
         val policy = NotificationCollectionPolicyV1(NotificationRuleMode.ALLOWLIST, listOf("com.mail"), fieldAccess, 1u)
         authority.localController().apply(policy, 1u, granted)
         val collector = AndroidNotificationCollector(authority)

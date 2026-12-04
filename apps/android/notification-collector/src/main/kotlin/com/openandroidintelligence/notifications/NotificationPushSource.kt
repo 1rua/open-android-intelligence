@@ -1,20 +1,16 @@
 package com.openandroidintelligence.notifications
 
-/** Independent of NotificationCollectionPolicy/Task-6 passive read authorization. */
+import java.util.concurrent.CancellationException
+import java.util.logging.Logger
+
+/** 主动推送观察者决定何时读取系统通知，并负责加密入队。 */
 interface NotificationPushObserver {
-    /** Must check current login, push enablement, endpoint selection, and package scope. */
-    fun accepts(packageName: String): Boolean
-    fun includesContent(): Boolean
-    /** Must durably enqueue or surface backpressure; no unbounded fire-and-forget queue. */
-    fun onPosted(notification: RawNotification)
+    fun capture(packageName: String, read: () -> RawNotification?)
 }
 
 enum class NotificationPushSourceIssue { CAPTURE_FAILED }
 
-/**
- * App composition installs a real observer here. Without one, the OS push branch reads nothing.
- * The lazy raw factory runs only after the independent push gate admits the package.
- */
+/** 应用装配观察者，受授权的观察者才调用系统正文读取。 */
 object NotificationPushSource {
     @Volatile private var observer: NotificationPushObserver? = null
     private val sourceLock = Any()
@@ -33,16 +29,35 @@ object NotificationPushSource {
     /** Reconcile currently active OS notifications after login/configuration/process recovery. */
     fun captureActive() {
         val capture = synchronized(sourceLock) { activeSource?.second } ?: return
-        try { NotificationCollectionAccess.capture(capture) } catch (_: Exception) { lastIssue = NotificationPushSourceIssue.CAPTURE_FAILED }
+        captureWithDiagnostics { NotificationCollectionAccess.capture(capture) }
     }
 
-    internal fun posted(packageName: String, raw: (includeContent: Boolean) -> RawNotification) {
+    internal fun posted(packageName: String, raw: () -> RawNotification) {
         val target = observer ?: return
+        captureWithDiagnostics {
+            target.capture(packageName) {
+                if (observer !== target) return@capture null
+                raw().takeIf { observer === target }
+            }
+        }
+    }
+
+    private fun captureWithDiagnostics(capture: () -> Unit) {
         try {
-            if (!target.accepts(packageName)) return
-            val notification = raw(target.includesContent())
-            // Extraction can race logout, revocation, or observer replacement.
-            if (observer === target && target.accepts(packageName)) target.onPosted(notification)
-        } catch (_: Exception) { lastIssue = NotificationPushSourceIssue.CAPTURE_FAILED }
+            capture()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: IllegalStateException) {
+            recordFailure(failure)
+        } catch (failure: IllegalArgumentException) {
+            recordFailure(failure)
+        } catch (failure: SecurityException) {
+            recordFailure(failure)
+        }
+    }
+
+    private fun recordFailure(failure: RuntimeException) {
+        lastIssue = NotificationPushSourceIssue.CAPTURE_FAILED
+        Logger.getLogger(NotificationPushSource::class.java.name).fine("PUSH_CAPTURE_FAILED:${failure.javaClass.simpleName}")
     }
 }

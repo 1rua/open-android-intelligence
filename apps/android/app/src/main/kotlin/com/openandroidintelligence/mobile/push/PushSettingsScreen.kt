@@ -4,11 +4,6 @@ import android.util.Log
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -30,25 +25,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-
-@Composable
-internal fun PushSettingsScreen(
-    runtime: DevicePushRuntime,
-    directory: PushTargetDirectory?,
-    modifier: Modifier = Modifier,
-    presentation: SettingsPresentation = SettingsPresentation.SCREEN,
-) {
-    val settings = rememberPushSettings(runtime)
-    val configuration = settings.configuration ?: return
-    Column(
-        modifier.fillMaxWidth().widthIn(max = Dimensions.ReadingWidth).verticalScroll(rememberScrollState())
-            .padding(horizontal = Dimensions.ScreenHorizontal, vertical = Dimensions.SpaceSmall),
-        verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-    ) {
-        NotificationPushSection(configuration, directory, settings.saving, settings.save, presentation)
-        SmsPushSection(configuration, directory, settings.saving, settings.save)
-    }
-}
 
 internal data class PushSettingsState(
     val configuration: PushConfiguration?,

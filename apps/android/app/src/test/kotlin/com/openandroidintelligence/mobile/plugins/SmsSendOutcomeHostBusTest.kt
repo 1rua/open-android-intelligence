@@ -95,7 +95,12 @@ class SmsSendOutcomeHostBusTest {
 
     @Test fun sentSmsResultKeepsCompletedReceiptAndOneSystemSend() = verify(SendCase.SENT)
 
+    @Test fun 手动短信缺省订阅时显示绑定卡且执行使用未改写的请求() = verify(SendCase.SENT, bundled = true, input = DEFAULT_REQUEST)
+
     @Test fun 短信派发落盘后锁屏时不发送且回执保持未开始() = verify(SendCase.LOCK_AFTER_FENCE)
+
+    @Test fun 短信派发落盘期间关闭本机能力时不发送且保留未开始回执() =
+        verify(SendCase.POLICY_REVOKED_DURING_FENCE, bundled = true)
 
     @Test fun 已发送的短信不能凭提供者抛出的未发送异常改写回执() = verify(SendCase.UNTRUSTED_PROOF_AFTER_SEND)
 
@@ -143,15 +148,18 @@ class SmsSendOutcomeHostBusTest {
         }
     }
 
-    private fun verify(scenario: SendCase) = runBlocking {
-        val provider = SmsProbe(EXPLICIT_REQUEST, scenario)
-        withSmsPhone(provider, CapabilityAuthorizationMode.MANUAL) { phone ->
+    private fun verify(scenario: SendCase, bundled: Boolean = false, input: String = EXPLICIT_REQUEST) = runBlocking {
+        val provider = SmsProbe(input, scenario)
+        withSmsPhone(provider, CapabilityAuthorizationMode.MANUAL, bundled) { phone ->
             val observed = OutcomeBus(this, phone, scenario)
             val task = observed.bus.create(phone.access)
-            val request = phone.request(EXPLICIT_REQUEST)
+            val request = phone.request(input)
             runSendCase(phone.access, observed, task, request, provider, scenario)
 
-            val expectedSends = if (scenario == SendCase.LOCK_AFTER_FENCE) 0 else 1
+            val expectedSends = when (scenario) {
+                SendCase.LOCK_AFTER_FENCE, SendCase.POLICY_REVOKED_DURING_FENCE -> 0
+                else -> 1
+            }
             assertTrue(observed.fenceWasPersisted)
             assertEquals(expectedSends, provider.systemSends.get())
             val row = observed.ledger.read { it.values.single { saved -> saved.requestId == request.requestId } }
@@ -229,10 +237,17 @@ class SmsSendOutcomeHostBusTest {
                 "sms-account", "controller", "phone", "sha256:" + "a".repeat(64), "sha256:" + "b".repeat(64)), 1, "connection", 1)
             val confirmations = AtomicInteger()
             val phone = RemotePhoneControlComposition(app, this, host, grants, metadataKeyProvider = TestDocumentKeys,
-                confirmLocally = { _, _, _ -> confirmations.incrementAndGet(); true })
+                confirmLocally = { _, capability, localParameters ->
+                    assertEquals("$SMS_PLUGIN_ID.send", capability)
+                    assertEquals(LOCAL_CONFIRMATION, localParameters)
+                    confirmations.incrementAndGet()
+                    true
+                })
             try {
                 phone.register(access) { true }.use {
-                    verify(SmsPhone(app, phone, access, entry, confirmations))
+                    verify(SmsPhone(app, phone, access, entry, confirmations) {
+                        host.setDeviceCapabilityPolicy(BuiltInDeviceCapability.SMS, CapabilityPolicy(enabled = false))
+                    })
                 }
             } finally { phone.close() }
         } finally {
@@ -284,6 +299,7 @@ class SmsSendOutcomeHostBusTest {
         val access: ControlAccessBinding,
         val entry: VerifiedCapability,
         val confirmations: AtomicInteger,
+        val revokeBundledSms: () -> Unit,
     ) {
         val bus get() = composition.bus
 
@@ -301,6 +317,14 @@ class SmsSendOutcomeHostBusTest {
         private val scope: CoroutineScope, private val phone: SmsPhone, private val scenario: SendCase,
     ) : PhoneControlExecutor by phone.composition {
         private val persistence = FileEncryptedOutboxPersistence(File(phone.app.noBackupFilesDir, "sms-outcome-test.enc"))
+        private var beforeFenceWrite: (() -> Unit)? = null
+        private val observedPersistence = object : EncryptedOutboxPersistence by persistence {
+            override fun write(ciphertext: ByteArray) {
+                // 在派发事务内撤销真实设置，账本仍要写入并同步到磁盘。
+                beforeFenceWrite?.invoke()
+                persistence.write(ciphertext)
+            }
+        }
         private val keyguard = shadowOf(phone.app.getSystemService(KeyguardManager::class.java))
         val ledger = reopenLedger()
         val bus = createBus(ledger)
@@ -309,7 +333,7 @@ class SmsSendOutcomeHostBusTest {
 
         fun unlock() = keyguard.setKeyguardLocked(false)
 
-        fun reopenLedger() = ControlMetadataStore(AesGcmEncryptedBlobStore(persistence, SecretKeySpec(ByteArray(32) { 23 }, "AES")))
+        fun reopenLedger() = ControlMetadataStore(AesGcmEncryptedBlobStore(observedPersistence, SecretKeySpec(ByteArray(32) { 23 }, "AES")))
 
         fun createBus(store: ControlMetadataStore) = PhoneControlBus(scope, store, this, phone.bus.strings)
 
@@ -317,7 +341,8 @@ class SmsSendOutcomeHostBusTest {
             phone.composition.execute(context.copy(consumeSmsSendEffect = { observePersistedFence(context) }), operation)
 
         private fun observePersistedFence(context: PhoneExecutionContext) {
-            context.consumeSmsSendEffect()
+            if (scenario == SendCase.POLICY_REVOKED_DURING_FENCE) beforeFenceWrite = phone.revokeBundledSms
+            try { context.consumeSmsSendEffect() } finally { beforeFenceWrite = null }
             val row = ledger.read { rows -> rows.values.single { it.requestId == context.scope.requestId } }
             fenceWasPersisted = row.state == ControlRequestState.RUNNING && row.executionFence
             // 锁屏发生在派发许可持久化之后、发送端口执行之前。
@@ -343,12 +368,12 @@ class SmsSendOutcomeHostBusTest {
             invocations.incrementAndGet()
             assertArrayEquals(expectedInput, input)
             assertEquals(SUBSCRIPTION_BINDING, currentCoroutineContext()[SmsSendSubscriptionBinding]?.binding)
-            requireNotNull(context.beforeSystemEffect).invoke(input)
+            requireNotNull(context.beforeSystemEffect).invoke(input) {}
             systemSends.incrementAndGet()
             dispatched.complete(Unit)
             return when (scenario) {
                 SendCase.BUDGET_AFTER_DISPATCH, SendCase.CANCEL_AFTER_DISPATCH -> awaitCancellation()
-                SendCase.UNTRUSTED_PROOF_AFTER_SEND -> throw SmsSendBackgroundPermissionDeniedBeforeSystemEffect()
+                SendCase.UNTRUSTED_PROOF_AFTER_SEND -> throw SmsSendDeniedBeforeSystemEffect("LOCAL_AUTHORIZATION_CHANGED")
                 SendCase.SYSTEM_UNKNOWN -> sendResult(unknown = true)
                 else -> sendResult(unknown = false)
             }
@@ -362,7 +387,8 @@ class SmsSendOutcomeHostBusTest {
     }
 
     private enum class SendCase {
-        SENT, SYSTEM_UNKNOWN, LOCK_AFTER_FENCE, UNTRUSTED_PROOF_AFTER_SEND, BUDGET_AFTER_DISPATCH, CANCEL_AFTER_DISPATCH,
+        SENT, SYSTEM_UNKNOWN, LOCK_AFTER_FENCE, POLICY_REVOKED_DURING_FENCE, UNTRUSTED_PROOF_AFTER_SEND,
+        BUDGET_AFTER_DISPATCH, CANCEL_AFTER_DISPATCH,
     }
 
     private fun smsCancelRequest(targetId: String) = ControlRequestParser.parse(Json.canonical(Json.of(mapOf(
@@ -373,8 +399,9 @@ class SmsSendOutcomeHostBusTest {
         val (state, execution, errorCode) = when (scenario) {
             SendCase.SENT -> Triple(ControlRequestState.COMPLETED, ControlExecutionStatus.SUCCEEDED, null)
             SendCase.LOCK_AFTER_FENCE -> Triple(ControlRequestState.DENIED, ControlExecutionStatus.NOT_STARTED, "BACKGROUND_PERMISSION_REQUIRED")
+            SendCase.POLICY_REVOKED_DURING_FENCE -> Triple(ControlRequestState.DENIED, ControlExecutionStatus.NOT_STARTED, "LOCAL_AUTHORIZATION_CHANGED")
             SendCase.SYSTEM_UNKNOWN -> unknownReceipt("SMS_SEND_OUTCOME_UNKNOWN")
-            SendCase.UNTRUSTED_PROOF_AFTER_SEND -> unknownReceipt("BACKGROUND_PERMISSION_REQUIRED")
+            SendCase.UNTRUSTED_PROOF_AFTER_SEND -> unknownReceipt("CAPABILITY_DENIED")
             SendCase.BUDGET_AFTER_DISPATCH -> unknownReceipt("CONTROL_EXECUTION_FAILED")
             SendCase.CANCEL_AFTER_DISPATCH -> unknownReceipt("CONTROL_REQUEST_CANCELLED")
         }
@@ -411,9 +438,10 @@ class SmsSendOutcomeHostBusTest {
     }
 
     private companion object {
-        const val SUBSCRIPTION_BINDING = "sim:2:card-outcome-test"
+        const val SUBSCRIPTION_BINDING = "2:0:7:65"
         // 测试远程参数按规范排序，以字节比较判断宿主有无填入缺省字段。
         const val DEFAULT_REQUEST = """{"recipient":"+15550001","text":"短信私密正文"}"""
         const val EXPLICIT_REQUEST = """{"recipient":"+15550001","subscriptionId":2,"text":"短信私密正文"}"""
+        const val LOCAL_CONFIRMATION = """{"boundSubscriptionId":2,"recipient":"+15550001","text":"短信私密正文"}"""
     }
 }

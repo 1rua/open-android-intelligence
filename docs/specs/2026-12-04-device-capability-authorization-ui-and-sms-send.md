@@ -46,9 +46,9 @@
 | 页面 | 顶部「已开启」条件 | 底部权限入口 |
 | --- | --- | --- |
 | 屏幕 | 总开关开启，无障碍服务及读屏、截图提供者就绪。手动和自动再检查控制提供者。 | 无障碍服务 |
-| 短信 | 总开关开启。只读仅检查 `READ_SMS` 和短信读取提供者。手动和自动另外检查 `SEND_SMS`、`READ_PHONE_STATE` 和短信发送提供者。 | 短信读取、短信发送、短信 SIM 卡核验。发送权限仅参与发送档位的生效判定。 |
+| 短信 | 总开关开启。只读检查 `READ_SMS` 和短信读取提供者。手动和自动再检查 `SEND_SMS`、`READ_PHONE_STATE` 和短信发送提供者。手动还要求无障碍服务已连接并注册本机确认窗口。 | 只读显示「读取短信」。手动和自动增加「发送短信」与「读取电话状态」。手动再增加「无障碍服务」，用于显示本机确认窗口。 |
 | 通知 | 总开关开启，通知能力及系统通知使用权就绪。读取应用白名单的数量独立于顶部状态。 | 通知使用权 |
-| 通话 | 总开关开启，通话记录提供者及 `READ_CALL_LOG` 就绪。 | 通话记录读取 |
+| 通话 | 总开关开启，通话记录提供者及 `READ_CALL_LOG` 就绪。 | 读取通话记录 |
 
 ## 通知读取
 
@@ -60,7 +60,7 @@
 
 - 显式传入 `subscriptionId` 时，仅使用该有效且活动的订阅。无效值、不可用或已替换的卡导致派发前拒绝。仅字段缺省时才解析系统默认短信订阅。默认订阅缺失或无效时也拒绝发送。
 - Android 绑定实际选中的订阅，并由 `AndroidSmsManagerPort` 路由到同一张卡。手动模式在本机确认前绑定，自动模式在执行前绑定。系统调用前复核该绑定及默认卡选择是否仍然有效，默认卡选择只对缺省请求生效。短信页只提供系统权限入口，双卡选择由远程请求或 Android 系统设置决定。
-- 只读模式在进入发送端口前拒绝发送。手动模式以本机确认批准本次收件人、正文和实际订阅。自动模式在策略与权限就绪时免逐次确认。两种发送模式均校验实际调用身份、任务会话、本机授权代次、`SEND_SMS`、`READ_PHONE_STATE`、适用的后台授权和系统副作用栅栏。
+- 只读模式在进入发送端口前拒绝发送。手动模式在现有本机窗口展示收件人、已绑定的 SIM 订阅号和完整可滚动正文，一次确认只批准本次请求。缺省订阅时，订阅号取自本次请求已绑定的系统默认短信卡。自动模式在策略与权限就绪时免逐次确认。两种发送模式均校验实际调用身份、任务会话、本机授权代次、`SEND_SMS`、`READ_PHONE_STATE`、适用的后台授权和系统副作用栅栏。
 - 每个请求最多进入一次系统发送。发送结果以真实系统分段回调为准。已派发后缺少完整回执、取消或中断且无法证明结果时保留 `outcome_unknown`，用原请求 ID 查回执。
 
 Agent 可按需读取收件箱短信，使用请求级筛选。读取结果和授权推送始终包含正文。
@@ -73,7 +73,7 @@ Agent 可按需读取收件箱短信，使用请求级筛选。读取结果和�
 - 通知推送使用自身的应用白名单，页面只显示选择入口与数量。不选应用时不采集推送事件。应用命中且标题或正文命中任一关键词时推送，匹配忽略大小写。关键词列表为空时推送已选应用的全部通知。
 - 短信推送在「全部」「关键词」「电话号码」中单选。「全部」隐藏输入区，其他模式仅显示对应标签输入区。显式选择关键词或电话号码且列表为空时无匹配。
 - 关键词与电话号码共用单行输入框和「添加」操作。一次添加一条，去除首尾空白、忽略空白输入并去重。标签可单条删除。
-- 通知和短信事件始终包含正文。采集和投递仍受本机策略、真实系统权限、配置授权代次及精确目标约束。
+- 通知和短信事件始终包含正文。能力总开关关闭时暂停相应采集、投递和取件，已配置的筛选和目标仍保留。开启后仍按真实系统权限、配置授权代次及精确目标校验。
 
 ### 推送目标
 
@@ -82,6 +82,7 @@ Agent 可按需读取收件箱短信，使用请求级筛选。读取结果和�
 - 每类推送可以同时选择多个 Host 的多个 Agent。每个 Host 下的同一个 Agent 最多选一个会话，选择另一个会话即替换该 Agent 的选中项。配置层按稳定身份校验该约束。
 - 每次投递精确寻址已选会话。离线保留原配置及仍有资格的待确认投递，回到相同可信目标才恢复投递。已排队内容绑定原目标，配置变更、撤销或身份不符按现有授权规则处理。
 - 固定版 Remote Server 为每个 Client 设备保留一条数据链路。手机首次展开在线 Host 时，在当前账号下以 Virtual Host 的有效设备票据通过 `register-owned-role` 登记推送专用 Client。已有有效 Virtual Host 的用户可沿用当前登录。专用 Client 顺序访问多个 Host，每次查目录或投递后释放连接。Host 须达到固定上游的多 Client 版本门槛 `0.2.15`。目录请求失败在对应分支显示「不可用」。
+- 发送连接请求前，专用 Client 在控制握手完成后再次核验 Host 在线版本和公钥。固定版服务端的连接请求只携带 Host 标识和传输方式。Host 在最后一次核验后降级重连时，要彻底防止替换其他 Client，仍需要服务端在受理连接时原子校验版本。
 - 推送 Client 使用普通 Remote Client 的账号权限，独立密钥、设备访问与续期票据、Host 公钥绑定以及账号代次受本机加密凭据仓保护。账号级登录票据只用于现有登录登记流程。退出或切换账号停止在途推送，并原子清除专用 Client 的本机票据和 Host 公钥绑定。安装密钥加密保留，供同账号下次登记同一个设备。账号设备列表仍可查看或撤销该设备；服务端撤销该设备后，使用同一设备 ID 的连接与续期失败，原目标和队列继续绑定原身份。
 - Android 保存稳定身份、显示名称及加密队列。投递到 Agent 会话的 prompt 仅含事件引用。首次取件须在手机本机把实际认证的来访 Client 绑定到完整会话目标，同一主体读取后按精确事件和摘要 ACK。ACK 与正文清理原子提交，重复 ACK 只返回原元数据。详见 [取件与 ACK 契约](../contracts/oai-control-rpc-v1.md#2-唯一请求格式与操作映射)。
 
@@ -103,14 +104,15 @@ Agent 可按需读取收件箱短信，使用请求级筛选。读取结果和�
 | 授权模式 | 只读／手动／自动 | Read-only / Manual / Automatic |
 | 模式简述 | 只允许读取。／操作前需要确认。／在权限就绪时自动执行。 | Reading only. / Confirm before each operation. / Run automatically when permissions are ready. |
 | 通知读取范围 | 通知读取范围／选择应用／已选择 N 个应用 | Notification reading scope / Select apps / N apps selected |
-| 应用列表 | 搜索应用名称或包名／取消全选／全选／反选／没有匹配的应用／不可用 | Search by app name or package / Deselect all / Select all / Invert selection / No matching apps / Unavailable |
+| 应用列表 | 搜索应用名称或包名／取消全选／全选／反选／没有匹配的应用／不可用／关闭／重试 | Search by app name or package / Deselect all / Select all / Invert selection / No matching apps / Unavailable / Close / Retry |
 | 主动推送 | 通知主动推送／短信主动推送 | Notification proactive delivery / SMS proactive delivery |
 | 筛选选项与操作 | 全部／关键词／电话号码／添加／移除〈标签〉 | All / Keywords / Phone numbers / Add / Remove ‹tag› |
 | 目标树 | 推送目标／离线／不可用 | Delivery targets / Offline / Unavailable |
 | 目标树无名称时 | 未命名主机／未命名 Agent／未命名工作区 | Unnamed host / Unnamed agent / Unnamed workspace |
 | Android 系统权限 | 无障碍服务／读取短信／发送短信／读取电话状态／通知使用权／读取通话记录 | Accessibility service / Read SMS / Send SMS / Read phone state / Notification access / Read call history |
 | 系统权限卡状态及按钮 | 已就绪／未开启／打开系统设置 | Ready / Not enabled / Open system settings |
-| 手动发送确认 | 确认发送短信／系统默认短信卡／收件人／SIM 订阅／正文预览（共 N 字） | Confirm SMS / Default SMS SIM / Recipient / SIM subscription / Message preview (N characters) |
+| 备份恢复预览中的通知项目 | 通知读取范围（N 个应用） | Notification reading scope (N apps) |
+| 手动发送确认 | 确认发送短信／收件人／SIM 订阅号／正文 | Confirm SMS / Recipient / SIM subscription ID / Message |
 | 首次授权取件 | 授权此设备读取这个目标的推送／来访设备指纹／主机指纹／主机／Agent／工作区／会话／未命名 | Allow this device to read deliveries for this target / Recipient fingerprint / Host fingerprint / Host / Agent / Workspace / Session / Unnamed |
 
 文案审阅包括上表及资源中的完整标点和占位符。设置页见 [简体中文](../../apps/android/ui-resources/src/main/res/values/strings_capabilities.xml) 与 [English](../../apps/android/ui-resources/src/main/res/values-en/strings_capabilities.xml)。本机确认见 [简体中文](../../apps/android/screen-control/src/main/res/values/strings_remote_phone.xml) 与 [English](../../apps/android/screen-control/src/main/res/values-en/strings_remote_phone.xml)。

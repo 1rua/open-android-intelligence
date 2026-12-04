@@ -59,10 +59,10 @@ class SmsSendPluginHostTest {
         var secondDenial: String? = null
         val provider = object : KernelPrimitiveProvider {
             override val primitiveId = "kernel.sms.send"
-            override fun confirmationBinding(input: ByteArray) = "sim:2:card-for-repeat-test"
+            override fun confirmationBinding(input: ByteArray) = "2:card-for-repeat-test"
             override suspend fun invoke(context: LocalGrantContext, input: ByteArray): ByteArray {
                 primitiveCalls++
-                try { requireNotNull(context.beforeSystemEffect).invoke(input) }
+                try { requireNotNull(context.beforeSystemEffect).invoke(input) {} }
                 catch (failure: CapabilityDenied) { secondDenial = failure.primitive; throw failure }
                 val sent = CompletableDeferred<Int>()
                 // 替身系统立即同步返回发送成功；第二次调用也能立即成功，故只能由授权边界阻止。
@@ -145,7 +145,7 @@ class SmsSendPluginHostTest {
         val old = KernelPrimitiveRegistry.provider("kernel.sms.send")
         val handler = Thread.getDefaultUncaughtExceptionHandler()
         val request = """{"recipient":"+15550001","text":"敏感正文"}"""
-        var subscription = "sim:2:card-a"
+        var subscription = "2:card-a"
         var sends = 0
         var beforeFinal: () -> Unit = {}
         val provider = object : KernelPrimitiveProvider {
@@ -153,9 +153,9 @@ class SmsSendPluginHostTest {
             override fun confirmationBinding(input: ByteArray) = subscription
             override suspend fun invoke(context: LocalGrantContext, input: ByteArray): ByteArray {
                 assertArrayEquals(request.encodeToByteArray(), input)
-                assertEquals("sim:2:card-a", currentCoroutineContext()[SmsSendSubscriptionBinding]?.binding)
+                assertEquals("2:card-a", currentCoroutineContext()[SmsSendSubscriptionBinding]?.binding)
                 beforeFinal()
-                requireNotNull(context.beforeSystemEffect).invoke(input)
+                requireNotNull(context.beforeSystemEffect).invoke(input) {}
                 sends++
                 return """{"status":"sent","segmentCount":1,"sentSegments":1,"failedSegments":0}""".encodeToByteArray()
             }
@@ -182,9 +182,9 @@ class SmsSendPluginHostTest {
                 assertTrue(runCatching { host.invokeRemote(entry, changed, "sms-request-a", remote, beforeSystemEffect = {}) }.isFailure)
                 assertEquals(1, sends)
                 assertEquals(CapabilityAuthorization.AwaitingConfirmation, host.requestRemoteAuthorization("sms-request-b", entry, params, remote))
-                subscription = "sim:2:card-b"
+                subscription = "2:card-b"
                 assertTrue(runCatching { host.approveRemoteRequest("sms-request-b", entry, params, remote) }.isFailure)
-                subscription = "sim:2:card-a"
+                subscription = "2:card-a"
                 host.requestRemoteAuthorization("sms-request-c", entry, params, remote)
                 host.approveRemoteRequest("sms-request-c", entry, params, remote)
                 beforeFinal = { kernel.emergencyStop("sms-stop") }

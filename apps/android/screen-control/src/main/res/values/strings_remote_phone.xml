@@ -5,8 +5,7 @@
     <string name="remote_phone_deny">拒绝</string>
     <string name="remote_phone_stop">立即停止</string>
     <string name="remote_phone_sms_confirmation_title">确认发送短信</string>
-    <string name="remote_phone_sms_default_sim">系统默认短信卡</string>
-    <string name="remote_phone_sms_confirmation">收件人：%1$s\nSIM 订阅：%2$s\n正文预览（共 %4$d 字）：\n%3$s</string>
+    <string name="remote_phone_sms_confirmation">收件人：%1$s\nSIM 订阅号：%2$d\n正文：\n%3$s</string>
     <string name="remote_phone_push_recipient_title">授权此设备读取这个目标的推送</string>
     <string name="remote_phone_push_unnamed_target">未命名</string>
     <string name="remote_phone_push_recipient_confirmation">来访设备指纹：%1$s\n主机指纹：%2$s\n主机：%3$s\nAgent：%4$s\n工作区：%5$s\n会话：%6$s</string>

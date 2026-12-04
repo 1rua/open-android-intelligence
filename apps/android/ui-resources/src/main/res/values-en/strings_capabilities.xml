@@ -36,6 +36,8 @@
     <string name="capability_permission_call_log">Read call history</string>
     <string name="capability_permission_accessibility">Accessibility service</string>
     <string name="capability_app_search">Search by app name or package</string>
+    <string name="capability_apps_close">Close</string>
+    <string name="capability_apps_retry">Retry</string>
     <string name="capability_apps_clear_selection">Deselect all</string>
     <string name="capability_apps_select_all">Select all</string>
     <string name="capability_apps_invert_selection">Invert selection</string>

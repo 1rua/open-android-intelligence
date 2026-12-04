@@ -56,7 +56,7 @@ class NotificationPushScopeSettingsTest {
         val row = compose.onNodeWithTag(appTag)
         row.assertIsOff().performClick().assertIsOn()
         assertEquals(setOf(mail), config.value.notifications.scope.packageIds)
-        compose.onNodeWithContentDescription(context.getString(UiR.string.common_action_close)).performClick()
+        compose.onNodeWithContentDescription(context.getString(UiR.string.capability_apps_close)).performClick()
         compose.onNodeWithText("示例邮件").assertDoesNotExist()
         compose.onNodeWithText(context.getString(UiR.string.capability_notification_select_apps, 1), substring = true).assertExists()
         compose.onNodeWithTag("notification-select-apps").performClick()

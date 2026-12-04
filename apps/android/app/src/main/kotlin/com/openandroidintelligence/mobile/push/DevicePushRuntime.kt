@@ -3,7 +3,7 @@ package com.openandroidintelligence.mobile.push
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.control.remote.ControlOperation
 import com.openandroidintelligence.control.remote.RemoteControlPrincipal
-import com.openandroidintelligence.gateway.schema.JsonFields
+import com.openandroidintelligence.kernel.NativePushDeliveryPolicy
 import com.openandroidintelligence.kernel.SmsScopeMatcher
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -11,15 +11,16 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
+import java.io.IOException
+import java.util.logging.Logger
 
 /**
- * Installation-owned push authority. Blocking capture/configuration methods must run on IO.
- * No passive-read grant is consulted. A fresh process always starts logged out; composition
- * must report the actual login state and supply an authenticated transport before delivery.
+ * 本机推送运行时。采集与加密队列操作由 IO 调用，账号由真实会话状态提供。
+ * 安装级读取决定和推送筛选各自生效，新进程在同步账号之前不采集或投递。
  */
 class DevicePushRuntime(
     private val store: EncryptedPushStateStore,
@@ -65,10 +66,9 @@ class DevicePushRuntime(
     }
 
     /** 仅配置与白名单参与授权摘要，入队、固定reader或ACK清理不会伪装成用户撤销。 */
-    internal fun authorizationDigest(): String = synchronized(lock) {
-        checkHealthy()
+    private fun authorizationDigest(): String {
         val bytes = PushStateCodec.encodeAuthorization(state)
-        try { "sha256:"+java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) } }
+        return try { "sha256:"+java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) } }
         finally { bytes.fill(0) }
     }
 
@@ -84,8 +84,8 @@ class DevicePushRuntime(
             val remoteRevocations = mutableListOf<Pair<PushEndpoint, String>>()
             var revoked = 0L
             val events = state.events.mapNotNull { queued ->
-                val allowed = permitsQueued(queued, nextConfig)
-                val endpoints = endpoints(nextConfig, queued.event.kind)
+                val allowed = nextConfig.permitsQueued(queued)
+                val endpoints = nextConfig.endpointsFor(queued.event.kind)
                 val targets = queued.targets.filterKeys { allowed && it in endpoints }
                 remoteRevocations += (queued.targets.keys - targets.keys).map { it to queued.event.eventId }
                 revoked += queued.targets.size - targets.size
@@ -108,7 +108,7 @@ class DevicePushRuntime(
                 "PUSH_CAPACITY_BELOW_CURRENT_USAGE"
             }
             if (next != state) commit(next)
-            cancellations = active.filter { !authorized(it.delivery, it.loginEpoch) }
+            cancellations = active.filter { !authorized(it.delivery, it.loginEpoch, it.readAuthorizationRevision) }
             snapshot = snapshotLocked()
             notifyCleanup = state.revocations.isNotEmpty()
         }
@@ -152,6 +152,12 @@ class DevicePushRuntime(
         if (hasLoggedInAccount) wakeWork()
     }
 
+    internal fun onInstallationPolicyChanged() {
+        val stale = synchronized(lock) { active.filterNot { permittedRevision(it.delivery.event.kind, it.readAuthorizationRevision) } }
+        cancel(stale)
+        wakeWork()
+    }
+
     /** Remote 单活动账号的持久代次变化会取消旧尝试，但不改投已经入队的目标。 */
     fun onRemoteAccountChanged(origin: String?, accountId: String?, epoch: Long?) {
         val next=if (origin != null && accountId != null && epoch != null) Triple(origin,accountId,epoch) else null
@@ -171,18 +177,17 @@ class DevicePushRuntime(
         remoteAccount == Triple(it.origin,it.accountId,it.accountEpoch)
     } == true
 
-    fun isCollectionAllowed(kind: PushKind): Boolean = synchronized(lock) {
-        healthy && loggedIn && systemAccess.isGranted(kind) && when (kind) {
-            PushKind.NOTIFICATION -> state.configuration.notifications.let { it.enabled && it.endpoints.any(::accountPermits) && it.scope.packageIds.isNotEmpty() }
-            PushKind.SMS -> state.configuration.sms.let { it.enabled && it.endpoints.any(::accountPermits) &&
-                SmsScopeMatcher.hasConditions(it.scope.mode, it.scope.senderAddresses, it.scope.keywords) }
-        }
+    fun isCollectionAllowed(kind: PushKind): Boolean = collectionRevision(kind) != null
+
+    internal fun collectionRevision(kind: PushKind, packageName: String? = null): PushCollectionRevision? = synchronized(lock) {
+        if (!healthy || !loggedIn || !state.configuration.allowsCollection(kind, packageName, ::accountPermits)) return@synchronized null
+        systemAccess.authorizationRevision(kind)?.let { PushCollectionRevision(it, loginEpoch, state.authorizationGeneration) }
     }
 
-    fun onNotification(notification: PushNotification): PushCaptureResult = synchronized(lock) {
+    fun onNotification(notification: PushNotification, expectedRevision: PushCollectionRevision? = null): PushCaptureResult = synchronized(lock) {
         checkHealthy()
         if (!loggedIn) return@synchronized PushCaptureResult(PushCaptureStatus.LOGGED_OUT)
-        if (!systemAccess.isGranted(PushKind.NOTIFICATION)) return@synchronized PushCaptureResult(PushCaptureStatus.DISABLED)
+        if (!currentCollectionRevision(PushKind.NOTIFICATION, expectedRevision)) return@synchronized PushCaptureResult(PushCaptureStatus.DISABLED)
         val settings = state.configuration.notifications
         if (!settings.enabled || settings.endpoints.isEmpty()) return@synchronized PushCaptureResult(PushCaptureStatus.DISABLED)
         if (!settings.scope.matches(notification.packageName, notification.title, notification.body)) {
@@ -205,10 +210,11 @@ class DevicePushRuntime(
         ), record, eligible)
     }.also { if (it.status == PushCaptureStatus.ENQUEUED) wakeWork() }
 
-    fun onSms(sms: PushSms, expectedScope: SmsPushScope? = null): PushCaptureResult = synchronized(lock) {
+    fun onSms(sms: PushSms, expectedScope: SmsPushScope? = null, expectedRevision: PushCollectionRevision? = null): PushCaptureResult = synchronized(lock) {
         checkHealthy()
         if (!loggedIn) return@synchronized PushCaptureResult(PushCaptureStatus.LOGGED_OUT)
-        if (!systemAccess.isGranted(PushKind.SMS)) return@synchronized PushCaptureResult(PushCaptureStatus.DISABLED)
+        if (!currentCollectionRevision(PushKind.SMS, expectedRevision))
+            return@synchronized PushCaptureResult(PushCaptureStatus.DISABLED)
         val settings = state.configuration.sms
         if (expectedScope != null && expectedScope != settings.scope)
             return@synchronized PushCaptureResult(PushCaptureStatus.OUT_OF_SCOPE)
@@ -238,9 +244,11 @@ class DevicePushRuntime(
     fun smsCursor(): PushSmsCursor? = synchronized(lock) { checkHealthy(); state.smsCursor }
 
     /** A rejected native row has no payload, but its scan position must still be durable. */
-    fun advanceSmsCursor(cursor: PushSmsCursor, expectedScope: SmsPushScope): Boolean = synchronized(lock) {
+    fun advanceSmsCursor(cursor: PushSmsCursor, expectedScope: SmsPushScope, expectedRevision: PushCollectionRevision? = null): Boolean = synchronized(lock) {
         checkHealthy()
-        if (state.configuration.sms.scope != expectedScope || !isCollectionAllowed(PushKind.SMS)) return@synchronized false
+        val revision = collectionRevision(PushKind.SMS)
+        if (state.configuration.sms.scope != expectedScope || revision == null ||
+            (expectedRevision != null && expectedRevision != revision)) return@synchronized false
         if (state.smsCursor == null || cursor > state.smsCursor!!) commit(state.copy(smsCursor = cursor))
         true
     }
@@ -273,12 +281,9 @@ class DevicePushRuntime(
     }
 
     /** 消费已移除队列行，但回执交付仍须服从当前账号、系统权限、范围与目标白名单。 */
-    internal fun consumedReceiptCurrent(delivery: PushDelivery,deliveryId: String): Boolean = synchronized(lock) {
-        healthy && loggedIn && accountPermits(delivery.endpoint) && systemAccess.isGranted(delivery.event.kind) &&
-            delivery.endpoint in endpoints(state.configuration,delivery.event.kind) && now() < delivery.event.expiresAtEpochMs &&
-            state.remoteRecipients[delivery.endpoint]?.let { it.active && it.configurationDigest == authorizationDigest() } == true &&
-            state.remoteReceipts[deliveryId]?.let { it.consumed && it.endpoint == delivery.endpoint && it.eventId == delivery.event.eventId &&
-                it.kind == delivery.event.kind } == true
+    internal fun consumedReceiptCurrent(delivery: PushDelivery,deliveryId: String,expectedRevision: Long? = null): Boolean = synchronized(lock) {
+        deliveryRouteCurrent(delivery, expectedRevision) && hasActiveRecipient(delivery.endpoint) &&
+            state.remoteReceipts[deliveryId]?.isConsumedFor(delivery) == true
     }
 
     internal fun remoteDispatchState(deliveryId: String,next: String) = synchronized(lock) {
@@ -298,14 +303,14 @@ class DevicePushRuntime(
     /** 无授权时只生成本机确认上下文；公开引用或同账号来访不会写入收件绑定。 */
     internal fun recipientApproval(operation: ControlOperation.Delivery,reader: RemoteControlPrincipal): RemotePushRecipientApproval? = synchronized(lock) {
         val receipt=verifyRemoteReceipt(operation.deliveryId,operation.eventId,operation.payloadDigest,reader)
-        requireRemoteEnabled(receipt)
+        val revision = requireRemoteEnabled(receipt)
         val existing=state.remoteRecipients[receipt.endpoint]
         if (existing?.active == true) {
             check(existing.principalKey == reader.storageKey && existing.configurationDigest == authorizationDigest()) { "PUSH_RECIPIENT_MISMATCH" }
             return@synchronized null
         }
         check(!operation.acknowledge && !receipt.consumed) { "PUSH_RECIPIENT_CONFIRMATION_REQUIRED" }
-        RemotePushRecipientApproval(receipt.deliveryId,receipt.eventId,receipt.payloadDigest,receipt.endpoint,reader,authorizationDigest())
+        RemotePushRecipientApproval(receipt.deliveryId,receipt.eventId,receipt.payloadDigest,receipt.endpoint,reader,authorizationDigest(),revision)
     }
 
     /** pending不授信；authority复核后的active提交是本机批准的线性化点。 */
@@ -314,7 +319,7 @@ class DevicePushRuntime(
         check(authorizationDigest() == approval.configurationDigest) { "PUSH_AUTHORIZATION_CHANGED" }
         val receipt=verifyRemoteReceipt(approval.deliveryId,approval.eventId,approval.payloadDigest,approval.reader)
         check(receipt.endpoint == approval.endpoint && !receipt.consumed) { "PUSH_RECEIPT_SCOPE_MISMATCH" }
-        requireRemoteEnabled(receipt)
+        check(requireRemoteEnabled(receipt) == approval.readAuthorizationRevision) { "PUSH_AUTHORIZATION_CHANGED" }
         val binding=RemotePushRecipientBinding(approval.reader.storageKey,approval.configurationDigest)
         val old=state.remoteRecipients[approval.endpoint]
         check(old?.active != true || old == binding) { "PUSH_RECIPIENT_MISMATCH" }
@@ -323,7 +328,7 @@ class DevicePushRuntime(
         commit(state.copy(remoteRecipients=state.remoteRecipients+(approval.endpoint to binding.copy(active=false))))
         requireCurrent()
         check(authorizationDigest() == approval.configurationDigest) { "PUSH_AUTHORIZATION_CHANGED" }
-        requireRemoteEnabled(receipt)
+        check(requireRemoteEnabled(receipt) == approval.readAuthorizationRevision) { "PUSH_AUTHORIZATION_CHANGED" }
         // 同锁串行于本机撤销和账号/配置代次变更。此提交成功即批准完成；
         // 此后的外部断连由每次调用的current门禁拒绝，不对成功许可做后验回滚。
         commit(state.copy(remoteRecipients=state.remoteRecipients+(approval.endpoint to binding)))
@@ -346,11 +351,13 @@ class DevicePushRuntime(
         requireCurrent: () -> Unit = {}): String = synchronized(lock) {
         requireCurrent()
         val receipt=requireRemoteRecipient(deliveryId,eventId,payloadDigest,reader)
+        val revision = requireRemoteEnabled(receipt)
         check(!receipt.consumed) { "PUSH_ALREADY_CONSUMED" }
         val queued=state.events.firstOrNull { it.event.eventId == eventId && receipt.endpoint in it.targets } ?: error("PUSH_DELIVERY_REVOKED")
         check(receipt.readerKey == null || receipt.readerKey == reader.storageKey) { "PUSH_RECEIPT_READER_MISMATCH" }
         if (receipt.readerKey == null) commit(state.copy(remoteReceipts=state.remoteReceipts+(deliveryId to receipt.copy(readerKey=reader.storageKey))))
         requireCurrent()
+        check(requireRemoteEnabled(receipt) == revision) { "PUSH_AUTHORIZATION_CHANGED" }
         queued.event.payloadJson
     }
 
@@ -359,6 +366,7 @@ class DevicePushRuntime(
         requireCurrent: () -> Unit = {}): RemotePushReceiptRecord = synchronized(lock) {
         requireCurrent()
         val receipt=requireRemoteRecipient(deliveryId,eventId,payloadDigest,reader)
+        val revision = requireRemoteEnabled(receipt)
         check(receipt.readerKey == reader.storageKey) { "PUSH_RECEIPT_READER_MISMATCH" }
         if (receipt.consumed) return@synchronized receipt
         val events=state.events.mapNotNull { row ->
@@ -367,18 +375,33 @@ class DevicePushRuntime(
         val consumed=receipt.copy(consumed=true)
         commit(state.copy(events=events,remoteReceipts=state.remoteReceipts+(deliveryId to consumed)))
         requireCurrent()
+        check(requireRemoteEnabled(consumed) == revision) { "PUSH_AUTHORIZATION_CHANGED" }
         consumed
     }
 
     /** 缓冲历史、流和产物出队时复核，不通过再次读取来制造隐含授权或重复副作用。 */
-    internal fun requireRemoteDeliveryContent(operation: ControlOperation.Delivery,reader: RemoteControlPrincipal) = synchronized(lock) {
-        val receipt=requireRemoteRecipient(operation.deliveryId,operation.eventId,operation.payloadDigest,reader)
+    internal fun requireRemoteDeliveryContent(operation: ControlOperation.Delivery, reader: RemoteControlPrincipal,
+        expected: NativePushDeliveryPolicy) = synchronized(lock) {
+        val receipt = requireRemoteRecipient(operation.deliveryId, operation.eventId, operation.payloadDigest, reader)
         check(receipt.readerKey == reader.storageKey && (operation.acknowledge || !receipt.consumed)) { "PUSH_DELIVERY_CONTENT_UNAVAILABLE" }
+        val revision = requireRemoteEnabled(receipt)
+        check(policyForRevision(revision) == expected) { "PUSH_AUTHORIZATION_CHANGED" }
     }
 
-    internal fun remoteDeliveryEnabled(operation: ControlOperation.Delivery,reader: RemoteControlPrincipal): Boolean = synchronized(lock) {
-        runCatching { requireRemoteEnabled(verifyRemoteReceipt(operation.deliveryId,operation.eventId,operation.payloadDigest,reader)) }.isSuccess
+    internal fun remoteDeliveryEnabled(operation: ControlOperation.Delivery, reader: RemoteControlPrincipal): Boolean = synchronized(lock) {
+        remoteDeliveryRevision(operation, reader) != null
     }
+
+    internal fun remoteDeliveryPolicy(operation: ControlOperation.Delivery, reader: RemoteControlPrincipal): NativePushDeliveryPolicy = synchronized(lock) {
+        val revision = remoteDeliveryRevision(operation, reader) ?: return@synchronized NativePushDeliveryPolicy("unavailable", false)
+        policyForRevision(revision)
+    }
+
+    private fun policyForRevision(revision: Long) = NativePushDeliveryPolicy("${authorizationDigest()}:$revision", true)
+
+    private fun remoteDeliveryRevision(operation: ControlOperation.Delivery, reader: RemoteControlPrincipal): Long? = runCatching {
+        requireRemoteEnabled(verifyRemoteReceipt(operation.deliveryId, operation.eventId, operation.payloadDigest, reader))
+    }.getOrNull()
 
     private fun nextAuthorizationGeneration(): Long {
         check(state.authorizationGeneration < Long.MAX_VALUE) { "PUSH_AUTHORIZATION_GENERATION_EXHAUSTED" }
@@ -387,19 +410,19 @@ class DevicePushRuntime(
 
     private fun requireRemoteRecipient(id: String,eventId: String,digest: String,reader: RemoteControlPrincipal): RemotePushReceiptRecord {
         val receipt=verifyRemoteReceipt(id,eventId,digest,reader)
-        requireRemoteEnabled(receipt)
         val binding=state.remoteRecipients[receipt.endpoint]
         check(binding != null && binding.active && binding.principalKey == reader.storageKey && binding.configurationDigest == authorizationDigest()) { "PUSH_RECIPIENT_CONFIRMATION_REQUIRED" }
         return receipt
     }
 
-    private fun requireRemoteEnabled(receipt: RemotePushReceiptRecord) {
-        val queued=state.events.firstOrNull { it.event.eventId == receipt.eventId && receipt.endpoint in it.targets }
+    private fun requireRemoteEnabled(receipt: RemotePushReceiptRecord): Long {
         val kind = checkNotNull(receipt.kind)
-        check(loggedIn && accountPermits(receipt.endpoint) && systemAccess.isGranted(kind) && receipt.endpoint in endpoints(state.configuration,kind)) { "PUSH_AUTHORIZATION_CHANGED" }
+        check(loggedIn && accountPermits(receipt.endpoint) && receipt.endpoint in state.configuration.endpointsFor(kind)) { "PUSH_AUTHORIZATION_CHANGED" }
         if (!receipt.consumed) {
-            check(queued != null && authorized(PushDelivery(queued.event,receipt.endpoint),loginEpoch)) { "PUSH_DELIVERY_REVOKED" }
+            val queued = state.events.firstOrNull { it.event.eventId == receipt.eventId && receipt.endpoint in it.targets }
+            check(queued != null && queued.retentionDeadlineEpochMs > now() && state.configuration.permitsQueued(queued)) { "PUSH_DELIVERY_REVOKED" }
         }
+        return checkNotNull(systemAccess.authorizationRevision(kind)) { "PUSH_AUTHORIZATION_CHANGED" }
     }
 
     private fun verifyRemoteReceipt(id: String,eventId: String,digest: String,reader: RemoteControlPrincipal): RemotePushReceiptRecord {
@@ -423,57 +446,68 @@ class DevicePushRuntime(
         connectionDrainLocks.computeIfAbsent(it) { Mutex() }
     } ?: drainLock).withLock {
         require(maxDeliveries in 1..512)
-        val candidates = synchronized(lock) {
-            checkHealthy()
-            maintainLocked()
-            if (!loggedIn) return@withLock deliveryResult(0, 0, 0, 0, paused = true)
-            state.events.asSequence()
-                .flatMap { queued -> queued.targets.keys.asSequence().map { PushDelivery(queued.event, it) } }
-                .filter { endpointAvailable(it.endpoint) && (connectionScope == null ||
-                    it.endpoint.coreInstanceId == connectionScope.first && it.endpoint.accountScope == connectionScope.second) }
-                .take(maxDeliveries).toList()
-        }
-        var attempted = 0
-        var accepted = 0
-        var acknowledged = 0
-        var failures = 0
+        val candidates = deliveryCandidates(maxDeliveries, endpointAvailable, connectionScope)
+        val outcomes = mutableListOf<AttemptOutcome>()
         for (delivery in candidates) {
-            if (!currentCoroutineContext().isActive) throw CancellationException()
-            val outcome = supervisorScope {
-                val epoch = synchronized(lock) { loginEpoch }
-                val task = async(start = CoroutineStart.LAZY) {
-                    withTimeout(attemptTimeoutMs) { attempt(transport, delivery, epoch) }
-                }
-                val attempt = ActiveAttempt(delivery, epoch, task)
-                val registered = synchronized(lock) {
-                    if (authorized(delivery, epoch)) {
-                        advanceDeliveryLocked(delivery)
-                        active += attempt
-                        true
-                    } else false
-                }
-                if (!registered) {
-                    task.cancel()
-                    return@supervisorScope AttemptOutcome.SKIPPED
-                }
-                attempted += 1
-                try {
-                    task.await()
-                } catch (failure: CancellationException) {
-                    if (!currentCoroutineContext().isActive) throw failure
-                    AttemptOutcome.RETRY
-                } catch (_: Exception) {
-                    AttemptOutcome.RETRY
-                } finally { synchronized(lock) { active -= attempt } }
-            }
-            when (outcome) {
-                AttemptOutcome.ACCEPTED -> accepted += 1
-                AttemptOutcome.ACKNOWLEDGED -> acknowledged += 1
-                AttemptOutcome.RETRY -> failures += 1
-                AttemptOutcome.SKIPPED -> Unit
-            }
+            currentCoroutineContext().ensureActive()
+            runAttempt(transport, delivery)?.let(outcomes::add)
         }
-        synchronized(lock) { deliveryResult(attempted, accepted, acknowledged, failures, paused = !loggedIn) }
+        synchronized(lock) {
+            deliveryResult(outcomes.size, outcomes.count { it == AttemptOutcome.ACCEPTED },
+                outcomes.count { it == AttemptOutcome.ACKNOWLEDGED }, outcomes.count { it == AttemptOutcome.RETRY }, paused = !loggedIn)
+        }
+    }
+
+    private fun deliveryCandidates(
+        limit: Int,
+        endpointAvailable: (PushEndpoint) -> Boolean,
+        connectionScope: Pair<String, String>?,
+    ): List<PushDelivery> = synchronized(lock) {
+        checkHealthy()
+        maintainLocked()
+        if (!loggedIn) return@synchronized emptyList()
+        val allowedKinds = PushKind.entries.filter { permittedRevision(it, null) }.toSet()
+        state.events.asSequence().filter { it.event.kind in allowedKinds }
+            .flatMap { queued -> queued.targets.keys.asSequence().map { PushDelivery(queued.event, it) } }
+            .filter { accountPermits(it.endpoint) && it.endpoint.inScope(connectionScope) && endpointAvailable(it.endpoint) }
+            .take(limit).toList()
+    }
+
+    private suspend fun runAttempt(transport: PushTransport, delivery: PushDelivery): AttemptOutcome? = supervisorScope {
+        val epoch = synchronized(lock) { loginEpoch }
+        val revision = systemAccess.authorizationRevision(delivery.event.kind) ?: return@supervisorScope null
+        val task = async(start = CoroutineStart.LAZY) { withTimeout(attemptTimeoutMs) { attempt(transport, delivery, epoch, revision) } }
+        val running = ActiveAttempt(delivery, epoch, revision, task)
+        if (!registerAttempt(running)) {
+            task.cancel()
+            return@supervisorScope null
+        }
+        try {
+            task.await()
+        } catch (cancelled: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            retryAttempt(cancelled)
+        } catch (failure: IllegalStateException) {
+            retryAttempt(failure)
+        } catch (failure: IllegalArgumentException) {
+            retryAttempt(failure)
+        } catch (failure: IOException) {
+            retryAttempt(failure)
+        } finally {
+            synchronized(lock) { active -= running }
+        }
+    }
+
+    private fun retryAttempt(failure: Exception): AttemptOutcome {
+        Logger.getLogger(DevicePushRuntime::class.java.name).fine("PUSH_DELIVERY_RETRY:${failure.javaClass.simpleName}")
+        return AttemptOutcome.RETRY
+    }
+
+    private fun registerAttempt(running: ActiveAttempt): Boolean = synchronized(lock) {
+        if (!authorized(running.delivery, running.loginEpoch, running.readAuthorizationRevision)) return@synchronized false
+        advanceDeliveryLocked(running.delivery)
+        active += running
+        true
     }
 
     private fun advanceDeliveryLocked(delivery: PushDelivery) {
@@ -490,46 +524,53 @@ class DevicePushRuntime(
         ))
     }
 
-    private suspend fun attempt(transport: PushTransport, delivery: PushDelivery, epoch: Long): AttemptOutcome {
+    private suspend fun attempt(transport: PushTransport, delivery: PushDelivery, epoch: Long, revision: Long): AttemptOutcome {
         when (transport.verifyEndpoint(delivery.endpoint)) {
             // Remote discovery describes reachability, not the user's local policy. Even a
             // replaced generation keeps its exact queued targets until user removal or expiry.
             EndpointVerification.UNAVAILABLE, EndpointVerification.REVOKED -> return AttemptOutcome.RETRY
             EndpointVerification.VALID -> Unit
         }
-        val stillAuthorized = { synchronized(lock) { authorized(delivery, epoch) } }
+        val stillAuthorized = { synchronized(lock) { authorized(delivery, epoch, revision) } }
         if (!stillAuthorized()) return AttemptOutcome.SKIPPED
-        val pendingId = synchronized(lock) { state.events.firstOrNull { it.event.eventId == delivery.event.eventId }?.targets?.get(delivery.endpoint) }
+        val pendingId = synchronized(lock) { queuedFor(delivery)?.targets?.get(delivery.endpoint) }
         val receipt = if (pendingId == null) transport.send(delivery, stillAuthorized)
             else transport.poll(delivery, pendingId, stillAuthorized)
-        if (receipt.endpoint != delivery.endpoint || receipt.eventId != delivery.event.eventId ||
-            receipt.deliveryId.isBlank() || receipt.deliveryId.toByteArray().size > 512 ||
-            (pendingId != null && receipt.deliveryId != pendingId)
-        ) return AttemptOutcome.RETRY
-        return synchronized(lock) {
-            // 接收者可能在prompt RPC回执之前已经消费；正文已经原子清理，不能要求旧队列行仍存在。
-            if (receipt.state == PushReceiptState.CONSUMED && epoch == loginEpoch &&
-                consumedReceiptCurrent(delivery,receipt.deliveryId)) return@synchronized AttemptOutcome.ACKNOWLEDGED
-            if (!authorized(delivery, epoch)) return@synchronized AttemptOutcome.SKIPPED
-            val queued = state.events.first { it.event.eventId == delivery.event.eventId }
-            val targets = queued.targets.toMutableMap()
-            when (receipt.state) {
-                PushReceiptState.CONSUMED -> targets.remove(delivery.endpoint)
-                PushReceiptState.ACCEPTED -> targets[delivery.endpoint] = receipt.deliveryId
-                PushReceiptState.MISSING -> targets[delivery.endpoint] = null
-                PushReceiptState.RETRY -> return@synchronized AttemptOutcome.RETRY
+        if (!receipt.matches(delivery, pendingId)) return AttemptOutcome.RETRY
+        return synchronized(lock) { applyReceipt(delivery, receipt, epoch, revision) }
+    }
+
+    private fun applyReceipt(delivery: PushDelivery, receipt: PushReceipt, epoch: Long, revision: Long): AttemptOutcome {
+        // 接收者可能在会话通知返回之前完成 ACK，正文在此前已经原子清理。
+        if (receipt.state == PushReceiptState.CONSUMED && epoch == loginEpoch &&
+            consumedReceiptCurrent(delivery, receipt.deliveryId, revision)) return AttemptOutcome.ACKNOWLEDGED
+        if (!authorized(delivery, epoch, revision)) return AttemptOutcome.SKIPPED
+        return persistReceipt(delivery, receipt)
+    }
+
+    private fun persistReceipt(delivery: PushDelivery, receipt: PushReceipt): AttemptOutcome {
+        val queued = checkNotNull(queuedFor(delivery))
+        val targets = queued.targets.toMutableMap()
+        val outcome = when (receipt.state) {
+            PushReceiptState.CONSUMED -> {
+                targets.remove(delivery.endpoint)
+                AttemptOutcome.ACKNOWLEDGED
             }
-            val events = state.events.mapNotNull {
-                if (it.event.eventId != delivery.event.eventId) it
-                else if (targets.isEmpty()) null else it.copy(targets = targets)
+            PushReceiptState.ACCEPTED -> {
+                targets[delivery.endpoint] = receipt.deliveryId
+                AttemptOutcome.ACCEPTED
             }
-            commit(state.copy(events = events, observedAtEpochMs = now()))
-            when (receipt.state) {
-                PushReceiptState.CONSUMED -> AttemptOutcome.ACKNOWLEDGED
-                PushReceiptState.ACCEPTED -> AttemptOutcome.ACCEPTED
-                else -> AttemptOutcome.RETRY
+            PushReceiptState.MISSING -> {
+                targets[delivery.endpoint] = null
+                AttemptOutcome.RETRY
             }
+            PushReceiptState.RETRY -> return AttemptOutcome.RETRY
         }
+        val events = state.events.mapNotNull {
+            if (it != queued) it else targets.takeIf { updated -> updated.isNotEmpty() }?.let { queued.copy(targets = it) }
+        }
+        commit(state.copy(events = events, observedAtEpochMs = now()))
+        return outcome
     }
 
     private fun enqueue(
@@ -586,70 +627,28 @@ class DevicePushRuntime(
         )
     }
 
-    private fun authorized(delivery: PushDelivery, epoch: Long): Boolean = healthy && loggedIn && epoch == loginEpoch && accountPermits(delivery.endpoint) &&
-        systemAccess.isGranted(delivery.event.kind) &&
-        now() < delivery.event.expiresAtEpochMs && delivery.endpoint in endpoints(state.configuration, delivery.event.kind) &&
-        state.events.any { it.event.eventId == delivery.event.eventId && delivery.endpoint in it.targets &&
-            it.retentionDeadlineEpochMs > now() && permitsQueued(it, state.configuration) }
+    private fun currentCollectionRevision(kind: PushKind, expected: PushCollectionRevision?): Boolean =
+        systemAccess.authorizationRevision(kind)?.let { expected == null || expected == PushCollectionRevision(it, loginEpoch, state.authorizationGeneration) } == true
 
-    private fun permitsQueued(queued: QueuedPushEvent, config: PushConfiguration): Boolean {
-        val payload = JsonFields.obj(Json.parse(queued.event.payloadJson)) ?: throw PushStateUnavailable()
-        val record = JsonFields.obj(JsonFields.field(payload, "record")) ?: throw PushStateUnavailable()
-        return when (queued.event.kind) {
-            PushKind.NOTIFICATION -> config.notifications.let { settings ->
-                settings.enabled && settings.scope.matches(
-                    JsonFields.string(record, "packageName"), JsonFields.string(record, "title"), JsonFields.string(record, "body"),
-                )
-            }
-            PushKind.SMS -> config.sms.let { settings ->
-                settings.enabled && SmsScopeMatcher.matches(settings.scope.mode, settings.scope.senderAddresses, settings.scope.keywords,
-                    JsonFields.string(record, "senderAddress"), JsonFields.string(record, "body"), queued.smsMatchedKeywords)
-            }
-        }
-    }
+    private fun permittedRevision(kind: PushKind, expected: Long?): Boolean =
+        systemAccess.authorizationRevision(kind)?.let { expected == null || expected == it } == true
 
-    private fun endpoints(config: PushConfiguration, kind: PushKind) = when (kind) {
-        PushKind.NOTIFICATION -> if (config.notifications.enabled) config.notifications.endpoints else emptySet()
-        PushKind.SMS -> if (config.sms.enabled) config.sms.endpoints else emptySet()
-    }
+    private fun authorized(delivery: PushDelivery, epoch: Long, expectedRevision: Long? = null): Boolean =
+        epoch == loginEpoch && deliveryRouteCurrent(delivery, expectedRevision) &&
+            queuedFor(delivery)?.let { it.retentionDeadlineEpochMs > now() && state.configuration.permitsQueued(it) } == true
+
+    private fun deliveryRouteCurrent(delivery: PushDelivery, expectedRevision: Long?): Boolean =
+        healthy && loggedIn && accountPermits(delivery.endpoint) && permittedRevision(delivery.event.kind, expectedRevision) &&
+            now() < delivery.event.expiresAtEpochMs && delivery.endpoint in state.configuration.endpointsFor(delivery.event.kind)
+
+    private fun hasActiveRecipient(endpoint: PushEndpoint): Boolean =
+        state.remoteRecipients[endpoint]?.let { it.active && it.configurationDigest == authorizationDigest() } == true
+
+    private fun queuedFor(delivery: PushDelivery): QueuedPushEvent? =
+        state.events.firstOrNull { it.event.eventId == delivery.event.eventId && delivery.endpoint in it.targets }
 
     private fun now() = maxOf(clock.epochMs(), state.observedAtEpochMs,
         startedEpoch + (clock.elapsedMs() - startedElapsed).coerceAtLeast(0))
-
-    // 提前预留真实目标与收件元数据；防重栅栏写入不能挤掉未确认正文。
-    private fun receiptReserve(value: PushStoredState): Int = value.events.sumOf { queued ->
-        queued.targets.entries.sumOf { (endpoint,id) ->
-            (if (id == null) 516 else 512-id.toByteArray().size) +
-                (if (id == null) endpoint.remoteTarget?.let { Json.canonical(it.encodeStored()).toByteArray().size + 768 } ?: 0 else 0)
-        }
-    }
-
-    // Cleanup metadata has an independent bounded reserve; disabling cannot be rejected because
-    // the user chose a smaller body queue. Admission reserves enough space to revoke every target.
-    private fun queueBudgetSize(value: PushStoredState): Int = encodedSize(value.copy(revocations = emptyMap())) + receiptReserve(value)
-
-    private fun hasRevocationCapacity(value: PushStoredState): Boolean {
-        val all = mergeRevocations(value.revocations, value.events.flatMap { queued ->
-            queued.targets.keys.map { it to queued.event.eventId }
-        })
-        if (all.size > MAX_PUSH_REVOCATION_ROUTES || all.values.sumOf { it.size } > MAX_PUSH_REVOCATION_IDS) return false
-        return encodedSize(value.copy(revocations = all)) + receiptReserve(value) <= MAX_PUSH_STATE_BYTES
-    }
-
-    private fun mergeRevocations(
-        existing: Map<PushEndpoint, Set<String>>,
-        additions: List<Pair<PushEndpoint, String>>,
-    ): Map<PushEndpoint, Set<String>> {
-        if (additions.isEmpty()) return existing
-        val result = existing.mapValuesTo(linkedMapOf()) { it.value.toMutableSet() }
-        additions.forEach { (endpoint, eventId) -> result.getOrPut(endpoint) { linkedSetOf() }.add(eventId) }
-        return result.mapValues { it.value.toSet() }
-    }
-
-    private fun encodedSize(value: PushStoredState): Int {
-        val bytes = PushStateCodec.encode(value)
-        return try { bytes.size } finally { bytes.fill(0) }
-    }
 
     private fun commit(next: PushStoredState) {
         try { state = store.save(state.revision, next) } catch (failure: Exception) {
@@ -684,6 +683,6 @@ class DevicePushRuntime(
     }
 
     private fun checkHealthy() { if (!healthy) throw PushStateUnavailable() }
-    private data class ActiveAttempt(val delivery: PushDelivery, val loginEpoch: Long, val job: Job)
+    private data class ActiveAttempt(val delivery: PushDelivery, val loginEpoch: Long, val readAuthorizationRevision: Long, val job: Job)
     private enum class AttemptOutcome { SKIPPED, ACCEPTED, ACKNOWLEDGED, RETRY }
 }

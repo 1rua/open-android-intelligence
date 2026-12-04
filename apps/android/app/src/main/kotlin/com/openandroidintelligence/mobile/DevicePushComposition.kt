@@ -18,10 +18,17 @@ import com.openandroidintelligence.capability.DevicePushSources
 import com.openandroidintelligence.capability.DevicePushNotificationObserver
 import com.openandroidintelligence.capability.DevicePushNotification
 import com.openandroidintelligence.capability.DevicePushSmsQuery
+import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.gateway.schema.JsonValue
+import com.openandroidintelligence.kernel.NativePushDeliveryPolicy
 import com.openandroidintelligence.kernel.SmsScopeMode
+import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
+import com.openandroidintelligence.mobile.plugins.hasSystemNotificationListenerAccess
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -37,14 +44,25 @@ class DevicePushComposition(private val app: OpenAndroidIntelligenceApplication,
     private var visibleJob: Job? = null
     private var loginObserver: Job? = null
     private var smsObserver: ContentObserver? = null
-    val runtime: DevicePushRuntime? = runCatching {
-        DevicePushRuntime(EncryptedPushStateStore.fromContext(app, installationId), PushSystemAccess { kind ->
-            !app.kernel.isEmergencyStopped() && when (kind) {
-                PushKind.SMS -> app.pluginHost.isEnabled("org.openandroidintelligence.sms") && ContextCompat.checkSelfPermission(app, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
-                PushKind.NOTIFICATION -> app.pluginHost.isEnabled("org.openandroidintelligence.notifications") &&
-                    com.openandroidintelligence.mobile.plugins.hasSystemNotificationListenerAccess(app)
+    private val readAccess = object : PushSystemAccess {
+        override fun isGranted(kind: PushKind): Boolean = authorizationRevision(kind) != null
+
+        override fun authorizationRevision(kind: PushKind): Long? {
+            val group = when (kind) {
+                PushKind.SMS -> {
+                    if (ContextCompat.checkSelfPermission(app, Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) return null
+                    BuiltInDeviceCapability.SMS
+                }
+                PushKind.NOTIFICATION -> {
+                    if (!hasSystemNotificationListenerAccess(app)) return null
+                    BuiltInDeviceCapability.NOTIFICATION
+                }
             }
-        })
+            return app.pluginHost.proactiveReadRevision(group)
+        }
+    }
+    val runtime: DevicePushRuntime? = runCatching {
+        DevicePushRuntime(EncryptedPushStateStore.fromContext(app, installationId), readAccess)
     }.getOrElse { issue.value = "PUSH_ENCRYPTED_STATE_UNAVAILABLE"; null }
     private val transport = runtime?.let {
         RemotePushTransport(it, app.backgroundRemoteRuntime.pushDirectory::withSession, identity::isCurrent)
@@ -84,56 +102,55 @@ class DevicePushComposition(private val app: OpenAndroidIntelligenceApplication,
     }
 
     /** 读取与ACK是手机能力，仍受本机独立推送开关、范围、白名单、系统权限和急停控制。 */
-    fun delivery(access: com.openandroidintelligence.control.remote.ControlAccessBinding,
-        operation: com.openandroidintelligence.control.remote.ControlOperation.Delivery): com.openandroidintelligence.gateway.schema.JsonValue {
+    internal fun delivery(access: com.openandroidintelligence.control.remote.ControlAccessBinding,
+        operation: com.openandroidintelligence.control.remote.ControlOperation.Delivery): DevicePushDeliveryResult {
         check(!app.kernel.isEmergencyStopped() && synchronizeLogin()) { "PUSH_AUTHORIZATION_CHANGED" }
         val local=runtime ?: error("PUSH_RUNTIME_UNAVAILABLE")
         val receipt=local.remoteReceipt(operation.deliveryId) ?: error("PUSH_DELIVERY_NOT_FOUND")
         val target=receipt.endpoint.remoteTarget ?: error("PUSH_REMOTE_TARGET_REQUIRED")
         check(identity.accepts(access,target)) { "PUSH_ACCOUNT_BINDING_MISMATCH" }
         fun current() { check(!app.kernel.isEmergencyStopped() && identity.accepts(access,target)) { "PUSH_AUTHORIZATION_CHANGED" } }
+        val policy = local.remoteDeliveryPolicy(operation, access.principal)
+        check(policy.enabled) { "PUSH_AUTHORIZATION_CHANGED" }
         val result=if (operation.acknowledge) {
             local.acknowledgeRemoteDelivery(operation.deliveryId,operation.eventId,operation.payloadDigest,access.principal,::current)
-            com.openandroidintelligence.gateway.schema.Json.of(mapOf("deliveryId" to operation.deliveryId,"eventId" to operation.eventId,
+            Json.of(mapOf("deliveryId" to operation.deliveryId,"eventId" to operation.eventId,
                 "payloadDigest" to operation.payloadDigest,"state" to "consumed"))
         } else {
             val payload=local.readRemoteDelivery(operation.deliveryId,operation.eventId,operation.payloadDigest,access.principal,::current)
-            com.openandroidintelligence.gateway.schema.Json.of(mapOf("deliveryId" to operation.deliveryId,"eventId" to operation.eventId,
-                "payloadDigest" to operation.payloadDigest,"state" to "accepted","payload" to com.openandroidintelligence.gateway.schema.Json.parse(payload)))
+            Json.of(mapOf("deliveryId" to operation.deliveryId,"eventId" to operation.eventId,
+                "payloadDigest" to operation.payloadDigest,"state" to "accepted","payload" to Json.parse(payload)))
         }
-        check(!app.kernel.isEmergencyStopped() && identity.accepts(access,target)) { "PUSH_AUTHORIZATION_CHANGED" }
         kick()
-        return result
+        current()
+        local.requireRemoteDeliveryContent(operation,access.principal,policy)
+        return DevicePushDeliveryResult(result, policy)
     }
 
-    fun requireDeliveryContent(access: com.openandroidintelligence.control.remote.ControlAccessBinding,
-        operation: com.openandroidintelligence.control.remote.ControlOperation.Delivery) {
+    internal fun requireDeliveryContent(access: com.openandroidintelligence.control.remote.ControlAccessBinding,
+        operation: com.openandroidintelligence.control.remote.ControlOperation.Delivery, policy: NativePushDeliveryPolicy) {
         check(!app.kernel.isEmergencyStopped() && synchronizeLogin()) { "PUSH_AUTHORIZATION_CHANGED" }
         val local=runtime ?: error("PUSH_RUNTIME_UNAVAILABLE")
         val target=local.remoteReceipt(operation.deliveryId)?.endpoint?.remoteTarget ?: error("PUSH_DELIVERY_NOT_FOUND")
         check(identity.accepts(access,target)) { "PUSH_ACCOUNT_BINDING_MISMATCH" }
-        local.requireRemoteDeliveryContent(operation,access.principal)
+        local.requireRemoteDeliveryContent(operation,access.principal,policy)
     }
 
     fun deliveryPolicy(access: com.openandroidintelligence.control.remote.ControlAccessBinding,
-        operation: com.openandroidintelligence.control.remote.ControlOperation.Delivery): com.openandroidintelligence.kernel.NativePushDeliveryPolicy {
-        val local=runtime ?: return com.openandroidintelligence.kernel.NativePushDeliveryPolicy("unavailable",false)
+        operation: com.openandroidintelligence.control.remote.ControlOperation.Delivery): NativePushDeliveryPolicy {
+        val local=runtime ?: return NativePushDeliveryPolicy("unavailable", false)
         val target=local.remoteReceipt(operation.deliveryId)?.endpoint?.remoteTarget
-        return com.openandroidintelligence.kernel.NativePushDeliveryPolicy(local.authorizationDigest(),
-            !app.kernel.isEmergencyStopped() && synchronizeLogin() && target != null && identity.accepts(access,target) &&
-                local.remoteDeliveryEnabled(operation,access.principal))
+        if (target == null || !synchronizeLogin() || !identity.accepts(access,target)) {
+            return NativePushDeliveryPolicy("unavailable", false)
+        }
+        return local.remoteDeliveryPolicy(operation,access.principal)
     }
 
     private val notificationObserver = object : DevicePushNotificationObserver {
-        override fun accepts(packageName: String): Boolean = synchronizeLogin() && runtime?.let {
-            it.isCollectionAllowed(PushKind.NOTIFICATION) && packageName in it.snapshot().configuration.notifications.scope.packageIds
-        } == true
-        override fun includesContent(): Boolean = true
-        override fun onPosted(notification: DevicePushNotification) {
-            if (!accepts(notification.packageName)) return
-            val result = runtime?.onNotification(PushNotification(notification.notificationKey, notification.packageName,
-                notification.postedAtEpochMs, notification.title, notification.body, notification.appLabel, notification.channelId))
-            if (result?.status in setOf(PushCaptureStatus.QUEUE_FULL, PushCaptureStatus.TOO_LARGE)) issue.value = "PUSH_QUEUE_CAPACITY_REACHED"
+        override fun capture(packageName: String, read: () -> DevicePushNotification?) {
+            val local = runtime ?: return
+            val result = capturePushNotification(local, packageName, ::synchronizeLogin, read) ?: return
+            if (result.status in setOf(PushCaptureStatus.QUEUE_FULL, PushCaptureStatus.TOO_LARGE)) issue.value = "PUSH_QUEUE_CAPACITY_REACHED"
             kick()
         }
     }
@@ -149,10 +166,10 @@ class DevicePushComposition(private val app: OpenAndroidIntelligenceApplication,
             kick()
         }
         DevicePushSourcesRegistry.current?.setNotificationCollectionAccess {
-            !app.kernel.isEmergencyStopped() && synchronizeLogin() &&
-                app.pluginHost.isEnabled("org.openandroidintelligence.notifications")
+            readAccess.isGranted(PushKind.NOTIFICATION) && synchronizeLogin()
         }
         DevicePushSourcesRegistry.current?.installNotificationObserver(notificationObserver)
+        observeInstallationPolicy()
         val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
             override fun onChange(selfChange: Boolean) { kick() }
         }
@@ -163,6 +180,16 @@ class DevicePushComposition(private val app: OpenAndroidIntelligenceApplication,
             JobInfo.Builder(PERIODIC_JOB, ComponentName(app, DevicePushJobService::class.java))
                 .setPeriodic(15 * 60_000L).setPersisted(true).build())
         kick()
+    }
+
+    private fun observeInstallationPolicy() {
+        val local = runtime ?: return
+        scope.launch {
+            app.pairingGrants.state
+                .map { PushKind.entries.map(readAccess::authorizationRevision) }
+                .distinctUntilChanged()
+                .collect { local.onInstallationPolicyChanged() }
+        }
     }
 
     fun kick() {
@@ -224,8 +251,26 @@ class DevicePushComposition(private val app: OpenAndroidIntelligenceApplication,
     }
 }
 
-/** One native page only; the scheduler owns the next cycle, not a synchronous scan loop. */
+/** 缓存响应用原取件决定复核；总开关重新开启也不能交付旧响应。 */
+internal data class DevicePushDeliveryResult(val value: JsonValue, val policy: NativePushDeliveryPolicy)
+
+internal fun capturePushNotification(
+    local: DevicePushRuntime,
+    packageName: String,
+    loginCurrent: () -> Boolean,
+    read: () -> DevicePushNotification?,
+): PushCaptureResult? {
+    if (!loginCurrent()) return null
+    val revision = local.collectionRevision(PushKind.NOTIFICATION, packageName) ?: return null
+    val row = read() ?: return null
+    if (!loginCurrent()) return null
+    return local.onNotification(PushNotification(row.notificationKey, row.packageName, row.postedAtEpochMs,
+        row.title, row.body, row.appLabel, row.channelId), expectedRevision = revision)
+}
+
+/** 每轮只读一页；采集和持久化回调都绑定本轮的安装决定。 */
 internal fun captureSmsPage(local: DevicePushRuntime, sources: DevicePushSources, loginCurrent: () -> Boolean): Boolean {
+    val revision = local.collectionRevision(PushKind.SMS) ?: return false
     val settings = local.snapshot().configuration
     val scope = settings.sms.scope
     val cursor = local.smsCursor()
@@ -236,12 +281,12 @@ internal fun captureSmsPage(local: DevicePushRuntime, sources: DevicePushSources
         allSenders = scope.mode == SmsScopeMode.ALL,
         includeContent = true,
         keywords = scope.keywords.takeIf { scope.mode == SmsScopeMode.KEYWORDS }.orEmpty(),
-    ), isCurrent = { loginCurrent() && local.isCollectionAllowed(PushKind.SMS) &&
+    ), isCurrent = { loginCurrent() && local.collectionRevision(PushKind.SMS) == revision &&
         local.snapshot().configuration.sms.scope == scope }, advanceSkippedCursor = { id, receivedAt ->
-        local.advanceSmsCursor(PushSmsCursor(id, receivedAt), scope)
+        local.advanceSmsCursor(PushSmsCursor(id, receivedAt), scope, revision)
     }, enqueueDurably = { row ->
         loginCurrent() && local.onSms(PushSms(row.providerId, row.receivedAtEpochMs, row.senderAddress, row.body, row.threadId,
-            row.subscriptionId, row.matchedKeywords), expectedScope = scope)
+            row.subscriptionId, row.matchedKeywords), expectedScope = scope, expectedRevision = revision)
             .status in setOf(PushCaptureStatus.ENQUEUED, PushCaptureStatus.DUPLICATE)
     })
 }

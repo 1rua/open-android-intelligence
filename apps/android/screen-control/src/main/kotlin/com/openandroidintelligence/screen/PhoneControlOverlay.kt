@@ -151,9 +151,8 @@ class PhoneControlOverlay(
         val parameters = confirmationParameters(raw)
         val recipient = JsonFields.string(parameters, "recipient") ?: unavailableParameters()
         val text = JsonFields.string(parameters, "text") ?: unavailableParameters()
-        val subscription = JsonFields.int(parameters, "subscriptionId")
-        val label = subscription?.toString() ?: service.getString(R.string.remote_phone_sms_default_sim)
-        return service.getString(R.string.remote_phone_sms_confirmation, recipient, label, text.take(240), text.length)
+        val subscription = JsonFields.int(parameters, "boundSubscriptionId") ?: unavailableParameters()
+        return service.getString(R.string.remote_phone_sms_confirmation, recipient, subscription, text)
     }
 
     private fun pushRecipientConfirmation(raw: String?): String {

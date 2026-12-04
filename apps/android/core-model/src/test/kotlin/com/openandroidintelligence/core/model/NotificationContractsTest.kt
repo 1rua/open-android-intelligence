@@ -6,11 +6,11 @@ import org.junit.Test
 
 class NotificationContractsTest {
     @Test
-    fun default_policy_is_empty_allowlist_metadata_and_revision_zero() {
+    fun default_policy_is_empty_allowlist_with_content_at_revision_zero() {
         val policy = NotificationCollectionPolicyV1.default()
         assertEquals(NotificationRuleMode.ALLOWLIST, policy.mode)
         assertEquals(emptyList<String>(), policy.packageIds)
-        assertEquals(NotificationFieldAccess.METADATA, policy.fieldAccess)
+        assertEquals(NotificationFieldAccess.CONTENT, policy.fieldAccess)
         assertEquals(0uL, policy.policyRevision)
     }
 

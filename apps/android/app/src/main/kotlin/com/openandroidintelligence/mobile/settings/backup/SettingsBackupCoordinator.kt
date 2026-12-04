@@ -6,8 +6,6 @@ import com.openandroidintelligence.conversation.ports.ConversationOrganization
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.ConversationSortMode
 import com.openandroidintelligence.conversation.theme.ThemePalette
-import com.openandroidintelligence.core.model.NotificationDeliveryMode
-import com.openandroidintelligence.core.model.NotificationFieldAccess
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
 import com.openandroidintelligence.mobile.ServiceAddress
 import com.openandroidintelligence.mobile.LocalProfile
@@ -248,11 +246,7 @@ class SettingsBackupCoordinator(
     private fun currentNotificationCollection(): NotificationCollectionSection? {
         val snapshot = runCatching { notificationPolicy.snapshot() }.getOrNull() ?: return null
         if (!snapshot.installed) return null
-        return NotificationCollectionSection(
-            packageIds = snapshot.packageIds.sorted(),
-            fieldAccess = snapshot.fieldAccess.name,
-            mode = snapshot.mode.name,
-        )
+        return NotificationCollectionSection(packageIds = snapshot.packageIds.sorted())
     }
 
     private fun currentDevicePush(): DevicePushSection? {
@@ -330,15 +324,10 @@ class SettingsBackupCoordinator(
             applyConnection(sections.connection, applied, deferred)
             applyAgents(sections.agents, applied, skipped)
             applyUpdates(sections.updates, applied)
-            // 以下三节有不可撤销的副作用，按「最难恢复的排最后」排列：
-            // - 能力策略的审计失败会留下拒绝屏障（本身可被如实报告为部分未恢复）；
-            // - 推送收窄会真正删掉排队事件并排定远端撤销；
-            // - 通知采集范围一旦换 revision，已排队记录的 captureRevision 就不再匹配，
-            //   恢复旧策略也换不回这些记录的投递资格。
-            // 这样任何失败都发生在后面的节之前，不会把不可撤销的结果当成可撤销来承诺。
+            // 能力策略的审计失败会留下拒绝屏障，推送范围收窄会移除排队事件并安排撤销。
             applyCapabilities(sections.capabilities, applied, skipped)
             applyDevicePush(sections.devicePush, applied, skipped, deferred)
-            applyNotificationCollection(sections.notificationCollection, applied, skipped, deferred)
+            applyNotificationCollection(sections.notificationCollection, applied, skipped)
         } catch (failure: Exception) {
             // restore() 会返回**确认恢复失败**的清单；只有清单为空才敢说「已恢复原状」。
             pendingRuntimeRefreshes.clear()
@@ -560,7 +549,6 @@ class SettingsBackupCoordinator(
         section: NotificationCollectionSection?,
         applied: MutableList<String>,
         skipped: MutableList<String>,
-        deferred: MutableList<String>,
     ) {
         section ?: return
         val current = runCatching { notificationPolicy.snapshot() }.getOrNull()
@@ -568,31 +556,18 @@ class SettingsBackupCoordinator(
             skipped += "通知采集范围未导入：当前版本未装配通知采集。"
             return
         }
-        val fieldAccess = NotificationFieldAccess.valueOf(section.fieldAccess)
-        val mode = NotificationDeliveryMode.valueOf(section.mode)
-        if (current.packageIds.sorted() == section.packageIds.sorted() &&
-            current.fieldAccess == fieldAccess && current.mode == mode
-        ) {
-            applied += section.summary() + "（本机已是该值）"
+        if (current.packageIds.sorted() == section.packageIds.sorted()) {
+            applied += section.summary(context) + "（本机已是该值）"
             return
         }
         val outcome = notificationPolicy.update(
             NotificationPolicyUpdate(
                 expectedRevision = current.revision,
                 packageIds = section.packageIds,
-                fieldAccess = fieldAccess,
-                mode = mode,
-                // granted 传 null：读取授权只能由用户在本机确认，绝不因导入而改变。
-                granted = null,
             ),
         )
         when (outcome) {
-            is NotificationPolicyUpdateOutcome.Accepted -> {
-                applied += section.summary()
-                // 换 revision 后，此前按旧策略采集、仍在队列里的通知不再满足投递条件。
-                // 这是不可撤销的，必须说清楚，而不是等用户发现通知没发出去。
-                deferred += "通知采集范围已更新；此前已采集、尚未发送的通知按旧策略记录，不会补发。"
-            }
+            is NotificationPolicyUpdateOutcome.Accepted -> applied += section.summary(context)
             is NotificationPolicyUpdateOutcome.Rejected -> throw IllegalStateException(
                 if (outcome.reason == "REVISION_STALE") "通知采集范围保存时被其他操作修改，请重试。"
                 else "通知采集范围保存失败（${outcome.reason}）。",
@@ -733,17 +708,12 @@ class SettingsBackupCoordinator(
                     "UPDATE_CHANNEL_PERSISTENCE_FAILED"
                 }
             }
-            // 通知采集范围只恢复「设置值」，不承诺恢复投递能力：换 revision 之后，
-            // 排队记录的 captureRevision 已不匹配，回滚策略也无法让它们重新可投递。
-            // 这一步仍要执行（否则白名单/字段访问会停在导入值），但不计入「完全恢复」。
             notificationCollection?.let { previous ->
                 attempt("通知采集范围") {
                     val outcome = notificationPolicy.update(
                         NotificationPolicyUpdate(
                             expectedRevision = notificationPolicy.snapshot().revision,
                             packageIds = previous.packageIds,
-                            fieldAccess = previous.fieldAccess,
-                            mode = previous.mode,
                         ),
                     )
                     check(outcome is NotificationPolicyUpdateOutcome.Accepted) { "NOTIFICATION_POLICY_RESTORE_FAILED" }

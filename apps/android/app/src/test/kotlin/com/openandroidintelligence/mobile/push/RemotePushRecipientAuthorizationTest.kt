@@ -135,8 +135,9 @@ class RemotePushRecipientAuthorizationTest {
         runtime.configure(original);runtime.configure(changed)
         assertTrue(runCatching { runtime.approveRemoteRecipient(pending,{}) }.isFailure)
         authorize(runtime,op);assertTrue(read(runtime,op).contains("secret body"))
+        val policy = runtime.remoteDeliveryPolicy(op, reader())
         runtime.revokeRemoteRecipients()
-        assertTrue(runCatching { runtime.requireRemoteDeliveryContent(op,reader()) }.isFailure)
+        assertTrue(runCatching { runtime.requireRemoteDeliveryContent(op, reader(), policy) }.isFailure)
         assertEquals(1,runtime.snapshot().queuedEvents)
     }
 
@@ -238,8 +239,9 @@ class RemotePushRecipientAuthorizationTest {
 
     @Test fun 读取后撤销白名单不能ACK或从历史检查放行正文()=runBlocking {
         val runtime=ready();val op=delivery(runtime);authorize(runtime,op);read(runtime,op)
+        val policy = runtime.remoteDeliveryPolicy(op, reader())
         runtime.configure(PushConfiguration())
         assertTrue(runCatching { ack(runtime,op) }.isFailure)
-        assertTrue(runCatching { runtime.requireRemoteDeliveryContent(op,reader()) }.isFailure)
+        assertTrue(runCatching { runtime.requireRemoteDeliveryContent(op, reader(), policy) }.isFailure)
     }
 }

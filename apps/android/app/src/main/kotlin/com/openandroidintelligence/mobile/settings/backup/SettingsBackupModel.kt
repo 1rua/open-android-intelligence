@@ -409,7 +409,7 @@ internal object BackupFieldSets {
     // 因此不算「本版本不认识的字段」。
     val MESSAGE_PROCESSING = setOf("delayMillis", "global", "cores")
     val CONVERSATION = setOf("organizations")
-    val NOTIFICATION_COLLECTION = setOf("packageIds", "fieldAccess", "mode")
+    val NOTIFICATION_COLLECTION = setOf("packageIds")
     val DEVICE_PUSH = setOf("scope", "retentionHours", "maxEvents", "maxQueueBytes")
     val CONNECTION = setOf("gatewayUrl")
     val AGENTS = setOf("selectedByProfile")
@@ -432,36 +432,14 @@ internal object BackupFieldSets {
 
 data class NotificationCollectionSection(
     val packageIds: List<String>,
-    val fieldAccess: String,
-    val mode: String,
 ) {
     fun encode(): JsonValue.JObject = JsonValue.JObject(
-        listOf(
-            "packageIds" to Json.of(packageIds),
-            "fieldAccess" to Json.of(fieldAccess),
-            "mode" to Json.of(mode),
-        ),
+        listOf("packageIds" to Json.of(packageIds)),
     )
 
-    fun summary(): String = buildString {
-        append("通知采集范围：").append(packageIds.size).append(" 个允许读取的应用，")
-        append(if (fieldAccess == "CONTENT") "含正文" else "仅元数据").append("，")
-        append(if (mode == "AUTO_SEND") "自动发送" else "按需查询")
-        append("（读取授权仍需在本机确认）")
-    }
-
     companion object {
-        private val FIELD_ACCESS = setOf("METADATA", "CONTENT")
-        private val MODES = setOf("ON_DEMAND", "AUTO_SEND")
-
         fun decode(section: JsonValue.JObject): NotificationCollectionSection = NotificationCollectionSection(
             packageIds = BackupFields.strings(section, "packageIds").orEmpty(),
-            fieldAccess = requireOneOf(
-                BackupFields.string(section, "fieldAccess") ?: "METADATA", FIELD_ACCESS, "notificationCollection.fieldAccess",
-            ),
-            mode = requireOneOf(
-                BackupFields.string(section, "mode") ?: "ON_DEMAND", MODES, "notificationCollection.mode",
-            ),
         )
     }
 }

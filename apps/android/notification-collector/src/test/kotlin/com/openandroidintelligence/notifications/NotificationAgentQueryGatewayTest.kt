@@ -336,7 +336,7 @@ private fun authorityWithContentPolicy(): PersistentNotificationPolicyAuthority 
 }
 
 private fun authorityWithMetadataPolicy(): PersistentNotificationPolicyAuthority {
-    val authority = PersistentNotificationPolicyAuthority(InMemoryNotificationPolicyPersistence())
+    val authority = PersistentNotificationPolicyAuthority(InMemoryNotificationPolicyPersistence(), NotificationFieldAccess.METADATA)
     authority.localController().apply(
         NotificationCollectionPolicyV1(
             NotificationRuleMode.ALLOWLIST,

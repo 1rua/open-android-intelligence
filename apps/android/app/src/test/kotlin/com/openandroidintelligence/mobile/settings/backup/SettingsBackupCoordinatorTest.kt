@@ -30,6 +30,7 @@ import com.openandroidintelligence.mobile.push.SmsPushSettings
 import com.openandroidintelligence.mobile.updates.AppUpdateChannel
 import com.openandroidintelligence.mobile.updates.AppUpdatePreferences
 import com.openandroidintelligence.notification.control.NotificationControlRegistry
+import com.openandroidintelligence.ui.resources.R as UiR
 import javax.crypto.spec.SecretKeySpec
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -334,7 +335,6 @@ class SettingsBackupCoordinatorTest {
                 granted = true,
                 packageIds = listOf("com.example.mail"),
                 fieldAccess = com.openandroidintelligence.core.model.NotificationFieldAccess.METADATA,
-                mode = com.openandroidintelligence.core.model.NotificationDeliveryMode.ON_DEMAND,
                 revision = 7uL,
             )
             override fun observe() = kotlinx.coroutines.flow.flowOf(snapshot())
@@ -347,11 +347,7 @@ class SettingsBackupCoordinatorTest {
                 "palette" to "EMBER",
                 "streamingHapticFeedback" to true,
             ),
-            "notificationCollection" to mapOf(
-                "packageIds" to listOf("com.example.chat"),
-                "fieldAccess" to "CONTENT",
-                "mode" to "AUTO_SEND",
-            ),
+            "notificationCollection" to mapOf("packageIds" to listOf("com.example.chat")),
         )
         val failure = coordinator(policy = rejecting).import(text).exceptionOrNull()
         assertTrue(failure != null)
@@ -398,38 +394,38 @@ class SettingsBackupCoordinatorTest {
     }
 
     @Test
-    fun notificationPolicyChangeIsDisclosedAsIrreversibleInsteadOfSilentlyRestored() {
-        var revision = 3uL
-        var packages = listOf("com.example.mail")
+    fun backupOnlyPreviewsAndRestoresTheNotificationReadAllowlist() {
+        var lastUpdate: com.openandroidintelligence.notification.control.NotificationPolicyUpdate? = null
         val port = object : com.openandroidintelligence.notification.control.NotificationPolicyPort {
             override fun snapshot() = com.openandroidintelligence.notification.control.NotificationPolicySnapshot(
-                installed = true, granted = true, packageIds = packages,
-                fieldAccess = com.openandroidintelligence.core.model.NotificationFieldAccess.METADATA,
-                mode = com.openandroidintelligence.core.model.NotificationDeliveryMode.ON_DEMAND,
-                revision = revision,
+                installed = true, granted = false, packageIds = listOf("com.example.mail"),
+                fieldAccess = com.openandroidintelligence.core.model.NotificationFieldAccess.CONTENT,
+                revision = 3uL,
             )
             override fun observe() = kotlinx.coroutines.flow.flowOf(snapshot())
-            override fun update(request: com.openandroidintelligence.notification.control.NotificationPolicyUpdate) =
-                com.openandroidintelligence.notification.control.NotificationPolicyUpdateOutcome.Accepted(
-                    run {
-                        revision += 1uL
-                        request.packageIds?.let { packages = it }
-                        snapshot()
-                    },
+            override fun update(request: com.openandroidintelligence.notification.control.NotificationPolicyUpdate):
+                com.openandroidintelligence.notification.control.NotificationPolicyUpdateOutcome {
+                lastUpdate = request
+                return com.openandroidintelligence.notification.control.NotificationPolicyUpdateOutcome.Accepted(
+                    snapshot().copy(packageIds = requireNotNull(request.packageIds), revision = 4uL),
                 )
+            }
         }
+        val owner = coordinator(policy = port)
         val text = backupWith(
             "notificationCollection" to mapOf(
-                "packageIds" to listOf("com.example.chat"),
-                "fieldAccess" to "METADATA",
-                "mode" to "ON_DEMAND",
+                "packageIds" to listOf("com.example.chat"), "fieldAccess" to "METADATA", "mode" to "AUTO_SEND",
             ),
         )
-        val outcome = coordinator(policy = port).import(text).getOrThrow()
-        assertTrue(
-            "必须说明已采集通知不会补发：${outcome.deferredNotices}",
-            outcome.deferredNotices.any { it.contains("不会补发") },
-        )
+        val preview = owner.preview(text)
+        val summary = context.getString(UiR.string.settings_backup_notification_read_scope, 1)
+        assertEquals(listOf(summary), preview.summaries)
+        assertEquals(setOf("settings.notificationCollection.fieldAccess", "settings.notificationCollection.mode"), preview.ignoredFields.toSet())
+        assertNull(lastUpdate)
+        val outcome = owner.import(text).getOrThrow()
+        assertEquals(com.openandroidintelligence.notification.control.NotificationPolicyUpdate(3uL, packageIds = listOf("com.example.chat")), lastUpdate)
+        assertEquals(listOf(summary), outcome.appliedSummaries)
+        assertTrue(outcome.deferredNotices.isEmpty())
     }
 
     @Test
@@ -568,7 +564,6 @@ class SettingsBackupCoordinatorTest {
                 granted = true,
                 packageIds = emptyList(),
                 fieldAccess = com.openandroidintelligence.core.model.NotificationFieldAccess.METADATA,
-                mode = com.openandroidintelligence.core.model.NotificationDeliveryMode.ON_DEMAND,
                 revision = 1uL,
             )
             override fun observe() = kotlinx.coroutines.flow.flowOf(snapshot())
@@ -578,11 +573,7 @@ class SettingsBackupCoordinatorTest {
         DebouncePreferences(context).write(30_000)
         val text = backupWith(
             "messageProcessing" to mapOf("delayMillis" to 0),
-            "notificationCollection" to mapOf(
-                "packageIds" to listOf("com.example.chat"),
-                "fieldAccess" to "METADATA",
-                "mode" to "ON_DEMAND",
-            ),
+            "notificationCollection" to mapOf("packageIds" to listOf("com.example.chat")),
         )
 
         assertTrue(coordinator(policy = rejecting, refreshes = refreshes).import(text).isFailure)

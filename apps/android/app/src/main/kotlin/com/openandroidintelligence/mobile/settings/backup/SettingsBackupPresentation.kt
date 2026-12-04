@@ -13,6 +13,9 @@ internal fun MessageProcessingSection.summary(context: Context): String {
     return context.getString(UiR.string.settings_backup_msg_merge_val, value)
 }
 
+internal fun NotificationCollectionSection.summary(context: Context): String =
+    context.getString(UiR.string.settings_backup_notification_read_scope, packageIds.size)
+
 internal fun SettingsBackupSections.summaries(context: Context): List<String> = buildList {
     appearance?.let { add(it.summary()) }
     notifications?.let { add(it.summary()) }
@@ -22,7 +25,7 @@ internal fun SettingsBackupSections.summaries(context: Context): List<String> = 
     agents?.let { add(it.summary()) }
     capabilities?.let { add(it.summary()) }
     updates?.let { add(it.summary()) }
-    notificationCollection?.let { add(it.summary()) }
+    notificationCollection?.let { add(it.summary(context)) }
     devicePush?.let { add(it.summary()) }
 }
 

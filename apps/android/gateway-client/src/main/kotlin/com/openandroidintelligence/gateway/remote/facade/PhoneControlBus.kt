@@ -352,7 +352,7 @@ class PhoneControlBus(
             is ControlOperation.Screen -> (failure as? ScreenEffectNotStartedException)?.code
             is ControlOperation.PluginInvoke -> when {
                 failure is PluginBackgroundPermissionDeniedBeforeStart -> "BACKGROUND_PERMISSION_REQUIRED"
-                failure is SmsSendBackgroundPermissionDeniedBeforeSystemEffect && operation.isSmsSend() -> "BACKGROUND_PERMISSION_REQUIRED"
+                failure is SmsSendDeniedBeforeSystemEffect && operation.isSmsSend() -> failure.code
                 else -> null
             }
             else -> null

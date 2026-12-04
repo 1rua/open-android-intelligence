@@ -1,6 +1,8 @@
 package com.openandroidintelligence.mobile.settings.capabilities
 
 import android.app.Application
+import android.content.ComponentName
+import android.provider.Settings
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.mutableStateOf
@@ -12,12 +14,18 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.control.ScreenBounds
+import com.openandroidintelligence.control.ScreenHostRegistry
+import com.openandroidintelligence.control.remote.PhoneLocalControlUi
+import com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.AUTOMATIC
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.MANUAL
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.READ_ONLY
 import com.openandroidintelligence.kernel.CapabilityPolicy
 import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
+import com.openandroidintelligence.mobile.screen.accessibilityServiceClassName
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -36,13 +44,40 @@ class BuiltInCapabilityPagesTest {
         val group = BuiltInDeviceCapability.SMS
         val read = group.reads.single().id
         val send = checkNotNull(group.write).id
+        val sendingPermissions = setOf("sms", "sms-send", "sms-subscription")
         assertEquals(setOf("sms"), pagePermissionRequirements(group, READ_ONLY).map { it.key }.toSet())
         assertTrue(pageIsReady(group, READ_ONLY, setOf(read), setOf("sms")))
         assertFalse(pageIsReady(group, READ_ONLY, emptySet(), setOf("sms")))
-        for (mode in listOf(MANUAL, AUTOMATIC)) {
-            assertFalse(pageIsReady(group, mode, setOf(read), setOf("sms", "sms-send", "sms-subscription")))
-            assertFalse(pageIsReady(group, mode, setOf(read, send), setOf("sms", "sms-send")))
-            assertTrue(pageIsReady(group, mode, setOf(read, send), setOf("sms", "sms-send", "sms-subscription")))
+        assertFalse(pageIsReady(group, AUTOMATIC, setOf(read), sendingPermissions))
+        assertFalse(pageIsReady(group, AUTOMATIC, setOf(read, send), sendingPermissions - "sms-subscription"))
+        assertTrue(pageIsReady(group, AUTOMATIC, setOf(read, send), sendingPermissions))
+        assertFalse(pageIsReady(group, MANUAL, setOf(read, send), sendingPermissions))
+        assertTrue(pageIsReady(group, MANUAL, setOf(read, send), sendingPermissions + "accessibility"))
+    }
+
+    @Test fun `手动短信只有无障碍服务与本机窗口同时就绪才标记无障碍就绪`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val setting = Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        val previousSetting = Settings.Secure.getString(app.contentResolver, setting)
+        val previousConnection = ScreenHostRegistry.accessibilityConnected.value
+        val previousUi = PhoneLocalControlUiRegistry.current
+        fun hasAccessibility(): Boolean = "accessibility" in readDeviceCapabilityReadiness(
+            app, BuiltInDeviceCapability.SMS, host = null, mode = MANUAL,
+        ).permissions
+        try {
+            val service = ComponentName(app, accessibilityServiceClassName())
+            PhoneLocalControlUiRegistry.current = null
+            ScreenHostRegistry.setAccessibilityConnected(true)
+            Settings.Secure.putString(app.contentResolver, setting, service.flattenToString())
+            assertFalse(hasAccessibility())
+            PhoneLocalControlUiRegistry.current = RegisteredConfirmationUi
+            assertTrue(hasAccessibility())
+            Settings.Secure.putString(app.contentResolver, setting, "")
+            assertFalse(hasAccessibility())
+        } finally {
+            PhoneLocalControlUiRegistry.current = previousUi
+            ScreenHostRegistry.setAccessibilityConnected(previousConnection)
+            Settings.Secure.putString(app.contentResolver, setting, previousSetting)
         }
     }
 
@@ -72,8 +107,12 @@ class BuiltInCapabilityPagesTest {
             }
         }
         compose.onNodeWithTag("capability-effective-status:sms").assertTextEquals("未开启")
+        compose.onNodeWithTag("grant-action:accessibility").assertExists()
         compose.onNodeWithTag("capability-mode:sms:READ_ONLY").assertDoesNotExist()
         compose.onNodeWithTag("capability-mode-card:sms").performClick()
+        compose.onNodeWithTag("capability-mode:sms:AUTOMATIC").performClick()
+        compose.onNodeWithTag("grant-action:accessibility").assertDoesNotExist()
+        compose.onNodeWithTag("grant-action:sms-send").assertExists()
         compose.onNodeWithTag("capability-mode:sms:READ_ONLY").performClick()
         assertEquals(READ_ONLY, policy.value.mode)
         compose.onNodeWithTag("grant-action:sms").assertExists()
@@ -98,5 +137,14 @@ class BuiltInCapabilityPagesTest {
         compose.onNodeWithTag("capability-mode:notification:READ_ONLY").assertExists()
         compose.onNodeWithTag("capability-mode:notification:MANUAL").assertDoesNotExist()
         compose.onNodeWithTag("capability-mode:notification:AUTOMATIC").assertDoesNotExist()
+    }
+
+    private object RegisteredConfirmationUi : PhoneLocalControlUi {
+        override val protectedBounds: ScreenBounds? = null
+        override suspend fun confirm(requestId: String, capability: String, localParameters: String?): Boolean =
+            error("生效状态查询不能触发本机确认")
+        override suspend fun executing(requestId: String) = error("生效状态查询不能执行请求")
+        override suspend fun finish(requestId: String) = error("生效状态查询不能结束请求")
+        override fun emergencyStop() = error("生效状态查询不能紧急停用")
     }
 }
