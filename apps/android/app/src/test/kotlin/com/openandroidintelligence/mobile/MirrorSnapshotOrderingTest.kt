@@ -3,32 +3,20 @@ package com.openandroidintelligence.mobile
 import android.app.Application
 import android.database.sqlite.SQLiteDatabase
 import androidx.test.core.app.ApplicationProvider
-import com.openandroidintelligence.conversation.data.remote.CodexSessionCarrier
-import com.openandroidintelligence.conversation.data.remote.RemoteConversationRepository
-import com.openandroidintelligence.conversation.data.remote.RemoteWorkspace
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
-import com.openandroidintelligence.conversation.remote.AgentEndpoint
-import com.openandroidintelligence.conversation.remote.BackendId
-import com.openandroidintelligence.conversation.remote.EndpointKey
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
-import com.openandroidintelligence.conversation.remote.RemoteServiceOrigin
 import com.openandroidintelligence.conversation.state.WorkbenchCheckpoint
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
 import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
 import com.openandroidintelligence.mobile.conversations.MirroredConversationRepository
 import com.openandroidintelligence.mobile.conversations.SqliteConversationRecords
 import com.openandroidintelligence.mobile.plugins.EncryptedDocuments
-import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
-import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
-import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
 import com.openandroidintelligence.gateway.schema.Json
-import com.openandroidintelligence.gateway.schema.JsonValue
 import java.io.File
 import java.io.IOException
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.emptyFlow
 import org.junit.Assert.*
 import org.junit.Test
@@ -124,13 +112,15 @@ class MirrorSnapshotOrderingTest {
     @Test fun `归档候选的 SQLite 查询失败仍传播为 IO 错误`() = runBlocking {
         val account = scope("candidate_database_failure")
         val store = mirror(account)
+        val session = "candidate"
+        val repository = codexRepository(store, session, listOf("broken-query"))
         val path = "conversation-mirror/${SqliteConversationRecords.digest(documentScope(account))}/mirror-v1.db"
         try {
             SQLiteDatabase.openDatabase(File(context.noBackupFilesDir, path).path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
                 // 暂时改名以触发真实的候选查询失败，结束时恢复原表。
                 db.execSQL("ALTER TABLE records RENAME TO unavailable_records")
                 try {
-                    val failure = runCatching { store.readCodexArchiveEvidence("candidate", setOf("broken-query")) }.exceptionOrNull()
+                    val failure = runCatching { repository.fetchReconciliationSnapshot(RemoteLocalIds.encode(session)) }.exceptionOrNull()
                     assertTrue(failure is IOException)
                     assertEquals("MIRROR_COMMIT_FAILED", failure?.message)
                 } finally {
@@ -138,45 +128,9 @@ class MirrorSnapshotOrderingTest {
                 }
             }
         } finally {
+            repository.close()
             store.wipe()
         }
-    }
-
-    private fun CoroutineScope.codexRepository(store: EncryptedConversationMirror, session: String, ids: List<String>): RemoteConversationRepository {
-        val channel = CodexHistoryChannel(session, ids)
-        val endpoint = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(channel.scope.origin),
-            "account", "host", BackendId("codex"), "project")
-        val workspace = RemoteWorkspace(AgentEndpoint(endpoint, "测试工作区"), "/fixture")
-        return RemoteConversationRepository(CodexSessionCarrier(channel), workspace, this, { RemoteLocalIds.encode(session) },
-            allocateProjectionRevision = store.openRemoteProjectionSource(),
-        ).apply { bindCodexArchiveEvidence(store::readCodexArchiveEvidence) }
-    }
-
-    private class CodexHistoryChannel(private val session: String, private val ids: List<String>) : RemoteRpcChannel {
-        override val scope = RemoteRpcConnectionScope("https://gateway.example", "account", "host", "client", "next", 2)
-        override val capabilities = setOf("codex.appserver.v1")
-        override val events = MutableSharedFlow<RemoteRpcEvent>()
-        override suspend fun close() = Unit
-
-        override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue =
-            when (method) {
-                "codex.app.stream.open", "codex.app.stream.close", "codex.app.transfer.open",
-                "codex.app.transfer.chunk", "codex.app.transfer.close" -> obj()
-                "codex.app.transfer.commit" -> obj("kind" to "inline", "response" to obj(
-                    "header" to obj("id" to "codex:$session"), "cursor" to ids.size, "hasMore" to false,
-                    "records" to ids.mapIndexed { index, id -> assistant(index + 1, id) },
-                ))
-                else -> error("意外的 Codex 请求 $method")
-            }
-
-        private fun assistant(seq: Int, id: String): JsonValue = obj("type" to "event", "event" to obj(
-            "type" to "assistant/message", "seq" to seq, "time" to seq, "surfaceOp" to "append",
-            "data" to obj("message" to obj("id" to id, "role" to "assistant",
-                "source" to obj("kind" to "model", "provider" to "codex"),
-                "content" to listOf(obj("type" to "text", "text" to "归档正文")))),
-        ))
-
-        private fun obj(vararg fields: Pair<String, Any?>): JsonValue.JObject = Json.of(fields.toMap()) as JsonValue.JObject
     }
 
     @Test fun aLowerAuthoritativeDigestUpdatesTheDurableListAndSurvivesReopen()=runBlocking {

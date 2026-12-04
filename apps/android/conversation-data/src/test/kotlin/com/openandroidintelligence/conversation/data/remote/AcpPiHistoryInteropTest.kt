@@ -297,6 +297,41 @@ class AcpPiHistoryInteropTest {
         assertHistoryFailure(invalidJson, ConversationFailureOrigin.LOCAL, "INVALID_WIRE_JSON")
     }
 
+    @Test fun `Pi历史分片索引为小数时报告分片格式错误`() = runTest {
+        assertTransferNumberFailure("index", "0.5", chunksRead = 1)
+    }
+
+    @Test fun `Pi历史分片索引超出整数范围时报告分片格式错误`() = runTest {
+        assertTransferNumberFailure("index", "9223372036854775808", chunksRead = 1)
+        assertTransferNumberFailure("index", "4294967296", chunksRead = 1)
+    }
+
+    @Test fun `Pi历史分片总字节数和分片数无效时拒绝读取分片`() = runTest {
+        val malformed = listOf("0.5", "9223372036854775808", "0")
+        for (raw in malformed) {
+            assertTransferNumberFailure("totalBytes", raw, chunksRead = 0)
+            assertTransferNumberFailure("totalChunks", raw, chunksRead = 0)
+        }
+    }
+
+    @Test fun `Pi历史分片字节数和实际长度不符时报告分片格式错误`() = runTest {
+        // 夹具回包只有 13 字节，多声明一个字节仍会进入同一分片的读取。
+        assertTransferNumberFailure("totalBytes", "14", chunksRead = 1)
+    }
+
+    private suspend fun TestScope.assertTransferNumberFailure(field: String, raw: String, chunksRead: Int) {
+        val reply = obj("events" to emptyList<JsonValue>())
+        val channel = PiChannel(reply, wireResponse = Json.canonical(reply).encodeToByteArray())
+        val replaceNumber: (JsonValue.JObject) -> JsonValue = { frame ->
+            frame.copy(fields = frame.fields.map { (name, value) ->
+                name to if (name == field) JsonValue.JNumber(raw) else value
+            })
+        }
+        if (field == "index") channel.transformChunk = replaceNumber else channel.transformDescriptor = replaceNumber
+        assertHistoryFailure(channel, ConversationFailureOrigin.LOCAL, "REMOTE_INVALID_TRANSFER")
+        assertEquals(chunksRead, channel.historyChunksRead)
+    }
+
     private suspend fun TestScope.assertHistoryFailure(
         channel: PiChannel,
         origin: ConversationFailureOrigin,
@@ -362,6 +397,7 @@ class AcpPiHistoryInteropTest {
         override val capabilities = setOf("agent.acp.v1", "agent.acp.$backend.v1")
         override val events = MutableSharedFlow<RemoteRpcEvent>()
         var streamError: RemoteRpcException? = null
+        var transformDescriptor: (JsonValue.JObject) -> JsonValue = { it }
         var transformChunk: (JsonValue.JObject) -> JsonValue = { it }
         val streamOpenIds = mutableListOf<String>()
         var historyReads = 0
@@ -411,8 +447,8 @@ class AcpPiHistoryInteropTest {
             historyReads++
             historyError(historyReads)?.let { throw it }
             if (wireResponse == null && bytes.size <= INLINE_BYTES) return obj("kind" to "inline", "response" to response)
-            return obj("kind" to "chunked", "transferId" to id, "totalBytes" to bytes.size,
-                "totalChunks" to (bytes.size + CHUNK_BYTES - 1) / CHUNK_BYTES)
+            return transformDescriptor(obj("kind" to "chunked", "transferId" to id, "totalBytes" to bytes.size,
+                "totalChunks" to (bytes.size + CHUNK_BYTES - 1) / CHUNK_BYTES))
         }
 
         private fun read(params: JsonValue): JsonValue {

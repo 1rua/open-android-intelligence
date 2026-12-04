@@ -80,16 +80,16 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
 
     suspend fun readTransfer(descriptor: JsonValue): JsonValue {
         val id = descriptor.requiredText("transferId")
-        val total = descriptor.number("totalBytes")?.takeIf { it in 1..MAX_BYTES.toLong() }?.toInt()
+        val total = descriptor.transferNumber("totalBytes")?.takeIf { it in 1..MAX_BYTES.toLong() }?.toInt()
             ?: throw RemoteSessionException("REMOTE_INVALID_TRANSFER")
-        if (descriptor.text("kind") != "chunked" || descriptor.number("totalChunks") != chunks(total).toLong()) {
+        if (descriptor.text("kind") != "chunked" || descriptor.transferNumber("totalChunks") != chunks(total).toLong()) {
             throw RemoteSessionException("REMOTE_INVALID_TRANSFER")
         }
         val response = ByteArray(total)
         try {
             repeat(chunks(total)) { index ->
                 val part = rpc.invoke("$prefix.transfer.read", obj("transferId" to id, "index" to index))
-                if (part.text("transferId") != id || part.number("index") != index.toLong()) {
+                if (part.text("transferId") != id || part.transferNumber("index") != index.toLong()) {
                     throw RemoteSessionException("REMOTE_INVALID_TRANSFER")
                 }
                 val encoded = part.requiredText("data")
@@ -162,6 +162,13 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
         internal const val MAX_BYTES = 288 * 1024 * 1024
         private fun chunks(bytes: Int) = (bytes + CHUNK_BYTES - 1) / CHUNK_BYTES
     }
+}
+
+/** 分片字段必须是可无损转为整数的 JSON 数值。 */
+private fun JsonValue.transferNumber(key: String): Long? = try {
+    number(key)
+} catch (failure: ArithmeticException) {
+    throw RemoteSessionException("REMOTE_INVALID_TRANSFER").apply { initCause(failure) }
 }
 
 private fun JsonValue.unwrapJsonRpc(): JsonValue {

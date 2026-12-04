@@ -118,7 +118,7 @@ data class RemoteSessionRow(val id: String, val title: String, val createdAt: Lo
 data class RemoteCommandAnnouncement(val sessionId: String, val catalog: AgentCommandCatalog)
 data class RemoteSessionPage(val items: List<RemoteSessionRow>, val nextCursor: String? = null)
 /** 由 Android 载体按实际读取入口设置，不能由远端记录中的同名字段声明。 */
-enum class RemoteHistoryOrigin { DEFAULT, ACP_SESSION_HISTORY }
+enum class RemoteHistoryOrigin { DEFAULT, ACP_SESSION_HISTORY, CODEX_SESSION_HISTORY }
 
 data class RemoteHistoryPage(
     val records: List<JsonValue>,
@@ -131,8 +131,8 @@ data class RemoteHistoryPage(
     val origin: RemoteHistoryOrigin = RemoteHistoryOrigin.DEFAULT,
     /** 宿主响应缺少历史时，时间线不能把空结果写成完整快照。 */
     val historyAvailable: Boolean = true,
-    /** 依赖 Codex 归档兜底的记录位置，与 records 的顺序对应。 */
-    internal val codexArchiveFallbackIndexes: Set<Int> = emptySet(),
+    /** 依赖归档补全的记录位置，以及其中可独立核验的原始正文。 */
+    internal val codexArchiveFallbackRecords: Map<Int, JsonValue?> = emptyMap(),
 )
 data class RemoteModelSelection(val key: ModelKey, val effortId: String? = null)
 data class RemoteModelCatalog(val models: List<SessionModelOption>,

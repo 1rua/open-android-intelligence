@@ -405,6 +405,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     private val liveContent = mutableMapOf<String, AssistantContent>()
     private val codexContent = mutableMapOf<String, AssistantContent>()
     private val codexAgentMessages = mutableMapOf<String, StringBuilder>()
+    internal val codexArchivePagination = CodexArchivePagination()
     internal val hiddenCodexItems = CodexHiddenItems()
     private val rowHistorical = mutableMapOf<String, Boolean>()
     internal fun hasLiveTimelineRow(id: String): Boolean = rowHistorical[id] == false
@@ -982,7 +983,6 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     }
 
     private fun currentTurn(source: Source): String? = if (source.historical) historicalTurnId else generationId
-
     private fun acceptNativeFrame(value: JsonValue, method: String, source: Source): List<VerifiedConversationEvent> {
         val params = value.at("params") ?: obj()
         if (RemoteBodyVisibility.isHidden(value) || !matchesTimelineNativeSession(params, nativeSessionId)) return emptyList()
@@ -1733,11 +1733,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         turn: String?,
     ): List<VerifiedConversationEvent> {
         val id = item.requiredText("id")
-        if (!allowsCodexItemBody(params, item)) {
-            hiddenCodexItems += id
-            codexAgentMessages.remove(id)
-            return hideTimelineRow(id, source)
-        }
+        if (!allowsCodexItemBody(params, item)) return hideCodexItem(item, source)
         if (completed) codexAgentMessages.remove(id)
         return upsertCodexAgentText(id, item.text("text").orEmpty(), source, turn, streaming = !completed)
     }
@@ -1759,11 +1755,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         turn: String?,
     ): List<VerifiedConversationEvent> {
         val id = item.requiredText("id")
-        if (!allowsCodexItemBody(params, item)) {
-            hiddenCodexItems += id
-            codexContent.remove(id)
-            return hideTimelineRow(id, source)
-        }
+        if (!allowsCodexItemBody(params, item)) return hideCodexItem(item, source)
         val completeText = codexItemText(item)
         val content = if (completeText != null) replaceCodexReasoning(id, completeText)
             else codexContent.getOrPut(id) { AssistantContent() }

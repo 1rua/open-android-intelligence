@@ -19,8 +19,12 @@ internal fun SqliteConversationRecords.readCodexArchiveRows(
     val rows = mutableMapOf<String, TimelineMessage>()
     val unavailableRows = mutableSetOf<String>()
     for (messageId in messageIds) {
-        val bytes = readTimelineMessageRecord(conversationId, messageId) ?: continue
-        val row = decodeArchiveRow(bytes, conversationId, messageId, decodeMessage)
+        val row = try {
+            val bytes = readTimelineMessageRecord(conversationId, messageId) ?: continue
+            decodeArchiveRow(bytes, conversationId, messageId, decodeMessage)
+        } catch (failure: MirrorRecordAuthenticationException) {
+            unavailableArchiveRow(failure)
+        }
         if (row == null) {
             unavailableRows += messageId
         } else {

@@ -27,20 +27,23 @@ data class CodexArchiveEvidence(
 internal fun RemoteTimelineProjection.replayTimelinePage(
     history: RemoteHistoryPage,
     mediaRead: Long?,
-    firstPage: Boolean,
+    requestCursor: String?,
     inferTrailingActiveTurnAlias: Boolean,
     archiveEvidence: CodexArchiveEvidence? = null,
 ): ReplayedRemoteTimeline {
     val acceptedPageIds = linkedSetOf<String>()
     val retractions = linkedMapOf<String, Long>()
-    val archiveCompletion by lazy { CodexArchiveCompletion(history) }
+    val firstPage = requestCursor == null
+    val archiveCompletion = codexArchivePagination.completion(history, requestCursor)
     history.records.forEachIndexed { index, record ->
         val id = history.codexArchiveFallbackMessageId(index)
-        val replay = {
-            accept(record, history = true, historyRead = mediaRead, historyOrigin = history.origin, projectQuickControl = firstPage)
+        val replay: (JsonValue) -> List<VerifiedConversationEvent> = { value ->
+            accept(value, history = true, historyRead = mediaRead, historyOrigin = history.origin, projectQuickControl = firstPage)
         }
-        val events = if (id == null) replay() else {
-            replayCodexArchiveFallback(id, record, mediaRead, archiveEvidence, retractions, archiveCompletion, replay)
+        val events = if (id == null) replay(record) else {
+            replayCodexArchiveFallback(
+                id, record, history.codexArchiveFallbackRecords[index], mediaRead, archiveEvidence, retractions, archiveCompletion, replay,
+            )
         }
         events.forEach { event -> recordPageVisibility(event, acceptedPageIds, retractions) }
     }
@@ -64,11 +67,12 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
 private fun RemoteTimelineProjection.replayCodexArchiveFallback(
     id: String,
     record: JsonValue,
+    independentlySourced: JsonValue?,
     mediaRead: Long?,
     evidence: CodexArchiveEvidence?,
     retractions: MutableMap<String, Long>,
-    archiveCompletion: CodexArchiveCompletion,
-    replay: () -> List<VerifiedConversationEvent>,
+    archiveCompletion: CodexArchiveCompletion?,
+    replay: (JsonValue) -> List<VerifiedConversationEvent>,
 ): List<VerifiedConversationEvent> {
     // 单行镜像无法核验时不靠旧归档推断可见性，已有实时行仍由实时证据决定。
     if (evidence?.unavailableRows?.contains(id) == true) return emptyList()
@@ -77,12 +81,12 @@ private fun RemoteTimelineProjection.replayCodexArchiveFallback(
     if (revision >= 0L) {
         // 只用已验证正文的原版本比较撤回，避免附件补齐抬高可见性版本。
         retractions[id] = revision
-        if (revision >= (previous?.bodyVisibilityRevision ?: 0L)) return emptyList()
+        if (revision >= (previous?.bodyVisibilityRevision ?: 0L)) return independentlySourced?.let(replay).orEmpty()
     }
     // 明确隐藏正文时沿用普通历史的逐块过滤，不沿用此前的已验证正文。
-    if (previous == null || record.hasHiddenCodexArchiveBody()) return replay()
+    if (previous == null || record.hasHiddenCodexArchiveBody()) return replay(record)
     if (previous.lacksVerifiedCodexBody() && record.verifiedCodexArchiveText().isNotBlank()) {
-        return replayCodexArchiveBody(previous, replay)
+        return replayCodexArchiveBody(previous) { replay(record) }
     }
     val completed = completeCodexArchiveStream(previous, record, archiveCompletion)
     rows[id] = mergeCodexArchiveAttachments(completed ?: previous, record, mediaRead)

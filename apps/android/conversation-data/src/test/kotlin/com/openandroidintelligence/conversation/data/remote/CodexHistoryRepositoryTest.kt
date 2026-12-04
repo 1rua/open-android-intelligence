@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.model.AttachmentDraftId
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.MessagePart
@@ -15,14 +16,8 @@ import com.openandroidintelligence.conversation.remote.BackendId
 import com.openandroidintelligence.conversation.remote.EndpointKey
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.conversation.remote.RemoteServiceOrigin
-import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
-import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
-import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
-import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
 import com.openandroidintelligence.gateway.schema.JsonValue
-import java.util.Base64
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -94,7 +89,7 @@ class CodexHistoryRepositoryTest {
         withRepository(channel, onEvent = { events += it }) { repository ->
             assertEquals(listOf("reply", "other"), repository.timeline(LOCAL, PageRequest()).messages.map { it.id })
 
-            channel.emitItem(agentItem("归档回答", "visibility" to "model_only"))
+            channel.emitItem(agentItem("归档回答", "sender" to "user"))
             runCurrent()
             val hidden = events.filterIsInstance<VerifiedConversationEvent.TimelineTombstoned>().single()
             assertEquals("reply", hidden.messageId)
@@ -104,7 +99,8 @@ class CodexHistoryRepositoryTest {
             assertEquals(listOf("assistant: 另一条回答"), page.messages.contents())
             assertEquals(mapOf("reply" to hidden.revision), page.projectionRetractions)
 
-            records = listOf(assistant(2, "reply", text("已明确声明来源", "source" to obj("kind" to "model")))) + records
+            records = listOf(assistant(2, "reply", text("已明确声明来源", "source" to obj("kind" to "model")),
+                image("未声明来源的图片"))) + records
             val refreshed = repository.timeline(LOCAL, PageRequest())
             val visible = refreshed.messages.single { it.id == "reply" }
             assertEquals(listOf(MessagePart.Text("已明确声明来源")), visible.parts)
@@ -294,27 +290,51 @@ class CodexHistoryRepositoryTest {
         }
     }
 
-    @Test fun `无媒体源时完成归档补齐实时半句并保留轮次身份`() = runTest {
-        var records = emptyList<JsonValue>()
-        val channel = CodexHistoryChannel { history(records) }
+    @Test fun `跨页完成归档在无媒体源时补齐实时半句并保留轮次身份`() = runTest {
+        var hasArchive = false
+        val reply = assistant(3, "reply", text("第一句。第二句。"))
+        val ended = record(8, "turn/end", obj("turn" to 1, "reason" to obj("kind" to "completed")))
+        val channel = CodexHistoryChannel { params ->
+            when {
+                !hasArchive -> history(emptyList())
+                params.number("beforeSeq") != null -> history(listOf(reply))
+                params.number("maxMessages") == 50L -> history(emptyList(), revision = 6)
+                else -> history(listOf(assistant(5, "final", text("总结。")), ended), hasMore = true)
+            }
+        }
         withRepository(channel, withMediaSource = false) { repository ->
             repository.timeline(LOCAL, PageRequest())
             channel.emitItem(agentItem("第一句。", "turnId" to "native-turn"), completed = false)
             runCurrent()
-            records = listOf(
-                assistant(3, "reply", text("第一句。第二句。")),
-                record(8, "turn/end", obj("turn" to 1, "reason" to obj("kind" to "completed"))),
-            )
-            val completed = repository.timeline(LOCAL, PageRequest()).messages.single()
+            hasArchive = true
+            val newer = repository.timeline(LOCAL, PageRequest(limit = 100))
+            repository.fetchReconciliationSnapshot(LOCAL)
+            val completed = repository.timeline(LOCAL, PageRequest(requireNotNull(newer.nextCursor))).messages.single()
             assertEquals(listOf(MessagePart.Text("第一句。第二句。")), completed.parts)
             assertEquals("native-turn", completed.generationId)
             assertEquals("CONFIRMED", completed.state)
 
             channel.emitItem(agentItem("实时确认的完整答案。", "turnId" to "native-turn"))
             runCurrent()
-            val live = repository.timeline(LOCAL, PageRequest()).messages.single()
+            val live = repository.completeTimeline(LOCAL).messages.single { it.id == "reply" }
             assertEquals(listOf(MessagePart.Text("实时确认的完整答案。")), live.parts)
             assertEquals("native-turn", live.generationId)
+        }
+    }
+
+    @Test fun `旧镜像只有图片时补齐同条用户提示词`() = runTest {
+        val message = userMessage(text("请检查这张图。"), image("saved-image"))
+        val archived = listOf(record(2, "user/message", message, surface = true))
+        val cached = TimelineMessage("prompt", "user", listOf(MessagePart.Attachment(
+            AttachmentDraftId(RemoteLocalIds.encode("saved-image")), "saved.png", "image/png",
+        )), 5L, conversationId = ConversationId(LOCAL), bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE)
+        withRepository(CodexHistoryChannel { history(archived) }, readCodexArchiveEvidence = { _, _ ->
+            CodexArchiveEvidence(visibleRows = mapOf("prompt" to cached))
+        }) { repository ->
+            val row = repository.completeTimeline(LOCAL).messages.single()
+            assertEquals(listOf("user: 请检查这张图。"), listOf(row).contents())
+            assertEquals(cached.imageIds(), row.imageIds())
+            assertEquals(cached.timestamp, row.timestamp)
         }
     }
 
@@ -449,48 +469,13 @@ class CodexHistoryRepositoryTest {
         sourceEventSeqs?.let { add("sourceEventSeqs" to it) }
     }.toTypedArray()))
 
-    private fun history(records: List<JsonValue>, hasMore: Boolean = false, thread: String = THREAD) = obj(
-        "cursor" to 8, "nextTurn" to 1, "hasMore" to hasMore, "records" to records,
+    private fun history(records: List<JsonValue>, hasMore: Boolean = false, thread: String = THREAD, revision: Int = 8) = obj(
+        "cursor" to revision, "nextTurn" to 1, "hasMore" to hasMore, "records" to records,
         "header" to obj("version" to 1, "id" to "codex:$thread", "createdAt" to 1000),
     )
 
-    private class CodexHistoryChannel(generation: Long = 1L, private val history: (JsonValue) -> JsonValue) : RemoteRpcChannel {
-        override val scope = RemoteRpcConnectionScope("https://remote.example", "account", "host", "client", "channel", generation)
-        override val capabilities = setOf("codex.appserver.v1")
-        override val events = MutableSharedFlow<RemoteRpcEvent>()
-        private var request: JsonValue? = null
-        private lateinit var streamId: String
-
-        suspend fun emitItem(item: JsonValue, completed: Boolean = true) {
-            val method = if (completed) "item/completed" else "item/started"
-            val frame = obj("method" to method, "params" to obj("threadId" to THREAD, "item" to item))
-            events.emit(RemoteRpcEvent("codex.app.frame", obj("streamId" to streamId, "frame" to frame)))
-        }
-
-        override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue =
-            when (method) {
-                "codex.app.stream.open" -> obj().also { streamId = params.requiredText("streamId") }
-                "codex.app.stream.close", "codex.app.transfer.open", "codex.app.transfer.close" -> obj()
-                "codex.app.transfer.chunk" -> {
-                    request = RemoteWireJson.decode(Base64.getDecoder().decode(params.requiredText("data")))
-                    obj()
-                }
-                "codex.app.transfer.commit" -> obj("kind" to "inline", "response" to history(requestArgs()))
-                else -> error("未预期的 Codex 请求 $method")
-            }
-
-        private fun requestArgs(): JsonValue {
-            val envelope = requireNotNull(request)
-            request = null
-            assertEquals("dsh/sessionHistory", envelope.text("method"))
-            return requireNotNull(envelope.at("params")).also { assertEquals(THREAD, it.text("threadId")) }
-        }
-
-        override suspend fun close() = Unit
-    }
-
     private companion object {
-        const val THREAD = "fixture-thread"
+        const val THREAD = CODEX_HISTORY_TEST_THREAD
         val LOCAL = RemoteLocalIds.encode(THREAD)
     }
 }
