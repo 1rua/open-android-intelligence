@@ -25,7 +25,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -290,18 +289,8 @@ private fun CapabilityDetailContent(
         return
     }
 
-    val snapshot by produceState<com.openandroidintelligence.mobile.plugins.CapabilitySnapshot?>(
-        null,
-        hostRevision,
-        localState?.revision,
-        accessibilityConnected,
-        captureAvailabilityRevision,
-        notificationListenerConnected,
-        refreshTick,
-        pollTick,
-    ) {
-        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { runCatching { host.capabilitySnapshot() }.getOrNull() }
-    }
+    val snapshot by rememberCapabilitySnapshot(host, hostRevision, localState?.revision, accessibilityConnected,
+        captureAvailabilityRevision, notificationListenerConnected, refreshTick, pollTick)
     val accessibilityScreenshotSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
     val capabilityRows = remember(host, hostRevision, localState, refreshTick, entries) {
         entries.map { entry ->
@@ -517,7 +506,7 @@ private fun CapabilityDetailContent(
         SectionLabel("运行状态")
         SettingsSectionCard {
             Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
-                Text(localAvailabilityLabel(localStatus, localReason))
+                Text(localAvailabilityLabel(localStatus, localReason), Modifier.testTag("capability-inventory:${entry.key}"))
                 if (runtime?.capabilitySync != null) {
                     Text("Core 同步：${capabilityStatusLabel(diagnostic.status, diagnostic.reason)}",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -660,6 +649,7 @@ private fun GrantRequirementRow(
             state == DeviceCapabilityGrantState.REQUIRES_SETTINGS -> "需在系统设置中开启"
             else -> "需要屏幕共享授权"
         },
+        modifier = Modifier.testTag("capability-grant-status:${requirement.key}"),
         color = if (state == DeviceCapabilityGrantState.GRANTED) MaterialTheme.colorScheme.onSurface
         else MaterialTheme.colorScheme.onSurfaceVariant,
     )

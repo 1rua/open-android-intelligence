@@ -1,15 +1,22 @@
 package com.openandroidintelligence.mobile.diagnostics
 
+import android.app.Application
 import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteTransportType
 import com.openandroidintelligence.gateway.schema.JsonValue
+import com.openandroidintelligence.kernel.CapabilityPolicy
+import com.openandroidintelligence.mobile.TestDocumentKeys
 import com.openandroidintelligence.mobile.assistant.AssistantHandoffRejectKind
 import com.openandroidintelligence.mobile.assistant.AssistantHandoffResult
+import com.openandroidintelligence.mobile.plugins.RemotePhoneControlComposition
+import com.openandroidintelligence.mobile.plugins.SMS_PLUGIN_ID
+import com.openandroidintelligence.mobile.plugins.withSmsDiagnosticsHost
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -17,7 +24,12 @@ import org.junit.Assert.assertSame
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = Application::class)
 class RuntimeDiagnosticsIntegrationTest {
     @get:Rule val directory = TemporaryFolder()
 
@@ -90,6 +102,37 @@ class RuntimeDiagnosticsIntegrationTest {
         assertEquals(listOf(RuntimeLogEvent.CAPABILITY_RESULT to RuntimeLogCode.DENIED), capability.map { it.event to it.code })
     }
 
+    @Test fun locallyDisabledCapabilityIsDeniedAtThePhoneExecutionBoundary() = withSmsDiagnosticsHost { fixture ->
+        runBlocking {
+            fixture.host.setCapabilityPolicy(SMS_PLUGIN_ID, fixture.entry.key, CapabilityPolicy(enabled = false))
+            val store = RuntimeLogStore(directory.root, RuntimeLogProcess.MAIN)
+            val context = executionContext { error("读取请求不能进入短信发送") }.copy(
+                beforeDispatch = { error("关闭能力后不能派发") },
+            )
+            val operation = ControlOperation.PluginInvoke(SMS_PLUGIN_ID, fixture.entry.key, "query",
+                ControlValue.Object(mapOf("query" to ControlValue.Text("private-capability-query"))),
+            )
+            RemotePhoneControlComposition(fixture.app, this, fixture.host, fixture.grants,
+                confirmLocally = { _, _, _ -> error("关闭能力后不能询问确认") }, metadataKeyProvider = TestDocumentKeys,
+            ).use { phone ->
+                phone.register(context.access) { true }.use {
+                    val executor = DiagnosticPhoneControlExecutor(phone, RuntimeDiagnostics(store))
+                    val error = runCatching { executor.execute(context, operation) }.exceptionOrNull() as ControlRequestException
+                    assertEquals("LOCAL_CAPABILITY_DISABLED", error.code)
+                    assertEquals(0, fixture.reads())
+                }
+            }
+            store.record(RuntimeLogLevel.ERROR, RuntimeLogEvent.CONNECTION_FAILED)
+            val records = store.snapshot().records.filter { it.event != RuntimeLogEvent.CONNECTION_FAILED }
+            assertEquals(listOf(Triple(RuntimeLogLevel.WARN, RuntimeLogEvent.CAPABILITY_RESULT, RuntimeLogCode.DENIED)),
+                records.map { Triple(it.level, it.event, it.code) })
+            val rawLog = directory.root.resolve("runtime-log-v1.jsonl").readText()
+            assertFalse(rawLog.contains("LOCAL_CAPABILITY_DISABLED"))
+            assertFalse(rawLog.contains("private-capability-query"))
+            assertNoPrivateFields()
+        }
+    }
+
     private fun assertNoPrivateFields() {
         val bytes = directory.root.listFiles().orEmpty().filter { it.isFile }.joinToString { it.readText() }
         listOf("secret-connection-token", "短信原文", "account-secret", "private.example", "test-request-secret").forEach {
@@ -110,7 +153,7 @@ class RuntimeDiagnosticsIntegrationTest {
             "controller", "host", "sha256:${"a".repeat(64)}", "sha256:${"b".repeat(64)}")
         return PhoneExecutionContext(
             ControlRequestScope(ControlTaskScope(principal, "task", 0, "process"), "test-request-secret"),
-            ControlAccessBinding(principal, 0, "connection", 0), "digest", {}, {}, consumeSmsSendEffect = send,
+            ControlAccessBinding(principal, 0, "connection", 0), "c".repeat(64), {}, {}, consumeSmsSendEffect = send,
         )
     }
 

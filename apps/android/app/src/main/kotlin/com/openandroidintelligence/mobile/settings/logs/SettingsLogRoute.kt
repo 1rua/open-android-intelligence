@@ -1,9 +1,12 @@
 package com.openandroidintelligence.mobile.settings.logs
 
-import android.content.ActivityNotFoundException
-import androidx.activity.compose.rememberLauncherForActivityResult
+import android.net.Uri
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.ActivityResultRegistry
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -21,6 +24,7 @@ import androidx.navigation.NavBackStackEntry
 import com.openandroidintelligence.kernel.AuditSummarySnapshot
 import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogStore
+import java.io.OutputStream
 import java.time.Instant
 import kotlinx.coroutines.flow.StateFlow
 
@@ -33,15 +37,18 @@ internal fun SettingsLogRoute(
     onBack: () -> Unit,
 ) {
     val appContext = LocalContext.current.applicationContext
-    val factory = remember(store) { viewModelFactory { initializer { SettingsLogViewModel(store, createSavedStateHandle()) } } }
+    val factory = remember(store, appContext) {
+        viewModelFactory {
+            initializer {
+                SettingsLogViewModel(store, createSavedStateHandle(), SettingsLogExportStore({ appContext.noBackupFilesDir }))
+            }
+        }
+    }
     val model: SettingsLogViewModel = viewModel(viewModelStoreOwner = entry, factory = factory)
     var tab by rememberSaveable { mutableStateOf(SettingsLogTab.RUNTIME) }
     val page = collectLogPage(model, auditSummary, tab)
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME, onEvent = model::refreshRuntime)
-    val createDocument = remember { ActivityResultContracts.CreateDocument("text/plain") }
-    val picker = rememberLauncherForActivityResult(createDocument) { uri ->
-        model.finishExport(uri) { target -> appContext.contentResolver.openOutputStream(target, "wt") }
-    }
+    SettingsLogFilePicker(model) { appContext.contentResolver.openOutputStream(it, "wt") }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME, onEvent = model::onPageResumed)
     SettingsLogScreen(
         page = page,
         presentation = presentation,
@@ -49,11 +56,38 @@ internal fun SettingsLogRoute(
         onTabSelected = { tab = it },
         onFilterChanged = model::updateFilter,
         onClear = model::clearRuntime,
-        onExport = { payload ->
-            val fileName = model.beginExport(payload, Instant.now(), SettingsLogAppInfo.read(appContext))
-            if (fileName != null) launchLogPicker(fileName, { picker.launch(it) }, model::filePickerFailed)
-        },
+        onExport = { payload -> model.beginExport(payload, Instant.now()) { SettingsLogAppInfo.read(appContext) } },
     )
+}
+
+@Composable
+private fun SettingsLogFilePicker(model: SettingsLogViewModel, open: (Uri) -> OutputStream?) {
+    val request by model.picker.collectAsStateWithLifecycle()
+    val id = request?.id ?: return
+    val registry = LocalActivityResultRegistryOwner.current?.activityResultRegistry
+    DisposableEffect(registry, model, id) {
+        val launcher = if (registry == null) {
+            model.filePickerFailed(id)
+            null
+        } else {
+            registerSettingsLogPicker(registry, model, id, open)
+        }
+        onDispose { launcher?.unregister() }
+    }
+}
+
+// 每次请求使用独立的注册键，进程重建后仍绑定原回调，迟到的结果也只能指向原快照。
+internal fun registerSettingsLogPicker(
+    registry: ActivityResultRegistry,
+    model: SettingsLogViewModel,
+    id: SettingsLogExportId,
+    open: (Uri) -> OutputStream?,
+): ActivityResultLauncher<String> {
+    val launcher = registry.register("settings.logs.export.${id.value}", ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        model.finishExport(id, uri, open)
+    }
+    model.launchPicker(id) { launcher.launch(it) }
+    return launcher
 }
 
 @Composable
@@ -69,14 +103,4 @@ private fun collectLogPage(
     val visibleRuntime = remember(runtime, filter, labels) { runtime?.let { filter.project(it, labels) } }
     val audit = if (tab == SettingsLogTab.AUDIT) auditSummary.collectAsStateWithLifecycle().value else null
     return SettingsLogPageState(tab, model.runtimeAvailable, visibleRuntime, audit, filter, operations)
-}
-
-// 文件选择器无法打开时解除等待并展示固定提示。
-private fun launchLogPicker(fileName: String, launch: (String) -> Unit, onFailure: () -> Unit) {
-    runCatching { launch(fileName) }.getOrElse { failure ->
-        when (failure) {
-            is ActivityNotFoundException, is SecurityException -> onFailure()
-            else -> throw failure
-        }
-    }
 }

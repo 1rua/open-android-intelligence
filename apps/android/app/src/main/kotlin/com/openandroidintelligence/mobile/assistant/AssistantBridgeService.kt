@@ -33,12 +33,13 @@ import com.openandroidintelligence.core.model.MAX_ASSISTANT_AUDIO_BYTES
 import com.openandroidintelligence.core.model.MAX_ASSISTANT_AUDIO_DURATION_MS
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import com.openandroidintelligence.mobile.RemoteRuntime
-import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
+import com.openandroidintelligence.mobile.diagnostics.RuntimeDiagnostics
 import com.openandroidintelligence.mobile.pickedAttachmentSelection
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.combine
 import java.io.ByteArrayInputStream
 import java.util.UUID
+import com.openandroidintelligence.mobile.assistant.AssistantBridgeClientState as Client
 
 /**
  * 同一 UID、未导出且带版本号的进程间通信（协议 v2）。
@@ -54,32 +55,6 @@ import java.util.UUID
 class AssistantBridgeService : Service() {
     private val jobs = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val runtime get() = (application as OpenAndroidIntelligenceApplication).remoteRuntime
-
-    /** 一个客户端的会话与发布状态；全部字段只在主线程读写。 */
-    private class Client(
-        val reply: Messenger,
-        var token: String,
-        val scope: AssistantClientScope,
-        var account: RemoteActiveAccount?,
-        var identity: RemoteRuntime.AssistantWorkspaceIdentity? = null,
-        var sendReceipt: AssistantSendReceiptDto? = null,
-        var sendNotice: String? = null,
-        var handoffJob: Job? = null,
-        var sessionToken: String? = null,
-        var controller: WorkbenchController? = null,
-        var observer: Job? = null,
-        /** 界面是否已声明正在展示当前会话（用于抑制原生气泡）。 */
-        var visible: Boolean = false,
-        /** 单调递增的状态帧序号；接收方据此丢弃乱序帧。 */
-        var revision: Long = 0L,
-        /** 当前活跃正文延续到终态，避免助理吐字被预算截断。 */
-        var protectedReplyId: String? = null,
-        var protectedThreadId: String? = null,
-        /** 最近一次交接尝试的结果；没有请求过时为 null（帧里也不出现该字段）。 */
-        var handoff: AssistantHandoffResult? = null,
-        /** 上述结果所属的请求代次；与客户端这一次上滑带来的 `handoffId` 对应。 */
-        var handoffId: String? = null,
-    )
 
     private val clients = linkedMapOf<IBinder, Client>()
 
@@ -451,15 +426,15 @@ class AssistantBridgeService : Service() {
         val token = client.sessionToken
         val sender = controllerFor(client, access)
         if (sender == null || token == null) {
-            settle(AssistantHandoffResult.Rejected(AssistantHandoffReasons.workbenchNotReady(this)))
+            rejectHandoffBeforePreparation(client, handoffId, AssistantHandoffReasons.workbenchNotReady(this))
             return
         }
         if (!access.connected) {
-            settle(AssistantHandoffResult.Rejected(AssistantHandoffReasons.notConnected(this)))
+            rejectHandoffBeforePreparation(client, handoffId, AssistantHandoffReasons.notConnected(this))
             return
         }
         if (activeHandoff != null) {
-            settle(AssistantHandoffResult.Rejected(AssistantHandoffReasons.workbenchNotReady(this)))
+            rejectHandoffBeforePreparation(client, handoffId, AssistantHandoffReasons.workbenchNotReady(this))
             return
         }
         val start = SystemClock.elapsedRealtime()
@@ -483,6 +458,11 @@ class AssistantBridgeService : Service() {
             }
         }
         client.handoffJob?.start()
+    }
+
+    private fun rejectHandoffBeforePreparation(client: Client, handoffId: String, reason: String) {
+        client.rejectBeforePreparation(handoffId, reason)
+        publish(client)
     }
 
     private var activeHandoff: Pair<Client, String>? = null
@@ -606,7 +586,10 @@ class AssistantBridgeService : Service() {
         val connected = access.connected && !retired
         val entries = visibleTimeline(client, state)
         val dto = buildAssistantState(client, state, shared, retired, connected, error)
-        sendAssistantStateFrame(client.token, dto, entries, client.protectedReplyId, client.reply::send) {
+        val send: (Message) -> Unit = { frame ->
+            client.sendStateFrame(frame) { RuntimeDiagnostics.from(this)?.handoff(it) }
+        }
+        sendAssistantStateFrame(client.token, dto, entries, client.protectedReplyId, send) {
             if (clients.remove(client.reply.binder, client)) releaseClient(client)
         }
     }

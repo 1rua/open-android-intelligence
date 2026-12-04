@@ -14,7 +14,6 @@ import com.openandroidintelligence.mobile.diagnostics.RuntimeLogRecord
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogSnapshot
 import com.openandroidintelligence.mobile.diagnostics.RuntimeStackFrame
 import com.openandroidintelligence.mobile.updates.InstalledAppBuild
-import java.io.ByteArrayOutputStream
 import java.time.Instant
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -33,7 +32,7 @@ class SettingsLogDocumentTest {
         val records = listOf(connection, warning, entry(RuntimeLogLevel.INFO, RuntimeLogEvent.CONNECTION_FAILED))
         val projection = RuntimeLogFilter(RuntimeLogLevel.WARN, "  fAiLeD  ").project(RuntimeLogSnapshot(records), emptyMap())
         assertEquals(listOf(connection, warning), projection.records)
-        val document = SettingsLogDocument.freeze(projection, time, appInfo)
+        val document = SettingsLogDocument.freeze(projection, time)
         val text = document.readText()
 
         assertEquals("oai-runtime-log-20261204-080506.txt", document.filename)
@@ -57,7 +56,7 @@ class SettingsLogDocumentTest {
         val labels = mapOf(RuntimeLogEvent.UNCAUGHT_EXCEPTION to "未捕获的异常")
         assertEquals(listOf(crash), RuntimeLogFilter(keyword = "未捕获").project(snapshot, labels).records)
         val projection = RuntimeLogFilter(keyword = "wOrKeR.dIsPaTcH:42").project(snapshot, labels)
-        val document = SettingsLogDocument.freeze(projection, time, appInfo)
+        val document = SettingsLogDocument.freeze(projection, time)
         frames.clear()
         val text = document.readText()
         assertTrue(text.contains("exception=java.lang.IllegalStateException\n    at com.example.Worker.dispatch:42\n"))
@@ -73,9 +72,9 @@ class SettingsLogDocumentTest {
             build.copy(commit = "private-token", channel = "x\nAuthorization: Bearer private-token"),
             "OEM", "Model\nrecord_count=999", "15", 35,
         )
-        val document = SettingsLogDocument.freeze(SettingsLogPayload.Audit(snapshot), time, invalid)
+        val document = SettingsLogDocument.freeze(SettingsLogPayload.Audit(snapshot), time)
         records.clear()
-        val text = document.readText()
+        val text = document.readText(invalid)
 
         assertEquals("oai-audit-log-20261204-080506.txt", document.filename)
         assertTrue(text.contains("build_channel=UNKNOWN\n"))
@@ -107,15 +106,11 @@ class SettingsLogDocumentTest {
     private fun exportWithVersion(name: String): String {
         val info = SettingsLogAppInfo.from(build.copy(versionName = name), "OEM", "Device", "15", 35)
         val payload = SettingsLogPayload.Runtime(emptyList(), null, false, null)
-        return SettingsLogDocument.freeze(payload, time, info).readText()
+        return SettingsLogDocument.freeze(payload, time).readText(info)
     }
 
     private fun entry(level: RuntimeLogLevel, event: RuntimeLogEvent, code: RuntimeLogCode? = null) =
         RuntimeLogRecord(time, level, event, RuntimeLogProcess.MAIN, code)
 
-    private fun SettingsLogDocument.readText(): String {
-        val bytes = ByteArrayOutputStream()
-        assertTrue(saveTo { bytes })
-        return bytes.toString(Charsets.UTF_8.name())
-    }
+    private fun SettingsLogDocument.readText(info: SettingsLogAppInfo = appInfo): String = buildString { writeTo(this, info) }
 }

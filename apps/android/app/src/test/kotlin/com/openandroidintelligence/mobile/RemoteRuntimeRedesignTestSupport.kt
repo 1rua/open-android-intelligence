@@ -181,7 +181,7 @@ abstract class RemoteRuntimeRedesignTestSupport {
     protected data class OpenStream(val id: String, val prefix: String, val endpoint: String, val args: JsonValue.JObject)
 
     protected class FakeAccount : RemoteAccountConnection {
-        private val savedAccount = RemoteActiveAccount(ORIGIN, ACCOUNT, 1)
+        @Volatile var restorableAccount = RemoteActiveAccount(ORIGIN, ACCOUNT, 1)
         override val account = MutableStateFlow<RemoteActiveAccount?>(null)
         override val state = MutableStateFlow(RemoteAccountConnectionState.READY)
         override val hostState = MutableStateFlow(RemoteHostConnectionState.ONLINE)
@@ -199,8 +199,8 @@ abstract class RemoteRuntimeRedesignTestSupport {
         @Volatile var acpHistoryHook: suspend () -> String? = { null }
         @Volatile var acpPresetHook: suspend () -> Unit = {}
 
-        override fun peekRestorableAccount() = savedAccount
-        override suspend fun restore(): RemoteActiveAccount = savedAccount.also {
+        override fun peekRestorableAccount() = restorableAccount
+        override suspend fun restore(): RemoteActiveAccount = restorableAccount.also {
             account.value = it
             state.value = RemoteAccountConnectionState.CONNECTED
         }
@@ -242,7 +242,9 @@ abstract class RemoteRuntimeRedesignTestSupport {
         override val capabilities: Set<String>,
         initialTransport: RemoteTransportType,
     ) : RemoteRpcChannel {
-        override val scope = RemoteRpcConnectionScope(ORIGIN, ACCOUNT, hostId, "client", "connection-$generation", generation)
+        override val scope = requireNotNull(owner.account.value).let { account ->
+            RemoteRpcConnectionScope(account.origin, account.accountId, hostId, "client", "connection-$generation", generation)
+        }
         override val activeTransport = MutableStateFlow<RemoteTransportType?>(initialTransport)
         override val events = MutableSharedFlow<RemoteRpcEvent>(extraBufferCapacity = 32)
         @Volatile var closed = false

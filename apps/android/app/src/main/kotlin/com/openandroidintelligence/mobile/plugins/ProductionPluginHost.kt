@@ -25,16 +25,6 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 
-data class VerifiedCapability(val identity: PluginIdentity, val id: String, val version: String, val schema: JsonValue,
-    val risk: String, val primitives: Set<String>) {
-    val key get() = "$id@$version"
-    fun binding(): Map<String,Any?> = mapOf("pluginId" to identity.pluginId,"authorKeyId" to "sha256:${identity.authorKeyFingerprint}",
-        "capabilityId" to id,"capabilityVersion" to version,"schemaSha256" to Json.sha256(schema),"schema" to schema,"risk" to risk)
-}
-
-data class CapabilitySnapshot(val bindings: List<Map<String,Any?>>, val inventory: List<Map<String,Any?>>,
-    val inventoryComplete: Boolean = true)
-
 private val recordReadPrimitives = setOf("kernel.notifications.read", "kernel.call-log.read", "kernel.sms.read")
 
 private fun VerifiedCapability.isSmsJobStatus(): Boolean = identity.pluginId == SMS_PLUGIN_ID &&
@@ -88,7 +78,7 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
     private val preferences = context.getSharedPreferences("verified-plugin-enablement-v1",Context.MODE_PRIVATE)
     private lateinit var kernel: PluginKernel
     private val nativeInFlight = ConcurrentHashMap.newKeySet<String>()
-    private val crashPreferences = context.getSharedPreferences("native-plugin-recovery-v1",Context.MODE_PRIVATE)
+    private val crashRecovery = NativePluginCrashRecovery(context.getSharedPreferences("native-plugin-recovery-v1", Context.MODE_PRIVATE))
     private val serviceIds = setOf("kernel.store.read","kernel.store.write","kernel.store.delete","kernel.store.keys","kernel.network.request","kernel.scheduler.set","kernel.scheduler.cancel","kernel.scheduler.read","kernel.background.run")
 
     fun attach(kernel: PluginKernel) {
@@ -100,24 +90,24 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
             builtInFailures = BundledPlugin.entries.associate { it.pluginId to "BUILT_IN_CHANNEL_UNSUPPORTED" }
             return
         }
-        // An interrupted native frame/loading operation survives process death.
-        crashPreferences.all.filter { it.key.startsWith("loading:") && it.value == true }.keys.forEach {
-            quarantineNative(it.removePrefix("loading:"))
-            crashPreferences.edit().remove(it).commit()
-        }
-        runtimes[PluginKernel.RUNTIME_PROTECTED_WASM] = ChicoryPluginRuntime(InvocationBudget(60_000,64L*1024*1024,65_536),
+        crashRecovery.restoreAtStartup()
+        val wasm = ChicoryPluginRuntime(InvocationBudget(60_000,64L*1024*1024,65_536),
             moduleSource = { identity -> modules[identity]?.copyOf() ?: error("VERIFIED_MODULE_UNAVAILABLE") },
             mediatedCall = { identity, primitive, input -> kernel.call(identity,primitive,input) })
-        runtimes[PluginKernel.RUNTIME_DEVELOPER_NATIVE] = object : PluginRuntime {
+        runtimes[PluginKernel.RUNTIME_PROTECTED_WASM] = observeRuntimeDispatch(wasm)
+        runtimes[PluginKernel.RUNTIME_DEVELOPER_NATIVE] = observeRuntimeDispatch(object : PluginRuntime {
             override fun invoke(identity: PluginIdentity,budget: ResourceBudget,input: ByteArray): ByteArray = nativeBoundary(identity.pluginId) {
                 val result = nativeLoader.plugin(identity.pluginId)?.invoke(input) ?: error("NATIVE_PLUGIN_NOT_LOADED")
                 check(result.size <= budget.maxOutputBytes) { "BUDGET_EXCEEDED:OUTPUT" }; result
             }
-        }
-        installNativeCrashQuarantine { (nativeInFlight + nativeLoader.loaded()).forEach(::quarantineNative) }
+        })
+        installNativeCrashQuarantine { crashRecovery.persistPending(nativeInFlight) }
         reload()
         trustMode.onChange { enabled ->
-            if (!enabled) { capabilities.keys.filter { kernel.registrationFor(it)?.runtimeType == "developer-native" }.forEach { kernel.disable(it) }; notifyCapabilityStateChanged() }
+            if (enabled) return@onChange
+            crashRecovery.forgetUnloaded(nativeLoader::isLoaded)
+            capabilities.keys.filter { kernel.registrationFor(it)?.runtimeType == "developer-native" }.forEach { kernel.disable(it) }
+            notifyCapabilityStateChanged()
         }
     }
 
@@ -174,7 +164,7 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
 
     @Synchronized fun reload() {
         capabilities.keys.toList().forEach { kernel.unregister(it) }
-        nativeLoader.unloadAll(); modules.clear(); capabilities.clear(); backgroundRequests.clear(); defaults.clear(); stores.clear(); proxies.clear(); uiDeclarations.clear();cardIds.clear(); builtInSurfaces.clear()
+        crashRecovery.unloadAll(nativeLoader::unloadAll); modules.clear(); capabilities.clear(); backgroundRequests.clear(); defaults.clear(); stores.clear(); proxies.clear(); uiDeclarations.clear();cardIds.clear(); builtInSurfaces.clear()
         val failures = linkedMapOf<String,String>()
         registerBuiltInCapabilities()
         val installed = runCatching { installStore.listInstalled() }.getOrElse {
@@ -271,18 +261,18 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
             check(trustMode.isEnabled() && isEnabled(pluginId) && !isQuarantined(pluginId)) { "NATIVE_UI_NOT_ALLOWED" }
             check((nativeLoader.plugin(pluginId) as? NativeUiProvider)?.uiApiVersion == 1) { "NATIVE_UI_API_UNSUPPORTED" }
         }
-        check(crashPreferences.edit().apply { if (pluginId == null) remove("ui-provider") else putString("ui-provider",pluginId) }.commit())
+        crashRecovery.selectUiProvider(pluginId)
         notifyCapabilityStateChanged()
     }
     fun nativeUiProvider(): Pair<String,NativeUiProvider>? {
         if (!trustMode.isEnabled()) return null
-        val id=crashPreferences.getString("ui-provider",null) ?: return null
+        val id = crashRecovery.selectedUiProvider() ?: return null
         if (!isEnabled(id) || isQuarantined(id)) return null
         return (nativeLoader.plugin(id) as? NativeUiProvider)?.takeIf { it.uiApiVersion == 1 }?.let { id to it }
     }
     fun hasNativeUi(pluginId: String) = nativeLoader.plugin(pluginId) is NativeUiProvider
-    fun beginNativeFrame(pluginId: String) { check(trustMode.isEnabled() && !isQuarantined(pluginId)); nativeInFlight.add(pluginId); check(crashPreferences.edit().putBoolean("loading:$pluginId",true).commit()) }
-    fun completeNativeFrame(pluginId: String) { nativeInFlight.remove(pluginId); check(crashPreferences.edit().remove("loading:$pluginId").commit()) }
+    fun beginNativeFrame(pluginId: String) { check(trustMode.isEnabled() && !isQuarantined(pluginId)); nativeInFlight.add(pluginId); check(crashRecovery.setLoading(pluginId, true)) }
+    fun completeNativeFrame(pluginId: String) { nativeInFlight.remove(pluginId); check(crashRecovery.setLoading(pluginId, false)) }
 
     fun entries(pluginId: String): List<VerifiedCapability> = capabilities[pluginId].orEmpty()
 
@@ -316,21 +306,20 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
         contributions(id).filter { it.id in cardIds[id].orEmpty() }.map { id to it }
     }
     fun isEnabled(pluginId: String) = kernel.registrationFor(pluginId)?.state?.isExecutable() == true
-    fun isQuarantined(pluginId: String) = crashPreferences.getBoolean("quarantined:$pluginId",false) || crashPreferences.getBoolean("loading:$pluginId",false)
-    fun nativeCrashCount(pluginId:String)=crashPreferences.getInt("crashes:$pluginId",0)
-    @Synchronized private fun quarantineNative(pluginId:String) {
-        check(crashPreferences.edit().apply {
-            if (!crashPreferences.getBoolean("quarantined:$pluginId",false)) putInt("crashes:$pluginId",nativeCrashCount(pluginId)+1)
-            putBoolean("quarantined:$pluginId",true)
-        }.commit())
+    fun isQuarantined(pluginId: String) = crashRecovery.isQuarantined(pluginId)
+    fun nativeCrashCount(pluginId: String) = crashRecovery.crashCount(pluginId)
+    @Synchronized private fun quarantineNative(pluginId: String) = crashRecovery.quarantine(pluginId)
+    fun recoverNative(pluginId: String) {
+        check(preferences.edit().remove(pluginId).commit())
+        crashRecovery.clear(pluginId)
+        reload()
     }
-    fun recoverNative(pluginId: String) { preferences.edit().remove(pluginId).commit(); crashPreferences.edit().remove("quarantined:$pluginId").remove("loading:$pluginId").commit(); reload() }
     fun enable(pluginId: String, enabled: Boolean) {
         if (!enabled) {
             synchronized(notificationPolicySyncLock) {
                 preferences.edit().remove(pluginId).commit()
                 kernel.disable(pluginId)
-                nativeLoader.unload(pluginId)
+                crashRecovery.unload(pluginId, nativeLoader::unload)
                 if (entries(pluginId).any { "kernel.notifications.read" in it.primitives }) {
                     syncNotificationPolicyGrantLocked()
                 }
@@ -372,25 +361,35 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
                 val plugin = loader.loadClass(entry).getDeclaredConstructor().newInstance() as? NativePlugin ?: error("NATIVE_PLUGIN_API_MISMATCH")
                 check(plugin.pluginId == verified.identity.pluginId) { "NATIVE_PLUGIN_ID_MISMATCH" }; plugin
             }
+            crashRecovery.markLoaded(verified.identity.pluginId)
         }
         kernel.enable(verified.identity.pluginId)
     }
     private fun <T> nativeBoundary(pluginId: String, action: () -> T): T {
-        nativeInFlight.add(pluginId); check(crashPreferences.edit().putBoolean("loading:$pluginId",true).commit())
+        nativeInFlight.add(pluginId); check(crashRecovery.setLoading(pluginId, true))
         try { return action() } catch (cause: Throwable) {
             quarantineNative(pluginId); throw cause
-        } finally { nativeInFlight.remove(pluginId); crashPreferences.edit().remove("loading:$pluginId").commit() }
+        } finally { nativeInFlight.remove(pluginId); crashRecovery.setLoading(pluginId, false) }
     }
     private data class ActiveAuthorization(val requestId: String, val binding: PairingGrantBinding?,
         val scope: CapabilityRequestScope, val remote: RemoteCapabilityBinding? = null,
         val beforeSystemEffect: (() -> Unit)? = null, val inputSha256: String? = null,
         val background: RemoteBackgroundBinding? = null,
         val requireRemoteRunMode: (() -> Unit)? = null,
-        val recordStoredJobResultCheck: (((RemoteCapabilityBinding) -> Unit) -> Unit)? = null) {
+        val recordStoredJobResultCheck: (((RemoteCapabilityBinding) -> Unit) -> Unit)? = null,
+        val onRuntimeDispatch: (() -> Unit)? = null) {
         val accountId get() = background?.principal?.accountId ?: remote?.access?.principal?.accountId ?: requireNotNull(binding).accountId
         val ownerId get() = background?.id ?: remote?.id ?: requireNotNull(binding).pairingId
     }
     private val activeAuthorization = ThreadLocal<ActiveAuthorization>()
+
+    private fun observeRuntimeDispatch(runtime: PluginRuntime): PluginRuntime = object : PluginRuntime {
+        override fun invoke(identity: PluginIdentity, budget: ResourceBudget, input: ByteArray): ByteArray {
+            // 内核完成授权复核并选定运行时后，才会进入这层。
+            activeAuthorization.get()?.onRuntimeDispatch?.invoke()
+            return runtime.invoke(identity, budget, input)
+        }
+    }
 
     private fun authorizationRequestKey(requestId: String, binding: PairingGrantBinding? = null): String {
         val owner = binding ?: grants.currentBinding() ?: throw CapabilityDenied("AUTHENTICATED_DEVICE_BINDING_REQUIRED")
@@ -913,11 +912,12 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
 
     /** 用真实内核执行本机只读定时查询；没有旧配对、网络恢复或临时批准继承。 */
     fun invokeBackground(entry: VerifiedCapability, parameters: JsonValue, correlationId: String, binding: RemoteBackgroundBinding,
-        beforeInvocation: () -> Unit): ByteArray {
+        onRuntimeDispatch: () -> Unit, beforeInvocation: () -> Unit): ByteArray {
         requireBackgroundAuthorization(entry, parameters, binding)
         val registration = grants.attachRemoteBackground(binding)
         val previous = activeAuthorization.get()
-        activeAuthorization.set(ActiveAuthorization(correlationId, null, authorizationScope(entry, parameters), background = binding))
+        activeAuthorization.set(ActiveAuthorization(correlationId, null, authorizationScope(entry, parameters),
+            background = binding, onRuntimeDispatch = onRuntimeDispatch))
         return try {
             val result = kernel.invoke(entry.identity, binding.principal.accountId, binding.id, entry.key,
                 Json.canonical(parameters).toByteArray(), SessionConstraints(entry.primitives + entry.key, true, correlationId),

@@ -1,5 +1,6 @@
 package com.openandroidintelligence.mobile.settings.logs
 
+import android.content.ActivityNotFoundException
 import android.net.Uri
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
@@ -8,8 +9,11 @@ import com.openandroidintelligence.mobile.diagnostics.RuntimeLogSnapshot
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogStore
 import java.io.OutputStream
 import java.time.Instant
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
@@ -29,9 +33,12 @@ internal data class SettingsLogOperations(
     val notice: SettingsLogNotice? = null,
 )
 
+internal data class SettingsLogPickerRequest(val id: SettingsLogExportId, val fileName: String? = null)
+
 internal class SettingsLogViewModel(
     private val store: RuntimeLogStore?,
     private val savedState: SavedStateHandle,
+    private val exports: SettingsLogExportStore,
     private val io: CoroutineDispatcher = Dispatchers.IO,
 ) : ViewModel() {
     private val _runtime = MutableStateFlow<RuntimeLogSnapshot?>(null)
@@ -39,12 +46,13 @@ internal class SettingsLogViewModel(
     val runtimeAvailable get() = store != null
     private val _filter = MutableStateFlow(RuntimeLogFilter())
     val filter = _filter.asStateFlow()
-    private val pickerPending get() = savedState.get<Boolean>(PENDING_PICKER_KEY) == true
-    private val _operations = MutableStateFlow(SettingsLogOperations(exporting = pickerPending))
+    private val _picker = MutableStateFlow(
+        SettingsLogExportId.restore(savedState.get<Any>(PENDING_PICKER_KEY))?.let { SettingsLogPickerRequest(it) },
+    )
+    val picker = _picker.asStateFlow()
+    private val _operations = MutableStateFlow(initialOperations())
     val operations = _operations.asStateFlow()
     private val requestedRefresh = MutableStateFlow(0L)
-    // 仅保存选择器等待标记，导出快照和筛选条件只留在内存中。
-    private var pendingExport: SettingsLogDocument? = null
 
     init {
         if (store != null) viewModelScope.launch { readChanges(store) }
@@ -52,7 +60,14 @@ internal class SettingsLogViewModel(
 
     fun updateFilter(value: RuntimeLogFilter) { _filter.value = value }
 
-    fun refreshRuntime() { requestedRefresh.update { it + 1 } }
+    fun onPageResumed() {
+        refreshRuntime()
+        val awaiting = _picker.value?.takeIf { it.fileName == null }?.id
+        viewModelScope.launch {
+            val available = withContext(io) { exports.pruneAndCheck(awaiting) }
+            if (awaiting != null && !available) filePickerFailed(awaiting)
+        }
+    }
 
     fun clearRuntime() {
         val source = store ?: return
@@ -68,44 +83,81 @@ internal class SettingsLogViewModel(
         }
     }
 
-    fun beginExport(payload: SettingsLogPayload, exportedAt: Instant, appInfo: SettingsLogAppInfo): String? {
-        if (_operations.value.exporting || _operations.value.clearing) return null
-        val document = SettingsLogDocument.freeze(payload, exportedAt, appInfo)
-        pendingExport = document
-        savedState[PENDING_PICKER_KEY] = true
+    fun beginExport(payload: SettingsLogPayload, exportedAt: Instant, readAppInfo: () -> SettingsLogAppInfo) {
+        if (_operations.value.exporting || _operations.value.clearing) return
+        val document = SettingsLogDocument.freeze(payload, exportedAt)
+        val id = SettingsLogExportId.create()
         _operations.update { it.copy(exporting = true, notice = null) }
-        return document.filename
-    }
-
-    fun filePickerFailed() {
-        if (!pickerPending) return
-        clearPendingPicker()
-        completeExport(SettingsLogNotice.EXPORT_FAILED)
-    }
-
-    fun finishExport(uri: Uri?, open: (Uri) -> OutputStream?) {
-        if (!pickerPending) return
-        val document = pendingExport
-        clearPendingPicker()
-        if (uri == null || document == null) {
-            // 进程重建后缺少点击时的快照，要求用户重新发起导出。
-            completeExport(if (uri == null) null else SettingsLogNotice.EXPORT_FAILED)
-            return
-        }
         viewModelScope.launch {
-            val saved = withContext(io) { document.saveTo { open(uri) } }
-            completeExport(if (saved) SettingsLogNotice.EXPORTED else SettingsLogNotice.EXPORT_FAILED)
+            try {
+                val staged = withContext(io) { exports.stage(id, document, readAppInfo) }
+                if (staged) _picker.value = SettingsLogPickerRequest(id, document.filename)
+                else completeExport(SettingsLogNotice.EXPORT_FAILED)
+            } catch (cancelled: CancellationException) {
+                discardExport(id)
+                throw cancelled
+            }
         }
     }
 
-    private fun clearPendingPicker() {
-        savedState.remove<Boolean>(PENDING_PICKER_KEY)
-        pendingExport = null
+    fun launchPicker(id: SettingsLogExportId, launch: (String) -> Unit) {
+        val request = _picker.value?.takeIf { it.id == id } ?: return
+        val fileName = request.fileName ?: return
+        // 保存的状态只有请求编号，文件选择器重建时沿用原编号且无需重新打开。
+        savedState[PENDING_PICKER_KEY] = id.value
+        _picker.value = request.copy(fileName = null)
+        runCatching { launch(fileName) }.getOrElse { failure ->
+            when (failure) {
+                is CancellationException -> throw failure
+                is ActivityNotFoundException, is SecurityException, is IllegalStateException -> filePickerFailed(id)
+                else -> throw failure
+            }
+        }
+    }
+
+    fun filePickerFailed(id: SettingsLogExportId) = resolvePicker(id) {
+        discardExport(id)
+        SettingsLogNotice.EXPORT_FAILED
+    }
+
+    fun finishExport(id: SettingsLogExportId, uri: Uri?, open: (Uri) -> OutputStream?) {
+        if (_picker.value?.fileName != null) return
+        resolvePicker(id) {
+            if (uri == null) {
+                if (discardExport(id)) null else SettingsLogNotice.EXPORT_FAILED
+            } else {
+                saveExport(id) { open(uri) }
+            }
+        }
+    }
+
+    private fun resolvePicker(id: SettingsLogExportId, finish: suspend () -> SettingsLogNotice?) {
+        if (_picker.value?.id != id) return
+        savedState.remove<Any>(PENDING_PICKER_KEY)
+        _picker.value = null
+        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) { completeExport(finish()) }
+    }
+
+    private suspend fun saveExport(id: SettingsLogExportId, open: () -> OutputStream?): SettingsLogNotice {
+        val saved = withContext(io) { exports.save(id, open) }
+        return if (saved) SettingsLogNotice.EXPORTED else SettingsLogNotice.EXPORT_FAILED
+    }
+
+    private suspend fun discardExport(id: SettingsLogExportId): Boolean =
+        withContext(NonCancellable + io) { exports.discard(id) }
+
+    private fun initialOperations(): SettingsLogOperations {
+        if (_picker.value != null) return SettingsLogOperations(exporting = true)
+        // 旧版本只保存布尔标记，升级后沿用失败提示，并允许重新发起导出。
+        val obsolete = savedState.remove<Any>(PENDING_PICKER_KEY)
+        return SettingsLogOperations(notice = SettingsLogNotice.EXPORT_FAILED.takeIf { obsolete != null })
     }
 
     private fun completeExport(notice: SettingsLogNotice?) {
         _operations.update { it.copy(exporting = false, notice = notice) }
     }
+
+    private fun refreshRuntime() { requestedRefresh.update { it + 1 } }
 
     private suspend fun readChanges(source: RuntimeLogStore) {
         combine(source.changes, requestedRefresh) { _, refresh -> refresh }.conflate().collect { refresh ->

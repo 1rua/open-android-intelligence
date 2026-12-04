@@ -4,8 +4,6 @@ import com.openandroidintelligence.kernel.AuditSummarySnapshot
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogIssue
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogLevel
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogRecord
-import java.io.IOException
-import java.io.OutputStream
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
@@ -28,7 +26,6 @@ internal sealed interface SettingsLogPayload {
 internal class SettingsLogDocument private constructor(
     private val payload: SettingsLogPayload,
     private val exportedAt: Instant,
-    private val appInfo: SettingsLogAppInfo,
 ) {
     private val type = when (payload) {
         is SettingsLogPayload.Runtime -> "runtime"
@@ -36,19 +33,7 @@ internal class SettingsLogDocument private constructor(
     }
     val filename = "oai-$type-log-${fileTimestamp.format(exportedAt)}.txt"
 
-    // 打开、写入或关闭失败都由界面映射为固定提示，避免附带文档路径等异常细节。
-    fun saveTo(open: () -> OutputStream?): Boolean = runCatching {
-        val output = open() ?: return false
-        output.bufferedWriter(Charsets.UTF_8).use(::writeTo)
-        true
-    }.getOrElse { failure ->
-        when (failure) {
-            is IOException, is SecurityException, is IllegalArgumentException -> false
-            else -> throw failure
-        }
-    }
-
-    private fun writeTo(writer: Appendable) {
+    fun writeTo(writer: Appendable, appInfo: SettingsLogAppInfo) {
         writer.header("log_type", type)
         writer.header("exported_at_utc", exportedAt)
         appInfo.fields.forEach { (key, value) -> writer.header(key, value) }
@@ -59,14 +44,14 @@ internal class SettingsLogDocument private constructor(
     }
 
     companion object {
-        fun freeze(payload: SettingsLogPayload, exportedAt: Instant, appInfo: SettingsLogAppInfo): SettingsLogDocument {
+        fun freeze(payload: SettingsLogPayload, exportedAt: Instant): SettingsLogDocument {
             val frozen = when (payload) {
                 is SettingsLogPayload.Runtime -> payload.copy(records = payload.records.map { record ->
                     record.copy(crash = record.crash?.let { it.copy(frames = it.frames.toList()) })
                 })
                 is SettingsLogPayload.Audit -> payload.copy(snapshot = payload.snapshot.copy(records = payload.snapshot.records.toList()))
             }
-            return SettingsLogDocument(frozen, exportedAt, appInfo)
+            return SettingsLogDocument(frozen, exportedAt)
         }
     }
 }

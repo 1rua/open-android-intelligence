@@ -36,15 +36,18 @@ internal class RuntimeLogStore(
     fun recordCrash(cause: Throwable) {
         var finished = false
         try {
-            val entry = RuntimeLogRecord(
-                Instant.now(), RuntimeLogLevel.ERROR, RuntimeLogEvent.UNCAUGHT_EXCEPTION, process,
-                crash = RuntimeLogCrashSanitizer.capture(cause),
-            )
-            appendUrgent(entry, CRASH_LOCK_MILLIS, fatal = true)
-            finished = true
+            finished = BoundedCrashTask("oai-crash-log") { appendCrash(cause) }.await(CRASH_WRITE_MILLIS)
         } finally {
             if (!finished) reportFailure(fatal = true)
         }
+    }
+
+    private fun appendCrash(cause: Throwable) {
+        val entry = RuntimeLogRecord(
+            Instant.now(), RuntimeLogLevel.ERROR, RuntimeLogEvent.UNCAUGHT_EXCEPTION, process,
+            crash = RuntimeLogCrashSanitizer.capture(cause),
+        )
+        appendUrgent(entry, CRASH_LOCK_MILLIS, fatal = true)
     }
 
     fun snapshot(): RuntimeLogSnapshot = protect(onFailure = { RuntimeLogSnapshot(emptyList(), RuntimeLogIssue.UNREADABLE) }) {
@@ -146,6 +149,7 @@ internal class RuntimeLogStore(
         const val MAX_FLUSH_RETRY_MILLIS = 2_000L
         const val IO_LOCK_MILLIS = 500L
         const val CRASH_LOCK_MILLIS = 120L
+        const val CRASH_WRITE_MILLIS = 250L
         val ioScope = CoroutineScope(Dispatchers.IO)
     }
 }

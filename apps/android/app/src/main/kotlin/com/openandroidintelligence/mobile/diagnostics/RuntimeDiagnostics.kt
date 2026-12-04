@@ -10,6 +10,8 @@ import com.openandroidintelligence.mobile.assistant.AssistantHandoffResult
 import com.openandroidintelligence.mobile.assistant.AssistantHandoffRejectKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 
 /** 产品运行时到本地日志的映射，原始错误与操作数据留在业务路径。 */
 internal class RuntimeDiagnostics(private val store: RuntimeLogStore) {
@@ -22,8 +24,9 @@ internal class RuntimeDiagnostics(private val store: RuntimeLogStore) {
         return runCatching { open().also { tunnel(RuntimeLogEvent.CONNECTION_ESTABLISHED, it) } }.getOrElse { failure ->
             // 使用固定错误分类，调用者仍收到原异常。
             if (failure is Exception) {
-                val level = if (failure is CancellationException) RuntimeLogLevel.WARN else RuntimeLogLevel.ERROR
-                record(level, RuntimeLogEvent.CONNECTION_FAILED, connectionCode(failure))
+                val code = connectionCode(failure, currentCoroutineContext().isActive)
+                val level = if (code == RuntimeLogCode.CANCELLED) RuntimeLogLevel.WARN else RuntimeLogLevel.ERROR
+                record(level, RuntimeLogEvent.CONNECTION_FAILED, code)
             }
             throw failure
         }
@@ -69,10 +72,11 @@ internal class RuntimeDiagnostics(private val store: RuntimeLogStore) {
     }
 }
 
-private fun connectionCode(failure: Exception): RuntimeLogCode = when (failure) {
-    is TimeoutCancellationException -> RuntimeLogCode.TIMEOUT
-    is CancellationException -> RuntimeLogCode.CANCELLED
-    is RemoteRpcException -> knownConnectionCode(failure.code)
+// 调用协程仍有效时，取消型超时才来自建链内部，而非外层请求的取消。
+private fun connectionCode(failure: Exception, callerActive: Boolean): RuntimeLogCode = when {
+    failure is TimeoutCancellationException && callerActive -> RuntimeLogCode.TIMEOUT
+    failure is CancellationException -> RuntimeLogCode.CANCELLED
+    failure is RemoteRpcException -> knownConnectionCode(failure.code)
     else -> RuntimeLogCode.FAILED
 }
 

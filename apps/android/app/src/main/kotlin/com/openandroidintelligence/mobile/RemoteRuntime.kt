@@ -158,6 +158,12 @@ class RemoteRuntime(
     }
 
     val accountRuntime = accountFactory(handler)
+    private val mainSessionDiagnostics = diagnostics?.let { sink ->
+        RemoteMainSessionDiagnostics(sink) { owner ->
+            val account = accountRuntime.account.value ?: agentConnection.value.account
+            account?.takeIf { it.accountId == owner.accountId && profileId(it.origin) == owner.profileId }
+        }
+    }
     val loginEntryBridge by lazy { RemoteLoginEntryBridge(context, this, scope) }
 
     // 第一层：Host / Agent 连接层句柄
@@ -574,9 +580,10 @@ class RemoteRuntime(
         }
     }
 
-    private fun publishOfflineWorkspaceHandle(handle: PreparedWorkspaceHandles) {
+    private fun publishOfflineWorkspaceHandle(handle: PreparedWorkspaceHandles, initialThreadId: String? = null) {
         installWorkspaceHandles(handle)
         observeBackgroundWork()
+        mainSessionDiagnostics.applyPublishedWorkspaceSelection(scope, handle, initialThreadId)
     }
 
     private fun installWorkspaceHandles(handle: PreparedWorkspaceHandles, online: OnlineWorkspaceBinding? = null) {
@@ -597,14 +604,6 @@ class RemoteRuntime(
         activeThreadRef = local.activeThread
         nativeConversationNotifications.bind(local.scope.profileId, local.scope.accountId)
         mutableController.value = handle.controller
-        if (local.activeThread.get() != null) diagnostics?.sessionSelected(replacing = false)
-    }
-
-    private fun installOfflineWorkspaceSynchronously(
-        workspace: RemoteWorkspace,
-        initialHealth: StreamHealth,
-    ) {
-        publishOfflineWorkspaceHandle(buildOfflineWorkspaceHandle(workspace, initialHealth))
     }
 
     private suspend fun runColdStartGracefulRecovery(
@@ -2391,9 +2390,8 @@ class RemoteRuntime(
         assistantWorkspace = buildAssistantWorkspace(handles.local.scope, target.workspace, ownedScope)
         assistantIdentity = target.assistantIdentity()
         mutableAssistantVersion.update { it + 1 }
-        val nextController = handles.controller
-        initialThreadId?.let(nextController::openThread)
-        nextController.state.value.activeThreadId?.let { binding.repo.activeConversationChanged() }
+        mainSessionDiagnostics.applyPublishedWorkspaceSelection(scope, handles, initialThreadId)
+        handles.controller.state.value.activeThreadId?.let { binding.repo.activeConversationChanged() }
         logWorkspaceCleanupFailure("WORKSPACE_SELECTION_SAVE_FAILED") { workspaceCatalogCache.saveSelection(target.workspace) }
         quickControl.refreshQuickControlBinding(handles.local.activeThread.get())
         observeBackgroundWork()
@@ -2434,8 +2432,7 @@ class RemoteRuntime(
             retireWorkspaceContextKeepingChannel()
             prepared
         }
-        publishOfflineWorkspaceHandle(handle)
-        initialThreadId?.let { handle.controller.openThread(it) }
+        publishOfflineWorkspaceHandle(handle, initialThreadId)
         workspaceCatalogCache.saveSelection(workspace)
         val agentKey = AgentKey.fromEndpointKey(workspace.endpoint.key)
         updateLayerStates(
@@ -2453,7 +2450,6 @@ class RemoteRuntime(
         clearWorkspaceErrorOnThreadChange()
         repository?.activeConversationChanged()
         if (!primarySurface) return
-        if (id != null && previous != id) diagnostics?.sessionSelected(replacing = previous != null)
         quickControl.refreshQuickControlBinding(id)
         if (previous != id && workspaceContext.value.activeWorkspace?.backendId?.value == "harness") {
             updateLayerStates(workspaceTransform = { it.copy(models = null, modelBusy = false) })
@@ -2569,6 +2565,7 @@ class RemoteRuntime(
     fun closeSubagentPreview() = quickControl.closeSubagentPreview()
 
     fun logout() = scope.launch {
+        mainSessionDiagnostics?.retire(clearSelection = true)
         quickControl.clearQuickControlBinding()
         switchGeneration.incrementAndGet()
         handledNetworkLossEpoch.updateAndGet { maxOf(it, networkLossEpoch.get()) }
@@ -2733,6 +2730,7 @@ class RemoteRuntime(
 
     /** 关闭当前工作区控制器与镜像上下文，但保留底层 Host 通道以供同 Agent/同 Host 复用。 */
     private suspend fun retireWorkspaceContextKeepingChannel() {
+        mainSessionDiagnostics?.retire()
         withContext(NonCancellable) {
             quickControl.clearQuickControlBinding()
             val cleanup = RemoteWorkspaceCleanup()
@@ -2832,6 +2830,7 @@ class RemoteRuntime(
 
     /** 仅在退出登录、认证失败或重登替换时清空工作台控制器与全部通道。 */
     private suspend fun retireAllAndClearController() {
+        mainSessionDiagnostics?.retire(clearSelection = true)
         var failure: Throwable? = null
         try {
             retireWorkspaceContextKeepingChannel()

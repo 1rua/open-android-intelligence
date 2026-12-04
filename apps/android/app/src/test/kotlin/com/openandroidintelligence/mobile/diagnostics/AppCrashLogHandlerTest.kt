@@ -3,7 +3,9 @@ package com.openandroidintelligence.mobile.diagnostics
 import com.openandroidintelligence.mobile.plugins.installNativeCrashQuarantine
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
@@ -65,6 +67,66 @@ class AppCrashLogHandlerTest {
                 assertEquals(RuntimeLogEvent.UNCAUGHT_EXCEPTION, store.snapshot().records.single().event)
             }
             crashing.join(3_000)
+        }
+    }
+
+    @Test
+    fun interruptedUncaughtThreadSyncsCrashBeforeSystemDelegation() {
+        val directory = temporary.newFolder()
+        val cause = IllegalStateException()
+        val delegation = AtomicReference<Triple<Thread, Throwable, Boolean>>()
+        val hadLogAtDelegation = AtomicReference<Boolean>()
+        withPrevious({ thread, actualCause ->
+            delegation.set(Triple(thread, actualCause, Thread.currentThread().isInterrupted))
+            hadLogAtDelegation.set(directory.resolve("runtime-log-v1.jsonl").length() > 0)
+        }) {
+            AppCrashLogHandler.install(RuntimeLogStore(directory, RuntimeLogProcess.MAIN))
+            val crashing = Thread {
+                Thread.currentThread().interrupt()
+                throw cause
+            }.apply { isDaemon = true }
+
+            crashing.start()
+            crashing.join(3_000)
+
+            assertFalse(crashing.isAlive)
+            assertEquals(Triple(crashing, cause, true), delegation.get())
+            assertEquals(true, hadLogAtDelegation.get())
+            val written = RuntimeLogStore(directory, RuntimeLogProcess.MAIN).snapshot()
+            assertNull(written.issue)
+            assertEquals(RuntimeLogEvent.UNCAUGHT_EXCEPTION, written.records.single().event)
+        }
+    }
+
+    @Test
+    fun stalledCrashSyncStillDelegatesBeforeStorageUnblocks() {
+        val enteredSync = CountDownLatch(1)
+        val releaseSync = CountDownLatch(1)
+        val systemCalled = CountDownLatch(1)
+        val syncEnded = CountDownLatch(1)
+        val store = RuntimeLogStore(temporary.newFolder(), RuntimeLogProcess.MAIN) {
+            enteredSync.countDown()
+            try {
+                check(releaseSync.await(10, TimeUnit.SECONDS))
+            } finally {
+                syncEnded.countDown()
+            }
+        }
+        withPrevious({ _, _ -> systemCalled.countDown() }) {
+            AppCrashLogHandler.install(store)
+            val crashing = Thread { throw IllegalStateException() }.apply { isDaemon = true }
+            crashing.start()
+            try {
+                assertTrue(enteredSync.await(3, TimeUnit.SECONDS))
+                assertTrue(systemCalled.await(3, TimeUnit.SECONDS))
+            } finally {
+                releaseSync.countDown()
+                crashing.join(3_000)
+            }
+            assertFalse(crashing.isAlive)
+            assertTrue(syncEnded.await(3, TimeUnit.SECONDS))
+            // 再读一次以等待正常释放文件锁，避免测试目录在写入完成前被回收。
+            assertEquals(RuntimeLogEvent.UNCAUGHT_EXCEPTION, store.snapshot().records.single().event)
         }
     }
 
