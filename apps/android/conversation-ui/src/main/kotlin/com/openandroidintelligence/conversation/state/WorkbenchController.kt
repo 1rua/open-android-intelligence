@@ -890,6 +890,9 @@ class WorkbenchController(
     private var threadEpoch = 0L
     private var openingHistoryEpoch: Long? = null
     private var incompleteHistoryEpoch: Long? = null
+    private var historyFailureFallbackEpoch: Long? = null
+    private val showingIncompleteHistoryFallback: Boolean
+        get() = historyFailureFallbackEpoch == threadEpoch && incompleteHistoryEpoch == threadEpoch
     private val openingPresentationIdentities = hashSetOf<String>()
     private val openingSubmissionClients = hashSetOf<String>()
     private val openingLiveFailureMessageIds = hashSetOf<String>()
@@ -5931,7 +5934,17 @@ class WorkbenchController(
     }
 
     private fun publishHistoryFailure(threadId: String, epoch: Long, cause: Throwable) = update { state ->
-        if (state.activeThreadId != threadId || threadEpoch != epoch) state else state.withHistoryReadFailure(cause)
+        if (state.activeThreadId != threadId || threadEpoch != epoch) return@update state
+        state.withHistoryReadFailure(cause) {
+            if (openingHistoryEpoch != epoch && !showingIncompleteHistoryFallback) return@withHistoryReadFailure emptyList()
+            renderTimeline(state.pendingBatch, state.pendingDeliveries).also { rows ->
+                if (rows.isNotEmpty()) {
+                    // 结束首屏等待，历史仍不完整，后续切换不能复用为完整内存快照。
+                    openingHistoryEpoch = null
+                    historyFailureFallbackEpoch = epoch
+                }
+            }
+        }
     }
 
     private fun reloadTimeline(threadId: String) {
@@ -6141,29 +6154,13 @@ class WorkbenchController(
         if (canShowCache && openingHistoryEpoch == expectedEpoch) openingHistoryEpoch = null
         if (cacheIsComplete && incompleteHistoryEpoch == expectedEpoch) incompleteHistoryEpoch = null
         val publishHistory = canShowCache || (rows.isNotEmpty() && openingHistoryEpoch != expectedEpoch)
+        val offlineWithoutHistory = offline && openingHistoryEpoch == expectedEpoch
         update { state ->
-            if (state.activeThreadId != threadId || threadEpoch != expectedEpoch) state
-            else state.copy(historyHydrated=true,
-                generation = localHistoryGeneration(threadId, state.generation, publishHistory, rows),
-                timelineDataSource=state.timelineDataSource ?: "local".takeIf { publishHistory },
-                timeline = localHistoryTimeline(state, rows, publishHistory, offline, expectedEpoch),
-                notice=state.notice?.takeUnless { it.startsWith("LOCAL_HISTORY_LOADING:") })
+            if (state.activeThreadId != threadId || threadEpoch != expectedEpoch) return@update state
+            state.withRestoredLocalHistory(rows, publishHistory, offlineWithoutHistory, showingIncompleteHistoryFallback) { hasStreaming ->
+                generationAfterHistory(threadId, state.generation, hasStreaming)
+            }
         }
-    }
-
-    private fun canShowLocalHistory(cacheIsComplete: Boolean, offline: Boolean, rows: List<TimelineEntry>): Boolean =
-        cacheIsComplete || (offline && rows.isNotEmpty())
-
-    private fun localHistoryGeneration(
-        threadId: String, current: GenerationState, publishHistory: Boolean, rows: List<TimelineEntry>,
-    ): GenerationState = generationAfterHistory(threadId, current, publishHistory && rows.any { it.isStreaming })
-
-    private fun localHistoryTimeline(
-        state: WorkbenchUiState, rows: List<TimelineEntry>, publishHistory: Boolean, offline: Boolean, expectedEpoch: Long,
-    ): Loadable<List<TimelineEntry>> = when {
-        publishHistory -> if (rows.isEmpty()) Loadable.Empty else Loadable.Ready(rows)
-        offline && openingHistoryEpoch == expectedEpoch -> Loadable.Failed("LOCAL_HISTORY_UNAVAILABLE")
-        else -> state.timeline
     }
 
     private fun pruneConfirmedAssistantDuplicates(message: TimelineMessage): Boolean =
@@ -7073,6 +7070,7 @@ class WorkbenchController(
         val opening = openingHistoryEpoch == threadEpoch && candidate.activeThreadId == activeThreadId
         val openingRows = openingRowsFor(candidate, opening)
         val transformed = candidate.retainingOpeningTimeline(current, opening)
+            .withStaticIncompleteHistory(showingIncompleteHistoryFallback)
         if (transformed.startsPublishingTimeline(current)) rememberOpeningPresentation(transformed)
         val nextDraftEpoch = transformed.nextDraftEpoch(current, userDraftUpdate)
         val recoverable = hasRecoverableSubmissions(transformed.activeThreadId)

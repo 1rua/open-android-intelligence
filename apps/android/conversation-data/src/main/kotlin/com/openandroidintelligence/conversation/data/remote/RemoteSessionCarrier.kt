@@ -131,6 +131,8 @@ data class RemoteHistoryPage(
     val origin: RemoteHistoryOrigin = RemoteHistoryOrigin.DEFAULT,
     /** 宿主响应缺少历史时，时间线不能把空结果写成完整快照。 */
     val historyAvailable: Boolean = true,
+    /** 本机补入 Codex 正文来源的记录位置，与 records 的顺序对应。 */
+    internal val inheritedCodexBodyIndexes: Set<Int> = emptySet(),
 )
 data class RemoteModelSelection(val key: ModelKey, val effortId: String? = null)
 data class RemoteModelCatalog(val models: List<SessionModelOption>,

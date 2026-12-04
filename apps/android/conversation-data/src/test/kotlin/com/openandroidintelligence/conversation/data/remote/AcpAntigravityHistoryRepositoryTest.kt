@@ -6,9 +6,11 @@ import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.TimelinePage
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.Base64
@@ -92,6 +94,115 @@ class AcpAntigravityHistoryRepositoryTest {
         }
     }
 
+    @Test fun `相同认证身份重建连接后仍能读取新建会话的完整空历史`() = runTest {
+        val factory = AcpSessionCarrier.Factory()
+        val original = HistoryChannel(SESSION, createdSession = NEW_SESSION) { emptyHistory }
+        val created = createNewSession(original, factory)
+        val rebuilt = HistoryChannel(NEW_SESSION, scope = original.scope.reconnected()) { emptyHistory }
+        withRepository(rebuilt, factory) { repository, listed ->
+            assertEquals(created, listed)
+            assertCompleteEmptyHistory(repository, listed)
+        }
+    }
+
+    @Test fun `不同认证端点账号或设备的同名会话不能共享新建回执`() = runTest {
+        val factory = AcpSessionCarrier.Factory()
+        val original = HistoryChannel(SESSION, createdSession = NEW_SESSION) { emptyHistory }
+        val created = createNewSession(original, factory)
+        val owner = original.scope.reconnected()
+        val otherOwners = listOf(
+            owner.copy(origin = "https://other.example"),
+            owner.copy(accountId = "other-account"),
+            owner.copy(hostDeviceId = "other-host"),
+            owner.copy(clientDeviceId = "other-client"),
+        )
+        for (other in otherOwners) {
+            withRepository(HistoryChannel(NEW_SESSION, scope = other) { emptyHistory }, factory) { repository, listed ->
+                assertEquals(created, listed)
+                assertHistoryNotReturned(repository, listed)
+            }
+        }
+        val rebuilt = HistoryChannel(NEW_SESSION, scope = owner) { emptyHistory }
+        withRepository(rebuilt, AcpSessionCarrier.Factory(), ::assertHistoryNotReturned)
+        withRepository(rebuilt, factory, ::assertCompleteEmptyHistory)
+    }
+
+    @Test fun `重建后读到非空历史会消耗回执且后续代次的空包仍可重试`() = runTest {
+        val factory = AcpSessionCarrier.Factory()
+        val original = HistoryChannel(SESSION, createdSession = NEW_SESSION) { emptyHistory }
+        val created = createNewSession(original, factory)
+        val rebuilt = HistoryChannel(NEW_SESSION, scope = original.scope.reconnected()) { historyFixture(it) }
+        withRepository(rebuilt, factory) { repository, listed ->
+            assertEquals(created, listed)
+            assertEquals(expectedTranscript, repository.timeline(listed, PageRequest()).transcript())
+        }
+        val later = HistoryChannel(NEW_SESSION, scope = rebuilt.scope.reconnected()) { emptyHistory }
+        withRepository(later, factory, ::assertHistoryNotReturned)
+    }
+
+    @Test fun `提示词受理会消耗回执且重建连接后空包仍可重试`() = runTest {
+        val factory = AcpSessionCarrier.Factory()
+        val original = HistoryChannel(SESSION, createdSession = NEW_SESSION, promptResult = {
+            obj("stopReason" to "end_turn")
+        }) { emptyHistory }
+        withRepository(original, factory) { repository, _ ->
+            val created = repository.createConversation(conversationScope, "local-new").id.value
+            repository.submitMessage(created, OutgoingMessage(ClientMessageId("accepted"), "发送提示。"))
+            runCurrent()
+            assertHistoryNotReturned(repository, created)
+        }
+        val rebuilt = HistoryChannel(NEW_SESSION, scope = original.scope.reconnected()) { emptyHistory }
+        withRepository(rebuilt, factory, ::assertHistoryNotReturned)
+    }
+
+    @Test fun `提示词发出后结果未定时重建连接仍把空包视为可重试`() = runTest {
+        val factory = AcpSessionCarrier.Factory()
+        val promptSent = CompletableDeferred<Unit>()
+        val loseConnection = CompletableDeferred<Unit>()
+        val original = HistoryChannel(SESSION, createdSession = NEW_SESSION, promptResult = {
+            promptSent.complete(Unit)
+            loseConnection.await()
+            throw RemoteRpcException("TRANSPORT_CLOSED", RemoteDeliveryOutcome.UNKNOWN)
+        }) { emptyHistory }
+        withRepository(original, factory) { oldRepository, _ ->
+            val created = oldRepository.createConversation(conversationScope, "local-new").id.value
+            oldRepository.submitMessage(created, OutgoingMessage(ClientMessageId("sent"), "发送提示。"))
+            promptSent.await()
+            val rebuilt = HistoryChannel(NEW_SESSION, scope = original.scope.reconnected()) { emptyHistory }
+            withRepository(rebuilt, factory) { repository, listed ->
+                try {
+                    assertHistoryNotReturned(repository, listed)
+                } finally {
+                    loseConnection.complete(Unit)
+                    runCurrent()
+                }
+                assertHistoryNotReturned(repository, listed)
+            }
+        }
+    }
+
+    @Test fun `清空工厂后新载体不会读取旧载体迟到的创建回执`() = runTest {
+        val factory = AcpSessionCarrier.Factory()
+        val creationStarted = CompletableDeferred<Unit>()
+        val releaseReceipt = CompletableDeferred<Unit>()
+        val original = HistoryChannel(SESSION, createdSession = NEW_SESSION, beforeCreate = {
+            creationStarted.complete(Unit)
+            releaseReceipt.await()
+        }) { emptyHistory }
+        withRepository(original, factory) { oldRepository, _ ->
+            val creation = async { oldRepository.createConversation(conversationScope, "local-new").id.value }
+            creationStarted.await()
+            factory.clear()
+            val rebuilt = HistoryChannel(NEW_SESSION, scope = original.scope.reconnected()) { emptyHistory }
+            withRepository(rebuilt, factory) { repository, listed ->
+                releaseReceipt.complete(Unit)
+                assertEquals(listed, creation.await())
+                assertCompleteEmptyHistory(oldRepository, listed)
+                assertHistoryNotReturned(repository, listed)
+            }
+        }
+    }
+
     @Test fun `非空历史使同一新建会话迟到的空回包可重试`() = runTest {
         val emptyRequest = CompletableDeferred<Unit>()
         val releaseEmpty = CompletableDeferred<Unit>()
@@ -146,6 +257,20 @@ class AcpAntigravityHistoryRepositoryTest {
             lateRead.await()
             assertHistoryNotReturned(repository, created)
         }
+    }
+
+    private fun RemoteRpcConnectionScope.reconnected(): RemoteRpcConnectionScope =
+        copy(connectionId = "connection-${generation + 1}", generation = generation + 1)
+
+    private suspend fun TestScope.createNewSession(channel: HistoryChannel, factory: AcpSessionCarrier.Factory): String =
+        withRepository(channel, factory) { repository, _ ->
+            repository.createConversation(conversationScope, "local-new").id.value
+        }
+
+    private suspend fun assertCompleteEmptyHistory(repository: RemoteConversationRepository, id: String) {
+        val page = repository.timeline(id, PageRequest())
+        assertTrue(page.hasCompleteHistory)
+        assertTrue(page.messages.isEmpty())
     }
 
     private suspend fun assertHistoryNotReturned(repository: RemoteConversationRepository, id: String) {
@@ -226,15 +351,16 @@ class AcpAntigravityHistoryRepositoryTest {
     private fun textBlock(text: String, vararg fields: Pair<String, Any?>): JsonValue =
         obj("type" to "text", "text" to text, *fields)
 
-    private suspend fun TestScope.withRepository(
+    private suspend fun <T> TestScope.withRepository(
         channel: HistoryChannel,
-        verify: suspend (RemoteConversationRepository, String) -> Unit,
-    ) {
-        val carrier = AcpSessionCarrier(channel, BACKEND)
+        factory: AcpSessionCarrier.Factory? = null,
+        verify: suspend (RemoteConversationRepository, String) -> T,
+    ): T {
+        val carrier = factory?.create(channel, BACKEND) ?: AcpSessionCarrier(channel, BACKEND)
         val repository = RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, { null })
         try {
             val id = repository.listConversations(conversationScope, PageRequest()).conversations.single().id.value
-            verify(repository, id)
+            return verify(repository, id)
         } finally {
             repository.close()
         }
@@ -252,10 +378,13 @@ class AcpAntigravityHistoryRepositoryTest {
     private class HistoryChannel(
         private val session: String,
         private val createdSession: String? = null,
-        private val promptResult: () -> JsonValue = { error("未预期的测试提示词") },
+        private val promptResult: suspend () -> JsonValue = { error("未预期的测试提示词") },
+        private val beforeCreate: (suspend () -> Unit)? = null,
+        override val scope: RemoteRpcConnectionScope = RemoteRpcConnectionScope(
+            "https://remote.example", "account", "host", "client", "connection", 1,
+        ),
         private val history: suspend (String) -> JsonValue,
     ) : RemoteRpcChannel {
-        override val scope = RemoteRpcConnectionScope("https://remote.example", "account", "host", "client", "connection", 1)
         override val capabilities = setOf("agent.acp.v1", "agent.acp.$BACKEND.v1")
         override val events = MutableSharedFlow<RemoteRpcEvent>()
         private val requests = mutableMapOf<String, JsonValue>()
@@ -287,10 +416,13 @@ class AcpAntigravityHistoryRepositoryTest {
             return obj("kind" to "inline", "response" to history(requestedSession))
         }
 
-        private fun call(request: JsonValue): JsonValue = when (request.text("method")) {
+        private suspend fun call(request: JsonValue): JsonValue = when (request.text("method")) {
             "dsh/workspaceList" -> JsonValue.JArray(listOf(obj("path" to "/workspace")))
             "dsh/sessionList" -> obj("items" to listOf(obj("conversationId" to session)))
-            "session/new" -> obj("sessionId" to requireNotNull(createdSession))
+            "session/new" -> {
+                beforeCreate?.invoke()
+                obj("sessionId" to requireNotNull(createdSession))
+            }
             "session/prompt" -> {
                 assertEquals(createdSession, request.at("params")?.text("sessionId"))
                 promptResult()

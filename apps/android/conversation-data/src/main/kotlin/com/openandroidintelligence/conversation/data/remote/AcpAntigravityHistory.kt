@@ -1,11 +1,28 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
-/** 保存当前载体收到的会话创建回执，区分新会话和未返回历史的会话。 */
+/** 保存本机收到的会话创建回执，区分新会话和未返回历史的会话。 */
 internal class AcpAntigravityHistory {
-    class CreationReceipt
+    class CreationReceipt {
+        val promptsInFlight = AtomicInteger()
+    }
+
+    class Registry {
+        private data class Owner(val origin: String, val accountId: String, val hostId: String, val clientId: String)
+
+        private val histories = ConcurrentHashMap<Owner, AcpAntigravityHistory>()
+
+        fun forConnection(scope: RemoteRpcConnectionScope): AcpAntigravityHistory {
+            val owner = Owner(scope.origin, scope.accountId, scope.hostDeviceId, scope.clientDeviceId)
+            return histories.computeIfAbsent(owner) { AcpAntigravityHistory() }
+        }
+    }
 
     private val creations = ConcurrentHashMap<String, CreationReceipt>()
 
@@ -15,14 +32,46 @@ internal class AcpAntigravityHistory {
 
     fun creationReceipt(sessionId: String): CreationReceipt? = creations[historyKey(sessionId)]
 
-    fun consumeCreation(sessionId: String, receipt: CreationReceipt?) {
+    private fun consumeCreation(sessionId: String, receipt: CreationReceipt?) {
         if (receipt != null) creations.remove(historyKey(sessionId), receipt)
+    }
+
+    /** 发出提示词时暂停确认空历史，只有明确未发出或未受理才恢复回执。 */
+    suspend fun trackPromptDispatch(
+        sessionId: String,
+        beforeDispatch: (suspend () -> Unit)?,
+        send: suspend ((suspend () -> Unit)?) -> JsonValue,
+    ): JsonValue {
+        val receipt = creationReceipt(sessionId) ?: return send(beforeDispatch)
+        var dispatched = false
+        var keepReceipt = false
+        try {
+            val result = send {
+                beforeDispatch?.invoke()
+                receipt.promptsInFlight.incrementAndGet()
+                dispatched = true
+            }
+            keepReceipt = result.flag("accepted") == false
+            return result
+        } catch (failure: RemoteRpcException) {
+            keepReceipt = failure.deliveryOutcome == RemoteDeliveryOutcome.NOT_SENT
+            throw failure
+        } catch (failure: RemoteSessionException) {
+            keepReceipt = failure.deliveryOutcome == RemoteDeliveryOutcome.NOT_SENT
+            throw failure
+        } finally {
+            if (dispatched) {
+                if (!keepReceipt) consumeCreation(sessionId, receipt)
+                receipt.promptsInFlight.decrementAndGet()
+            }
+        }
     }
 
     fun page(sessionId: String, receipt: CreationReceipt?, records: List<JsonValue>): RemoteHistoryPage {
         if (records.isNotEmpty()) consumeCreation(sessionId, receipt)
-        // 空包返回时再核对回执，防止迟到的响应覆盖已受理提示词或已读取历史的状态。
-        val available = records.isNotEmpty() || (receipt != null && creationReceipt(sessionId) === receipt)
+        // 空包返回时核对在途提示词和回执，防止迟到响应覆盖更新的状态。
+        val available = records.isNotEmpty() ||
+            (receipt != null && receipt.promptsInFlight.get() == 0 && creationReceipt(sessionId) === receipt)
         return RemoteHistoryPage(
             records.withAntigravityHistorySources(sessionId),
             activityKnown = false,

@@ -4,7 +4,15 @@ import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
+import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent.TimelineTombstoned
 import com.openandroidintelligence.gateway.schema.JsonValue
+
+/** 历史快照对账视图：显式区分“远端已证明空闲”与“分页响应缺失活跃轮次元数据”。 */
+data class RemoteReconciliationSnapshot(
+    val activeGenerationId: String?,
+    val activityKnown: Boolean,
+    val messages: List<TimelineMessage>,
+)
 
 internal data class ReplayedRemoteTimeline(val page: TimelinePage, val messages: List<TimelineMessage>)
 
@@ -14,10 +22,13 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
     mediaRead: Long?,
     firstPage: Boolean,
     inferTrailingActiveTurnAlias: Boolean,
+    persistedRetractions: Map<String, Long> = emptyMap(),
 ): ReplayedRemoteTimeline {
     val acceptedPageIds = linkedSetOf<String>()
     val retractions = linkedMapOf<String, Long>()
-    for (record in history.records) {
+    history.records.forEachIndexed { index, record ->
+        val id = history.inheritedCodexBodyMessageId(index)
+        if (id != null && keepCodexRetraction(id, persistedRetractions, retractions)) return@forEachIndexed
         accept(record, history = true, historyRead = mediaRead, historyOrigin = history.origin, projectQuickControl = firstPage)
             .forEach { event -> recordPageVisibility(event, acceptedPageIds, retractions) }
     }
@@ -36,6 +47,37 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
             projectionRetractions = retractions, turnFileChanges = authoritativeTurnFileChanges()),
         visibleRows,
     )
+}
+
+private fun RemoteTimelineProjection.keepCodexRetraction(
+    id: String,
+    persisted: Map<String, Long>,
+    retractions: MutableMap<String, Long>,
+): Boolean {
+    val revision = maxOf(hiddenCodexItems.retraction(id) ?: -1L, persisted[id] ?: -1L)
+    if (revision < 0L) return false
+    // 沿用原始撤回版本，最后统一和该页可见正文的版本比较。
+    retractions[id] = maxOf(retractions[id] ?: -1L, revision)
+    return true
+}
+
+/** 原生条目过滤沿用已有身份，已发出的实时显式撤回可供历史分页复用。 */
+internal class CodexHiddenItems {
+    private val hidden = mutableMapOf<String, Long?>()
+
+    operator fun contains(id: String?): Boolean = id != null && hidden.containsKey(id)
+
+    operator fun plusAssign(id: String) {
+        hidden.putIfAbsent(id, null)
+    }
+
+    fun retraction(id: String): Long? = hidden[id]
+
+    fun remember(id: String, live: Boolean, events: List<VerifiedConversationEvent>): List<VerifiedConversationEvent> {
+        this += id
+        if (live) (events.singleOrNull() as? TimelineTombstoned)?.let { hidden[id] = it.revision }
+        return events
+    }
 }
 
 private fun RemoteTimelineProjection.inferredActiveTurn(history: RemoteHistoryPage): String? =

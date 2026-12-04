@@ -2,6 +2,7 @@ package com.openandroidintelligence.conversation.state
 
 import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.conversation.model.ConversationHistoryFailureException
+import com.openandroidintelligence.conversation.model.GenerationState
 
 internal enum class WorkbenchHistoryFailure {
     REMOTE_HISTORY_NOT_RETURNED,
@@ -32,16 +33,58 @@ internal enum class WorkbenchHistoryFailure {
     }
 }
 
-internal fun WorkbenchUiState.withHistoryReadFailure(cause: Throwable): WorkbenchUiState {
+internal fun WorkbenchUiState.withHistoryReadFailure(
+    cause: Throwable,
+    revealLocalRows: () -> List<TimelineEntry>,
+): WorkbenchUiState {
     val failure = WorkbenchHistoryFailure.fromCause(cause)
     if (failure != null) {
         val hasCachedRows = (timeline as? Loadable.Ready)?.value?.isNotEmpty() == true
-        return if (hasCachedRows) copy(notice = failure.noticeCode)
-        else copy(timeline = Loadable.Failed(failure.name), notice = notice.withoutHistoryReadNotice())
+        if (hasCachedRows) return copy(notice = failure.noticeCode)
+        val localRows = revealLocalRows()
+        if (localRows.isNotEmpty()) {
+            return copy(timeline = Loadable.Ready(localRows), notice = failure.noticeCode, timelineDataSource = "local")
+        }
+        return copy(timeline = Loadable.Failed(failure.name), notice = notice.withoutHistoryReadNotice())
     }
     val code = errorCodeOf(cause)
     return if (timeline.isTimelinePublished()) copy(notice = "HISTORY_SYNC_FAILED:$code")
     else copy(timeline = Loadable.Failed(code))
+}
+
+internal fun canShowLocalHistory(cacheIsComplete: Boolean, offline: Boolean, rows: List<TimelineEntry>): Boolean =
+    cacheIsComplete || (offline && rows.isNotEmpty())
+
+internal fun WorkbenchUiState.withRestoredLocalHistory(
+    rows: List<TimelineEntry>,
+    publishHistory: Boolean,
+    offlineWithoutHistory: Boolean,
+    showingFallback: Boolean,
+    generationFromHistory: (Boolean) -> GenerationState,
+): WorkbenchUiState {
+    val restoredTimeline = when {
+        publishHistory -> if (rows.isEmpty()) Loadable.Empty else Loadable.Ready(rows)
+        offlineWithoutHistory -> Loadable.Failed("LOCAL_HISTORY_UNAVAILABLE")
+        else -> timeline
+    }
+    val restoreStreaming = publishHistory && !showingFallback && rows.any(TimelineEntry::isStreaming)
+    return copy(
+        historyHydrated = true,
+        generation = generationFromHistory(restoreStreaming),
+        timelineDataSource = timelineDataSource ?: "local".takeIf { publishHistory },
+        timeline = restoredTimeline,
+        notice = notice?.takeUnless { it.startsWith("LOCAL_HISTORY_LOADING:") },
+    )
+}
+
+internal fun WorkbenchUiState.withStaticIncompleteHistory(showingFallback: Boolean): WorkbenchUiState {
+    if (!showingFallback || generation.isTurnProgress() || generation == GenerationState.CANCEL_REQUESTED) return this
+    val rows = (timeline as? Loadable.Ready)?.value ?: return this
+    if (rows.none(TimelineEntry::isStreaming)) return this
+    // 缓存里的旧流式正文照常展示，生成中的光标由当前轮次的事实决定。
+    return copy(timeline = Loadable.Ready(rows.map { row ->
+        if (row.isStreaming) row.copy(isStreaming = false) else row
+    }))
 }
 
 internal fun String?.withoutHistoryReadNotice(): String? = takeUnless { WorkbenchHistoryFailure.fromNotice(it) != null }

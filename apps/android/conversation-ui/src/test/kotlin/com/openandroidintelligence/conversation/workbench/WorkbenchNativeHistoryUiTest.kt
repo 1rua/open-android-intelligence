@@ -14,6 +14,7 @@ import com.openandroidintelligence.conversation.model.ConversationHistoryFailure
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.FileChangeEntry
 import com.openandroidintelligence.conversation.model.FileChangeKind
+import com.openandroidintelligence.conversation.model.LocalSendAtom
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
@@ -27,7 +28,10 @@ import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
+import com.openandroidintelligence.conversation.state.AwaitableWorkbenchPersistence
+import com.openandroidintelligence.conversation.state.WorkbenchCheckpoint
 import com.openandroidintelligence.conversation.state.WorkbenchController
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -46,9 +50,11 @@ class WorkbenchNativeHistoryUiTest {
     @get:Rule val compose = createComposeRule()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val repository = HistoryRepository()
+    private val disk = HistoryDisk()
     private val controller = WorkbenchController(scope, repository, object : AgentCommandCatalogRepository {
         override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(CatalogVersion("v1"), emptyList())
-    }, { ConversationScope("profile", "gateway", "account", "install") })
+    }, { ConversationScope("profile", "gateway", "account", "install") }, persistence = disk,
+        persistenceDispatcher = Dispatchers.Main.immediate)
 
     @After
     fun close() {
@@ -80,6 +86,15 @@ class WorkbenchNativeHistoryUiTest {
         assertHistoryVisible()
         compose.onNodeWithText(NO_HISTORY).assertDoesNotExist()
     }
+
+    @Test
+    fun `冷开宿主未返回历史时显示磁盘正文并可重试`() = assertColdCacheRetry(historyNotReturned(), NO_HISTORY)
+
+    @Test
+    fun `冷开 Pi 历史格式失败时显示磁盘正文并可重试`() = assertColdCacheRetry(
+        Result.failure(ConversationHistoryFailureException(ConversationFailure(ConversationFailureOrigin.LOCAL, "INVALID_WIRE_JSON"))),
+        "Pi 历史记录格式异常，暂时无法显示",
+    )
 
     @Test
     fun `成功返回的真正空历史显示欢迎页`() {
@@ -186,6 +201,29 @@ class WorkbenchNativeHistoryUiTest {
         compose.onNodeWithText(PRIVATE_DIAGNOSTIC, substring = true).assertDoesNotExist()
     }
 
+    private fun assertColdCacheRetry(failure: Result<TimelinePage>, expected: String) {
+        val full = historyPage()
+        disk.page = full.copy(messages = full.messages.take(1), hasCompleteHistory = false)
+        val firstRead = CompletableDeferred<Unit>()
+        repository.readGate = firstRead
+        repository.replies[HISTORY] = failure
+        showWorkbench()
+        open(HISTORY)
+
+        compose.onNodeWithText("正在加载").assertIsDisplayed()
+        compose.onNodeWithText(PROMPT).assertDoesNotExist()
+        compose.runOnIdle { firstRead.complete(Unit) }
+        compose.onNodeWithText(PROMPT).assertIsDisplayed()
+        compose.onNodeWithText(ANSWER).assertDoesNotExist()
+        compose.onNodeWithText(expected).assertIsDisplayed()
+        compose.onNodeWithText("暂时无法加载").assertDoesNotExist()
+
+        compose.runOnIdle { repository.replies[HISTORY] = Result.success(full) }
+        compose.onNodeWithText("重试").performClick()
+        assertHistoryVisible()
+        compose.onNodeWithText(expected).assertDoesNotExist()
+    }
+
     private fun assertHistoryFailure(origin: ConversationFailureOrigin, code: String, expected: String) {
         repository.replies[HISTORY] = Result.failure(ConversationHistoryFailureException(
             ConversationFailure(origin, code, message = PRIVATE_DIAGNOSTIC, rawText = PRIVATE_DIAGNOSTIC),
@@ -225,11 +263,29 @@ class WorkbenchNativeHistoryUiTest {
         TimelineMessage("answer", "assistant", listOf(MessagePart.Text(ANSWER)), 2L, conversationId = ConversationId(HISTORY)),
     ), null)
 
+    private class HistoryDisk : AwaitableWorkbenchPersistence {
+        var page: TimelinePage? = null
+        private var checkpoint: WorkbenchCheckpoint? = null
+        override fun load() = checkpoint
+        override fun save(checkpoint: WorkbenchCheckpoint) { this.checkpoint = checkpoint }
+        override suspend fun loadTimeline(conversationId: String) = page.takeIf { conversationId == HISTORY }
+        override suspend fun loadKnownMediaMessages() = emptyList<TimelineMessage>()
+        override suspend fun saveCheckpoint(checkpoint: WorkbenchCheckpoint) = save(checkpoint)
+        override fun loadSendAtoms(conversationId: String) = emptyList<LocalSendAtom>()
+        override fun saveSendAtoms(conversationId: String, atoms: List<LocalSendAtom>) = error("UNEXPECTED_SUBMIT")
+        override suspend fun saveSendAtomsDurably(conversationId: String, atoms: List<LocalSendAtom>) = saveSendAtoms(conversationId, atoms)
+        override suspend fun flush() = Unit
+        override suspend fun closeStore() = Unit
+    }
+
     private class HistoryRepository : ConversationRepository {
         val replies = mutableMapOf<String, Result<TimelinePage>>()
+        var readGate: CompletableDeferred<Unit>? = null
 
-        override suspend fun timeline(conversationId: String, page: PageRequest) =
-            replies[conversationId]?.getOrThrow() ?: TimelinePage(emptyList(), null)
+        override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage {
+            readGate?.await()
+            return replies[conversationId]?.getOrThrow() ?: TimelinePage(emptyList(), null)
+        }
 
         override suspend fun listConversations(scope: ConversationScope, page: PageRequest) = ConversationPage(emptyList(), null)
         override fun observeEvents(scope: ConversationScope) = emptyFlow<VerifiedConversationEvent>()

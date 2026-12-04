@@ -9,7 +9,19 @@ private val codexAssistantArchiveSource = obj("kind" to "model")
 internal fun RemoteHistoryPage.withCodexArchiveBodies(result: JsonValue, sessionId: String): RemoteHistoryPage {
     val archiveId = result.at("header")?.text("id") ?: return this
     if (archiveId != "codex:$sessionId") throw RemoteSessionException("REMOTE_INVALID_HISTORY")
-    return copy(records = records.map { it.withCodexArchiveBody() })
+    val inheritedIndexes = mutableSetOf<Int>()
+    val updated = records.mapIndexed { index, record ->
+        val normalized = record.withCodexArchiveBody()
+        if (normalized !== record) inheritedIndexes += index
+        normalized
+    }
+    return copy(records = updated, inheritedCodexBodyIndexes = inheritedIndexes)
+}
+
+internal fun RemoteHistoryPage.inheritedCodexBodyMessageId(index: Int): String? {
+    if (index !in inheritedCodexBodyIndexes) return null
+    val data = records.getOrNull(index)?.at("event")?.at("data") ?: return null
+    return (data.at("message") ?: data).nonBlankText("id")
 }
 
 private fun JsonValue.withCodexArchiveBody(): JsonValue {

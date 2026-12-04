@@ -2,18 +2,31 @@ package com.openandroidintelligence.mobile
 
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.conversation.data.remote.CodexSessionCarrier
+import com.openandroidintelligence.conversation.data.remote.RemoteConversationRepository
+import com.openandroidintelligence.conversation.data.remote.RemoteWorkspace
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
+import com.openandroidintelligence.conversation.remote.AgentEndpoint
+import com.openandroidintelligence.conversation.remote.BackendId
+import com.openandroidintelligence.conversation.remote.EndpointKey
+import com.openandroidintelligence.conversation.remote.RemoteLocalIds
+import com.openandroidintelligence.conversation.remote.RemoteServiceOrigin
 import com.openandroidintelligence.conversation.state.WorkbenchCheckpoint
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
 import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
 import com.openandroidintelligence.mobile.conversations.MirroredConversationRepository
 import com.openandroidintelligence.mobile.conversations.SqliteConversationRecords
 import com.openandroidintelligence.mobile.plugins.EncryptedDocuments
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
 import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.gateway.schema.JsonValue
 import java.io.IOException
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.emptyFlow
 import org.junit.Assert.*
 import org.junit.Test
@@ -35,6 +48,60 @@ class MirrorSnapshotOrderingTest {
     private fun checkpoint(rows:List<ConversationSummary>,token:Long?,draft:String="")=WorkbenchCheckpoint(
         rows,rows.firstOrNull()?.id?.value,rows.firstOrNull()?.title.orEmpty(),emptyList(),emptyMap(),draft,1,
         emptyList(),null,emptySet(),emptySet(),threadsSnapshotRevision=token)
+
+    @Test fun `重连后无可见性字段的 Codex 归档不能撤销磁盘上的正文隐藏`() = runBlocking {
+        val account = scope("codex_retraction")
+        val session = "codex-session"
+        val local = RemoteLocalIds.encode(session)
+        val first = mirror(account)
+        first.applyAndCommit(VerifiedConversationEvent.TimelineTombstoned(
+            "hidden", 1, "hidden-item", 15, ConversationId(local), projectionOnly = true,
+        ))
+        first.closeStore()
+        val reopened = mirror(account)
+        val channel = CodexHistoryChannel(session)
+        val endpoint = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(channel.scope.origin),
+            "account", "host", BackendId("codex"), "project")
+        val workspace = RemoteWorkspace(AgentEndpoint(endpoint, "测试工作区"), "/fixture")
+        val repository = RemoteConversationRepository(CodexSessionCarrier(channel), workspace, this, { local },
+            allocateProjectionRevision = reopened.openRemoteProjectionSource(),
+        ).apply { bindHistoryRetractions { reopened.loadTimeline(it)?.projectionRetractions.orEmpty() } }
+        try {
+            val page = MirroredConversationRepository(repository, reopened).timeline(local, PageRequest())
+            assertEquals(listOf("visible-item"), page.messages.map { it.id })
+            assertEquals(mapOf("hidden-item" to 15L), reopened.loadTimeline(local)?.projectionRetractions)
+        } finally {
+            repository.close()
+            reopened.wipe()
+        }
+    }
+
+    private class CodexHistoryChannel(private val session: String) : RemoteRpcChannel {
+        override val scope = RemoteRpcConnectionScope("https://gateway.example", "account", "host", "client", "next", 2)
+        override val capabilities = setOf("codex.appserver.v1")
+        override val events = MutableSharedFlow<RemoteRpcEvent>()
+        override suspend fun close() = Unit
+
+        override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue =
+            when (method) {
+                "codex.app.stream.open", "codex.app.stream.close", "codex.app.transfer.open",
+                "codex.app.transfer.chunk", "codex.app.transfer.close" -> obj()
+                "codex.app.transfer.commit" -> obj("kind" to "inline", "response" to obj(
+                    "header" to obj("id" to "codex:$session"), "cursor" to 2, "hasMore" to false,
+                    "records" to listOf(assistant(1, "hidden-item"), assistant(2, "visible-item")),
+                ))
+                else -> error("意外的 Codex 请求 $method")
+            }
+
+        private fun assistant(seq: Int, id: String): JsonValue = obj("type" to "event", "event" to obj(
+            "type" to "assistant/message", "seq" to seq, "time" to seq, "surfaceOp" to "append",
+            "data" to obj("message" to obj("id" to id, "role" to "assistant",
+                "source" to obj("kind" to "model", "provider" to "codex"),
+                "content" to listOf(obj("type" to "text", "text" to "归档正文")))),
+        ))
+
+        private fun obj(vararg fields: Pair<String, Any?>): JsonValue.JObject = Json.of(fields.toMap()) as JsonValue.JObject
+    }
 
     @Test fun aLowerAuthoritativeDigestUpdatesTheDurableListAndSurvivesReopen()=runBlocking {
         val account=scope("descending")

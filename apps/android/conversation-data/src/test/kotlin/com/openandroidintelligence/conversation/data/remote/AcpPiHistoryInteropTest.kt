@@ -9,6 +9,7 @@ import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.PageRequest
+import com.openandroidintelligence.conversation.ports.completeTimeline
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
@@ -85,6 +86,23 @@ class AcpPiHistoryInteropTest {
             } finally {
                 repository.close()
             }
+        }
+    }
+
+    @Test fun `Pi 完整历史在宿主报告游标过期后从首页重读`() = runTest {
+        val expired = RemoteRpcException("CURSOR_EXPIRED", origin = RemoteRpcFailureOrigin.REMOTE)
+        val channel = PiChannel(historyFixture(TOOL_OUTPUT), historyError = { attempt -> expired.takeIf { attempt == 1 } })
+        val carrier = AcpSessionCarrier(channel, "pi")
+        val id = RemoteLocalIds.encode(SESSION)
+        val repository = RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, { id })
+        try {
+            val timeline = repository.completeTimeline(id)
+            assertTrue(timeline.hasCompleteHistory)
+            assertEquals(2, channel.historyReads)
+            assertEquals(listOf("查看样例文件", "已查看样例文件。", "请概括结果", "结果是一行样例。"),
+                timeline.messages.flatMap { it.parts.filterIsInstance<MessagePart.Text>() }.map { it.value })
+        } finally {
+            repository.close()
         }
     }
 
@@ -183,7 +201,7 @@ class AcpPiHistoryInteropTest {
                 carrier.history(SESSION, PageRequest())
             }.code)
         }
-        val channel = PiChannel(obj(), historyError = RemoteRpcException("ACP_WORKSPACE_UNAVAILABLE"))
+        val channel = PiChannel(obj(), historyError = { RemoteRpcException("ACP_WORKSPACE_UNAVAILABLE") })
         assertEquals("ACP_WORKSPACE_UNAVAILABLE", assertFailsWith<RemoteRpcException> {
             AcpSessionCarrier(channel, "pi").history(SESSION, PageRequest())
         }.code)
@@ -191,12 +209,24 @@ class AcpPiHistoryInteropTest {
             .history(SESSION, PageRequest()).records.isEmpty())
     }
 
+    @Test fun `Pi 历史中的畸形事件报告格式错误`() = runTest {
+        val malformed = listOf(
+            JsonValue.JNumber("42"),
+            obj("type" to "event", "event" to 42),
+            obj("type" to "event", "event" to obj("type" to "assistant/message", "data" to obj())),
+        )
+        for (record in malformed) {
+            assertHistoryFailure(PiChannel(obj("events" to listOf(record))),
+                ConversationFailureOrigin.LOCAL, "REMOTE_INVALID_RESPONSE")
+        }
+    }
+
     @Test fun `Pi历史正文格式错误和Host拒绝保留各自来源`() = runTest {
         val badRecord = messageRecord(0, "user", listOf(obj("type" to "text", "text" to 42)))
         assertHistoryFailure(PiChannel(obj("events" to listOf(badRecord))),
             ConversationFailureOrigin.LOCAL, "REMOTE_INVALID_RESPONSE")
         val rejected = RemoteRpcException("ACP_WORKSPACE_UNAVAILABLE", origin = RemoteRpcFailureOrigin.REMOTE)
-        val unauthorized = PiChannel(obj(), historyError = rejected).apply {
+        val unauthorized = PiChannel(obj(), historyError = { rejected }).apply {
             streamError = RemoteRpcException("CURSOR_SESSION_OWNED", origin = RemoteRpcFailureOrigin.REMOTE)
         }
         assertHistoryFailure(unauthorized, ConversationFailureOrigin.REMOTE, "ACP_WORKSPACE_UNAVAILABLE",
@@ -276,7 +306,7 @@ class AcpPiHistoryInteropTest {
 
     private class PiChannel(
         private val response: JsonValue,
-        private val historyError: RemoteRpcException? = null,
+        private val historyError: (Int) -> RemoteRpcException? = { null },
         private val wireResponse: ByteArray? = null,
         private val backend: String = "pi",
     ) : RemoteRpcChannel {
@@ -331,7 +361,7 @@ class AcpPiHistoryInteropTest {
             assertEquals(SESSION, args.text("sessionId"))
             assertEquals(backend, args.text("backend"))
             historyReads++
-            historyError?.let { throw it }
+            historyError(historyReads)?.let { throw it }
             if (wireResponse == null && bytes.size <= INLINE_BYTES) return obj("kind" to "inline", "response" to response)
             return obj("kind" to "chunked", "transferId" to id, "totalBytes" to bytes.size,
                 "totalChunks" to (bytes.size + CHUNK_BYTES - 1) / CHUNK_BYTES)

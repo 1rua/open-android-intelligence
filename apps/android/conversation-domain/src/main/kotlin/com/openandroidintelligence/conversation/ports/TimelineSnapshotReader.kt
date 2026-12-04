@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.ports
 
+import com.openandroidintelligence.conversation.model.ConversationHistoryFailureException
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 
 internal suspend fun ConversationRepository.readTimelineSnapshot(conversationId: String): TimelinePage {
@@ -13,6 +14,12 @@ internal suspend fun ConversationRepository.readTimelineSnapshot(conversationId:
         check(cursor == null || cursors.add(cursor)) { "TIMELINE_CURSOR_CYCLE" }
     } while (cursor != null)
     return snapshot.complete { isIdleGenerationReceiptCurrent(conversationId, it) }
+}
+
+/** 包装后的原生历史错误携带独立错误码，分页同步仍能辨认游标过期。 */
+internal fun Throwable.isExpiredTimelineCursor(): Boolean = when (this) {
+    is ConversationHistoryFailureException -> failure.code == "CURSOR_EXPIRED"
+    else -> message.orEmpty().contains("CURSOR_EXPIRED")
 }
 
 private class TimelineSnapshot {

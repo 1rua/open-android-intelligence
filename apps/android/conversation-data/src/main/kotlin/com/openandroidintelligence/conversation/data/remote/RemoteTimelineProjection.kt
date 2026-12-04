@@ -405,7 +405,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     private val liveContent = mutableMapOf<String, AssistantContent>()
     private val codexContent = mutableMapOf<String, AssistantContent>()
     private val codexAgentMessages = mutableMapOf<String, StringBuilder>()
-    private val hiddenCodexItems = mutableSetOf<String>()
+    internal val hiddenCodexItems = CodexHiddenItems()
     /** 记录行首先来自历史还是实时；无 seq 的实时流也不能被迟到历史回写。 */
     private val rowHistorical = mutableMapOf<String, Boolean>()
     private val rowSequences = mutableMapOf<String, Long>()
@@ -1705,10 +1705,10 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
 
     private fun hideCodexItem(item: JsonValue, source: Source): List<VerifiedConversationEvent> {
         val id = item.nonBlankText("id") ?: return emptyList()
-        hiddenCodexItems += id
         codexAgentMessages.remove(id)
         codexContent.remove(id)
-        return hideTimelineRow(id, source, mayBeArchived = true)
+        val events = hideTimelineRow(id, source, mayBeArchived = true)
+        return hiddenCodexItems.remember(id, live = backend == "codex" && !source.historical, events = events)
     }
 
     private fun projectVisibleCodexItem(

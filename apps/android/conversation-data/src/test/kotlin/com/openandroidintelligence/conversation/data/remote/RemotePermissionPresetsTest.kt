@@ -290,7 +290,9 @@ class RemotePermissionPresetsTest {
         }
         val carrier = AcpSessionCarrier(channel, "antigravity")
         assertTrue(carrier.history("existing", PageRequest()).records.isEmpty())
-        assertEquals(standardPermissionState(FULL_ACCESS), carrier.readQuickControlSnapshot("existing").permission)
+        val permission = requireNotNull(carrier.readQuickControlSnapshot("existing").permission)
+        assertTrue(permission.supported)
+        assertEquals(FULL_ACCESS, permission.currentPreset)
     }
 
     @Test fun `ACP历史确认权限并推送更新 缺字段不覆盖缓存`() = runTest {

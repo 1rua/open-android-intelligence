@@ -23,13 +23,6 @@ import kotlinx.coroutines.sync.withLock
 
 private val HOST_DELIVERY_UNKNOWN = setOf("CODEX_REQUEST_TIMEOUT", "RPC_TIMEOUT", "OUTCOME_UNKNOWN", "TRANSPORT_CLOSED")
 
-/** 历史快照对账视图：显式区分“远端已证明空闲”与“分页响应缺失活跃轮次元数据”。 */
-data class RemoteReconciliationSnapshot(
-    val activeGenerationId: String?,
-    val activityKnown: Boolean,
-    val messages: List<TimelineMessage>,
-)
-
 /** 仓储拥有一个固定端点和连接代次；切换只能创建新实例，旧结果无法改写新分区。 */
 class RemoteConversationRepository(
     val carrier: RemoteSessionCarrier,
@@ -48,6 +41,7 @@ class RemoteConversationRepository(
     private val lifetime = SupervisorJob(parentScope.coroutineContext[Job])
     private val scope = CoroutineScope(parentScope.coroutineContext + lifetime)
     private val projections = ConcurrentHashMap<String, RemoteTimelineProjection>()
+    private var historyRetractions: (suspend (String) -> Map<String, Long>)? = null
     private val follows = RemoteFollowBindings(scope)
     private enum class IdentityResolution { PROMPT_FINISHED, TURN_ENDED }
     private data class PendingTurn(
@@ -381,17 +375,23 @@ class RemoteConversationRepository(
         val history = carrier.readTimelineHistory(RemoteLocalIds.decode(conversationId), page)
         current()
         if (!history.historyAvailable) throw RemoteSessionException("REMOTE_HISTORY_NOT_RETURNED")
+        val retractions = historyRetractions?.takeIf { history.inheritedCodexBodyIndexes.isNotEmpty() }
+            ?.invoke(conversationId)?.also { current() }.orEmpty()
         val target = projection(conversationId)
         val replay = withSessionLock(conversationId) {
-            val replayed = synchronized(target) {
-                target.replayTimelinePage(history, mediaRead, firstPage, inferTrailingActiveTurnAlias = carrier.backend != "codex")
-            }
-            activeConversationChanged()
-            replayed
+            synchronized(target) {
+                target.replayTimelinePage(history, mediaRead, firstPage, carrier.backend != "codex", retractions)
+            }.also { activeConversationChanged() }
         }
         val snapshot = RemoteReconciliationSnapshot(history.activeGenerationId, history.activityKnown, replay.messages)
         if (shouldNotify) notifyTimelineSnapshot(conversationId, target, history, snapshot, prepared)
         return replay.page to snapshot
+    }
+
+    /** 装配同一工作区的镜像后，再通过此仓储读取远端历史。 */
+    fun bindHistoryRetractions(reader: suspend (String) -> Map<String, Long>) {
+        check(historyRetractions == null) { "REMOTE_HISTORY_RETRACTIONS_ALREADY_BOUND" }
+        historyRetractions = reader
     }
 
     private fun notifyTimelineSnapshot(

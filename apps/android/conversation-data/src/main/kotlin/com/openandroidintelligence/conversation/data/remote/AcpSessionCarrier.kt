@@ -38,8 +38,25 @@ private val unsupportedAcpPermission = SessionPermissionState(supported = false)
 
 /** 各 ACP 后端直接走 agent.acp.*，后端标识不会因统一界面而丢失。 */
 class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val backend: String) : RemoteSessionCarrier {
+    /** 每个 RemoteRuntime 持有一个实例，让相同认证身份的连接代次共享 Antigravity 回执。 */
+    class Factory {
+        @Volatile private var antigravityHistories = AcpAntigravityHistory.Registry()
+
+        fun create(channel: RemoteRpcChannel, backend: String): AcpSessionCarrier =
+            AcpSessionCarrier(channel, backend).also { carrier ->
+                if (backend == "antigravity") {
+                    carrier.antigravityHistory = antigravityHistories.forConnection(channel.scope)
+                }
+            }
+
+        /** 显式退出时隔离旧载体。它们的迟到回执只会写入此前绑定的映射。 */
+        fun clear() {
+            antigravityHistories = AcpAntigravityHistory.Registry()
+        }
+    }
+
     private val wire = RemoteCarrierWire(channel, "agent.acp")
-    private val antigravityHistory = if (backend == "antigravity") AcpAntigravityHistory() else null
+    private var antigravityHistory = if (backend == "antigravity") AcpAntigravityHistory() else null
     private class SessionPreparation(var loaded: Boolean = false) {
         val mutex = Mutex()
     }
@@ -327,13 +344,12 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     ): JsonValue = sendPrompt(sessionId, content, beforeDispatch)
 
     private suspend fun sendPrompt(sessionId: String, content: List<JsonValue>, beforeDispatch: (suspend () -> Unit)? = null): JsonValue {
-        val receipt = antigravityHistory?.creationReceipt(sessionId)
-        val result = call("session/prompt", obj("sessionId" to sessionId, "backend" to backend, "prompt" to content),
-            transfer = content.any { it.text("type") == "image" }, beforeDispatch = beforeDispatch)
-        if (antigravityHistory != null && result is JsonValue.JObject && result.flag("accepted") != false) {
-            antigravityHistory.consumeCreation(sessionId, receipt)
+        val params = obj("sessionId" to sessionId, "backend" to backend, "prompt" to content)
+        val transfer = content.any { it.text("type") == "image" }
+        val history = antigravityHistory ?: return call("session/prompt", params, transfer, beforeDispatch)
+        return history.trackPromptDispatch(sessionId, beforeDispatch) { onDispatch ->
+            call("session/prompt", params, transfer, onDispatch)
         }
-        return result
     }
 
     override suspend fun interrupt(sessionId: String, generationId: String): JsonValue =

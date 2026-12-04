@@ -127,6 +127,7 @@ class RemoteRuntime(
 
     private val preferences = context.getSharedPreferences("remote-workspace-selection-v1", Context.MODE_PRIVATE)
     private val workspaceCatalogCache = RemoteWorkspaceCatalogCache(preferences, ::profileId, ::endpointId)
+    private val acpCarrierFactory = AcpSessionCarrier.Factory()
     private val workspaceControllerFactory = RemoteWorkspaceControllerFactory(
         context, localDocumentKeyProvider, { repository?.carrier?.capabilities.orEmpty() }, ::onWorkspaceThreadChanged,
     )
@@ -2119,7 +2120,6 @@ class RemoteRuntime(
             { channel === target.channel && hasAuthenticatedPeer() },
             draftState = attachmentDraftState,
         )
-        val allocateProjectionRevision = local.mirror.openRemoteProjectionSource()
         val repo = RemoteConversationRepository(
             target.carrier,
             target.workspace,
@@ -2136,14 +2136,9 @@ class RemoteRuntime(
             prepareTimelineSnapshot = { key, conversationId ->
                 prepareTimelineSnapshotReconciliation(local.scope, key, conversationId)
             },
-            allocateProjectionRevision = allocateProjectionRevision,
-        )
-        return OnlineWorkspaceBinding(
-            mediaSource = mediaSource,
-            attachments = realAttachments,
-            repo = repo,
-            attachmentDraftState = attachmentDraftState,
-        )
+            allocateProjectionRevision = local.mirror.openRemoteProjectionSource(),
+        ).apply { bindHistoryRetractions { local.mirror.loadTimeline(it)?.projectionRetractions.orEmpty() } }
+        return OnlineWorkspaceBinding(mediaSource, realAttachments, repo, attachmentDraftState)
     }
 
     private fun matchesWorkspacePeer(target: RemoteRpcChannel, peer: AuthenticatedRemotePeer): Boolean = try {
@@ -2598,6 +2593,7 @@ class RemoteRuntime(
                 if (failure == null) failure = error
             }
             clearCachedWorkspaces()
+            acpCarrierFactory.clear()
             coldStartBootstrapped = false
             if (failure == null && accountRuntime.account.value == null) {
                 updateLayerStates(
@@ -2945,7 +2941,7 @@ class RemoteRuntime(
         if ("agent.acp.v1" in channel.capabilities) {
             setOf("cursor", "antigravity", "pi", "opencode", "claude", "hermes")
                 .filter { ready(it, "agent.acp.$it.v1") }
-                .forEach { add(AcpSessionCarrier(channel, it)) }
+                .forEach { add(acpCarrierFactory.create(channel, it)) }
         }
     }
 
