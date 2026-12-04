@@ -100,7 +100,9 @@ class MirrorSnapshotOrderingTest {
                     conversationId = conversation, bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE),
             ))
             withFixtureRecords(account) { records ->
-                records.write("message-record:${conversation.value}:unrelated", "{".encodeToByteArray())
+                // 存储接受合法 JSON，镜像解码仍会拒绝缺少角色、状态的消息行。
+                val invalidMessage = Json.canonical(Json.of(mapOf("id" to "unrelated"))).encodeToByteArray()
+                records.write("message-record:${conversation.value}:unrelated", invalidMessage)
             }
             val evidence = store.readCodexArchiveEvidence(conversation.value, setOf("still-hidden", "restored", "missing"))
             assertEquals(mapOf("still-hidden" to 15L), evidence.retractions)
