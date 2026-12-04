@@ -19,6 +19,8 @@ data class FileChangeEntry(
     val oldText: String? = null,
     val newText: String? = null,
     val sourceStepId: String? = null,
+    /** 传输省略了部分或全部补丁正文，剩余证据只能预览。 */
+    val diffBodyTruncated: Boolean = false,
 )
 
 /** 单轮次的文件变动与可用行数。 */
@@ -158,7 +160,7 @@ object TurnFileChangeAggregator {
     private val FileChangeEntry.hasText: Boolean get() = oldText != null || newText != null
 
     private fun inferLineStats(entry: FileChangeEntry, path: String): LineDiffStats? {
-        if (entry.addedLines != null || entry.removedLines != null) return null
+        if (entry.diffBodyTruncated || entry.addedLines != null || entry.removedLines != null) return null
         val matching = matchingDiffEntry(entry.unifiedDiff, path)
         if (matching != null && (matching.addedLines != null || matching.removedLines != null)) {
             return LineDiffStats(matching.addedLines, matching.removedLines)
@@ -244,6 +246,7 @@ object TurnFileChangeAggregator {
         oldText = existing.oldText ?: incoming.oldText,
         newText = incoming.newText ?: existing.newText,
         sourceStepId = incoming.sourceStepId ?: existing.sourceStepId,
+        diffBodyTruncated = existing.diffBodyTruncated || incoming.diffBodyTruncated,
     )
 
     private fun addKnownCounts(first: Int?, second: Int?): Int? =

@@ -46,10 +46,47 @@ class AssistantBridgeProtocolFileChangesTest {
 
         assertTrue("单行大补丁不能进入 Binder 帧", payload.length * Char.SIZE_BYTES < 32 * 1024)
         val decoded = decodeTimeline(requireNotNull(decodeState(payload))).single()
-        val expected = change.copy(addedLines = 1, removedLines = 0, unifiedDiff = null, newText = null)
+        val expected = change.copy(addedLines = 1, removedLines = 0, unifiedDiff = null, newText = null, diffBodyTruncated = true)
         assertEquals(listOf(expected), decoded.executionSteps.single().fileChanges)
         val tool = decoded.timelineSteps.single() as ExecutionTimelineStep.ToolCallStep
         assertEquals(listOf(expected), tool.step.fileChanges)
+    }
+
+    @Test
+    fun oversizedSingleHunkKeepsChangedLinesAndOriginalCounts() {
+        val firstLine = "+first change\n"
+        val patch = "--- /dev/null\n+++ b/single.txt\n@@ -0,0 +1,200 @@\n" + firstLine +
+            ("+" + changedLine + "\n").repeat(199)
+        val decoded = roundTripSinglePatch("single.txt", patch)
+        val preview = decodeTurnFileChanges(decoded).getValue("turn").files.single()
+        val body = requireNotNull(preview.unifiedDiff)
+
+        assertTrue(decoded.bridgeContentOmitted)
+        assertTrue(preview.diffBodyTruncated)
+        assertEquals(200, preview.addedLines)
+        assertEquals(0, preview.removedLines)
+        assertTrue(body.lineSequence().any { it == firstLine.trimEnd() })
+        assertTrue(patch.startsWith(body) && body.endsWith('\n'))
+        assertTrue(body.sizeInBytes() <= 8 * 1024)
+    }
+
+    @Test
+    fun diffPreviewKeepsCrLfAndDoesNotSplitAtALiteralCarriageReturn() {
+        val header = "--- /dev/null\r\n+++ b/carriage.txt\r\n@@ -0,0 +1,2 @@\r\n"
+        val keptLine = "+kept\r@@ literal\r\n"
+        val cutLine = "+cut\r@@ " + "x".repeat(8 * 1024) + "\r\n"
+        val decoded = roundTripSinglePatch("carriage.txt", header + keptLine + cutLine)
+        val preview = decodeTurnFileChanges(decoded).getValue("turn").files.single()
+
+        assertEquals(header + keptLine, preview.unifiedDiff)
+        assertTrue(preview.diffBodyTruncated)
+        assertTrue(decoded.bridgeContentOmitted)
+    }
+
+    private fun roundTripSinglePatch(path: String, patch: String): AssistantStateDto {
+        val file = AssistantFileChangeDto(path = path, kind = "CREATE", unifiedDiff = patch)
+        val summary = AssistantTurnFileChangeSummaryDto(files = listOf(file), authoritativeTurnDiff = true)
+        return requireNotNull(decodeState(encodeState(AssistantStateDto(turnFileChangesByGeneration = mapOf("turn" to summary)))))
     }
 
     @Test
@@ -79,10 +116,11 @@ class AssistantBridgeProtocolFileChangesTest {
         actualFiles.zip(originalFiles).forEach { (actual, original) ->
             assertNull(actual.oldText)
             assertNull(actual.newText)
+            assertTrue(actual.diffBodyTruncated)
             actual.unifiedDiff?.let { diff ->
                 assertTrue(diff.sizeInBytes() <= AssistantWireBudget.MAX_FILE_CHANGE_DIFF_BYTES)
                 assertTrue(requireNotNull(original.unifiedDiff).startsWith(diff))
-                assertEquals(requireNotNull(original.unifiedDiff).substringBefore("@@ -5,0 +6,23 @@"), diff)
+                assertTrue(diff.endsWith('\n'))
             }
         }
         val metadataOnly = AssistantWireBudget.applyFileChangesBudget(state, metadataOnly = true)
@@ -133,7 +171,7 @@ class AssistantBridgeProtocolFileChangesTest {
         ))
 
         val (large, small) = requireNotNull(decodeState(encodeState(state))).turnFileChangesByGeneration.getValue("turn").files
-        assertEquals(largeTexts.copy(addedLines = 1, removedLines = 1, oldText = null, newText = null), large)
+        assertEquals(largeTexts.copy(addedLines = 1, removedLines = 1).withoutBodies(), large)
         assertEquals(smallTexts.copy(addedLines = 0, removedLines = 1), small)
     }
 
@@ -277,7 +315,8 @@ class AssistantBridgeProtocolFileChangesTest {
             entry.executionSteps.flatMap { it.fileChanges } + entry.timelineSteps.flatMap { it.tool?.fileChanges.orEmpty() }
         }
 
-    private fun AssistantFileChangeDto.withoutBodies() = copy(unifiedDiff = null, oldText = null, newText = null)
+    private fun AssistantFileChangeDto.withoutBodies() =
+        copy(unifiedDiff = null, oldText = null, newText = null, diffBodyTruncated = true)
 
     private fun String?.sizeInBytes() = orEmpty().toByteArray(Charsets.UTF_8).size
 

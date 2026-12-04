@@ -80,8 +80,16 @@ internal class WorkbenchTurnFileChanges(private val maxSummaries: Int) {
         if (target == null || earlierAlias.order < target.order) firstObservations[targetKey] = earlierAlias
     }
 
-    fun project(threadId: String?): Map<String, TurnFileChangeSummary> =
-        workbenchProjectTurnFileChanges(threadId, summaries)
+    fun project(threadId: String?, recentLiveIds: List<String>): Map<String, TurnFileChangeSummary> {
+        val projected = workbenchProjectTurnFileChanges(threadId, summaries)
+        if (recentLiveIds.isEmpty()) return projected
+        val liveIds = recentLiveIds.toSet()
+        // 纯 Diff 没有消息锚点，旧历史应排在本次会话已观察到的实时轮次之前。
+        return buildMap(projected.size) {
+            projected.forEach { (id, summary) -> if (id !in liveIds) put(id, summary) }
+            recentLiveIds.asReversed().forEach { id -> put(id, projected.getValue(id)) }
+        }
+    }
 
     fun recentLiveGenerationIds(threadId: String?): List<String> = firstObservations.asSequence()
         .filter { (key, first) -> key.first == threadId && first.live }
@@ -101,10 +109,14 @@ internal class WorkbenchTurnFileChanges(private val maxSummaries: Int) {
         liveVersions.clear()
     }
 
-    // 历史回填只淘汰未受保护的摘要，全部受保护时舍弃本次回填。
+    // 历史回填优先淘汰当前会话的旧历史，已看到的实时轮次继续保留。
     private fun oldestEvictableSummary(key: Pair<String, String>, snapshotBaseVersion: Long?): Pair<String, String> =
         if (snapshotBaseVersion == null) summaries.keys.first()
-        else summaries.keys.firstOrNull { !isProtectedByHistoryRead(it, versionOf(it)) } ?: key
+        else summaries.keys.firstOrNull { canEvictForHistory(it, key.first) } ?: key
+
+    private fun canEvictForHistory(candidate: Pair<String, String>, readingThread: String): Boolean =
+        !isProtectedByHistoryRead(candidate, versionOf(candidate)) &&
+            (candidate.first != readingThread || firstObservations[candidate]?.live != true)
 
     private fun versionOf(key: Pair<String, String>): Long = liveVersions[key] ?: 0L
 

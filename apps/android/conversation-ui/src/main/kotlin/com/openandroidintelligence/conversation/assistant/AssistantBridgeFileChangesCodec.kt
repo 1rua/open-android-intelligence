@@ -19,6 +19,7 @@ data class AssistantFileChangeDto(
     val oldText: String? = null,
     val newText: String? = null,
     val sourceStepId: String? = null,
+    val diffBodyTruncated: Boolean = false,
 )
 
 /** 轮次文件变更投影，权威空表也需要完整传输。 */
@@ -70,6 +71,7 @@ private fun FileChangeEntry.toAssistantFileChangeDto(): AssistantFileChangeDto =
     oldText = oldText,
     newText = newText,
     sourceStepId = sourceStepId,
+    diffBodyTruncated = diffBodyTruncated,
 )
 
 private fun AssistantFileChangeDto.toFileChangeEntry(): FileChangeEntry = FileChangeEntry(
@@ -82,6 +84,7 @@ private fun AssistantFileChangeDto.toFileChangeEntry(): FileChangeEntry = FileCh
     oldText = oldText,
     newText = newText,
     sourceStepId = sourceStepId,
+    diffBodyTruncated = diffBodyTruncated,
 )
 
 private fun String.toFileChangeKind(): FileChangeKind {
@@ -137,6 +140,7 @@ private fun AssistantFileChangeDto.toJson(): JSONObject = JSONObject().apply {
     oldText?.let { put("oldText", it) }
     newText?.let { put("newText", it) }
     sourceStepId?.let { put("sourceStepId", it) }
+    if (diffBodyTruncated) put("diffBodyTruncated", true)
 }
 
 private fun AssistantTurnFileChangeSummaryDto.toJson(): JSONObject = JSONObject().apply {
@@ -170,6 +174,7 @@ private fun JSONObject.toFileChangeDto(): AssistantFileChangeDto = AssistantFile
     oldText = opt("oldText") as? String,
     newText = opt("newText") as? String,
     sourceStepId = opt("sourceStepId") as? String,
+    diffBodyTruncated = optBoolean("diffBodyTruncated"),
 )
 
 internal fun JSONObject?.toTurnFileChangeSummaryDtos(): Map<String, AssistantTurnFileChangeSummaryDto> {
@@ -247,34 +252,38 @@ internal class AssistantBridgeFileChangesBudget(private val metadataOnly: Boolea
         if (step.fileChanges.isEmpty()) step else step.copy(fileChanges = applyToFiles(step.fileChanges))
 
     private fun applyToFiles(files: List<AssistantFileChangeDto>): List<AssistantFileChangeDto> = files.map { file ->
-        val stripped = budgetFile(file)
-        if (file.unifiedDiff.isNullOrBlank()) {
-            bodiesOmitted = bodiesOmitted || stripped.oldText != file.oldText || stripped.newText != file.newText
-        } else {
-            bodiesOmitted = bodiesOmitted || stripped.unifiedDiff != file.unifiedDiff
+        budgetFile(file).also { retained ->
+            bodiesOmitted = bodiesOmitted || retained.diffBodyTruncated
         }
-        stripped
     }
 
     private fun budgetFile(file: AssistantFileChangeDto): AssistantFileChangeDto {
         val counted = file.withLineCounts()
-        if (metadataOnly) return counted.copy(unifiedDiff = null, oldText = null, newText = null)
+        if (metadataOnly) return counted.withoutDiffBody()
         val limit = minOf(remainingBytes, AssistantWireBudget.MAX_FILE_CHANGE_DIFF_BYTES)
         val unifiedDiff = file.unifiedDiff
         if (!unifiedDiff.isNullOrBlank()) {
             val retained = unifiedDiff.fitDiffWithin(limit)
             remainingBytes -= retained.utf8SizeWithin(limit)
-            return counted.copy(unifiedDiff = retained, oldText = null, newText = null)
+            return counted.copy(
+                unifiedDiff = retained, oldText = null, newText = null,
+                diffBodyTruncated = file.diffBodyTruncated || retained != unifiedDiff,
+            )
         }
         val bytes = file.oldText.utf8SizeWithin(limit) + file.newText.utf8SizeWithin(limit)
-        if (bytes > limit) return counted.copy(unifiedDiff = null, oldText = null, newText = null)
+        if (bytes > limit) return counted.withoutDiffBody()
         remainingBytes -= bytes
         return counted.copy(unifiedDiff = null)
     }
 }
 
+private fun AssistantFileChangeDto.withoutDiffBody(): AssistantFileChangeDto = copy(
+    unifiedDiff = null, oldText = null, newText = null,
+    diffBodyTruncated = diffBodyTruncated || !unifiedDiff.isNullOrBlank() || oldText != null || newText != null,
+)
+
 private fun AssistantFileChangeDto.withLineCounts(): AssistantFileChangeDto {
-    if (addedLines != null || removedLines != null) return this
+    if (diffBodyTruncated || addedLines != null || removedLines != null) return this
     val parsed = parseDiffWithLineCounts()
     if (parsed != null) return copy(addedLines = parsed.addedLines, removedLines = parsed.removedLines)
     if (oldText == null && newText == null) return this
@@ -302,39 +311,30 @@ private fun String.fitDiffWithin(limit: Int): String? {
     if (utf8SizeWithin(limit) <= limit) return this
     var remaining = limit
     var end = 0
-    var completeHunkEnd = 0
     var sawHunk = false
     var hasChange = false
-    while (end < length) {
-        if (startsWith("@@ ", end)) {
-            // 下一块开始时，上一块才可作为完整补丁复制。
-            if (hasChange) completeHunkEnd = end
-            sawHunk = true
-            hasChange = false
-        } else if (sawHunk && isChangedDiffLine(end)) {
-            hasChange = true
-        }
+    while (end < length && remaining > 0) {
         val next = diffLineEnd(end)
         val bytes = diffLineBytesWithin(end, next, remaining) ?: break
+        if (startsWith("@@ ", end)) sawHunk = true
+        if (sawHunk && (this[end] == '+' || this[end] == '-')) hasChange = true
         end = next
         remaining -= bytes
     }
-    return if (completeHunkEnd > 0) substring(0, completeHunkEnd) else null
+    return diffPreviewPrefix(end, hasChange)
 }
 
-private val DIFF_LINE_ENDINGS = charArrayOf('\r', '\n')
-
-private fun String.diffLineEnd(start: Int): Int {
-    var end = indexOfAny(DIFF_LINE_ENDINGS, startIndex = start).takeIf { it >= 0 } ?: length
-    if (getOrNull(end) == '\r') end++
-    if (getOrNull(end) == '\n') end++
-    return end
+private fun String.diffPreviewPrefix(end: Int, hasChange: Boolean): String? {
+    val isPatch = startsWith("diff --git ") || startsWith("--- ") || startsWith("@@ ")
+    // 只保留补丁头时，详情页已有仅显示文件信息的空态。
+    return if (end == 0 || (isPatch && !hasChange)) null else substring(0, end)
 }
+
+// LF 是补丁行边界。保留 CRLF 中的 CR，也保留行内部的裸 CR。
+private fun String.diffLineEnd(start: Int): Int = indexOf('\n', start).let { if (it < 0) length else it + 1 }
 
 private fun String.diffLineBytesWithin(start: Int, end: Int, limit: Int): Int? {
     // 字符数已超预算时，无需复制再编码这一行。
     if (end - start > limit) return null
     return substring(start, end).toByteArray(Charsets.UTF_8).size.takeIf { it <= limit }
 }
-
-private fun String.isChangedDiffLine(start: Int): Boolean = this[start] == '+' || this[start] == '-'

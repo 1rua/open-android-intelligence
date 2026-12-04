@@ -7,6 +7,8 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -15,6 +17,13 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTouchInput
+import com.openandroidintelligence.conversation.assistant.AssistantStateDto
+import com.openandroidintelligence.conversation.assistant.AssistantTimelineEntryDto
+import com.openandroidintelligence.conversation.assistant.decodeState
+import com.openandroidintelligence.conversation.assistant.decodeTimeline
+import com.openandroidintelligence.conversation.assistant.decodeTurnFileChanges
+import com.openandroidintelligence.conversation.assistant.encodeState
+import com.openandroidintelligence.conversation.assistant.toAssistantDto
 import com.openandroidintelligence.conversation.model.FileChangeEntry
 import com.openandroidintelligence.conversation.model.FileChangeKind
 import com.openandroidintelligence.conversation.model.GenerationState
@@ -193,6 +202,59 @@ class TurnFileChangesCardTest {
         compose.onNodeWithTag(FileDiffSheetTags.EMPTY_DIFF).assertIsDisplayed()
         compose.onNodeWithText("该后端未提供详细差异内容").assertIsDisplayed()
         compose.onNodeWithTag(FileDiffSheetTags.COPY_BUTTON).assertDoesNotExist()
+    }
+
+    @Test
+    fun bridgedDiffOpensAfterTimelineAggregationAndCopiesOnlyCompleteBody() {
+        val fullPatch = "--- /dev/null\n+++ b/full.txt\n@@ -0,0 +1 @@\n+complete\n"
+        val decoded = bridgedFileChanges(fullPatch)
+        compose.setContent {
+            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = true)) {
+                MaterialTheme {
+                    MessageTimeline(
+                        entries = decodeTimeline(decoded),
+                        generation = GenerationState.COMPLETED,
+                        generationId = "turn",
+                        turnFileChangesByGeneration = decodeTurnFileChanges(decoded),
+                    )
+                }
+            }
+        }
+
+        compose.onNodeWithTag(TurnFileChangesCardTags.fileRow(0)).performClick()
+        val copyButton = compose.onNodeWithTag(FileDiffSheetTags.COPY_BUTTON)
+        val clipboard = RuntimeEnvironment.getApplication().getSystemService(ClipboardManager::class.java)
+        copyButton.assertIsEnabled().performClick()
+        assertEquals(fullPatch, clipboard?.primaryClip?.getItemAt(0)?.text?.toString())
+
+        // 同一路径的后续完整区块参与聚合后，前一块的裁剪状态仍应有效。
+        compose.onNodeWithTag(FileDiffSheetTags.fileChip(1)).performClick()
+        compose.onNodeWithText("+preview start").assertIsDisplayed()
+        copyButton.assertIsDisplayed().assertIsNotEnabled().performTouchInput { click() }
+        assertEquals(fullPatch, clipboard?.primaryClip?.getItemAt(0)?.text?.toString())
+
+        compose.onNodeWithTag(FileDiffSheetTags.FILE_CHIP_ROW).performScrollToIndex(2)
+        compose.onNodeWithTag(FileDiffSheetTags.fileChip(2)).performClick()
+        compose.onNodeWithTag(FileDiffSheetTags.EMPTY_DIFF).assertIsDisplayed()
+        copyButton.assertDoesNotExist()
+    }
+
+    private fun bridgedFileChanges(fullPatch: String): AssistantStateDto {
+        fun create(path: String, patch: String) = FileChangeEntry(path, kind = FileChangeKind.CREATE, unifiedDiff = patch)
+        val preview = "--- /dev/null\n+++ b/preview.txt\n@@ -0,0 +1,200 @@\n+preview start\n" +
+            ("+" + "x".repeat(64) + "\n").repeat(199)
+        val extra = "--- a/preview.txt\n+++ b/preview.txt\n@@ -200,0 +201 @@\n+extra\n"
+        val missing = "--- /dev/null\n+++ b/absent.txt\n@@ -0,0 +1 @@\n+" + "x".repeat(8 * 1024) + "\n"
+        val files = listOf(
+            create("full.txt", fullPatch),
+            create("./preview.txt", preview),
+            FileChangeEntry("preview.txt", kind = FileChangeKind.MODIFY, unifiedDiff = extra),
+            create("absent.txt", missing),
+        )
+        val summary = TurnFileChangeSummary(files, totalAddedLines = 203, totalRemovedLines = 0, authoritativeTurnDiff = true)
+        val reply = AssistantTimelineEntryDto(id = "reply", sender = "assistant", text = "Done", generationId = "turn")
+        val state = AssistantStateDto(timeline = listOf(reply), turnFileChangesByGeneration = mapOf("turn" to summary.toAssistantDto()))
+        return requireNotNull(decodeState(encodeState(state)))
     }
 
     @Test

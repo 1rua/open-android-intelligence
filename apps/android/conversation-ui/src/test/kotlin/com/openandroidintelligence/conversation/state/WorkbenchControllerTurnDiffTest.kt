@@ -68,7 +68,7 @@ class WorkbenchControllerTurnDiffTest {
             val state = controller.state.value
             assertNull(state.generationId)
             assertEquals(listOf(TURN), state.recentLiveTurnFileChangeGenerationIds)
-            val displayOrder = listOf(TURN) + older.map { it.first }
+            val displayOrder = older.map { it.first } + TURN
             assertEquals(displayOrder, state.turnFileChangesByGeneration.keys.toList())
 
             val decoded = readAssistantFileChanges(state)
@@ -213,6 +213,31 @@ class WorkbenchControllerTurnDiffTest {
             assertEquals(512, summaries.size)
             assertEquals(live, summaries[TURN])
             assertEquals(older.last().second, summaries[older.last().first])
+            assertFalse(older.first().first in summaries)
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun fullHistoryReloadRetainsDiffReceivedBeforeReadingStarted() = runTest {
+        val host = HistoryHost(history())
+        val controller = openController(host)
+        try {
+            val live = diff("arrived-before-history")
+            host.events.emit(update(TURN, live))
+            runCurrent()
+            assertEquals(live, controller.state.value.turnFileChangesByGeneration[TURN])
+
+            val older = (1..512).map { "old-$it" to diff("earlier-$it") }
+            host.readHistory = { history(*(listOf(TURN to live) + older).toTypedArray()) }
+            controller.retryTimeline()
+            runCurrent()
+
+            val summaries = controller.state.value.turnFileChangesByGeneration
+            assertEquals(512, summaries.size)
+            assertEquals(live, summaries[TURN])
+            assertEquals(TURN, summaries.keys.last())
             assertFalse(older.first().first in summaries)
         } finally {
             controller.close()

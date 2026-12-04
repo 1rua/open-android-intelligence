@@ -143,7 +143,7 @@ class AssistantStateFramesTest {
         assertEquals(text, reply.text)
         assertTrue(reply.isStreaming)
         assertEquals(live.presentation, reply.presentation)
-        assertEquals(changes.map { it.copy(unifiedDiff = null) }, reply.executionSteps.single().fileChanges)
+        assertEquals(changes.map { it.copy(unifiedDiff = null, diffBodyTruncated = true) }, reply.executionSteps.single().fileChanges)
     }
 
     @Test fun `无活动轮次时最新纯补丁轮次从六个有消息的旧轮之前取得正文额度`() {
@@ -162,7 +162,7 @@ class AssistantStateFramesTest {
         assertEquals(oldIds, decoded.timeline.map { it.generationId })
         assertEquals(summaries.getValue(newestId), decoded.turnFileChangesByGeneration.getValue(newestId))
         val oldest = decoded.turnFileChangesByGeneration.getValue(oldIds.first())
-        assertEquals(summaries.getValue(oldIds.first()).files.single().copy(unifiedDiff = null), oldest.files.single())
+        assertEquals(summaries.getValue(oldIds.first()).files.single().copy(unifiedDiff = null, diffBodyTruncated = true), oldest.files.single())
         assertEquals(48 * 1024, decoded.turnFileChangesByGeneration.values.sumOf { summary ->
             summary.files.sumOf { it.unifiedDiff.orEmpty().toByteArray(Charsets.UTF_8).size }
         })

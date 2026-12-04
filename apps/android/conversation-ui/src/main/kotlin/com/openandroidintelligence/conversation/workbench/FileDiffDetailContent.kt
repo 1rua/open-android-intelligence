@@ -266,7 +266,7 @@ private fun FileDiffSelectedPathBar(
                     .testTag(FileDiffSheetTags.SELECTED_PATH),
             )
             if (resolvedDiff != null) {
-                CopyDiffButton(diffText = resolvedDiff)
+                CopyDiffButton(diffText = resolvedDiff, enabled = !entry.diffBodyTruncated)
             }
         }
     }
@@ -351,12 +351,12 @@ private fun announceDiffCopied(view: View, context: Context, announcement: Strin
 }
 
 @Composable
-private fun CopyDiffButton(diffText: String) {
+private fun CopyDiffButton(diffText: String, enabled: Boolean) {
     val clipboardManager = LocalClipboardManager.current
     val context = LocalContext.current
     val view = LocalView.current
     val coroutineScope = rememberCoroutineScope()
-    var copied by remember(diffText) { mutableStateOf(false) }
+    var copied by remember(diffText, enabled) { mutableStateOf(false) }
 
     val copyLabel = stringResource(UiR.string.conv_file_changes_copy_diff)
     val copiedLabel = stringResource(UiR.string.conv_file_changes_copied_diff)
@@ -368,7 +368,8 @@ private fun CopyDiffButton(diffText: String) {
         modifier = Modifier
             .defaultMinSize(minHeight = 36.dp)
             .clip(RoundedCornerShape(AppRadius.Small))
-            .clickable(role = Role.Button, onClickLabel = copyLabel) {
+            .clickable(enabled = enabled, role = Role.Button, onClickLabel = copyLabel) {
+                if (!enabled) return@clickable
                 clipboardManager.setText(AnnotatedString(diffText))
                 copied = true
                 announceDiffCopied(view, context, announced, toast)

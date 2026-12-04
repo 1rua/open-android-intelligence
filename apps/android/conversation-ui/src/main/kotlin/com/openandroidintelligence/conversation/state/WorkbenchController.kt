@@ -7089,18 +7089,18 @@ class WorkbenchController(
             current.busyThreadIds,
             managementBusyThreadIds(transformed) + externalBusyThreadIds(),
         )
-        val stableTurnFileChanges = reuseIfEqual(
-            current.turnFileChangesByGeneration,
-            turnFileChanges.project(transformed.activeThreadId),
-        )
+        val recentLiveDiffs = turnFileChanges.recentLiveGenerationIds(transformed.activeThreadId)
         val next = transformed.copy(
             agentQuestions = questionCardsForPublication(current, transformed),
             draftEpoch = nextDraftEpoch,
             draftVersion = nextDraftVersion,
             catalog = catalog,
             openingSubmissionRows = reuseIfEqual(current.openingSubmissionRows, openingRows),
-            turnFileChangesByGeneration = stableTurnFileChanges,
-            recentLiveTurnFileChangeGenerationIds = turnFileChanges.recentLiveGenerationIds(transformed.activeThreadId),
+            turnFileChangesByGeneration = reuseIfEqual(
+                current.turnFileChangesByGeneration,
+                turnFileChanges.project(transformed.activeThreadId, recentLiveDiffs),
+            ),
+            recentLiveTurnFileChangeGenerationIds = recentLiveDiffs,
             timelineDataSource = transformed.publishedTimelineSource(),
             isOnline = allowSending && remoteConversationOnline,
             sendSupported = remoteSendSupported,
