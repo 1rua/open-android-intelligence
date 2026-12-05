@@ -68,8 +68,14 @@ private fun capabilityTitleOptions(
     val schema = JsonFields.obj(entry.schema)
     // 只取已验签 Schema 顶层的展示文案，不用参数声明推测能力动作。
     return listOf("title", "description").mapNotNull { key ->
-        JsonFields.string(schema, key)?.trim()?.takeIf { isDisplayLabel(it, identifiers) }
+        JsonFields.string(schema, key)?.let { capabilityDisplayLabel(it, identifiers) }
     }.distinctBy(String::lowercase).ifEmpty { listOf(resourceLabel(titleRes)) }
+}
+
+private fun capabilityDisplayLabel(text: String, identifiers: Set<String>): String? {
+    // 忽略零宽格式字符，避免空标题和被这些字符拆开的原始标识。
+    val visible = text.filterNot { it.category == CharCategory.FORMAT }.trim()
+    return visible.takeIf { isDisplayLabel(it, identifiers) }
 }
 
 private fun isDisplayLabel(text: String, identifiers: Set<String>): Boolean =

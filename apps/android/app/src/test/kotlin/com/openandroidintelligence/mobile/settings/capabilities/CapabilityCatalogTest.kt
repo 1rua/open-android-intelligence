@@ -67,6 +67,16 @@ class CapabilityCatalogTest {
         assertEquals(listOf("Notes · 1", "Notes · 2", "Notes · 2 · 3"), entries.map { titles.getValue(it.key) })
     }
 
+    @Test fun `忽略零宽标题和被零宽字符拆开的能力标识`() {
+        val blank = capability("org.example.tools.inspect", title = "\u200B")
+        val inspect = capability("org.example.tools.review", title = "org.example.tools.\u200Breview", description = "Review notes")
+
+        val titles = genericCapabilityTitles(listOf(blank, inspect), ::resourceLabel, ::numberedLabel)
+
+        assertEquals("Permissions and capabilities", titles[blank.key])
+        assertEquals("Review notes", titles[inspect.key])
+    }
+
     private fun numberedLabel(label: String, index: Int): String = "$label · $index"
 
     private fun resourceLabel(resource: Int): String = when (resource) {
