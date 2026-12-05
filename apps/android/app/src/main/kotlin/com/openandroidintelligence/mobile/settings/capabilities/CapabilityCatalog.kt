@@ -1,5 +1,7 @@
 package com.openandroidintelligence.mobile.settings.capabilities
 
+import android.icu.lang.UCharacter
+import android.icu.lang.UProperty
 import android.icu.text.Normalizer2
 import androidx.annotation.StringRes
 import com.openandroidintelligence.gateway.schema.JsonFields
@@ -75,7 +77,11 @@ private fun capabilityTitleOptions(
 }
 
 private fun capabilityDisplayLabel(text: String, identifiers: Set<String>): String? {
-    if (text.any(Char::isISOControl)) return null
+    // 不接受显式重排标题的控制符，避免两个不同的授权名称在界面中读起来相同。
+    val containsControl = text.codePoints().anyMatch { point ->
+        Character.isISOControl(point) || UCharacter.hasBinaryProperty(point, UProperty.BIDI_CONTROL)
+    }
+    if (containsControl) return null
     val key = capabilityTitleKey(text)
     if (!visibleTitleGlyph.containsMatchIn(key) || identifierInTitle.containsMatchIn(key)) return null
     if (identifiers.any(key::contains)) return null
@@ -86,8 +92,9 @@ private fun capabilityDisplayLabel(text: String, identifiers: Set<String>): Stri
 private fun capabilityTitleKey(text: String): String = Normalizer2.getNFKCCasefoldInstance().normalize(text).trim()
 
 private val visibleTitleGlyph = Regex("""[\p{L}\p{N}\p{P}\p{S}&&[^\u2800]]""")
+// 插件标识至少两段。按子串查找，使贴在本地文字后的标识也能触发可读标题回退。
 private val identifierInTitle = Regex(
-    """(?:[a-z][a-z0-9-]*\.){2,}[a-z][a-z0-9_-]*|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}""",
+    """[a-z0-9_-]\.[a-z]|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}""",
 )
 
 internal fun isScreenCapability(entry: VerifiedCapability): Boolean =

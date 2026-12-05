@@ -116,6 +116,28 @@ class CapabilityCatalogTest {
         assertEquals("导出短信笔记", titles[entry.key])
     }
 
+    @Test fun `两段式插件标识会回退而纯数字版本仍可显示`() {
+        val export = capability("org.example.tools.export", title = "导出org.notes结果", description = "导出笔记")
+        val version = capability("org.example.tools.read", title = "Read version 2.1")
+
+        val titles = genericCapabilityTitles(listOf(export, version), ::resourceLabel, ::numberedLabel)
+
+        assertEquals("导出笔记", titles[export.key])
+        assertEquals("Read version 2.1", titles[version.key])
+    }
+
+    @Test fun `拒绝显式重排名称的字符并保留正常的从右向左文字`() {
+        val read = capability("org.example.tools.read", title = "ABC")
+        val export = capability("org.example.tools.export", title = "\u202eCBA\u202c", description = "Export notes")
+        val archive = capability("org.example.tools.archive", title = "أرشفة")
+
+        val titles = genericCapabilityTitles(listOf(read, export, archive), ::resourceLabel, ::numberedLabel)
+
+        assertEquals("ABC", titles[read.key])
+        assertEquals("Export notes", titles[export.key])
+        assertEquals("أرشفة", titles[archive.key])
+    }
+
     private fun numberedLabel(label: String, index: Int): String = "$label · $index"
 
     private fun resourceLabel(resource: Int): String = when (resource) {
