@@ -17,6 +17,7 @@ import com.openandroidintelligence.conversation.model.FileChangeEntry
 import com.openandroidintelligence.conversation.model.FileChangeKind
 import com.openandroidintelligence.conversation.model.LocalSendAtom
 import com.openandroidintelligence.conversation.model.LocalTimelineCorruptionException
+import com.openandroidintelligence.conversation.model.LocalTimelineReadException
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
@@ -35,6 +36,7 @@ import com.openandroidintelligence.conversation.state.AwaitableWorkbenchPersiste
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchCheckpoint
 import com.openandroidintelligence.conversation.state.WorkbenchController
+import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -260,6 +262,24 @@ class WorkbenchNativeHistoryUiTest {
         compose.runOnIdle {
             disk.timelineFailure = null
             disk.page = historyPage()
+        }
+        compose.onNodeWithText("重试").performClick()
+        assertHistoryVisible()
+    }
+
+    @Test
+    fun `本地时间线读取事务失败只显示历史失败标题和重试`() {
+        disk.timelineFailure = LocalTimelineReadException(IOException("MIRROR_COMMIT_FAILED"))
+        showWorkbench()
+
+        open(HISTORY)
+
+        assertHistoryFailurePanel(NO_LOCAL_HISTORY, ORIGINAL_FALLBACK)
+        compose.onNodeWithText("LOCAL_HISTORY_FAILED", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("MIRROR_COMMIT_FAILED", substring = true).assertDoesNotExist()
+        compose.runOnIdle {
+            disk.timelineFailure = null
+            repository.replies[HISTORY] = Result.success(historyPage())
         }
         compose.onNodeWithText("重试").performClick()
         assertHistoryVisible()

@@ -1311,11 +1311,8 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
 
     @Synchronized private fun readStoredTimeline(id: String, reportLocalFailure: Boolean = false): TimelinePage? {
         if (isConversationDeleted(id)) return null
-        val page = try {
+        val page = readLocalTimelineRecord(reportLocalFailure) {
             read("timeline:$id")?.let(::decodeTimeline)
-        } catch (failure: MirrorRecordCorruptionException) {
-            if (reportLocalFailure) throw LocalTimelineCorruptionException(failure)
-            throw failure
         } ?: return null
         return page.copy(messages = page.messages.map { settleFailedStreamingRow(id, it) })
     }

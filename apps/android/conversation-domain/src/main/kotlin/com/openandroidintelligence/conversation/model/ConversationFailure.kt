@@ -1,5 +1,7 @@
 package com.openandroidintelligence.conversation.model
 
+import java.io.IOException
+
 /** 来源取自实际失败的边界，不能从远端文案或状态码推断。 */
 enum class ConversationFailureOrigin { REMOTE, LOCAL_TRANSPORT, LOCAL, UNKNOWN }
 
@@ -21,8 +23,12 @@ class ConversationFailureException(val failure: ConversationFailure) : IllegalSt
 class ConversationHistoryFailureException(val failure: ConversationFailure) :
     IllegalStateException("CONVERSATION_HISTORY_FAILED")
 
-/** 本机时间线内容无法读取，原因由镜像的时间线读取边界确认。 */
-class LocalTimelineCorruptionException(cause: Throwable) : IllegalStateException("MIRROR_CORRUPTED", cause)
+/** 只有镜像读取时间线记录的入口会确认这类失败。 */
+sealed class LocalTimelineFailure(val code: String, cause: Throwable) : IllegalStateException(code, cause)
+
+class LocalTimelineCorruptionException(cause: Throwable) : LocalTimelineFailure("MIRROR_CORRUPTED", cause)
+
+class LocalTimelineReadException(cause: IOException) : LocalTimelineFailure("LOCAL_TIMELINE_READ_FAILED", cause)
 
 data class ConversationStreamFailure(
     val conversationId: String,

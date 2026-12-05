@@ -19,7 +19,7 @@ import com.openandroidintelligence.conversation.model.AttachmentDraftId
 import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
 import com.openandroidintelligence.conversation.model.LocalSendAtom
 import com.openandroidintelligence.conversation.model.LocalSubmissionState
-import com.openandroidintelligence.conversation.model.LocalTimelineCorruptionException
+import com.openandroidintelligence.conversation.model.LocalTimelineFailure
 import com.openandroidintelligence.conversation.model.mergeLocalSendAtoms
 import com.openandroidintelligence.conversation.model.reconcileSnapshotDeletions
 import com.openandroidintelligence.conversation.model.OriginalImageState
@@ -6075,8 +6075,8 @@ class WorkbenchController(
 
     private fun reportLocalHistoryFailure(threadId: String, epoch: Long, failure: Throwable) {
         if (closed || activeThreadId != threadId || threadEpoch != epoch) return
-        if (failure is LocalTimelineCorruptionException) {
-            GatewayLog.w("OaiWorkbench", "stage=timeline.local_read code=MIRROR_CORRUPTED")
+        if (failure is LocalTimelineFailure) {
+            GatewayLog.w("OaiWorkbench", "stage=timeline.local_read code=${failure.code}")
         }
         update { it.withLocalHistoryRestoreFailure(failure) }
     }

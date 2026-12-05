@@ -3,7 +3,7 @@ package com.openandroidintelligence.conversation.state
 import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.conversation.model.ConversationHistoryFailureException
 import com.openandroidintelligence.conversation.model.GenerationState
-import com.openandroidintelligence.conversation.model.LocalTimelineCorruptionException
+import com.openandroidintelligence.conversation.model.LocalTimelineFailure
 
 private const val LOCAL_HISTORY_FAILURE_NOTICE_PREFIX = "LOCAL_HISTORY_FAILED:"
 
@@ -25,7 +25,7 @@ internal enum class WorkbenchHistoryFailure {
 
         fun fromCause(cause: Throwable): WorkbenchHistoryFailure? {
             if (cause.message == REMOTE_HISTORY_NOT_RETURNED.name) return REMOTE_HISTORY_NOT_RETURNED
-            if (cause is LocalTimelineCorruptionException) return LOCAL_HISTORY_UNAVAILABLE
+            if (cause is LocalTimelineFailure) return LOCAL_HISTORY_UNAVAILABLE
             // Pi 历史使用专用异常，连接提示取决于已确认的错误来源。
             val failure = (cause as? ConversationHistoryFailureException)?.failure ?: return null
             return when (failure.origin) {
@@ -64,7 +64,7 @@ internal fun WorkbenchUiState.withLocalHistoryRestoreFailure(cause: Throwable): 
     val failureNotice = "$LOCAL_HISTORY_FAILURE_NOTICE_PREFIX$code"
     if (timeline.isTimelinePublished()) return copy(notice = failureNotice)
     // 本地恢复同时读取发送记录和时间线，由专用异常识别已确认的时间线损坏。
-    if (cause is LocalTimelineCorruptionException) {
+    if (cause is LocalTimelineFailure) {
         return copy(
             historyHydrated = false,
             timeline = historyReadFailure(code),
