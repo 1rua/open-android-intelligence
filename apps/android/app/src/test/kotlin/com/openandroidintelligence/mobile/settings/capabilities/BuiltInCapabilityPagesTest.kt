@@ -5,20 +5,26 @@ import android.content.ComponentName
 import android.provider.Settings
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.control.ScreenBounds
 import com.openandroidintelligence.control.ScreenHostRegistry
 import com.openandroidintelligence.control.remote.PhoneLocalControlUi
 import com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry
+import com.openandroidintelligence.conversation.theme.LightAppStateColors
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.AUTOMATIC
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.MANUAL
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.READ_ONLY
@@ -45,35 +51,34 @@ class BuiltInCapabilityPagesTest {
         val read = group.reads.single().id
         val send = checkNotNull(group.write).id
         val sendingPermissions = setOf("sms", "sms-send", "sms-subscription")
-        assertEquals(setOf("sms"), pagePermissionRequirements(group, READ_ONLY).map { it.key }.toSet())
+        assertEquals(setOf("sms"), builtInSystemPermissionRequirements(group, READ_ONLY).map { it.key }.toSet())
         assertTrue(pageIsReady(group, READ_ONLY, setOf(read), setOf("sms")))
         assertFalse(pageIsReady(group, READ_ONLY, emptySet(), setOf("sms")))
         assertFalse(pageIsReady(group, AUTOMATIC, setOf(read), sendingPermissions))
         assertFalse(pageIsReady(group, AUTOMATIC, setOf(read, send), sendingPermissions - "sms-subscription"))
         assertTrue(pageIsReady(group, AUTOMATIC, setOf(read, send), sendingPermissions))
         assertFalse(pageIsReady(group, MANUAL, setOf(read, send), sendingPermissions))
-        assertTrue(pageIsReady(group, MANUAL, setOf(read, send), sendingPermissions + "accessibility"))
+        assertEquals(sendingPermissions, builtInSystemPermissionRequirements(group, MANUAL).map { it.key }.toSet())
+        assertTrue(pageIsReady(group, MANUAL, setOf(read, send), sendingPermissions, manualConfirmationReady = true))
     }
 
-    @Test fun `手动短信只有无障碍服务与本机窗口同时就绪才标记无障碍就绪`() {
+    @Test fun `手动短信仍要求无障碍服务与本机确认窗口同时就绪`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val setting = Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
         val previousSetting = Settings.Secure.getString(app.contentResolver, setting)
         val previousConnection = ScreenHostRegistry.accessibilityConnected.value
         val previousUi = PhoneLocalControlUiRegistry.current
-        fun hasAccessibility(): Boolean = "accessibility" in readDeviceCapabilityReadiness(
-            app, BuiltInDeviceCapability.SMS, host = null, mode = MANUAL,
-        ).permissions
+        fun canConfirm(): Boolean = manualSmsConfirmationReady(app)
         try {
             val service = ComponentName(app, accessibilityServiceClassName())
             PhoneLocalControlUiRegistry.current = null
             ScreenHostRegistry.setAccessibilityConnected(true)
             Settings.Secure.putString(app.contentResolver, setting, service.flattenToString())
-            assertFalse(hasAccessibility())
+            assertFalse(canConfirm())
             PhoneLocalControlUiRegistry.current = RegisteredConfirmationUi
-            assertTrue(hasAccessibility())
+            assertTrue(canConfirm())
             Settings.Secure.putString(app.contentResolver, setting, "")
-            assertFalse(hasAccessibility())
+            assertFalse(canConfirm())
         } finally {
             PhoneLocalControlUiRegistry.current = previousUi
             ScreenHostRegistry.setAccessibilityConnected(previousConnection)
@@ -107,7 +112,9 @@ class BuiltInCapabilityPagesTest {
             }
         }
         compose.onNodeWithTag("capability-effective-status:sms").assertTextEquals("未开启")
-        compose.onNodeWithTag("grant-action:accessibility").assertExists()
+        compose.onNodeWithTag("grant-action:accessibility").assertDoesNotExist()
+        compose.onNodeWithTag("grant-action:sms-send").assertExists()
+        compose.onNodeWithTag("grant-action:sms-subscription").assertExists()
         compose.onNodeWithTag("capability-mode:sms:READ_ONLY").assertDoesNotExist()
         compose.onNodeWithTag("capability-mode-card:sms").performClick()
         compose.onNodeWithTag("capability-mode:sms:AUTOMATIC").performClick()
@@ -137,6 +144,32 @@ class BuiltInCapabilityPagesTest {
         compose.onNodeWithTag("capability-mode:notification:READ_ONLY").assertExists()
         compose.onNodeWithTag("capability-mode:notification:MANUAL").assertDoesNotExist()
         compose.onNodeWithTag("capability-mode:notification:AUTOMATIC").assertDoesNotExist()
+    }
+
+    @Test fun `能力状态与权限状态都使用绿红语义色`() {
+        val group = BuiltInDeviceCapability.CALL
+        val readiness = mutableStateOf(DeviceCapabilityReadiness(false, emptySet()))
+        val palette = lightColorScheme()
+        compose.setContent {
+            MaterialTheme(colorScheme = palette) {
+                CapabilityDetailLayout(group, group.normalize(CapabilityPolicy()), readiness.value,
+                    true, SettingsPresentation.SCREEN, {}, {}, configuration = {})
+            }
+        }
+        val capability = "capability-effective-status:call"
+        val permission = "grant-status:call-log"
+        assertEquals(palette.error, statusColor(capability))
+        assertEquals(palette.error, statusColor(permission))
+        compose.runOnIdle { readiness.value = DeviceCapabilityReadiness(true, setOf("call-log")) }
+        assertEquals(LightAppStateColors.success, statusColor(capability))
+        assertEquals(LightAppStateColors.success, statusColor(permission))
+    }
+
+    private fun statusColor(tag: String): Color {
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithTag(tag, useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        return layouts.single().layoutInput.style.color
     }
 
     private object RegisteredConfirmationUi : PhoneLocalControlUi {

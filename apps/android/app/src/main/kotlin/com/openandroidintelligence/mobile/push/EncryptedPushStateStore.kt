@@ -382,11 +382,11 @@ internal object PushStateCodec {
     private fun DataInputStream.nonnegative() = readLong().also { check(it >= 0) }
 }
 
-/** 安装级配置和队列的固定位置；Remote 路由变化不能创建新的空库。 */
+/** 新版安装级推送账本的固定位置，独立于已退出使用的旧格式路径。 */
 internal data class PushStateLocation(val file: File, val keyAlias: String)
 internal fun pushStateLocation(noBackupFilesDir: File, installationId: String): PushStateLocation {
     require(installationId.isNotBlank() && installationId.length <= 512)
     val digest=MessageDigest.getInstance("SHA-256").digest(installationId.toByteArray())
         .joinToString("") { "%02x".format(it) }
-    return PushStateLocation(File(noBackupFilesDir,"device-push-v1/$digest.bin"),"oai_device_push_v1_$digest")
+    return PushStateLocation(File(noBackupFilesDir,"device-push-v2/$digest.bin"),"oai_device_push_v2_$digest")
 }

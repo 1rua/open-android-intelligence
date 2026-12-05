@@ -6,6 +6,7 @@ import android.database.ContentObserver
 import android.os.Handler
 import android.os.Looper
 import android.provider.Telephony
+import android.util.Log
 import androidx.core.content.ContextCompat
 import android.app.job.JobInfo
 import android.app.job.JobParameters
@@ -63,7 +64,11 @@ class DevicePushComposition(private val app: OpenAndroidIntelligenceApplication,
     }
     val runtime: DevicePushRuntime? = runCatching {
         DevicePushRuntime(EncryptedPushStateStore.fromContext(app, installationId), readAccess)
-    }.getOrElse { issue.value = "PUSH_ENCRYPTED_STATE_UNAVAILABLE"; null }
+    }.getOrElse { failure ->
+        Log.w("DevicePush", "主动推送加密状态初始化失败", failure)
+        issue.value = "PUSH_ENCRYPTED_STATE_UNAVAILABLE"
+        null
+    }
     private val transport = runtime?.let {
         RemotePushTransport(it, app.backgroundRemoteRuntime.pushDirectory::withSession, identity::isCurrent)
     }

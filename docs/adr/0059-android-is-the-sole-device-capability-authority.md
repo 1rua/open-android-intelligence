@@ -23,7 +23,7 @@ Remote 的身份、路由与会话边界见 [DSH Remote 总规格](../specs/2026
 
 通知读取白名单、通知主动推送范围和短信主动推送范围分别生效。短信读取使用请求级筛选，授权范围内的短信和通知始终包含正文。主动推送默认关闭，只投递到当前账号已选的可验证会话。Android 保留加密队列、逐目标可信收件授权、ACK、去重、到期及撤销清理。屏幕读取、截图和控制分别裁决，控制使用 FIFO 独占租约。 原生屏幕请求绑定同一份安装授权快照，控屏动作在写入派发记录及复核系统目标后再次验证授权版本。
 
-Android 平台的 Runtime Permission、Notification Listener、Accessibility、MediaProjection 与后台限制各自生效。内建能力策略及主动推送直接采用新版格式，格式无法验证时停止敏感执行。详见[退役范围](../specs/2026-12-04-device-capability-authorization-ui-and-sms-send.md#退役范围)。
+Android 平台的 Runtime Permission、Notification Listener、Accessibility、MediaProjection 与后台限制各自生效。内建能力页显示当前模式需要的 Android 系统权限，本机确认窗口作为手动发送的独立就绪条件。新版主动推送直接使用独立的安装级账本与密钥，已退役格式留在原位置。新版账本无法验证时停止敏感执行。详见[退役范围](../specs/2026-12-04-device-capability-authorization-ui-and-sms-send.md#退役范围)。
 
 ## 2026-11-01 迁移与取舍（历史）
 

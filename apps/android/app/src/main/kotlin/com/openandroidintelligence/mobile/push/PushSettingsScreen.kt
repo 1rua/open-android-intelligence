@@ -37,13 +37,14 @@ internal data class PushSettingsState(
 internal enum class PushSettingsControl { NOTIFICATION_SECTION, NOTIFICATION_APPS, SMS_SECTION }
 
 @Composable
-internal fun rememberPushSettings(runtime: DevicePushRuntime): PushSettingsState {
+internal fun rememberPushSettings(runtime: DevicePushRuntime?): PushSettingsState {
     var configuration by remember(runtime) { mutableStateOf<PushConfiguration?>(null) }
     var saving by remember(runtime) { mutableStateOf(false) }
     var failedControl by remember(runtime) { mutableStateOf<PushSettingsControl?>(null) }
     val scope = rememberCoroutineScope()
-    LaunchedEffect(runtime) { configuration = readPushConfiguration(runtime) }
+    LaunchedEffect(runtime) { configuration = runtime?.let { readPushConfiguration(it) } }
     val save: (PushConfiguration) -> Unit = save@{ next ->
+        if (runtime == null) return@save
         val current = configuration ?: return@save
         if (saving || next == current) return@save
         val control = editedControl(current, next)
@@ -60,7 +61,7 @@ internal fun rememberPushSettings(runtime: DevicePushRuntime): PushSettingsState
             } catch (failure: IllegalStateException) {
                 logPushWriteFailure(failure)
                 failedControl = control
-                configuration = readPushConfiguration(runtime) ?: current
+                configuration = readPushConfiguration(runtime)
             } catch (failure: IllegalArgumentException) {
                 logPushWriteFailure(failure)
                 failedControl = control

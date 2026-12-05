@@ -5,6 +5,9 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasAnyAncestor
@@ -17,6 +20,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.encrypted.store.AndroidKeystoreOutboxKeyProvider
@@ -53,7 +57,7 @@ class BuiltInCapabilityNavigationTest {
     )
 
     @Test fun `从设置进入短信页主动推送位于模式和权限之间`() = assertPage(
-        Page("sms", "短信", listOf("读取短信", "发送短信", "读取电话状态", "无障碍服务"),
+        Page("sms", "短信", listOf("读取短信", "发送短信", "读取电话状态"),
             sections = listOf("短信主动推送"), writeModes = true),
     )
 
@@ -66,41 +70,91 @@ class BuiltInCapabilityNavigationTest {
         Page("call", "通话", listOf("读取通话记录")),
     )
 
-    private fun assertPage(page: Page) {
+    @Test fun `从短信设置开启推送并保存关键词后关闭会收起筛选`() {
+        val app = openPage("sms")
+        val toggle = awaitEditablePush("push-sms-enabled")
+        val keywords = compose.onNodeWithTag("push-sms-mode-keywords")
+        keywords.assertDoesNotExist()
+        toggle.performScrollTo().performClick()
+        compose.waitUntil(5_000) { requireNotNull(app.devicePush?.runtime).snapshot().configuration.sms.enabled }
+        toggle.assertIsOn()
+        keywords.performScrollTo().performClick()
+        val input = compose.onAllNodes(hasTestTag("push-sms-input"))
+        compose.waitUntil(5_000) { input.fetchSemanticsNodes().size == 1 }
+        compose.onNodeWithTag("push-sms-input").performScrollTo().performTextReplacement("快递")
+        compose.onNodeWithTag("push-sms-add").performScrollTo().performClick()
+        val runtime = requireNotNull(app.devicePush?.runtime)
+        compose.waitUntil(5_000) { runtime.snapshot().configuration.sms.scope.keywords == setOf("快递") }
+        compose.onNodeWithTag("push-sms-chip-快递").performScrollTo().assertIsDisplayed()
+        awaitEditablePush("push-sms-enabled").performScrollTo().performClick()
+        compose.waitUntil(5_000) { !runtime.snapshot().configuration.sms.enabled }
+        keywords.assertDoesNotExist()
+        assertTrue(runtime.snapshot().configuration.sms.scope.keywords.contains("快递"))
+    }
+
+    @Test fun `通知入口在没有推送运行时时仍显示开关并禁止写入`() {
+        openPage("notification", pushAvailable = false)
+        compose.onNodeWithTag("push-notification-enabled").performScrollTo().assertIsDisplayed().assertIsOff().assertIsNotEnabled()
+        compose.onNodeWithTag("push-notification-input").assertDoesNotExist()
+    }
+
+    @Test fun `从通知设置开启推送会同时显示单独应用入口和关键词筛选`() {
+        val app = openPage("notification")
+        val toggle = awaitEditablePush("push-notification-enabled")
+        val input = compose.onAllNodes(hasTestTag("push-notification-input"))
+        compose.onAllNodes(hasText("选择应用")).assertCountEquals(1)
+        toggle.performScrollTo().performClick()
+        compose.waitUntil(5_000) { requireNotNull(app.devicePush?.runtime).snapshot().configuration.notifications.enabled }
+        compose.waitUntil(5_000) { input.fetchSemanticsNodes().size == 1 }
+        toggle.assertIsOn()
+        compose.onAllNodes(hasText("选择应用")).assertCountEquals(2)
+    }
+
+    private fun openPage(route: String, pushAvailable: Boolean = true): OpenAndroidIntelligenceApplication {
         val app = ApplicationProvider.getApplicationContext<OpenAndroidIntelligenceApplication>()
         app.pluginHost.setDeviceCapabilityPolicy(BuiltInDeviceCapability.SMS, CapabilityPolicy(mode = CapabilityAuthorizationMode.MANUAL))
+        val environment = app.platformSettingsEnvironment().let { if (pushAvailable) it else it.copy(devicePush = null) }
         compose.setContent {
             OpenAndroidIntelligenceTheme(reduceMotion = true) {
-                SettingsScreen(environment = app.platformSettingsEnvironment(), onBack = {})
+                SettingsScreen(environment = environment, onBack = {})
             }
         }
         // 先进入能力列表，再点击生产入口，避免直接渲染详情组件。
         compose.onNodeWithText("设备能力与授权").performScrollTo().performClick()
-        compose.onNodeWithTag("capability-entry:${page.route}").performScrollTo().performClick()
+        compose.onNodeWithTag("capability-entry:$route").performScrollTo().performClick()
+        return app
+    }
 
+    private fun awaitEditablePush(tag: String): SemanticsNodeInteraction {
+        val canToggle = SemanticsMatcher("可以操作开关") { !it.config.contains(SemanticsProperties.Disabled) }
+        val toggle = compose.onAllNodes(hasTestTag(tag) and canToggle)
+        compose.waitUntil(timeoutMillis = 5_000) { toggle.fetchSemanticsNodes().size == 1 }
+        return compose.onNodeWithTag(tag).assertIsEnabled()
+    }
+
+    private fun assertPage(page: Page) {
+        openPage(page.route)
         assertLayout(page)
         assertNoRetiredSections(page)
         assertModeOptions(page)
     }
 
     private fun assertLayout(page: Page) {
-        val title = compose.onNodeWithText(page.title)
-        val status = compose.onNodeWithTag("capability-effective-status:${page.route}")
-        val enabled = compose.onNodeWithTag("capability-page-enabled:${page.route}")
-        val mode = compose.onNodeWithTag("capability-mode-card:${page.route}")
-        val permissions = compose.onNodeWithTag(PERMISSIONS)
-        page.pushToggle?.let { tag ->
-            // 正式主动推送区异步读取本机加密配置。
-            val toggle = compose.onAllNodes(hasTestTag(tag))
-            compose.waitUntil(timeoutMillis = 5_000) { toggle.fetchSemanticsNodes().size == 1 }
-            compose.onNodeWithTag(tag).assertIsOff()
-        }
-        val sections = page.sections.map { compose.onNodeWithText(it) }
-        // 权限区不应挤进顶部，也不能位于专属配置之前。
-        title.assertIsDisplayed()
+        val inMenu = hasAnyAncestor(hasTestTag(DETAIL_MENU))
+        val outsideMenu = SemanticsMatcher("在菜单外") { !inMenu.matches(it) }
+        val appBarTitle = compose.onNode(hasText(page.title) and outsideMenu)
+        val title = compose.onNode(hasTestTag("capability-detail-title") and inMenu, useUnmergedTree = true)
+        val status = compose.onNode(hasTestTag("capability-effective-status:${page.route}") and inMenu)
+        val enabled = compose.onNode(hasTestTag("capability-page-enabled:${page.route}") and inMenu)
+        val mode = compose.onNode(hasTestTag("capability-mode-card:${page.route}") and inMenu)
+        val permissions = compose.onNode(hasTestTag(PERMISSIONS) and inMenu)
+        page.pushToggle?.let { tag -> awaitEditablePush(tag).assertIsOff() }
+        val sections = page.sections.map { compose.onNode(hasText(it) and inMenu) }
+        appBarTitle.assertIsDisplayed()
+        title.assertIsDisplayed().assertTextEquals(page.title)
         status.assertIsDisplayed().assertTextEquals("未开启")
         enabled.assertIsDisplayed()
-        assertVerticalOrder(listOf(title, status, mode) + sections + permissions)
+        assertVerticalOrder(listOf(appBarTitle, title, status, mode) + sections + permissions)
         assertVerticalOrder(listOf(enabled, mode))
         assertPermissionsAreLast(page.permissions)
     }
@@ -123,7 +177,7 @@ class BuiltInCapabilityNavigationTest {
         compose.onAllNodes(permissionStatus and permissionDescendant, useUnmergedTree = true).assertCountEquals(labels.size)
         val hasTextValue = SemanticsMatcher.keyIsDefined(SemanticsProperties.Text)
         compose.onAllNodes(hasTextValue and permissionDescendant, useUnmergedTree = true).assertCountEquals(labels.size * 3)
-        val settingsButton = hasText("打开系统设置") and hasClickAction()
+        val settingsButton = (hasText("打开系统设置") or hasText("申请系统权限")) and hasClickAction()
         compose.onAllNodes(settingsButton).assertCountEquals(labels.size)
         compose.onAllNodes(settingsButton and permissionDescendant).assertCountEquals(labels.size)
         val card = compose.onNodeWithTag(PERMISSIONS).fetchSemanticsNode()
@@ -140,6 +194,7 @@ class BuiltInCapabilityNavigationTest {
         val otherSections = listOf("通知读取范围", "选择应用", "通知主动推送", "短信主动推送") - page.sections.toSet()
         (retired + otherSections).forEach { compose.onNodeWithText(it).assertDoesNotExist() }
         compose.onNodeWithText("org.openandroidintelligence.", substring = true).assertDoesNotExist()
+        if (page.route == "sms") compose.onNodeWithTag("grant-action:accessibility").assertDoesNotExist()
     }
 
     private fun assertModeOptions(page: Page) {
@@ -174,6 +229,7 @@ class BuiltInCapabilityNavigationTest {
     }
 
     private companion object {
+        const val DETAIL_MENU = "capability-detail-menu"
         const val PERMISSIONS = "capability-system-permissions"
     }
 }

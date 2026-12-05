@@ -162,6 +162,7 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
         allowRuntimePlugins = BuildConfig.ALLOW_RUNTIME_PLUGINS,
         pluginRuntimesWired = pluginRuntimesWired,
         emergencyStoppedCount = emergencyStoppedCount,
+        devicePush = devicePush,
     )
 
     override fun onCreate() {

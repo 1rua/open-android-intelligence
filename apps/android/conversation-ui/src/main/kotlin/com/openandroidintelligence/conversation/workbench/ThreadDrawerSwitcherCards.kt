@@ -40,6 +40,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.openandroidintelligence.conversation.components.SwitcherChevron
+import com.openandroidintelligence.conversation.components.SwitcherMenuCard
+import com.openandroidintelligence.conversation.components.SwitcherOptionCard
+import com.openandroidintelligence.conversation.components.SwitcherTriggerCard
 import com.openandroidintelligence.conversation.components.rememberExpandChevronRotation
 import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
@@ -158,69 +162,31 @@ internal fun DrawerAgentSwitcherTrigger(
     val chevronRotation = rememberExpandChevronRotation(expanded, reduceMotion, "drawer-agent-chevron", 180f, 0f)
     val palette = agentTriggerPalette(expanded, canExpand, isSingleAgent || isSwitching, isOfflineOrEmpty)
 
-    Surface(
-        shape = RoundedCornerShape(AppRadius.Card),
-        color = palette.container,
-        modifier = modifier
-            .clip(RoundedCornerShape(AppRadius.Card))
-            .clickable(enabled = canExpand, role = Role.Button, onClick = onToggleExpand)
-            .semantics { contentDescription = triggerCd }
-            .testTag("drawer-agent-switcher"),
-    ) {
-        DrawerAgentTriggerRow(
-            displayText = displayText,
-            isSwitching = isSwitching,
-            emphasized = canExpand || isSingleAgent,
-            canExpand = canExpand,
-            expanded = expanded,
-            chevronRotation = chevronRotation,
-            palette = palette,
-        )
-    }
+    SwitcherTriggerCard(
+        label = displayText,
+        expanded = expanded,
+        onToggleExpand = onToggleExpand,
+        modifier = modifier.semantics { contentDescription = triggerCd }.testTag("drawer-agent-switcher"),
+        canExpand = canExpand,
+        emphasized = canExpand || isSingleAgent,
+        containerColor = palette.container,
+        labelColor = palette.content,
+        leading = { DrawerAgentTriggerIcon(isSwitching, palette.icon) },
+        chevron = { SwitcherChevron(expanded, palette.content, Modifier.testTag("drawer-agent-chevron"), chevronRotation) },
+    )
 }
 
 private data class AgentTriggerPalette(val container: Color, val content: Color, val icon: Color)
 
 @Composable
-private fun DrawerAgentTriggerRow(
-    displayText: String,
-    isSwitching: Boolean,
-    emphasized: Boolean,
-    canExpand: Boolean,
-    expanded: Boolean,
-    chevronRotation: Float,
-    palette: AgentTriggerPalette,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceSmall),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-    ) {
-        if (isSwitching) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(DrawerInlineProgressSize).testTag("drawer-agent-switching-indicator"),
-                strokeWidth = Dimensions.StrokeStitch,
-            )
-        } else {
-            Icon(Icons.Default.Hub, contentDescription = null, tint = palette.icon, modifier = Modifier.size(Dimensions.SmallIcon))
-        }
-        Text(
-            text = displayText,
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = if (emphasized) FontWeight.Medium else FontWeight.Normal,
-            color = palette.content,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
+private fun DrawerAgentTriggerIcon(isSwitching: Boolean, tint: Color) {
+    if (isSwitching) {
+        CircularProgressIndicator(
+            modifier = Modifier.size(DrawerInlineProgressSize).testTag("drawer-agent-switching-indicator"),
+            strokeWidth = Dimensions.StrokeStitch,
         )
-        if (canExpand) {
-            Icon(
-                imageVector = Icons.Default.ExpandMore,
-                contentDescription = stringResource(if (expanded) UiR.string.drawer_collapse_cd else UiR.string.drawer_expand_cd),
-                tint = palette.content,
-                modifier = Modifier.testTag("drawer-agent-chevron").size(Dimensions.SmallIcon).graphicsLayer { rotationZ = chevronRotation },
-            )
-        }
+    } else {
+        Icon(Icons.Default.Hub, contentDescription = null, tint = tint, modifier = Modifier.size(Dimensions.SmallIcon))
     }
 }
 
@@ -302,39 +268,30 @@ internal fun DrawerAgentMenuCard(
     modifier: Modifier = Modifier,
 ) {
     val isSwitching = switchingAgentId != null
-    Surface(
-        shape = RoundedCornerShape(AppRadius.Card),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        modifier = modifier.testTag("drawer-agent-menu"),
-    ) {
+    SwitcherMenuCard(modifier.testTag("drawer-agent-menu")) {
+        Text(
+            text = stringResource(UiR.string.drawer_agent_switcher_title),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = Dimensions.SpaceSmall, vertical = 2.dp),
+        )
         Column(
-            modifier = Modifier.fillMaxWidth().padding(Dimensions.SpaceSmall),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = DrawerSwitcherListMaxHeight)
+                .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
         ) {
-            Text(
-                text = stringResource(UiR.string.drawer_agent_switcher_title),
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = Dimensions.SpaceSmall, vertical = 2.dp),
-            )
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = DrawerSwitcherListMaxHeight)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
-            ) {
-                agents.forEach { agent ->
-                    DrawerSwitcherOptionRow(
-                        label = agent.label,
-                        online = agent.online,
-                        selected = agent.selected,
-                        switching = false,
-                        enabled = agent.online && !isSwitching,
-                        testTag = "drawer-agent-option:${agent.id}",
-                        onClick = { onSelectAgent(agent.id) },
-                    )
-                }
+            agents.forEach { agent ->
+                DrawerSwitcherOptionRow(
+                    label = agent.label,
+                    online = agent.online,
+                    selected = agent.selected,
+                    switching = false,
+                    enabled = agent.online && !isSwitching,
+                    testTag = "drawer-agent-option:${agent.id}",
+                    onClick = { onSelectAgent(agent.id) },
+                )
             }
         }
     }
@@ -359,38 +316,29 @@ fun DrawerSwitcherOptionRow(
         online -> MaterialTheme.colorScheme.onSurface
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
-    Surface(
-        shape = RoundedCornerShape(AppRadius.Card),
-        color = if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(AppRadius.Card))
+    SwitcherOptionCard(
+        selected = selected,
+        interaction = Modifier
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics { this.selected = selected }
             .testTag(testTag),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceSmall),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(DrawerStatusDot)
-                    .clip(CircleShape)
-                    .background(if (online) stateColors.success else MaterialTheme.colorScheme.outline),
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.bodySmall,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                color = textColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            DrawerSwitcherOptionAccessories(online, selected, switching, expanded, offlineLabel)
-        }
+        Box(
+            modifier = Modifier
+                .size(DrawerStatusDot)
+                .clip(CircleShape)
+                .background(if (online) stateColors.success else MaterialTheme.colorScheme.outline),
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = textColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        DrawerSwitcherOptionAccessories(online, selected, switching, expanded, offlineLabel)
     }
 }
 
