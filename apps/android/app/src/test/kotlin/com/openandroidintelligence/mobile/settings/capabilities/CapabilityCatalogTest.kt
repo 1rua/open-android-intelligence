@@ -126,6 +126,16 @@ class CapabilityCatalogTest {
         assertEquals("Read version 2.1", titles[version.key])
     }
 
+    @Test fun `数字开头的文件名仍保留作为授权标题`() {
+        val recent = capability("org.example.tools.recent", title = "读取 2026.csv")
+        val older = capability("org.example.tools.older", title = "读取 2025.csv")
+
+        val titles = genericCapabilityTitles(listOf(recent, older), ::resourceLabel, ::numberedLabel)
+
+        assertEquals("读取 2026.csv", titles[recent.key])
+        assertEquals("读取 2025.csv", titles[older.key])
+    }
+
     @Test fun `拒绝显式重排名称的字符并保留正常的从右向左文字`() {
         val read = capability("org.example.tools.read", title = "ABC")
         val export = capability("org.example.tools.export", title = "\u202eCBA\u202c", description = "Export notes")

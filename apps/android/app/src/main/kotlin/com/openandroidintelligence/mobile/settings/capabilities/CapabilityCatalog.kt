@@ -92,9 +92,9 @@ private fun capabilityDisplayLabel(text: String, identifiers: Set<String>): Stri
 private fun capabilityTitleKey(text: String): String = Normalizer2.getNFKCCasefoldInstance().normalize(text).trim()
 
 private val visibleTitleGlyph = Regex("""[\p{L}\p{N}\p{P}\p{S}&&[^\u2800]]""")
-// 插件标识至少两段。按子串查找，使贴在本地文字后的标识也能触发可读标题回退。
+// 按插件标识的有效首段查找，仍允许 ID 紧贴本地文字，并保留以数字开头的文件名。
 private val identifierInTitle = Regex(
-    """[a-z0-9_-]\.[a-z]|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}""",
+    """(?<![a-z0-9_-])[a-z][a-z0-9]*+\.[a-z]|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}""",
 )
 
 internal fun isScreenCapability(entry: VerifiedCapability): Boolean =
