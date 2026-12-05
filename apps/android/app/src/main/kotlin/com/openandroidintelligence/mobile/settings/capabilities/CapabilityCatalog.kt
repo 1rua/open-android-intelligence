@@ -83,7 +83,7 @@ private fun isDisplayLabel(text: String, identifiers: Set<String>): Boolean =
         identifiers.none { text.contains(it, ignoreCase = true) }
 
 private val identifierInTitle = Regex(
-    """(?i)\b(?:(?:[a-z][a-z0-9-]*\.){2,}[a-z][a-z0-9_-]*|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b""",
+    """(?i)\b(?:[a-z][a-z0-9-]*\.){2,}[a-z][a-z0-9_-]*\b|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}""",
 )
 
 internal fun isScreenCapability(entry: VerifiedCapability): Boolean =

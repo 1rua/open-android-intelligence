@@ -77,6 +77,16 @@ class CapabilityCatalogTest {
         assertEquals("Review notes", titles[inspect.key])
     }
 
+    @Test fun `完整 UUID 紧邻文字时仍不能作为能力标题`() {
+        val entry = capability("org.example.tools.save", title = "\u200B\nSave05366f5a-915c-4f7d-ac95-19a3c8f690bfnotes",
+            description = "Save notes",
+        )
+
+        val titles = genericCapabilityTitles(listOf(entry), ::resourceLabel, ::numberedLabel)
+
+        assertEquals("Save notes", titles[entry.key])
+    }
+
     private fun numberedLabel(label: String, index: Int): String = "$label · $index"
 
     private fun resourceLabel(resource: Int): String = when (resource) {
