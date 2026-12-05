@@ -1,23 +1,38 @@
 package com.openandroidintelligence.mobile.push
 
 import android.app.Application
+import android.content.Context
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
+import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.encrypted.store.EncryptedOutboxPersistence
+import com.openandroidintelligence.encrypted.store.InMemoryOutboxPersistence
 import com.openandroidintelligence.kernel.SmsScopeMode
+import com.openandroidintelligence.ui.resources.R as UiR
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.flow.flow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -33,6 +48,62 @@ class PushSettingsScreenTest {
     @get:Rule val compose = createComposeRule()
     private val configuration = mutableStateOf(PushConfiguration())
     private val directory = TestDirectory()
+
+    @Test fun loadingKeepsBothTitlesWithProgressAndNoTogglesOrEditors() {
+        compose.setContent {
+            val settings = PushSettingsState(PushConfigurationLoad.Loading, saving = false,
+                save = { error("读取完成前不应保存") }, failedControl = null,
+            )
+            MaterialTheme {
+                Column {
+                    PushConfigurationSection(PushKind.NOTIFICATION, settings, directory)
+                    PushConfigurationSection(PushKind.SMS, settings, directory)
+                }
+            }
+        }
+        assertPushTitles()
+        val progress = SemanticsMatcher.expectValue(SemanticsProperties.ProgressBarRangeInfo, ProgressBarRangeInfo.Indeterminate)
+        compose.onAllNodes(progress, useUnmergedTree = true).assertCountEquals(2)
+        assertNoPushControls()
+        assertEquals(0, directory.subscriptions.get())
+    }
+
+    @Test fun anUnreadableJournalAfterWritingReplacesTheSwitchesWithUnavailable() {
+        val persistence = UncertainWritePersistence()
+        val runtime = DevicePushRuntime(
+            EncryptedPushStateStore("push-settings-unreadable", persistence, SecretKeySpec(ByteArray(32) { 3 }, "AES")),
+            PushSystemAccess { true },
+        )
+        runtime.configure(PushConfiguration(sms = SmsPushSettings(enabled = true)))
+        compose.setContent { MaterialTheme { PushSectionsTestContent(runtime, directory) } }
+        val toggle = node("push-sms-enabled")
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("push-sms-enabled").fetchSemanticsNodes().size == 1 }
+
+        persistence.failWrites.set(true)
+        toggle.performScrollTo().assertIsOn().performClick()
+
+        val unavailable = compose.onAllNodesWithText(label(UiR.string.capability_app_unavailable))
+        compose.waitUntil(5_000) { unavailable.fetchSemanticsNodes().size == 2 }
+        assertPushTitles()
+        assertNoPushControls()
+        compose.onNodeWithText(label(UiR.string.settings_audit_failed)).assertDoesNotExist()
+        assertEquals(1, persistence.failedWrites.get())
+    }
+
+    private fun assertPushTitles() {
+        compose.onNodeWithText(label(UiR.string.capability_notification_push)).assertExists()
+        compose.onNodeWithText(label(UiR.string.capability_sms_push)).assertExists()
+    }
+
+    private fun assertNoPushControls() {
+        node("push-notification-enabled").assertDoesNotExist()
+        node("push-sms-enabled").assertDoesNotExist()
+        node("push-notification-input").assertDoesNotExist()
+        node("push-sms-mode-keywords").assertDoesNotExist()
+        compose.onNodeWithText(label(UiR.string.capability_push_targets)).assertDoesNotExist()
+    }
+
+    private fun label(id: Int) = ApplicationProvider.getApplicationContext<Context>().getString(id)
 
     @Test fun disabledPushUnmountsBothConfigurationSubtreesAndKeepsSavedChoices() {
         val endpoint = testPushEndpoint("first-host")
@@ -116,6 +187,24 @@ class PushSettingsScreenTest {
     private fun enter(prefix: String, value: String) {
         node("$prefix-input").performScrollTo().performTextReplacement(value)
         node("$prefix-add").performScrollTo().performClick()
+    }
+
+    private class UncertainWritePersistence(
+        private val backing: InMemoryOutboxPersistence = InMemoryOutboxPersistence(),
+    ) : EncryptedOutboxPersistence by backing {
+        val failWrites = AtomicBoolean(false)
+        val failedWrites = AtomicInteger()
+
+        override fun write(ciphertext: ByteArray) {
+            if (!failWrites.get()) {
+                backing.write(ciphertext)
+                return
+            }
+            // 模拟账本写入失败后无法验证原密文。
+            backing.write(byteArrayOf(1))
+            failedWrites.incrementAndGet()
+            throw IOException("模拟写入后密文不可读")
+        }
     }
 
     private class TestDirectory : PushTargetDirectory {

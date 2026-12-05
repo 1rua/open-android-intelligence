@@ -6,6 +6,8 @@ import android.content.pm.PackageInfo
 import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsOff
@@ -126,7 +128,11 @@ class NotificationReadConfigurationTest {
 
         findApp(MAIL).performClick()
         awaitSelection(CHAT, MAIL)
-        findApp(MAIL).assertIsOn()
+        // 持久化和 Compose 收到白名单更新各自完成，等待行真实显示勾选。
+        findApp(MAIL)
+        val checked = SemanticsMatcher.expectValue(SemanticsProperties.ToggleableState, ToggleableState.On)
+        val selected = compose.onAllNodes(hasTestTag(appTag(MAIL)) and checked)
+        compose.waitUntil(5_000) { selected.fetchSemanticsNodes().size == 1 }
         compose.onNodeWithText(status).assertDoesNotExist()
     }
 

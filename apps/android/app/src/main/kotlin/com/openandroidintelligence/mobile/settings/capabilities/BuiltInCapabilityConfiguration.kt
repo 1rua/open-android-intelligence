@@ -14,10 +14,8 @@ import com.openandroidintelligence.mobile.DevicePushComposition
 import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.notifications.ImmediateNotificationAppPickerEntry
 import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
-import com.openandroidintelligence.mobile.push.NotificationPushSection
-import com.openandroidintelligence.mobile.push.PushConfiguration
-import com.openandroidintelligence.mobile.push.PushSettingsControl
-import com.openandroidintelligence.mobile.push.SmsPushSection
+import com.openandroidintelligence.mobile.push.PushConfigurationSection
+import com.openandroidintelligence.mobile.push.PushKind
 import com.openandroidintelligence.mobile.push.rememberPushSettings
 import com.openandroidintelligence.mobile.settings.SectionLabel
 import com.openandroidintelligence.notification.control.NotificationControlRegistry
@@ -39,9 +37,9 @@ internal fun BuiltInCapabilityConfiguration(
     when (group) {
         BuiltInDeviceCapability.NOTIFICATION -> {
             NotificationReadConfiguration(presentation)
-            BuiltInPushConfiguration(group, presentation, push)
+            BuiltInPushConfiguration(PushKind.NOTIFICATION, presentation, push)
         }
-        BuiltInDeviceCapability.SMS -> BuiltInPushConfiguration(group, presentation, push)
+        BuiltInDeviceCapability.SMS -> BuiltInPushConfiguration(PushKind.SMS, presentation, push)
         BuiltInDeviceCapability.SCREEN, BuiltInDeviceCapability.CALL -> Unit
     }
 }
@@ -99,25 +97,10 @@ private fun NotificationPolicyPort.savePackageChanges(added: Set<String>, remove
 
 @Composable
 private fun BuiltInPushConfiguration(
-    group: BuiltInDeviceCapability,
+    kind: PushKind,
     presentation: SettingsPresentation,
     push: DevicePushComposition?,
 ) {
     val settings = rememberPushSettings(push?.runtime)
-    val directory = push?.targetDirectory
-    // 配置未加载时仍渲染入口，等读到真实配置后才允许编辑。
-    val current = settings.configuration ?: PushConfiguration()
-    val editingBlocked = settings.saving || settings.configuration == null
-    when (group) {
-        BuiltInDeviceCapability.NOTIFICATION -> NotificationPushSection(
-            current, directory, editingBlocked, settings.save, presentation,
-            saveFailed = settings.failedControl == PushSettingsControl.NOTIFICATION_SECTION,
-            appPickerSaveFailed = settings.failedControl == PushSettingsControl.NOTIFICATION_APPS,
-        )
-        BuiltInDeviceCapability.SMS -> SmsPushSection(
-            current, directory, editingBlocked, settings.save,
-            saveFailed = settings.failedControl == PushSettingsControl.SMS_SECTION,
-        )
-        BuiltInDeviceCapability.SCREEN, BuiltInDeviceCapability.CALL -> Unit
-    }
+    PushConfigurationSection(kind, settings, push?.targetDirectory, presentation)
 }

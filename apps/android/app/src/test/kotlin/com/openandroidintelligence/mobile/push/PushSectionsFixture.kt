@@ -21,18 +21,12 @@ internal fun PushSectionsTestContent(
     presentation: SettingsPresentation = SettingsPresentation.SCREEN,
 ) {
     val settings = rememberPushSettings(runtime)
-    val configuration = settings.configuration ?: return
     Column(
         modifier.fillMaxWidth().widthIn(max = Dimensions.ReadingWidth).verticalScroll(rememberScrollState())
             .padding(horizontal = Dimensions.ScreenHorizontal, vertical = Dimensions.SpaceSmall),
         verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
     ) {
-        NotificationPushSection(configuration, directory, settings.saving, settings.save, presentation,
-            saveFailed = settings.failedControl == PushSettingsControl.NOTIFICATION_SECTION,
-            appPickerSaveFailed = settings.failedControl == PushSettingsControl.NOTIFICATION_APPS,
-        )
-        SmsPushSection(configuration, directory, settings.saving, settings.save,
-            saveFailed = settings.failedControl == PushSettingsControl.SMS_SECTION,
-        )
+        PushConfigurationSection(PushKind.NOTIFICATION, settings, directory, presentation)
+        PushConfigurationSection(PushKind.SMS, settings, directory, presentation)
     }
 }

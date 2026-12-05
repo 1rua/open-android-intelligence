@@ -7,13 +7,24 @@ import android.content.pm.PackageManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.MANUAL
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.READ_ONLY
+import com.openandroidintelligence.mobile.AppearancePreferences
+import com.openandroidintelligence.mobile.AppearanceSettings
+import com.openandroidintelligence.mobile.onboarding.OnboardingFlow
+import com.openandroidintelligence.mobile.onboarding.OnboardingStage
+import com.openandroidintelligence.mobile.onboarding.OnboardingState
 import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
 import com.openandroidintelligence.mobile.plugins.DeviceCapabilityGrantInspector
 import com.openandroidintelligence.mobile.plugins.DeviceCapabilityGrantState
@@ -98,6 +109,53 @@ class BuiltInCapabilitySystemPermissionsTest {
         assertNotSame(initial, nativeRequest("sms", permission))
     }
 
+    @Test fun `取消首次申请即使返回拒绝结果也能再次申请`() {
+        showCard()
+        val permission = Manifest.permission.READ_SMS
+        val initial = nativeRequest("sms", permission)
+        // Android 14 和 15 的取消路径可能返回当前的未授权状态。
+        respond(initial, PackageManager.PERMISSION_DENIED)
+        assertNotSame(initial, nativeRequest("sms", permission))
+    }
+
+    @Test fun `引导已确认无法再申请时详情页首次点击进入应用设置`() {
+        val permission = Manifest.permission.READ_SMS
+        val showOnboarding = mutableStateOf(true)
+        val preferences = AppearancePreferences(compose.activity)
+        compose.setContent {
+            MaterialTheme {
+                if (showOnboarding.value) {
+                    OnboardingFlow(
+                        state = OnboardingState(stage = OnboardingStage.PERMISSIONS),
+                        appearanceSettings = AppearanceSettings(),
+                        appearancePreferences = preferences,
+                        onStageChange = {},
+                        onGatewaySelected = {},
+                        onFinished = {},
+                        onExit = {},
+                    )
+                } else {
+                    PermissionCard()
+                }
+            }
+        }
+        val first = onboardingSmsRequest()
+        setRationale(permission, true)
+        respond(first, PackageManager.PERMISSION_DENIED)
+        val second = onboardingSmsRequest()
+        assertNotSame(first, second)
+        setRationale(permission, false)
+        respond(second, PackageManager.PERMISSION_DENIED)
+        compose.runOnIdle { showOnboarding.value = false }
+        assertSettingsAction("sms")
+        action("sms").performClick()
+        compose.runOnIdle {
+            val shadow = shadowOf(compose.activity)
+            assertSame(second, shadow.lastRequestedPermission)
+            assertEquals(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, shadow.nextStartedActivity?.action)
+        }
+    }
+
     @Test fun `授权结果回调触发读取系统状态并刷新状态行`() {
         showCard()
         val request = nativeRequest("sms", Manifest.permission.READ_SMS)
@@ -135,14 +193,22 @@ class BuiltInCapabilitySystemPermissionsTest {
     }
 
     private fun showCard() {
-        compose.setContent {
-            MaterialTheme {
-                BuiltInCapabilitySystemPermissions(group.value, mode.value, ready.value) {
-                    refreshes++
-                    ready.value = readPermissions()
-                }
-            }
+        compose.setContent { MaterialTheme { PermissionCard() } }
+    }
+
+    @Composable
+    private fun PermissionCard() {
+        BuiltInCapabilitySystemPermissions(group.value, mode.value, ready.value) {
+            refreshes++
+            ready.value = readPermissions()
         }
+    }
+
+    private fun onboardingSmsRequest(): PermissionsRequest {
+        val button = hasText(compose.activity.getString(UiR.string.perm_action_enable)) and hasClickAction()
+        compose.onNode(button and hasAnyAncestor(hasTestTag("permission-card-sms")))
+            .performScrollTo().performClick()
+        return inspectNativeRequest(Manifest.permission.READ_SMS)
     }
 
     private fun readPermissions(): Set<String> {
@@ -157,15 +223,17 @@ class BuiltInCapabilitySystemPermissionsTest {
 
     private fun nativeRequest(key: String, permission: String): PermissionsRequest {
         action(key).assertTextEquals(compose.activity.getString(UiR.string.capability_detail_request_permission)).performClick()
-        return compose.runOnIdle {
-            val shadow = shadowOf(compose.activity)
-            val intent = checkNotNull(shadow.nextStartedActivity)
-            // AndroidX 将契约请求转换成系统权限控制器的 Intent。
-            assertEquals("android.content.pm.action.REQUEST_PERMISSIONS", intent.action)
-            val request = checkNotNull(shadow.lastRequestedPermission)
-            assertEquals(listOf(permission), request.requestedPermissions.toList())
-            request
-        }
+        return inspectNativeRequest(permission)
+    }
+
+    private fun inspectNativeRequest(permission: String): PermissionsRequest = compose.runOnIdle {
+        val shadow = shadowOf(compose.activity)
+        val intent = checkNotNull(shadow.nextStartedActivity)
+        // AndroidX 将契约请求转换成系统权限控制器的 Intent。
+        assertEquals("android.content.pm.action.REQUEST_PERMISSIONS", intent.action)
+        val request = checkNotNull(shadow.lastRequestedPermission)
+        assertEquals(listOf(permission), request.requestedPermissions.toList())
+        request
     }
 
     private fun setRationale(permission: String, shouldShow: Boolean) {

@@ -1,13 +1,13 @@
 package com.openandroidintelligence.mobile.settings.capabilities
 
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsOn
-import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasAnyAncestor
@@ -15,6 +15,7 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -72,35 +73,51 @@ class BuiltInCapabilityNavigationTest {
 
     @Test fun `从短信设置开启推送并保存关键词后关闭会收起筛选`() {
         val app = openPage("sms")
-        val toggle = awaitEditablePush("push-sms-enabled")
+        val toggle = awaitEnabledControl("push-sms-enabled")
         val keywords = compose.onNodeWithTag("push-sms-mode-keywords")
         keywords.assertDoesNotExist()
         toggle.performScrollTo().performClick()
         compose.waitUntil(5_000) { requireNotNull(app.devicePush?.runtime).snapshot().configuration.sms.enabled }
-        toggle.assertIsOn()
-        keywords.performScrollTo().performClick()
-        val input = compose.onAllNodes(hasTestTag("push-sms-input"))
-        compose.waitUntil(5_000) { input.fetchSemanticsNodes().size == 1 }
-        compose.onNodeWithTag("push-sms-input").performScrollTo().performTextReplacement("快递")
-        compose.onNodeWithTag("push-sms-add").performScrollTo().performClick()
+        // 写入账本先于 Compose 恢复可编辑状态，后续操作按实际控件就绪同步。
+        awaitEnabledControl("push-sms-enabled").assertIsOn()
+        awaitEnabledControl("push-sms-mode-keywords").performScrollTo().performClick()
+        awaitEnabledControl("push-sms-input").performScrollTo().performTextReplacement("快递")
+        awaitEnabledControl("push-sms-add").performScrollTo().performClick()
         val runtime = requireNotNull(app.devicePush?.runtime)
         compose.waitUntil(5_000) { runtime.snapshot().configuration.sms.scope.keywords == setOf("快递") }
-        compose.onNodeWithTag("push-sms-chip-快递").performScrollTo().assertIsDisplayed()
-        awaitEditablePush("push-sms-enabled").performScrollTo().performClick()
+        awaitEnabledControl("push-sms-chip-快递").performScrollTo().assertIsDisplayed()
+        awaitEnabledControl("push-sms-enabled").performScrollTo().performClick()
         compose.waitUntil(5_000) { !runtime.snapshot().configuration.sms.enabled }
+        val unchecked = SemanticsMatcher.expectValue(SemanticsProperties.ToggleableState, ToggleableState.Off)
+        val offToggle = compose.onAllNodes(hasTestTag("push-sms-enabled") and unchecked and isEnabled())
+        compose.waitUntil(5_000) { offToggle.fetchSemanticsNodes().size == 1 }
         keywords.assertDoesNotExist()
         assertTrue(runtime.snapshot().configuration.sms.scope.keywords.contains("快递"))
     }
 
-    @Test fun `通知入口在没有推送运行时时仍显示开关并禁止写入`() {
+    @Test fun `没有推送运行时时通知页显示不可用且不显示开关`() {
         openPage("notification", pushAvailable = false)
-        compose.onNodeWithTag("push-notification-enabled").performScrollTo().assertIsDisplayed().assertIsOff().assertIsNotEnabled()
-        compose.onNodeWithTag("push-notification-input").assertDoesNotExist()
+        assertUnavailablePush("通知主动推送", "push-notification")
+        compose.onAllNodes(hasText("选择应用")).assertCountEquals(1)
+    }
+
+    @Test fun `没有推送运行时时短信页显示不可用且不显示开关`() {
+        openPage("sms", pushAvailable = false)
+        assertUnavailablePush("短信主动推送", "push-sms")
+        compose.onNodeWithTag("push-sms-mode-keywords").assertDoesNotExist()
+    }
+
+    private fun assertUnavailablePush(title: String, tag: String) {
+        compose.onNodeWithText(title).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("不可用").assertIsDisplayed()
+        compose.onNodeWithTag("$tag-enabled").assertDoesNotExist()
+        compose.onNodeWithTag("$tag-input").assertDoesNotExist()
+        compose.onNodeWithText("推送目标").assertDoesNotExist()
     }
 
     @Test fun `从通知设置开启推送会同时显示单独应用入口和关键词筛选`() {
         val app = openPage("notification")
-        val toggle = awaitEditablePush("push-notification-enabled")
+        val toggle = awaitEnabledControl("push-notification-enabled")
         val input = compose.onAllNodes(hasTestTag("push-notification-input"))
         compose.onAllNodes(hasText("选择应用")).assertCountEquals(1)
         toggle.performScrollTo().performClick()
@@ -125,9 +142,8 @@ class BuiltInCapabilityNavigationTest {
         return app
     }
 
-    private fun awaitEditablePush(tag: String): SemanticsNodeInteraction {
-        val canToggle = SemanticsMatcher("可以操作开关") { !it.config.contains(SemanticsProperties.Disabled) }
-        val toggle = compose.onAllNodes(hasTestTag(tag) and canToggle)
+    private fun awaitEnabledControl(tag: String): SemanticsNodeInteraction {
+        val toggle = compose.onAllNodes(hasTestTag(tag) and isEnabled())
         compose.waitUntil(timeoutMillis = 5_000) { toggle.fetchSemanticsNodes().size == 1 }
         return compose.onNodeWithTag(tag).assertIsEnabled()
     }
@@ -148,7 +164,7 @@ class BuiltInCapabilityNavigationTest {
         val enabled = compose.onNode(hasTestTag("capability-page-enabled:${page.route}") and inMenu)
         val mode = compose.onNode(hasTestTag("capability-mode-card:${page.route}") and inMenu)
         val permissions = compose.onNode(hasTestTag(PERMISSIONS) and inMenu)
-        page.pushToggle?.let { tag -> awaitEditablePush(tag).assertIsOff() }
+        page.pushToggle?.let { tag -> awaitEnabledControl(tag).assertIsOff() }
         val sections = page.sections.map { compose.onNode(hasText(it) and inMenu) }
         appBarTitle.assertIsDisplayed()
         title.assertIsDisplayed().assertTextEquals(page.title)
