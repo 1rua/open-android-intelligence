@@ -8,6 +8,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -39,7 +41,6 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import org.robolectric.shadows.ShadowToast
 
 /**
  * 推送设置必须串行保存、并以权威快照为准。
@@ -129,7 +130,9 @@ class PushConfigurationSerializationTest {
 
         persistence.failing.set(true)
         toggle.performScrollTo().assertIsOff().performClick()
-        compose.waitUntil(5_000) { ShadowToast.getTextOfLatestToast() == message }
+        compose.waitUntil(5_000) {
+            compose.onAllNodes(hasTestTag("push-sms-enabled") and hasText(message)).fetchSemanticsNodes().isNotEmpty()
+        }
 
         toggle.assertIsOff()
         assertArrayEquals(saved, persistence.read())

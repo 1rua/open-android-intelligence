@@ -27,7 +27,9 @@ internal fun PushSectionsTestContent(
             .padding(horizontal = Dimensions.ScreenHorizontal, vertical = Dimensions.SpaceSmall),
         verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
     ) {
-        NotificationPushSection(configuration, directory, settings.saving, settings.save, presentation)
-        SmsPushSection(configuration, directory, settings.saving, settings.save)
+        NotificationPushSection(configuration, directory, settings.saving, settings.save, presentation,
+            saveFailed = settings.failedKind == PushKind.NOTIFICATION,
+        )
+        SmsPushSection(configuration, directory, settings.saving, settings.save, saveFailed = settings.failedKind == PushKind.SMS)
     }
 }

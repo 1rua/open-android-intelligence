@@ -1,10 +1,6 @@
 package com.openandroidintelligence.mobile.push
 
-import android.content.Context
-import android.os.Handler
-import android.os.Looper
 import android.util.Log
-import android.widget.Toast
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -16,7 +12,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
@@ -36,18 +31,21 @@ internal data class PushSettingsState(
     val configuration: PushConfiguration?,
     val saving: Boolean,
     val save: (PushConfiguration) -> Unit,
+    val failedKind: PushKind?,
 )
 
 @Composable
 internal fun rememberPushSettings(runtime: DevicePushRuntime): PushSettingsState {
     var configuration by remember(runtime) { mutableStateOf<PushConfiguration?>(null) }
     var saving by remember(runtime) { mutableStateOf(false) }
-    val context = LocalContext.current
+    var failedKind by remember(runtime) { mutableStateOf<PushKind?>(null) }
     val scope = rememberCoroutineScope()
     LaunchedEffect(runtime) { configuration = readPushConfiguration(runtime) }
     val save: (PushConfiguration) -> Unit = save@{ next ->
         val current = configuration ?: return@save
         if (saving || next == current) return@save
+        val kind = if (next.sms != current.sms) PushKind.SMS else PushKind.NOTIFICATION
+        failedKind = null
         saving = true
         scope.launch {
             try {
@@ -55,25 +53,25 @@ internal fun rememberPushSettings(runtime: DevicePushRuntime): PushSettingsState
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: IOException) {
-                reportPushWriteFailure(context, failure)
+                logPushWriteFailure(failure)
+                failedKind = kind
             } catch (failure: IllegalStateException) {
-                reportPushWriteFailure(context, failure)
+                logPushWriteFailure(failure)
+                failedKind = kind
                 configuration = readPushConfiguration(runtime) ?: current
             } catch (failure: IllegalArgumentException) {
-                Log.w("PushSettings", "主动推送设置超出存储容量", failure)
+                logPushWriteFailure(failure)
+                failedKind = kind
             } finally {
                 saving = false
             }
         }
     }
-    return PushSettingsState(configuration, saving, save)
+    return PushSettingsState(configuration, saving, save, failedKind)
 }
 
-private fun reportPushWriteFailure(context: Context, failure: Exception) {
+private fun logPushWriteFailure(failure: Exception) {
     Log.w("PushSettings", "主动推送设置写入失败", failure)
-    Handler(Looper.getMainLooper()).post {
-        Toast.makeText(context.applicationContext, UiR.string.settings_audit_failed, Toast.LENGTH_SHORT).show()
-    }
 }
 
 private suspend fun readPushConfiguration(runtime: DevicePushRuntime): PushConfiguration? = try {
@@ -93,11 +91,12 @@ internal fun NotificationPushSection(
     onConfigurationChange: (PushConfiguration) -> Unit,
     presentation: SettingsPresentation = SettingsPresentation.SCREEN,
     modifier: Modifier = Modifier,
+    saveFailed: Boolean = false,
 ) {
     val notification = config.notifications
     val editable = !saving
     fun update(next: NotificationPushSettings) = onConfigurationChange(config.copy(notifications = next))
-    PushSection(UiR.string.capability_notification_push, "push-notification", notification.enabled, editable, modifier,
+    PushSection(UiR.string.capability_notification_push, "push-notification", notification.enabled, editable, saveFailed, modifier,
         onEnabledChange = { update(notification.copy(enabled = it)) },
     ) {
         ImmediateNotificationAppPickerEntry(notification.scope.packageIds, editable, presentation) {
@@ -119,11 +118,12 @@ internal fun SmsPushSection(
     saving: Boolean,
     onConfigurationChange: (PushConfiguration) -> Unit,
     modifier: Modifier = Modifier,
+    saveFailed: Boolean = false,
 ) {
     val sms = config.sms
     val editable = !saving
     fun update(next: SmsPushSettings) = onConfigurationChange(config.copy(sms = next))
-    PushSection(UiR.string.capability_sms_push, "push-sms", sms.enabled, editable, modifier,
+    PushSection(UiR.string.capability_sms_push, "push-sms", sms.enabled, editable, saveFailed, modifier,
         onEnabledChange = { update(sms.copy(enabled = it)) },
     ) {
         SmsScopeSelector(sms.scope, editable) { update(sms.copy(scope = it)) }
@@ -139,6 +139,7 @@ private fun PushSection(
     tag: String,
     enabled: Boolean,
     editable: Boolean,
+    saveFailed: Boolean,
     modifier: Modifier,
     onEnabledChange: (Boolean) -> Unit,
     content: @Composable () -> Unit,
@@ -148,6 +149,7 @@ private fun PushSection(
             headline = stringResource(labelRes),
             checked = enabled,
             enabled = editable,
+            supporting = if (saveFailed) stringResource(UiR.string.settings_audit_failed) else null,
             onCheckedChange = onEnabledChange,
             modifier = Modifier.testTag("$tag-enabled"),
         )
