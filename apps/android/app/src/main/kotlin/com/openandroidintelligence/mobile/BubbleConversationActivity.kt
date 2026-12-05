@@ -276,8 +276,13 @@ private fun BubbleChatTimelineHost(
     when (timeline) {
         Loadable.Idle, Loadable.Loading -> Box(modifier, contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         is Loadable.Failed -> Column(modifier.padding(Dimensions.SpaceCompact)) {
-            Text(readableFailure(timeline.code))
-            TextButton(onClick = controller::retryTimeline) { Text("重试") }
+            if (timeline.isHistoryReadFailure) {
+                Text(stringResource(UiR.string.common_status_load_failed))
+                TextButton(onClick = controller::retryTimeline) { Text(stringResource(UiR.string.common_action_retry)) }
+            } else {
+                Text(readableFailure(timeline.code))
+                TextButton(onClick = controller::retryTimeline) { Text("重试") }
+            }
         }
         else -> BubbleChatTimelineList(controller, state, entries, displayItems, modifier)
     }

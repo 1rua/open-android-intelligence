@@ -64,6 +64,8 @@ class WorkbenchScrollToLatestTest {
         }
         compose.onNodeWithTag("message-bubble:message").assertIsDisplayed()
         compose.onNodeWithText("新发送的正文").assertIsDisplayed()
+        // 本次发送进入时间线后，历史失败改为行内提示。
+        compose.onNodeWithText("暂时无法加载").assertIsDisplayed()
         compose.onNodeWithText("重试").assertIsDisplayed()
     }
 

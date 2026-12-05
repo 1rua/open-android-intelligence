@@ -126,8 +126,7 @@ class WorkbenchNativeHistoryUiTest {
 
         open(HISTORY)
 
-        assertNoHistoryVisible()
-        compose.onNodeWithText("暂时无法加载").assertIsDisplayed()
+        assertHistoryFailurePanel(NO_HISTORY)
         compose.runOnIdle { repository.replies[HISTORY] = Result.success(historyPage()) }
         compose.onNodeWithText("重试").performClick()
         assertHistoryVisible()
@@ -165,7 +164,8 @@ class WorkbenchNativeHistoryUiTest {
         open(HISTORY)
 
         assertHistoryVisible()
-        assertNoHistoryVisible()
+        compose.onNodeWithText(NO_HISTORY).assertIsDisplayed()
+        compose.onNodeWithText("暂时无法加载").assertDoesNotExist()
         compose.runOnIdle { repository.replies[HISTORY] = Result.success(historyPage()) }
         compose.onNodeWithText("重试").performClick()
         assertHistoryVisible()
@@ -187,7 +187,7 @@ class WorkbenchNativeHistoryUiTest {
         }
 
         compose.onNodeWithTag(TurnFileChangesCardTags.CARD).assertIsDisplayed()
-        assertNoHistoryVisible()
+        assertHistoryFailurePanel(NO_HISTORY)
     }
 
     @Test
@@ -200,22 +200,21 @@ class WorkbenchNativeHistoryUiTest {
         compose.runOnIdle { repository.replies[HISTORY] = historyNotReturned() }
         open(HISTORY)
 
-        assertNoHistoryVisible()
-        compose.onNodeWithText("暂时无法加载").assertIsDisplayed()
+        assertHistoryFailurePanel(NO_HISTORY)
     }
 
     @Test
-    fun `Pi 本地校验失败显示格式提示`() = assertHistoryFailure(
+    fun `Pi 本地校验失败只显示通用标题和重试`() = assertHistoryFailure(
         ConversationFailureOrigin.LOCAL, "REMOTE_INVALID_RESPONSE", "Pi 历史记录格式异常，暂时无法显示",
     )
 
     @Test
-    fun `Pi 历史分片包含非法 JSON 时显示格式提示`() = assertHistoryFailure(
+    fun `Pi 历史分片包含非法 JSON 时只显示通用标题和重试`() = assertHistoryFailure(
         ConversationFailureOrigin.LOCAL, "INVALID_WIRE_JSON", "Pi 历史记录格式异常，暂时无法显示",
     )
 
     @Test
-    fun `Pi 传输中断显示连接提示`() = assertHistoryFailure(
+    fun `Pi 传输中断只显示通用标题和重试`() = assertHistoryFailure(
         ConversationFailureOrigin.LOCAL_TRANSPORT, "TRANSPORT_CLOSED", "客户端连接出现问题，请检查连接后重试。",
     )
 
@@ -225,16 +224,31 @@ class WorkbenchNativeHistoryUiTest {
     )
 
     @Test
-    fun `镜像读取损坏显示本地缓存提示并允许重试`() {
-        repository.replies[HISTORY] = Result.failure(damagedTimeline())
+    fun `离线没有可用历史时只显示失败标题和重试`() {
         showWorkbench()
+        compose.runOnIdle { controller.setRemoteConversationOnline(false) }
 
         open(HISTORY)
 
-        compose.onNodeWithText("暂无可用的会话缓存。").assertIsDisplayed()
-        compose.onNodeWithText("重试").assertIsDisplayed()
-        compose.onNodeWithText(ORIGINAL_FALLBACK).assertDoesNotExist()
-        compose.onNodeWithText(WELCOME).assertDoesNotExist()
+        assertHistoryFailurePanel(NO_LOCAL_HISTORY)
+    }
+
+    @Test
+    fun `离线时间线损坏时只显示失败标题且重试可恢复正文`() {
+        disk.timelineFailure = damagedTimeline()
+        showWorkbench()
+        compose.runOnIdle { controller.setRemoteConversationOnline(false) }
+
+        open(HISTORY)
+
+        assertHistoryFailurePanel(NO_LOCAL_HISTORY, ORIGINAL_FALLBACK)
+        compose.onNodeWithText("LOCAL_HISTORY_FAILED", substring = true).assertDoesNotExist()
+        compose.runOnIdle {
+            disk.timelineFailure = null
+            disk.page = historyPage()
+        }
+        compose.onNodeWithText("重试").performClick()
+        assertHistoryVisible()
     }
 
     @Test
@@ -255,7 +269,7 @@ class WorkbenchNativeHistoryUiTest {
         showWorkbench()
         open(HISTORY)
 
-        assertNoHistoryVisible()
+        assertHistoryFailurePanel(NO_HISTORY)
         compose.runOnIdle { repository.replies[HISTORY] = Result.success(historyPage()) }
         compose.onNodeWithText("重试").performClick()
 
@@ -272,6 +286,7 @@ class WorkbenchNativeHistoryUiTest {
 
         compose.onNodeWithText(ORIGINAL_FALLBACK).assertIsDisplayed()
         compose.onNodeWithText(ANSWER).assertDoesNotExist()
+        compose.runOnIdle { assertEquals(0, repository.historyReads) }
     }
 
     @Test
@@ -284,20 +299,21 @@ class WorkbenchNativeHistoryUiTest {
 
         compose.onNodeWithText(ORIGINAL_FALLBACK).assertIsDisplayed()
         compose.onNodeWithText(ANSWER).assertDoesNotExist()
+        compose.runOnIdle { assertEquals(0, repository.historyReads) }
     }
 
     @Test
-    fun `其他历史读取错误继续使用原兜底文案`() {
+    fun `通用历史读取错误只显示失败标题和重试`() {
         repository.replies[HISTORY] = Result.failure(IllegalStateException("REMOTE_RESPONSE_UNAVAILABLE"))
         showWorkbench()
 
         open(HISTORY)
 
-        compose.onNodeWithText(ORIGINAL_FALLBACK).assertIsDisplayed()
+        assertHistoryFailurePanel(ORIGINAL_FALLBACK)
     }
 
     @Test
-    fun `普通结构化会话错误继续使用原兜底文案`() {
+    fun `历史读取中的普通结构化会话错误不显示诊断副标题`() {
         repository.replies[HISTORY] = Result.failure(ConversationFailureException(
             ConversationFailure(ConversationFailureOrigin.REMOTE, "REMOTE_INVALID_RESPONSE", message = PRIVATE_DIAGNOSTIC),
         ))
@@ -305,8 +321,7 @@ class WorkbenchNativeHistoryUiTest {
 
         open(HISTORY)
 
-        compose.onNodeWithText(ORIGINAL_FALLBACK).assertIsDisplayed()
-        compose.onNodeWithText("宿主拒绝了此次历史读取").assertDoesNotExist()
+        assertHistoryFailurePanel(ORIGINAL_FALLBACK, "宿主拒绝了此次历史读取")
         compose.onNodeWithText(PRIVATE_DIAGNOSTIC, substring = true).assertDoesNotExist()
     }
 
@@ -333,7 +348,7 @@ class WorkbenchNativeHistoryUiTest {
         compose.onNodeWithText(expected).assertDoesNotExist()
     }
 
-    private fun assertHistoryFailure(origin: ConversationFailureOrigin, code: String, expected: String) {
+    private fun assertHistoryFailure(origin: ConversationFailureOrigin, code: String, previousSubtitle: String) {
         repository.replies[HISTORY] = Result.failure(ConversationHistoryFailureException(
             ConversationFailure(origin, code, message = PRIVATE_DIAGNOSTIC, rawText = PRIVATE_DIAGNOSTIC),
         ))
@@ -341,10 +356,9 @@ class WorkbenchNativeHistoryUiTest {
 
         open(HISTORY)
 
-        compose.onNodeWithText(expected).assertIsDisplayed()
+        assertHistoryFailurePanel(previousSubtitle, ORIGINAL_FALLBACK)
         compose.onNodeWithText(PRIVATE_DIAGNOSTIC, substring = true).assertDoesNotExist()
         compose.onNodeWithText(code, substring = true).assertDoesNotExist()
-        compose.onNodeWithText(WELCOME).assertDoesNotExist()
     }
 
     private fun showWorkbench() {
@@ -359,10 +373,11 @@ class WorkbenchNativeHistoryUiTest {
         compose.onNodeWithText(WELCOME).assertDoesNotExist()
     }
 
-    private fun assertNoHistoryVisible() {
-        compose.onNodeWithText(NO_HISTORY).assertIsDisplayed()
+    private fun assertHistoryFailurePanel(vararg previousSubtitles: String) {
+        compose.onNodeWithText("暂时无法加载").assertIsDisplayed()
         compose.onNodeWithText("重试").assertIsDisplayed()
         compose.onNodeWithText(WELCOME).assertDoesNotExist()
+        previousSubtitles.forEach { compose.onNodeWithText(it).assertDoesNotExist() }
     }
 
     private fun historyNotReturned(): Result<TimelinePage> = Result.failure(IllegalStateException("REMOTE_HISTORY_NOT_RETURNED"))
@@ -402,8 +417,11 @@ class WorkbenchNativeHistoryUiTest {
     private class HistoryRepository : ConversationRepository {
         val replies = mutableMapOf<String, Result<TimelinePage>>()
         var readGate: CompletableDeferred<Unit>? = null
+        var historyReads = 0
+            private set
 
         override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage {
+            historyReads++
             readGate?.await()
             return replies[conversationId]?.getOrThrow() ?: TimelinePage(emptyList(), null)
         }
@@ -422,6 +440,7 @@ class WorkbenchNativeHistoryUiTest {
         // 固定用户可见的文案与历史正文，独立于生产资源解析。
         const val WELCOME = "有什么想聊的？"
         const val NO_HISTORY = "宿主本次未返回此会话的历史记录"
+        const val NO_LOCAL_HISTORY = "暂无可用的会话缓存。"
         const val PROMPT = "请检查这份历史记录"
         const val ANSWER = "历史记录已经核对"
         const val ORIGINAL_FALLBACK = "暂时无法取得内容。请检查连接后重试；若持续失败，请检查 Gateway 服务。"
