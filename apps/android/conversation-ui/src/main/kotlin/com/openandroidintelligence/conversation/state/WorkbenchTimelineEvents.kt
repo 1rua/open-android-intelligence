@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.state
 
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.TimelinePage
@@ -42,6 +43,18 @@ internal class WorkbenchTimelineEvents(
 
     fun replacesUnverifiedProjection(message: TimelineMessage): Boolean =
         messages[message.id]?.bodyOrigin == MessageBodyOrigin.UNVERIFIED && message.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE
+
+    /** 同一正文修订的归档只补齐新附件，保留现有正文、可见性版本与实时展示状态。 */
+    fun mergeSnapshotAttachments(message: TimelineMessage) {
+        val current = messages[message.id] ?: return
+        if (message.bodyOrigin != MessageBodyOrigin.REMOTE_VISIBLE || message.bodyOrigin != current.bodyOrigin) return
+        if (message.contentRevision == null || message.contentRevision != revisions[message.id] ||
+            message.bodyVisibilityRevision != current.bodyVisibilityRevision) return
+        val known = current.parts.filterIsInstance<MessagePart.Attachment>().mapTo(hashSetOf()) { it.draftId }
+        val added = message.parts.filterIsInstance<MessagePart.Attachment>().filter { known.add(it.draftId) }
+        if (added.isEmpty()) return
+        messages[message.id] = current.copy(parts = current.parts + added, rawParts = current.rawParts?.plus(added))
+    }
 
     fun restoreRevisions(rows: List<TimelineMessage>, restored: Map<String, Long>) {
         val unverifiedIds = rows.filter { it.bodyOrigin == MessageBodyOrigin.UNVERIFIED }.mapTo(hashSetOf()) { it.id }

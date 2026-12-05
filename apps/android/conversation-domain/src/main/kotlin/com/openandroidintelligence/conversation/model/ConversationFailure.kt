@@ -17,6 +17,13 @@ data class ConversationFailure(
 
 class ConversationFailureException(val failure: ConversationFailure) : IllegalStateException("CONVERSATION_FAILED")
 
+/** 历史读取失败，保留用于界面和诊断的底层错误来源。 */
+class ConversationHistoryFailureException(val failure: ConversationFailure) :
+    IllegalStateException("CONVERSATION_HISTORY_FAILED")
+
+/** 本机时间线内容无法读取，原因由镜像的时间线读取边界确认。 */
+class LocalTimelineCorruptionException(cause: Throwable) : IllegalStateException("MIRROR_CORRUPTED", cause)
+
 data class ConversationStreamFailure(
     val conversationId: String,
     val failure: ConversationFailure,

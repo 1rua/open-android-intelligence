@@ -346,7 +346,9 @@ private fun LazyListScope.workbenchPluginCardsItem(config: WorkbenchMainPaneConf
     item(key = "protected_plugin_cards") {
         Box(Modifier.animateItem(fadeInSpec = null, placementSpec = MotionSpecs.morph(config.reduceMotion))) {
             Column {
-                if (config.state.openingSubmissionRows.isNotEmpty() || config.state.agentQuestions.isNotEmpty()) {
+                if (config.state.openingSubmissionRows.isNotEmpty() || config.state.agentQuestions.isNotEmpty() ||
+                    config.handles.hasDiffOnlyHistory
+                ) {
                     OpeningHistoryStatus(config.state.timeline, config.controller::retryTimeline)
                 }
                 config.pluginCards()

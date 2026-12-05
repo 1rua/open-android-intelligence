@@ -1,9 +1,11 @@
 package com.openandroidintelligence.mobile
 
 import android.app.Application
+import android.database.sqlite.SQLiteDatabase
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
+import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.conversation.state.WorkbenchCheckpoint
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
 import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
@@ -11,6 +13,7 @@ import com.openandroidintelligence.mobile.conversations.MirroredConversationRepo
 import com.openandroidintelligence.mobile.conversations.SqliteConversationRecords
 import com.openandroidintelligence.mobile.plugins.EncryptedDocuments
 import com.openandroidintelligence.gateway.schema.Json
+import java.io.File
 import java.io.IOException
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.*
@@ -35,6 +38,101 @@ class MirrorSnapshotOrderingTest {
     private fun checkpoint(rows:List<ConversationSummary>,token:Long?,draft:String="")=WorkbenchCheckpoint(
         rows,rows.firstOrNull()?.id?.value,rows.firstOrNull()?.title.orEmpty(),emptyList(),emptyMap(),draft,1,
         emptyList(),null,emptySet(),emptySet(),threadsSnapshotRevision=token)
+
+    @Test fun `重连后 Codex 归档保留磁盘上的实时正文和撤回证据`() = runBlocking {
+        val account = scope("codex_retraction")
+        val session = "codex-session"
+        val local = RemoteLocalIds.encode(session)
+        val first = mirror(account)
+        first.applyAndCommit(VerifiedConversationEvent.TimelineTombstoned(
+            "hidden", 1, "hidden-item", 15, ConversationId(local), projectionOnly = true,
+        ))
+        first.applyAndCommit(VerifiedConversationEvent.TimelineUpsert(
+            "live-final", 2, 16, TimelineMessage("visible-item", "assistant", listOf(MessagePart.Text("已收到的实时回答")), 2,
+                conversationId = ConversationId(local), bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE),
+        ))
+        first.closeStore()
+        val reopened = mirror(account)
+        val repository = codexRepository(reopened, session, listOf("hidden-item", "visible-item"))
+        try {
+            val page = MirroredConversationRepository(repository, reopened).timeline(local, PageRequest())
+            assertEquals("visible-item", page.messages.single().id)
+            assertEquals(listOf(MessagePart.Text("已收到的实时回答")), page.messages.single().parts)
+            assertEquals(mapOf("hidden-item" to 15L), reopened.loadTimeline(local)?.projectionRetractions)
+        } finally {
+            repository.close()
+            reopened.wipe()
+        }
+    }
+
+    @Test fun `损坏的镜像候选不打断其他消息的通知对账`() = runBlocking {
+        val account = scope("read_candidate_retractions")
+        val store = mirror(account)
+        val session = "candidate"
+        val conversation = ConversationId(RemoteLocalIds.encode(session))
+        val liveBody = listOf(MessagePart.Text("后续可见正文"))
+        try {
+            for (id in listOf("damaged-hidden", "foreign", "legacy", "still-hidden", "restored", "not-requested")) {
+                store.applyAndCommit(VerifiedConversationEvent.TimelineTombstoned(
+                    "hide-$id", 1, id, 15, conversation, projectionOnly = true,
+                ))
+            }
+            store.applyAndCommit(VerifiedConversationEvent.TimelineUpsert(
+                "visible", 2, 16, TimelineMessage("restored", "assistant", liveBody, 2,
+                    conversationId = conversation, bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE),
+            ))
+            withFixtureRecords(account) { records ->
+                // 第一行缺少角色和状态，第二行的消息身份与存储键不符。
+                records.write("message-record:${conversation.value}:damaged-hidden", """{"id":"damaged-hidden"}""".encodeToByteArray())
+                records.write("message-record:${conversation.value}:damaged-unmarked", """{"id":"wrong-id","sender":"assistant","state":"CONFIRMED"}""".encodeToByteArray())
+                records.write("message-record:${conversation.value}:foreign",
+                    """{"id":"foreign","sender":"assistant","state":"CONFIRMED","bodyOrigin":"REMOTE_VISIBLE","conversationId":"other-session","contentRevision":99}""".encodeToByteArray())
+                records.write("message-record:${conversation.value}:legacy",
+                    """{"id":"legacy","sender":"assistant","state":"CONFIRMED","bodyOrigin":"REMOTE_VISIBLE","contentRevision":16}""".encodeToByteArray())
+            }
+            val requested = listOf("damaged-hidden", "damaged-unmarked", "foreign", "legacy", "still-hidden", "restored", "missing")
+            val repository = codexRepository(store, session, requested)
+            try {
+                val snapshot = repository.fetchReconciliationSnapshot(conversation.value)
+                val archiveBody = listOf(MessagePart.Text("归档正文"))
+                assertEquals(mapOf("restored" to liveBody, "legacy" to archiveBody, "missing" to archiveBody),
+                    snapshot.messages.associate { it.id to it.parts })
+            } finally {
+                repository.close()
+            }
+            val evidence = store.readCodexArchiveEvidence(conversation.value, requested.toSet())
+            assertEquals(setOf("damaged-hidden", "damaged-unmarked", "foreign"), evidence.unavailableRows)
+            assertEquals(mapOf("still-hidden" to 15L), evidence.retractions)
+            assertEquals(mapOf("restored" to liveBody), evidence.visibleRows.mapValues { it.value.parts })
+            assertEquals(setOf("restored"), evidence.previouslyRetractedIds)
+        } finally {
+            store.wipe()
+        }
+    }
+
+    @Test fun `归档候选的 SQLite 查询失败仍传播为 IO 错误`() = runBlocking {
+        val account = scope("candidate_database_failure")
+        val store = mirror(account)
+        val session = "candidate"
+        val repository = codexRepository(store, session, listOf("broken-query"))
+        val path = "conversation-mirror/${SqliteConversationRecords.digest(documentScope(account))}/mirror-v1.db"
+        try {
+            SQLiteDatabase.openDatabase(File(context.noBackupFilesDir, path).path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+                // 暂时改名以触发真实的候选查询失败，结束时恢复原表。
+                db.execSQL("ALTER TABLE records RENAME TO unavailable_records")
+                try {
+                    val failure = runCatching { repository.fetchReconciliationSnapshot(RemoteLocalIds.encode(session)) }.exceptionOrNull()
+                    assertTrue(failure is IOException)
+                    assertEquals("MIRROR_COMMIT_FAILED", failure?.message)
+                } finally {
+                    db.execSQL("ALTER TABLE unavailable_records RENAME TO records")
+                }
+            }
+        } finally {
+            repository.close()
+            store.wipe()
+        }
+    }
 
     @Test fun aLowerAuthoritativeDigestUpdatesTheDurableListAndSurvivesReopen()=runBlocking {
         val account=scope("descending")
@@ -326,19 +424,24 @@ class MirrorSnapshotOrderingTest {
     }
 
     private fun stageLegacyBaseline(scope:ConversationScope,rows:List<ConversationSummary>,cursor:String,
-        timelines: List<Map<String, Any>> = emptyList()) {
-        val documentScope="conversation-mirror-v1:"+Json.canonical(Json.of(listOf(scope.profileId,scope.gatewayId,scope.accountId,scope.installId)))
-        val records=SqliteConversationRecords(context,SqliteConversationRecords.digest(documentScope),key,
-            EncryptedDocuments(context,documentScope,key))
-        try {
-            records.transaction {
-                records.write("snapshot:legacy",Json.canonical(Json.of(mapOf("threads" to rows.map { thread ->
-                    mapOf("id" to thread.id.value,"title" to thread.title,"updatedAt" to thread.updatedAt,"archived" to thread.archived)
-                },"timelines" to timelines,"cursor" to cursor))).toByteArray())
-                records.write("baseline",Json.canonical(Json.of(mapOf("generation" to "snapshot:legacy"))).toByteArray())
-            }
-        } finally { records.close() }
+        timelines: List<Map<String, Any>> = emptyList()) = withFixtureRecords(scope) { records ->
+        records.transaction {
+            records.write("snapshot:legacy",Json.canonical(Json.of(mapOf("threads" to rows.map { thread ->
+                mapOf("id" to thread.id.value,"title" to thread.title,"updatedAt" to thread.updatedAt,"archived" to thread.archived)
+            },"timelines" to timelines,"cursor" to cursor))).toByteArray())
+            records.write("baseline",Json.canonical(Json.of(mapOf("generation" to "snapshot:legacy"))).toByteArray())
+        }
     }
+
+    private fun withFixtureRecords(scope: ConversationScope, test: (SqliteConversationRecords) -> Unit) {
+        val documentScope = documentScope(scope)
+        val records = SqliteConversationRecords(context, SqliteConversationRecords.digest(documentScope), key,
+            EncryptedDocuments(context, documentScope, key))
+        try { test(records) } finally { records.close() }
+    }
+
+    private fun documentScope(scope: ConversationScope): String =
+        "conversation-mirror-v1:" + Json.canonical(Json.of(listOf(scope.profileId, scope.gatewayId, scope.accountId, scope.installId)))
 
     private fun host(list:suspend (PageRequest)->ConversationPage)=object:ConversationRepository {
         override suspend fun listConversations(scope:ConversationScope,page:PageRequest)=list(page)

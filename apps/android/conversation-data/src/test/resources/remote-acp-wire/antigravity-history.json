@@ -1,0 +1,10 @@
+{
+  "events": [
+    {"type":"event","event":{"type":"turn/start","seq":0,"time":1700000000000,"data":{"turn":1}}},
+    {"type":"event","event":{"type":"step/start","seq":1,"time":1700000000000,"data":{"turn":1,"step":1}}},
+    {"type":"event","event":{"type":"user/message","seq":2,"time":1700000000000,"data":{"id":"user:11","role":"user","content":[{"type":"text","text":"请概括样例。"}],"source":{"kind":"user"}},"surfaceOp":"append"}},
+    {"type":"event","event":{"type":"assistant/message","seq":3,"time":1700000001000,"data":{"turn":1,"step":1,"message":{"id":"fixture-antigravity:15","role":"assistant","content":[{"type":"text","text":"样例只有一行。"}]},"stream":[]},"surfaceOp":"append"}},
+    {"type":"event","event":{"type":"step/end","seq":4,"time":1700000001000,"data":{"turn":1,"step":1}}},
+    {"type":"event","event":{"type":"turn/end","seq":5,"time":1700000001000,"data":{"turn":1,"reason":{"kind":"completed"}}}}
+  ]
+}

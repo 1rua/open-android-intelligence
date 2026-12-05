@@ -701,7 +701,7 @@ suspend fun ConversationRepository.completeTimeline(conversationId: String): Tim
         val snapshot = runCatching { readTimelineSnapshot(conversationId) }
         val cause = snapshot.exceptionOrNull() ?: return snapshot.getOrThrow()
         if (cause is kotlinx.coroutines.CancellationException || cause !is Exception ||
-            attempt == 2 || !cause.message.orEmpty().contains("CURSOR_EXPIRED")
+            attempt == 2 || !cause.isExpiredTimelineCursor()
         ) {
             throw cause
         }

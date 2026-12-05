@@ -65,6 +65,7 @@ LiveUpdateNotificationsTest
 LocalConversationFirstFrameTest
 LoginGatewayPrefillTest
 MaterialTokenGuardTest
+MirrorCodexArchiveAuthenticationTest
 MirrorSnapshotOrderingTest
 ConversationFailureMirrorTest
 MirrorStreamingPersistenceTest

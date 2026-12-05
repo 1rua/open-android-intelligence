@@ -1,0 +1,26 @@
+{
+  "events": [
+    {"type":"event","event":{"type":"turn/start","seq":0,"time":0,"data":{"turn":1}}},
+    {"type":"event","event":{"type":"step/start","seq":1,"time":0,"data":{"turn":1,"step":1}}},
+    {"type":"event","event":{"type":"assistant/message","seq":2,"time":0,"data":{"turn":1,"step":1,"message":{"id":"pi-history:11111111-2222-4333-8444-555555555555:2","role":"assistant","content":[{"type":"reasoning","text":"先整理已保存的状态"},{"type":"text","text":"已恢复之前的状态。"}],"source":{"kind":"model","provider":"pi","model":""}},"stream":[]},"surfaceOp":"append"}},
+    {"type":"event","event":{"type":"step/end","seq":3,"time":0,"data":{"turn":1,"step":1}}},
+    {"type":"event","event":{"type":"turn/end","seq":4,"time":0,"data":{"turn":1,"reason":{"kind":"completed"}}}},
+    {"type":"event","event":{"type":"turn/start","seq":5,"time":0,"data":{"turn":2}}},
+    {"type":"event","event":{"type":"step/start","seq":6,"time":0,"data":{"turn":2,"step":1}}},
+    {"type":"event","event":{"type":"user/message","seq":7,"time":0,"data":{"id":"pi-history:11111111-2222-4333-8444-555555555555:7","role":"user","content":[{"type":"text","text":"再检查设置"}],"source":{"kind":"user"}},"surfaceOp":"append"}},
+    {"type":"event","event":{"type":"assistant/message","seq":8,"time":0,"data":{"turn":2,"step":1,"message":{"id":"pi-history:11111111-2222-4333-8444-555555555555:8","role":"assistant","content":[{"type":"text","text":"我来检查。"}],"source":{"kind":"model","provider":"pi","model":""}},"stream":[]},"surfaceOp":"append"}},
+    {"type":"event","event":{"type":"tool/call","seq":9,"time":0,"data":{"turn":2,"step":1,"callId":"fixture-check","name":"read","arguments":"{}"}}},
+    {"type":"event","event":{"type":"tool/result","seq":10,"time":0,"data":{"turn":2,"step":1,"message":{"id":"pi-history:11111111-2222-4333-8444-555555555555:10","role":"user","source":{"kind":"tool","callId":"fixture-check"},"content":[{"type":"tool-result","toolCallId":"fixture-check","content":[{"type":"text","text":"设置文件不存在"}],"isError":true}]}},"surfaceOp":"append"}},
+    {"type":"event","event":{"type":"step/end","seq":11,"time":0,"data":{"turn":2,"step":1}}},
+    {"type":"event","event":{"type":"step/start","seq":12,"time":0,"data":{"turn":2,"step":2}}},
+    {"type":"event","event":{"type":"assistant/message","seq":13,"time":0,"data":{"turn":2,"step":2,"message":{"id":"pi-history:11111111-2222-4333-8444-555555555555:13","role":"assistant","content":[{"type":"text","text":"无法读取设置。"}],"source":{"kind":"model","provider":"pi","model":""}},"stream":[]},"surfaceOp":"append"}},
+    {"type":"event","event":{"type":"step/end","seq":14,"time":0,"data":{"turn":2,"step":2}}},
+    {"type":"event","event":{"type":"turn/end","seq":15,"time":0,"data":{"turn":2,"reason":{"kind":"completed"}}}},
+    {"type":"event","event":{"type":"turn/start","seq":16,"time":0,"data":{"turn":3}}},
+    {"type":"event","event":{"type":"step/start","seq":17,"time":0,"data":{"turn":3,"step":1}}},
+    {"type":"event","event":{"type":"user/message","seq":18,"time":0,"data":{"id":"pi-history:11111111-2222-4333-8444-555555555555:18","role":"user","content":[{"type":"text","text":"知道了"}],"source":{"kind":"user"}},"surfaceOp":"append"}},
+    {"type":"event","event":{"type":"assistant/message","seq":19,"time":0,"data":{"turn":3,"step":1,"message":{"id":"pi-history:11111111-2222-4333-8444-555555555555:19","role":"assistant","content":[{"type":"text","text":"好的。"}],"source":{"kind":"model","provider":"pi","model":""}},"stream":[]},"surfaceOp":"append"}},
+    {"type":"event","event":{"type":"step/end","seq":20,"time":0,"data":{"turn":3,"step":1}}},
+    {"type":"event","event":{"type":"turn/end","seq":21,"time":0,"data":{"turn":3,"reason":{"kind":"completed"}}}}
+  ]
+}

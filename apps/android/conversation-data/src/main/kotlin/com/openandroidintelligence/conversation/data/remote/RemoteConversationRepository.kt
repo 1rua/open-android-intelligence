@@ -23,13 +23,6 @@ import kotlinx.coroutines.sync.withLock
 
 private val HOST_DELIVERY_UNKNOWN = setOf("CODEX_REQUEST_TIMEOUT", "RPC_TIMEOUT", "OUTCOME_UNKNOWN", "TRANSPORT_CLOSED")
 
-/** 历史快照对账视图：显式区分“远端已证明空闲”与“分页响应缺失活跃轮次元数据”。 */
-data class RemoteReconciliationSnapshot(
-    val activeGenerationId: String?,
-    val activityKnown: Boolean,
-    val messages: List<TimelineMessage>,
-)
-
 /** 仓储拥有一个固定端点和连接代次；切换只能创建新实例，旧结果无法改写新分区。 */
 class RemoteConversationRepository(
     val carrier: RemoteSessionCarrier,
@@ -48,11 +41,8 @@ class RemoteConversationRepository(
     private val lifetime = SupervisorJob(parentScope.coroutineContext[Job])
     private val scope = CoroutineScope(parentScope.coroutineContext + lifetime)
     private val projections = ConcurrentHashMap<String, RemoteTimelineProjection>()
-    private class SessionFollow {
-        val ready = CompletableDeferred<Unit>()
-        lateinit var job: Job
-    }
-    private val follows = ConcurrentHashMap<String, SessionFollow>()
+    private var codexArchiveEvidence: (suspend (String, Set<String>) -> CodexArchiveEvidence)? = null
+    private val follows = RemoteFollowBindings(scope)
     private enum class IdentityResolution { PROMPT_FINISHED, TURN_ENDED }
     private data class PendingTurn(
         val message: OutgoingMessage,
@@ -367,10 +357,8 @@ class RemoteConversationRepository(
         loadTimeline(conversationId, page, notifySnapshot = true).first
 
     /** 仅拉取并合并第 1 页权威快照，供通知对账器读取远端活跃轮次、元数据确定性与最新消息。 */
-    suspend fun fetchReconciliationSnapshot(conversationId: String): RemoteReconciliationSnapshot {
-        val (_, snapshot) = loadTimeline(conversationId, PageRequest(), notifySnapshot = false)
-        return snapshot
-    }
+    suspend fun fetchReconciliationSnapshot(conversationId: String): RemoteReconciliationSnapshot =
+        loadTimeline(conversationId, PageRequest(), notifySnapshot = false).second
 
     private suspend fun loadTimeline(
         conversationId: String,
@@ -378,25 +366,32 @@ class RemoteConversationRepository(
         notifySnapshot: Boolean,
     ): Pair<TimelinePage, RemoteReconciliationSnapshot> {
         current()
-        ensureFollow(conversationId)
+        ensureFollow(conversationId, allowHistoryWithoutFollow = carrier.canReadHistoryAfterOwnershipDenied)
         val firstPage = page.cursor == null
         val shouldNotify = notifySnapshot && firstPage && carrier.backend in setOf("harness", "codex")
         // 身份围栏必须在远端历史读取前捕获，防止在途的旧快照覆盖更新的状态。
         val prepared = if (shouldNotify) prepareTimelineSnapshot?.invoke(workspace.endpoint.key, conversationId) else null
         val mediaRead = mediaSource?.beginHistoryRead()
-        val history = carrier.history(RemoteLocalIds.decode(conversationId), page)
+        val history = carrier.readTimelineHistory(RemoteLocalIds.decode(conversationId), page)
         current()
+        if (!history.historyAvailable) throw RemoteSessionException("REMOTE_HISTORY_NOT_RETURNED")
+        val candidates = history.codexArchiveFallbackRecords.keys.mapNotNull(history::codexArchiveFallbackMessageId).toSet()
         val target = projection(conversationId)
         val replay = withSessionLock(conversationId) {
-            val replayed = synchronized(target) {
-                target.replayTimelinePage(history, mediaRead, firstPage, inferTrailingActiveTurnAlias = carrier.backend != "codex")
-            }
-            activeConversationChanged()
-            replayed
+            val evidence = codexArchiveEvidence?.takeIf { candidates.isNotEmpty() }?.invoke(conversationId, candidates)?.also { current() }
+            synchronized(target) {
+                target.replayTimelinePage(history, mediaRead, page.cursor, carrier.backend != "codex", evidence)
+            }.also { activeConversationChanged() }
         }
         val snapshot = RemoteReconciliationSnapshot(history.activeGenerationId, history.activityKnown, replay.messages)
         if (shouldNotify) notifyTimelineSnapshot(conversationId, target, history, snapshot, prepared)
         return replay.page to snapshot
+    }
+
+    /** 装配同一工作区的镜像后，再通过此仓储读取远端历史。 */
+    fun bindCodexArchiveEvidence(reader: suspend (String, Set<String>) -> CodexArchiveEvidence) {
+        check(codexArchiveEvidence == null) { "REMOTE_CODEX_ARCHIVE_EVIDENCE_ALREADY_BOUND" }
+        codexArchiveEvidence = reader
     }
 
     private fun notifyTimelineSnapshot(
@@ -413,32 +408,21 @@ class RemoteConversationRepository(
         if (prepareTimelineSnapshot != null) prepared?.invoke(snapshot) else onTimelineSnapshot(workspace.endpoint.key, id, snapshot)
     }
 
-    private suspend fun ensureFollow(id: String) {
+    private suspend fun ensureFollow(id: String, allowHistoryWithoutFollow: Boolean = false) {
         sessionFollows.restoreSharedSubscriptions?.invoke()
-        val binding = follows.computeIfAbsent(id) {
-            val follow = SessionFollow()
-            follow.job = scope.launch(start = CoroutineStart.LAZY) {
-                followConversation(id, follow)
-            }
-            follow.job.invokeOnCompletion { cause -> if (cause != null) follow.ready.completeExceptionally(cause) }
-            follow
-        }
-        binding.job.start()
-        if (binding.job.isCancelled && !binding.ready.isCompleted) {
-            binding.ready.cancel()
-            follows.remove(id, binding)
-        }
-        binding.ready.await()
+        follows.awaitOpen(id, allowHistoryWithoutFollow) { followConversation(id, it) }
     }
 
-    private suspend fun followConversation(id: String, follow: SessionFollow) {
+    private suspend fun followConversation(id: String, follow: RemoteFollowBindings.Binding) {
         sharedStreamHealth.value = StreamHealth.CONNECTING
         var failure: Exception? = null
         try {
             // 先接上连接的移除通知，再让 Host 重发待答请求。
             questionRemovalsReady.await()
             val sessionId = RemoteLocalIds.decode(id)
-            sessionFollows.open(sessionId).collect { acceptFollowFrame(id, sessionId, follow.ready, it) }
+            val frames = sessionFollows.open(sessionId)
+            val source = if (carrier.canReadHistoryAfterOwnershipDenied) frames.withOpeningOwnershipFailure(follow.ready) else frames
+            source.collect { acceptFollowFrame(id, sessionId, follow.ready, it) }
             if (carrier.supportsAgentQuestions) throw RemoteSessionException("REMOTE_STREAM_CLOSED")
         } catch (cancelled: CancellationException) {
             failure = cancelled
@@ -456,20 +440,23 @@ class RemoteConversationRepository(
         }
     }
 
-    private fun finishFollow(id: String, follow: SessionFollow, failure: Exception?) {
+    private fun finishFollow(id: String, follow: RemoteFollowBindings.Binding, failure: Exception?) {
         questions.disconnect(id)
         // 先释放旧绑定，再唤醒等待开流的调用方；重试可接收 Host 重发的待答请求。
-        if (carrier.supportsAgentQuestions) follows.remove(id, follow)
+        if (carrier.supportsAgentQuestions) follows.release(id, follow)
+        val ownershipDenied = failure is FollowOwnershipDenied
         val outcome = when (failure) {
             null -> RemoteSessionException("REMOTE_STREAM_CLOSED")
             is CancellationException -> failure
             else -> {
                 val detail = failure.followFailure()
-                streamFailures[id] = ConversationStreamFailure(id, detail, canRetry = carrier.supportsAgentQuestions)
+                streamFailures[id] = ConversationStreamFailure(id, detail, canRetry = carrier.supportsAgentQuestions || ownershipDenied)
                 activeConversationChanged()
                 ConversationFailureException(detail).apply { initCause(failure) }
             }
         }
+        // 先发布真实断流状态，再让后续历史请求竞争新的订阅。
+        if (ownershipDenied) follows.release(id, follow)
         follow.ready.completeExceptionally(outcome)
     }
 

@@ -90,7 +90,7 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
         }
         val readOrder = permissionPresets.beginRead()
         val result = call("dsh/sessionHistory", obj(*params.toTypedArray()), transfer = true)
-        val history = codexHistoryPage(result, isLatestPage = page.cursor == null)
+        val history = codexHistoryPage(result, isLatestPage = page.cursor == null).withCodexArchiveBodies(result, sessionId)
         permissionPresets.recordRead(sessionId, result.nonBlankText("permissionPreset"), readOrder)
         return history
     }

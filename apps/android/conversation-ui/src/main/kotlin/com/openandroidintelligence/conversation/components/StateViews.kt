@@ -15,6 +15,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import com.openandroidintelligence.conversation.state.Loadable
+import com.openandroidintelligence.conversation.state.WorkbenchHistoryFailure
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.ui.resources.R as UiR
 
@@ -22,7 +23,7 @@ import com.openandroidintelligence.ui.resources.R as UiR
  * 无论处于哪一状态都保留调用方的尺寸约束，避免列表把编辑器挤出窗口。
  *
  * 加载 / 空 / 失败三态用同一套排版：[StatusColumn]（图标 + 标题 + 说明 + 动作），
- * 失败态的说明来自 [readableFailure]，不把原始错误码或异常原文直接丢给用户；
+ * 失败态的说明来自 [localizedLoadFailure]，不把原始错误码或异常原文直接丢给用户；
  * 空态与失败态仍然严格可分：前者是「Gateway 答了但没有内容」，后者是「没问成」。
  */
 @Composable
@@ -53,7 +54,7 @@ fun <T> LoadableRegion(state: Loadable<T>, emptyHint: String, onRetry: () -> Uni
             is Loadable.Failed -> StatusColumn(
                 icon = Icons.Default.ErrorOutline,
                 title = stringResource(UiR.string.common_status_load_failed),
-                body = readableFailure(state.code),
+                body = localizedLoadFailure(state.code),
                 failed = true,
                 action = if (state.retryable) stringResource(UiR.string.common_action_retry) to onRetry else null,
             )
@@ -69,7 +70,7 @@ fun OpeningHistoryStatus(state: Loadable<*>, onRetry: () -> Unit, modifier: Modi
         Loadable.Loading -> LinearProgressIndicator(modifier.fillMaxWidth())
         is Loadable.Failed -> Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
-                readableFailure(state.code),
+                localizedLoadFailure(state.code),
                 Modifier.weight(1f),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -81,6 +82,19 @@ fun OpeningHistoryStatus(state: Loadable<*>, onRetry: () -> Unit, modifier: Modi
         else -> Unit
     }
 }
+
+@Composable
+internal fun workbenchHistoryFailureText(failure: WorkbenchHistoryFailure): String = stringResource(when (failure) {
+    WorkbenchHistoryFailure.REMOTE_HISTORY_NOT_RETURNED -> UiR.string.conv_history_not_returned
+    WorkbenchHistoryFailure.LOCAL_HISTORY_UNAVAILABLE -> UiR.string.conv_state_local_history_unavailable
+    WorkbenchHistoryFailure.PI_HISTORY_BAD_FORMAT -> UiR.string.conv_history_pi_bad_format
+    WorkbenchHistoryFailure.PI_HISTORY_TRANSPORT -> UiR.string.conv_failure_local_transport
+    WorkbenchHistoryFailure.PI_HISTORY_REJECTED -> UiR.string.conv_history_host_rejected
+})
+
+@Composable
+private fun localizedLoadFailure(code: String): String =
+    WorkbenchHistoryFailure.fromCode(code)?.let { workbenchHistoryFailureText(it) } ?: readableFailure(code)
 
 /**
  * 内容加载场景的兜底说明。

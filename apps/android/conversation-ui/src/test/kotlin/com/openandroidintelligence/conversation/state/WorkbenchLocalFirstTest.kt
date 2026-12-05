@@ -155,6 +155,38 @@ class WorkbenchLocalFirstTest {
         } finally { remoteReadGate.complete(Unit); controller.close() }
     }
 
+    @Test fun `冷开宿主未返回历史时显示部分记录且不恢复旧轮次`() = runTest {
+        val partial = historyMessage("cached", "partial", "尚未补齐的旧回复")
+            .copy(state = "STREAMING", generationId = "old-turn")
+        val store = MemoryStore(null).apply {
+            cachedTimelines["cached"] = TimelinePage(listOf(partial), null, hasCompleteHistory = false)
+        }
+        var reply = CompletableDeferred<TimelinePage>()
+        val host = Host().apply { readPage = { id, _ -> if (id == "cached") reply.await() else TimelinePage(emptyList(), null) } }
+        val controller = WorkbenchController(backgroundScope, host, catalog, { account }, persistence = store,
+            restoreLastThread = false, persistenceDispatcher = StandardTestDispatcher(testScheduler))
+        try {
+            runCurrent(); controller.openThread("cached"); runCurrent()
+            assertEquals(Loadable.Loading, controller.state.value.timeline)
+            reply.completeExceptionally(IllegalStateException("REMOTE_HISTORY_NOT_RETURNED")); runCurrent()
+            val fallback = controller.state.value
+            assertEquals(listOf("尚未补齐的旧回复"), (fallback.displayedTimeline as? Loadable.Ready)?.value?.map { it.text })
+            assertEquals("local", fallback.timelineDataSource)
+            assertEquals("HISTORY_SYNC_FAILED:REMOTE_HISTORY_NOT_RETURNED", fallback.notice)
+            assertEquals(GenerationState.IDLE, fallback.generation)
+            assertFalse((fallback.displayedTimeline as Loadable.Ready).value.single().isStreaming)
+
+            reply = CompletableDeferred()
+            controller.retryTimeline(); runCurrent()
+            assertEquals(2, host.fullHistoryReads)
+            assertEquals(GenerationState.IDLE, controller.state.value.generation)
+            assertEquals(fallback.displayedTimeline, controller.state.value.displayedTimeline)
+            controller.openThread("other"); runCurrent()
+            controller.openThread("cached"); runCurrent()
+            assertEquals("部分记录不能作为完整内存快照复用", Loadable.Loading, controller.state.value.timeline)
+        } finally { controller.close() }
+    }
+
     @Test fun `历史重试失败保留当前会话实时诊断且不会提前显示旧诊断`() = runTest {
         fun failureRow(conversation: String, id: String, detail: String) = TimelineMessage(
             id, "assistant", emptyList(), 1, state = "FAILED", conversationId = ConversationId(conversation),
@@ -423,7 +455,7 @@ class WorkbenchLocalFirstTest {
         override suspend fun get(gatewayId: String, languageCode: String) =
             AgentCommandCatalog(CatalogVersion("test"), emptyList())
     }
-    private class MemoryStore(var checkpoint: WorkbenchCheckpoint?) : AwaitableWorkbenchPersistence {
+    internal class MemoryStore(var checkpoint: WorkbenchCheckpoint?) : AwaitableWorkbenchPersistence {
         var localConversations: ConversationPage? = null
         val cachedTimelines = mutableMapOf<String, TimelinePage>()
         override suspend fun loadConversations() = localConversations
@@ -439,7 +471,7 @@ class WorkbenchLocalFirstTest {
         override fun loadSendAtoms(conversationId: String) = atoms[conversationId].orEmpty()
         override fun saveSendAtoms(conversationId: String, atoms: List<LocalSendAtom>) { this.atoms[conversationId] = atoms }
     }
-    private class Host : ConversationRepository {
+    internal class Host : ConversationRepository {
         var conversations = ConversationPage(emptyList(), null)
         val messages = mutableMapOf<String, List<TimelineMessage>>()
         var historyGate: CompletableDeferred<Unit>? = null

@@ -27,7 +27,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     var terminalGeneration: Pair<String, GenerationState>? = null
         private set
     private var revision = 0L
-    private fun nextRevision(): Long = (allocateRevision?.invoke() ?: (revision + 1L)).also { revision = it }
+    internal fun nextRevision(): Long = (allocateRevision?.invoke() ?: (revision + 1L)).also { revision = it }
     private var lastSeq: Long? = null
     private val quickControl = RemoteQuickControlProjection(nativeSessionId)
     val projectedQuickControl = quickControl.snapshot
@@ -405,9 +405,10 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     private val liveContent = mutableMapOf<String, AssistantContent>()
     private val codexContent = mutableMapOf<String, AssistantContent>()
     private val codexAgentMessages = mutableMapOf<String, StringBuilder>()
-    private val hiddenCodexItems = mutableSetOf<String>()
-    /** 记录行首先来自历史还是实时；无 seq 的实时流也不能被迟到历史回写。 */
+    internal val codexArchivePagination = CodexArchivePagination()
+    internal val hiddenCodexItems = CodexHiddenItems()
     private val rowHistorical = mutableMapOf<String, Boolean>()
+    internal fun hasLiveTimelineRow(id: String): Boolean = rowHistorical[id] == false
     private val rowSequences = mutableMapOf<String, Long>()
     private val rowOrderSequences = mutableMapOf<String, Long>()
     private data class PendingToolResult(
@@ -982,7 +983,6 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     }
 
     private fun currentTurn(source: Source): String? = if (source.historical) historicalTurnId else generationId
-
     private fun acceptNativeFrame(value: JsonValue, method: String, source: Source): List<VerifiedConversationEvent> {
         val params = value.at("params") ?: obj()
         if (RemoteBodyVisibility.isHidden(value) || !matchesTimelineNativeSession(params, nativeSessionId)) return emptyList()
@@ -1705,10 +1705,10 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
 
     private fun hideCodexItem(item: JsonValue, source: Source): List<VerifiedConversationEvent> {
         val id = item.nonBlankText("id") ?: return emptyList()
-        hiddenCodexItems += id
         codexAgentMessages.remove(id)
         codexContent.remove(id)
-        return hideTimelineRow(id, source, mayBeArchived = true)
+        val events = hideTimelineRow(id, source, mayBeArchived = true)
+        return hiddenCodexItems.remember(id, live = backend == "codex" && !source.historical, events = events)
     }
 
     private fun projectVisibleCodexItem(
@@ -1725,9 +1725,6 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         else -> emptyList()
     }
 
-    private fun allowsCodexItemBody(params: JsonValue, item: JsonValue): Boolean =
-        RemoteBodyVisibility.allowsAssistantBody(params) && RemoteBodyVisibility.allowsAssistantBody(item)
-
     private fun projectCodexAgentItem(
         params: JsonValue,
         item: JsonValue,
@@ -1736,11 +1733,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         turn: String?,
     ): List<VerifiedConversationEvent> {
         val id = item.requiredText("id")
-        if (!allowsCodexItemBody(params, item)) {
-            hiddenCodexItems += id
-            codexAgentMessages.remove(id)
-            return hideTimelineRow(id, source)
-        }
+        if (!allowsCodexItemBody(params, item)) return hideCodexItem(item, source)
         if (completed) codexAgentMessages.remove(id)
         return upsertCodexAgentText(id, item.text("text").orEmpty(), source, turn, streaming = !completed)
     }
@@ -1762,11 +1755,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         turn: String?,
     ): List<VerifiedConversationEvent> {
         val id = item.requiredText("id")
-        if (!allowsCodexItemBody(params, item)) {
-            hiddenCodexItems += id
-            codexContent.remove(id)
-            return hideTimelineRow(id, source)
-        }
+        if (!allowsCodexItemBody(params, item)) return hideCodexItem(item, source)
         val completeText = codexItemText(item)
         val content = if (completeText != null) replaceCodexReasoning(id, completeText)
             else codexContent.getOrPut(id) { AssistantContent() }
@@ -1971,7 +1960,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         mayBeArchived: Boolean = false,
         retractLiveBody: Boolean = false,
     ): List<VerifiedConversationEvent> {
-        if (source.historical && rowHistorical[id] == false && !retractLiveBody) return emptyList()
+        if (source.historical && hasLiveTimelineRow(id) && !retractLiveBody) return emptyList()
         liveContent.remove(id)
         // 历史分页和带原生消息身份的明确隐藏帧都可能指向当前投影尚未加载的存档。
         if (rows.remove(id) == null && !source.historical && !mayBeArchived) return emptyList()
@@ -2289,7 +2278,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 timelineSteps = newTimelineSteps,
                 generationId = message.generationId ?: generationId,
                 rawParts = null,
-            )
+            ).withCodexHistoricalPrefix(message, backend, source.historical, completed)
             rows[message.id] = confirmed
             VerifiedConversationEvent.TimelineUpsert(source.id("$eventId:${message.id}"), source.time, revision, confirmed)
         }
@@ -2385,6 +2374,12 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             presentationOrigin,
         ))
     }
+
+    internal fun projectArchiveAttachments(blocks: List<JsonValue>, row: TimelineMessage, revision: RemoteMediaRevision) =
+        extractMessageBlocks(
+            blocks, emptyList(), false, revision, row.id, row.orderSequence ?: 0L, row.generationId,
+            Source(historical = true, time = row.timestamp, historyRead = revision.historyRead),
+        ).parts.filterIsInstance<MessagePart.Attachment>()
 
     private data class ExtractedMessageContent(
         val parts: List<MessagePart>,
@@ -2577,7 +2572,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val nativeId = message.nonBlankText("id")
         val id = nativeId ?: seq?.let { "event-message:$it" } ?: throw RemoteSessionException("REMOTE_MESSAGE_ID_MISSING")
         if (persistentMessageSequence && seq != null && rowSequences[id]?.let { it > seq } == true) return emptyList()
-        if (source.historical && source.historyRead == null && rowHistorical[id] == false) return emptyList()
+        if (source.historical && source.historyRead == null && hasLiveTimelineRow(id)) return emptyList()
         if (seq != null) rowSequences[id] = seq
 
         val rowOrder = if (seq != null) {
@@ -3195,9 +3190,6 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
 private val ACP_CONTENT_AFTER_FAILURE_KINDS = setOf(
     "agent_message_chunk", "agent_message", "agent_thought_chunk", "agent_thought", "tool_call",
 )
-private val ATTACHMENT_BLOCK_TYPES = setOf("image", "file")
-private val TEXT_BLOCK_TYPES = setOf("text", "input_text", "output_text")
-private val ASSISTANT_BODY_BLOCK_TYPES = TEXT_BLOCK_TYPES + setOf("reasoning", "thinking", "thought")
 private val ASSISTANT_BODY_DELTA_TYPES = setOf("text-delta", "reasoning-delta", "thinking-delta", "thought-delta")
 
 private val TOOL_USE_BLOCK_TYPES = setOf(

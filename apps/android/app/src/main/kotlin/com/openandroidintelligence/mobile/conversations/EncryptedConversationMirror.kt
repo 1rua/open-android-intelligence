@@ -1,6 +1,7 @@
 package com.openandroidintelligence.mobile.conversations
 
 import android.content.Context
+import com.openandroidintelligence.conversation.data.remote.RemoteConversationRepository
 import com.openandroidintelligence.mobile.plugins.EncryptedDocuments
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
@@ -60,9 +61,6 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
     private fun isUserSender(sender: String?): Boolean =
         ContextInjectionFilter.classifySender(sender) == ContextInjectionFilter.SenderRole.USER
 
-    private fun isAssistantSender(sender: String?): Boolean =
-        ContextInjectionFilter.classifySender(sender) == ContextInjectionFilter.SenderRole.ASSISTANT
-
     init {
         documents.transaction {
             load()?.let { checkpoint ->
@@ -91,20 +89,6 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
     private fun str(o: JsonValue.JObject, key: String) = JsonFields.string(o,key) ?: error("MIRROR_CORRUPTED")
     private fun encode(value: Any?) = Json.canonical(Json.of(value)).toByteArray()
     private fun read(key: String) = documents.read(key)?.let { obj(Json.parse(it.decodeToString())) }
-    private fun encodeFailure(failure: ConversationFailure) = mapOf(
-        "origin" to failure.origin.name, "code" to failure.code, "message" to failure.message,
-        "reason" to failure.reason, "details" to failure.details, "rawText" to failure.rawText,
-    )
-    private fun decodeFailure(o: JsonValue.JObject): ConversationFailure? =
-        JsonFields.obj(JsonFields.field(o,"failure"))?.let { failure ->
-            val origin = JsonFields.string(failure,"origin")
-            ConversationFailure(
-                origin = ConversationFailureOrigin.entries.firstOrNull { it.name == origin } ?: ConversationFailureOrigin.UNKNOWN,
-                code = JsonFields.string(failure,"code"), message = JsonFields.string(failure,"message"),
-                reason = JsonFields.string(failure,"reason"), details = JsonFields.string(failure,"details"),
-                rawText = JsonFields.string(failure,"rawText"),
-            )
-        }
     private fun bodyOrigin(o: JsonValue.JObject): MessageBodyOrigin =
         JsonFields.string(o,"bodyOrigin")?.let { name -> MessageBodyOrigin.entries.firstOrNull { it.name == name } }
             ?: MessageBodyOrigin.UNVERIFIED
@@ -652,16 +636,6 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         row.bodyOrigin != MessageBodyOrigin.LOCAL_SUBMISSION &&
             projectionRetraction(id,row.id) >= row.bodyVisibilityRevision
 
-    /** 标记为不完整的行中，较新的附件修订不能替代正文通过校验时的修订。 */
-    private fun retractionVisibilityRevision(row: TimelineMessage?, recordedRevision: Long): Long = when {
-        row == null -> recordedRevision
-        row.hasUnverifiedBody || row.bodyOrigin == MessageBodyOrigin.UNVERIFIED -> row.bodyVisibilityRevision
-        else -> maxOf(recordedRevision,row.bodyVisibilityRevision)
-    }
-
-    private fun incompleteAssistantBody(row: TimelineMessage): Boolean = row.hasUnverifiedBody &&
-        !row.isDeleted && row.bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE && isAssistantSender(row.sender)
-
     /** 附件或工具更新无法解除已撤下正文的展示屏障。 */
     private fun incompleteBodyIsRetracted(id: String, row: TimelineMessage, previous: TimelineMessage?, pageRetraction: Long? = null): Boolean {
         if (!incompleteAssistantBody(row)) return false
@@ -677,7 +651,9 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
     ): TimelinePage = try {
         if (page.cursor == null) {
             val turnFileChangeReadVersion = withContext(ioDispatcher) { beginTurnFileChangeRead() }
-            commitTimeline(conversationId, repository.completeTimeline(conversationId), media, turnFileChangeReadVersion)
+            val remote = repository.completeTimeline(conversationId)
+            val codex = (repository as? RemoteConversationRepository)?.carrier?.backend == "codex"
+            commitTimeline(conversationId, remote, media, turnFileChangeReadVersion, allowCodexMirrorRecovery = codex)
         } else {
             projectHistoricalPage(conversationId, repository.timeline(conversationId, page))
         }
@@ -713,6 +689,20 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
 
     private fun projectionRetractionIds(id: String): List<String> =
         read("projection-retraction-index:$id")?.let { JsonFields.strings(it,"ids") }.orEmpty()
+
+    /** 按归档候选读取已核验的正文和撤回。 */
+    internal suspend fun readCodexArchiveEvidence(id: String, messageIds: Set<String>) =
+        withContext(ioDispatcher) { documents.transaction { documents.readCodexArchiveEvidence(id, messageIds, ::decodeMessage) } }
+
+    private fun activeProjectionRetractions(
+        id: String, messageIds: Collection<String>, findRow: (String) -> TimelineMessage?,
+    ): Map<String, Long> = messageIds.mapNotNull { messageId ->
+        val revision = projectionRetraction(id, messageId)
+        if (revision < 0L) return@mapNotNull null
+        val content = contentRevision(id, messageId)
+        val currentRevision = retractionVisibilityRevision(findRow(messageId), content.revision)
+        if (!content.tombstoned && !content.snapshotDeleted && revision >= currentRevision) messageId to revision else null
+    }.toMap()
 
     private fun retractProjection(id: String, retractions: Map<String, Long>) {
         if (retractions.isEmpty()) return
@@ -1033,13 +1023,9 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         val deletedIds = canonical.deletedMessageIds + canonical.messages.filter { it.isDeleted ||
             contentRevision(conversationId,it.id).snapshotDeleted }.map { it.id }
         val archivedRows by lazy { timeline(conversationId)?.messages.orEmpty().associateBy { it.id } }
-        val retractions = (rows.keys + projectionRetractionIds(conversationId)).mapNotNull { id ->
-            val revision = projectionRetraction(conversationId,id)
-            if (revision < 0L || id in deletedIds) return@mapNotNull null
-            val content = contentRevision(conversationId,id)
-            val currentRevision = retractionVisibilityRevision(rows[id] ?: archivedRows[id],content.revision)
-            if (!content.tombstoned && !content.snapshotDeleted && revision >= currentRevision) id to revision else null
-        }.toMap()
+        val retractions = activeProjectionRetractions(conversationId, rows.keys + projectionRetractionIds(conversationId) - deletedIds) {
+            rows[it] ?: archivedRows[it]
+        }
         val visible = rows.values.filterNot { it.id in deletedIds || isTombstoned(conversationId,it.id) ||
             (it.id in retractions && it.bodyOrigin != MessageBodyOrigin.LOCAL_SUBMISSION) }
             .map { settleFailedStreamingRow(conversationId,withDurableStatus(conversationId,it)) }
@@ -1149,7 +1135,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         }
     }
     override suspend fun loadTimeline(conversationId: String): TimelinePage? = withContext(ioDispatcher) {
-        val page = timeline(conversationId)
+        val page = readStoredTimeline(conversationId, reportLocalFailure = true)
         if (page == null && loadSendAtoms(conversationId).isEmpty() && legacySent(conversationId).isEmpty() &&
             projectionRetractionIds(conversationId).isEmpty() && readTurnFileChanges(conversationId).isEmpty()) null
         else mergeTimeline(conversationId, page ?: TimelinePage(emptyList(), null, hasCompleteHistory = false))
@@ -1180,10 +1166,15 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         page: TimelinePage,
         media: HistoricalMediaPort?,
         turnFileChangeReadVersion: Long? = null,
+        allowCodexMirrorRecovery: Boolean = false,
     ): TimelinePage = withContext(ioDispatcher) {
-        saveTimeline(conversationId, page, turnFileChangeReadVersion)
-        val result = mergeTimeline(conversationId,timeline(conversationId) ?: page)
-        if (media != null) applyPendingMediaTransitions(media)
+        val (result, persisted) = synchronized(this@EncryptedConversationMirror) {
+            documents.commitTimelineWithRecovery(conversationId, page, allowCodexMirrorRecovery, ::decodeMessage) {
+                saveTimeline(conversationId, page, turnFileChangeReadVersion)
+                mergeTimeline(conversationId, timeline(conversationId) ?: page)
+            }
+        }
+        if (persisted && media != null) applyPendingMediaTransitions(media)
         result
     }
     suspend fun removeDeletedMedia(conversationId: String,messageId: String,media: HistoricalMediaPort?) = withContext(ioDispatcher) {
@@ -1316,11 +1307,18 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
             deletedMessageIds=canonical.deletedMessageIds + previous?.deletedMessageIds.orEmpty() + canonical.messages.filter { it.isDeleted }.map { it.id }))
         turnFileChanges.saveHistory(id, page.turnFileChanges, turnFileChangeReadVersion)
     }
-    @Synchronized fun timeline(id: String): TimelinePage? =
-        if (isConversationDeleted(id)) null else read("timeline:$id")?.let { document ->
-            val page = decodeTimeline(document)
-            page.copy(messages = page.messages.map { settleFailedStreamingRow(id, it) })
-        }
+    fun timeline(id: String): TimelinePage? = readStoredTimeline(id)
+
+    @Synchronized private fun readStoredTimeline(id: String, reportLocalFailure: Boolean = false): TimelinePage? {
+        if (isConversationDeleted(id)) return null
+        val page = try {
+            read("timeline:$id")?.let(::decodeTimeline)
+        } catch (failure: MirrorRecordCorruptionException) {
+            if (reportLocalFailure) throw LocalTimelineCorruptionException(failure)
+            throw failure
+        } ?: return null
+        return page.copy(messages = page.messages.map { settleFailedStreamingRow(id, it) })
+    }
     @Synchronized fun apply(event: VerifiedConversationEvent): Unit = documents.transaction {
         if (eventConversationId(event)?.let(::isConversationDeleted) == true && event !is VerifiedConversationEvent.ConversationsChanged) {
             return@transaction

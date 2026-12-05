@@ -5,6 +5,8 @@ import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
 import kotlinx.coroutines.CancellationException
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
@@ -44,7 +46,7 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
                     "data" to Base64.getEncoder().encodeToString(bytes.copyOfRange(from, minOf(from + CHUNK_BYTES, bytes.size)))))
             }
             beforeDispatch?.invoke()
-            val result = rpc.invoke("$prefix.transfer.commit", obj("transferId" to id), timeoutMs = timeoutMs)
+            val result = commitTransfer(id, envelope, timeoutMs)
             if (result.text("kind") == "inline") return result.at("response")?.unwrapJsonRpc() ?: JsonValue.JNull
             val response = try {
                 if (result.text("transferId") != id) throw RemoteSessionException("REMOTE_INVALID_TRANSFER")
@@ -64,18 +66,30 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
         }
     }
 
+    private suspend fun commitTransfer(id: String, envelope: JsonValue.JObject, timeoutMs: Long): JsonValue = try {
+        rpc.invoke("$prefix.transfer.commit", obj("transferId" to id), timeoutMs = timeoutMs)
+    } catch (failure: RemoteRpcException) {
+        if (prefix != "agent.acp" || envelope.text("method") != "session/prompt" ||
+            envelope.at("params")?.text("backend") != "antigravity" || failure.code != "TRANSFER_NOT_FOUND" ||
+            failure.origin != RemoteRpcFailureOrigin.REMOTE || failure.deliveryOutcome != RemoteDeliveryOutcome.REJECTED
+        ) throw failure
+        // 固定 Host eef232d2 查不到入站分块时在 callDomain 前拒绝提交，提示词尚未发出。
+        throw RemoteRpcException(failure.code, RemoteDeliveryOutcome.NOT_SENT, failure.origin, failure.diagnostic)
+            .apply { initCause(failure) }
+    }
+
     suspend fun readTransfer(descriptor: JsonValue): JsonValue {
         val id = descriptor.requiredText("transferId")
-        val total = descriptor.number("totalBytes")?.takeIf { it in 1..MAX_BYTES.toLong() }?.toInt()
+        val total = descriptor.transferNumber("totalBytes")?.takeIf { it in 1..MAX_BYTES.toLong() }?.toInt()
             ?: throw RemoteSessionException("REMOTE_INVALID_TRANSFER")
-        if (descriptor.text("kind") != "chunked" || descriptor.number("totalChunks") != chunks(total).toLong()) {
+        if (descriptor.text("kind") != "chunked" || descriptor.transferNumber("totalChunks") != chunks(total).toLong()) {
             throw RemoteSessionException("REMOTE_INVALID_TRANSFER")
         }
         val response = ByteArray(total)
         try {
             repeat(chunks(total)) { index ->
                 val part = rpc.invoke("$prefix.transfer.read", obj("transferId" to id, "index" to index))
-                if (part.text("transferId") != id || part.number("index") != index.toLong()) {
+                if (part.text("transferId") != id || part.transferNumber("index") != index.toLong()) {
                     throw RemoteSessionException("REMOTE_INVALID_TRANSFER")
                 }
                 val encoded = part.requiredText("data")
@@ -148,6 +162,13 @@ internal class RemoteCarrierWire(private val rpc: RemoteRpcChannel, private val 
         internal const val MAX_BYTES = 288 * 1024 * 1024
         private fun chunks(bytes: Int) = (bytes + CHUNK_BYTES - 1) / CHUNK_BYTES
     }
+}
+
+/** 分片字段必须是可无损转为整数的 JSON 数值。 */
+private fun JsonValue.transferNumber(key: String): Long? = try {
+    number(key)
+} catch (failure: ArithmeticException) {
+    throw RemoteSessionException("REMOTE_INVALID_TRANSFER").apply { initCause(failure) }
 }
 
 private fun JsonValue.unwrapJsonRpc(): JsonValue {
