@@ -2,6 +2,7 @@
 
 > [!WARNING]
 > 本文已于 2026-08-24 被 [Open Android Intelligence 模块化插件架构规格](./2026-08-24-modular-plugin-architecture.md) 取代，仅保留历史背景。独立 Device Bridge、Tailscale 默认链路和 App 内建能力不再是当前架构要求。
+> 2026-12-04 更新第 11.3 节历史规则中的确认方式，继续绑定参数与实际订阅并防止重复派发。见[短信发送策略](2026-12-04-device-capability-authorization-ui-and-sms-send.md#短信发送)。
 
 - 日期：2026-08-08
 - 修订日期：2026-08-09

@@ -5,9 +5,11 @@ import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import JSZip from "jszip";
 import { ed25519 } from "@noble/curves/ed25519.js";
+import { buildReferencePlugins } from "../src/build-references.js";
 import { buildBundledPlugins } from "../src/bundled-plugins.js";
 import { base64urlToBytes, buildSignatureInput } from "../src/build-package.js";
 import { FIXTURE_SEED } from "../src/reference-build-policy.js";
+import { retainTestDirectory } from "./safe-test-files.js";
 
 // 仅含 ABI 导出的桩模块，供打包测试使用；运行时回归测试才用真实编译的 Rust/WASM。
 function abiModule(): Uint8Array {
@@ -34,15 +36,8 @@ const EXPECTED = [
     wasm: "sms.wasm",
     output: "sms.alp",
     id: "org.openandroidintelligence.sms",
-    kernelPrimitives: [
-      "kernel.sms.read",
-      "kernel.scheduler.set",
-      "kernel.scheduler.read",
-      "kernel.scheduler.cancel",
-      "kernel.background.run",
-      "kernel.sms.send",
-    ],
-    schemas: ["sms.json", "sms-schedule.json", "sms-job-status.json", "sms-cancel.json", "sms-send.json"],
+    kernelPrimitives: ["kernel.sms.read", "kernel.sms.send"],
+    schemas: ["sms.json", "sms-send.json"],
   },
   {
     directory: "call-log",
@@ -77,7 +72,7 @@ async function setupFakeRepository(): Promise<string> {
       abiModule(),
     );
   }
-  for (const schema of ["notifications.json", "sms.json", "sms-schedule.json", "sms-job-status.json", "sms-cancel.json", "sms-send.json", "call-log.json", "screen-read.json", "screen-capture.json", "screen-control.json"]) {
+  for (const schema of EXPECTED.flatMap((plugin) => [...plugin.schemas])) {
     await writeFile(join(root, "plugins/schemas", schema), await readFile(join(sourceRoot, "plugins/schemas", schema)));
   }
   return root;
@@ -147,4 +142,35 @@ describe("bundled plugin packages delivered in Full APKs", () => {
       await rename(root, join(trash, basename(root)));
     }
   });
+});
+
+it("signs only current SMS schemas even when the previous build left retired schemas", async () => {
+  const root = await setupFakeRepository();
+  try {
+    const sms = EXPECTED[1];
+    const seed = randomBytes(32);
+    const seedFile = join(root, "seed");
+    await writeFile(seedFile, seed, { mode: 0o600 });
+    const oldSchemas = join(root, "plugins/dist/.staging", sms.id, "schemas");
+    await mkdir(oldSchemas, { recursive: true });
+    for (const name of ["sms-schedule.json", "sms-job-status.json", "sms-cancel.json"]) {
+      await writeFile(join(oldSchemas, name), "{}");
+    }
+
+    await buildReferencePlugins(root, false, seedFile);
+
+    const zip = await JSZip.loadAsync(await readFile(join(root, "plugins/dist", `${sms.id}-1.0.0.alp`)));
+    const manifestBytes = await zip.file("manifest.json")!.async("uint8array");
+    const source = JSON.parse(await readFile(join(root, "plugins/sms/manifest.json"), "utf8"));
+    const manifest = JSON.parse(new TextDecoder().decode(manifestBytes));
+    expect(manifest.capabilities).toEqual(source.capabilities);
+    expect(manifest.security.background).toEqual(source.security.background);
+    const schemaNames = sms.schemas.map((name) => `schemas/${name}`);
+    expect(Object.keys(zip.files).filter((name) => name.startsWith("schemas/")).sort()).toEqual([...schemaNames].sort());
+    const filesBytes = await zip.file("files.json")!.async("uint8array");
+    const signature = base64urlToBytes((await zip.file("signature.ed25519")!.async("text")).trim());
+    expect(ed25519.verify(signature, buildSignatureInput(manifestBytes, filesBytes), ed25519.getPublicKey(seed))).toBe(true);
+  } finally {
+    await retainTestDirectory(root);
+  }
 });

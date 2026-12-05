@@ -1,5 +1,9 @@
 package com.openandroidintelligence.gateway.remote.transport
 
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog.RtcWarning
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
+import com.openandroidintelligence.gateway.remote.rpc.closeRemoteConnectionResources
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -138,7 +142,9 @@ class RtcDataChannelTransport(
         RtcCarrierStats(currentState, !closed && currentState == RtcChannelState.OPEN, sentBytes, receivedBytes)
     }
 
-    override fun close() { closeWithCode("RTC_CLOSED") }
+    override fun close() {
+        closeWithCode("RTC_CLOSED", propagateCancellation = true)
+    }
 
     private suspend fun sendFrames(ciphertexts: List<ByteArray>) {
         try {
@@ -191,7 +197,7 @@ class RtcDataChannelTransport(
 
     private fun isClosed(): Boolean = synchronized(lock) { closed }
 
-    private fun closeWithCode(code: String) {
+    private fun closeWithCode(code: String, propagateCancellation: Boolean = false) {
         val callbacks = synchronized(lock) {
             if (closed) return
             closed = true
@@ -207,13 +213,35 @@ class RtcDataChannelTransport(
         }
         sends.close()
         // native 清理不在载体锁内进行，注销 observer 后再关闭并释放 native channel。
-        try { port.observe(null) } catch (_: Exception) { }
-        try { port.close() } catch (_: Exception) { }
-        job.cancel()
-        callbacks.forEach { callback -> try { callback(code) } catch (_: Exception) { } }
+        val notifications = callbacks.map { callback ->
+            { runRtcCloseStep(RtcWarning.RTC_CLOSE_CALLBACK_FAILED, propagateCancellation) { callback(code) } }
+        }
+        closeRemoteConnectionResources(
+            { runRtcCloseStep(RtcWarning.RTC_PORT_UNREGISTER_FAILED, propagateCancellation) { port.observe(null) } },
+            { runRtcCloseStep(RtcWarning.RTC_PORT_CLOSE_FAILED, propagateCancellation, port::close) },
+            { job.cancel() },
+            *notifications.toTypedArray(),
+        )
     }
 
     companion object { const val CHANNEL_LABEL = "dsh" }
+}
+
+/** 自动关闭将同步清理异常记为固定诊断，保留触发关闭的错误或任务取消原因。 */
+internal fun runRtcCloseStep(
+    failureCode: RtcWarning,
+    propagateCancellation: Boolean = true,
+    action: () -> Unit,
+) {
+    try {
+        closeRemoteConnectionResources(action)
+    } catch (failure: CancellationException) {
+        if (propagateCancellation) throw failure
+        GatewayLog.rtcWarning(failureCode)
+    } catch (failure: RemoteRpcException) {
+        if (failure.code != "CONNECTION_CLEANUP_FAILED") throw failure
+        GatewayLog.rtcWarning(failureCode)
+    }
 }
 
 data class RtcCarrierStats(val state: RtcChannelState, val connected: Boolean, val bytesSent: Long, val wireBytesReceived: Long)

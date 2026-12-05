@@ -11,7 +11,6 @@ import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.kernel.*
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import org.junit.Assert.*
 import org.junit.Test
@@ -19,7 +18,6 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
-import java.util.Base64
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [31, 32, 33, 34, 35, 36], application = Application::class)

@@ -1,14 +1,21 @@
 package com.openandroidintelligence.gateway.remote.facade
 
+import com.openandroidintelligence.control.ScreenControlLeaseManager
+import com.openandroidintelligence.control.ScreenEffectNotStartedException
 import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
 
 class PhoneControlBusTest {
     private class Ledger : ControlMetadataLedger {
@@ -23,6 +30,9 @@ class PhoneControlBusTest {
         "op" to "plugin.invoke", "args" to mapOf("pluginId" to "sms", "capabilityId" to "query@1.0.0", "method" to "query", "params" to mapOf("text" to text))))))
     private fun cancel(id: String, target: String) = ControlRequestParser.parse(Json.canonical(Json.of(mapOf("request_id" to id,
         "op" to "request.cancel", "args" to mapOf("targetRequestId" to target)))))
+    private fun screen(id: String) = ControlRequestParser.parse("""{
+        "request_id":"$id", "op":"ui.global_action", "args":{"snapshotId":"snapshot", "globalAction":"home"}
+    }""")
     private open class Executor : PhoneControlExecutor {
         override fun requireCurrentAccess(access: ControlAccessBinding) = Unit
         val calls = mutableListOf<String>()
@@ -42,6 +52,142 @@ class PhoneControlBusTest {
     private fun eventRequestId(record: JsonValue.JObject) = JsonFields.string(eventData(record), "request_id")
     private fun streamTypes(record: JsonValue.JObject) = JsonFields.objects(eventData(record), "stream").mapNotNull {
         JsonFields.string(JsonFields.obj(JsonFields.field(it, "chunk")), "type")
+    }
+
+    private fun assertCompletedWithoutObservation(receipt: JsonValue.JObject?) {
+        assertEquals("completed", JsonFields.string(receipt, "state"))
+        assertEquals("succeeded", JsonFields.string(JsonFields.obj(JsonFields.field(receipt, "execution")), "status"))
+        assertEquals(false, JsonFields.bool(receipt, "resultAvailable"))
+        assertEquals(JsonValue.JNull, JsonFields.field(receipt, "error"))
+        for (field in listOf("result", "ui", "artifacts")) assertNull(JsonFields.field(receipt, field))
+    }
+
+    @Test fun 插件或窗口异常只结束当前请求并保留其他请求与连接() = runTest {
+        val ledger = Ledger()
+        val owner = access()
+        val executor = object : Executor() {
+            override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation): PhoneControlResult {
+                if (context.scope.requestId == "bad-before-dispatch") throw AssertionError("私有窗口参数")
+                if (context.scope.requestId == "bad-after-dispatch-1") {
+                    context.beforeDispatch()
+                    throw LinkageError("私有插件路径")
+                }
+                return super.execute(context, operation)
+            }
+        }
+        val bus = PhoneControlBus(this, ledger, executor, phoneFacadeTestStrings)
+        val task = bus.create(owner)
+        val second = bus.create(owner)
+        bus.submit(owner, task, request("bad-before-dispatch"))
+        bus.submit(owner, task, request("bad-after-dispatch-1"))
+        bus.submit(owner, task, request("healthy-after-errors"))
+        bus.submit(owner, second, request("healthy-other-session"))
+        runCurrent()
+        val receipts = ledger.rows.values.associateBy { it.requestId }
+        assertEquals(ControlExecutionStatus.NOT_STARTED, receipts.getValue("bad-before-dispatch").execution)
+        assertEquals("CONTROL_EXECUTION_FAILED", receipts.getValue("bad-before-dispatch").errorCode)
+        assertEquals(ControlRequestState.OUTCOME_UNKNOWN, receipts.getValue("bad-after-dispatch-1").state)
+        assertEquals(ControlRequestState.COMPLETED, receipts.getValue("healthy-after-errors").state)
+        assertEquals(ControlRequestState.COMPLETED, receipts.getValue("healthy-other-session").state)
+        assertFalse(Json.canonical(bus.history(owner, task)).contains("私有"))
+    }
+
+    @Test fun 首次结算存储异常后仍保留本机拒绝与决定事件() = runTest {
+        val rows = Ledger()
+        val ledger = object : ControlMetadataLedger {
+            private var fail = true
+            override fun <T> transaction(change: (MutableMap<String, ControlRequestMetadata>) -> T): T = rows.transaction { next ->
+                change(next).also {
+                    if (fail && next.values.any { it.errorCode == "LOCAL_USER_REJECTED" }) {
+                        fail = false
+                        error("模拟结算写入失败")
+                    }
+                }
+            }
+        }
+        val owner = access()
+        val executor = object : Executor() {
+            override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation): PhoneControlResult {
+                context.awaitingConfirmation(true)
+                throw ControlRequestException("LOCAL_USER_REJECTED")
+            }
+        }
+        val bus = PhoneControlBus(this, ledger, executor, phoneFacadeTestStrings)
+        val task = bus.create(owner)
+        val req = request("local-decline-retry-01")
+        bus.submit(owner, task, req)
+        runCurrent()
+        assertEquals("LOCAL_USER_REJECTED", rows.rows.values.single { it.requestId == req.requestId }.errorCode)
+        assertEquals(1, records(bus.history(owner, task)).count { eventType(it) == "approval/decided" })
+    }
+
+    @Test fun 大账本目录仅访问已发布快照且可复用无变化投影() = runTest {
+        val owner = access()
+        val ledger = object : ControlMetadataLedger {
+            var snapshots = 0
+            var writes = 0
+            private var rows = (1..800).associate { index ->
+                val row = ControlRequestMetadata(owner.principal.storageKey, "archived-$index", "old-task", "plugin.invoke",
+                    "摘要", ControlRequestState.COMPLETED, ControlExecutionStatus.SUCCEEDED)
+                row.key to row
+            }
+            override fun <T> read(query: (Map<String, ControlRequestMetadata>) -> T): T {
+                snapshots++
+                return query(rows)
+            }
+            override fun <T> transaction(change: (MutableMap<String, ControlRequestMetadata>) -> T): T {
+                writes++
+                val next = rows.toMutableMap()
+                return change(next).also { rows = next.toMap() }
+            }
+        }
+        val bus = PhoneControlBus(this, ledger, Executor(), phoneFacadeTestStrings)
+        repeat(24) { bus.create(owner, "task-$it") }
+        val firstDirectory = bus.sessions(owner)
+        val firstProjection = bus.controlProjections(owner)
+        val reads = ledger.snapshots
+        val writes = ledger.writes
+        assertEquals(25, firstDirectory.size)
+        repeat(4) {
+            assertSame(firstDirectory, bus.sessions(owner))
+            assertSame(firstProjection, bus.controlProjections(owner))
+        }
+        assertEquals(writes, ledger.writes)
+        assertEquals(8, ledger.snapshots - reads)
+        bus.submit(owner, "task-0", request("fresh-visible-row-01"))
+        runCurrent()
+        assertNotSame(firstProjection, bus.controlProjections(owner))
+    }
+
+    @Test fun 本机拒绝会结束审批观察且从未进入执行栅栏() = runTest {
+        val decision = CompletableDeferred<Unit>()
+        val executor = object : Executor() {
+            override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation): PhoneControlResult {
+                context.awaitingConfirmation(true)
+                decision.await()
+                throw ControlRequestException("LOCAL_USER_REJECTED")
+            }
+        }
+        val ledger = Ledger()
+        val owner = access()
+        val bus = PhoneControlBus(this, ledger, executor, phoneFacadeTestStrings)
+        val task = bus.create(owner)
+        val pending = request("local-rejected-001")
+        bus.submit(owner, task, pending)
+        runCurrent()
+        assertEquals(ControlRequestState.AWAITING_CONFIRMATION, ledger.rows.values.last().state)
+
+        decision.complete(Unit)
+        runCurrent()
+        val related = records(bus.history(owner, task)).filter { eventRequestId(it) == pending.requestId }
+        assertEquals(listOf("turn/start", "approval/asked", "approval/decided", "assistant/message", "turn/end"), related.map(::eventType))
+        assertEquals(JsonFields.string(eventData(related[1]), "id"), JsonFields.string(eventData(related[2]), "id"))
+        assertEquals(true, JsonFields.bool(eventData(related[2]), "localOnly"))
+        val row = ledger.rows.values.last()
+        assertEquals(ControlRequestState.DENIED, row.state)
+        assertEquals(ControlExecutionStatus.NOT_STARTED, row.execution)
+        assertEquals("LOCAL_USER_REJECTED", row.errorCode)
+        assertFalse(row.executionFence)
     }
 
     @Test fun connectionClosedBeforeTurnPublishesMinimalClosedHistoryForSuccessorAccess() = runTest {
@@ -135,6 +281,188 @@ class PhoneControlBusTest {
         assertTrue(text.contains("REMOTE_CONNECTION_CLOSED"))
         assertFalse(Json.canonical(page).contains(secret))
         assertEquals(ControlRequestState.OUTCOME_UNKNOWN, ledger.rows.values.single { it.requestId == request.requestId }.state)
+    }
+
+    @Test fun 动作已确认但观察等待时断线会结束观察且重连只读到成功事实() = runTest {
+        val original = access()
+        val successor = original.copy(connectionId = "screen-successor", connectionGeneration = 2)
+        var originalCurrent = true
+        val observation = CompletableDeferred<PhoneControlResult>()
+        var observationStopped = false
+        val cancelled = mutableListOf<ControlRequestScope>()
+        val executor = object : Executor() {
+            override fun requireCurrentAccess(access: ControlAccessBinding) {
+                if (access == original && !originalCurrent) throw ControlRequestException("REMOTE_AUTHORIZATION_CHANGED")
+            }
+            override fun cancel(scope: ControlRequestScope) { cancelled += scope }
+            override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation): PhoneControlResult {
+                context.beforeDispatch()
+                calls += context.scope.requestId
+                context.confirmScreenEffect()
+                return try { observation.await() } finally { observationStopped = true }
+            }
+        }
+        val ledger = Ledger()
+        val bus = PhoneControlBus(this, ledger, executor, phoneFacadeTestStrings)
+        val task = bus.create(original)
+        val request = screen("screen-confirmed-close-01")
+        bus.submit(original, task, request)
+        runCurrent()
+        assertEquals(ControlRequestState.RUNNING, ledger.rows.values.last().state)
+
+        originalCurrent = false
+        bus.connectionClosed(original)
+        runCurrent()
+        val receipt = JsonFields.obj(bus.receipt(successor, task, request.requestId))
+        assertCompletedWithoutObservation(receipt)
+        assertTrue(observationStopped)
+        assertEquals(listOf(request.requestId), cancelled.map { it.requestId })
+        assertTrue(ledger.rows.values.last().screenEffectConfirmed)
+
+        bus.connectionClosed(original)
+        assertEquals(receipt, bus.submit(successor, task, request))
+        runCurrent()
+        val events = records(bus.history(successor, task)).filter { eventRequestId(it) == request.requestId }
+        assertEquals(listOf("turn/start", "assistant/message", "turn/end"), events.map(::eventType))
+        val message = JsonFields.obj(JsonFields.field(eventData(events[1]), "message"))
+        assertEquals(Json.canonical(requireNotNull(receipt)), JsonFields.string(JsonFields.objects(message, "content").single(), "text"))
+        assertEquals(listOf(request.requestId), executor.calls)
+    }
+
+    @Test fun 断线先于确认落账时使用租约已记录的成功事实() = runTest {
+        val original = access()
+        val successor = original.copy(connectionId = "screen-successor", connectionGeneration = 2)
+        val request = screen("screen-confirmed-before-ledger")
+        val leases = ScreenControlLeaseManager({ 1_000_000L }, testScheduler.timeSource)
+        val ready = CompletableDeferred<Unit>()
+        var originalCurrent = true
+        val executor = object : Executor() {
+            override fun requireCurrentAccess(access: ControlAccessBinding) {
+                if (access == original && !originalCurrent) throw ControlRequestException("REMOTE_AUTHORIZATION_CHANGED")
+            }
+            override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation): PhoneControlResult =
+                leases.withLease(context.scope.requestId, 1_060_000L, {}, recordDispatch = context.beforeDispatch,
+                    effectConfirmation = context.screenEffectConfirmation) { lease ->
+                    lease.dispatchSystemEffect { calls += context.scope.requestId; true }
+                    lease.confirmSystemEffect()
+                    ready.complete(Unit)
+                    awaitCancellation()
+                }
+        }
+        val ledger = Ledger()
+        val bus = PhoneControlBus(this, ledger, executor, phoneFacadeTestStrings)
+        val task = bus.create(original)
+        bus.submit(original, task, request)
+        runCurrent()
+        assertTrue(ready.isCompleted)
+        assertFalse(ledger.rows.values.last().screenEffectConfirmed)
+
+        originalCurrent = false
+        bus.connectionClosed(original)
+        runCurrent()
+        val receipt = JsonFields.obj(bus.receipt(successor, task, request.requestId))
+        assertCompletedWithoutObservation(receipt)
+        assertTrue(ledger.rows.values.last().screenEffectConfirmed)
+        assertEquals(receipt, bus.submit(successor, task, request))
+        assertEquals(listOf(request.requestId), executor.calls)
+    }
+
+    @Test fun 动作确认后取消和急停保留成功且忽略迟到的观察结果() = runTest {
+        val owner = access()
+        for (interrupt in listOf("request.cancel", "session/cancel", "emergencyStop")) {
+            val request = screen("screen-confirmed-interrupt-01")
+            val pending = CompletableDeferred<Continuation<PhoneControlResult>>()
+            val bytes = "仅用于检验迟到观察".encodeToByteArray()
+            val late = PhoneControlResult(ControlValue.Object(mapOf("performed" to ControlValue.Boolean(true))),
+                artifacts = listOf(ControlArtifact("late-observation", "text/plain", "v1", bytes)),
+                ui = ControlValue.Object(mapOf("snapshotId" to ControlValue.Text("late-snapshot"))))
+            var cancelled = 0
+            val executor = object : Executor() {
+                override fun cancel(scope: ControlRequestScope) { cancelled++ }
+                override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation): PhoneControlResult {
+                    context.beforeDispatch()
+                    context.confirmScreenEffect()
+                    return suspendCoroutine { pending.complete(it) }
+                }
+            }
+            val bus = PhoneControlBus(this, Ledger(), executor, phoneFacadeTestStrings)
+            val task = bus.create(owner)
+            bus.submit(owner, task, request)
+            runCurrent()
+            assertTrue(pending.isCompleted)
+            try {
+                when (interrupt) {
+                    "request.cancel" -> bus.submit(owner, task, cancel("cancel-confirmed-001", request.requestId))
+                    "session/cancel" -> bus.cancelTask(owner, task)
+                    else -> bus.emergencyStop()
+                }
+                assertCompletedWithoutObservation(JsonFields.obj(bus.receipt(owner, task, request.requestId)))
+            } finally {
+                pending.await().resume(late)
+            }
+            runCurrent()
+            assertCompletedWithoutObservation(JsonFields.obj(bus.receipt(owner, task, request.requestId)))
+            assertEquals(1, cancelled)
+            assertTrue(bytes.all { it == 0.toByte() })
+            assertThrows(ControlRequestException::class.java) { bus.artifact(owner, task, "late-observation") }
+        }
+    }
+
+    @Test fun 动作确认回调要求屏幕派发标记且先落账的取消终态保持有效() = runTest {
+        val owner = access()
+        val missingFence = screen("confirm-no-fence-001")
+        val plugin = request("confirm-via-plugin-01")
+        val terminal = screen("confirm-after-cancel-01")
+        val captured = CompletableDeferred<() -> Unit>()
+        val executor = object : Executor() {
+            override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation): PhoneControlResult {
+                if (context.scope.requestId != missingFence.requestId) context.beforeDispatch()
+                if (context.scope.requestId == terminal.requestId) {
+                    captured.complete(context.confirmScreenEffect)
+                    CompletableDeferred<Unit>().await()
+                }
+                context.confirmScreenEffect()
+                error("无派发标记或非屏幕操作不能确认")
+            }
+        }
+        val ledger = Ledger()
+        val bus = PhoneControlBus(this, ledger, executor, phoneFacadeTestStrings)
+        val task = bus.create(owner)
+        for (request in listOf(missingFence, plugin, terminal)) {
+            bus.submit(owner, task, request)
+            runCurrent()
+        }
+        bus.submit(owner, task, cancel("cancel-before-confirm-01", terminal.requestId))
+        runCurrent()
+        val late = captured.await()
+        assertEquals("CONTROL_REQUEST_CANCELLED", assertThrows(ControlRequestException::class.java) { late() }.code)
+        val rows = ledger.rows.values.associateBy { it.requestId }
+        assertEquals("CONTROL_EXECUTION_FENCE_REQUIRED", rows.getValue(missingFence.requestId).errorCode)
+        assertEquals("SCREEN_EXECUTION_SCOPE_REQUIRED", rows.getValue(plugin.requestId).errorCode)
+        assertEquals("CONTROL_REQUEST_CANCELLED", rows.getValue(terminal.requestId).errorCode)
+        assertEquals(ControlRequestState.OUTCOME_UNKNOWN, rows.getValue(terminal.requestId).state)
+        assertFalse(rows.values.any { it.screenEffectConfirmed })
+    }
+
+    @Test fun 动作确认后观察顺利完成仍交付完整结果() = runTest {
+        val owner = access()
+        val executor = object : Executor() {
+            override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation): PhoneControlResult {
+                context.beforeDispatch()
+                context.confirmScreenEffect()
+                return PhoneControlResult(ControlValue.Object(mapOf("performed" to ControlValue.Boolean(true))),
+                    ui = ControlValue.Object(mapOf("snapshotId" to ControlValue.Text("snapshot-after-action"))))
+            }
+        }
+        val bus = PhoneControlBus(this, Ledger(), executor, phoneFacadeTestStrings)
+        val task = bus.create(owner)
+        val request = screen("screen-confirmed-observed-01")
+        bus.submit(owner, task, request)
+        runCurrent()
+        val receipt = JsonFields.obj(bus.receipt(owner, task, request.requestId))
+        assertEquals("completed", JsonFields.string(receipt, "state"))
+        assertEquals(true, JsonFields.bool(receipt, "resultAvailable"))
+        assertEquals("snapshot-after-action", JsonFields.string(JsonFields.obj(JsonFields.field(receipt, "ui")), "snapshotId"))
     }
 
     @Test fun 成功已提交但发布时连接失权仍能在重连后读到终态() = runTest {
@@ -238,6 +566,42 @@ class PhoneControlBusTest {
         bus.submit(access(), task, request("missing-fence-000001")); runCurrent()
         val result = Json.canonical(bus.receipt(access(), task, "missing-fence-000001"))
         assertTrue(result.contains("CONTROL_EXECUTION_FENCE_REQUIRED")); assertFalse(result.contains("\"state\":\"completed\""))
+    }
+
+    @Test fun 只有未结算屏幕动作的未派发证据才能覆盖未知推断() = runTest {
+        val owner = access()
+        lateinit var bus: PhoneControlBus
+        val executor = object : Executor() {
+            override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation): PhoneControlResult {
+                context.beforeDispatch()
+                when (context.scope.requestId) {
+                    "effect-untyped-0001" -> throw ControlRequestException("LOCAL_AUTHORIZATION_CHANGED")
+                    "effect-cancellation" -> throw CancellationException()
+                    "effect-terminal-0001" -> bus.submit(owner, context.scope.task.taskSessionId,
+                        cancel("cancel-effect-terminal", "effect-terminal-0001"))
+                }
+                throw ScreenEffectNotStartedException("LOCAL_AUTHORIZATION_CHANGED")
+            }
+        }
+        val ledger = Ledger()
+        bus = PhoneControlBus(this, ledger, executor, phoneFacadeTestStrings)
+        val task = bus.create(owner)
+        for (request in listOf(screen("effect-proven-0001"), screen("effect-untyped-0001"), screen("effect-cancellation"),
+            screen("effect-terminal-0001"), request("effect-plugin-0001"))) {
+            bus.submit(owner, task, request)
+            runCurrent()
+            val row = ledger.rows.values.single { it.requestId == request.requestId }
+            val proven = request.requestId == "effect-proven-0001"
+            assertEquals(request.requestId, if (proven) ControlRequestState.DENIED else ControlRequestState.OUTCOME_UNKNOWN, row.state)
+            assertEquals(if (proven) ControlExecutionStatus.NOT_STARTED else ControlExecutionStatus.UNKNOWN, row.execution)
+            assertTrue(row.executionFence)
+            val code = when (request.requestId) {
+                "effect-terminal-0001" -> "CONTROL_REQUEST_CANCELLED"
+                "effect-plugin-0001", "effect-cancellation" -> "CONTROL_EXECUTION_FAILED"
+                else -> "LOCAL_AUTHORIZATION_CHANGED"
+            }
+            assertEquals(code, row.errorCode)
+        }
     }
 
     @Test fun smsEffectConsumesThePersistedFenceOnceAndKeepsUnknownAfterSecondAttempt() = runTest {

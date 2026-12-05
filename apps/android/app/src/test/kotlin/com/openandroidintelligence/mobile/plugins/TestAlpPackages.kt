@@ -18,7 +18,7 @@ import com.openandroidintelligence.gateway.schema.JsonValue
 internal object TestAlpPackages {
 
     /** The shipped notifications manifest/schema and compiled Rust payload, signed with an isolated test author. */
-    fun compiledNotificationsPackage(pluginId: String = "org.openandroidintelligence.notifications"): ByteArray {
+    fun compiledNotificationsPackage(pluginId: String = "org.openandroidintelligence.notifications", background: Boolean = false): ByteArray {
         val root = generateSequence(File(System.getProperty("user.dir")).absoluteFile) { it.parentFile }
             .first { File(it,"plugins/notifications/manifest.json").isFile }
         val author = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
@@ -29,6 +29,14 @@ internal object TestAlpPackages {
                 "author" -> Json.of(mapOf("algorithm" to "Ed25519","publicKey" to publicKey))
                 "plugin" -> (value as JsonValue.JObject).copy(fields = value.fields.map { (key, item) ->
                     key to if (key == "id") Json.of(pluginId) else item
+                })
+                "capabilities" -> if (!background) value else (value as JsonValue.JObject).copy(fields = value.fields.map { (key, item) ->
+                    key to if (key == "kernelPrimitives") JsonValue.JArray((item as JsonValue.JArray).items + Json.of(mapOf(
+                        "id" to "kernel.background.run", "version" to "1.0.0", "purpose" to "定时读取测试",
+                    ))) else item
+                })
+                "security" -> if (!background) value else (value as JsonValue.JObject).copy(fields = value.fields.map { (key, item) ->
+                    key to if (key == "background") Json.of(mapOf("requested" to true, "minimumIntervalSeconds" to 60)) else item
                 })
                 else -> value
             }
@@ -77,7 +85,7 @@ internal object TestAlpPackages {
             }
         })).toByteArray()
         val content = listOf("payload/sms.wasm" to (payloadOverride ?: File(root, "plugins/target/wasm32-unknown-unknown/release/sms.wasm").readBytes())) +
-            listOf("sms", "sms-schedule", "sms-job-status", "sms-cancel", "sms-send").map { name ->
+            listOf("sms", "sms-send").map { name ->
                 "schemas/$name.json" to File(root, "plugins/schemas/$name.json").readBytes()
             }
         val index = filesJson(content)
@@ -154,6 +162,23 @@ internal object TestAlpPackages {
         return assemble(parts)
     }
 
+    /** 为测试用 WASM 和自定义清单生成真实签名。 */
+    fun signedWasmFixture(
+        manifest: JsonValue.JObject,
+        content: List<Pair<String, ByteArray>>,
+        author: java.security.KeyPair,
+    ): ByteArray {
+        val manifestBytes = Json.canonical(manifest).encodeToByteArray()
+        val index = filesJson(content)
+        val signature = Signature.getInstance("Ed25519").run {
+            initSign(author.private)
+            update("OPEN-ANDROID-INTELLIGENCE-PLUGIN-PACKAGE-V1\n".encodeToByteArray() + manifestBytes + byteArrayOf(10) + index)
+            sign()
+        }
+        return zipOf(content + listOf("manifest.json" to manifestBytes, "files.json" to index,
+            "signature.ed25519" to Base64.getUrlEncoder().withoutPadding().encode(signature)))
+    }
+
     /** 签名用 manifest_A，装入 manifest_B：必然被拒绝为 SIGNATURE_INVALID。 */
     fun tamperedManifestPackage(
         id: String = "org.example.notifications",
@@ -166,6 +191,15 @@ internal object TestAlpPackages {
             .toByteArray(Charsets.UTF_8)
         return assemble(parts, manifestOverride = otherManifest)
     }
+
+    /** 保留安装包的三个必需条目，让校验器读到畸形清单。 */
+    fun malformedManifestPackage(manifest: String): ByteArray = zipOf(
+        listOf(
+            "files.json" to "[]".encodeToByteArray(),
+            "manifest.json" to manifest.encodeToByteArray(),
+            "signature.ed25519" to byteArrayOf(),
+        ),
+    )
 
     private class Parts(
         val manifest: ByteArray,

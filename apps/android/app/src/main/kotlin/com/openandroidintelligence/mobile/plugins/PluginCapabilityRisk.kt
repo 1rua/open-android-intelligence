@@ -14,9 +14,6 @@ internal object PluginCapabilityRisk {
         val reads = setOf("kernel.store.read", "kernel.store.keys", "kernel.background.run")
         val bounded = when (capabilityId) {
             "org.openandroidintelligence.sms.query" -> reads + "kernel.sms.read"
-            "org.openandroidintelligence.sms.schedule" -> setOf("kernel.scheduler.set", "kernel.background.run")
-            "org.openandroidintelligence.sms.job-status" -> setOf("kernel.scheduler.read")
-            "org.openandroidintelligence.sms.cancel" -> setOf("kernel.scheduler.cancel")
             "org.openandroidintelligence.sms.send" -> setOf("kernel.sms.send")
             "org.openandroidintelligence.notifications.query" -> reads + "kernel.notifications.read"
             "org.openandroidintelligence.call-log.query" -> reads + "kernel.call-log.read"

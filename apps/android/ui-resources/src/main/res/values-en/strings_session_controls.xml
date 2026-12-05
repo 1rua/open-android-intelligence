@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- ================================================================= -->
+    <!-- Turn file changes summary card & diff viewer (English)            -->
+    <!-- ================================================================= -->
+    <plurals name="conv_file_changes_summary_title">
+        <item quantity="one">%1$d file changed</item>
+        <item quantity="other">%1$d files changed</item>
+    </plurals>
+    <plurals name="conv_file_changes_more_files">
+        <item quantity="one">%1$d more file</item>
+        <item quantity="other">%1$d more files</item>
+    </plurals>
+    <string name="conv_file_changes_kind_create">Added</string>
+    <string name="conv_file_changes_kind_modify">Modified</string>
+    <string name="conv_file_changes_kind_delete">Deleted</string>
+    <string name="conv_file_changes_kind_rename">Renamed</string>
+    <string name="conv_file_changes_kind_unknown">Changed</string>
+    <string name="conv_file_changes_view_action">View changes</string>
+    <string name="conv_file_changes_open_file_cd">View diff for %1$s</string>
+    <string name="conv_file_changes_diff_sheet_title">File changes</string>
+    <string name="conv_file_changes_close">Close</string>
+    <string name="conv_file_changes_copy_diff">Copy diff</string>
+    <string name="conv_file_changes_copied_diff">Copied</string>
+    <string name="conv_file_changes_copy_diff_announced">Diff copied</string>
+    <string name="conv_file_changes_copy_diff_toast">Diff copied to clipboard</string>
+    <string name="conv_file_changes_no_diff">This backend did not provide detailed diff content</string>
+    <string name="conv_file_changes_rename_arrow">%1$s → %2$s</string>
+    <string name="conv_file_changes_added_lines">+%1$d</string>
+    <string name="conv_file_changes_removed_lines">-%1$d</string>
+    <string name="conv_file_changes_scrim_dismiss_cd">Dismiss file changes sheet</string>
+
+    <!-- ================================================================= -->
+    <!-- Composer quick control bar (tasks, jobs, agent teams, permissions)-->
+    <!-- ================================================================= -->
+    <string name="conv_quick_control_close">Close</string>
+
+    <!-- Tasks -->
+    <string name="conv_quick_control_tasks_pill">Tasks %1$d/%2$d</string>
+    <string name="conv_quick_control_tasks_status_all_done">All done</string>
+    <string name="conv_quick_control_tasks_status_in_progress">In progress</string>
+    <string name="conv_quick_control_tasks_header">%1$d/%2$d · %3$s</string>
+    <string name="conv_quick_control_tasks_expand_cd">Expand task progress</string>
+    <string name="conv_quick_control_tasks_collapse_cd">Collapse task progress</string>
+    <string name="conv_quick_control_task_status_completed_cd">Completed</string>
+    <string name="conv_quick_control_task_status_in_progress_cd">In progress</string>
+    <string name="conv_quick_control_task_status_pending_cd">Pending</string>
+
+    <!-- Background jobs -->
+    <string name="conv_quick_control_jobs_pill">Jobs %1$d/%2$d</string>
+    <string name="conv_quick_control_jobs_sheet_title">Background jobs</string>
+    <string name="conv_quick_control_jobs_summary">%1$d running of %2$d</string>
+    <string name="conv_quick_control_job_status_running">Running</string>
+    <string name="conv_quick_control_job_status_stopping">Stopping</string>
+    <string name="conv_quick_control_job_status_completed">Completed</string>
+    <string name="conv_quick_control_job_status_killed">Stopped</string>
+    <string name="conv_quick_control_job_status_failed">Failed</string>
+    <string name="conv_quick_control_job_action_stop">Stop</string>
+    <string name="conv_quick_control_job_action_show_log">View log</string>
+    <string name="conv_quick_control_job_action_hide_log">Hide log</string>
+    <string name="conv_quick_control_job_log_loading">Loading log…</string>
+    <string name="conv_quick_control_job_log_empty">No log output yet</string>
+    <string name="conv_quick_control_job_log_truncated">Earlier log output was truncated</string>
+    <string name="conv_quick_control_job_log_lossy">Some log output may have been dropped</string>
+    <string name="conv_quick_control_job_error_dismiss_cd">Dismiss error</string>
+
+    <!-- Agent team -->
+    <string name="conv_quick_control_team_pill_count">Team %1$d</string>
+    <string name="conv_quick_control_team_pill_count_active">Team %1$d · %2$d active</string>
+    <string name="conv_quick_control_team_pill_default">Agent team</string>
+    <string name="conv_quick_control_team_sheet_title">Agent team</string>
+    <string name="conv_quick_control_team_readonly_badge">Read-only</string>
+    <string name="conv_quick_control_team_readonly_hint">This backend only provides read-only collaboration records and does not support toggling teams or following subagents</string>
+    <string name="conv_quick_control_team_toggle_title">Enable agent team</string>
+    <string name="conv_quick_control_team_toggle_desc">Allow this session to coordinate multiple agent members and subagents</string>
+    <string name="conv_quick_control_team_section_members">Members</string>
+    <string name="conv_quick_control_team_section_tasks">Team tasks</string>
+    <string name="conv_quick_control_team_section_subagents">Subagents</string>
+    <string name="conv_quick_control_team_member_running">Running</string>
+    <string name="conv_quick_control_team_member_provisioning">Provisioning</string>
+    <string name="conv_quick_control_team_member_active">Active</string>
+    <string name="conv_quick_control_team_member_failed">Failed</string>
+    <string name="conv_quick_control_team_member_idle">Idle</string>
+    <string name="conv_quick_control_team_task_owner">Owner: %1$s</string>
+    <string name="conv_quick_control_team_task_blocked">Blocked by: %1$s</string>
+    <string name="conv_quick_control_subagent_follow_action">Inspect</string>
+    <string name="conv_quick_control_subagent_preview_badge">Read-only preview</string>
+    <string name="conv_quick_control_subagent_preview_back">Back to team</string>
+    <string name="conv_quick_control_subagent_preview_loading">Loading subagent transcript…</string>
+    <string name="conv_quick_control_subagent_preview_empty">No subagent transcript yet</string>
+    <string name="conv_quick_control_team_empty_disabled">Enable to coordinate multiple agents in this session</string>
+    <string name="conv_quick_control_team_empty_enabled">No members, team tasks, or subagents yet</string>
+
+    <!-- Permissions -->
+    <string name="conv_quick_control_permission_sheet_title">Permissions</string>
+    <string name="conv_quick_control_permission_default_label">Permissions</string>
+    <string name="conv_quick_control_permission_preset_readonly">Read-only</string>
+    <string name="conv_quick_control_permission_preset_readonly_desc">Read and search only; blocks file edits and write operations</string>
+    <string name="conv_quick_control_permission_preset_workspace">Standard</string>
+    <string name="conv_quick_control_permission_preset_workspace_desc">Allows edits inside the workspace; asks before risky actions</string>
+    <string name="conv_quick_control_permission_preset_full">Full access</string>
+    <string name="conv_quick_control_permission_preset_full_desc">Bypasses approval prompts with full access; use in trusted workspaces only</string>
+    <string name="conv_quick_control_permission_switching">Updating permission mode…</string>
+    <string name="conv_quick_control_permission_selected_cd">Selected</string>
+</resources>

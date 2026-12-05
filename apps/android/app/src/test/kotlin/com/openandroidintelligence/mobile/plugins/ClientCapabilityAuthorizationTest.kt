@@ -2,20 +2,34 @@ package com.openandroidintelligence.mobile.plugins
 
 import android.app.Application
 import android.app.job.JobScheduler
+import android.app.job.JobParameters
+import android.os.PersistableBundle
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.gateway.schema.CapabilitySchemaValidator
 import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
 import com.openandroidintelligence.kernel.*
 import com.openandroidintelligence.mobile.BuildConfig
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import com.openandroidintelligence.mobile.SharedPreferencesPairingGrantStore
+import com.openandroidintelligence.mobile.plugins.BackgroundCapabilityTestPackage.BACKGROUND
+import com.openandroidintelligence.mobile.plugins.BackgroundCapabilityTestPackage.CANCEL
+import com.openandroidintelligence.mobile.plugins.BackgroundCapabilityTestPackage.ID as RECORDS_PLUGIN_ID
+import com.openandroidintelligence.mobile.plugins.BackgroundCapabilityTestPackage.JOB_STATUS
+import com.openandroidintelligence.mobile.plugins.BackgroundCapabilityTestPackage.READ as READ_RECORDS
+import com.openandroidintelligence.mobile.plugins.BackgroundCapabilityTestPackage.SCHEDULE
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
@@ -88,55 +102,14 @@ class ClientCapabilityAuthorizationTest {
     }
 
     private fun withCapabilityHost(
-        readOnlyPackage: Boolean = false,
+        fixture: ClientCapabilityFixture = ClientCapabilityFixture.RECORDS,
+        extraKernelPrimitives: Set<String> = emptySet(),
         beforePrimitive: (PluginKernel, KernelCallContext, String, ByteArray) -> Unit = { _, _, _, _ -> },
         action: (ProductionPluginHost, PairingGrantStateHolder, () -> Int, (String?) -> Unit) -> Unit,
-    ) {
-        assumeTrue(BuildConfig.ALLOW_RUNTIME_PLUGINS)
-        val context = ApplicationProvider.getApplicationContext<Application>()
-        val oldHandler = Thread.getDefaultUncaughtExceptionHandler()
-        val primitive = if (readOnlyPackage) "kernel.notifications.read" else "kernel.sms.read"
-        val pluginId = if (readOnlyPackage) NOTIFICATION_PLUGIN_ID else SMS_PLUGIN_ID
-        val previous = KernelPrimitiveRegistry.provider(primitive)
-        var calls = 0
-        var unavailable: String? = null
-        val provider = object : KernelPrimitiveProvider {
-            override val primitiveId = primitive
-            override fun availability(): String? = unavailable
-            override suspend fun invoke(context: LocalGrantContext, input: ByteArray): ByteArray {
-                if (unavailable != null) throw CapabilityDenied(primitiveId)
-                calls++
-                return """{"records":["local-authority"]}""".toByteArray()
-            }
-        }
-        KernelPrimitiveRegistry.register(provider)
-        try {
-            val audit = AndroidAuditStore()
-            val store = InMemoryPairingGrantStore()
-            val grants = PairingGrantStateHolder(store, audit).apply { bind(binding) }
-            val trust = DeveloperTrustMode()
-            val host = thirdPartyOnlyHost(context, grants, trust, NativePluginLoader(trust), binding.installationId)
-            host.installStore.install(if (readOnlyPackage) TestAlpPackages.compiledNotificationsPackage()
-                else TestAlpPackages.compiledSmsPackage())
-            lateinit var kernel: PluginKernel
-            kernel = PluginKernel(HostEnvelope(host.hostCapabilities), PhoneLimits(host.phoneCapabilities),
-                host.runtimes, audit, trust, host.nativeLoader, host.selector, grants::currentKernelGrant,
-                mediate = { call, primitiveId, input ->
-                    beforePrimitive(kernel, call, primitiveId, input)
-                    host.mediate(call, primitiveId, input)
-                }, authorizeInvocation = host::authorizeKernelInvocation)
-            host.attach(kernel)
-            host.enable(pluginId, true)
-            action(host, grants, { calls }, { unavailable = it })
-        } finally {
-            KernelPrimitiveRegistry.unregister(provider)
-            if (previous != null) KernelPrimitiveRegistry.register(previous)
-            Thread.setDefaultUncaughtExceptionHandler(oldHandler)
-        }
-    }
+    ) = withClientCapabilityHost(binding, fixture, extraKernelPrimitives, beforePrimitive, action)
 
     @Test
-    fun manualReadIsPublishedButRequiresLocalConfirmationAndLocalOffStillWins() = withCapabilityHost(readOnlyPackage = true) { host, grants, calls, _ ->
+    fun manualReadIsPublishedButRequiresLocalConfirmationAndLocalOffStillWins() = withCapabilityHost(fixture = ClientCapabilityFixture.NOTIFICATIONS) { host, grants, calls, _ ->
         val id = NOTIFICATION_PLUGIN_ID
         val entry = host.entries(id).single()
         val parameters = Json.parse("""{"limit":1}""")
@@ -180,7 +153,7 @@ class ClientCapabilityAuthorizationTest {
 
     @Test
     fun changingCoreAndAccountPreservesTheGlobalModeAndLocalDeny() = withCapabilityHost { host, grants, _, _ ->
-        val id = SMS_PLUGIN_ID
+        val id = RECORDS_PLUGIN_ID
         val entry = host.entries(id).first { it.id.endsWith(".query") }
         val policy = CapabilityPolicy(mode = CapabilityAuthorizationMode.READ_ONLY)
         host.setCapabilityPolicy(id, entry.key, policy)
@@ -204,7 +177,7 @@ class ClientCapabilityAuthorizationTest {
     }
 
     @Test
-    fun aSingleApprovalCannotBeSharedByTheSameRawRequestIdOnAnotherAuthenticatedCore() = withCapabilityHost(readOnlyPackage = true) { host, grants, calls, _ ->
+    fun aSingleApprovalCannotBeSharedByTheSameRawRequestIdOnAnotherAuthenticatedCore() = withCapabilityHost(fixture = ClientCapabilityFixture.NOTIFICATIONS) { host, grants, calls, _ ->
         val entry = host.entries(NOTIFICATION_PLUGIN_ID).single()
         val parameters = Json.parse("""{"limit":1}""")
         val requestId = "same-raw-request-id"
@@ -242,7 +215,7 @@ class ClientCapabilityAuthorizationTest {
     }
 
     @Test
-    fun aFiveMinuteApprovalCanBeSharedByTheSameRawRequestIdOnAnotherAuthenticatedCore() = withCapabilityHost(readOnlyPackage = true) { host, grants, calls, _ ->
+    fun aFiveMinuteApprovalCanBeSharedByTheSameRawRequestIdOnAnotherAuthenticatedCore() = withCapabilityHost(fixture = ClientCapabilityFixture.NOTIFICATIONS) { host, grants, calls, _ ->
         val entry = host.entries(NOTIFICATION_PLUGIN_ID).single()
         val parameters = Json.parse("""{"limit":1}""")
         val requestId = "same-raw-request-id"
@@ -274,7 +247,7 @@ class ClientCapabilityAuthorizationTest {
     }
 
     @Test
-    fun aTimedApprovalIsSharedAcrossCoreAccountsButKeepsItsParametersAndRevocation() = withCapabilityHost(readOnlyPackage = true) { host, grants, calls, _ ->
+    fun aTimedApprovalIsSharedAcrossCoreAccountsButKeepsItsParametersAndRevocation() = withCapabilityHost(fixture = ClientCapabilityFixture.NOTIFICATIONS) { host, grants, calls, _ ->
         val entry = host.entries(NOTIFICATION_PLUGIN_ID).single()
         val parameters = Json.parse("""{"limit":1}""")
         val approval = host.approveRequest("original-request", entry, parameters, durationMinutes = 5, remainingRequestMillis = 60_000L)
@@ -297,7 +270,7 @@ class ClientCapabilityAuthorizationTest {
     }
 
     @Test
-    fun readOnlyModeAllowsReadWithoutGrantingBackground() = withCapabilityHost(readOnlyPackage = true) { host, grants, calls, _ ->
+    fun readOnlyModeAllowsReadWithoutGrantingBackground() = withCapabilityHost(fixture = ClientCapabilityFixture.NOTIFICATIONS) { host, grants, calls, _ ->
         val entry = host.entries(NOTIFICATION_PLUGIN_ID).single()
         val parameters = Json.parse("""{"limit":1}""")
         host.setCapabilityPolicy(entry.identity.pluginId, entry.key, CapabilityPolicy(mode = CapabilityAuthorizationMode.READ_ONLY))
@@ -310,44 +283,39 @@ class ClientCapabilityAuthorizationTest {
     }
 
     @Test
-    fun readOnlySmsQueryRunsWithItsOwnSessionAndCannotCallSchedulerPrimitives() {
-        val schedulerPrimitives = setOf("kernel.scheduler.set", "kernel.scheduler.cancel", "kernel.scheduler.read")
+    fun readOnlyQueryRunsWithItsOwnSessionAndCannotCallSchedulerPrimitives() {
+        val schedulerPrimitives = setOf(SCHEDULE, CANCEL, JOB_STATUS)
         val deniedAttempts = mutableListOf<String>()
         var querySession: SessionConstraints? = null
         var schedulerMediations = 0
-        withCapabilityHost(beforePrimitive = { kernel, call, primitive, _ ->
+        withCapabilityHost(extraKernelPrimitives = schedulerPrimitives, beforePrimitive = { kernel, call, primitive, _ ->
             if (primitive in schedulerPrimitives) schedulerMediations++
-            if (primitive == "kernel.sms.read") {
+            if (primitive == READ_RECORDS) {
                 querySession = call.session
                 val declared = kernel.registrationFor(call.identity.pluginId)!!.declaredPrimitives
                 assertTrue(declared.containsAll(schedulerPrimitives))
-                // Exercise the real kernel while the real WASM query's call context is active.
-                // The host mediator remains unchanged and must never receive these attempts.
+                // 在真实 WASM 查询的会话内发起调用，验证调度原语无法到达宿主。
                 schedulerPrimitives.forEach { forbidden ->
                     val failure = runCatching { kernel.call(call.identity, forbidden, "{}".toByteArray()) }.exceptionOrNull()
-                    assertTrue("Query must deny $forbidden at the kernel boundary", failure is CapabilityDenied)
+                    assertTrue("查询会话应拒绝 $forbidden", failure is CapabilityDenied)
                     assertEquals(forbidden, (failure as CapabilityDenied).primitive)
                     deniedAttempts += forbidden
                 }
             }
         }) { host, grants, calls, _ ->
-            val entry = host.entries(SMS_PLUGIN_ID).first { it.id.endsWith(".query") }
+            val entry = host.entries(RECORDS_PLUGIN_ID).first { it.id.endsWith(".query") }
             val parameters = Json.parse("""{"limit":1}""")
-            val allowedPrimitives = setOf("kernel.sms.read", "kernel.background.run", "kernel.store.read", "kernel.store.keys")
-            assertTrue("Query must retain SMS read", "kernel.sms.read" in entry.primitives)
-            assertTrue("Query must retain separate background eligibility", "kernel.background.run" in entry.primitives)
-            assertTrue("Query must not borrow another operation's primitives", allowedPrimitives.containsAll(entry.primitives))
+            assertEquals(setOf(READ_RECORDS, BACKGROUND), entry.primitives)
             assertEquals(DeviceOperation.READ, host.authorizationScope(entry, parameters).operation)
-            host.entries(SMS_PLUGIN_ID).filter { it.key != entry.key }.forEach { other ->
-                host.setCapabilityPolicy(SMS_PLUGIN_ID, other.key, CapabilityPolicy(mode = CapabilityAuthorizationMode.AUTOMATIC))
-            }
-            host.setCapabilityPolicy(SMS_PLUGIN_ID, entry.key, CapabilityPolicy(mode = CapabilityAuthorizationMode.READ_ONLY))
+            host.setCapabilityPolicy(RECORDS_PLUGIN_ID, entry.key, CapabilityPolicy(mode = CapabilityAuthorizationMode.READ_ONLY))
             schedulerPrimitives.forEach { primitive ->
                 assertTrue(primitive in host.hostCapabilities)
-                assertTrue(grants.currentKernelGrant(binding.pairingId)!!.permits(primitive))
+                val grant = requireNotNull(grants.currentKernelGrant(binding.pairingId))
+                assertTrue(grant.permits(primitive))
+                assertTrue(grant.permits(identityGrantKey(entry.identity, primitive)))
             }
-            assertTrue(host.requestAuthorization("sms-read-only", entry, parameters) is CapabilityAuthorization.Allowed)
-            assertTrue(host.invoke(entry.identity, binding.accountId, entry.key, parameters, "sms-read-only")
+            assertTrue(host.requestAuthorization("records-read-only", entry, parameters) is CapabilityAuthorization.Allowed)
+            assertTrue(host.invoke(entry.identity, binding.accountId, entry.key, parameters, "records-read-only")
                 .decodeToString().contains("local-authority"))
             assertEquals(1, calls())
             assertEquals(entry.primitives + entry.key, querySession!!.primitives)
@@ -357,55 +325,68 @@ class ClientCapabilityAuthorizationTest {
             assertEquals(0, schedulerMediations)
             assertFalse(grants.currentKernelGrant(binding.pairingId)!!.backgroundSync)
 
-            val injectedOperations = listOf(
-                mapOf("operation" to "schedule", "runAt" to java.time.Instant.now().plusSeconds(120).toString(),
-                    "query" to mapOf("limit" to 1)),
-                mapOf("operation" to "cancel", "jobId" to "job_out_of_query_scope"),
-                mapOf("operation" to "job-status", "jobId" to "job_out_of_query_scope"),
-            )
-            injectedOperations.forEachIndexed { index, injected ->
-                val failure = runCatching { host.invoke(entry.identity, binding.accountId, entry.key,
-                    Json.of(injected), "query-injected-operation-$index") }.exceptionOrNull()
-                assertEquals("SCHEMA_INVALID", failure?.message)
-            }
+            assertQueryRejectsInjectedOperations(host, entry)
             assertEquals(1, calls())
             assertEquals(0, schedulerMediations)
         }
     }
 
-    @Test
-    fun readOnlyModeStillRequiresAnExactLocalApprovalForSchedulingAndCancellation() = withCapabilityHost { host, _, calls, _ ->
-        val operations = listOf(
-            ".schedule" to Json.of(mapOf("operation" to "schedule",
-                "runAt" to java.time.Instant.now().plusSeconds(120).toString(), "query" to mapOf("limit" to 1))),
-            ".cancel" to Json.of(mapOf("operation" to "cancel", "jobId" to "job_pending_confirmation")),
+    private fun assertQueryRejectsInjectedOperations(host: ProductionPluginHost, entry: VerifiedCapability) {
+        val injectedOperations = listOf(
+            mapOf("operation" to "schedule", "runAt" to java.time.Instant.now().plusSeconds(120).toString(),
+                "query" to mapOf("limit" to 1)),
+            mapOf("operation" to "cancel", "jobId" to "job_out_of_query_scope"),
+            mapOf("operation" to "job-status", "jobId" to "job_out_of_query_scope"),
         )
-        operations.forEachIndexed { index, (suffix, parameters) ->
-            val entry = host.entries(SMS_PLUGIN_ID).first { it.id.endsWith(suffix) }
-            val requestId = "write-request-$index"
-            assertTrue("Use the real operation's accepted parameters", CapabilitySchemaValidator.accepts(entry.schema, parameters))
-            host.setCapabilityPolicy(entry.identity.pluginId, entry.key, CapabilityPolicy(mode = CapabilityAuthorizationMode.READ_ONLY))
-            assertEquals(DeviceOperation.WRITE, host.authorizationScope(entry, parameters).operation)
-            assertEquals(CapabilityAuthorization.AwaitingConfirmation, host.requestAuthorization(requestId, entry, parameters))
-            val denied = runCatching { host.invoke(entry.identity, binding.accountId, entry.key, parameters, requestId) }.exceptionOrNull()
-            assertTrue(denied is CapabilityDenied)
-            assertEquals("LOCAL_CONFIRMATION_REQUIRED", (denied as CapabilityDenied).primitive)
-            assertEquals(0, calls())
-
-            val approval = host.approveRequest(requestId, entry, parameters, durationMinutes = 0, remainingRequestMillis = 60_000L)
-            val approved = host.requestAuthorization(requestId, entry, parameters)
-            assertTrue(approved is CapabilityAuthorization.Allowed)
-            assertEquals(approval.id, (approved as CapabilityAuthorization.Allowed).approval?.id)
-            assertEquals(CapabilityAuthorization.AwaitingConfirmation,
-                host.requestAuthorization("another-write-$index", entry, parameters))
-            host.finishRequestAuthorization(requestId)
-            assertEquals(CapabilityAuthorization.AwaitingConfirmation, host.requestAuthorization(requestId, entry, parameters))
+        injectedOperations.forEachIndexed { index, injected ->
+            val failure = runCatching { host.invoke(entry.identity, binding.accountId, entry.key,
+                Json.of(injected), "query-injected-operation-$index") }.exceptionOrNull()
+            assertEquals("SCHEMA_INVALID", failure?.message)
         }
-        assertEquals(0, calls())
     }
 
     @Test
-    fun automaticModeStillChecksCurrentSystemPermissionAndLocalRevocation() = withCapabilityHost { host, _, calls, permission ->
+    fun readOnlyModeStillRequiresAnExactLocalApprovalForSchedulingAndCancellation() {
+        var calls = 0
+        withCapabilityHost(beforePrimitive = { _, _, _, _ -> calls++ }) { host, _, _, _ ->
+            val scheduleId = "$RECORDS_PLUGIN_ID-scheduler"
+            val cancelId = "$RECORDS_PLUGIN_ID-canceller"
+            host.installStore.install(BackgroundCapabilityTestPackage.scheduling(scheduleId))
+            host.installStore.install(BackgroundCapabilityTestPackage.cancellation(cancelId))
+            host.reload()
+            val operations = listOf(
+                scheduleId to Json.of(mapOf("runAt" to java.time.Instant.now().plusSeconds(120).toString(),
+                    "capabilityId" to "$RECORDS_PLUGIN_ID.query", "capabilityVersion" to "1.0.0", "query" to mapOf("limit" to 1))),
+                cancelId to Json.of(mapOf("jobId" to "job_pending_confirmation")),
+            )
+            operations.forEachIndexed { index, (id, parameters) ->
+                host.enable(id, true)
+                val entry = host.entries(id).single()
+                val requestId = "write-request-$index"
+                assertTrue(CapabilitySchemaValidator.accepts(entry.schema, parameters))
+                host.setCapabilityPolicy(id, entry.key, CapabilityPolicy(mode = CapabilityAuthorizationMode.READ_ONLY))
+                assertEquals(DeviceOperation.WRITE, host.authorizationScope(entry, parameters).operation)
+                assertEquals(CapabilityAuthorization.AwaitingConfirmation, host.requestAuthorization(requestId, entry, parameters))
+                val denied = runCatching { host.invoke(entry.identity, binding.accountId, entry.key, parameters, requestId) }.exceptionOrNull()
+                assertTrue(denied is CapabilityDenied)
+                assertEquals("LOCAL_CONFIRMATION_REQUIRED", (denied as CapabilityDenied).primitive)
+                assertEquals(0, calls)
+
+                val approval = host.approveRequest(requestId, entry, parameters, durationMinutes = 0, remainingRequestMillis = 60_000L)
+                val approved = host.requestAuthorization(requestId, entry, parameters)
+                assertTrue(approved is CapabilityAuthorization.Allowed)
+                assertEquals(approval.id, (approved as CapabilityAuthorization.Allowed).approval?.id)
+                assertEquals(CapabilityAuthorization.AwaitingConfirmation,
+                    host.requestAuthorization("another-write-$index", entry, parameters))
+                host.finishRequestAuthorization(requestId)
+                assertEquals(CapabilityAuthorization.AwaitingConfirmation, host.requestAuthorization(requestId, entry, parameters))
+            }
+        }
+        assertEquals(0, calls)
+    }
+
+    @Test
+    fun automaticModeStillChecksCurrentSystemPermissionAndLocalRevocation() = withCapabilityHost(fixture = ClientCapabilityFixture.SMS) { host, _, calls, permission ->
         val entry = host.entries(SMS_PLUGIN_ID).first { it.id.endsWith(".query") }
         val parameters = Json.parse("""{"limit":1}""")
         host.setCapabilityPolicy(entry.identity.pluginId, entry.key, CapabilityPolicy(mode = CapabilityAuthorizationMode.AUTOMATIC))
@@ -437,7 +418,7 @@ class ClientCapabilityAuthorizationTest {
 
     @Test
     fun schedulerRequiresSeparateLocalBackgroundConsentEvenInAutomaticMode() = withCapabilityHost { host, grants, calls, _ ->
-        val id = "org.openandroidintelligence.sms"
+        val id = RECORDS_PLUGIN_ID
         val entry = host.entries(id).first { it.id.endsWith(".query") }
         assertTrue(host.supportsBackground(id))
         assertTrue(host.isCapabilityEnabled(id))
@@ -477,9 +458,9 @@ class ClientCapabilityAuthorizationTest {
     fun 本机定时任务无连接时恢复且密钥等待可重排并且执行中任务绝不重放() = withCapabilityHost { host, grants, calls, _ ->
         val context=ApplicationProvider.getApplicationContext<Application>()
         val docs=EncryptedDocuments(context,"remote-scheduled-job-recovery",com.openandroidintelligence.mobile.TestDocumentKeys)
-        val entry=host.entries(SMS_PLUGIN_ID).first { it.id.endsWith(".query") }
-        host.setCapabilityPolicy(SMS_PLUGIN_ID,entry.key,CapabilityPolicy(mode=CapabilityAuthorizationMode.READ_ONLY))
-        host.setBackgroundEnabled(SMS_PLUGIN_ID,true)
+        val entry=host.entries(RECORDS_PLUGIN_ID).first { it.id.endsWith(".query") }
+        host.setCapabilityPolicy(RECORDS_PLUGIN_ID,entry.key,CapabilityPolicy(mode=CapabilityAuthorizationMode.READ_ONLY))
+        host.setBackgroundEnabled(RECORDS_PLUGIN_ID,true)
         val subject=testBackgroundSubject(grants.state.value!!.revision)
         val record=Json.of(mapOf("jobId" to "job-recovery", "pluginId" to entry.identity.pluginId,
             "author" to entry.identity.authorKeyFingerprint,"version" to entry.identity.version,
@@ -517,19 +498,146 @@ class ClientCapabilityAuthorizationTest {
         assertNull(com.openandroidintelligence.gateway.schema.JsonFields.field(stored(),"query"))
         // 本机撤销改变持久revision；原授权参数不能随设置变化重新获得许可。
         persist()
-        host.setBackgroundEnabled(SMS_PLUGIN_ID,false)
+        host.setBackgroundEnabled(RECORDS_PLUGIN_ID,false)
         assertFalse(PluginJobScheduler.runStoredJob(host,grants,authority,docs,"job-recovery",1000L))
         assertEquals("authorization_expired",state()); assertEquals(1,calls())
     }
 
     @Test
+    fun 定时任务在执行前身份复核被中断时保留待执行记录() = withCapabilityHost { host, grants, calls, _ ->
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val docs = EncryptedDocuments(context, "remote-job-interrupted-admission", com.openandroidintelligence.mobile.TestDocumentKeys)
+        val entry = host.entries(RECORDS_PLUGIN_ID).single { it.id.endsWith(".query") }
+        host.setCapabilityPolicy(RECORDS_PLUGIN_ID, entry.key, CapabilityPolicy(mode = CapabilityAuthorizationMode.READ_ONLY))
+        host.setBackgroundEnabled(RECORDS_PLUGIN_ID, true)
+        val subject = testBackgroundSubject(grants.state.value!!.revision)
+        val job = "job-interrupted-admission"
+        val record = Json.canonical(Json.of(mapOf(
+            "state" to "scheduled", "pluginId" to entry.identity.pluginId, "author" to entry.identity.authorKeyFingerprint,
+            "version" to entry.identity.version, "accountId" to subject.principal.accountId,
+            "grantRevision" to subject.localGrantRevision, "remoteSubject" to subject.encode(),
+            "capabilityId" to entry.id, "capabilityVersion" to entry.version, "schemaSha256" to Json.sha256(entry.schema),
+            "query" to mapOf("limit" to 1), "expiresAt" to 2000L,
+        ))).toByteArray()
+        grants.unbind()
+        for ((interruptedAt, denyFirst) in listOf(1 to false, 2 to false, 3 to true, 3 to false, 4 to false)) {
+            docs.write(job, record)
+            var checks = 0
+            val authority = RemoteBackgroundAuthority {
+                checks++
+                if (checks == interruptedAt) {
+                    Thread.currentThread().interrupt()
+                    RemoteBackgroundAdmission.Denied("REMOTE_BACKGROUND_IDENTITY_UNAVAILABLE")
+                } else if (denyFirst && checks == 2) {
+                    RemoteBackgroundAdmission.Denied("REMOTE_BACKGROUND_IDENTITY_UNAVAILABLE")
+                } else RemoteBackgroundAdmission.Ready
+            }
+            try {
+                assertTrue("复核第 $interruptedAt 次被中断时应保留原任务", PluginJobScheduler.runStoredJob(host, grants, authority, docs, job, 1000L))
+                assertTrue(Thread.currentThread().isInterrupted)
+            } finally { Thread.interrupted() }
+            assertArrayEquals(record, docs.read(job))
+            assertEquals(0, calls())
+        }
+        var interruptedAfterFence = false
+        val lateAuthority = RemoteBackgroundAuthority {
+            val stored = JsonFields.obj(Json.parse(docs.read(job)!!.decodeToString()))
+            if (JsonFields.string(stored, "state") == "executing") {
+                interruptedAfterFence = true
+                Thread.currentThread().interrupt()
+                RemoteBackgroundAdmission.Denied("REMOTE_BACKGROUND_IDENTITY_UNAVAILABLE")
+            } else RemoteBackgroundAdmission.Ready
+        }
+        try {
+            assertTrue(PluginJobScheduler.runStoredJob(host, grants, lateAuthority, docs, job, 1000L))
+            assertTrue(interruptedAfterFence)
+            assertTrue(Thread.currentThread().isInterrupted)
+        } finally { Thread.interrupted() }
+        assertArrayEquals(record, docs.read(job))
+        assertEquals(0, calls())
+        val restoredAuthority = RemoteBackgroundAuthority { RemoteBackgroundAdmission.Ready }
+        assertFalse(PluginJobScheduler.runStoredJob(host, grants, restoredAuthority, docs, job, 1000L))
+        assertEquals(1, calls())
+        assertFalse(PluginJobScheduler.runStoredJob(host, grants, restoredAuthority, docs, job, 1000L))
+        assertEquals(1, calls())
+    }
+
+    @Test
+    @Config(sdk = [33])
+    fun 调度系统抢占会重排但用户和应用的取消仍然停用() {
+        val service = Robolectric.buildService(PluginTimerService::class.java).create()
+        fun stopped(reason: Int, ownsJob: Boolean = true): Boolean {
+            val bundle = PersistableBundle()
+            if (ownsJob) bundle.putString("jobId", "job-test-stop")
+            val params = ReflectionHelpers.newInstance(JobParameters::class.java)
+            ReflectionHelpers.setField(params, "extras", bundle)
+            ReflectionHelpers.setField(params, "mStopReason", reason)
+            return service.get().onStopJob(params)
+        }
+        try {
+            // 当完成回调与停止交错时，本进程可能已经没有该次运行的协程记录。
+            assertTrue(stopped(JobParameters.STOP_REASON_PREEMPT))
+            assertFalse(stopped(JobParameters.STOP_REASON_CANCELLED_BY_APP))
+            assertFalse(stopped(JobParameters.STOP_REASON_USER))
+            assertFalse(stopped(JobParameters.STOP_REASON_PREEMPT, ownsJob = false))
+        } finally { service.destroy() }
+    }
+
+    @Test
+    fun 插件并发名额被占时定时读取保留原任务并由系统重排() {
+        val foregroundEntered = CountDownLatch(1)
+        val releaseForeground = CountDownLatch(1)
+        withCapabilityHost(beforePrimitive = { _, call, primitive, _ ->
+            if (primitive == READ_RECORDS && call.session.correlationId == "foreground-occupies-records") {
+                foregroundEntered.countDown()
+                check(releaseForeground.await(10, TimeUnit.SECONDS))
+            }
+        }) { host, grants, calls, _ ->
+            val entry = host.entries(RECORDS_PLUGIN_ID).first { it.id.endsWith(".query") }
+            host.setCapabilityPolicy(RECORDS_PLUGIN_ID, entry.key, CapabilityPolicy(mode = CapabilityAuthorizationMode.AUTOMATIC))
+            host.setBackgroundEnabled(RECORDS_PLUGIN_ID, true)
+            val subject = testBackgroundSubject(grants.state.value!!.revision)
+            val authority = RemoteBackgroundAuthority { RemoteBackgroundAdmission.Ready }
+            val context = ApplicationProvider.getApplicationContext<Application>()
+            val docs = EncryptedDocuments(context, "remote-scheduled-job-concurrency", com.openandroidintelligence.mobile.TestDocumentKeys)
+            val jobId = "job-while-plugin-slot-busy"
+            val query = Json.of(mapOf("limit" to 1))
+            docs.write(jobId, Json.canonical(Json.of(mapOf("state" to "scheduled", "pluginId" to entry.identity.pluginId,
+                "author" to entry.identity.authorKeyFingerprint, "version" to entry.identity.version,
+                "accountId" to subject.principal.accountId, "grantRevision" to subject.localGrantRevision, "remoteSubject" to subject.encode(),
+                "capabilityId" to entry.id, "capabilityVersion" to entry.version, "schemaSha256" to Json.sha256(entry.schema),
+                "query" to query, "expiresAt" to 2_000L))).toByteArray())
+            fun stored() = com.openandroidintelligence.gateway.schema.JsonFields.obj(Json.parse(docs.read(jobId)!!.decodeToString()))
+            val foreground = FutureTask {
+                host.invoke(entry.identity, binding.accountId, entry.key, query, "foreground-occupies-records")
+            }
+            Thread(foreground, "foreground-records-test").start()
+            try {
+                assertTrue(foregroundEntered.await(5, TimeUnit.SECONDS))
+                assertTrue(PluginJobScheduler.runStoredJob(host, grants, authority, docs, jobId, 1_000L))
+                assertEquals("scheduled", com.openandroidintelligence.gateway.schema.JsonFields.string(stored(), "state"))
+                assertEquals(query, com.openandroidintelligence.gateway.schema.JsonFields.field(stored(), "query"))
+            } finally {
+                releaseForeground.countDown()
+                foreground.get(5, TimeUnit.SECONDS)
+            }
+            assertEquals(1, calls())
+            assertFalse(PluginJobScheduler.runStoredJob(host, grants, authority, docs, jobId, 1_000L))
+            assertEquals("succeeded", com.openandroidintelligence.gateway.schema.JsonFields.string(stored(), "state"))
+            assertEquals(2, calls())
+            assertFalse(PluginJobScheduler.runStoredJob(host, grants, authority, docs, jobId, 1_000L))
+            assertEquals(2, calls())
+        }
+    }
+
+    @Test
     fun 本机定时调用中失去稳定主体后结果未知且持久任务不重放() {
         var current=true
-        withCapabilityHost(beforePrimitive={ _,_,primitive,_ -> if (primitive=="kernel.sms.read") current=false }) { host,grants,calls,_ ->
+        withCapabilityHost(beforePrimitive={ _,_,primitive,_ -> if (primitive==READ_RECORDS) current=false }) { host,grants,calls,_ ->
             val context=ApplicationProvider.getApplicationContext<Application>()
-            val entry=host.entries(SMS_PLUGIN_ID).first { it.id.endsWith(".query") }
-            host.setCapabilityPolicy(SMS_PLUGIN_ID,entry.key,CapabilityPolicy(mode=CapabilityAuthorizationMode.READ_ONLY))
-            host.setBackgroundEnabled(SMS_PLUGIN_ID,true)
+            val entry=host.entries(RECORDS_PLUGIN_ID).first { it.id.endsWith(".query") }
+            host.setCapabilityPolicy(RECORDS_PLUGIN_ID,entry.key,CapabilityPolicy(mode=CapabilityAuthorizationMode.READ_ONLY))
+            host.setBackgroundEnabled(RECORDS_PLUGIN_ID,true)
             val subject=testBackgroundSubject(grants.state.value!!.revision)
             val docs=EncryptedDocuments(context,"remote-scheduled-job-unknown",com.openandroidintelligence.mobile.TestDocumentKeys)
             docs.write("job-unknown",Json.canonical(Json.of(mapOf("state" to "scheduled","pluginId" to entry.identity.pluginId,
@@ -556,9 +664,9 @@ class ClientCapabilityAuthorizationTest {
         assumeTrue(BuildConfig.ALLOW_RUNTIME_PLUGINS)
         val context = ApplicationProvider.getApplicationContext<Application>()
         val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
-        val previousProvider = KernelPrimitiveRegistry.provider("kernel.sms.read")
+        val previousProvider = KernelPrimitiveRegistry.provider(READ_RECORDS)
         val provider = object : KernelPrimitiveProvider {
-            override val primitiveId = "kernel.sms.read"
+            override val primitiveId = READ_RECORDS
             override suspend fun invoke(context: LocalGrantContext, input: ByteArray): ByteArray =
                 """{"records":["${context.pluginId}"]}""".toByteArray()
         }
@@ -570,8 +678,8 @@ class ClientCapabilityAuthorizationTest {
             val host = thirdPartyOnlyHost(context, grants, trust, NativePluginLoader(trust), binding.installationId)
             val firstId = "org.example.background-first"
             val secondId = "org.example.background-second"
-            host.installStore.install(TestAlpPackages.compiledSmsPackage(queryCapabilityId = "$firstId.query", pluginId = firstId))
-            host.installStore.install(TestAlpPackages.compiledSmsPackage(queryCapabilityId = "$secondId.query", pluginId = secondId))
+            host.installStore.install(BackgroundCapabilityTestPackage.query(firstId))
+            host.installStore.install(BackgroundCapabilityTestPackage.query(secondId))
             host.attach(PluginKernel(HostEnvelope(host.hostCapabilities), PhoneLimits(host.phoneCapabilities), host.runtimes,
                 audit, trust, host.nativeLoader, host.selector, grants::currentKernelGrant, mediate = host::mediate, authorizeInvocation = host::authorizeKernelInvocation))
             host.enable(firstId, true)
@@ -616,16 +724,16 @@ class ClientCapabilityAuthorizationTest {
         assumeTrue(BuildConfig.ALLOW_RUNTIME_PLUGINS)
         val app = ApplicationProvider.getApplicationContext<OpenAndroidIntelligenceApplication>()
         val host = app.pluginHost
-        val previousProvider = KernelPrimitiveRegistry.provider("kernel.sms.read")
+        val previousProvider = KernelPrimitiveRegistry.provider(READ_RECORDS)
         val provider = object : KernelPrimitiveProvider {
-            override val primitiveId = "kernel.sms.read"
+            override val primitiveId = READ_RECORDS
             override suspend fun invoke(context: LocalGrantContext, input: ByteArray) = "{}".toByteArray()
         }
         KernelPrimitiveRegistry.register(provider)
         try {
             // 用第三方 ID：官方 ID 现在只从 APK 加载，不允许磁盘副本参与，否则测的就不是这条规则。
             val id = "org.example.background-deny"
-            host.installStore.install(TestAlpPackages.compiledSmsPackage(pluginId = id))
+            host.installStore.install(BackgroundCapabilityTestPackage.query(id))
             host.reload()
             val entry = host.entries(id).first { it.id.endsWith(".query") }
             val background = "kernel.background.run"

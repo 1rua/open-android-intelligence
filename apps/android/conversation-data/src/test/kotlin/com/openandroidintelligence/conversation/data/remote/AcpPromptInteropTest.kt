@@ -1,0 +1,336 @@
+package com.openandroidintelligence.conversation.data.remote
+
+import com.openandroidintelligence.conversation.model.ClientMessageId
+import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
+import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.ports.AgentMessageStatus
+import com.openandroidintelligence.conversation.ports.CancelGenerationOutcome
+import com.openandroidintelligence.conversation.ports.ConversationScope
+import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
+import com.openandroidintelligence.conversation.ports.OutgoingMessage
+import com.openandroidintelligence.conversation.ports.PageRequest
+import com.openandroidintelligence.conversation.ports.PendingDeliveryState
+import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
+import com.openandroidintelligence.conversation.remote.RemoteLocalIds
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcDiagnostic
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
+import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
+import com.openandroidintelligence.gateway.schema.JsonValue
+import java.io.ByteArrayOutputStream
+import java.util.Base64
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class AcpPromptInteropTest {
+    private val scope = ConversationScope("profile", "host", "account", "install")
+    private val resumed = RemoteLocalIds.encode("history")
+
+    @Test fun `新建 ACP 会话通过严格 Host 校验且先到的终态只结算一次`() = runTest {
+        for (backend in listOf("opencode", "hermes")) {
+            val receiptReady = CompletableDeferred<Unit>()
+            val host = Host(backend).apply { promptReceiptReady = receiptReady }
+            val observed = mutableListOf<VerifiedConversationEvent>()
+            val repository = repository(host, active = { RemoteLocalIds.encode("new") }, onEvent = { observed += it })
+            try {
+                val id = repository.createConversation(scope, "new-local").id.value
+                repository.submitMessage(id, OutgoingMessage(ClientMessageId("first"), "新会话正文"))
+                runCurrent()
+
+                assertEquals(listOf("session/new", "session/prompt"), host.sessionRequests)
+                assertEquals(GenerationState.COMPLETED, repository.generationState.value)
+                receiptReady.complete(Unit)
+                runCurrent()
+                assertEquals(GenerationState.COMPLETED, repository.generationState.value)
+                assertEquals(listOf(ClientMessageId("first")), observed.filterIsInstance<VerifiedConversationEvent.MessageStatus>()
+                    .filter { it.status == AgentMessageStatus.COMPLETED }.map { it.clientMessageId })
+            } finally {
+                repository.close()
+            }
+        }
+    }
+
+    @Test fun `冷历史 ACP 会话按能力在发送进程加载一次且附件仍走分块`() = runTest {
+        for (backend in listOf("opencode", "hermes")) {
+            val host = Host(backend)
+            val repository = repository(host)
+            try {
+                repository.timeline(resumed, PageRequest())
+                assertEquals(listOf("dsh/sessionHistory"), host.sessionRequests)
+
+                repository.submitMessage(resumed, OutgoingMessage(ClientMessageId("image"), "带图", listOf("draft")))
+                runCurrent()
+                assertEquals(GenerationState.COMPLETED, repository.generationState.value)
+                assertEquals(listOf("image"), host.prompts.single().array("prompt").orEmpty().drop(1).map { it.text("type") })
+                assertEquals(listOf("session/prompt"), host.transferredRequests.filter { it == "session/prompt" })
+
+                repository.submitMessage(resumed, OutgoingMessage(ClientMessageId("follow-up"), "继续"))
+                runCurrent()
+                assertEquals(GenerationState.COMPLETED, repository.generationState.value)
+                assertEquals(listOf("dsh/sessionHistory", "initialize", "session/load", "session/prompt", "session/prompt"),
+                    host.sessionRequests)
+            } finally {
+                repository.close()
+            }
+        }
+    }
+
+    @Test fun `Host 不声明加载能力时仍使用既有发送会话`() = runTest {
+        val host = Host("hermes", supportsLoad = false)
+        val repository = repository(host)
+        try {
+            repository.submitMessage(resumed, OutgoingMessage(ClientMessageId("first"), "继续"))
+            runCurrent()
+            assertEquals(listOf("initialize", "session/prompt"), host.sessionRequests)
+            assertEquals(GenerationState.COMPLETED, repository.generationState.value)
+        } finally {
+            repository.close()
+        }
+    }
+
+    @Test fun `加载被拒绝保留未送达诊断且再次发送前重新准备`() = runTest {
+        val host = Host("hermes").apply { rejectLoad = true }
+        val observed = mutableListOf<VerifiedConversationEvent>()
+        val repository = repository(host, onEvent = { observed += it })
+        try {
+            val first = OutgoingMessage(ClientMessageId("first"), "历史续发")
+            repository.submitMessage(resumed, first)
+            runCurrent()
+            val delivery = observed.filterIsInstance<VerifiedConversationEvent.PendingDeliveryUpdated>().single().delivery
+            assertEquals(PendingDeliveryState.FAILED, delivery.state)
+            assertEquals("REMOTE_SUBMISSION_NOT_SENT", delivery.errorCode)
+            val detail = requireNotNull(delivery.failure)
+            assertEquals(ConversationFailureOrigin.REMOTE, detail.origin)
+            assertEquals("ACP_WORKSPACE_UNAVAILABLE", detail.code)
+            assertEquals("Host 无法确认本会话工作区。", detail.message)
+            assertEquals(listOf("initialize", "session/load"), host.sessionRequests)
+            assertEquals(GenerationState.FAILED, repository.generationState.value)
+
+            repository.submitMessage(resumed, first)
+            runCurrent()
+            assertEquals(GenerationState.FAILED, repository.generationState.value)
+            val rejections = observed.filterIsInstance<VerifiedConversationEvent.PendingDeliveryUpdated>()
+            assertEquals(List(2) { first.clientMessageId }, rejections.map { it.delivery.clientMessageId })
+            assertEquals(2, rejections.map { it.eventId }.toSet().size)
+            assertEquals(2, rejections.map { it.delivery.generationId }.toSet().size)
+
+            host.rejectLoad = false
+            repository.submitMessage(resumed, first)
+            runCurrent()
+            assertEquals(listOf("initialize", "session/load", "session/load", "session/load", "session/prompt"), host.sessionRequests)
+            assertEquals(GenerationState.COMPLETED, repository.generationState.value)
+            val statuses = observed.filterIsInstance<VerifiedConversationEvent.MessageStatus>()
+            assertEquals(listOf(AgentMessageStatus.COMPLETED), statuses.filter { it.status != AgentMessageStatus.DELIVERED }.map { it.status })
+            assertTrue(statuses.zipWithNext().all { (previous, next) -> previous.revision < next.revision })
+        } finally {
+            repository.close()
+        }
+    }
+
+    @Test fun `加载期间停止当前轮次后只派发已排队的下一条`() = runTest {
+        val loaded = CompletableDeferred<Unit>()
+        val host = Host("opencode").apply { sessionLoadReady = loaded }
+        val repository = repository(host)
+        val first = async { repository.submitMessage(resumed, OutgoingMessage(ClientMessageId("cancel-me"), "取消这条")) }
+        try {
+            runCurrent()
+            assertEquals(listOf("initialize", "session/load"), host.sessionRequests)
+            assertEquals(GenerationState.QUEUED, repository.generationState.value)
+            val generation = requireNotNull(repository.generationId.value)
+            assertEquals(generation, first.await().generationId)
+
+            val next = OutgoingMessage(ClientMessageId("queued"), "保留这条", delivery = MessageDeliveryMode.QUEUE)
+            assertEquals(MessageDeliveryMode.QUEUE, repository.submitMessage(resumed, next).delivery)
+            assertEquals(CancelGenerationOutcome.CANCELLED, repository.cancelGeneration(resumed, generation, "cancel").outcome)
+            loaded.complete(Unit)
+            runCurrent()
+
+            assertEquals(listOf("initialize", "session/load", "session/prompt"), host.sessionRequests)
+            assertEquals("保留这条", host.prompts.single().requiredArray("prompt").single().text("text"))
+            assertEquals(GenerationState.COMPLETED, repository.generationState.value)
+        } finally {
+            loaded.complete(Unit)
+            first.cancel()
+            repository.close()
+        }
+    }
+
+    @Test fun `准备中的 ACP 发送不被历史回放或迟到的终态结算`() = runTest {
+        val load = CompletableDeferred<Unit>()
+        val host = Host("opencode").apply { sessionLoadReady = load }
+        val observed = mutableListOf<VerifiedConversationEvent>()
+        val repository = repository(host, onEvent = { observed += it })
+        try {
+            repository.submitMessage(resumed, OutgoingMessage(ClientMessageId("new-request"), "续发"))
+            runCurrent()
+            host.update("history", obj("sessionUpdate" to "agent_message_chunk", "content" to obj("type" to "text", "text" to "上一轮")))
+            host.update("history", obj("sessionUpdate" to "prompt_completed", "stopReason" to "end_turn"))
+            runCurrent()
+            assertEquals(GenerationState.QUEUED, repository.generationState.value)
+            assertTrue(observed.none { it is VerifiedConversationEvent.MessageStatus || it is VerifiedConversationEvent.TimelineUpsert })
+            load.complete(Unit)
+            runCurrent()
+            assertEquals(GenerationState.COMPLETED, repository.generationState.value)
+            assertEquals(1, host.prompts.size)
+        } finally {
+            load.complete(Unit)
+            repository.close()
+        }
+    }
+
+    @Test fun `分块结束前到达的旧 ACP 终态不能确认新消息`() = runTest {
+        val chunkReady = CompletableDeferred<Unit>()
+        val host = Host("opencode").apply { transferChunkReady = chunkReady }
+        val observed = mutableListOf<VerifiedConversationEvent>()
+        val repository = repository(host, onEvent = { observed += it })
+        try {
+            repository.submitMessage(resumed, OutgoingMessage(ClientMessageId("media"), "带图", listOf("draft")))
+            runCurrent()
+            assertTrue(host.prompts.isEmpty())
+            host.update("history", obj("sessionUpdate" to "prompt_completed", "stopReason" to "end_turn"))
+            runCurrent()
+            assertEquals(GenerationState.QUEUED, repository.generationState.value)
+            assertTrue(observed.none { it is VerifiedConversationEvent.MessageStatus })
+            chunkReady.complete(Unit)
+            runCurrent()
+            assertEquals(1, host.prompts.size)
+            assertEquals(GenerationState.COMPLETED, repository.generationState.value)
+        } finally {
+            chunkReady.complete(Unit)
+            repository.close()
+        }
+    }
+
+    @Test fun `ACP 模型达到限额或拒绝后正常结束本轮`() = runTest {
+        for (reason in listOf("max_tokens", "max_turn_requests", "refusal")) {
+            val host = Host("opencode").apply { stopReason = reason }
+            val repository = repository(host)
+            try {
+                repository.submitMessage(resumed, OutgoingMessage(ClientMessageId("terminal"), "输入"))
+                runCurrent()
+                assertEquals(reason, GenerationState.COMPLETED, repository.generationState.value)
+            } finally {
+                repository.close()
+            }
+        }
+    }
+
+    private suspend fun TestScope.repository(
+        host: Host,
+        active: () -> String = { resumed },
+        onEvent: (VerifiedConversationEvent) -> Unit = {},
+    ): RemoteConversationRepository {
+        val carrier = AcpSessionCarrier(host, host.backend)
+        return RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, active,
+            attachmentContent = { _, _ -> listOf(obj("type" to "image", "mimeType" to "image/png",
+                "data" to "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN9sAAAAASUVORK5CYII=")) },
+            onEvent = { _, event -> onEvent(event) })
+    }
+
+    /** 对照 Host 的严格允许字段、分块封装及独立历史读取进程。 */
+    private class Host(val backend: String, private val supportsLoad: Boolean = true) : RemoteRpcChannel {
+        override val scope = RemoteRpcConnectionScope("https://remote.example", "account", "host", "client", "connection", 1)
+        override val capabilities = setOf("agent.acp.v1", "agent.acp.$backend.v1")
+        override val events = MutableSharedFlow<RemoteRpcEvent>()
+        private val transferChunks = mutableMapOf<String, ByteArrayOutputStream>()
+        private val liveSessions = mutableSetOf<String>()
+        val sessionRequests = mutableListOf<String>()
+        val transferredRequests = mutableListOf<String>()
+        val prompts = mutableListOf<JsonValue>()
+        var rejectLoad = false
+        var stopReason = "end_turn"
+        var sessionLoadReady: CompletableDeferred<Unit>? = null
+        var transferChunkReady: CompletableDeferred<Unit>? = null
+        var promptReceiptReady: CompletableDeferred<Unit>? = null
+
+        override suspend fun close() = Unit
+
+        override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue = when (method) {
+            "agent.acp.call" -> call(params)
+            "agent.acp.transfer.open" -> obj().also { transferChunks[params.requiredText("transferId")] = ByteArrayOutputStream() }
+            "agent.acp.transfer.chunk" -> {
+                transferChunkReady?.await()
+                transferChunks.getValue(params.requiredText("transferId")).write(Base64.getDecoder().decode(params.requiredText("data")))
+                obj()
+            }
+            "agent.acp.transfer.commit" -> {
+                val bytes = transferChunks.getValue(params.requiredText("transferId")).toByteArray()
+                val envelope = RemoteWireJson.decode(bytes)
+                transferredRequests += envelope.requiredText("method")
+                obj("kind" to "inline", "response" to call(envelope))
+            }
+            "agent.acp.transfer.close" -> obj().also { transferChunks.remove(params.requiredText("transferId")) }
+            "agent.acp.stream.open", "agent.acp.stream.close" -> obj()
+            else -> error("意外的 ACP 传输请求 $method")
+        }
+
+        private suspend fun call(envelope: JsonValue): JsonValue {
+            val method = envelope.requiredText("method")
+            val params = requireNotNull(envelope.at("params")).objectValue()
+            if (method != "dsh/workspaceList") sessionRequests += method
+            return when (method) {
+                "dsh/workspaceList" -> JsonValue.JArray(listOf(obj("path" to "/fixture")))
+                "initialize" -> {
+                    assertEquals(obj("protocolVersion" to 1, "backend" to backend), params)
+                    obj("capabilities" to obj("loadSession" to supportsLoad, "methods" to listOf("session/load", "session/prompt")))
+                }
+                "session/new" -> {
+                    assertEquals(obj("cwd" to "/fixture", "backend" to backend, "mcpServers" to emptyList<JsonValue>()), params)
+                    liveSessions += "new"
+                    obj("sessionId" to "new")
+                }
+                "dsh/sessionHistory" -> {
+                    assertEquals(obj("sessionId" to "history", "backend" to backend).fields.toMap(), params.fields.toMap())
+                    obj("events" to emptyList<JsonValue>())
+                }
+                "session/load" -> {
+                    assertEquals(obj("sessionId" to "history", "backend" to backend).fields.toMap(), params.fields.toMap())
+                    assertTrue(supportsLoad)
+                    if (rejectLoad) throw reject("ACP_WORKSPACE_UNAVAILABLE", "Host 无法确认本会话工作区。")
+                    sessionLoadReady?.await()
+                    liveSessions += "history"
+                    // ACP v1 的加载响应允许没有 sessionId。
+                    obj()
+                }
+                "session/prompt" -> {
+                    if (params.fields.map { it.first }.toSet() != setOf("sessionId", "backend", "prompt")) {
+                        throw reject("INVALID_MESSAGE", "The ACP parameters are invalid.")
+                    }
+                    assertEquals(backend, params.text("backend"))
+                    val native = params.requiredText("sessionId")
+                    if (supportsLoad && native !in liveSessions) throw reject("ACP_SESSION_NOT_LOADED", "会话尚未加载。")
+                    assertTrue(params.requiredArray("prompt").isNotEmpty())
+                    prompts += params
+                    events.emit(RemoteRpcEvent("agent.acp.frame", obj("streamId" to "session:$native", "frame" to obj(
+                        "method" to "session/update", "params" to obj("sessionId" to native,
+                            "update" to obj("sessionUpdate" to "prompt_completed", "stopReason" to stopReason)),
+                    ))))
+                    promptReceiptReady?.await()
+                    obj("accepted" to true, "stopReason" to "in_progress")
+                }
+                else -> error("意外的 ACP 方法 $method")
+            }
+        }
+
+        suspend fun update(native: String, update: JsonValue) {
+            events.emit(RemoteRpcEvent("agent.acp.frame", obj("streamId" to "session:$native", "frame" to obj(
+                "method" to "session/update", "params" to obj("sessionId" to native, "update" to update),
+            ))))
+        }
+
+        private fun reject(code: String, message: String): RemoteRpcException = RemoteRpcException(code,
+            origin = RemoteRpcFailureOrigin.REMOTE, diagnostic = RemoteRpcDiagnostic(code, obj("message" to message)))
+    }
+}

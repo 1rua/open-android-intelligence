@@ -9,7 +9,8 @@ import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
-import com.openandroidintelligence.conversation.state.WorkbenchController
+import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
+import com.openandroidintelligence.mobile.assistant.AssistantHandoffResult
 import com.openandroidintelligence.conversation.state.WorkbenchUiState
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountConnectionState
@@ -36,12 +37,12 @@ internal suspend fun showRemoteAudioPermissionDenied(activity: ComponentActivity
 @Composable
 internal fun RemotePendingConversationNavigation(
     account: RemoteActiveAccount?,
-    controller: WorkbenchController?,
     pendingReply: MutableState<ReplyNotificationTarget?>,
-    pendingHandoff: MutableState<String?>,
+    pendingHandoff: MutableState<AssistantHandoffKey?>,
     openReply: suspend (ReplyNotificationTarget) -> Boolean,
-    consumeHandoff: (String) -> Boolean,
+    consumeHandoff: suspend (AssistantHandoffKey) -> AssistantHandoffResult,
     onOpened: () -> Unit,
+    onHandoffRejected: (String) -> Unit,
 ) {
     LaunchedEffect(account, pendingReply.value) {
         pendingReply.value?.let { target ->
@@ -51,12 +52,13 @@ internal fun RemotePendingConversationNavigation(
             }
         }
     }
-    LaunchedEffect(controller, pendingHandoff.value) {
-        pendingHandoff.value?.let { token ->
-            if (consumeHandoff(token)) {
-                onOpened()
-                pendingHandoff.value = null
-            }
+    LaunchedEffect(pendingHandoff.value) {
+        val key = pendingHandoff.value ?: return@LaunchedEffect
+        when (val result = consumeHandoff(key)) {
+            is AssistantHandoffResult.Accepted -> onOpened()
+            is AssistantHandoffResult.Rejected -> onHandoffRejected(result.reason)
+            is AssistantHandoffResult.Prepared -> Unit
         }
+        if (pendingHandoff.value == key) pendingHandoff.value = null
     }
 }

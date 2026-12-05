@@ -1,9 +1,11 @@
 package com.openandroidintelligence.gateway.remote.network
 
-import android.content.Context
-import org.robolectric.RuntimeEnvironment
 import com.openandroidintelligence.gateway.remote.crypto.*
 import com.openandroidintelligence.gateway.remote.identity.*
+import com.openandroidintelligence.gateway.remote.network.RemoteSignalTestFrames.ack
+import com.openandroidintelligence.gateway.remote.network.RemoteSignalTestFrames.control
+import com.openandroidintelligence.gateway.remote.network.RemoteSignalTestFrames.text
+import com.openandroidintelligence.gateway.remote.network.RemoteSignalTestFrames.token
 import com.openandroidintelligence.gateway.remote.protocol.*
 import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.gateway.remote.runtime.*
@@ -29,18 +31,14 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [35])
 class RemoteSignalServiceTest {
     private val context get() = RuntimeEnvironment.getApplication()
-    private fun token() = RemoteTokenPair("a".repeat(16), System.currentTimeMillis()+60_000, "r".repeat(16), System.currentTimeMillis()+600_000)
-    private fun control(type: String, payload: JsonValue.JObject) = RemoteControlCodec.create(type, payload, UUID.randomUUID().toString(), System.currentTimeMillis())
-    private fun text(frame: RemoteControlFrame) = RemoteControlCodec.encode(frame).toString(Charsets.UTF_8)
-    private fun ack() = control("hello.ack", obj("protocol" to 1, "serverVersion" to "fixture", "connectionSessionId" to "session",
-        "heartbeatIntervalMs" to 25_000, "maxControlFrameBytes" to 65536, "maxRelayFrameBytes" to 1048576,
-        "capabilities" to listOf("transport.relay"), "webrtcEnabled" to false))
+
     private fun business(id: String, type: String, payload: JsonValue.JObject) = Json.canonical(obj("v" to 1, "id" to id, "type" to type,
         "timestamp" to 1, "payload" to payload)).encodeToByteArray()
 

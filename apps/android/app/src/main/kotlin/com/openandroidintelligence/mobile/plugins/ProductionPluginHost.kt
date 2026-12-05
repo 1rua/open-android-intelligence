@@ -1,8 +1,13 @@
 package com.openandroidintelligence.mobile.plugins
 
 import android.content.Context
+import com.openandroidintelligence.capability.SmsSendSubscriptionBinding
+import kotlin.coroutines.EmptyCoroutineContext
+import com.openandroidintelligence.control.remote.PluginBackgroundPermissionDeniedBeforeStart
+import com.openandroidintelligence.control.remote.SmsSendDeniedBeforeSystemEffect
 import com.openandroidintelligence.plugin.ui.*
 import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.gateway.schema.JsonValue
 import com.openandroidintelligence.network.HttpsResourceClient
 import com.openandroidintelligence.gateway.schema.*
 import com.openandroidintelligence.kernel.*
@@ -21,16 +26,6 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
-
-data class VerifiedCapability(val identity: PluginIdentity, val id: String, val version: String, val schema: JsonValue,
-    val risk: String, val primitives: Set<String>) {
-    val key get() = "$id@$version"
-    fun binding(): Map<String,Any?> = mapOf("pluginId" to identity.pluginId,"authorKeyId" to "sha256:${identity.authorKeyFingerprint}",
-        "capabilityId" to id,"capabilityVersion" to version,"schemaSha256" to Json.sha256(schema),"schema" to schema,"risk" to risk)
-}
-
-data class CapabilitySnapshot(val bindings: List<Map<String,Any?>>, val inventory: List<Map<String,Any?>>,
-    val inventoryComplete: Boolean = true)
 
 /** Installed code is reverified once before registration; invocations use immutable verified bytes. */
 class ProductionPluginHost(private val context: Context, private val grants: PairingGrantStateHolder,
@@ -80,40 +75,35 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
     private val preferences = context.getSharedPreferences("verified-plugin-enablement-v1",Context.MODE_PRIVATE)
     private lateinit var kernel: PluginKernel
     private val nativeInFlight = ConcurrentHashMap.newKeySet<String>()
-    private val crashPreferences = context.getSharedPreferences("native-plugin-recovery-v1",Context.MODE_PRIVATE)
+    private val crashRecovery = NativePluginCrashRecovery(context.getSharedPreferences("native-plugin-recovery-v1", Context.MODE_PRIVATE))
     private val serviceIds = setOf("kernel.store.read","kernel.store.write","kernel.store.delete","kernel.store.keys","kernel.network.request","kernel.scheduler.set","kernel.scheduler.cancel","kernel.scheduler.read","kernel.background.run")
 
     fun attach(kernel: PluginKernel) {
         this.kernel = kernel
         hostCapabilities.addAll(KernelPrimitiveRegistry.ids() + serviceIds); phoneCapabilities.addAll(hostCapabilities)
         if (!com.openandroidintelligence.mobile.BuildConfig.ALLOW_RUNTIME_PLUGINS) {
-            // 这个渠道不装配插件运行时，也不带内置能力包。逐项记下原因，
-            // 让能力页显示「不可用 + 可执行说明」，而不是把六项能力当成“找不到提供者”。
+            // 未装配插件运行时的渠道逐项记下内部原因。
             builtInFailures = BundledPlugin.entries.associate { it.pluginId to "BUILT_IN_CHANNEL_UNSUPPORTED" }
             return
         }
-        // An interrupted native frame/loading operation survives process death.
-        crashPreferences.all.filter { it.key.startsWith("loading:") && it.value == true }.keys.forEach {
-            quarantineNative(it.removePrefix("loading:"))
-            crashPreferences.edit().remove(it).commit()
-        }
-        runtimes[PluginKernel.RUNTIME_PROTECTED_WASM] = ChicoryPluginRuntime(InvocationBudget(60_000,64L*1024*1024,65_536),
+        crashRecovery.restoreAtStartup()
+        val wasm = ChicoryPluginRuntime(InvocationBudget(60_000,64L*1024*1024,65_536),
             moduleSource = { identity -> modules[identity]?.copyOf() ?: error("VERIFIED_MODULE_UNAVAILABLE") },
             mediatedCall = { identity, primitive, input -> kernel.call(identity,primitive,input) })
-        runtimes[PluginKernel.RUNTIME_DEVELOPER_NATIVE] = object : PluginRuntime {
+        runtimes[PluginKernel.RUNTIME_PROTECTED_WASM] = observeRuntimeDispatch(wasm)
+        runtimes[PluginKernel.RUNTIME_DEVELOPER_NATIVE] = observeRuntimeDispatch(object : PluginRuntime {
             override fun invoke(identity: PluginIdentity,budget: ResourceBudget,input: ByteArray): ByteArray = nativeBoundary(identity.pluginId) {
                 val result = nativeLoader.plugin(identity.pluginId)?.invoke(input) ?: error("NATIVE_PLUGIN_NOT_LOADED")
                 check(result.size <= budget.maxOutputBytes) { "BUDGET_EXCEEDED:OUTPUT" }; result
             }
-        }
-        val previous = Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler { thread, cause ->
-            (nativeInFlight + nativeLoader.loaded()).forEach(::quarantineNative)
-            previous?.uncaughtException(thread,cause)
-        }
+        })
+        installNativeCrashQuarantine { crashRecovery.persistPending(nativeInFlight) }
         reload()
         trustMode.onChange { enabled ->
-            if (!enabled) { capabilities.keys.filter { kernel.registrationFor(it)?.runtimeType == "developer-native" }.forEach { kernel.disable(it) }; notifyCapabilityStateChanged() }
+            if (enabled) return@onChange
+            crashRecovery.forgetUnloaded(nativeLoader::isLoaded)
+            capabilities.keys.filter { kernel.registrationFor(it)?.runtimeType == "developer-native" }.forEach { kernel.disable(it) }
+            notifyCapabilityStateChanged()
         }
     }
 
@@ -170,7 +160,7 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
 
     @Synchronized fun reload() {
         capabilities.keys.toList().forEach { kernel.unregister(it) }
-        nativeLoader.unloadAll(); modules.clear(); capabilities.clear(); backgroundRequests.clear(); defaults.clear(); stores.clear(); proxies.clear(); uiDeclarations.clear();cardIds.clear(); builtInSurfaces.clear()
+        crashRecovery.unloadAll(nativeLoader::unloadAll); modules.clear(); capabilities.clear(); backgroundRequests.clear(); defaults.clear(); stores.clear(); proxies.clear(); uiDeclarations.clear();cardIds.clear(); builtInSurfaces.clear()
         val failures = linkedMapOf<String,String>()
         registerBuiltInCapabilities()
         val installed = runCatching { installStore.listInstalled() }.getOrElse {
@@ -247,9 +237,7 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
     fun contributions(pluginId: String): List<UiContribution> {
         val identity = kernel.registrationFor(pluginId)?.identity ?: return emptyList()
         val binding = grants.currentBinding() ?: return uiDeclarations[pluginId].orEmpty()
-        val store = stores.getOrPut(identity) {
-            PluginPrivateStore(installationId, EncryptedPluginStateBackend(context), securitySurfaceFor(pluginId).maxStorageBytes)
-        }
+        val store = getPluginStore(identity)
         val handle=store.open(identity,binding.accountId,binding.pairingId)
         fun component(node: UiComponent): UiComponent {
             if (node is UiComponent.Section) return node.copy(children=node.children.map(::component))
@@ -267,18 +255,18 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
             check(trustMode.isEnabled() && isEnabled(pluginId) && !isQuarantined(pluginId)) { "NATIVE_UI_NOT_ALLOWED" }
             check((nativeLoader.plugin(pluginId) as? NativeUiProvider)?.uiApiVersion == 1) { "NATIVE_UI_API_UNSUPPORTED" }
         }
-        check(crashPreferences.edit().apply { if (pluginId == null) remove("ui-provider") else putString("ui-provider",pluginId) }.commit())
+        crashRecovery.selectUiProvider(pluginId)
         notifyCapabilityStateChanged()
     }
     fun nativeUiProvider(): Pair<String,NativeUiProvider>? {
         if (!trustMode.isEnabled()) return null
-        val id=crashPreferences.getString("ui-provider",null) ?: return null
+        val id = crashRecovery.selectedUiProvider() ?: return null
         if (!isEnabled(id) || isQuarantined(id)) return null
         return (nativeLoader.plugin(id) as? NativeUiProvider)?.takeIf { it.uiApiVersion == 1 }?.let { id to it }
     }
     fun hasNativeUi(pluginId: String) = nativeLoader.plugin(pluginId) is NativeUiProvider
-    fun beginNativeFrame(pluginId: String) { check(trustMode.isEnabled() && !isQuarantined(pluginId)); nativeInFlight.add(pluginId); check(crashPreferences.edit().putBoolean("loading:$pluginId",true).commit()) }
-    fun completeNativeFrame(pluginId: String) { nativeInFlight.remove(pluginId); check(crashPreferences.edit().remove("loading:$pluginId").commit()) }
+    fun beginNativeFrame(pluginId: String) { check(trustMode.isEnabled() && !isQuarantined(pluginId)); nativeInFlight.add(pluginId); check(crashRecovery.setLoading(pluginId, true)) }
+    fun completeNativeFrame(pluginId: String) { nativeInFlight.remove(pluginId); check(crashRecovery.setLoading(pluginId, false)) }
 
     fun entries(pluginId: String): List<VerifiedCapability> = capabilities[pluginId].orEmpty()
 
@@ -289,7 +277,9 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
      * 不写入，本机未安装的能力也不会凭空出现一条策略。
      */
     @Synchronized fun verifiedCapabilityPolicyKeys(): Set<String> =
-        capabilities.values.flatten().map(::policyKey).toSet()
+        capabilities.values.flatten().map { entry ->
+            deviceOperation(entry)?.first?.policyKey ?: policyKey(entry)
+        }.toSet()
 
     /** Read-only view of verified declarations; listing never selects a provider. */
     @Synchronized fun verifiedCapabilities(): List<VerifiedCapability> =
@@ -312,21 +302,20 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
         contributions(id).filter { it.id in cardIds[id].orEmpty() }.map { id to it }
     }
     fun isEnabled(pluginId: String) = kernel.registrationFor(pluginId)?.state?.isExecutable() == true
-    fun isQuarantined(pluginId: String) = crashPreferences.getBoolean("quarantined:$pluginId",false) || crashPreferences.getBoolean("loading:$pluginId",false)
-    fun nativeCrashCount(pluginId:String)=crashPreferences.getInt("crashes:$pluginId",0)
-    @Synchronized private fun quarantineNative(pluginId:String) {
-        check(crashPreferences.edit().apply {
-            if (!crashPreferences.getBoolean("quarantined:$pluginId",false)) putInt("crashes:$pluginId",nativeCrashCount(pluginId)+1)
-            putBoolean("quarantined:$pluginId",true)
-        }.commit())
+    fun isQuarantined(pluginId: String) = crashRecovery.isQuarantined(pluginId)
+    fun nativeCrashCount(pluginId: String) = crashRecovery.crashCount(pluginId)
+    @Synchronized private fun quarantineNative(pluginId: String) = crashRecovery.quarantine(pluginId)
+    fun recoverNative(pluginId: String) {
+        check(preferences.edit().remove(pluginId).commit())
+        crashRecovery.clear(pluginId)
+        reload()
     }
-    fun recoverNative(pluginId: String) { preferences.edit().remove(pluginId).commit(); crashPreferences.edit().remove("quarantined:$pluginId").remove("loading:$pluginId").commit(); reload() }
     fun enable(pluginId: String, enabled: Boolean) {
         if (!enabled) {
             synchronized(notificationPolicySyncLock) {
                 preferences.edit().remove(pluginId).commit()
                 kernel.disable(pluginId)
-                nativeLoader.unload(pluginId)
+                crashRecovery.unload(pluginId, nativeLoader::unload)
                 if (entries(pluginId).any { "kernel.notifications.read" in it.primitives }) {
                     syncNotificationPolicyGrantLocked()
                 }
@@ -368,23 +357,35 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
                 val plugin = loader.loadClass(entry).getDeclaredConstructor().newInstance() as? NativePlugin ?: error("NATIVE_PLUGIN_API_MISMATCH")
                 check(plugin.pluginId == verified.identity.pluginId) { "NATIVE_PLUGIN_ID_MISMATCH" }; plugin
             }
+            crashRecovery.markLoaded(verified.identity.pluginId)
         }
         kernel.enable(verified.identity.pluginId)
     }
     private fun <T> nativeBoundary(pluginId: String, action: () -> T): T {
-        nativeInFlight.add(pluginId); check(crashPreferences.edit().putBoolean("loading:$pluginId",true).commit())
+        nativeInFlight.add(pluginId); check(crashRecovery.setLoading(pluginId, true))
         try { return action() } catch (cause: Throwable) {
             quarantineNative(pluginId); throw cause
-        } finally { nativeInFlight.remove(pluginId); crashPreferences.edit().remove("loading:$pluginId").commit() }
+        } finally { nativeInFlight.remove(pluginId); crashRecovery.setLoading(pluginId, false) }
     }
     private data class ActiveAuthorization(val requestId: String, val binding: PairingGrantBinding?,
         val scope: CapabilityRequestScope, val remote: RemoteCapabilityBinding? = null,
-        val beforeSystemEffect: (() -> Unit)? = null, val inputSha256: String? = null,
-        val background: RemoteBackgroundBinding? = null) {
+        val smsDispatch: SmsSendDispatchAuthorization? = null, val inputSha256: String? = null,
+        val background: RemoteBackgroundBinding? = null,
+        val requireRemoteRunMode: (() -> Unit)? = null,
+        val recordStoredJobResultCheck: (((RemoteCapabilityBinding) -> Unit) -> Unit)? = null,
+        val onRuntimeDispatch: (() -> Unit)? = null) {
         val accountId get() = background?.principal?.accountId ?: remote?.access?.principal?.accountId ?: requireNotNull(binding).accountId
         val ownerId get() = background?.id ?: remote?.id ?: requireNotNull(binding).pairingId
     }
     private val activeAuthorization = ThreadLocal<ActiveAuthorization>()
+
+    private fun observeRuntimeDispatch(runtime: PluginRuntime): PluginRuntime = object : PluginRuntime {
+        override fun invoke(identity: PluginIdentity, budget: ResourceBudget, input: ByteArray): ByteArray {
+            // 内核完成授权复核并选定运行时后，才会进入这层。
+            activeAuthorization.get()?.onRuntimeDispatch?.invoke()
+            return runtime.invoke(identity, budget, input)
+        }
+    }
 
     private fun authorizationRequestKey(requestId: String, binding: PairingGrantBinding? = null): String {
         val owner = binding ?: grants.currentBinding() ?: throw CapabilityDenied("AUTHENTICATED_DEVICE_BINDING_REQUIRED")
@@ -403,43 +404,94 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
     private fun capabilityEntry(pluginId: String, capability: String): VerifiedCapability =
         entries(pluginId).firstOrNull { it.key == capability } ?: throw CapabilityDenied(capability)
 
-    fun capabilityPolicy(pluginId: String, capability: String): com.openandroidintelligence.kernel.CapabilityPolicy {
-        val entry = capabilityEntry(pluginId, capability)
-        val state = grants.state.value
-        val policy = grants.capabilityPolicy(policyKey(entry))
-        if (state?.localError != null) return policy.copy(enabled = false)
-        val legacyAllows = state != null && (entry.primitives.filterNot { it == "kernel.background.run" } + entry.key).all {
-            state.permits(it) && state.permits(identityGrantKey(entry.identity, it))
-        }
-        val effective = if (legacyAllows) policy else policy.copy(enabled = false)
-        return if (entry.id == "org.openandroidintelligence.sms.send") effective.copy(mode = CapabilityAuthorizationMode.MANUAL) else effective
+    internal fun deviceCapabilityPolicy(group: BuiltInDeviceCapability): CapabilityPolicy =
+        group.normalize(grants.capabilityPolicy(group.policyKey))
+
+    /** 主动推送只借用内建读能力的安装决定，不选择远程读取提供者或读取其筛选范围。 */
+    internal fun proactiveReadRevision(group: BuiltInDeviceCapability): Long? {
+        val read = group.reads.singleOrNull() ?: return null
+        val builtIn = builtInSurfaces[read.pluginId] ?: return null
+        val entry = builtIn.capabilities.singleOrNull(read::matches) ?: return null
+        if (kernel.isEmergencyStopped() || !isEnabled(read.pluginId)) return null
+        if (KernelPrimitiveRegistry.provider(read.primitive) == null) return null
+        val state = grants.state.value ?: return null
+        if (!deviceCapabilityPolicy(group).enabled) return null
+        val keys = listOf(read.primitive, entry.key)
+        val decisions = keys + keys.map { identityGrantKey(entry.identity, it) }
+        if (!decisions.all(state.asKernelGrant()::permits)) return null
+        return state.decisionRevision(decisions + pluginCapabilityDecisionKey(entry.identity) + group.policyKey)
+            .takeIf { grants.state.value === state }
     }
 
-    fun setCapabilityPolicy(pluginId: String, capability: String, policy: com.openandroidintelligence.kernel.CapabilityPolicy) {
-        val entry = capabilityEntry(pluginId, capability)
-        fun applyLocalPolicy() {
-            if (policy.enabled && !capabilityPolicy(pluginId, capability).enabled) {
-                // Convert the old group denial to independent choices before reopening this capability.
-                val siblings = entries(pluginId).filter { it.key != entry.key && !capabilityPolicy(pluginId, it.key).enabled }
-                    .associate { policyKey(it) to grants.capabilityPolicy(policyKey(it)).copy(enabled = false) }
-                if (siblings.isNotEmpty()) grants.updateCapabilityPolicies(siblings)
-                val registration = kernel.registrationFor(pluginId) ?: error("PLUGIN_NOT_REGISTERED")
-                grants.updatePluginCapabilities(registration.identity, registration.declaredPrimitives, true)
-                val target = entry.primitives.filterNot { it == "kernel.background.run" }.toSet() + entry.key
-                grants.updatePrimitives(target + target.map { identityGrantKey(entry.identity, it) }, true)
-            }
-            grants.updateCapabilityPolicy(policyKey(entry), policy)
-            if (policy.enabled) selector.setOverride(entry.key, grants.state.value?.pairingId ?: error("LOCAL_POLICY_UNAVAILABLE"), entry.identity)
+    internal fun deviceOperation(entry: VerifiedCapability): Pair<BuiltInDeviceCapability, BuiltInDeviceOperation>? {
+        if (builtInSurfaces[entry.identity.pluginId]?.identity != entry.identity) return null
+        return BuiltInDeviceCapability.entries.firstNotNullOfOrNull { group ->
+            group.operations.find { it.matches(entry) }?.let { group to it }
         }
-        if ("kernel.notifications.read" in entry.primitives) {
-            synchronized(notificationPolicySyncLock) {
-                applyLocalPolicy()
-                syncNotificationPolicyGrantLocked()
-            }
-        } else {
-            applyLocalPolicy()
+    }
+
+    /** 内建页明确开启后才选择本组提供者，模式变更只保存策略。 */
+    internal fun setDeviceCapabilityPolicy(group: BuiltInDeviceCapability, policy: CapabilityPolicy,
+        expectedPolicy: CapabilityPolicy? = null, selectOnEnable: Boolean = true) {
+        synchronized(notificationPolicySyncLock) {
+            saveDeviceCapabilityPolicy(grants, group, policy, expectedPolicy, selectOnEnable)
+            if (group == BuiltInDeviceCapability.NOTIFICATION) syncNotificationPolicyGrantLocked()
         }
         notifyCapabilityStateChanged()
+    }
+
+    fun capabilityPolicy(pluginId: String, capability: String): CapabilityPolicy {
+        val entry = capabilityEntry(pluginId, capability)
+        val state = grants.state.value ?: return CapabilityPolicy(enabled = false)
+        return capabilityPolicy(entry, state)
+    }
+
+    internal fun capabilityPolicy(entry: VerifiedCapability, state: PairingGrantState): CapabilityPolicy {
+        val policy = deviceOperation(entry)?.let { (group, operation) ->
+            group.project(operation, group.normalize(state.capabilityPolicy(group.policyKey)))
+        } ?: state.capabilityPolicy(policyKey(entry))
+        val permitted = state.localError == null &&
+            (entry.primitives.filterNot { it == "kernel.background.run" } + entry.key).all {
+                state.permits(it) && state.permits(identityGrantKey(entry.identity, it))
+            }
+        return if (permitted) policy else policy.copy(enabled = false)
+    }
+
+    fun setCapabilityPolicy(pluginId: String, capability: String, policy: CapabilityPolicy) {
+        val entry = capabilityEntry(pluginId, capability)
+        deviceOperation(entry)?.let { (group, _) ->
+            setDeviceCapabilityPolicy(group, policy, selectOnEnable = false)
+            return
+        }
+        synchronized(notificationPolicySyncLock) {
+            applyPluginPolicy(entry, policy)
+            if ("kernel.notifications.read" in entry.primitives) syncNotificationPolicyGrantLocked()
+        }
+        notifyCapabilityStateChanged()
+    }
+
+    private fun applyPluginPolicy(entry: VerifiedCapability, policy: CapabilityPolicy) {
+        val pluginId = entry.identity.pluginId
+        if (policy.enabled && !capabilityPolicy(pluginId, entry.key).enabled) {
+            reopenPluginOperation(entry)
+        }
+        grants.updateCapabilityPolicy(policyKey(entry), policy)
+        if (policy.enabled) {
+            val pairingId = grants.state.value?.pairingId ?: error("LOCAL_POLICY_UNAVAILABLE")
+            selector.setOverride(entry.key, pairingId, entry.identity)
+        }
+    }
+
+    private fun reopenPluginOperation(entry: VerifiedCapability) {
+        val pluginId = entry.identity.pluginId
+        // 单项重新开启后仍保留同一插件其他能力的关闭决定。
+        val siblings = entries(pluginId).filter { it.key != entry.key && !capabilityPolicy(pluginId, it.key).enabled }
+            .associate { policyKey(it) to grants.capabilityPolicy(policyKey(it)).copy(enabled = false) }
+        if (siblings.isNotEmpty()) grants.updateCapabilityPolicies(siblings)
+        val registration = kernel.registrationFor(pluginId) ?: error("PLUGIN_NOT_REGISTERED")
+        grants.updatePluginCapabilities(registration.identity, registration.declaredPrimitives, true)
+        val target = entry.primitives.filterNot { it == "kernel.background.run" }.toSet() + entry.key
+        grants.updatePrimitives(target + target.map { identityGrantKey(entry.identity, it) }, true)
     }
 
     /**
@@ -498,7 +550,6 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
             runCatching { bindingPort.requestListenerRebind() }
         }
         val targetGranted = hasEnabledCapability && systemGranted
-        if (snapshot.granted == targetGranted) return false
         return updateNotificationPolicyGranted(policyPort, granted = targetGranted) {
             val currentTarget = hasEnabledNotificationCapability() &&
                 runCatching { bindingPort.isListenerBound() }.getOrDefault(false)
@@ -506,10 +557,10 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
         }
     }
 
-    private fun hasEnabledNotificationCapability(): Boolean {
-        val state = grants.state.value ?: return false
-        if (state.localError != null) return false
-        return verifiedCapabilities().any { entry ->
+    /** 监听会话持锁读取此决定，直接遍历并发映射，避免与宿主就绪检查形成反向锁序。 */
+    internal fun hasEnabledNotificationCapability(): Boolean {
+        if (grants.state.value?.let { it.localError == null } != true) return false
+        return capabilities.values.asSequence().flatten().any { entry ->
             "kernel.notifications.read" in entry.primitives &&
                 isEnabled(entry.identity.pluginId) &&
                 capabilityPolicy(entry.identity.pluginId, entry.key).enabled
@@ -524,8 +575,10 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
         repeat(3) {
             if (!shouldApply()) return false
             val current = policyPort.snapshot()
-            if (!current.installed || current.granted == granted) return false
-            when (val outcome = policyPort.update(NotificationPolicyUpdate(expectedRevision = current.revision, granted = granted))) {
+            if (!current.installed) return false
+            if (current.granted == granted) return false
+            val update = NotificationPolicyUpdate(current.revision, granted = granted)
+            when (val outcome = policyPort.update(update)) {
                 is NotificationPolicyUpdateOutcome.Accepted -> return true
                 is NotificationPolicyUpdateOutcome.Rejected -> if (outcome.reason != "REVISION_STALE") return false
             }
@@ -540,58 +593,26 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
             else -> com.openandroidintelligence.kernel.DeviceOperation.WRITE
         }, Json.sha256(parameters))
 
-    private class SmsConfirmation(val subscriptionBinding: String) {
-        val effectConsumed = java.util.concurrent.atomic.AtomicBoolean(false)
-    }
-    private val smsConfirmations = ConcurrentHashMap<String, SmsConfirmation>()
-
-    private fun smsConfirmationKey(requestId: String, entry: VerifiedCapability, parameters: JsonValue): String =
-        digestName(requestId) + ":" + digestName(entry.key + "\u0000" + Json.sha256(parameters))
-
-    /** 确认前保存本机订阅快照；确认后和实际发送前都必须与它相同。 */
-    private fun captureSmsSubscription(requestId: String, entry: VerifiedCapability, parameters: JsonValue) {
-        if (entry.id != "org.openandroidintelligence.sms.send") return
-        val binding = KernelPrimitiveRegistry.provider("kernel.sms.send")
-            ?.confirmationBinding(Json.canonical(parameters).encodeToByteArray())
-            ?: throw CapabilityDenied("SMS_SUBSCRIPTION_UNAVAILABLE")
-        if (smsConfirmations.size >= 512) throw CapabilityDenied("SMS_CONFIRMATION_CAPACITY_EXCEEDED")
-        val old = smsConfirmations.putIfAbsent(smsConfirmationKey(requestId, entry, parameters), SmsConfirmation(binding))
-        if (old != null && old.subscriptionBinding != binding) throw CapabilityDenied("SMS_SUBSCRIPTION_CHANGED")
-    }
-
-    private fun requireSmsSubscription(requestId: String, entry: VerifiedCapability, parameters: JsonValue) {
-        if (entry.id != "org.openandroidintelligence.sms.send") return
-        val expected = smsConfirmations[smsConfirmationKey(requestId, entry, parameters)]
-            ?: throw CapabilityDenied("SMS_CONFIRMATION_REQUIRED")
-        if (expected.subscriptionBinding != KernelPrimitiveRegistry.provider("kernel.sms.send")
-                ?.confirmationBinding(Json.canonical(parameters).encodeToByteArray())) {
-            throw CapabilityDenied("SMS_SUBSCRIPTION_CHANGED")
-        }
-    }
-
-    /** 一次本机确认最多进入一次系统发送；系统结果未知也绝不返还许可。 */
-    private fun consumeSmsEffect(requestId: String, entry: VerifiedCapability, parameters: JsonValue, persistFence: (() -> Unit)?) {
-        val confirmation = smsConfirmations[smsConfirmationKey(requestId, entry, parameters)]
-            ?: throw CapabilityDenied("SMS_CONFIRMATION_REQUIRED")
-        val fence = persistFence ?: throw CapabilityDenied("SMS_EXECUTION_FENCE_REQUIRED")
-        if (!confirmation.effectConsumed.compareAndSet(false, true)) throw CapabilityDenied("SMS_EFFECT_ALREADY_CONSUMED")
-        fence()
-    }
+    private val smsConfirmations = SmsSendConfirmationStore()
 
     fun requestAuthorization(requestId: String, entry: VerifiedCapability, parameters: JsonValue,
         binding: PairingGrantBinding? = null): CapabilityAuthorization {
-        captureSmsSubscription(requestId, entry, parameters)
-        return grants.authorization.evaluate(
-            authorizationRequestKey(requestId, requireBinding(binding)), authorizationScope(entry, parameters),
-            capabilityPolicy(entry.identity.pluginId, entry.key), grants.state.value?.revision ?: error("LOCAL_POLICY_UNAVAILABLE"))
+        val owner = requireBinding(binding)
+        val revision = currentLocalPolicyRevision()
+        val policy = capabilityPolicy(entry.identity.pluginId, entry.key)
+        val decision = grants.authorization.evaluate(authorizationRequestKey(requestId, owner),
+            authorizationScope(entry, parameters), policy, revision)
+        if (decision !is CapabilityAuthorization.Denied) smsConfirmations.capture(requestId, entry, parameters, revision)
+        return decision
     }
 
     fun approveRequest(requestId: String, entry: VerifiedCapability, parameters: JsonValue, durationMinutes: Int,
         remainingRequestMillis: Long, binding: PairingGrantBinding? = null): LocalCapabilityApproval {
-        requireSmsSubscription(requestId, entry, parameters)
+        val revision = currentLocalPolicyRevision()
+        smsConfirmations.requireCurrent(requestId, entry, parameters, revision)
         return grants.authorization.approve(authorizationRequestKey(requestId, requireBinding(binding)),
             authorizationScope(entry, parameters), if (entry.id == "org.openandroidintelligence.sms.send") 0 else durationMinutes,
-            grants.state.value?.revision ?: error("LOCAL_POLICY_UNAVAILABLE"), remainingRequestMillis,
+            revision, remainingRequestMillis,
             displaySummary = if (entry.id == "org.openandroidintelligence.sms.send") emptyList()
                 else com.openandroidintelligence.mobile.screen.temporaryApprovalParameterSummary(parameters))
     }
@@ -604,7 +625,8 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
     fun authorizationScopeIsCurrent(requestId: String, scope: CapabilityRequestScope,
         approvalId: String?, binding: PairingGrantBinding? = null): Boolean = runCatching {
         val local = grants.state.value ?: return false
-        val policy = grants.capabilityPolicy(scope.capability)
+        val entry = capabilityForAuthorizationScope(scope) ?: return false
+        val policy = capabilityPolicy(entry.identity.pluginId, entry.key)
         if (!policy.enabled || local.localError != null) return false
         val key = authorizationRequestKey(requestId, requireBinding(binding))
         if (approvalId != null) grants.authorization.isCurrent(approvalId, key, scope, local.revision)
@@ -622,7 +644,7 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
         runCatching { authorizationRequestKey(requestId, binding) }.getOrNull()?.let(grants.authorization::cancel)
     }
     fun finishRequestAuthorization(requestId: String, binding: PairingGrantBinding? = null) {
-        smsConfirmations.keys.removeAll { it.startsWith(digestName(requestId) + ":") }
+        smsConfirmations.finish(requestId)
         runCatching { authorizationRequestKey(requestId, binding) }.getOrNull()?.let(grants.authorization::finish)
     }
     val authorizationChanges get() = grants.authorization.changes
@@ -651,31 +673,42 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
     /** 与旧配对共享真实安装策略，但请求拥有者和连接代际来自 Noise 通道。 */
     fun requestRemoteAuthorization(requestId: String, entry: VerifiedCapability, parameters: JsonValue,
         binding: RemoteCapabilityBinding, controlDigest: String? = null): CapabilityAuthorization {
-        if (!binding.isCurrent() || grants.currentKernelGrant(binding.id) == null) return CapabilityAuthorization.Denied("REMOTE_AUTHORIZATION_CHANGED")
-        captureSmsSubscription(binding.requestKey(requestId), entry, parameters)
-        val policy = capabilityPolicy(entry.identity.pluginId, entry.key)
+        val revision = remoteAuthorizationRevision(binding) ?: return CapabilityAuthorization.Denied("REMOTE_AUTHORIZATION_CHANGED")
         val scope = authorizationScope(entry, parameters).let { if (controlDigest == null) it else it.copy(parametersSha256 = controlDigest) }
-        // 新通道只允许明确的只读免确认；写入和控制不会继承旧自动许可。
-        val remotePolicy = if (scope.operation == DeviceOperation.READ && policy.mode == CapabilityAuthorizationMode.READ_ONLY) policy
-            else policy.copy(mode = CapabilityAuthorizationMode.MANUAL)
-        return grants.authorization.evaluate(binding.requestKey(requestId), scope, remotePolicy,
-            grants.state.value?.revision ?: return CapabilityAuthorization.Denied("LOCAL_POLICY_UNAVAILABLE"))
+        val decision = evaluateRemoteAuthorization(requestId, entry, scope, binding, revision)
+        if (decision !is CapabilityAuthorization.Denied) smsConfirmations.capture(binding.requestKey(requestId), entry, parameters, revision)
+        return decision
+    }
+
+    private fun evaluateRemoteAuthorization(requestId: String, entry: VerifiedCapability, scope: CapabilityRequestScope,
+        binding: RemoteCapabilityBinding, policyRevision: Long): CapabilityAuthorization {
+        val policy = capabilityPolicy(entry.identity.pluginId, entry.key)
+        // 仅已验证的官方短信写操作使用本机模式，其他插件写操作继续确认。
+        val allowsConfiguredWrite = deviceOperation(entry)?.first == BuiltInDeviceCapability.SMS &&
+            entry.primitives == setOf("kernel.sms.send")
+        val requiresManual = scope.operation != DeviceOperation.READ && !allowsConfiguredWrite
+        val remotePolicy = if (requiresManual) policy.copy(mode = CapabilityAuthorizationMode.MANUAL) else policy
+        return grants.authorization.evaluate(binding.requestKey(requestId), scope, remotePolicy, policyRevision)
     }
 
     fun approveRemoteRequest(requestId: String, entry: VerifiedCapability, parameters: JsonValue,
         binding: RemoteCapabilityBinding, controlDigest: String? = null): LocalCapabilityApproval {
-        check(binding.isCurrent()) { "REMOTE_AUTHORIZATION_CHANGED" }
-        requireSmsSubscription(binding.requestKey(requestId), entry, parameters)
+        val revision = remoteAuthorizationRevision(binding) ?: throw CapabilityDenied("REMOTE_AUTHORIZATION_CHANGED")
+        // 确认只能批准窗口打开时的本机授权版本，关开同一能力也会使旧窗口失效。
+        smsConfirmations.requireCurrent(binding.requestKey(requestId), entry, parameters, revision)
         return grants.authorization.approve(binding.requestKey(requestId), authorizationScope(entry, parameters).let { if (controlDigest == null) it else it.copy(parametersSha256 = controlDigest) }, 0,
-            grants.state.value?.revision ?: error("LOCAL_POLICY_UNAVAILABLE"), 5 * 60_000,
+            revision, 5 * 60_000,
             if (entry.id == "org.openandroidintelligence.sms.send") emptyList()
             else com.openandroidintelligence.mobile.screen.temporaryApprovalParameterSummary(parameters))
     }
 
+    internal fun remoteSmsConfirmationSubscriptionId(requestId: String, entry: VerifiedCapability, parameters: JsonValue,
+        binding: RemoteCapabilityBinding): Int = smsConfirmations.boundSubscriptionId(binding.requestKey(requestId), entry, parameters)
+
     fun cancelRemoteRequest(requestId: String, binding: RemoteCapabilityBinding) = grants.authorization.cancel(binding.requestKey(requestId))
     fun finishRemoteRequest(requestId: String, binding: RemoteCapabilityBinding) {
         grants.authorization.finish(binding.requestKey(requestId))
-        smsConfirmations.keys.removeAll { it.startsWith(digestName(binding.requestKey(requestId)) + ":") }
+        smsConfirmations.finish(binding.requestKey(requestId))
     }
 
     private fun requireRemoteAuthorization(requestId: String, entry: VerifiedCapability, parameters: JsonValue, binding: RemoteCapabilityBinding, controlDigest: String? = null) {
@@ -683,39 +716,83 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
             throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
     }
 
+    private fun currentLocalPolicyRevision(): Long = grants.state.value?.revision ?: error("LOCAL_POLICY_UNAVAILABLE")
+
+    private fun remoteAuthorizationRevision(binding: RemoteCapabilityBinding): Long? =
+        if (binding.isCurrent()) grants.currentKernelGrant(binding.id)?.revision else null
+
     private fun invocationAuthorizationCurrent(invocation: ActiveAuthorization, requestId: String): Boolean =
         if (invocation.background != null) {
             val entry = capabilityForAuthorizationScope(invocation.scope)
             entry != null && backgroundAuthorizationCurrent(entry, invocation.background)
         } else if (invocation.remote != null) {
             val entry = capabilityForAuthorizationScope(invocation.scope)
-            entry != null && invocation.remote.isCurrent() && grants.authorization.evaluate(invocation.remote.requestKey(requestId),
-                invocation.scope, capabilityPolicy(entry.identity.pluginId, entry.key).let { policy ->
-                    if (invocation.scope.operation == DeviceOperation.READ && policy.mode == CapabilityAuthorizationMode.READ_ONLY) policy
-                    else policy.copy(mode = CapabilityAuthorizationMode.MANUAL)
-                }, grants.state.value?.revision ?: -1) is CapabilityAuthorization.Allowed
+            val revision = remoteAuthorizationRevision(invocation.remote)
+            entry != null && revision != null &&
+                evaluateRemoteAuthorization(requestId, entry, invocation.scope, invocation.remote, revision) is CapabilityAuthorization.Allowed
         } else authorizationScopeIsCurrent(requestId, invocation.scope, null, invocation.binding)
 
-    fun invokeRemote(entry: VerifiedCapability, parameters: JsonValue, correlationId: String, binding: RemoteCapabilityBinding,
-        controlDigest: String? = null, background: Boolean = false, beforeSystemEffect: (() -> Unit)? = null): ByteArray {
+    internal fun invokeRemote(entry: VerifiedCapability, parameters: JsonValue, correlationId: String, binding: RemoteCapabilityBinding,
+        controlDigest: String? = null, isBackground: () -> Boolean = { false }, smsDispatch: SmsSendDispatchAuthorization? = null,
+        beforeInvocation: (() -> Unit)? = null,
+        recordStoredJobResultCheck: (((RemoteCapabilityBinding) -> Unit) -> Unit)? = null): ByteArray {
         check(CapabilitySchemaValidator.accepts(entry.schema, parameters)) { "SCHEMA_INVALID" }
         requireRemoteAuthorization(correlationId, entry, parameters, binding, controlDigest)
+        fun currentRunMode(deny: () -> Nothing): Boolean {
+            val background = isBackground()
+            if (background && !allowsRemoteBackground(entry, grants.currentKernelGrant(binding.id))) deny()
+            return background
+        }
+        val requireRunMode = { currentRunMode { throw CapabilityDenied("BACKGROUND_PERMISSION_REQUIRED") } }
+        val notificationDelivery = prepareNotificationDelivery(entry, binding, isBackground, recordStoredJobResultCheck)
         val previous = activeAuthorization.get()
-        activeAuthorization.set(ActiveAuthorization(correlationId, null, authorizationScope(entry, parameters).let { if (controlDigest == null) it else it.copy(parametersSha256 = controlDigest) }, binding, beforeSystemEffect, Json.sha256(parameters)))
+        val scope = authorizationScope(entry, parameters)
+        val invocation = ActiveAuthorization(correlationId, null, scope.copy(parametersSha256 = controlDigest ?: scope.parametersSha256),
+            binding, smsDispatch, Json.sha256(parameters), requireRemoteRunMode = { requireRunMode() },
+            recordStoredJobResultCheck = recordStoredJobResultCheck)
+        activeAuthorization.set(invocation)
         return try {
-            val output = kernel.invoke(entry.identity, binding.access.principal.accountId, binding.id, entry.key,
-                Json.canonical(parameters).toByteArray(), SessionConstraints(entry.primitives + entry.key, background, correlationId)).output
+            val output = invokeRemoteKernel(entry, parameters, invocation, beforeInvocation, ::currentRunMode)
             requireRemoteAuthorization(correlationId, entry, parameters, binding, controlDigest)
+            notificationDelivery?.invoke(parameters, output)
             output
         } finally { if (previous == null) activeAuthorization.remove() else activeAuthorization.set(previous) }
     }
 
-    /** 原生目录复用用户可见的对应屏幕开关；缺失真实安装策略时默认拒绝。 */
-    fun nativePhonePolicy(primitive: String): CapabilityPolicy {
-        val entry = verifiedCapabilities().firstOrNull { primitive in it.primitives && it.primitives.count { p -> p.startsWith("kernel.screen.") } == 1 }
-            ?: return CapabilityPolicy(enabled = false)
-        return capabilityPolicy(entry.identity.pluginId, entry.key)
+    private fun invokeRemoteKernel(entry: VerifiedCapability, parameters: JsonValue, invocation: ActiveAuthorization,
+        beforeInvocation: (() -> Unit)?, currentRunMode: (() -> Nothing) -> Boolean): ByteArray {
+        var startDenial: CapabilityDenied? = null
+        val background = currentRunMode { throw CapabilityDenied("BACKGROUND_PERMISSION_REQUIRED") }
+        return try {
+            kernel.invoke(entry.identity, invocation.accountId, invocation.ownerId, entry.key, Json.canonical(parameters).toByteArray(),
+                SessionConstraints(entry.primitives + entry.key, background, invocation.requestId), beforeInvocation,
+                backgroundAtStart = { currentRunMode { throw CapabilityDenied("BACKGROUND_PERMISSION_REQUIRED").also { startDenial = it } } }
+            ).output
+        } catch (failure: CapabilityDenied) {
+            // 仅本次调用中相应检查产生的异常可以证明尚未启动或尚未发送。
+            if (failure === startDenial) throw PluginBackgroundPermissionDeniedBeforeStart().apply { initCause(failure) }
+            throw (invocation.smsDispatch?.proofFor(failure) ?: failure)
+        } catch (failure: PluginBackgroundPermissionDeniedBeforeStart) {
+            throw CapabilityDenied("BACKGROUND_PERMISSION_REQUIRED").apply { initCause(failure) }
+        } catch (failure: SmsSendDeniedBeforeSystemEffect) {
+            throw CapabilityDenied("SMS_UNVERIFIED_DISPATCH_DENIAL").apply { initCause(failure) }
+        }
     }
+
+    /** 通知查询在取得输出后登记复核，其余读取在派发前直接登记。 */
+    internal fun remoteReadContentCheck(entry: VerifiedCapability, initialBinding: RemoteCapabilityBinding,
+        isBackground: () -> Boolean): ((RemoteCapabilityBinding) -> Unit)? {
+        if (entry.requiresNotificationResultCheck() || entry.recordReadPrimitives().isEmpty()) return null
+        return RemoteReadContentDelivery(this, grants, entry, initialBinding, isBackground).contentCheck()
+    }
+
+    private fun prepareNotificationDelivery(entry: VerifiedCapability, binding: RemoteCapabilityBinding,
+        isBackground: () -> Boolean, register: (((RemoteCapabilityBinding) -> Unit) -> Unit)?): ((JsonValue, ByteArray) -> Unit)? {
+        if (register == null || !entry.requiresNotificationResultCheck()) return null
+        val delivery = RemoteReadContentDelivery(this, grants, entry, binding, isBackground)
+        return { parameters, output -> register(delivery.notificationResult(parameters, output)) }
+    }
+
     fun remoteEmergencyStopped(): Boolean = kernel.isEmergencyStopped()
 
     /** 定时任务只能继承当前真实 Remote 调用的稳定主体，业务 JSON 不能自报拥有者。 */
@@ -729,15 +806,58 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
     }
 
     private fun backgroundAuthorizationCurrent(entry: VerifiedCapability, binding: RemoteBackgroundBinding): Boolean {
+        if (!binding.isCurrent()) return false
         val local = grants.state.value ?: return false
+        return local.revision == binding.localGrantRevision && backgroundReadPolicyCurrent(entry, local)
+    }
+
+    private fun backgroundReadPolicyCurrent(entry: VerifiedCapability, local: PairingGrantState): Boolean {
         val policy = capabilityPolicy(entry.identity.pluginId, entry.key)
         val grant = local.asKernelGrant()
-        return binding.isCurrent() && local.revision == binding.localGrantRevision && local.localError == null &&
-            isEnabled(entry.identity.pluginId) && !kernel.isEmergencyStopped() && entry.risk == "read" &&
+        return local.localError == null && isEnabled(entry.identity.pluginId) && !kernel.isEmergencyStopped() && entry.risk == "read" &&
             policy.enabled && policy.mode in setOf(CapabilityAuthorizationMode.READ_ONLY, CapabilityAuthorizationMode.AUTOMATIC) &&
             grant.backgroundSync && grant.permits("kernel.background.run") &&
             grant.permits(identityGrantKey(entry.identity, "kernel.background.run"))
     }
+
+    internal fun storedJobReadScope(entry: VerifiedCapability): StoredJobReadScope? {
+        val local = grants.state.value ?: return null
+        if (!backgroundReadPolicyCurrent(entry, local)) return null
+        val keys = entry.primitives + entry.key
+        val decisionKeys = keys + keys.map { identityGrantKey(entry.identity, it) } +
+            pluginCapabilityDecisionKey(entry.identity) + policyKey(entry)
+        val notificationRevision = if ("kernel.notifications.read" in entry.primitives) {
+            NotificationControlRegistry.policyPort().snapshot().takeIf { it.installed && it.granted }?.revision ?: return null
+        } else null
+        return StoredJobReadScope(local.decisionRevision(decisionKeys), notificationRevision)
+            .takeIf { grants.state.value?.revision == local.revision }
+    }
+
+    internal fun permitsStoredJobResult(call: KernelCallContext, entry: VerifiedCapability, subject: RemoteBackgroundSubject,
+        readScope: StoredJobReadScope?): Boolean = runCatching {
+        val selection = selector.select(entry.key, call.pairingId)
+        val primitives = entry.recordReadPrimitives()
+        fun requireCurrentSource(pairingId: String) {
+            if (selection.identity != entry.identity || selector.select(entry.key, pairingId) != selection.copy(pairingId = pairingId) ||
+                entry !in entries(entry.identity.pluginId)) throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
+            requireRecordProviders(primitives)
+            val currentScope = storedJobReadScope(entry) ?: throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
+            // 旧任务没有原通知范围证据。其他旧正文仍须匹配创建时的安装授权版本。
+            val scopeMatches = if (readScope != null) currentScope == readScope else
+                currentScope.notificationRevision == null && grants.state.value?.revision == subject.localGrantRevision
+            if (!scopeMatches) throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
+        }
+        requireCurrentSource(call.pairingId)
+        // 仅可信调度原语登记来源，插件输出不能声明自己的正文访问权限。
+        activeAuthorization.get()?.recordStoredJobResultCheck?.invoke { current ->
+            if (!current.isCurrent() || current.access.principal != subject.principal ||
+                current.access.authorizationEpoch != subject.accountEpoch || grants.currentKernelGrant(current.id) == null) {
+                throw CapabilityDenied("REMOTE_AUTHORIZATION_CHANGED")
+            }
+            requireCurrentSource(current.id)
+        }
+        true
+    }.getOrDefault(false)
 
     private fun requireBackgroundAuthorization(entry: VerifiedCapability, parameters: JsonValue, binding: RemoteBackgroundBinding) {
         if (!backgroundAuthorizationCurrent(entry, binding) || !CapabilitySchemaValidator.accepts(entry.schema, parameters))
@@ -749,14 +869,17 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
             CapabilitySchemaValidator.accepts(entry.schema,parameters)
 
     /** 用真实内核执行本机只读定时查询；没有旧配对、网络恢复或临时批准继承。 */
-    fun invokeBackground(entry: VerifiedCapability, parameters: JsonValue, correlationId: String, binding: RemoteBackgroundBinding): ByteArray {
+    fun invokeBackground(entry: VerifiedCapability, parameters: JsonValue, correlationId: String, binding: RemoteBackgroundBinding,
+        onRuntimeDispatch: () -> Unit, beforeInvocation: () -> Unit): ByteArray {
         requireBackgroundAuthorization(entry, parameters, binding)
         val registration = grants.attachRemoteBackground(binding)
         val previous = activeAuthorization.get()
-        activeAuthorization.set(ActiveAuthorization(correlationId, null, authorizationScope(entry, parameters), background = binding))
+        activeAuthorization.set(ActiveAuthorization(correlationId, null, authorizationScope(entry, parameters),
+            background = binding, onRuntimeDispatch = onRuntimeDispatch))
         return try {
             val result = kernel.invoke(entry.identity, binding.principal.accountId, binding.id, entry.key,
-                Json.canonical(parameters).toByteArray(), SessionConstraints(entry.primitives + entry.key, true, correlationId)).output
+                Json.canonical(parameters).toByteArray(), SessionConstraints(entry.primitives + entry.key, true, correlationId),
+                beforeInvocation).output
             requireBackgroundAuthorization(entry, parameters, binding)
             result
         } finally {
@@ -800,6 +923,10 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
         return state.permits("kernel.background.run") && state.permits(identityGrantKey(identity, "kernel.background.run"))
     }
 
+    /** 后台运行须同时通过会话授权、能力声明和该插件独立的本机许可。 */
+    internal fun allowsRemoteBackground(entry: VerifiedCapability, grant: PairingGrant?): Boolean =
+        grant?.backgroundSync == true && "kernel.background.run" in entry.primitives && isBackgroundEnabled(entry.identity.pluginId)
+
     /** A separate, explicit Android-local background decision; ordinary defaults never change here. */
     fun setBackgroundEnabled(pluginId: String, enabled: Boolean) {
         check(supportsBackground(pluginId)) { "BACKGROUND_NOT_DECLARED" }
@@ -825,58 +952,45 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
     }
     fun authorizedBindings(): List<Map<String,Any?>> = capabilitySnapshot().bindings
 
-    /**
-     * Inventory describes a callable foreground binding, not a promise that
-     * every parameter or background mode has consent. v1 kernelPrimitives is
-     * the whole package's request ceiling, not per-capability dependencies:
-     * the SMS package includes both foreground queries and scheduled work.
-     * Background consent is independently enforced by the kernel/scheduler.
-     */
+    /** 目录反映前台绑定可用性，单个请求的执行条件仍由内核复核。 */
     @Synchronized fun capabilitySnapshot(): CapabilitySnapshot {
         val state = grants.state.value
-        val bindings = mutableListOf<Map<String,Any?>>()
+        val bindings = mutableListOf<Map<String, Any?>>()
         val inventory = capabilities.values.flatten().sortedBy { it.key }.map { entry ->
-            var status = "READY"
-            var reason = ""
-            when {
-                state?.localError != null -> { status = "LOCAL_GRANT_REQUIRED"; reason = requireNotNull(state.localError) }
-                !isEnabled(entry.identity.pluginId) -> { status = "PLUGIN_DISABLED"; reason = "PLUGIN_DISABLED" }
-                !capabilityPolicy(entry.identity.pluginId, entry.key).enabled || state == null || !(entry.primitives.filterNot { it == "kernel.background.run" } + entry.key).all {
-                    state.permits(identityGrantKey(entry.identity,it)) && state.permits(it)
-                } -> {
-                    status = "LOCAL_GRANT_REQUIRED"
-                    reason = "LOCAL_CAPABILITY_DISABLED"
-                }
-                !runCatching { selector.select(entry.key,state.pairingId).identity == entry.identity }.getOrDefault(false) -> {
-                    status = "PROVIDER_NOT_SELECTED"; reason = "PROVIDER_NOT_SELECTED"
-                }
-                else -> {
-                    reason = entry.primitives.sorted().firstNotNullOfOrNull { primitive ->
-                        val provider = KernelPrimitiveRegistry.provider(primitive)
-                        if (primitive in serviceIds) null else if (provider == null) "PROVIDER_UNAVAILABLE"
-                        else runCatching { provider.availability() }.getOrElse { "PROVIDER_UNAVAILABLE" }
-                    }.orEmpty()
-                    status = when (reason) {
-                        "" -> "READY"
-                        // 授权类：都能由用户操作恢复。区分具体原因是为了让远端与界面
-                        // 知道该引导用户去「申请权限」还是「检查服务是否连接」。
-                        "READ_SMS_REQUIRED", "SEND_SMS_REQUIRED", "READ_CALL_LOG_REQUIRED", "NOTIFICATION_ACCESS_REQUIRED",
-                        "ACCESSIBILITY_SERVICE_UNAVAILABLE", "SCREEN_CAPTURE_AUTHORIZATION_REQUIRED",
-                        "SCREEN_CAPTURE_SYSTEM_REJECTED", "SCREEN_DEVICE_LOCKED" -> "ANDROID_PERMISSION_REQUIRED"
-                        "LOCAL_GRANT_REQUIRED", "LOCAL_POLICY_CORRUPTED", "SCREEN_SESSION_REQUIRED",
-                        "SCREEN_SESSION_EXPIRED", "SCREEN_SESSION_BINDING_CHANGED", "SCREEN_PERMISSION_REQUIRED" -> "LOCAL_GRANT_REQUIRED"
-                        // 其余（含频率限制、受保护窗口、取帧失败、系统不支持）如实报
-                        // 提供者未就绪，具体原因由 reason 携带，不在这里升级成授权问题。
-                        else -> "PROVIDER_UNAVAILABLE"
-                    }
-                }
-            }
+            val (status, reason) = capabilityReadiness(entry, state)
             if (status == "READY") bindings += entry.binding()
-            mapOf("pluginId" to entry.identity.pluginId,"capabilityId" to entry.id,"capabilityVersion" to entry.version,
-                "status" to status,"reason" to reason)
+            mapOf("pluginId" to entry.identity.pluginId, "capabilityId" to entry.id, "capabilityVersion" to entry.version,
+                "status" to status, "reason" to reason)
         }
         return CapabilitySnapshot(bindings, inventory, inventoryComplete = loadFailures.isEmpty())
     }
+
+    @Synchronized internal fun readyDeviceOperations(group: BuiltInDeviceCapability, mode: CapabilityAuthorizationMode): Set<String> {
+        val state = grants.state.value
+        return group.requiredOperations(mode).mapNotNullTo(linkedSetOf()) { operation ->
+            val entry = verifiedDeviceEntry(operation)
+            operation.id.takeIf { entry != null && capabilityReadiness(entry, state).first == "READY" }
+        }
+    }
+
+    private fun capabilityReadiness(entry: VerifiedCapability, state: PairingGrantState?): Pair<String, String> {
+        state?.localError?.let { return "LOCAL_GRANT_REQUIRED" to it }
+        if (!isEnabled(entry.identity.pluginId)) return "PLUGIN_DISABLED" to "PLUGIN_DISABLED"
+        if (state == null || !capabilityPolicy(entry, state).enabled) {
+            return "LOCAL_GRANT_REQUIRED" to "LOCAL_CAPABILITY_DISABLED"
+        }
+        val selected = runCatching { selector.select(entry.key, state.pairingId).identity }.getOrNull()
+        if (selected != entry.identity) return "PROVIDER_NOT_SELECTED" to "PROVIDER_NOT_SELECTED"
+        val reason = entry.primitives.sorted().firstNotNullOfOrNull(::primitiveUnavailableReason) ?: return "READY" to ""
+        return readinessStatus(reason) to reason
+    }
+
+    private fun primitiveUnavailableReason(primitive: String): String? {
+        if (primitive in serviceIds) return null
+        val provider = KernelPrimitiveRegistry.provider(primitive) ?: return "PROVIDER_UNAVAILABLE"
+        return runCatching { provider.availability() }.getOrElse { "PROVIDER_UNAVAILABLE" }
+    }
+
     fun invoke(identity: PluginIdentity, accountId: String, capability: String, parameters: JsonValue, correlationId: String,
         background: Boolean = false, authenticatedBinding: PairingGrantBinding? = null): ByteArray {
         val entry = entries(identity.pluginId).firstOrNull { it.identity == identity && it.key == capability } ?: throw CapabilityDenied(capability)
@@ -908,85 +1022,87 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
         check(CapabilitySchemaValidator.accepts(entry.schema,JsonFields.field(args,"query") ?: error("SCHEMA_INVALID"))) { "SCHEMA_INVALID" }
         return entry
     }
+    private fun boundSmsInvocation(invocation: ActiveAuthorization, input: ByteArray): BoundSmsInvocation {
+        val parameters = Json.parse(input.decodeToString())
+        if (Json.sha256(parameters) != (invocation.inputSha256 ?: invocation.scope.parametersSha256)) {
+            throw CapabilityDenied("SMS_PARAMETERS_CHANGED")
+        }
+        val entry = capabilityForAuthorizationScope(invocation.scope) ?: throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
+        val requestId = invocation.remote?.requestKey(invocation.requestId) ?: invocation.requestId
+        val binding = smsConfirmations.requireCurrent(requestId, entry, parameters, currentLocalPolicyRevision())
+            ?: throw CapabilityDenied("SMS_CONFIRMATION_REQUIRED")
+        return BoundSmsInvocation(requestId, entry, parameters, SmsSendSubscriptionBinding(binding, invocation.smsDispatch?.let { it::recordResult }))
+    }
+
     fun mediate(call: KernelCallContext, primitive: String, input: ByteArray): ByteArray {
         val invocation = activeAuthorization.get() ?: throw CapabilityDenied("LOCAL_AUTHORIZATION_CONTEXT_REQUIRED")
         if (invocation.requestId != call.session.correlationId || invocation.accountId != call.accountId ||
             invocation.ownerId != call.pairingId || !invocationAuthorizationCurrent(invocation, call.session.correlationId)) {
             throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
         }
-        if (primitive == "kernel.sms.send" &&
-            Json.sha256(Json.parse(input.decodeToString())) != (invocation.inputSha256 ?: invocation.scope.parametersSha256)) {
-            throw CapabilityDenied("SMS_PARAMETERS_CHANGED")
-        }
-        KernelPrimitiveRegistry.provider(primitive)?.let { provider ->
-            val expectedRevision = grants.state.value?.revision ?: throw CapabilityDenied("LOCAL_POLICY_UNAVAILABLE")
-            val scope = invocation.scope
-            val policy = grants.capabilityPolicy(scope.capability)
-            val localInput = if (primitive == "kernel.sms.read") {
-                val query = JsonFields.obj(Json.parse(input.decodeToString())) ?: error("SCHEMA_INVALID")
-                val fields = query.fields.associate { it.first to it.second }.toMutableMap<String, Any?>()
-                val requested = JsonFields.strings(query, "senders").toSet()
-                if (!policy.includeContent && JsonFields.string(query, "query").orEmpty().isNotBlank())
-                    throw CapabilityDenied("LOCAL_DATA_SCOPE_DENIED")
-                if (!SmsScopeMatcher.hasConditions(policy.smsScopeMode, policy.allowedSources, policy.smsKeywords))
-                    throw CapabilityDenied("LOCAL_DATA_SCOPE_DENIED")
-                if (policy.smsScopeMode == SmsScopeMode.PHONE_NUMBERS) {
-                    if (requested.any { it !in policy.allowedSources }) throw CapabilityDenied("LOCAL_DATA_SCOPE_DENIED")
-                    fields["senders"] = (requested.ifEmpty { policy.allowedSources }).sorted()
-                }
-                fields["smsScopeMode"] = policy.smsScopeMode.name
-                fields["smsPhoneNumbers"] = policy.allowedSources.sorted()
-                fields["smsKeywords"] = policy.smsKeywords.sorted()
-                fields["includeContent"] = policy.includeContent && JsonFields.bool(query, "includeContent") != false
-                Json.canonical(Json.of(fields)).toByteArray()
-            } else input
-            val result = runBlocking {
-                withTimeout(call.budget.maxInvocationMillis) {
-                    if (expectedRevision != grants.state.value?.revision || kernel.isEmergencyStopped() ||
-                        !isEnabled(call.identity.pluginId) || !invocationAuthorizationCurrent(invocation, call.session.correlationId)) throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
-                    provider.invoke(LocalGrantContext(call.identity.pluginId,call.accountId,call.pairingId,call.session.correlationId,
-                        beforeSystemEffect = { dispatchedInput ->
-                            if (!dispatchedInput.contentEquals(localInput) || expectedRevision != grants.state.value?.revision ||
-                                kernel.isEmergencyStopped() || !isEnabled(call.identity.pluginId) ||
-                                !invocationAuthorizationCurrent(invocation, call.session.correlationId)) {
-                                throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
-                            }
-                            if (primitive == "kernel.sms.send") {
-                                val entry = capabilityForAuthorizationScope(invocation.scope)
-                                    ?: throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
-                                requireSmsSubscription(invocation.remote?.requestKey(invocation.requestId) ?: invocation.requestId,
-                                    entry, Json.parse(localInput.decodeToString()))
-                                consumeSmsEffect(invocation.remote?.requestKey(invocation.requestId) ?: invocation.requestId,
-                                    entry, Json.parse(localInput.decodeToString()), invocation.beforeSystemEffect)
-                            }
-                        }),localInput)
-                }
+        val provider = KernelPrimitiveRegistry.provider(primitive)
+        if (provider != null) return invokePrimitive(call, primitive, input, invocation, provider)
+        invocation.requireRemoteRunMode?.invoke()
+        return invokeKernelService(call, primitive, input)
+    }
+
+    private fun invokePrimitive(
+        call: KernelCallContext, primitive: String, input: ByteArray,
+        invocation: ActiveAuthorization, provider: KernelPrimitiveProvider,
+    ): ByteArray {
+        val sms = if (primitive == "kernel.sms.send") boundSmsInvocation(invocation, input) else null
+        val expectedRevision = sms?.let { call.grantRevision } ?: grants.state.value?.revision ?: throw CapabilityDenied("LOCAL_POLICY_UNAVAILABLE")
+        val guard = { requirePrimitiveAuthorization(call, invocation, expectedRevision) }
+        val submitSmsEffect = sms?.let { smsEffect(it, invocation, input, expectedRevision, guard) }
+        val context = LocalGrantContext(call.identity.pluginId, call.accountId, call.pairingId, call.session.correlationId,
+            submitSmsEffect = submitSmsEffect)
+        val result = runBlocking(sms?.binding ?: EmptyCoroutineContext) {
+            withTimeout(call.budget.maxInvocationMillis) {
+                guard()
+                invocation.requireRemoteRunMode?.invoke()
+                provider.invoke(context, input)
             }
-            if (expectedRevision != grants.state.value?.revision || kernel.isEmergencyStopped() ||
-                !isEnabled(call.identity.pluginId) ||
-                !invocationAuthorizationCurrent(invocation, call.session.correlationId))
-                throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
-            return result
         }
+        guard()
+        return result
+    }
+
+    private fun smsEffect(sms: BoundSmsInvocation, invocation: ActiveAuthorization, input: ByteArray, revision: Long, guard: () -> Unit)
+        : (ByteArray, () -> Unit, () -> Unit) -> Unit = { dispatchedInput, recheckSystemTarget, submit ->
+        if (!dispatchedInput.contentEquals(input)) throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
+        guard()
+        invocation.requireRemoteRunMode?.invoke()
+        val dispatch = invocation.smsDispatch ?: throw CapabilityDenied("SMS_EXECUTION_FENCE_REQUIRED")
+        smsConfirmations.consume(sms.requestId, sms.entry, sms.parameters, dispatch.persistFence)
+        dispatch.submit(grants, revision, recheckSystemTarget, localAuthorization = {
+            invocation.requireRemoteRunMode?.invoke()
+            guard()
+        }, submitToSystem = submit)
+    }
+
+    private fun requirePrimitiveAuthorization(call: KernelCallContext, invocation: ActiveAuthorization, revision: Long) {
+        if (kernel.isEmergencyStopped() || !isEnabled(call.identity.pluginId) ||
+            !invocationAuthorizationCurrent(invocation, call.session.correlationId) || revision != grants.state.value?.revision) {
+            throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
+        }
+    }
+
+    private fun invokeKernelService(call: KernelCallContext, primitive: String, input: ByteArray): ByteArray {
         val args = JsonFields.obj(Json.parse(input.decodeToString())) ?: error("SCHEMA_INVALID")
-        val store = stores.getOrPut(call.identity) {
-            PluginPrivateStore(installationId, EncryptedPluginStateBackend(context), securitySurfaceFor(call.identity.pluginId).maxStorageBytes)
-        }
-        val handle = store.open(call.identity,call.accountId,call.pairingId)
-        fun key() = JsonFields.string(args,"key") ?: error("SCHEMA_INVALID")
-        val response: Any? = when (primitive) {
-            "kernel.store.read" -> mapOf("value" to store.read(handle,call.accountId,key())?.let { Base64.getEncoder().encodeToString(it) })
-            "kernel.store.write" -> { val bytes = Base64.getDecoder().decode(JsonFields.string(args,"value") ?: error("SCHEMA_INVALID")); store.write(handle,call.accountId,key(),bytes); mapOf("stored" to true) }
-            "kernel.store.delete" -> { store.delete(handle,call.accountId,key()); mapOf("deleted" to true) }
-            "kernel.store.keys" -> mapOf("keys" to store.keys(handle,call.accountId).sorted())
-            "kernel.network.request" -> exchange(call,args)
-            "kernel.scheduler.set" -> PluginJobScheduler.schedule(context,call,args)
-            "kernel.scheduler.cancel" -> PluginJobScheduler.cancel(context,call,args)
-            "kernel.scheduler.read" -> PluginJobScheduler.read(context,call,args)
-            else -> throw CapabilityDenied(primitive)
+        val response = when (primitive) {
+            "kernel.network.request" -> exchange(call, args)
+            "kernel.scheduler.set" -> PluginJobScheduler.schedule(context, call, args)
+            "kernel.scheduler.cancel" -> PluginJobScheduler.cancel(context, call, args)
+            "kernel.scheduler.read" -> PluginJobScheduler.read(context, call, args)
+            else -> executePluginStoreService(primitive, args, call, getPluginStore(call.identity))
         }
         return Json.canonical(Json.of(response)).toByteArray()
     }
+
+    private fun getPluginStore(identity: PluginIdentity): PluginPrivateStore = stores.getOrPut(identity) {
+        PluginPrivateStore(installationId, EncryptedPluginStateBackend(context), securitySurfaceFor(identity.pluginId).maxStorageBytes)
+    }
+
     private fun exchange(call: KernelCallContext,args: JsonValue.JObject): Map<String,Any?> {
         val uri = URI(JsonFields.string(args,"url") ?: error("SCHEMA_INVALID"))
         check(uri.userInfo == null && uri.fragment == null && uri.host != null) { "NETWORK_TARGET_INVALID" }
@@ -1055,9 +1171,7 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
         }) { "UI_ACTION_INVALID" }
         val identity = kernel.registrationFor(pluginId)?.identity ?: error("PLUGIN_NOT_REGISTERED")
         val pairingId = grants.state.value?.pairingId ?: error("PAIRING_REQUIRED")
-        val store = stores.getOrPut(identity) {
-            PluginPrivateStore(installationId, EncryptedPluginStateBackend(context), securitySurfaceFor(pluginId).maxStorageBytes)
-        }
+        val store = getPluginStore(identity)
         store.write(store.open(identity,accountId,pairingId),accountId,"ui:$componentId",Json.canonical(Json.of(value)).toByteArray())
         notifyCapabilityStateChanged()
     }

@@ -1,7 +1,6 @@
 package com.openandroidintelligence.conversation.workbench
 
 import com.openandroidintelligence.conversation.assistant.toDto
-import com.openandroidintelligence.conversation.assistant.toTimelineEntry
 import com.openandroidintelligence.conversation.assistant.AssistantStateDto
 import com.openandroidintelligence.conversation.assistant.encodeState
 import com.openandroidintelligence.conversation.assistant.decodeState

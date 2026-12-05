@@ -75,6 +75,7 @@
     <string name="settings_dev_trust_mode">开发者信任模式</string>
 
     <string name="settings_backup_msg_merge_val">消息合并：%1$s</string>
+    <string name="settings_backup_notification_read_scope">通知读取范围（%1$d 个应用）</string>
     <string name="settings_backup_msg_merge_unchanged">保持本机现值</string>
     <string name="settings_backup_msg_merge_immediate">立即发送</string>
     <string name="settings_backup_msg_merge_seconds">%1$s 秒</string>
@@ -85,4 +86,31 @@
 
     <string name="settings_push_title">主动推送</string>
     <string name="settings_push_unavailable">本机加密队列暂不可用，请检查设备存储和密钥状态。</string>
+
+    <!-- 插件管理弹窗与调用提示 -->
+    <string name="settings_plugin_dialog_cancel">取消</string>
+    <string name="settings_plugin_update_dialog_title">确认插件更新</string>
+    <string name="settings_plugin_update_dialog_message">该更新扩大了系统调用、联网、后台或资源范围。批准后，本机能力开关、系统权限和后台设置仍分别生效；作者和签名将再次核验。</string>
+    <string name="settings_plugin_update_dialog_confirm">批准更新</string>
+    <string name="settings_plugin_remove_damaged_dialog_title">卸载损坏包</string>
+    <string name="settings_plugin_remove_damaged_dialog_message">将删除插件目录 %1$s 的损坏包及其本机设置。重新安装后需要重新启用插件，并重新检查系统权限与通知读取范围。</string>
+    <string name="settings_plugin_remove_dialog_confirm">确认卸载</string>
+    <string name="settings_plugin_uninstall_dialog_title">确认卸载插件</string>
+    <string name="settings_plugin_uninstall_dialog_message">将停用并卸载插件 %1$s，清理其插件私有数据、已保存的插件专属授权和后台任务。重新安装后需要重新启用并检查相关权限。</string>
+    <string name="settings_plugin_invoke_dialog_title">调用插件能力</string>
+    <string name="settings_plugin_invoke_capability_label">能力 ID@版本</string>
+    <string name="settings_plugin_invoke_params_label">JSON 参数</string>
+    <string name="settings_plugin_invoke_dialog_confirm">执行</string>
+    <string name="settings_plugin_invoke_failed_notice">调用被拒绝或失败，请检查设备连接、本机能力开关、系统权限和参数。</string>
+    <string name="settings_plugin_grant_dialog_title">权限与能力设置</string>
+    <string name="settings_plugin_grant_dialog_empty">这个插件没有可配置的能力。</string>
+    <string name="settings_plugin_grant_dialog_risk">风险：%1$s；需要：%2$s</string>
+    <string name="settings_plugin_grant_dialog_close">关闭</string>
+    <string name="settings_plugin_remote_install_title">从网络地址安装</string>
+    <string name="settings_plugin_remote_install_message">需要提供服务器证书的公钥指纹（SPKI，不是证书本身指纹）或文件摘要；下载后仍会校验插件作者签名与内容。</string>
+    <string name="settings_plugin_remote_install_url">插件包或索引的 HTTPS 地址</string>
+    <string name="settings_plugin_remote_install_spki">证书公钥指纹 SPKI（sha256:…）</string>
+    <string name="settings_plugin_remote_install_digest">文件摘要 SHA-256（可代替公钥指纹）</string>
+    <string name="settings_plugin_remote_install_index_id">清单中的插件 ID（直接下载插件包时留空）</string>
+    <string name="settings_plugin_remote_install_download">下载并校验</string>
 </resources>

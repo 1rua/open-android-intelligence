@@ -14,8 +14,18 @@ data class LocalUiCaptureProtection(
 
 /** 仅手机本机服务实现；远端协议没有批准、隐藏或停止胶囊的调用入口。 */
 interface PhoneLocalControlUi {
+    /** 返回值只表达本机用户的明确决定；无法完成确认时抛出异常。 */
     suspend fun confirm(requestId: String, capability: String, localParameters: String? = null): Boolean
+    /** 活性检查必须只读内存，窗口实现应在挂载和切换状态前调用。 */
+    suspend fun confirm(requestId: String, capability: String, localParameters: String?, requirePresentationCurrent: () -> Unit): Boolean {
+        requirePresentationCurrent()
+        return confirm(requestId, capability, localParameters)
+    }
     suspend fun executing(requestId: String)
+    suspend fun executing(requestId: String, requirePresentationCurrent: () -> Unit) {
+        requirePresentationCurrent()
+        executing(requestId)
+    }
     suspend fun finish(requestId: String)
     fun emergencyStop()
     val protectedBounds: ScreenBounds?

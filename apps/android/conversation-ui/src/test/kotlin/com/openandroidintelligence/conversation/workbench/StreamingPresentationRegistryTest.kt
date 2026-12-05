@@ -117,21 +117,69 @@ class StreamingPresentationRegistryTest {
         assertEquals(hidden.text + "新", registry.frameFor(next)?.text)
     }
 
-    @Test fun 活跃快照增量静默排空但不新登记历史消息() {
+    @Test fun 活跃回复历史补拉首帧全显且没有渐显范围或触觉() {
         val registry = StreamingPresentationRegistry(emptyList())
-        val first = reply(text = "首")
-        registry.accept(listOf(first), true, 0)
-        val snapshot = reply(text = "首同步内容", revision = 2, origin = SNAPSHOT)
-        registry.accept(listOf(snapshot), true, 1)
-        assertEquals("首", registry.frameFor(snapshot)?.text)
-        for (time in 1L..20L) {
-            registry.advance(time * 34_000_000)
-            assertFalse(registry.frame!!.hapticEligible)
-        }
-        assertEquals(snapshot.text, registry.frameFor(snapshot)?.text)
+        val live = reply(text = "字".repeat(150))
+        registry.accept(listOf(live), true, 0)
+        registry.advance(34_000_000)
+        val liveFrame = requireNotNull(registry.frameFor(live))
+        assertTrue(liveFrame.text.length in 2 until live.text.length)
+        assertTrue(liveFrame.hapticEligible)
+
+        val snapshot = live.copy(text = live.text + "历史补入的正文", presentation = StreamPresentationMetadata(SNAPSHOT, 2))
+        registry.accept(listOf(snapshot), true, 36_000_000)
+        val restored = requireNotNull(registry.frameFor(snapshot))
+        assertEquals(snapshot.text, restored.text)
+        assertEquals(snapshot.text.length, restored.start)
+        assertEquals(restored.start, restored.end)
+        assertTrue(restored.active)
+        assertTrue(restored.liveSourceRanges.isEmpty())
+        assertFalse(registry.consumeHaptic(restored.batchId))
+        assertFalse(registry.consumeHaptic(liveFrame.batchId))
+        assertFalse(registry.hasPending)
+
         val historical = reply(key = "history", text = "另一条恢复正文", revision = 3, origin = SNAPSHOT)
-        registry.accept(listOf(snapshot, historical), true, 1_000_000_000)
+        registry.accept(listOf(snapshot, historical), true, 37_000_000)
         assertNull(registry.frameFor(historical))
+    }
+
+    @Test fun 活跃回复合并历史快照与实时更新时只播放实时后缀() {
+        val registry = StreamingPresentationRegistry(emptyList())
+        val live = reply(text = "实时".repeat(70))
+        registry.accept(listOf(live), true, 0)
+        registry.advance(34_000_000)
+        val before = requireNotNull(registry.frameFor(live))
+        assertTrue(before.text.length in 2 until live.text.length)
+
+        val restored = live.text + "历史补文"
+        val merged = live.copy(text = restored + "实时续写".repeat(30),
+            presentation = StreamPresentationMetadata(LIVE, 3, snapshotTextLength = restored.length))
+        // 注册器只收到合并后的 LIVE，跳过中间的 SNAPSHOT 修订。
+        registry.prepare(listOf(merged), true)
+        registry.accept(listOf(merged), true, 36_000_000)
+        val baseline = requireNotNull(registry.frameFor(merged))
+        assertEquals(restored, baseline.text)
+        assertEquals(restored.length, baseline.start)
+        assertEquals(baseline.start, baseline.end)
+        assertTrue(baseline.active)
+        assertTrue(baseline.liveSourceRanges.isEmpty())
+        assertFalse(registry.consumeHaptic(before.batchId))
+        assertFalse(registry.consumeHaptic(baseline.batchId))
+        assertTrue(registry.hasPending)
+
+        registry.advance(70_000_000)
+        val advanced = requireNotNull(registry.frameFor(merged))
+        assertTrue(advanced.text.length in (restored.length + 1) until merged.text.length)
+        assertEquals(restored.length, advanced.start)
+        assertEquals(listOf(restored.length until advanced.end), advanced.liveSourceRanges)
+        assertTrue(registry.consumeHaptic(advanced.batchId))
+        assertFalse(registry.consumeHaptic(advanced.batchId))
+
+        val next = merged.copy(text = merged.text + "更新", presentation = merged.presentation!!.copy(revision = 4))
+        registry.accept(listOf(next), true, 71_000_000)
+        assertEquals(advanced, registry.frameFor(next))
+        registry.advance(105_000_000)
+        assertEquals(advanced.end, registry.frameFor(next)?.start)
     }
 
     @Test fun 相同修订只改变终态仍然排空并移除光标() {

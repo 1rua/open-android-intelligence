@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 一体化底部输入框模型、思考强度与无障碍文案 -->
+    <string name="composer_model_selector_default">选择模型</string>
+    <string name="composer_model_selector_cd">切换模型：%1$s</string>
+    <string name="composer_effort_selector_default">思考强度</string>
+    <string name="composer_effort_selector_cd">切换思考强度：%1$s</string>
+    <string name="composer_expanded_state_desc">输入栏已展开</string>
+    <string name="composer_input_cd">消息输入框</string>
+</resources>

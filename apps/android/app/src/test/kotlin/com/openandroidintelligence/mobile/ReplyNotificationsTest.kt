@@ -9,14 +9,6 @@ import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
 import android.os.Build
 import androidx.test.core.app.ApplicationProvider
-import com.openandroidintelligence.kernel.AndroidAuditStore
-import com.openandroidintelligence.kernel.InMemoryAuditSink
-import com.openandroidintelligence.kernel.InMemoryPairingGrantStore
-import com.openandroidintelligence.kernel.PairingGrantStateHolder
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test

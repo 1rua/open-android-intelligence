@@ -1,0 +1,103 @@
+package com.openandroidintelligence.mobile.push
+
+import androidx.annotation.StringRes
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.Icon
+import androidx.compose.material3.InputChip
+import androidx.compose.material3.InputChipDefaults
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
+import com.openandroidintelligence.conversation.theme.Dimensions
+import com.openandroidintelligence.ui.resources.R as UiR
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun PushFilterEditor(
+    @StringRes labelRes: Int,
+    values: Set<String>,
+    enabled: Boolean,
+    tagPrefix: String,
+    onChange: (Set<String>) -> Unit,
+    ignoreCase: Boolean = true,
+    canAdd: (Set<String>, String) -> Boolean = { _, _ -> true },
+) {
+    var draft by remember { mutableStateOf("") }
+    val entry = draft.trim()
+    val duplicate = values.any { it.equals(entry, ignoreCase) }
+    val canSubmit = enabled && entry.isNotEmpty() && (duplicate || canAdd(values, entry))
+    Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
+        PushFilterInput(labelRes, draft, { draft = it }, enabled, canSubmit, tagPrefix) {
+            if (!duplicate) onChange(values + entry)
+            draft = ""
+        }
+        if (values.isNotEmpty()) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
+                values.forEach { entry ->
+                    PushFilterChip(entry, enabled, "$tagPrefix-chip-$entry") { onChange(values - entry) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PushFilterInput(
+    @StringRes labelRes: Int,
+    draft: String,
+    onDraftChange: (String) -> Unit,
+    enabled: Boolean,
+    canSubmit: Boolean,
+    tagPrefix: String,
+    onAdd: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        OutlinedTextField(
+            value = draft,
+            onValueChange = onDraftChange,
+            label = { Text(stringResource(labelRes)) },
+            singleLine = true,
+            enabled = enabled,
+            modifier = Modifier.weight(1f).testTag("$tagPrefix-input"),
+        )
+        TextButton(onClick = onAdd, enabled = canSubmit, modifier = Modifier.testTag("$tagPrefix-add")) {
+            Text(stringResource(UiR.string.capability_action_add))
+        }
+    }
+}
+
+@Composable
+private fun PushFilterChip(value: String, enabled: Boolean, tag: String, onRemove: () -> Unit) {
+    val remove = stringResource(UiR.string.capability_push_remove_filter, value)
+    InputChip(
+        selected = false,
+        onClick = onRemove,
+        label = { Text(value) },
+        enabled = enabled,
+        modifier = Modifier.testTag(tag).semantics { onClick(label = remove, action = null) },
+        trailingIcon = { Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(InputChipDefaults.IconSize)) },
+    )
+}

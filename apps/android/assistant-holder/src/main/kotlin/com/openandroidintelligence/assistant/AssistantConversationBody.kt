@@ -12,6 +12,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -36,13 +37,14 @@ internal fun AssistantNoticeBar(
     text: String,
     onDismiss: (() -> Unit)?,
     modifier: Modifier = Modifier,
+    onRetry: (() -> Unit)? = null,
 ) {
     val colors = LocalAppStateColors.current
     Surface(
         modifier = modifier.fillMaxWidth(),
         color = colors.warningContainer,
         contentColor = colors.onWarningContainer,
-        shape = RoundedCornerShape(AppRadius.Medium),
+        shape = RoundedCornerShape(AppRadius.Card),
         border = BorderStroke(Dimensions.StrokeHairline, colors.warning),
     ) {
         Row(
@@ -59,6 +61,9 @@ internal fun AssistantNoticeBar(
                 style = MaterialTheme.typography.labelLarge,
                 modifier = Modifier.weight(1f),
             )
+            if (onRetry != null) {
+                TextButton(onClick = onRetry) { Text(stringResource(UiR.string.common_action_retry)) }
+            }
             if (onDismiss != null) {
                 IconButton(onClick = onDismiss) {
                     Icon(imageVector = Icons.Outlined.Close, contentDescription = stringResource(UiR.string.assistant_notice_dismiss_desc))

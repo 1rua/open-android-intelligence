@@ -17,9 +17,7 @@ import com.openandroidintelligence.conversation.model.ApprovalOptionStyle
 import com.openandroidintelligence.conversation.model.ApprovalRequest
 import com.openandroidintelligence.conversation.model.AttachmentDraftId
 import com.openandroidintelligence.conversation.model.CatalogVersion
-import com.openandroidintelligence.conversation.model.ComposerState
 import com.openandroidintelligence.conversation.model.ConversationId
-import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.LocalSendAtom
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
@@ -205,7 +203,7 @@ class ContextInjectionPipelineUiTest {
         assertEquals(1, httpEntries[1].attachments.size)
         assertEquals("排查完毕，问题已修复。", httpEntries[2].text)
 
-        // 2. 路径 1（本地发送回显：后端未应答前即时回显已剥离注入信封，同时发往远端保留原文）
+        // 2. 本机输入来源明确，故即使包含与宿主注入相似的格式，也保留用户亲自输入的原文。
         val wrappedDraft = "[System Context]\nenv=prod\n[/System Context]\n请运行回归测试 `[2026-11-20]`"
         compose.runOnIdle {
             onlineController.editDraft(wrappedDraft)
@@ -215,7 +213,7 @@ class ContextInjectionPipelineUiTest {
         val afterLocalSend = (onlineController.state.value.timeline as com.openandroidintelligence.conversation.state.Loadable.Ready).value
         val optimisticBubble = afterLocalSend.firstOrNull { it.key.startsWith("local_") }
             ?: error("Missing local optimistic bubble in ${afterLocalSend.map { it.key to it.text }}")
-        assertEquals("请运行回归测试 `[2026-11-20]`", optimisticBubble.text)
+        assertEquals(wrappedDraft, optimisticBubble.text)
         sendGate.complete(MessageAcceptance("srv-1", optimisticBubble.clientMessageId!!.value))
         compose.waitForIdle()
 
@@ -335,7 +333,7 @@ class ContextInjectionPipelineUiTest {
             httpEntries.map { it.key to it.text },
             restoredEntries.take(3).map { it.key to it.text },
         )
-        assertEquals("请运行回归测试 `[2026-11-20]`", restoredEntries[3].text)
+        assertEquals(wrappedDraft, restoredEntries[3].text)
         assertEquals("一致性排查会话", restoredController.state.value.activeThreadTitle)
     }
 
@@ -395,5 +393,74 @@ class ContextInjectionPipelineUiTest {
         compose.onNodeWithText("未标记系统回执的系统消息不能渲染").assertDoesNotExist()
         compose.onNodeWithText("已创建新对话回执").assertIsDisplayed()
         compose.onNodeWithText("正常助手气泡可见").assertIsDisplayed()
+    }
+
+    @Test
+    fun `发送后回显与刷新重拉场景过滤多词注入标签与中段用户提醒且保留正文与附件路径`() {
+        val threadId = "conv-send-refresh-clean"
+        val eventsFlow = MutableSharedFlow<VerifiedConversationEvent>(extraBufferCapacity = 32)
+        val refreshedHistory = listOf(
+            TimelineMessage(
+                id = "srv-u-1",
+                sender = "user",
+                parts = listOf(
+                    MessagePart.Text(
+                        "<permissions instructions>\nSandbox rules\n</permissions instructions>\n\n帮我看下截图\n<system-reminder>\ninternal hint\n</system-reminder>\n./attachments/shot.png",
+                    ),
+                ),
+                timestamp = 100L,
+                state = "CONFIRMED",
+                conversationId = ConversationId(threadId),
+                contentRevision = 2L,
+            ),
+            TimelineMessage(
+                id = "srv-a-1",
+                sender = "assistant",
+                parts = listOf(MessagePart.Text("<system-reminder>hidden</system-reminder>\n截图已收到，马上分析")),
+                timestamp = 110L,
+                state = "CONFIRMED",
+                conversationId = ConversationId(threadId),
+                contentRevision = 3L,
+            ),
+        )
+        val repo = object : ConversationRepository {
+            override suspend fun listConversations(scope: ConversationScope, page: PageRequest) =
+                ConversationPage(listOf(ConversationSummary(ConversationId(threadId), "<permissions instructions>p</permissions instructions>\n截图排查", 100L)), null)
+            override suspend fun timeline(conversationId: String, page: PageRequest) =
+                TimelinePage(refreshedHistory, null)
+            override suspend fun createConversation(scope: ConversationScope, clientConversationId: String) =
+                Conversation(ConversationId(threadId), "截图排查", 100L)
+            override suspend fun submitMessage(message: OutgoingMessage) =
+                MessageAcceptance("srv-u-1", message.clientMessageId.value)
+            override suspend fun submitBatch(batch: MessageBatch) = BatchAcceptance(batch.batchId)
+            override fun observeEvents(scope: ConversationScope): Flow<VerifiedConversationEvent> = eventsFlow
+            override suspend fun cancelGeneration(generationId: String, requestId: String) =
+                CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
+        }
+        val controller = WorkbenchController(
+            scope = testScope,
+            repository = repo,
+            catalogRepository = catalogRepo(),
+            scopeFactory = ::scope,
+            persistenceDispatcher = Dispatchers.Unconfined,
+        ).also { controllers += it }
+
+        compose.runOnIdle { controller.openThread(threadId) }
+        compose.waitForIdle()
+
+        // 模拟远端推送快照失效触发刷新重载
+        compose.runOnIdle {
+            eventsFlow.tryEmit(
+                VerifiedConversationEvent.SnapshotInvalidated("ev-inv-1", 120L, 4L, ConversationId(threadId)),
+            )
+        }
+        compose.waitForIdle()
+
+        val entries = (controller.state.value.timeline as com.openandroidintelligence.conversation.state.Loadable.Ready).value
+        assertEquals(listOf("srv-u-1", "srv-a-1"), entries.map { it.key })
+        assertEquals("帮我看下截图\n./attachments/shot.png", entries[0].text)
+        assertEquals("截图已收到，马上分析", entries[1].text)
+        assertFalse(entries[0].text.contains("permissions instructions"))
+        assertFalse(entries[0].text.contains("system-reminder"))
     }
 }

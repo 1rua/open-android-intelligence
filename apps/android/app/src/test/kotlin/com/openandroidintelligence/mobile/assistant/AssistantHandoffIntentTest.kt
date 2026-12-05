@@ -2,10 +2,13 @@ package com.openandroidintelligence.mobile.assistant
 
 import android.content.Intent
 import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
 import com.openandroidintelligence.mobile.ReplyNotificationTarget
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -18,7 +21,7 @@ import org.robolectric.annotation.Config
  * `oai-reply://conversation/{profile}/{account}/{conversation}[/{agent}]` 深链。
  * 如果两边都解析成功，回复通知那条路径会先用 `openThread` 把用户带到会话，
  * 并**忽略 agentId** —— 在切换过 Agent 的设备上会打开同名的旧会话，或直接失败。
- * 因此 MainActivity 必须：带交接 token 时只走交接，否则才当回复通知处理。
+ * 因此 MainActivity 必须：带任一交接字段时只走交接，否则才当回复通知处理。
  *
  * 这里在纯解析层锁定这条规则；MainActivity 的分支本身在 Robolectric 下无法脱离
  * 完整 Compose 宿主验证，所以断言的是它依赖的判定条件。
@@ -32,24 +35,41 @@ class AssistantHandoffIntentTest {
         return Intent()
             .setClassName(context.packageName, "com.openandroidintelligence.mobile.MainActivity")
             .setAction("com.openandroidintelligence.mobile.OPEN_AGENT_REPLY")
-            .putExtra(HANDOFF_EXTRA_SESSION_TOKEN, token)
+            .putExtra(AssistantHandoffKey.EXTRA_SESSION_TOKEN, token)
+            .putExtra(AssistantHandoffKey.EXTRA_HANDOFF_ID, "attempt-1")
             .setData(android.net.Uri.parse("oai-reply://conversation/p/a/thread-1/agent-1"))
     }
 
-    @Test fun aHandoffIntentCarriesABlankCheckedSessionToken() {
-        assertEquals("session-token", handoffIntent().handoffSessionToken())
+    @Test fun aHandoffIntentIdentifiesTheExactSessionAndAttempt() {
+        assertEquals(AssistantHandoffKey("session-token", "attempt-1"), handoffIntent().handoffKey())
     }
 
-    /** 空白 token 不算交接：不能让一条伪造的空 extra 抢占回复通知路径。 */
-    @Test fun aBlankTokenIsNotATransfer() {
-        assertNull(handoffIntent(token = "  ").handoffSessionToken())
+    @Test fun incompleteHandoffIntentsDoNotFallThroughToReplyNavigation() {
+        val blankToken = handoffIntent(token = "  ")
+        val missingAttempt = handoffIntent().apply { removeExtra(AssistantHandoffKey.EXTRA_HANDOFF_ID) }
+        for (intent in listOf(blankToken, missingAttempt)) {
+            assertTrue(intent.isAssistantHandoffIntent())
+            assertNull(intent.handoffKey())
+        }
     }
 
-    /** 没有交接 token 时，回复通知照旧可解析（普通通知点击不能被这条规则挡住）。 */
+    @Test fun onlyTheMatchingConsumedHandoffIsClearedBeforeActivityRecreation() {
+        val intent = handoffIntent()
+        intent.clearAssistantHandoff(AssistantHandoffKey("session-token", "older-attempt"))
+        val key = requireNotNull(intent.handoffKey())
+        intent.clearAssistantHandoff(key)
+        assertFalse(intent.isAssistantHandoffIntent())
+        assertNull(ReplyNotificationTarget.from(intent))
+    }
+
     @Test fun aPlainReplyIntentStaysAReplyTarget() {
-        val intent = handoffIntent().apply { removeExtra(HANDOFF_EXTRA_SESSION_TOKEN) }
+        val intent = handoffIntent().apply {
+            removeExtra(AssistantHandoffKey.EXTRA_SESSION_TOKEN)
+            removeExtra(AssistantHandoffKey.EXTRA_HANDOFF_ID)
+        }
 
-        assertNull(intent.handoffSessionToken())
+        assertFalse(intent.isAssistantHandoffIntent())
+        assertNull(intent.handoffKey())
         val target = ReplyNotificationTarget.from(intent)
         assertNotNull("普通回复通知必须仍能被解析", target)
         assertEquals("thread-1", target?.conversationId)

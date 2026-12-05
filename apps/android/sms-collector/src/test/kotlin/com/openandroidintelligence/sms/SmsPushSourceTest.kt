@@ -4,18 +4,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SmsPushSourceTest {
-    @Test fun pushCaptureUsesRealReaderWithAscendingCursorAndMetadataProjection() {
+    @Test fun pushCaptureUsesRealReaderWithAscendingCursorAndBody() {
         var actual: SmsInboxQuery? = null
         val rows = (1L..3).map { SmsInboxRow(it, null, "sender", "body", 100 + it, false, null) }
         val source = SmsPushSource(SmsInboxReader { query -> actual = query; rows })
         val accepted = mutableListOf<Long>()
-        val result = source.capture(SmsPushCaptureRequest(50, senders = setOf("sender"), includeContent = false), { true }, enqueueDurably@{ row ->
+        val result = source.capture(SmsPushCaptureRequest(50, senders = setOf("sender")), { true }, enqueueDurably@{ row ->
+            assertEquals("body", row.body)
             if (row.providerId == 3L) return@enqueueDurably false
             accepted += row.providerId
             true
         })
         assertTrue(actual!!.oldestFirst)
-        assertFalse(actual!!.includeBody)
+        assertTrue(actual!!.includeBody)
         assertEquals(setOf("sender"), actual!!.senders)
         assertEquals(listOf(1L, 2L), accepted)
         assertEquals(SmsCursor(2, 102), result.lastAccepted)
@@ -30,7 +31,7 @@ class SmsPushSourceTest {
         source.capture(SmsPushCaptureRequest(0, allSenders = true), { false }, { error("UNEXPECTED_ADMISSION") })
         assertEquals(0, calls)
     }
-    @Test fun keywordMetadataCaptureFiltersAndAdvancesRejectedRowsWithoutBodies() {
+    @Test fun keywordCapturePreservesMatchingBodyWhileAdvancingRejectedRows() {
         val rows = listOf(SmsInboxRow(1, null, "sender", "unrelated", 101, false, null),
             SmsInboxRow(2, null, "sender", "CAFÉ 10%_ O'NEAL", 102, false, null),
             SmsInboxRow(3, null, "sender", "unrelated", 103, false, null))
@@ -38,9 +39,9 @@ class SmsPushSourceTest {
         val captured = mutableListOf<SmsInboxRow>()
         val skipped = mutableListOf<SmsCursor>()
         val result = source.capture(SmsPushCaptureRequest(0, keywords = setOf("absent", "café", "%", "_", "'"),
-            includeContent = false, maxRecords = 3), { true }, { skipped += it; true }) { captured += it; true }
+            maxRecords = 3), { true }, { skipped += it; true }) { captured += it; true }
         assertEquals(listOf(2L), captured.map { it.providerId })
-        assertNull(captured.single().body)
+        assertEquals("CAFÉ 10%_ O'NEAL", captured.single().body)
         assertEquals(setOf("café", "%", "_", "'"), captured.single().matchedKeywords)
         assertEquals(listOf(SmsCursor(1, 101), SmsCursor(3, 103)), skipped)
         assertEquals(SmsCursor(3, 103), result.lastAccepted)
@@ -69,7 +70,7 @@ class SmsPushSourceTest {
         var cursor: SmsCursor? = null
         val captured = mutableListOf<Long>()
         fun capture(): SmsPushCaptureResult = source.capture(SmsPushCaptureRequest(0, after = cursor,
-            keywords = setOf("CODE"), includeContent = false), { true }, { cursor = it; true }) {
+            keywords = setOf("CODE")), { true }, { cursor = it; true }) {
                 captured += it.providerId; cursor = SmsCursor(it.providerId, it.messageAtEpochMs); true
             }
         val first = capture()

@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.assistant
 
+import com.openandroidintelligence.conversation.model.AgentQuestionCard
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.ApprovalId
 import com.openandroidintelligence.conversation.model.ApprovalOption
@@ -11,8 +12,8 @@ import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.ComposerState
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
-import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.model.TimelineAttachment
+import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.conversation.state.ApprovalCardState
@@ -28,7 +29,8 @@ import org.json.JSONObject
  * 与 v1 的 Messenger 状态相比，v2 的差异只有一处：状态里携带完整的
  * 时间线投影（执行步骤、审批卡、消息状态、附件元数据），而不是被裁成
  * `id/sender/text/streaming/attachments` 的摘要。协议仍然只传身份和投影，
- * 不传凭据、provider URI、文件路径或字节内容。
+ * 不传凭据、provider URI 或原始文件字节；文件变更投影可携带路径与差异文本，
+ * 供接收方直接渲染变更摘要。
  *
  * 所有字段都是**可丢弃的投影**：解码失败或版本未知时返回 null，调用方保留
  * 上一帧，而不是把坏数据当成"未连接"或"空对话"。
@@ -47,10 +49,11 @@ val ASSISTANT_BRIDGE_ALLOWED_KEYS: Set<String> = setOf(
     "durationMs", "mediaType", "draftId", "approvalId", "choice", "target", "visible",
     "uris", "count",
     // 交接请求代次：回执必须能对应到「这一次」请求，否则上一轮的终态会被当成这一轮的结果。
-    "handoffId",
+    "handoffId", "deadlineElapsedRealtimeMs", "sendRequestId",
     // 屏幕/拍照附件的展示文件名：主进程原先硬编码「assist-screen.png」，
     // 拍照来源需要区分，否则相册里会同时出现多张同名不同内容的图。
     "filename",
+    ASSISTANT_QUESTION_PAYLOAD_KEY,
 )
 
 /**
@@ -119,6 +122,8 @@ data class AssistantTimelineEntryDto(
     val reasoning: List<AssistantReasoningDto> = emptyList(),
     val timelineSteps: List<AssistantTimelineStepDto> = emptyList(),
     val orderSequence: Long? = null,
+    val toolPresentationOrigins: Map<String, String> = emptyMap(),
+    val snapshotTextLength: Int = 0,
 )
 
 data class AssistantReasoningDto(val id: String, val text: String, val bodyOffset: Int, val complete: Boolean)
@@ -169,6 +174,8 @@ data class AssistantExecutionStepDto(
     val occurredAt: Long? = null,
     /** 同一会话/回合内的单调到达顺序号。 */
     val orderSequence: Long? = null,
+    /** 当前步骤关联的文件变更；旧报文缺失时为空列表。 */
+    val fileChanges: List<AssistantFileChangeDto> = emptyList(),
 )
 
 /** 一个审批选项；意图（[choice]）与样式分开，样式只是展示提示。 */
@@ -198,6 +205,9 @@ data class AssistantApprovalDto(
     val options: List<AssistantApprovalOptionDto> = emptyList(),
 )
 
+internal fun AssistantApprovalDto.isActionable(): Boolean =
+    state == APPROVAL_WAITING || state.startsWith(APPROVAL_SUBMITTING_PREFIX)
+
 /** 当前账号投影；不含凭据。 */
 data class AssistantAccountDto(
     val profileId: String = "",
@@ -220,12 +230,27 @@ data class AssistantAppearanceDto(
     val streamingHapticFeedback: Boolean = false,
 )
 
-/** 交接请求的三种状态，与 [AssistantHandoffDto.state] 的线上字面量一一对应。 */
+/** 主进程按同一个会话令牌和请求代次暂存、消费和回执。 */
+data class AssistantHandoffKey(val sessionToken: String, val handoffId: String) {
+    fun isValid(): Boolean = listOf(sessionToken, handoffId).all { value ->
+        value.isNotBlank() && value.length <= 128 && value.none { it == '/' || it.isWhitespace() }
+    }
+
+    companion object {
+        const val EXTRA_SESSION_TOKEN = "com.openandroidintelligence.assistant.SESSION_TOKEN"
+        const val EXTRA_HANDOFF_ID = "com.openandroidintelligence.assistant.HANDOFF_ID"
+    }
+}
+
+/** 交接状态，与 [AssistantHandoffDto.state] 的线上字面量一一对应。 */
 enum class AssistantHandoffState(val wireValue: String) {
     /** 主进程正在接管；客户端应继续等待回执。 */
     PENDING("PENDING"),
 
-    /** 主进程已经接管草稿与附件，可以打开主 App 并关闭浮层。 */
+    /** 草稿与附件仍由助手持有，主工作台可在期限内确认接管。 */
+    PREPARED("PREPARED"),
+
+    /** 主工作台已经确认接管，可以关闭浮层。 */
     ACCEPTED("ACCEPTED"),
 
     /** 主进程拒绝（未连接、账号/Agent 不一致等）；[AssistantHandoffDto.reason] 是原因原文。 */
@@ -256,7 +281,7 @@ data class AssistantHandoffDto(
     val state: String = AssistantHandoffState.PENDING.wireValue,
     /** 已本地化的原因；ACCEPTED/PENDING 时为空。 */
     val reason: String = "",
-    /** 主进程接管的会话身份；ACCEPTED 时才有值（尚未产生会话时为 null）。 */
+    /** 准备交接的远端会话，尚未产生会话时为 null。 */
     val conversationId: String? = null,
     /** 交接目标身份：助手据此构造打开主 App 的深链，不需要额外的命令字段。 */
     val profileId: String = "",
@@ -290,31 +315,67 @@ data class AssistantStateDto(
     val appearance: AssistantAppearanceDto = AssistantAppearanceDto(),
     /** 最近一次交接尝试的结果；从未请求过时为 null（旧帧同样为 null）。 */
     val handoff: AssistantHandoffDto? = null,
+    val generationId: String? = null,
+    val sessionReady: Boolean = connected,
+    val sendReceipt: AssistantSendReceiptDto? = null,
+    val turnFileChangesByGeneration: Map<String, AssistantTurnFileChangeSummaryDto> = emptyMap(),
+    val questionNavigationEpoch: Long? = null,
+    val agentQuestions: List<AgentQuestionCard> = emptyList(),
+    val agentQuestionsTruncated: Boolean = false,
+    /** 线上预算省略了无法安全展示的正文或其他状态。 */
+    val bridgeContentOmitted: Boolean = false,
+    /** 草稿或附件未完整投影，不能使用当前浮层编辑或发送。 */
+    val bridgeComposerOmitted: Boolean = false,
+    /** 当前会话的事件订阅失败，可请求重新加载时间线。 */
+    val canRetryTimeline: Boolean = false,
+    /** 仅供发送端分配正文，不写入助手帧。 */
+    val recentLiveTurnFileChangeGenerationIds: List<String> = emptyList(),
 )
 
 // ---------------------------------------------------------------------------
 // 序列化
 // ---------------------------------------------------------------------------
 
-/** 把状态编码为 JSON；失败时抛出，由调用方决定是否重试。 */
-fun encodeState(state: AssistantStateDto): String = JSONObject().apply {
+/** 把状态编码为有整帧预算的 JSON。重试使用更小的预算并省略补丁正文。 */
+fun encodeState(state: AssistantStateDto, protectedMessageId: String? = null, retry: Boolean = false): String =
+    AssistantBridgeFrameBudget(retry, protectedMessageId).encode(state)
+
+internal fun stateToJson(state: AssistantStateDto): JSONObject = JSONObject().apply {
     put("version", state.version)
     put("revision", state.revision)
     put("connected", state.connected)
+    put("sessionReady", state.sessionReady)
     state.account?.let { put("account", it.toJson()) }
     state.sessionId?.let { put("sessionId", it) }
     put("generation", state.generation)
+    state.generationId?.let { put("generationId", it) }
     put("composer", state.composer)
     put("creatingThread", state.creatingThread)
     put("draft", state.draft)
     state.activeThread?.let { put("activeThread", it) }
+    writeInteractionState(state)
     put("timeline", state.timeline.toJsonArray { entry -> entry.toJson() })
     put("timelineTruncated", state.timelineTruncated)
     put("attachments", state.attachments.toJsonArray { attachment -> attachment.toJson() })
+    writeStateDetails(state)
+}
+
+private fun JSONObject.writeInteractionState(state: AssistantStateDto) {
+    state.questionNavigationEpoch?.let { put("questionNavigationEpoch", it) }
+    if (state.agentQuestions.isNotEmpty()) put("agentQuestions", state.agentQuestions.toJsonArray { it.toQuestionJson() })
+    if (state.agentQuestionsTruncated) put("agentQuestionsTruncated", true)
+    if (state.bridgeContentOmitted) put("bridgeContentOmitted", true)
+    if (state.bridgeComposerOmitted) put("bridgeComposerOmitted", true)
+    if (state.canRetryTimeline) put("canRetryTimeline", true)
+}
+
+private fun JSONObject.writeStateDetails(state: AssistantStateDto) {
     state.notice?.let { put("notice", it.toJson()) }
     put("appearance", state.appearance.toJson())
     state.handoff?.let { put("handoff", it.toJson()) }
-}.toString()
+    state.sendReceipt?.let { put("sendReceipt", it.toJson()) }
+    state.turnFileChangesByGeneration.toFileChangeSummariesJson()?.let { put("turnFileChangesByGeneration", it) }
+}
 
 /**
  * 解析 JSON 状态。
@@ -335,17 +396,37 @@ private fun parseState(root: JSONObject): AssistantStateDto = AssistantStateDto(
     account = root.optJSONObject("account")?.toAccountDto(),
     sessionId = root.stringOrNull("sessionId"),
     generation = root.stringOrEmpty("generation").ifBlank { GenerationState.IDLE.name },
+    generationId = root.stringOrNull("generationId"),
     composer = root.stringOrEmpty("composer").ifBlank { ComposerState.EDITING.name },
     creatingThread = root.optBoolean("creatingThread", false),
     draft = root.stringOrEmpty("draft"),
     activeThread = root.stringOrNull("activeThread"),
+    questionNavigationEpoch = (root.opt("questionNavigationEpoch") as? Number)?.toLong()?.takeIf { it >= 0L },
+    agentQuestions = root.optJSONArray("agentQuestions").objects().mapNotNull { question ->
+        runCatching { question.toQuestionCard() }.getOrNull()
+    }.filter { it.conversationId == root.stringOrNull("activeThread") },
+    agentQuestionsTruncated = root.optBoolean("agentQuestionsTruncated"),
+    bridgeContentOmitted = root.optBoolean("bridgeContentOmitted"),
+    bridgeComposerOmitted = root.optBoolean("bridgeComposerOmitted"),
+    canRetryTimeline = root.optBoolean("canRetryTimeline"),
     timeline = root.optJSONArray("timeline").objects().map { it.toTimelineEntryDto() },
     timelineTruncated = root.optBoolean("timelineTruncated", false),
     attachments = root.optJSONArray("attachments").objects().map { it.toAttachmentDto() },
     notice = root.optJSONObject("notice")?.toNoticeDto(),
     appearance = root.optJSONObject("appearance")?.toAppearanceDto() ?: AssistantAppearanceDto(),
     handoff = root.optJSONObject("handoff")?.toHandoffDto(),
+    sessionReady = root.optBoolean("sessionReady", root.optBoolean("connected", false)),
+    sendReceipt = root.optJSONObject("sendReceipt")?.let { receipt ->
+        receipt.stringOrNull("requestId")?.takeIf(String::isNotBlank)?.let { requestId ->
+            AssistantSendReceiptDto(requestId, receipt.stringOrNull("clientMessageId"))
+        }
+    },
+    turnFileChangesByGeneration = root.optJSONObject("turnFileChangesByGeneration").toTurnFileChangeSummaryDtos(),
 )
+
+/** 按原轮次身份还原文件变更，包括显式清空的权威摘要。 */
+fun decodeTurnFileChanges(dto: AssistantStateDto): Map<String, TurnFileChangeSummary> =
+    dto.turnFileChangesByGeneration.mapValues { (_, summary) -> summary.toTurnFileChangeSummary() }
 
 /** 把状态里的时间线投影还原为界面使用的 [TimelineEntry]，并经过统一上下文过滤管线兜底。 */
 fun decodeTimeline(dto: AssistantStateDto): List<TimelineEntry> =
@@ -385,6 +466,8 @@ fun TimelineEntry.toDto(): AssistantTimelineEntryDto = AssistantTimelineEntryDto
     executionGenerationState = executionGenerationState?.name,
     presentationOrigin = presentation?.origin?.name,
     presentationRevision = presentation?.revision ?: 0L,
+    toolPresentationOrigins = presentation?.toolOrigins.orEmpty().mapValues { it.value.name },
+    snapshotTextLength = presentation?.snapshotTextLength ?: 0,
     reasoning = reasoning.map { AssistantReasoningDto(it.id, it.text, it.bodyOffset, it.complete) },
     timelineSteps = timelineSteps.map { step ->
         when (step) {
@@ -472,7 +555,13 @@ fun AssistantTimelineEntryDto.toTimelineEntry(): TimelineEntry {
         // 未知状态名折成 null：宁可「不知道任务结论」，也不能猜成已完成或失败。
         executionGenerationState = GenerationState.entries.firstOrNull { it.name == executionGenerationState },
         presentation = StreamPresentationOrigin.entries.firstOrNull { it.name == presentationOrigin }
-            ?.let { StreamPresentationMetadata(it, presentationRevision) },
+            ?.let { rowOrigin ->
+                val toolOrigins = toolPresentationOrigins.mapNotNull { (stepId, name) ->
+                    StreamPresentationOrigin.entries.firstOrNull { it.name == name }?.let { stepId to it }
+                }.toMap()
+                val snapshotLength = snapshotTextLength.takeIf { sanitizedText == text && it in 0..text.length } ?: 0
+                StreamPresentationMetadata(rowOrigin, presentationRevision, toolOrigins, snapshotLength)
+            },
         reasoning = rebasedReasoning,
         timelineSteps = rebasedTimelineSteps,
         orderSequence = orderSequence,
@@ -500,33 +589,9 @@ private fun AssistantAttachmentDto.toTimelineAttachment(): TimelineAttachment {
     )
 }
 
-private fun NativeExecutionStep.toAssistantExecutionStepDto(): AssistantExecutionStepDto =
-    AssistantExecutionStepDto(
-        stepId = stepId,
-        toolName = toolName,
-        status = status.name,
-        arguments = arguments,
-        output = output,
-        revision = revision,
-        sourceMessageId = sourceMessageId,
-        occurredAt = occurredAt,
-        orderSequence = orderSequence,
-    )
+fun TurnFileChangeSummary.toAssistantDto(): AssistantTurnFileChangeSummaryDto = toFileChangeSummaryDto()
 
-private fun AssistantExecutionStepDto.toNativeExecutionStep(): NativeExecutionStep = NativeExecutionStep(
-    stepId = stepId,
-    // 线上没有独立的 eventId；stepId 在宿主侧就是稳定身份，沿用它而不编造新值。
-    eventId = stepId,
-    toolName = toolName,
-    arguments = arguments,
-    output = output,
-    status = NativeExecutionStatus.entries.firstOrNull { it.name == status }
-        ?: NativeExecutionStatus.UNKNOWN,
-    revision = revision,
-    sourceMessageId = sourceMessageId,
-    occurredAt = occurredAt,
-    orderSequence = orderSequence,
-)
+fun AssistantTurnFileChangeSummaryDto.toTurnFileChangeSummary(): TurnFileChangeSummary = toDomainSummary()
 
 private fun ApprovalCardState.toAssistantApprovalDto(): AssistantApprovalDto = AssistantApprovalDto(
     approvalId = request.approvalId.value,
@@ -588,7 +653,8 @@ private fun AssistantApprovalDto.toApprovalCardState(): ApprovalCardState? {
  * 2. 其余每条正文超过 [MAX_TEXT_CHARS] 时保留首尾并插入 [TEXT_TRUNCATION_MARKER]；
  * 3. 条目数超过 [MAX_ENTRIES] 时从最旧开始丢弃；
  * 4. 时间线 JSON 超过 [MAX_PAYLOAD_BYTES] 时继续从最旧开始丢弃，直到放得下；
- *    其余字段（草稿、外观等）很小，预算只约束时间线本身。
+ *    条目测量使用裁剪过文件正文的投影；整帧编码另有共享的文件正文预算。
+ *    这是时间线的独立预算。Binder 整帧预算由 [AssistantStateFrames] 校验。
  *
  * 返回的布尔值表示**时间线条目是否被丢弃过**（即 `timelineTruncated` 的取值）；
  * 单条正文截断由该条自己的 `textTruncated` 标记，不会把整个时间线标成截断。
@@ -597,38 +663,31 @@ object AssistantWireBudget {
     const val MAX_TEXT_CHARS = 32_000
     const val MAX_ENTRIES = 200
     const val MAX_PAYLOAD_BYTES = 512 * 1024
+    const val MAX_STATE_FRAME_BYTES = 512 * 1024
+    const val MAX_RETRY_STATE_FRAME_BYTES = 128 * 1024
+    const val MAX_FILE_CHANGE_DIFF_BYTES = 8 * 1024
+    const val MAX_FRAME_FILE_CHANGES_BYTES = 48 * 1024
 
     /** 首尾保留比例：开头承载更多上下文，尾部保留最新结论。 */
     private const val HEAD_SHARE = 0.6
 
-    fun applyBudget(entries: List<TimelineEntry>, protectedMessageId: String? = null): Pair<List<TimelineEntry>, Boolean> {
-        if (entries.isEmpty()) return emptyList<TimelineEntry>() to false
+    class TimelineProjection internal constructor(
+        val entries: List<TimelineEntry>,
+        val truncated: Boolean,
+        val byteSize: Long,
+    )
+
+    fun applyBudget(entries: List<TimelineEntry>, protectedMessageId: String? = null): Pair<List<TimelineEntry>, Boolean> =
+        budgetTimeline(entries, protectedMessageId).let { it.entries to it.truncated }
+
+    fun budgetTimeline(
+        entries: List<TimelineEntry>,
+        protectedMessageId: String?,
+        maxPayloadBytes: Int = MAX_PAYLOAD_BYTES,
+    ): TimelineProjection {
+        if (entries.isEmpty()) return TimelineProjection(emptyList(), false, 2L)
         val lastIndex = entries.lastIndex
-        val adjusted = entries.mapIndexed { index, entry ->
-            // 流式尾条是仍在增长的增量，截掉中段会隐藏最新内容；尾条正文必须完整送达。
-            val streamingTail = (index == lastIndex && entry.isStreaming) || entry.key == protectedMessageId
-            if (streamingTail) entry else {
-                val originalText = entry.text
-                entry.copy(
-                    text = truncateText(originalText),
-                    reasoning = entry.reasoning.map {
-                        it.copy(
-                            text = truncateText(it.text),
-                            bodyOffset = rebaseTruncatedOffset(it.bodyOffset, originalText),
-                        )
-                    },
-                    timelineSteps = entry.timelineSteps.map { step ->
-                        val rebasedOffset = rebaseTruncatedOffset(step.bodyOffset, originalText)
-                        when (step) {
-                            is com.openandroidintelligence.conversation.model.ExecutionTimelineStep.ThinkingStep ->
-                                step.copy(text = truncateText(step.text), bodyOffset = rebasedOffset)
-                            is com.openandroidintelligence.conversation.model.ExecutionTimelineStep.ToolCallStep ->
-                                step.withBodyOffset(rebasedOffset)
-                        }
-                    },
-                )
-            }
-        }
+        val adjusted = prepareTimelineEntries(entries, protectedMessageId)
 
         // 先按条数封顶；保留最新条目，因此流式尾条必然留下。
         val protectedIndex = adjusted.indexOfFirst { it.key == protectedMessageId }.takeIf { it >= 0 } ?: lastIndex
@@ -636,8 +695,8 @@ object AssistantWireBudget {
         var dropped = start > 0
 
         // 后缀字节和：每条的投影都是独立 JSON 对象，数组开销是分离符 + 方括号。
-        val encoded = adjusted.map { entry ->
-            encodeTimelineEntry(entry.toDto()).toByteArray(Charsets.UTF_8).size
+        val encoded = AssistantBridgeFileChangesBudget().applyToTimeline(adjusted.map { it.toDto() }).map { entry ->
+            encodeTimelineEntry(entry).toByteArray(Charsets.UTF_8).size
         }
         val suffix = LongArray(adjusted.size + 1)
         for (index in adjusted.indices.reversed()) {
@@ -650,17 +709,51 @@ object AssistantWireBudget {
         }
 
         // 至少留下最后一条：即使预算仍不够，也宁可超限也不返回空时间线。
-        while (start < protectedIndex && timelineBytes(start) > MAX_PAYLOAD_BYTES) {
+        while (start < protectedIndex && timelineBytes(start) > maxPayloadBytes) {
             start += 1
             dropped = true
         }
 
-        return adjusted.subList(start, adjusted.size).toList() to dropped
+        return TimelineProjection(adjusted.subList(start, adjusted.size).toList(), dropped, timelineBytes(start))
+    }
+
+    /** 复用首尾裁剪规则，并保留受保护的完整流式正文。 */
+    internal fun prepareTimelineEntries(entries: List<TimelineEntry>, protectedMessageId: String?): List<TimelineEntry> =
+        entries.mapIndexed { index, entry ->
+            val streamingTail = index == entries.lastIndex && entry.isStreaming
+            if (streamingTail || entry.key == protectedMessageId) entry else truncateTimelineEntry(entry)
+        }
+
+    private fun truncateTimelineEntry(entry: TimelineEntry): TimelineEntry {
+        val original = entry.text
+        return entry.copy(
+            text = truncateText(original),
+            presentation = entry.presentation?.let {
+                it.copy(snapshotTextLength = rebaseTruncatedOffset(it.snapshotTextLength, original))
+            },
+            reasoning = entry.reasoning.map {
+                it.copy(text = truncateText(it.text), bodyOffset = rebaseTruncatedOffset(it.bodyOffset, original))
+            },
+            timelineSteps = entry.timelineSteps.map { step ->
+                val offset = rebaseTruncatedOffset(step.bodyOffset, original)
+                when (step) {
+                    is com.openandroidintelligence.conversation.model.ExecutionTimelineStep.ThinkingStep ->
+                        step.copy(text = truncateText(step.text), bodyOffset = offset)
+                    is com.openandroidintelligence.conversation.model.ExecutionTimelineStep.ToolCallStep ->
+                        step.withBodyOffset(offset)
+                }
+            },
+        )
     }
 
     /** 测量一组条目编码成时间线 JSON 的实际字节数；与 [applyBudget] 共用同一编码。 */
     fun timelinePayloadBytes(entries: List<TimelineEntry>): Int =
-        encodeTimelineArray(entries.map { it.toDto() }).toByteArray(Charsets.UTF_8).size
+        encodeTimelineArray(AssistantBridgeFileChangesBudget().applyToTimeline(entries.map { it.toDto() }))
+            .toByteArray(Charsets.UTF_8).size
+
+    /** 整帧共用一份文件正文预算；再次发送时可只保留文件元数据。 */
+    fun applyFileChangesBudget(state: AssistantStateDto, metadataOnly: Boolean = false): AssistantStateDto =
+        AssistantBridgeFileChangesBudget(metadataOnly).applyToState(state)
 
     private data class TruncationCuts(val headEnd: Int, val tailStart: Int, val keep: Int)
 
@@ -755,6 +848,11 @@ private fun JSONObject.toHandoffDto(): AssistantHandoffDto {
     )
 }
 
+private fun AssistantSendReceiptDto.toJson(): JSONObject = JSONObject().apply {
+    put("requestId", requestId)
+    clientMessageId?.let { put("clientMessageId", it) }
+}
+
 private fun AssistantAppearanceDto.toJson(): JSONObject = JSONObject().apply {
     put("theme", theme)
     put("dynamicColor", dynamicColor)
@@ -772,18 +870,6 @@ private fun AssistantAttachmentDto.toJson(): JSONObject = JSONObject().apply {
     put("localState", localState)
 }
 
-private fun AssistantExecutionStepDto.toJson(): JSONObject = JSONObject().apply {
-    put("stepId", stepId)
-    put("toolName", toolName)
-    put("status", status)
-    put("arguments", arguments)
-    output?.let { put("output", it) }
-    put("revision", revision)
-    sourceMessageId?.let { put("sourceMessageId", it) }
-    occurredAt?.let { put("occurredAt", it) }
-    orderSequence?.let { put("orderSequence", it) }
-}
-
 private fun AssistantApprovalOptionDto.toJson(): JSONObject = JSONObject().apply {
     put("choice", choice)
     label?.let { put("label", it) }
@@ -799,14 +885,14 @@ private fun AssistantApprovalDto.toJson(): JSONObject = JSONObject().apply {
     put("options", options.toJsonArray { option -> option.toJson() })
 }
 
-private fun AssistantTimelineEntryDto.toJson(): JSONObject = JSONObject().apply {
+internal fun AssistantTimelineEntryDto.toJson(): JSONObject = JSONObject().apply {
     put("id", id)
     put("sender", sender)
     put("text", text)
     put("streaming", streaming)
     put("textTruncated", textTruncated)
     put("attachments", attachments.toJsonArray { attachment -> attachment.toJson() })
-    put("executionSteps", executionSteps.toJsonArray { step -> step.toJson() })
+    put("executionSteps", executionSteps.toJsonArray { step -> step.toExecutionStepJson() })
     approval?.let { put("approval", it.toJson()) }
     messageStatus?.let { put("messageStatus", it) }
     submissionFailureCode?.let { put("submissionFailureCode", it) }
@@ -816,6 +902,8 @@ private fun AssistantTimelineEntryDto.toJson(): JSONObject = JSONObject().apply 
     if (executionFact) put("executionFact", true)
     executionGenerationState?.let { put("executionGenerationState", it) }
     presentationOrigin?.let { put("presentationOrigin", it); put("presentationRevision", presentationRevision) }
+    if (toolPresentationOrigins.isNotEmpty()) put("toolPresentationOrigins", JSONObject(toolPresentationOrigins))
+    if (snapshotTextLength > 0) put("snapshotTextLength", snapshotTextLength)
     put("reasoning", reasoning.toJsonArray { block -> JSONObject().apply {
         put("id", block.id); put("text", block.text); put("bodyOffset", block.bodyOffset); put("complete", block.complete)
     } })
@@ -829,7 +917,7 @@ private fun AssistantTimelineEntryDto.toJson(): JSONObject = JSONObject().apply 
                 put("text", step.text)
                 put("complete", step.complete)
             }
-            step.tool?.let { put("tool", it.toJson()) }
+            step.tool?.let { put("tool", it.toExecutionStepJson()) }
         } })
     }
     orderSequence?.let { put("orderSequence", it) }
@@ -841,7 +929,7 @@ private fun encodeTimelineEntry(dto: AssistantTimelineEntryDto): String = dto.to
 private fun encodeTimelineArray(entries: List<AssistantTimelineEntryDto>): String =
     entries.toJsonArray { entry -> entry.toJson() }.toString()
 
-private fun <T> List<T>.toJsonArray(encode: (T) -> JSONObject): JSONArray = JSONArray().apply {
+internal fun <T> List<T>.toJsonArray(encode: (T) -> JSONObject): JSONArray = JSONArray().apply {
     forEach { put(encode(it)) }
 }
 
@@ -871,18 +959,6 @@ private fun JSONObject.toAttachmentDto(): AssistantAttachmentDto = AssistantAtta
     isImage = optBoolean("isImage", false),
     localKey = stringOrEmpty("localKey"),
     localState = stringOrEmpty("localState").ifBlank { AttachmentLocalState.PENDING.name },
-)
-
-private fun JSONObject.toExecutionStepDto(): AssistantExecutionStepDto = AssistantExecutionStepDto(
-    stepId = stringOrEmpty("stepId"),
-    toolName = stringOrEmpty("toolName"),
-    status = stringOrEmpty("status").ifBlank { NativeExecutionStatus.UNKNOWN.name },
-    arguments = stringOrEmpty("arguments"),
-    output = stringOrNull("output"),
-    revision = optLong("revision", 0L),
-    sourceMessageId = stringOrNull("sourceMessageId"),
-    occurredAt = if (has("occurredAt") && !isNull("occurredAt")) optLong("occurredAt") else null,
-    orderSequence = if (has("orderSequence") && !isNull("orderSequence")) optLong("orderSequence") else null,
 )
 
 private fun JSONObject.toApprovalOptionDto(): AssistantApprovalOptionDto = AssistantApprovalOptionDto(
@@ -918,6 +994,10 @@ private fun JSONObject.toTimelineEntryDto(): AssistantTimelineEntryDto = Assista
     executionGenerationState = stringOrNull("executionGenerationState"),
     presentationOrigin = stringOrNull("presentationOrigin"),
     presentationRevision = optLong("presentationRevision", 0L),
+    snapshotTextLength = optInt("snapshotTextLength", 0),
+    toolPresentationOrigins = optJSONObject("toolPresentationOrigins")?.let { origins ->
+        origins.keys().asSequence().mapNotNull { stepId -> origins.stringOrNull(stepId)?.let { stepId to it } }.toMap()
+    }.orEmpty(),
     reasoning = optJSONArray("reasoning").objects().mapNotNull { block ->
         val id = block.stringOrNull("id")?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
         val offset = block.optInt("bodyOffset", -1).takeIf { it >= 0 } ?: return@mapNotNull null
@@ -956,14 +1036,14 @@ private fun JSONObject.toTimelineEntryDto(): AssistantTimelineEntryDto = Assista
  * `optString` 对 JSON `null` 返回字符串 "null"；这里统一折成空串，
  * 避免界面出现字面量 "null"。
  */
-private fun JSONObject.stringOrEmpty(key: String): String = stringOrNull(key).orEmpty()
+internal fun JSONObject.stringOrEmpty(key: String): String = stringOrNull(key).orEmpty()
 
-private fun JSONObject.stringOrNull(key: String): String? {
+internal fun JSONObject.stringOrNull(key: String): String? {
     if (!has(key) || isNull(key)) return null
     return optString(key).takeUnless { it == "null" }
 }
 
-private fun JSONArray?.objects(): List<JSONObject> {
+internal fun JSONArray?.objects(): List<JSONObject> {
     val array = this ?: return emptyList()
     return (0 until array.length()).mapNotNull { index -> array.optJSONObject(index) }
 }

@@ -4,6 +4,7 @@ import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
 import com.openandroidintelligence.gateway.schema.*
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,11 +21,13 @@ import org.junit.Test
 class PhoneRemoteRpcHostHandlerTest {
     private class Ledger : ControlMetadataLedger {
         private var rows = mutableMapOf<String, ControlRequestMetadata>()
+        var failCreate = false
 
         @Synchronized
         override fun <T> transaction(change: (MutableMap<String, ControlRequestMetadata>) -> T): T {
             val next = rows.toMutableMap()
             val result = change(next)
+            if (failCreate && next.size > rows.size) throw IllegalStateException("私有账本路径")
             rows = next
             return result
         }
@@ -65,8 +68,8 @@ class PhoneRemoteRpcHostHandlerTest {
         "connection",
         1,
     )
-    private fun TestScope.configure(): Pair<PhoneControlBus, PhoneRemoteRpcHostHandler> {
-        val bus = PhoneControlBus(this, Ledger(), executor, phoneFacadeTestStrings)
+    private fun TestScope.configure(ledger: Ledger = Ledger()): Pair<PhoneControlBus, PhoneRemoteRpcHostHandler> {
+        val bus = PhoneControlBus(this, ledger, executor, phoneFacadeTestStrings)
         val handler = PhoneRemoteRpcHostHandler(this, PhoneVirtualHostRouter(bus)) {
             executor.requireCurrentAccess(access)
             access
@@ -97,6 +100,68 @@ class PhoneRemoteRpcHostHandlerTest {
     private fun snapshotPayload() = Json.of(mapOf(
         "args" to mapOf("request" to mapOf("address" to mapOf("kind" to "session", "sessionId" to "control-bus"))),
     ))
+
+    @Test fun 创建事务的异常返回结构化错误且同一连接上的下一次创建成功() = runTest {
+        val ledger = Ledger()
+        val (bus, handler) = configure(ledger)
+        val payload = Json.of(mapOf(
+            "endpoint" to "session/create",
+            "payload" to mapOf("args" to mapOf("request" to mapOf("workspaceId" to "phone-capabilities"))),
+        )) as JsonValue.JObject
+        ledger.failCreate = true
+        val failed = handler.invoke(rpcScope, "harness.remote.call", payload)
+        val result = JsonFields.obj(failed)
+        val error = JsonFields.obj(JsonFields.field(result, "error"))
+        assertEquals("CONTROL_SESSION_CREATE_FAILED", JsonFields.string(error, "code"))
+        assertFalse(Json.canonical(failed).contains("私有账本路径"))
+        assertEquals(1, bus.sessions(access).size)
+        ledger.failCreate = false
+        val success = JsonFields.obj(handler.invoke(rpcScope, "harness.remote.call", payload))
+        assertTrue(JsonFields.string(JsonFields.obj(JsonFields.field(success, "value")), "sessionId")?.isNotBlank() == true)
+        assertEquals(2, bus.sessions(access).size)
+        handler.close()
+    }
+
+    @Test fun 单条流的错误不影响同一连接其他订阅() = runTest {
+        val (_, handler) = configure()
+        val frames = mutableListOf<RemoteRpcEvent>()
+        val consumer = launch { handler.events(rpcScope).collect { frames += it } }
+        runCurrent()
+        handler.open("fault", "unknown/follow", Json.of(emptyMap<String, Any>()))
+        runCurrent()
+        assertEquals("harness.remote.stream.closed", frames.single().event)
+        assertTrue(Json.canonical(frames.single().data).contains("CONTROL_STREAM_UNAVAILABLE"))
+        handler.open("healthy", "workspace/follow", Json.of(emptyMap<String, Any>()))
+        runCurrent()
+        assertEquals("baseline", frameType(frames.last()))
+        assertEquals(2, frames.size)
+        consumer.cancelAndJoin()
+        handler.close()
+    }
+
+    @Test fun 流终态缓冲期间保留流标识避免迟到关闭误伤新订阅() = runTest {
+        val (_, handler) = configure()
+        val sent = CompletableDeferred<Unit>()
+        val frames = mutableListOf<RemoteRpcEvent>()
+        val consumer = launch {
+            handler.events(rpcScope).collect {
+                if (it.event == "harness.remote.stream.closed") sent.await()
+                frames += it
+            }
+        }
+        runCurrent()
+        handler.open("stream", "unknown/follow", Json.of(emptyMap<String, Any>()))
+        runCurrent()
+        val duplicate = runCatching { handler.open("stream", "workspace/follow", Json.of(emptyMap<String, Any>())) }
+        assertEquals("CONTROL_STREAM_CONFLICT", (duplicate.exceptionOrNull() as? ControlRequestException)?.code)
+        sent.complete(Unit)
+        runCurrent()
+        handler.open("stream", "workspace/follow", Json.of(emptyMap<String, Any>()))
+        runCurrent()
+        assertEquals(listOf("harness.remote.stream.closed", "harness.remote.frame"), frames.map(RemoteRpcEvent::event))
+        consumer.cancelAndJoin()
+        handler.close()
+    }
 
     @Test fun 先开工作区流再订阅仍收到真实baseline() = runTest {
         val (bus, handler) = configure()

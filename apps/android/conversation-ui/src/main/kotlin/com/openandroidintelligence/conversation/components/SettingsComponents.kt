@@ -47,7 +47,7 @@ private class BooleanLatch(var latched: Boolean = false)
 // 同一条目也被会话抽屉、附件库复用，仅在设置分组内启用新样式。
 private val LocalSettingsItemMorphing = staticCompositionLocalOf { false }
 
-private val SettingsSectionCardShape = RoundedCornerShape(AppRadius.Large)
+private val SettingsSectionCardShape = RoundedCornerShape(AppRadius.Card)
 private val SettingsSectionCardDefaultPadding = PaddingValues(
     horizontal = Dimensions.SpaceMedium,
     vertical = Dimensions.SpaceSmall,

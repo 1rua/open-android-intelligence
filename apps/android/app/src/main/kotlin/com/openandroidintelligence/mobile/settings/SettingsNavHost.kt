@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Hub
@@ -56,26 +57,32 @@ import com.openandroidintelligence.conversation.motion.ProvideSharedVisibilitySc
 import com.openandroidintelligence.conversation.motion.navPageTransitionDecoration
 import com.openandroidintelligence.conversation.motion.predictiveBackSlideTransform
 import com.openandroidintelligence.conversation.motion.rememberPredictiveBackState
+import com.openandroidintelligence.kernel.AuditSummarySnapshot
 import com.openandroidintelligence.kernel.DeveloperTrustMode
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import com.openandroidintelligence.mobile.PlatformSettingsEnvironment
 import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.SettingsRoutes
 import com.openandroidintelligence.mobile.SettingsViewModel
+import com.openandroidintelligence.mobile.diagnostics.RuntimeLogStore
+import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
 import com.openandroidintelligence.mobile.plugins.PluginManagementScreen
 import com.openandroidintelligence.mobile.settings.appearance.AppearanceSettingsScreen
 import com.openandroidintelligence.mobile.settings.advanced.AdvancedSettingsScreen
 import com.openandroidintelligence.mobile.settings.advanced.BuildDetailsScreen
 import com.openandroidintelligence.mobile.settings.advanced.OpenSourceNoticesScreen
 import com.openandroidintelligence.mobile.settings.backup.SettingsBackupRoute
+import com.openandroidintelligence.mobile.settings.capabilities.BuiltInCapabilitySettingsScreen
 import com.openandroidintelligence.mobile.settings.capabilities.DeviceCapabilitiesScreen
 import com.openandroidintelligence.mobile.settings.capabilities.CapabilitySettingsScreen
+import com.openandroidintelligence.mobile.settings.logs.SettingsLogRoute
 import com.openandroidintelligence.mobile.settings.notifications.NotificationSettingsScreen
 import com.openandroidintelligence.mobile.settings.security.SecuritySettingsScreen
 import com.openandroidintelligence.mobile.settings.security.AuditSettingsScreen
 import com.openandroidintelligence.mobile.updates.AppUpdateRoute
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
+import kotlinx.coroutines.flow.StateFlow
 
 private val OverviewCardPadding = PaddingValues()
 
@@ -281,10 +288,11 @@ internal fun SettingsNavHost(
                 NotificationSettingsScreen(uiState, presentation, ::back, ::setNotifications)
             }
             settingsComposable(SettingsRoutes.PAIRING, containerColor, roleProvider, reduce) {
-                DeviceCapabilitiesScreen(environment, localRuntime, presentation, ::back,
-                    onOpenCapability = { plugin, capability -> open(capabilitySettingsRoute(plugin, capability)) },
+                DeviceCapabilitiesScreen(environment, presentation, ::back,
+                    onOpenCapability = { open(builtInCapabilityRoute(it.routeKey)) },
                     onOpenPlugins = { open(SettingsRoutes.PLUGINS) })
             }
+            addBuiltInDeviceCapabilityPages(containerColor, roleProvider, reduce, environment, localRuntime, presentation, ::back)
             settingsComposable(
                 route = SettingsRoutes.CAPABILITY,
                 containerColor = containerColor,
@@ -296,11 +304,6 @@ internal fun SettingsNavHost(
                     environment, localRuntime, presentation, ::back, onRequestScreenCaptureAuthorization,
                     onOpenPlugins = { open(SettingsRoutes.PLUGINS) })
             }
-            settingsComposable(SettingsRoutes.SCREEN_CAPABILITY, containerColor, roleProvider, reduce) {
-                CapabilitySettingsScreen("org.openandroidintelligence.screen-reader", "org.openandroidintelligence.screen-reader.read",
-                    environment, localRuntime, presentation, ::back, onRequestScreenCaptureAuthorization,
-                    onOpenPlugins = { open(SettingsRoutes.PLUGINS) }, showAllScreenCapabilities = true)
-            }
             settingsComposable(SettingsRoutes.PLUGINS, containerColor, roleProvider, reduce) {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
                 PluginManagementScreen(uiState.allowRuntimePlugins, uiState.pluginRuntimesWired, ::back,
@@ -308,40 +311,18 @@ internal fun SettingsNavHost(
                     onOpenCapability = { plugin, capability -> open(capabilitySettingsRoute(plugin, capability)) },
                     onOpenScreen = { open(SettingsRoutes.SCREEN_CAPABILITY) }, onOpenAuthorizations = { open(SettingsRoutes.PAIRING) })
             }
-            composable(SettingsRoutes.NOTIFICATIONS) {
-                Box(Modifier.fillMaxSize().background(containerColor))
-                LaunchedEffect(Unit) {
-                    nav.navigate(notificationReadingRoute) {
-                        popUpTo(SettingsRoutes.NOTIFICATIONS) { inclusive = true }
-                        launchSingleTop = true
-                    }
-                }
-            }
-            // 主动推送不再是独立页面：配置就在各能力详情里。旧路由仍可达，但只做重定向，
-            // 避免外部深链或旧返回栈落到一个不存在的页面。
-            composable(SettingsRoutes.DEVICE_PUSH) {
-                Box(Modifier.fillMaxSize().background(containerColor))
-                LaunchedEffect(Unit) {
-                    nav.navigate(notificationReadingRoute) {
-                        popUpTo(SettingsRoutes.DEVICE_PUSH) { inclusive = true }
-                        launchSingleTop = true
-                    }
-                }
-            }
             settingsComposable(SettingsRoutes.SECURITY, containerColor, roleProvider, reduce) {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
                 SecuritySettingsScreen(uiState, presentation, ::back,
                     onToggleTrustMode = { if (it) trustDialog = true else viewModel.disableTrustMode() },
                     onOpenAudit = { open(SettingsRoutes.AUDIT_LOG) }, onRequestEmergencyStop = { emergencyDialog = true })
             }
-            settingsComposable(SettingsRoutes.AUDIT_LOG, containerColor, roleProvider, reduce) {
-                val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-                AuditSettingsScreen(uiState, presentation, ::back)
-            }
+            settingsLogDestinations(containerColor, roleProvider, reduce, presentation, ::back, app?.runtimeLogStore, viewModel.auditSummary)
             settingsComposable(SettingsRoutes.ADVANCED, containerColor, roleProvider, reduce) {
                 AdvancedSettingsScreen(localRuntime, presentation, ::back,
                     onOpenUpdates = { open(SettingsRoutes.APP_UPDATES) }, onOpenBuildDetails = { open(SettingsRoutes.BUILD_DETAILS) },
                     onOpenLicenses = { open(SettingsRoutes.LICENSES) }, onOpenBackup = { open(SettingsRoutes.BACKUP) },
+                    onOpenLogs = { open(SettingsRoutes.LOGS) },
                     onReplayOnboarding = { app?.onboardingPreferences?.startReplay(); onBack() }, remoteRuntime = remoteRuntime)
             }
             settingsComposable(SettingsRoutes.APP_UPDATES, containerColor, roleProvider, reduce) {
@@ -361,17 +342,51 @@ internal fun SettingsNavHost(
     }
     // Register after NavHost only for same-depth shortcuts; normal predictive back stays with NavHost.
     BackHandler(enabled = hostOpen && shortcutSources.isNotEmpty()) { back() }
-    if (trustDialog) AlertDialog(onDismissRequest = { trustDialog = false }, title = { Text("开启开发者信任模式？") },
+    if (trustDialog) AlertDialog(onDismissRequest = { trustDialog = false }, shape = RoundedCornerShape(com.openandroidintelligence.conversation.theme.AppRadius.Card), title = { Text("开启开发者信任模式？") },
         text = { Text("原生插件将使用本应用的权限并访问全部数据。请仅在信任插件来源时开启。\n\n${DeveloperTrustMode.Acknowledgement.REQUIRED_TEXT}") },
         confirmButton = { TextButton(onClick = { viewModel.enableTrustMode(); trustDialog = false }) { Text("我已知晓并开启") } },
         dismissButton = { TextButton(onClick = { trustDialog = false }) { Text("取消") } })
-    if (emergencyDialog) AlertDialog(onDismissRequest = { emergencyDialog = false }, title = { Text("紧急停止所有插件？") },
+    if (emergencyDialog) AlertDialog(onDismissRequest = { emergencyDialog = false }, shape = RoundedCornerShape(com.openandroidintelligence.conversation.theme.AppRadius.Card), title = { Text("紧急停止所有插件？") },
         text = { Text("将立即停止所有插件并撤销临时授权，需重启应用恢复。保存的设置与系统权限不变。") },
         confirmButton = { TextButton(onClick = { viewModel.emergencyStop(); emergencyDialog = false }) { Text("确认停止", color = MaterialTheme.colorScheme.error) } },
         dismissButton = { TextButton(onClick = { emergencyDialog = false }) { Text("取消") } })
 }
 
+private fun NavGraphBuilder.settingsLogDestinations(
+    containerColor: Color,
+    roleProvider: (String) -> NavPageTransitionRole?,
+    reduced: Boolean,
+    presentation: SettingsPresentation,
+    onBack: () -> Unit,
+    store: RuntimeLogStore?,
+    auditSummary: StateFlow<AuditSummarySnapshot?>,
+) {
+    settingsComposable(SettingsRoutes.AUDIT_LOG, containerColor, roleProvider, reduced) {
+        val audit by auditSummary.collectAsStateWithLifecycle()
+        AuditSettingsScreen(audit, presentation, onBack)
+    }
+    settingsComposable(SettingsRoutes.LOGS, containerColor, roleProvider, reduced) { entry ->
+        SettingsLogRoute(entry, store, auditSummary, presentation, onBack)
+    }
+}
+
 /** 统一注入设置子路由的 [ProvideSharedVisibilityScope] 与分层导航视差阴影修饰。 */
+private fun NavGraphBuilder.addBuiltInDeviceCapabilityPages(
+    containerColor: Color,
+    roleProvider: (String) -> NavPageTransitionRole?,
+    reduced: Boolean,
+    environment: PlatformSettingsEnvironment,
+    runtime: com.openandroidintelligence.mobile.LocalSettingsRuntime?,
+    presentation: SettingsPresentation,
+    onBack: () -> Unit,
+) {
+    for (group in BuiltInDeviceCapability.entries) {
+        settingsComposable(builtInCapabilityRoute(group.routeKey), containerColor, roleProvider, reduced) {
+            BuiltInCapabilitySettingsScreen(group, environment, runtime, presentation, onBack)
+        }
+    }
+}
+
 private fun NavGraphBuilder.settingsComposable(
     route: String,
     containerColor: Color,

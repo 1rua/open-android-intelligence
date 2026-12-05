@@ -1,9 +1,14 @@
 package com.openandroidintelligence.capability
 
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+
 const val MAX_SMS_BATCH_RECORDS: Int = 10_000
 const val SMS_SEND_CAPABILITY_ID: String = "org.openandroidintelligence.sms.send"
 const val SMS_SEND_PRIMITIVE_ID: String = "kernel.sms.send"
 const val SMS_SEND_MAX_TEXT_LENGTH: Int = 65_535
+// Android 把最大 Int 保留为默认订阅的占位值，不能用于固定路由。
+const val MAX_SMS_SUBSCRIPTION_ID: Int = Int.MAX_VALUE - 1
 
 private val SMS_RECORD_ID = Regex("sms:[1-9][0-9]*")
 
@@ -38,30 +43,14 @@ data class SmsHistoryPolicy(
     }
 }
 
-enum class SmsSyncInterval {
-    MANUAL,
-    MINUTES_15,
-    MINUTES_30,
-    MINUTES_60,
-    ;
-
-    val periodMs: Long?
-        get() = when (this) {
-            MANUAL -> null
-            MINUTES_15 -> 15 * 60 * 1000L
-            MINUTES_30 -> 30 * 60 * 1000L
-            MINUTES_60 -> 60 * 60 * 1000L
-    }
-}
-
-/** 原生短信发送请求。正文不参与日志、审计摘要或 [toString]。 */
+/** 原语已把缺省卡解析为具体订阅，系统发送器只接收固定路由。 */
 data class SmsSendRequest(
     val subscriptionId: Int,
     val recipient: String,
     val text: String,
 ) {
     init {
-        require(subscriptionId >= 0) { "subscription ID must be non-negative and explicit" }
+        require(subscriptionId in 0..MAX_SMS_SUBSCRIPTION_ID) { "invalid SMS subscription ID" }
         require(recipient.isNotBlank()) { "SMS recipient must not be blank" }
         require(recipient.length <= 256) { "SMS recipient is too long" }
         require(text.isNotEmpty()) { "SMS text must not be empty" }
@@ -70,6 +59,16 @@ data class SmsSendRequest(
 
     override fun toString(): String =
         "SmsSendRequest(subscriptionId=$subscriptionId,recipientLength=${recipient.length},textLength=${text.length})"
+}
+
+/** 宿主在确认或自动放行时保存的 SIM 快照，只随这次原语调用传递。 */
+class SmsSendSubscriptionBinding(
+    val binding: String,
+    private val onResult: ((SmsSendResult) -> Unit)? = null,
+) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<SmsSendSubscriptionBinding>
+
+    fun recordResult(result: SmsSendResult) { onResult?.invoke(result) }
 }
 
 enum class SmsSendStatus {
@@ -96,50 +95,14 @@ data class SmsSendResult(
         require(status != SmsSendStatus.FAILED || failedSegments > 0)
         require(status != SmsSendStatus.OUTCOME_UNKNOWN || failureCode == "OUTCOME_UNKNOWN")
     }
-}
 
-/** A locally scheduled SMS batch is not an Agent-originated request. */
-data class LocalSmsAutoSendRequest(
-    val policyRevision: ULong,
-    val authorizationRevision: ULong,
-)
-
-/** Snapshot supplied only by the app-local SMS consent authority. */
-data class LocalSmsAutoSendState(
-    val grant: CapabilityGrant?,
-    val authorizationRevision: ULong,
-)
-
-/**
- * Mints the existing typed AUTO_SEND access object for a local scheduler. It
- * deliberately does not inspect [CapabilityGrant.agentMayRequest]: that flag
- * controls remote Agent requests, not device-local periodic consent.
- */
-class LocalSmsAutoSendAuthorizer {
-    fun authorize(
-        request: LocalSmsAutoSendRequest,
-        localState: LocalSmsAutoSendState,
-        availability: CapabilityAvailability,
-    ): AuthorizedAutoSendSubscription? {
-        val grant = localState.grant ?: return null
-        if (availability != CapabilityAvailability.READY ||
-            grant.capability != MobileDataCapability.SMS ||
-            grant.filter != CapabilityFilter.Sms ||
-            !grant.autoSendEnabled ||
-            grant.policyRevision != request.policyRevision ||
-            localState.authorizationRevision != request.authorizationRevision
-        ) {
-            return null
-        }
-        return AuthorizedCapabilityAccess.AutoSend(
-            AgentDataRequest(
-                requestId = "local-sms-auto-sync",
-                capability = MobileDataCapability.SMS,
-                mode = DataSyncMode.AUTO_SEND,
-                filter = CapabilityFilter.Sms,
-                policyRevision = request.policyRevision,
-            ),
-            grant.policyRevision,
-        )
-    }
+    fun receiptFields(): Map<String, Any?> = mapOf(
+        "status" to status.name.lowercase(),
+        "segmentCount" to segmentCount,
+        "sentSegments" to sentSegments,
+        "failedSegments" to failedSegments,
+        "failureCode" to failureCode,
+        "deliveryConfirmed" to false,
+        "automaticRetryAllowed" to false,
+    )
 }

@@ -5,7 +5,10 @@ import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.workbench.ExecutionStep
 import com.openandroidintelligence.conversation.workbench.TimelineDisplayItem
 import com.openandroidintelligence.conversation.workbench.TimelineDisplayModel
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.TestScope
@@ -17,6 +20,185 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class WorkbenchNativeExecutionEventsTest {
+    @Test fun `无缓存历史末页未返回时工具事实不提前发布时间线`() = runTest {
+        val finalPage = CompletableDeferred<TimelinePage>()
+        val host = Host().apply {
+            readPage = { _, page ->
+                if (page.cursor == null) TimelinePage(listOf(historyAnswer("latest", 300)), "older")
+                else finalPage.await()
+            }
+        }
+        val controller = controller(host)
+        try {
+            runCurrent(); controller.openThread("a"); runCurrent()
+            assertEquals(Loadable.Loading, controller.state.value.timeline)
+            host.events.emit(update("earlier-turn", 1, step("historical-tool", 1))
+                .copy(presentationOrigin = StreamPresentationOrigin.LIVE))
+            runCurrent()
+            assertEquals(Loadable.Loading, controller.state.value.timeline)
+            val prompt = TimelineMessage("user-a", "user", listOf(MessagePart.Text("历史问题")), 50,
+                conversationId = ConversationId("a"), clientMessageId = ClientMessageId("client-a"),
+                generationId = "earlier-turn")
+            finalPage.complete(TimelinePage(listOf(prompt, historyAnswer("older", 100)), null))
+            runCurrent()
+            val entries = rows(controller)
+            assertEquals(listOf("user-a", "older", "latest"), entries.filterNot { it.executionFact }.map { it.key })
+            val fact = entries.single { it.executionFact }
+            assertEquals("historical-tool", fact.executionSteps.single().stepId)
+            assertEquals(StreamPresentationOrigin.SNAPSHOT, fact.presentation?.toolOrigins?.get("historical-tool"))
+            assertTrue(entries.filterNot { it.executionFact }.all { it.presentation?.origin == StreamPresentationOrigin.SNAPSHOT })
+        } finally { controller.close() }
+    }
+
+    @Test fun `快速切回同一会话仍等待新的历史请求`() = runTest {
+        val stale = CompletableDeferred<TimelinePage>()
+        val current = CompletableDeferred<TimelinePage>()
+        var aReads = 0
+        val host = Host().apply {
+            readPage = { id, _ ->
+                when {
+                    id == "b" -> TimelinePage(emptyList(), null)
+                    ++aReads == 1 -> withContext(NonCancellable) { stale.await() }
+                    else -> current.await()
+                }
+            }
+        }
+        val controller = controller(host)
+        try {
+            runCurrent(); controller.openThread("a"); runCurrent()
+            controller.openThread("b"); runCurrent()
+            controller.openThread("a"); runCurrent()
+            stale.complete(TimelinePage(listOf(historyAnswer("stale", 100)), null))
+            runCurrent()
+            assertEquals(Loadable.Loading, controller.state.value.timeline)
+            current.complete(TimelinePage(listOf(historyAnswer("current", 200)), null))
+            runCurrent()
+            assertEquals(listOf("current"), rows(controller).map { it.key })
+        } finally { controller.close() }
+    }
+
+    @Test fun `首屏已收录的轮次直出而就绪后的新轮次保留实时来源`() = runTest {
+        val previous = historyAnswer("previous", 100).copy(state = "STREAMING", generationId = "before-open")
+        val host = Host().apply { history = listOf(previous) }
+        val controller = controller(host)
+        try {
+            runCurrent(); controller.openThread("a"); runCurrent()
+            host.events.emit(VerifiedConversationEvent.TimelineUpsert(
+                "tail-of-old-turn", 200, 2, previous.copy(parts = listOf(MessagePart.Text("旧回复的补齐文本"))),
+                StreamPresentationOrigin.LIVE,
+            ))
+            runCurrent()
+            assertEquals(StreamPresentationOrigin.SNAPSHOT,
+                rows(controller).single { it.key == "previous" }.presentation?.origin)
+            host.events.emit(VerifiedConversationEvent.TimelineUpsert(
+                "new-live-turn", 300, 1, historyAnswer("fresh", 300).copy(state = "STREAMING", generationId = "after-open"),
+                StreamPresentationOrigin.LIVE,
+            ))
+            runCurrent()
+            assertEquals(StreamPresentationOrigin.LIVE, rows(controller).single { it.key == "fresh" }.presentation?.origin)
+        } finally { controller.close() }
+    }
+
+    @Test fun `本地只有部分记录时等待完整历史`() = runTest {
+        val remote = CompletableDeferred<TimelinePage>()
+        val host = Host().apply { readPage = { _, _ -> remote.await() } }
+        val persistence = MemoryPersistence(TimelinePage(listOf(historyAnswer("partial", 100)), null, hasCompleteHistory = false))
+        val controller = controller(host, persistence)
+        try {
+            runCurrent(); controller.openThread("a"); runCurrent()
+            assertEquals(Loadable.Loading, controller.state.value.timeline)
+            remote.complete(TimelinePage(listOf(historyAnswer("complete", 200)), null))
+            runCurrent()
+            assertEquals(listOf("partial", "complete"), rows(controller).map { it.key })
+        } finally { controller.close() }
+    }
+
+    @Test fun `在线从远端读到部分缓存时保留重试入口直至历史收齐`() = runTest {
+        val partial = TimelinePage(listOf(historyAnswer("partial", 100)), null, hasCompleteHistory = false)
+        val complete = TimelinePage(listOf(historyAnswer("complete", 200)), null)
+        var reads = 0
+        val host = Host().apply { readPage = { _, _ -> if (++reads < 3) partial else complete } }
+        val controller = controller(host, MemoryPersistence(partial))
+        try {
+            runCurrent(); controller.openThread("a"); runCurrent()
+            assertEquals(Loadable.Failed("HISTORY_INCOMPLETE"), controller.state.value.timeline)
+            controller.retryTimeline(); runCurrent()
+            assertEquals(Loadable.Failed("HISTORY_INCOMPLETE"), controller.state.value.timeline)
+            controller.retryTimeline(); runCurrent()
+            assertEquals(listOf("partial", "complete"), rows(controller).map { it.key })
+        } finally { controller.close() }
+    }
+
+    @Test fun `前台重试失败发布错误且再次重试能提交历史`() = runTest {
+        val first = CompletableDeferred<TimelinePage>()
+        var reads = 0
+        val host = Host().apply {
+            readPage = { _, _ ->
+                when (++reads) {
+                    1 -> first.await()
+                    2 -> error("HISTORY_UNAVAILABLE")
+                    else -> TimelinePage(listOf(historyAnswer("complete", 200)), null)
+                }
+            }
+        }
+        val controller = controller(host)
+        try {
+            runCurrent(); controller.openThread("a"); runCurrent()
+            controller.onForegrounded(); runCurrent()
+            assertEquals(Loadable.Failed("HISTORY_UNAVAILABLE"), controller.state.value.timeline)
+            controller.retryTimeline(); runCurrent()
+            assertEquals(listOf("complete"), rows(controller).map { it.key })
+        } finally { controller.close() }
+    }
+
+    @Test fun `历史请求期间已观测的无正文轮次不能在就绪后补播`() = runTest {
+        val remote = CompletableDeferred<TimelinePage>()
+        val host = Host().apply {
+            readPage = { _, _ -> remote.await() }
+            ownedGeneration = MutableStateFlow(GenerationSnapshot(null, GenerationState.IDLE))
+        }
+        val controller = controller(host)
+        try {
+            runCurrent(); controller.openThread("a"); runCurrent()
+            host.ownedGeneration?.value = GenerationSnapshot("before-ready", GenerationState.RUNNING, "a")
+            runCurrent()
+            remote.complete(TimelinePage(emptyList(), null))
+            runCurrent()
+            assertEquals(Loadable.Empty, controller.state.value.timeline)
+            host.events.emit(VerifiedConversationEvent.TimelineUpsert(
+                "live-after-ready", 300, 1, historyAnswer("first", 300).copy(state = "STREAMING", generationId = "before-ready"),
+                StreamPresentationOrigin.LIVE,
+            ))
+            runCurrent()
+            assertEquals(StreamPresentationOrigin.SNAPSHOT, rows(controller).single().presentation?.origin)
+        } finally { controller.close() }
+    }
+
+    @Test fun `实时匿名工具由快照补名时仍按快照直接展示`() = runTest {
+        val host = Host()
+        val controller = controller(host)
+        try {
+            runCurrent(); controller.openThread("a"); runCurrent()
+            val step = step("named-later", 1, NativeExecutionStatus.RUNNING).copy(toolName = "")
+            val row = historyAnswer("active", 300).copy(state = "STREAMING", generationId = "new-generation",
+                executionSteps = listOf(step))
+            host.events.emit(VerifiedConversationEvent.TimelineUpsert("anonymous", 300, 1, row, StreamPresentationOrigin.LIVE))
+            runCurrent()
+            host.events.emit(VerifiedConversationEvent.TimelineUpsert("hydrated-name", 301, 2,
+                row.copy(executionSteps = listOf(step.copy(toolName = "read_file", revision = 2))),
+                StreamPresentationOrigin.SNAPSHOT))
+            runCurrent()
+            val revealed = rows(controller).single { it.key == "active" }
+            assertEquals("read_file", revealed.executionSteps.single().toolName)
+            assertEquals(StreamPresentationOrigin.SNAPSHOT, revealed.presentation?.toolOrigins?.get("named-later"))
+        } finally { controller.close() }
+    }
+
+    private fun historyAnswer(id: String, timestamp: Long) = TimelineMessage(
+        id, "assistant", listOf(MessagePart.Text("历史正文 $id")), timestamp,
+        state = "CONFIRMED", conversationId = ConversationId("a"),
+    )
+
     @Test fun 普通正文首次恢复就带匹配生成终态且没有伪造工具步骤() = runTest {
         val host = Host().apply {
             generationState.value = GenerationState.COMPLETED
@@ -228,6 +410,29 @@ class WorkbenchNativeExecutionEventsTest {
         } finally { controller.close() }
     }
 
+    @Test fun `没有用户锚点的活动轮收到首个工具立即出现且等待名称时仍然计数`() = runTest {
+        val host = Host().apply { history = emptyList() }
+        val controller = controller(host)
+        try {
+            runCurrent(); controller.openThread("a"); runCurrent()
+            val first = step("first", 1, NativeExecutionStatus.RUNNING).copy(toolName = "", orderSequence = 7)
+            host.events.emit(update("g", 1, first).copy(clientMessageId = null, userMessageId = null)); runCurrent()
+            assertEquals(1, runs(controller).single().toolCallCount)
+            val waiting = runs(controller).single().steps.single() as ExecutionStep.ToolCall
+            assertFalse(waiting.hasVisibleCard)
+
+            val second = step("second", 2, NativeExecutionStatus.RUNNING).copy(orderSequence = 8)
+            host.events.emit(update("g", 2, first.copy(toolName = "read_file", revision = 2), second)
+                .copy(clientMessageId = null, userMessageId = null)); runCurrent()
+            assertEquals(listOf("first", "second"), runs(controller).single().steps
+                .filterIsInstance<ExecutionStep.ToolCall>().map { it.nativeStepId })
+
+            host.events.emit(update("old", 1, step("late", 1).copy(orderSequence = 1))
+                .copy(clientMessageId = null, userMessageId = null)); runCurrent()
+            assertEquals("g", runs(controller).single().generationId)
+        } finally { controller.close() }
+    }
+
     @Test fun executionVersionsDoNotSuppressContentAndLateSnapshotsCannotReopenFinishedSteps() = runTest {
         val host = Host()
         val controller = controller(host)
@@ -330,6 +535,151 @@ class WorkbenchNativeExecutionEventsTest {
         } finally { controller.close() }
     }
 
+    @Test fun provisionalGenerationUpgradesIntoRealGenerationWithoutBottomDuplicateAndPreservesMetadata() = runTest {
+        val host = Host()
+        val controller = controller(host)
+        try {
+            runCurrent(); controller.openThread("a"); runCurrent()
+            val runningStep = NativeExecutionStep(
+                stepId = "call-upgrade-1",
+                eventId = "ev-1",
+                toolName = "bash",
+                arguments = """{"cmd":"git status"}""",
+                output = null,
+                status = NativeExecutionStatus.RUNNING,
+                revision = 1L,
+            )
+            host.events.emit(update("request:req-1", 1, runningStep))
+            runCurrent()
+
+            // 真实 generation 携带结果快照（即使带占位工具名与空参数），应合并到单卡并保留原工具名与参数，绝不在底部新增第二张卡
+            val completedPlaceholder = NativeExecutionStep(
+                stepId = "call-upgrade-1",
+                eventId = "ev-2",
+                toolName = "tool",
+                arguments = "",
+                output = "clean working tree",
+                status = NativeExecutionStatus.COMPLETED,
+                revision = 2L,
+            )
+            host.events.emit(update("turn-real-1", 2, completedPlaceholder))
+            runCurrent()
+
+            val factRows = rows(controller).filter { it.executionFact }
+            assertEquals("临时 generation 升级到真实 generation 不得产生重复卡片", 1, factRows.size)
+            val merged = factRows.single().executionSteps.single()
+            assertEquals("bash", merged.toolName)
+            assertEquals("""{"cmd":"git status"}""", merged.arguments)
+            assertEquals("clean working tree", merged.output)
+            assertEquals(NativeExecutionStatus.COMPLETED, merged.status)
+        } finally { controller.close() }
+    }
+
+    @Test fun embeddedAssistantToolMergesProvisionalExecutionFactInPlaceWithoutDuplicateBottomCard() = runTest {
+        val host = Host()
+        val controller = controller(host)
+        try {
+            runCurrent(); controller.openThread("a"); runCurrent()
+            val embeddedStep = NativeExecutionStep(
+                stepId = "call-embed-1",
+                eventId = "ev-embed-1",
+                toolName = "read_file",
+                arguments = """{"path":"README.md"}""",
+                output = null,
+                status = NativeExecutionStatus.RUNNING,
+                revision = 1L,
+                sourceMessageId = "asst-embed-1",
+            )
+            host.events.emit(
+                VerifiedConversationEvent.TimelineUpsert(
+                    "asst-upsert-1",
+                    200L,
+                    1L,
+                    TimelineMessage(
+                        id = "asst-embed-1",
+                        sender = "assistant",
+                        parts = listOf(MessagePart.Text("读取文件中")),
+                        timestamp = 200L,
+                        state = "STREAMING",
+                        conversationId = ConversationId("a"),
+                        generationId = "turn-embed-1",
+                        executionSteps = listOf(embeddedStep),
+                        timelineSteps = listOf(ExecutionTimelineStep.ToolCallStep(embeddedStep, bodyOffset = 0, orderIndex = 0)),
+                    ),
+                ),
+            )
+            runCurrent()
+
+            // 随后临时 remote-execution generation 发来同一 stepId 的完成结果：应原地回写原助手消息行，绝不生成底部孤立 execution-fact 卡
+            host.events.emit(
+                update(
+                    "remote-execution:a",
+                    2,
+                    NativeExecutionStep(
+                        stepId = "call-embed-1",
+                        eventId = "ev-embed-2",
+                        toolName = "tool",
+                        arguments = "",
+                        output = "# OAI",
+                        status = NativeExecutionStatus.COMPLETED,
+                        revision = 2L,
+                    ),
+                ),
+            )
+            runCurrent()
+
+            val allRows = rows(controller)
+            assertTrue("已内嵌在助手行的工具不得在底部生成第二张 execution-fact 卡片", allRows.none { it.executionFact })
+            val assistantRow = allRows.single { it.key == "asst-embed-1" }
+            val updated = assistantRow.executionSteps.single()
+            assertEquals("read_file", updated.toolName)
+            assertEquals("""{"path":"README.md"}""", updated.arguments)
+            assertEquals("# OAI", updated.output)
+            assertEquals(NativeExecutionStatus.COMPLETED, updated.status)
+        } finally { controller.close() }
+    }
+
+    @Test fun reconnectLowerOrEqualRevisionTerminalUpgradesRunningStepAndNormalizesWhitespaceStepId() = runTest {
+        val host = Host()
+        val controller = controller(host)
+        try {
+            runCurrent(); controller.openThread("a"); runCurrent()
+            val initialRunning = NativeExecutionStep(
+                stepId = "  call-reconn-1  ",
+                eventId = "ev-run-10",
+                toolName = "bash",
+                arguments = """{"cmd":"./gradlew test"}""",
+                output = null,
+                status = NativeExecutionStatus.RUNNING,
+                revision = 10L,
+            )
+            host.events.emit(update("turn-reconn", 10, initialRunning))
+            runCurrent()
+
+            // 重连后投影修订号从低值（1）重新开始并推送终态结果（stepId 无首尾空白）：必须原地升级为 COMPLETED 且不产生重复卡
+            val lowRevCompleted = NativeExecutionStep(
+                stepId = "call-reconn-1",
+                eventId = "ev-done-1",
+                toolName = "tool",
+                arguments = "",
+                output = "BUILD SUCCESSFUL",
+                status = NativeExecutionStatus.COMPLETED,
+                revision = 1L,
+            )
+            host.events.emit(update("turn-reconn", 1, lowRevCompleted))
+            runCurrent()
+
+            val factRows = rows(controller).filter { it.executionFact }
+            assertEquals("空白 stepId 与重连低修订号终态不得产生重复卡片", 1, factRows.size)
+            val merged = factRows.single().executionSteps.single()
+            assertEquals("call-reconn-1", merged.stepId)
+            assertEquals("bash", merged.toolName)
+            assertEquals("""{"cmd":"./gradlew test"}""", merged.arguments)
+            assertEquals("BUILD SUCCESSFUL", merged.output)
+            assertEquals(NativeExecutionStatus.COMPLETED, merged.status)
+        } finally { controller.close() }
+    }
+
     private fun step(id: String, revision: Long, status: NativeExecutionStatus = NativeExecutionStatus.COMPLETED) =
         NativeExecutionStep(id, "step-$id-$revision", "read_file", "{}", if (status == NativeExecutionStatus.COMPLETED) "result" else null,
             status, revision)
@@ -352,13 +702,16 @@ class WorkbenchNativeExecutionEventsTest {
 
     private class Host : ConversationRepository, GenerationTracker {
         var history: List<TimelineMessage>? = null
+        var readPage: (suspend (String, PageRequest) -> TimelinePage)? = null
         val events = MutableSharedFlow<VerifiedConversationEvent>(extraBufferCapacity = 32)
+        var ownedGeneration: MutableStateFlow<GenerationSnapshot>? = null
+        override val generationSnapshot get() = ownedGeneration
         override val generationId = MutableStateFlow<String?>("g")
         override val generationState = MutableStateFlow(GenerationState.RUNNING)
         override suspend fun listConversations(scope: ConversationScope, page: PageRequest) = ConversationPage(
             listOf("a", "b").map { ConversationSummary(ConversationId(it), it, 0) }, null)
         override suspend fun createConversation(scope: ConversationScope, clientConversationId: String) = error("not creating")
-        override suspend fun timeline(conversationId: String, page: PageRequest) = TimelinePage(history ?: listOf(
+        override suspend fun timeline(conversationId: String, page: PageRequest) = readPage?.invoke(conversationId, page) ?: TimelinePage(history ?: listOf(
             TimelineMessage("user-$conversationId", "user", listOf(MessagePart.Text("问题")), 100,
                 conversationId = ConversationId(conversationId), clientMessageId = ClientMessageId("client-$conversationId"))), null)
         override suspend fun steerMessage(conversationId: String, message: OutgoingMessage) =
@@ -369,7 +722,13 @@ class WorkbenchNativeExecutionEventsTest {
         override fun observeEvents(scope: ConversationScope) = events
     }
 
-    private class MemoryPersistence : WorkbenchPersistence {
+    private class MemoryPersistence(private val cached: TimelinePage? = null) : AwaitableWorkbenchPersistence {
+        override suspend fun loadTimeline(conversationId: String) = cached
+        override suspend fun loadKnownMediaMessages(): List<TimelineMessage> = emptyList()
+        override suspend fun saveCheckpoint(checkpoint: WorkbenchCheckpoint) = save(checkpoint)
+        override suspend fun saveSendAtomsDurably(conversationId: String, atoms: List<LocalSendAtom>) = saveSendAtoms(conversationId, atoms)
+        override suspend fun flush() = Unit
+        override suspend fun closeStore() = Unit
         var checkpoint: WorkbenchCheckpoint? = null
         private val atoms = mutableMapOf<String, List<LocalSendAtom>>()
         override fun load() = checkpoint

@@ -7,7 +7,7 @@ import com.openandroidintelligence.capability.CallsPayload
 import com.openandroidintelligence.capability.normalizeCallCounterpartyNumber
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
-import org.junit.Assert.fail
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class CallLogWireCodecTest {
@@ -104,11 +104,11 @@ class CallLogWireCodecTest {
     }
 
     private fun rejects(value: String) {
-        try { codec.decode(value.toByteArray()) ; fail("expected strict decode failure") } catch (_: CallLogWireFormatException) { }
+        assertThrows(CallLogWireFormatException::class.java) { codec.decode(value.toByteArray()) }
     }
 
     private fun rejectsEncode(operation: () -> Unit) {
-        try { operation(); fail("expected encoder failure") } catch (_: IllegalArgumentException) { }
+        assertThrows(IllegalArgumentException::class.java) { operation() }
     }
 
     private fun fixture(name: String): ByteArray {

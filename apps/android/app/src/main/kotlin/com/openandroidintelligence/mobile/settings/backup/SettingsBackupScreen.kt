@@ -7,6 +7,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
@@ -27,6 +28,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.openandroidintelligence.conversation.components.SettingsListItem
 import com.openandroidintelligence.conversation.components.SettingsNavigationItem
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
+import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.mobile.LocalProfileStore
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
@@ -180,6 +182,7 @@ private fun ImportConfirmationDialog(
     val scroll = rememberScrollState()
     AlertDialog(
         onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(AppRadius.Card),
         title = { Text("导入这份设置？") },
         text = {
             // 十类摘要 + 安全说明在多语言/大字号/横屏下会超出对话框可用高度：
@@ -223,30 +226,8 @@ private fun readableTime(value: String): String = runCatching {
     Instant.parse(value).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
 }.getOrDefault(value)
 
-/** 读取上限：设置文件只应是几十 KB；异常大的文件直接拒绝，避免把内存交给对方。 */
-private const val MAX_BACKUP_BYTES = 2 * 1_024 * 1_024
-
-private fun readBackupText(context: Context, uri: android.net.Uri): String? {
-    val stream = context.contentResolver.openInputStream(uri) ?: return null
-    // 逐块读取并在超限时立刻停下：既不用 InputStream.readNBytes（Android 13 才有的 API，
-    // minSdk 31 上会 NoSuchMethodError），也不会把任意大的文件整个读进内存。
-    val bytes = stream.use { input ->
-        val buffer = java.io.ByteArrayOutputStream()
-        val chunk = ByteArray(8 * 1024)
-        while (true) {
-            val read = input.read(chunk)
-            if (read < 0) break
-            buffer.write(chunk, 0, read)
-            if (buffer.size() > MAX_BACKUP_BYTES) {
-                throw SettingsBackupFormatException(
-                    "文件过大，不是本 App 导出的设置文件。", BackupFormatErrorCode.FILE_TOO_LARGE,
-                )
-            }
-        }
-        buffer.toByteArray()
-    }
-    return String(bytes, Charsets.UTF_8)
-}
+private fun readBackupText(context: Context, uri: android.net.Uri): String? =
+    context.contentResolver.openInputStream(uri)?.use(SettingsBackupFile::readText)
 
 /** 组合根：把各设置的真实权威交给协调器，缺一项只让对应节不参与导出/导入。 */
 private fun backupCoordinator(

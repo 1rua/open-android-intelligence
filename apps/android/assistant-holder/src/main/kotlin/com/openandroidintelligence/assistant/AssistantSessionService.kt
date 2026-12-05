@@ -13,17 +13,13 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.compose.runtime.mutableStateOf
+import androidx.core.view.WindowCompat
 import android.os.Handler
 import android.os.Looper
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_HANDOFF_RESULT_TIMEOUT_MILLIS
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffDto
-import com.openandroidintelligence.conversation.assistant.AssistantHandoffState
+import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
 import com.openandroidintelligence.ui.resources.R as UiR
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
 
 class AssistantSessionService : VoiceInteractionSessionService() {
     override fun onNewSession(args: Bundle?): VoiceInteractionSession = AssistantSession(this)
@@ -40,12 +36,11 @@ class AssistantSessionService : VoiceInteractionSessionService() {
  *   跟着变高；界面变矮（回到紧凑输入）→ 窗口跟着变矮。界面永远是唯一的尺寸真相。
  * - **圈选态**：临时铺满屏幕（`MATCH_PARENT × MATCH_PARENT`、`TOP|START`），这样系统
  *   截图能按真实比例铺满；退出圈选立刻回到测量驱动的高度。
- * - **键盘**：`SOFT_INPUT_ADJUST_NOTHING` + `setDecorFitsSystemWindows(false)`，
- *   系统不替我们缩放窗口，键盘留白由 Compose 的 `imePadding()` 承担，避免两套 inset
- *   互相打架（窗口被系统缩一次、内容又让一次）。
+ * - **键盘**：创建和每次显示都应用 [configureWindowIme]，窗口边界不随键盘偏移，
+ *   键盘留白只由 Compose 按当前的 `WindowInsets.ime` 计算。
  *
  * 生命周期与数据：
- * - `onShow` 建 Compose 宿主并绑定主进程桥接，`onHide` 立即释放桥接、销毁组合；
+ * - `onShow` 建 Compose 宿主并绑定主进程桥接。启动主工作台期间系统收起浮窗时，保留桥接等待接管；
  * - 所有数据来自主进程桥接，没有连接就显示未连接引导；
  * - 返回键：定格截图态直接结束会话（空草稿时）；已有圈选附件则先退回紧凑输入栏，
  *   以便把刚圈的内容发出去。其余覆盖层先退出、再结束会话。返回键**不会**中断生成，
@@ -143,15 +138,9 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
      */
     private var pickerSuspended = false
 
-    /** 交接请求是否在等待主进程回执；同一时刻只允许一次。 */
-    private var handoffRequested = false
-
-    /** 正在等待的那一次请求的代次；回执必须带上同一个值才算本轮结果。 */
-    private var pendingHandoffId: String? = null
-    private var handoffWatchdog: Runnable? = null
-    private var handoffJob: Job? = null
+    private var handoffCoordinator: AssistantHandoffCoordinator? = null
+    private var resumeHiddenHandoff = false
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val handoffScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     /** 结束会话只执行一次：返回键与界面结束回调可能同时到达。 */
     private var closing = false
@@ -177,15 +166,15 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
         composeHost.onContentHeightChanged = { height -> applyMeasuredHeight(height) }
         // 窗口本身不画背景：卡片与卡片外的透明区域都由 Compose 决定。
         window?.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-        // 键盘：窗口不缩放，留白交给 Compose 的 imePadding；系统栏由 Compose 的 inset 处理。
-        window?.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
-        window?.window?.setDecorFitsSystemWindows(false)
+        configureWindowIme()
         composeHost.setContent {
             AssistantSessionContent(
                 client = bridge,
                 controller = uiState,
                 previews = previews,
                 selection = selectionState.value,
+                // 真正的系统唤起由 onShow 重置；退出定格时普通界面重挂载需保留展开态。
+                resetOnEntry = false,
                 // 系统会话没有第二个圈选入口：唤起后直接在定格截图上画圈。
                 // 「本入口无系统截图」的说明路径只属于 ASSIST 兜底页（见 AssistantActivity）。
                 onStartSelection = null,
@@ -231,12 +220,11 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
             "request",
             "showFlags=$showFlags screenshotFlag=$wantsScreenshot args=${args?.keySet()?.joinToString(",")} presented=$presented",
         )
-        // 一次 onShow 就是一次新的系统唤起。上一次 onHide 正常会释放桥接；但用户也可能
-        // 在浮层仍可见时再次触发助理手势，此时旧客户端与旧会话都还在。只有那时才需要
-        // 丢弃旧客户端重开；首次展示的客户端刚由 onCreateContentView 建好，必须沿用。
+        val resumedHandoff = resumeHiddenHandoff
+        resumeHiddenHandoff = false
+        // 重复唤起可见窗口时重开会话。系统先收起浮窗导致的交接中断，可沿用原来的输入与附件。
         if (presented) {
-            client?.let(AssistantSessionLifecycle::leave)
-            client = null
+            releaseBridge()
             host?.destroy()
             host = null
             // 上一轮的截图与选区只属于上一次唤起。系统本次可能还没交付新截图，
@@ -246,10 +234,8 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
         }
         // 没有可用客户端（上一次 onHide 已释放）时，重建一套干净的宿主与桥接。
         if (client == null || host == null) setContentView(onCreateContentView())
+        configureWindowIme()
         presented = true
-        // 每次唤起都是新的一次会话：上一轮未完成的交接请求不能延续到这一轮。
-        handoffRequested = false
-        pendingHandoffId = null
         // 卡片是上一次唤起的临时状态：新一次唤起必须从收起状态开始。
         attachmentSheetOpen.value = false
         // 每次唤起都从紧凑输入开始：不继承上一次会话的展开态与覆盖层。
@@ -260,36 +246,26 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
         if (screenshot.value != null && canFreezeForSelection()) enterFrozenSelection()
         // 系统明确没有请求截图：不会再有 onHandleScreenshot，必须现在就说清楚，
         // 否则用户会一直等着画圈，或在超时后才看到一条误导性的「系统未提供截图」。
-        if (!wantsScreenshot) {
+        if (!wantsScreenshot && !resumedHandoff) {
             AssistantDiagnostics.screenshot("request", "系统未请求截图，无法圈选") // i18n-ignore: internal diagnostics
             client?.showAdvisory(context.getString(UiR.string.assistant_screenshot_not_included_advisory))
         }
         applyWindowLayout()
+        // 平台可复用已附着的窗口，重新分发当前键盘和系统栏留白。
+        host?.requestApplyInsets()
         host?.resume()
-        // 每次唤起都必然新建会话，不需要再发 `session.new`：`connect` 会为主进程
-        // 建一个全新客户端，主进程随即 `openSession(client, UUID.randomUUID())`
-        // （restoreLastThread=false），即新的会话身份与空的控制器。
         client?.let(AssistantSessionLifecycle::enter)
     }
 
     override fun onHide() {
-        handoffJob?.cancel()
-        handoffJob = null
-        handoffWatchdog?.let(mainHandler::removeCallbacks)
-        handoffWatchdog = null
-        // 会话结束：本轮交接代次一并作废，下一次唤起必须从头开始。
-        handoffRequested = false
-        pendingHandoffId = null
-        // 隐藏即会话结束：桥接立刻释放，宿主退回 CREATED，组合随视图解绑被回收。
-        // 先置位再推进状态：SessionHidden 会走到"结束"分支，不能让它再触发一次 hide。
-        // 退出只断开连接、不取消生成：已提交的任务由主进程继续。
+        // 系统可能先收起窗口、再启动主工作台。继续等待接管，失败时下次唤起可恢复同一份草稿。
+        resumeHiddenHandoff = resumeHiddenHandoff || (!closing && handoffCoordinator?.awaitingWorkbench == true)
+        if (resumeHiddenHandoff) client?.setPresence(false) else releaseBridge()
         closing = true
         presented = false
         // 选择器仍打开时被系统收起：窗口必须恢复，下一次唤起才建得出界面。
         restoreSessionUi()
         uiState.dispatch(AssistantUiEvent.SessionHidden)
-        client?.let(AssistantSessionLifecycle::leave)
-        client = null
         host?.stop()
         userHasStartedTyping = false
         attachmentSheetOpen.value = false
@@ -301,16 +277,17 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
         super.onHide()
     }
 
-    override fun onDestroy() {
-        handoffJob?.cancel()
-        handoffJob = null
-        handoffWatchdog?.let(mainHandler::removeCallbacks)
-        handoffWatchdog = null
-        handoffRequested = false
-        pendingHandoffId = null
-        restoreSessionUi()
+    private fun releaseBridge() {
+        handoffCoordinator?.reset()
+        handoffCoordinator = null
         client?.let(AssistantSessionLifecycle::leave)
         client = null
+    }
+
+    override fun onDestroy() {
+        resumeHiddenHandoff = false
+        releaseBridge()
+        restoreSessionUi()
         pendingPickerCallback = null
         pendingCaptureCallback = null
         pendingPickerFinished = null
@@ -621,6 +598,14 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
             // 不铺满的话卡片下半截会被窗口下沿裁掉，用户只能看到第一项。
             attachmentSheetOpen.value
 
+    private fun configureWindowIme() {
+        val dialogWindow = window?.window ?: return
+        WindowCompat.setDecorFitsSystemWindows(dialogWindow, false)
+        dialogWindow.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
+        // 窗口管理器可独立于 Decor 拟合窗口边界。窗口保持贴屏幕底边，Compose 才能只避让一次。
+        dialogWindow.attributes = dialogWindow.attributes.apply { fitInsetsTypes = 0 }
+    }
+
     private fun applyWindowLayout() {
         val dialogWindow = window?.window ?: return
         if (immersiveLayout()) {
@@ -699,117 +684,35 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
         }
     }
 
-    /**
-     * 上滑交接：先把会话 + 草稿 + 附件交给主进程，**拿到 ACCEPTED 后**才打开主 App 并关闭浮层。
-     *
-     * 严格模式：命令送不出去、回执被拒或超时都留在浮层，并把原因说清楚。草稿与附件
-     * 在失败时原样保留 —— 这是「先迁移成功再关闭」的全部意义。
-     */
+    /** 上滑时准备交接，主工作台确认接管后完成本次会话。 */
     private fun requestHandoff() {
         val bridge = client ?: run {
-            client?.showAdvisory(AssistantHandoffMessages.notConnected(context))
-            // 早退也必须收回拖拽铺满的窗口：否则透明全屏会一直拦住下方 App 的触摸。
             setDragWindowExpanded(false)
             return
         }
-        // 每次上滑都换一个新的请求代次：上一轮留下的终态不能再被当成本轮结果。
-        val handoffId = java.util.UUID.randomUUID().toString()
-        AssistantDiagnostics.handoff("request", "handoffId=$handoffId connected=${bridge.state.value.connected}")
-        if (!bridge.requestHandoff(handoffId)) {
-            AssistantDiagnostics.handoff("request", "命令未送达") // i18n-ignore: internal diagnostics
-            setDragWindowExpanded(false)
-            bridge.showAdvisory(AssistantHandoffMessages.notConnected(context))
-            return
-        }
-        // 回执随下一次状态帧下发；等待期间不再接受第二次请求，避免重复迁移。
-        handoffRequested = true
-        pendingHandoffId = handoffId
-        handoffWatchdog?.let(mainHandler::removeCallbacks)
-        handoffWatchdog = Runnable {
-            if (!handoffRequested) return@Runnable
-            handoffRequested = false
-            pendingHandoffId = null
-            AssistantDiagnostics.handoff("watchdog", "超时未收到回执") // i18n-ignore: internal diagnostics
-            setDragWindowExpanded(false)
-            client?.showAdvisory(AssistantHandoffMessages.timeout(context))
-        }.also { mainHandler.postDelayed(it, HANDOFF_TIMEOUT_MILLIS) }
-        observeHandoffResult(bridge, handoffId)
+        val coordinator = handoffCoordinator ?: AssistantHandoffCoordinator(
+            client = bridge,
+            onFinished = { setDragWindowExpanded(false) },
+            onPrepared = ::openPreparedHandoff,
+            onCommitted = {
+                resumeHiddenHandoff = false
+                if (presented) hide() else releaseBridge()
+            },
+        ).also { handoffCoordinator = it }
+        coordinator.request()
     }
 
-    /**
-     * 观察状态帧里的交接结果；ACCEPTED 才打开主 App，REJECTED 立即提示并复位。
-     *
-     * **只认本轮代次**：`StateFlow` 在订阅或请求后会立即重放当前值，上一轮残留在帧里的
-     * REJECTED 会在新一轮刚开始时被重放一次，把本轮判成失败，随后真正的 ACCEPTED 又被
-     * `handoffRequested == false` 挡掉——主进程已经接管了草稿，浮层却留在失败状态。
-     * 旧主进程不认识 `handoffId`（回执里为空）时退回「只看终态」的宽容策略。
-     */
-    private fun observeHandoffResult(bridge: AssistantBridgeClient, handoffId: String) {
-        handoffJob?.cancel()
-        handoffJob = handoffScope.launch {
-            bridge.state.collect { state ->
-                if (!handoffRequested || pendingHandoffId != handoffId) return@collect
-                val handoff = state.handoff ?: return@collect
-                if (handoff.handoffId.isNotEmpty() && handoff.handoffId != handoffId) return@collect
-                when (AssistantHandoffState.of(handoff.state)) {
-                    AssistantHandoffState.ACCEPTED -> {
-                        AssistantDiagnostics.handoff(
-                            "receipt",
-                            "ACCEPTED conversation=${handoff.conversationId} agent=${handoff.agentId}",
-                        )
-                        handoffRequested = false
-                        pendingHandoffId = null
-                        handoffWatchdog?.let(mainHandler::removeCallbacks)
-                        handoffWatchdog = null
-                        setDragWindowExpanded(false)
-                        proceedWithAcceptedHandoff(bridge, handoff)
-                    }
-                    AssistantHandoffState.REJECTED -> {
-                        AssistantDiagnostics.handoff("receipt", "REJECTED ${handoff.reason}")
-                        handoffRequested = false
-                        pendingHandoffId = null
-                        handoffWatchdog?.let(mainHandler::removeCallbacks)
-                        handoffWatchdog = null
-                        // 交接失败：窗口必须收回，否则浮层会停在满屏挡住下方 App。
-                        setDragWindowExpanded(false)
-                        bridge.showAdvisory(handoff.reason.ifBlank { AssistantHandoffMessages.rejected(context) })
-                    }
-                    AssistantHandoffState.PENDING, null -> Unit
-                }
-            }
-        }
-    }
-
-    /**
-     * 主进程已接管：打开主 App 的对应会话，然后才关闭浮层。
-     *
-     * 打开失败（后台启动被系统拒绝等）时留在浮层并说明 —— 数据已经安全地在主进程里，
-     * 但用户不该在什么都没看到的情况下被关掉界面。
-     */
-    private fun proceedWithAcceptedHandoff(bridge: AssistantBridgeClient, handoff: AssistantHandoffDto) {
-        // 交接成功即全部附件都已迁移：主进程会等未就绪附件完成，不会再有「跳过」。
-        // 仍保留服务端计数作兜底展示（旧主进程可能给出非零值），但不伪造成功。
-        val hasSkipped = handoff.skippedAttachments > 0
+    /** 只启动目标工作台。窗口生命周期由本次交接的接管回执驱动。 */
+    private fun openPreparedHandoff(handoff: AssistantHandoffDto, key: AssistantHandoffKey): Boolean {
         val link = AssistantHandoffLink.from(
             profileId = handoff.profileId,
             accountId = handoff.accountId,
             conversationId = handoff.conversationId,
             agentId = handoff.agentId,
-            sessionToken = bridge.state.value.sessionId.orEmpty(),
+            sessionToken = key.sessionToken,
+            handoffId = key.handoffId,
         )
-        if (launchMainActivity(context, link?.toIntent(context), session = this)) {
-            if (hasSkipped) {
-                bridge.showAdvisory(context.getString(UiR.string.assistant_handoff_opened_in_app_with_skipped, handoff.skippedAttachments))
-            }
-            hide()
-        } else {
-            val msg = if (hasSkipped) {
-                context.getString(UiR.string.assistant_handoff_open_failed_with_skipped, handoff.skippedAttachments)
-            } else {
-                context.getString(UiR.string.assistant_handoff_open_failed)
-            }
-            bridge.showAdvisory(msg)
-        }
+        return link != null && launchMainActivity(context, link.toIntent(context), session = this)
     }
 
     /**

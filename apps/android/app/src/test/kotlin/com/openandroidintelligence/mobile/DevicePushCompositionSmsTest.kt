@@ -10,16 +10,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DevicePushCompositionSmsTest {
-    private val endpoint = PushEndpoint("core", "account", "endpoint", 1)
+    private val endpoint = testPushEndpoint("host")
     private val now = System.currentTimeMillis()
-    private val scope = SmsPushScope(senderAddresses = setOf("retained-phone-draft"), allSenders = false,
-        includeContent = false, mode = SmsScopeMode.KEYWORDS, keywords = setOf("code", "parcel"))
+    private val scope = SmsPushScope(senderAddresses = setOf("retained-phone-draft"),
+        mode = SmsScopeMode.KEYWORDS, keywords = setOf("code", "parcel"))
     private fun runtime() = DevicePushRuntime(
         EncryptedPushStateStore("composition-sms", InMemoryOutboxPersistence(), SecretKeySpec(ByteArray(32) { 3 }, "AES")),
         PushSystemAccess { true },
     ).apply {
         configure(PushConfiguration(sms = SmsPushSettings(true, scope, setOf(endpoint))))
-        onLoginStateChanged(true)
+        signInForPush(endpoint)
     }
 
     @Test fun rejectedNativePageRequestsAnotherBoundedCycleAndNextMatchIsCapturedWithoutNewOsEvent() = runBlocking {
@@ -31,7 +31,6 @@ class DevicePushCompositionSmsTest {
                 queries += query
                 assertTrue(isCurrent())
                 assertFalse(query.allSenders)
-                assertFalse(query.includeContent)
                 assertTrue(query.senders.isEmpty())
                 assertEquals(setOf("code", "parcel"), query.keywords)
                 if (query.afterId == null) {
@@ -39,7 +38,7 @@ class DevicePushCompositionSmsTest {
                     return true
                 }
                 assertEquals(128L, query.afterId)
-                assertTrue(enqueueDurably(DevicePushSms(129, now, "sender", null, null, null, setOf("code"))))
+                assertTrue(enqueueDurably(DevicePushSms(129, now, "sender", "code secret body", null, null)))
                 return false
             }
         }
@@ -52,7 +51,9 @@ class DevicePushCompositionSmsTest {
         assertEquals(2, queries.size)
         assertEquals(PushSmsCursor(129, now), runtime.smsCursor())
         assertEquals(1, runtime.snapshot().pendingDeliveries)
-        runtime.deliver(TestPushTransport())
+        val transport = TestPushTransport()
+        runtime.deliver(transport)
+        assertTrue(transport.deliveries.single().event.payloadJson.contains("code secret body"))
         assertTrue(pushCycleComplete(runtime.snapshot(), last))
     }
 
@@ -66,7 +67,7 @@ class DevicePushCompositionSmsTest {
                 runtime.configure(configuration.copy(sms = configuration.sms.copy(scope = SmsPushScope())))
                 assertFalse(isCurrent())
                 assertFalse(advanceSkippedCursor(128, now))
-                // New ALL scope could otherwise accept a callback captured under the old scope.
+                // 范围扩大后，旧采集回调仍须失效。
                 assertFalse(enqueueDurably(DevicePushSms(129, now, "sender", "code secret body", null, null)))
                 return false
             }
@@ -74,20 +75,6 @@ class DevicePushCompositionSmsTest {
         captureSmsPage(runtime, source) { true }
         assertEquals(0, runtime.snapshot().queuedEvents)
         assertNull(runtime.smsCursor())
-    }
-
-    @Test fun legacyThreeArgumentTrailingLambdaStillMeansEnqueueAndDoesNotAcknowledgeSkippedRows() {
-        var enqueued = 0
-        val source = object : TestSources() {
-            override fun captureSms(query: DevicePushSmsQuery, isCurrent: () -> Boolean,
-                advanceSkippedCursor: (Long, Long) -> Boolean, enqueueDurably: (DevicePushSms) -> Boolean): Boolean {
-                assertFalse(advanceSkippedCursor(1, now))
-                return enqueueDurably(DevicePushSms(2, now, "sender", null, null, null))
-            }
-        }
-        val query = DevicePushSmsQuery(0, null, null, emptySet(), true, false)
-        assertTrue(source.captureSms(query, { true }) { enqueued++; true })
-        assertEquals(1, enqueued)
     }
 
     private abstract class TestSources : DevicePushSources {

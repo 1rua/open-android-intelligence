@@ -1,6 +1,8 @@
 package com.openandroidintelligence.gateway.remote.transport
 
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog.RtcWarning
 import com.openandroidintelligence.gateway.remote.crypto.RemoteSecureChannel
+import com.openandroidintelligence.gateway.remote.rpc.closeRemoteConnectionResources
 
 /** 同时拥有 cipher 和 carrier，禁止部分发送失败后继续使用已推进的 Noise nonce。 */
 class SecureRtcDataChannel(
@@ -44,10 +46,12 @@ class SecureRtcDataChannel(
                 closedSubscription = closeSubscription
             }
         } catch (_: Exception) {
-            close()
             // onClose 可能在返回订阅句柄前同步关闭；局部句柄也必须清理，不能只依赖字段。
-            closeQuietly(messageSubscription)
-            closeQuietly(closeSubscription)
+            closeRemoteConnectionResources(
+                { close() },
+                { closeQuietly(messageSubscription) },
+                { closeQuietly(closeSubscription) },
+            )
             fail("SECURE_RTC_INITIALIZATION_FAILED")
         }
     }
@@ -75,12 +79,14 @@ class SecureRtcDataChannel(
                 closedSubscription = null
             }
         }
-        closeQuietly(secure)
-        subscriptions.forEach(::closeQuietly)
-        closeQuietly(carrier)
+        closeRemoteConnectionResources(
+            { closeQuietly(secure) },
+            *subscriptions.map { subscription -> { closeQuietly(subscription) } }.toTypedArray(),
+            { closeQuietly(carrier) },
+        )
     }
 
     private fun closeQuietly(resource: AutoCloseable?) {
-        try { resource?.close() } catch (_: Exception) { }
+        runRtcCloseStep(RtcWarning.SECURE_RTC_CLOSE_FAILED) { resource?.close() }
     }
 }

@@ -2,7 +2,6 @@ package com.openandroidintelligence.mobile.plugins
 
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
-import com.openandroidintelligence.plugin.pkg.PackageRejected
 import java.io.File
 import java.util.UUID
 import org.junit.Assert.assertEquals
@@ -145,15 +144,8 @@ class BuiltInCapabilitiesTest {
         assertEquals(setOf("kernel.screen.capture"), loaded.getValue(BundledPlugin.SCREEN_CAPTURE.pluginId).capabilities.single().primitives)
         assertEquals(setOf("kernel.screen.control"), loaded.getValue(BundledPlugin.SCREEN_CONTROL.pluginId).capabilities.single().primitives)
         val sms = loaded.getValue(BundledPlugin.SMS.pluginId).capabilities.associateBy { it.id }
-        // 每个能力只拿到自己那条原语：查询拿不到定时任务的调度权，反之亦然。
-        assertEquals(setOf("kernel.sms.read", "kernel.background.run"),
-            sms.getValue("org.openandroidintelligence.sms.query").primitives)
-        assertEquals(setOf("kernel.scheduler.set", "kernel.background.run"),
-            sms.getValue("org.openandroidintelligence.sms.schedule").primitives)
-        assertEquals(setOf("kernel.scheduler.read"),
-            sms.getValue("org.openandroidintelligence.sms.job-status").primitives)
-        assertEquals(setOf("kernel.scheduler.cancel"),
-            sms.getValue("org.openandroidintelligence.sms.cancel").primitives)
+        assertEquals(setOf("org.openandroidintelligence.sms.query", "org.openandroidintelligence.sms.send"), sms.keys)
+        assertEquals(setOf("kernel.sms.read"), sms.getValue("org.openandroidintelligence.sms.query").primitives)
         assertEquals(setOf("kernel.sms.send"),
             sms.getValue("org.openandroidintelligence.sms.send").primitives)
     }
@@ -182,14 +174,14 @@ class BuiltInCapabilitiesTest {
             val entry = host.entries(BundledPlugin.SCREEN_CAPTURE.pluginId).single()
             val policy = host.capabilityPolicy(BundledPlugin.SCREEN_CAPTURE.pluginId, entry.key)
             assertTrue("开关默认开启是既有语义", policy.enabled)
-            assertEquals(com.openandroidintelligence.kernel.CapabilityAuthorizationMode.MANUAL, policy.mode)
+            assertEquals(com.openandroidintelligence.kernel.CapabilityAuthorizationMode.READ_ONLY, policy.mode)
 
             host.setCapabilityPolicy(BundledPlugin.SCREEN_CAPTURE.pluginId, entry.key, policy.copy(enabled = false))
             host.reload()
 
             val after = host.capabilityPolicy(BundledPlugin.SCREEN_CAPTURE.pluginId, entry.key)
             assertFalse("重启或重载不能把用户关闭的能力重新打开", after.enabled)
-            assertEquals(com.openandroidintelligence.kernel.CapabilityAuthorizationMode.MANUAL, after.mode)
+            assertEquals(com.openandroidintelligence.kernel.CapabilityAuthorizationMode.READ_ONLY, after.mode)
     }
 
     @Test

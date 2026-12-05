@@ -6,6 +6,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material3.*
@@ -14,6 +15,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import com.openandroidintelligence.conversation.motion.MotionSpecs
+import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.LocalAppStateColors
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
@@ -78,7 +80,7 @@ internal fun RemoteWorkbenchNotices(
             exit = shrinkVertically(MotionSpecs.emphasized(reduceMotion)) + fadeOut(MotionSpecs.fade(reduceMotion))) {
             val stateColors = LocalAppStateColors.current
             Surface(color = stateColors.warningContainer, contentColor = stateColors.onWarningContainer,
-                shape = MaterialTheme.shapes.medium,
+                shape = RoundedCornerShape(AppRadius.Card),
                 modifier = Modifier.fillMaxWidth().padding(horizontal = Dimensions.ScreenHorizontal, vertical = Dimensions.SpaceSmall)) {
                 Row(Modifier.padding(start = Dimensions.SpaceMedium, end = Dimensions.SpaceSmall,
                     top = Dimensions.SpaceSmall, bottom = Dimensions.SpaceSmall), verticalAlignment = Alignment.CenterVertically) {

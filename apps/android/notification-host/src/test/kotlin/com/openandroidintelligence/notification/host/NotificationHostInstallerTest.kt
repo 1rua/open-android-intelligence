@@ -3,32 +3,16 @@ package com.openandroidintelligence.notification.host
 import android.app.Application
 import android.content.pm.PackageManager
 import androidx.test.core.app.ApplicationProvider
-import com.openandroidintelligence.core.model.PairedBridgeTransport
-import com.openandroidintelligence.core.model.VerifiedPairingTransportBinding
-import com.openandroidintelligence.core.model.TransportCloseReason
 import com.openandroidintelligence.notification.control.NotificationControlRegistry
 import com.openandroidintelligence.notification.control.NotificationPolicyUpdate
 import com.openandroidintelligence.notification.control.NotificationPolicyUpdateOutcome
 import com.openandroidintelligence.notifications.AndroidNotificationCollector
 import com.openandroidintelligence.notifications.NotificationRuntimeFactoryRegistry
-import com.openandroidintelligence.notifications.PairedBridgeBindingSource
 import com.openandroidintelligence.notifications.RawNotification
 import java.io.File
-import java.security.SecureRandom
-import javax.crypto.SecretKey
-import javax.crypto.spec.SecretKeySpec
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -70,12 +54,10 @@ class NotificationHostInstallerTest {
         NotificationHostInstaller.resetForTest()
     }
 
-    private fun buildComposition(outboxKey: SecretKey? = null): NotificationHostComposition =
+    private fun buildComposition(): NotificationHostComposition =
         NotificationHostInstaller.build(
             context = context,
             persistenceFile = File(tempFolder.root, "notification-policy.bin"),
-            outboxFile = File(tempFolder.root, "notification-outbox.bin"),
-            outboxKeySource = { outboxKey },
         )
 
     @Test
@@ -122,9 +104,7 @@ class NotificationHostInstallerTest {
     fun runtime_factory_collector_follows_policy_authority() {
         val composition = buildComposition()
         NotificationRuntimeFactoryRegistry.install(composition.runtimeFactory)
-        val runtime = NotificationRuntimeFactoryRegistry.create(
-            CoroutineScope(SupervisorJob() + Dispatchers.Default),
-        )
+        val runtime = NotificationRuntimeFactoryRegistry.create()
         runtime.start()
         val collector: AndroidNotificationCollector = runtime.currentCollector()
         val raw = RawNotification(
@@ -161,46 +141,7 @@ class NotificationHostInstallerTest {
             ),
         )
         assertFalse(collector.onPosted(raw))
-    }
-
-    @Test
-    fun outbox_is_assembled_only_when_a_key_is_available_and_bridge_attaches_only_with_outbox() {
-        val keyless = buildComposition(outboxKey = null)
-        assertNull("无密钥时不得伪造 outbox", keyless.outbox)
-        assertNull(keyless.buildDispatcher())
-        assertFalse("没有 outbox 就没有持久化通道，桥附件必须被拒绝", keyless.attachBridge(FakeBridgeTransport, FakeBindingSource))
-        assertNull(keyless.buildDispatcher())
-
-        val keyed = buildComposition(outboxKey = testKey())
-        assertNotNull("有密钥必须装配真实 outbox", keyed.outbox)
-        assertNull("桥未接入前 dispatcher 必须为空（fail-closed，无发送路径）", keyed.buildDispatcher())
-        assertTrue(keyed.attachBridge(FakeBridgeTransport, FakeBindingSource))
-        assertNotNull("接入桥后 dispatcher 必须真实装配", keyed.buildDispatcher())
-    }
-
-    @Test
-    fun snapshot_and_flow_report_actual_outbox_and_last_created_dispatcher_without_changing_revision() = runBlocking {
-        val keyless = buildComposition()
-        assertFalse(keyless.policyPort.snapshot().outboxAvailable)
-        assertFalse(keyless.policyPort.snapshot().deliveryDispatcherWired)
-
-        val keyed = buildComposition(testKey())
-        val initial = keyed.policyPort.snapshot()
-        assertTrue(initial.outboxAvailable)
-        assertFalse(initial.deliveryDispatcherWired)
-        assertTrue(keyed.attachBridge(FakeBridgeTransport, FakeBindingSource))
-        // 接桥不会更改之前构造的运行时，只有重新创建运行时才使用新 dispatcher。
-        assertFalse(keyed.policyPort.snapshot().deliveryDispatcherWired)
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        try {
-            keyed.runtimeFactory.create(scope)
-            val observed = withTimeout(5_000) { keyed.policyPort.observe().first { it.deliveryDispatcherWired } }
-            assertTrue(observed.outboxAvailable)
-            assertEquals(initial.revision, observed.revision)
-            assertTrue(keyed.policyPort.snapshot().deliveryDispatcherWired)
-        } finally {
-            scope.cancel()
-        }
+        runtime.stop()
     }
 
     @Test
@@ -214,16 +155,4 @@ class NotificationHostInstallerTest {
         assertFalse("自注册 Provider 不得对外导出", provider.exported)
     }
 
-    private fun testKey(): SecretKey = SecretKeySpec(ByteArray(32).also(SecureRandom()::nextBytes), "AES")
-
-    private object FakeBridgeTransport : PairedBridgeTransport {
-        override suspend fun open(binding: VerifiedPairingTransportBinding) =
-            throw UnsupportedOperationException("test transport never opens")
-
-        override suspend fun close(reason: TransportCloseReason) = Unit
-    }
-
-    private object FakeBindingSource : PairedBridgeBindingSource {
-        override fun currentBinding(): VerifiedPairingTransportBinding? = null
-    }
 }

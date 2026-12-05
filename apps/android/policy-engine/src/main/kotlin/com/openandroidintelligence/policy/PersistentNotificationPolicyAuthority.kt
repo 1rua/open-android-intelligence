@@ -3,9 +3,7 @@ package com.openandroidintelligence.policy
 import com.openandroidintelligence.core.model.AuthorizationDecision
 import com.openandroidintelligence.core.model.NotificationAuthorization
 import com.openandroidintelligence.core.model.NotificationCollectionPolicyV1
-import com.openandroidintelligence.core.model.NotificationDeliveryMode
 import com.openandroidintelligence.core.model.NotificationFieldAccess
-import com.openandroidintelligence.core.model.NotificationRecordV1
 import com.openandroidintelligence.core.model.NotificationRuleMode
 import com.openandroidintelligence.core.model.PolicyRevisionRace
 import java.io.ByteArrayInputStream
@@ -13,12 +11,12 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.nio.charset.CodingErrorAction
-import java.util.concurrent.Semaphore
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.logging.Logger
 
 /** Persistence supplied by app-private no-backup storage. */
 interface NotificationPolicyPersistence {
@@ -45,28 +43,17 @@ class FileNotificationPolicyPersistence(private val file: File) : NotificationPo
         val parent = file.parentFile ?: file.absoluteFile.parentFile ?: error("policy file has no parent")
         val temporary = File(parent, "${file.name}.tmp")
         temporary.writeBytes(value)
-        check(temporary.renameTo(file)) { "unable to atomically persist notification policy" }
+        if (!temporary.renameTo(file)) throw IOException("unable to atomically persist notification policy")
     }
 }
 
 class PolicyStateCorrupted(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
-
-class NotificationDeliveryAdmissionPermit internal constructor(
-    private val semaphore: Semaphore,
-) : AutoCloseable {
-    private val released = AtomicBoolean(false)
-
-    override fun close() {
-        if (released.compareAndSet(false, true)) semaphore.release()
-    }
-}
 
 data class NotificationAuthoritySnapshot(
     val policy: NotificationCollectionPolicyV1,
     val authorizationRevision: ULong,
     val granted: Boolean,
     val corrupted: Boolean = false,
-    val deliveryMode: NotificationDeliveryMode = NotificationDeliveryMode.ON_DEMAND,
 )
 
 /**
@@ -76,10 +63,15 @@ data class NotificationAuthoritySnapshot(
  */
 class PersistentNotificationPolicyAuthority(
     private val persistence: NotificationPolicyPersistence,
+    private val fieldAccess: NotificationFieldAccess = NotificationFieldAccess.CONTENT,
 ) : NotificationAuthorization {
     private val lock = Any()
-    private val deliveryAdmission = Semaphore(1, true)
     private val listeners = CopyOnWriteArrayList<(NotificationAuthoritySnapshot) -> Unit>()
+    private val initial = NotificationAuthoritySnapshot(
+        policy = NotificationCollectionPolicyV1.default().copy(fieldAccess = fieldAccess),
+        authorizationRevision = 0u,
+        granted = false,
+    )
     private var current: NotificationAuthoritySnapshot = restore()
 
     fun snapshot(): NotificationAuthoritySnapshot = synchronized(lock) {
@@ -91,20 +83,6 @@ class PersistentNotificationPolicyAuthority(
     fun addListener(listener: (NotificationAuthoritySnapshot) -> Unit): AutoCloseable {
         listeners += listener
         return AutoCloseable { listeners -= listener }
-    }
-
-    /**
-     * Serializes local policy commits with auto-send enqueue admission. The
-     * permit may be held across a suspension and must be closed exactly once.
-     */
-    fun acquireDeliveryAdmissionPermit(): NotificationDeliveryAdmissionPermit {
-        try {
-            deliveryAdmission.acquire()
-        } catch (interrupted: InterruptedException) {
-            Thread.currentThread().interrupt()
-            throw IllegalStateException("interrupted while acquiring notification delivery admission", interrupted)
-        }
-        return NotificationDeliveryAdmissionPermit(deliveryAdmission)
     }
 
     override fun decide(
@@ -125,72 +103,70 @@ class PersistentNotificationPolicyAuthority(
         return AuthorizationDecision.allow()
     }
 
-    /** Current-revision gate shared by enqueue and Bridge dispatch. */
-    fun allows(record: NotificationRecordV1): Boolean {
-        val state = snapshot()
-        if (state.corrupted || !state.granted || record.captureRevision != state.policy.policyRevision) return false
-        if (record is NotificationRecordV1.LossMarker) return true
-        val metadata = record.metadata ?: return false
-        if (!matches(state.policy, metadata.packageName)) return false
-        return record.content == null || state.policy.fieldAccess == NotificationFieldAccess.CONTENT
-    }
-
     internal fun applyLocal(
         policy: NotificationCollectionPolicyV1,
         authorizationRevision: ULong,
         granted: Boolean,
-        deliveryMode: NotificationDeliveryMode?,
-    ) {
-        val permit = acquireDeliveryAdmissionPermit()
-        val next = try {
-            synchronized(lock) {
-                val previous = current
-                val nextDeliveryMode = deliveryMode ?: previous.deliveryMode
-                if (previous.corrupted) throw PolicyStateCorrupted("notification policy evidence is corrupted")
-                if (policy.policyRevision < previous.policy.policyRevision) {
-                    throw PolicyRevisionRace("policy revision rollback")
-                }
-                if (authorizationRevision < previous.authorizationRevision) {
-                    throw PolicyRevisionRace("authorization revision rollback")
-                }
-                if (policy.policyRevision == previous.policy.policyRevision && policy != previous.policy) {
-                    throw PolicyRevisionRace("policy contents changed without a revision")
-                }
-                if (authorizationRevision == previous.authorizationRevision && granted != previous.granted) {
-                    throw PolicyRevisionRace("authorization changed without a revision")
-                }
-                if (policy != previous.policy && authorizationRevision == previous.authorizationRevision) {
-                    throw PolicyRevisionRace("policy changed without an authorization revision")
-                }
-                if (nextDeliveryMode != previous.deliveryMode && authorizationRevision == previous.authorizationRevision) {
-                    throw PolicyRevisionRace("delivery mode changed without an authorization revision")
-                }
-                NotificationAuthoritySnapshot(
-                    policy = policy.copy(packageIds = policy.packageIds.toList()),
-                    authorizationRevision = authorizationRevision,
-                    granted = granted,
-                    deliveryMode = nextDeliveryMode,
-                ).also { candidate ->
-                    // Commit durable state before exposing a grant in memory.
-                    persistence.write(encode(candidate))
-                    current = candidate
-                }
+        expectedRevision: ULong? = null,
+    ): NotificationAuthoritySnapshot {
+        val next = synchronized(lock) {
+            val previous = current
+            if (expectedRevision != null && expectedRevision != previous.authorizationRevision) {
+                throw PolicyRevisionRace("notification authorization revision changed before commit")
             }
-        } finally {
-            // Listener callbacks may synchronously call back into the authority.
-            permit.close()
+            if (previous.corrupted) throw PolicyStateCorrupted("notification policy evidence is corrupted")
+            require(policy.fieldAccess == fieldAccess) { "notification field access is fixed for this authority" }
+            validateRevision(previous, policy, authorizationRevision, granted)
+            NotificationAuthoritySnapshot(
+                policy = policy.copy(packageIds = policy.packageIds.toList()),
+                authorizationRevision = authorizationRevision,
+                granted = granted,
+            ).also { candidate ->
+                // 持久化成功后再公开新的读取授权。
+                persistence.write(encode(candidate))
+                current = candidate
+            }
         }
         listeners.forEach { it(next) }
+        return next
+    }
+
+    private fun validateRevision(
+        previous: NotificationAuthoritySnapshot, policy: NotificationCollectionPolicyV1,
+        authorizationRevision: ULong, granted: Boolean,
+    ) {
+        if (policy.policyRevision < previous.policy.policyRevision) throw PolicyRevisionRace("policy revision rollback")
+        if (authorizationRevision < previous.authorizationRevision) throw PolicyRevisionRace("authorization revision rollback")
+        if (policy.policyRevision == previous.policy.policyRevision && policy != previous.policy) {
+            throw PolicyRevisionRace("policy contents changed without a revision")
+        }
+        if (authorizationRevision == previous.authorizationRevision && (granted != previous.granted || policy != previous.policy)) {
+            throw PolicyRevisionRace("notification grant or policy changed without an authorization revision")
+        }
     }
 
     private fun restore(): NotificationAuthoritySnapshot {
-        val bytes = persistence.read() ?: return DEFAULT
+        val bytes = persistence.read() ?: return initial
         return try {
             decode(bytes)
-        } catch (_: Throwable) {
-            // Preserve corrupt bytes for local diagnostics/recovery and deny.
-            DEFAULT.copy(corrupted = true)
+        } catch (failure: IOException) {
+            unreadablePolicy(failure)
+        } catch (failure: IllegalArgumentException) {
+            unreadablePolicy(failure)
+        } catch (failure: IllegalStateException) {
+            unreadablePolicy(failure)
         }
+    }
+
+    private fun unreadablePolicy(failure: Exception): NotificationAuthoritySnapshot {
+        val reason = when (failure) {
+            is IOException -> "NOTIFICATION_POLICY_READ_FAILED"
+            is IllegalArgumentException, is IllegalStateException -> "NOTIFICATION_POLICY_FORMAT_INVALID"
+            else -> throw failure
+        }
+        // 原样保留损坏文件，仅记录固定状态码并拒绝读取通知。
+        logger.warning(reason)
+        return initial.copy(corrupted = true)
     }
 
     private fun matches(policy: NotificationCollectionPolicyV1, packageName: String): Boolean {
@@ -203,12 +179,10 @@ class PersistentNotificationPolicyAuthority(
 
     private fun encode(value: NotificationAuthoritySnapshot): ByteArray = ByteArrayOutputStream().use { bytes ->
         DataOutputStream(bytes).use { output ->
-            writeString(output, MAGIC_V2)
+            writeString(output, MAGIC)
             output.writeLong(value.authorizationRevision.toLong())
             output.writeBoolean(value.granted)
-            output.writeByte(value.deliveryMode.ordinal)
             output.writeByte(value.policy.mode.ordinal)
-            output.writeByte(value.policy.fieldAccess.ordinal)
             output.writeLong(value.policy.policyRevision.toLong())
             output.writeInt(value.policy.packageIds.size)
             value.policy.packageIds.forEach { writeString(output, it) }
@@ -219,27 +193,19 @@ class PersistentNotificationPolicyAuthority(
     private fun decode(bytes: ByteArray): NotificationAuthoritySnapshot = DataInputStream(
         ByteArrayInputStream(bytes),
     ).use { input ->
-        val magic = readString(input)
+        check(readString(input) == MAGIC) { "policy format mismatch" }
         val authorizationRevision = input.readLong().toULong()
         val granted = readBoolean(input)
-        val deliveryMode = when (magic) {
-            MAGIC_V1 -> NotificationDeliveryMode.ON_DEMAND
-            MAGIC_V2 -> NotificationDeliveryMode.entries.getOrNull(input.readUnsignedByte())
-                ?: error("invalid delivery mode")
-            else -> error("policy format mismatch")
-        }
         val mode = NotificationRuleMode.entries.getOrNull(input.readUnsignedByte()) ?: error("invalid policy mode")
-        val access = NotificationFieldAccess.entries.getOrNull(input.readUnsignedByte()) ?: error("invalid field access")
         val policyRevision = input.readLong().toULong()
         val count = input.readInt()
         require(count in 0..MAX_PACKAGES) { "invalid package count" }
         val packages = List(count) { readString(input) }
         check(input.available() == 0) { "policy trailing bytes" }
         NotificationAuthoritySnapshot(
-            policy = NotificationCollectionPolicyV1(mode, packages, access, policyRevision),
+            policy = NotificationCollectionPolicyV1(mode, packages, fieldAccess, policyRevision),
             authorizationRevision = authorizationRevision,
             granted = granted,
-            deliveryMode = deliveryMode,
         )
     }
 
@@ -268,17 +234,11 @@ class PersistentNotificationPolicyAuthority(
     }
 
     companion object {
-        private const val MAGIC_V1 = "OPEN_ANDROID_INTELLIGENCE_NOTIFICATION_AUTHORITY_V1"
-        private const val MAGIC_V2 = "OPEN_ANDROID_INTELLIGENCE_NOTIFICATION_AUTHORITY_V2"
+        private const val MAGIC = "OPEN_ANDROID_INTELLIGENCE_NOTIFICATION_READ_POLICY_V1"
         private const val MAX_PACKAGES = 10_000
         private const val MAX_STRING_BYTES = 1024
         private val UTF8 = StandardCharsets.UTF_8
-        private val DEFAULT = NotificationAuthoritySnapshot(
-            policy = NotificationCollectionPolicyV1.default(),
-            authorizationRevision = 0u,
-            granted = false,
-            deliveryMode = NotificationDeliveryMode.ON_DEMAND,
-        )
+        private val logger = Logger.getLogger(PersistentNotificationPolicyAuthority::class.java.name)
     }
 }
 
@@ -290,17 +250,19 @@ class LocalNotificationPolicyController internal constructor(
         policy: NotificationCollectionPolicyV1,
         authorizationRevision: ULong,
         granted: Boolean,
-    ) = authority.applyLocal(policy, authorizationRevision, granted, deliveryMode = null)
+    ) {
+        authority.applyLocal(policy, authorizationRevision, granted)
+    }
 
-    fun apply(
+    /** 比较与写盘共用权威的锁，返回这次提交持有的快照。 */
+    fun compareAndApply(
+        expectedRevision: ULong,
         policy: NotificationCollectionPolicyV1,
-        authorizationRevision: ULong,
         granted: Boolean,
-        deliveryMode: NotificationDeliveryMode,
-    ) = authority.applyLocal(policy, authorizationRevision, granted, deliveryMode)
+    ): NotificationAuthoritySnapshot = authority.applyLocal(policy, expectedRevision + 1uL, granted, expectedRevision)
 
     fun revoke(authorizationRevision: ULong) {
         val snapshot = authority.snapshot()
-        authority.applyLocal(snapshot.policy, authorizationRevision, granted = false, deliveryMode = null)
+        authority.applyLocal(snapshot.policy, authorizationRevision, granted = false)
     }
 }

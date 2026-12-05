@@ -19,12 +19,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
-/** 只有实时请求能创建答复权限。历史记录与其他订阅的同名句柄都不能复用此权限。 */
+/** 只有实时请求能创建答复权限。历史记录与不同远端身份的同名句柄都不能复用此权限。 */
 internal class RemoteApprovalInbox(private val clock: () -> Long) {
-    private data class Key(val conversationId: String, val source: RemoteApprovalSource, val handle: String)
+    private data class Key(val conversationId: String, val sourceIdentity: Any, val handle: String)
     private data class CallKey(val conversationId: String, val callId: String)
     private data class Waterfall(val call: CallKey?)
-    private class Entry(val key: Key, val choices: Set<ApprovalChoice>, val waterfall: Waterfall?) {
+    private class Entry(val key: Key, var source: RemoteApprovalSource, val choices: Set<ApprovalChoice>, val waterfall: Waterfall?) {
         val id = ApprovalId(UUID.randomUUID().toString())
         var submitting = false
         var deliveryClosed = false
@@ -52,12 +52,12 @@ internal class RemoteApprovalInbox(private val clock: () -> Long) {
                 val handle = value.text("eventId") ?: return emptyList()
                 val body = value.at("request") ?: return emptyList()
                 val call = body.text("callId")?.takeIf { it.isNotBlank() }?.let { CallKey(conversationId, it) }
-                return request(Key(conversationId, source, handle), body, standardOptions, Waterfall(call))
+                return request(Key(conversationId, source.identity, handle), source, body, standardOptions, Waterfall(call))
             }
             "cancel" -> {
                 if (!matchesSession(value, sessionId)) return emptyList()
                 val handle = value.text("eventId") ?: return emptyList()
-                val entry = byKey[Key(conversationId, source, handle)] ?: return emptyList()
+                val entry = byKey[Key(conversationId, source.identity, handle)] ?: return emptyList()
                 if (entry.deliveryClosed || entry.terminal != null) return emptyList()
                 // 清理会通知未胜出的订阅，也可能来自宿主取消。两种情况无法从这一帧区分。
                 entry.deliveryClosed = true
@@ -72,7 +72,7 @@ internal class RemoteApprovalInbox(private val clock: () -> Long) {
             if (!matchesSession(body, sessionId)) return emptyList()
             val handle = body.text("approvalId") ?: body.text("requestHandle") ?: return emptyList()
             val outcome = approvalOutcome(body.text("outcome") ?: body.text("decision")) ?: return emptyList()
-            val entry = byKey[Key(conversationId, source, handle)] ?: return emptyList()
+            val entry = byKey[Key(conversationId, source.identity, handle)] ?: return emptyList()
             return listOfNotNull(resolve(entry, outcome, approvalDecisionTime(body)))
         }
         val method = value.text("method")
@@ -86,12 +86,19 @@ internal class RemoteApprovalInbox(private val clock: () -> Long) {
         if (!matchesSession(request, sessionId)) return emptyList()
         val handle = request.text("requestHandle") ?: return emptyList()
         val options = if (method == "session/request_permission") permissionOptions(request) else standardOptions
-        return request(Key(conversationId, source, handle), request, options)
+        return request(Key(conversationId, source.identity, handle), source, request, options)
     }
 
-    private fun request(key: Key, value: JsonValue, options: List<ApprovalOption>, waterfall: Waterfall? = null): List<VerifiedConversationEvent> {
-        if (!key.source.isOpen || key.handle.isBlank() || key in byKey || value !is JsonValue.JObject) return emptyList()
-        val entry = Entry(key, options.map { it.choice }.toSet(), waterfall)
+    private fun request(
+        key: Key, source: RemoteApprovalSource, value: JsonValue, options: List<ApprovalOption>, waterfall: Waterfall? = null,
+    ): List<VerifiedConversationEvent> {
+        if (!source.isOpen || key.handle.isBlank() || value !is JsonValue.JObject) return emptyList()
+        byKey[key]?.let { existing ->
+            // 正文跟随重开时复用同一 Host 审批卡，结算日志也继续关联原卡。
+            if (!existing.source.isOpen && existing.waterfall == waterfall) existing.source = source
+            return emptyList()
+        }
+        val entry = Entry(key, source, options.map { it.choice }.toSet(), waterfall)
         byKey[key] = entry
         byId[entry.id] = entry
         val call = waterfall?.call
@@ -140,7 +147,7 @@ internal class RemoteApprovalInbox(private val clock: () -> Long) {
     )
 
     suspend fun submit(id: ApprovalId, choice: ApprovalChoice, isCurrent: (String) -> Boolean): ApprovalSubmissionResult {
-        val entry = synchronized(this) {
+        val (entry, source) = synchronized(this) {
             val bound = byId[id] ?: return ApprovalSubmissionResult(ApprovalSubmissionOutcome.NOT_FOUND)
             if (!isCurrent(bound.key.conversationId)) {
                 return ApprovalSubmissionResult(ApprovalSubmissionOutcome.NOT_FOUND, errorCode = "APPROVAL_SCOPE_MISMATCH")
@@ -151,7 +158,7 @@ internal class RemoteApprovalInbox(private val clock: () -> Long) {
             bound.receipt?.let { return it }
             if (bound.submitting) return unknownApprovalResult("APPROVAL_SUBMISSION_IN_FLIGHT")
             bound.submitting = true
-            bound
+            bound to bound.source
         }
         val key = entry.key
         var attempted = false
@@ -161,7 +168,7 @@ internal class RemoteApprovalInbox(private val clock: () -> Long) {
                 ApprovalSubmissionResult(ApprovalSubmissionOutcome.NOT_FOUND, errorCode = "APPROVAL_SCOPE_MISMATCH")
             } else {
                 attempted = true
-                key.source.submit(key.handle, RemoteLocalIds.decode(key.conversationId), choice)
+                source.submit(key.handle, RemoteLocalIds.decode(key.conversationId), choice)
             }
         } catch (cancelled: CancellationException) {
             synchronized(this) {

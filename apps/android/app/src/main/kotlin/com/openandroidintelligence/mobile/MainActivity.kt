@@ -1,86 +1,19 @@
 package com.openandroidintelligence.mobile
 
-import com.openandroidintelligence.ui.resources.R as UiR
-import android.Manifest
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.viewModels
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CloudOff
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.SnackbarResult
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
-import androidx.compose.runtime.produceState
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import com.openandroidintelligence.conversation.motion.AppTransitions
-import com.openandroidintelligence.conversation.motion.MotionSpecs
-import com.openandroidintelligence.conversation.state.WorkbenchController
-import com.openandroidintelligence.conversation.model.StreamHealth
-import com.openandroidintelligence.conversation.theme.AppRadius
-import com.openandroidintelligence.conversation.theme.Dimensions
-import com.openandroidintelligence.conversation.theme.LocalAppStateColors
-import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
-import com.openandroidintelligence.conversation.voice.ActiveVoiceRecording
-import com.openandroidintelligence.conversation.voice.VoiceRecorder
-import com.openandroidintelligence.conversation.voice.VoiceRecorderState
-import com.openandroidintelligence.conversation.voice.VoiceRejection
-import com.openandroidintelligence.conversation.voice.activeRecording
-import com.openandroidintelligence.conversation.voice.voiceRejectionMessage
-import com.openandroidintelligence.conversation.workbench.WorkbenchScreen
-import com.openandroidintelligence.conversation.workbench.PastedImageContent
 import com.openandroidintelligence.core.model.AssistantHandoffDecision
 import com.openandroidintelligence.core.model.AssistantHandoffDenialReason
 import com.openandroidintelligence.core.model.AssistantHandoffGate
 import com.openandroidintelligence.core.model.AssistantHandoffRequest
 import com.openandroidintelligence.core.model.DefaultAssistantHandoffGate
-import com.openandroidintelligence.mobile.assistant.handoffSessionToken
-import com.openandroidintelligence.mobile.onboarding.OnboardingFlow
-import com.openandroidintelligence.ui.design.LocalMotionPolicy
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
-import kotlinx.coroutines.withContext
-import com.openandroidintelligence.mobile.screen.ScreenControlConfirmationDialog
+import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
+import com.openandroidintelligence.mobile.assistant.handoffKey
+import com.openandroidintelligence.mobile.assistant.isAssistantHandoffIntent
 
 /**
  * 宿主主入口 Activity。
@@ -102,19 +35,19 @@ class MainActivity : ComponentActivity() {
     private val sharedAttachments: SharedConversationAttachments by viewModels()
     private val pendingReply = androidx.compose.runtime.mutableStateOf<ReplyNotificationTarget?>(null)
 
-    /** 助手浮层「上滑交接」带来的会话身份（只由主进程刚刚接受过的那一次产生）。 */
-    private val pendingHandoff = androidx.compose.runtime.mutableStateOf<String?>(null)
+    /** 助手上滑时，主工作台按会话和请求编号确认接管。 */
+    private val pendingHandoff = androidx.compose.runtime.mutableStateOf<AssistantHandoffKey?>(null)
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         receiveSharedConversationAttachments(this, sharedAttachments, intent)
-        // 助手交接的深链与回复通知同形（同一 action、同一条 oai-reply:// 路径），
-        // 两者都会被解析出来。交接意图必须**只**进 pendingHandoff：否则回复通知那条
-        // 路径会先跑、忽略 agentId 去 openThread，把用户带到旧 Agent 的同名会话或直接失败，
-        // 而真正的交接导航又被它抢先消费掉。
-        val handoffToken = intent.handoffSessionToken()
-        if (handoffToken != null) {
-            pendingHandoff.value = handoffToken
+        receiveConversationNavigation(intent)
+    }
+
+    private fun receiveConversationNavigation(intent: Intent) {
+        // 两种入口共用深链格式，交接字段存在时只按交接请求路由。
+        if (intent.isAssistantHandoffIntent()) {
+            intent.handoffKey()?.let { pendingHandoff.value = it }
         } else {
             ReplyNotificationTarget.from(intent)?.let { pendingReply.value = it }
         }
@@ -132,8 +65,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) receiveSharedConversationAttachments(this, sharedAttachments, intent)
-        intent.handoffSessionToken()?.let { pendingHandoff.value = it }
-            ?: run { ReplyNotificationTarget.from(intent)?.let { pendingReply.value = it } }
+        receiveConversationNavigation(intent)
         val app = application as OpenAndroidIntelligenceApplication
         applySystemBarContrast(appearanceIsDark(app.appearancePreferences.settings.value))
         setContent { RemoteWorkbenchRoot(app, sharedAttachments, pendingReply, pendingHandoff) }

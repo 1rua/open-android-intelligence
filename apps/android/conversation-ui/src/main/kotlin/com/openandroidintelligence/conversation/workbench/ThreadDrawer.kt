@@ -1,51 +1,63 @@
 package com.openandroidintelligence.conversation.workbench
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ExitToApp
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.openandroidintelligence.conversation.components.SettingsListItem
-import com.openandroidintelligence.conversation.components.SettingsTone
-import com.openandroidintelligence.conversation.components.SignalStitch
+import com.openandroidintelligence.conversation.components.ExpandableRegion
+import com.openandroidintelligence.conversation.components.connectionLabel
+import com.openandroidintelligence.conversation.components.transportRouteLabel
+import com.openandroidintelligence.conversation.model.RemoteTransportRoute
+import com.openandroidintelligence.conversation.model.StreamHealth
 import com.openandroidintelligence.conversation.ports.ConversationOrganization
 import com.openandroidintelligence.conversation.ports.ConversationSummary
 import com.openandroidintelligence.conversation.state.Loadable
-import com.openandroidintelligence.conversation.model.StreamHealth
 import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.AppTextStyles
 import com.openandroidintelligence.conversation.theme.Dimensions
-import com.openandroidintelligence.conversation.theme.LocalAppStateColors
+import com.openandroidintelligence.ui.design.LocalMotionPolicy
+import com.openandroidintelligence.ui.design.isReduced
+import com.openandroidintelligence.ui.resources.R as UiR
 
 /**
- * 侧边抽屉面板：严格遵循主 App 信息架构（设计规格 §5.2）：
- * 1. 顶部 tonal 头部：信号缝线 + 品牌字标（不再是紫色渐变 + 白字）；
- * 2. Gateway 身份与账号信息（首字母头像、主机名、在线状态的文字 + 圆点）；
- * 3. 当前 Gateway 的对话线程（支持搜索、选中高亮与相对时间）；
- * 4. 附件库；
- * 5. 设置（置于底部页脚常驻区吸底显示）。
- * 底部安全区由抽屉自己承担 `navigationBarsPadding()`，页脚不会落进手势导航条。
- * 坚决不包含假设备卡片（ADB、电量、Wi-Fi）及越界导航项（通知中心、帮助反馈等）。
+ * 侧边抽屉面板：精简品牌顶栏、账号与 Host 快捷切换区、工作区会话列表及吸底 Agent/设置页脚。
  */
+@Suppress("UNUSED_PARAMETER")
 @Composable
 fun ThreadDrawer(
     gatewayLabel: String,
@@ -59,7 +71,7 @@ fun ThreadDrawer(
     modifier: Modifier = Modifier,
     showClose: Boolean = true,
     onOpenAttachments: (() -> Unit)? = null,
-    onLogout: () -> Unit,
+    onLogout: () -> Unit = {},
     organization: ConversationOrganization = ConversationOrganization(),
     managementSupported: Boolean = false,
     deleteSupported: Boolean = managementSupported,
@@ -78,161 +90,225 @@ fun ThreadDrawer(
     onChangeAvatar: (() -> Unit)? = null,
     streamHealth: StreamHealth = StreamHealth.IDLE,
     workspaceMenu: WorkspaceMenuState? = null,
+    hostMenu: DrawerHostMenuState? = null,
+    agentMenu: DrawerAgentMenuState? = null,
+    transportRoute: RemoteTransportRoute? = null,
 ) {
+    val reduceMotion = LocalMotionPolicy.current.isReduced
+    val switcherState = rememberDrawerSwitcherState(hostMenu, agentMenu, online)
+    val availableAgents = agentMenu?.agents.orEmpty()
 
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = modifier.fillMaxSize(),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .navigationBarsPadding(),
-        ) {
+    Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize().navigationBarsPadding()) {
             DrawerHeader(
-                username = accountName,
-                gatewayLabel = gatewayLabel,
-                online = online,
-                agentName = agentName,
-                avatar = avatar,
-                onChangeAvatar = onChangeAvatar,
-                streamHealth = streamHealth,
-                showClose = showClose,
-                onCloseDrawer = onCloseDrawer,
-            )
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-            val openThreadAndClose = remember(onOpenThread, onCloseDrawer) {
-                { id: String ->
-                    onOpenThread(id)
-                    onCloseDrawer()
-                }
-            }
-            val createThreadAndClose = remember(onCreateThread, onCloseDrawer) {
-                {
-                    onCreateThread()
-                    onCloseDrawer()
-                }
-            }
-            if (workspaceMenu != null) {
-                val drawerWorkspaceMenu = remember(workspaceMenu, onCloseDrawer) {
-                    workspaceMenu.copy(
-                        onOpenWorkspaceThread = { workspaceKey, threadId ->
-                            workspaceMenu.onOpenWorkspaceThread(workspaceKey, threadId)
-                            onCloseDrawer()
-                        },
-                        onCreateWorkspaceThread = { workspaceKey ->
-                            workspaceMenu.onCreateWorkspaceThread(workspaceKey)
-                            onCloseDrawer()
-                        },
-                    )
-                }
-                WorkspaceConversationBrowser(
-                    workspaceMenu = drawerWorkspaceMenu,
-                    activeThreadId = activeThreadId,
-                    onOpenThread = openThreadAndClose,
-                    onCreateThread = createThreadAndClose,
-                    onRefresh = onRefresh,
-                    organization = organization,
-                    managementSupported = managementSupported,
-                    deleteSupported = deleteSupported,
-                    archiveSupported = archiveSupported,
-                    unarchiveSupported = unarchiveSupported,
-                    renameSupported = renameSupported,
-                    managing = managing,
-                    online = online,
-                    busyThreadIds = busyThreadIds,
-                    actions = actions,
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                )
-            } else {
-                ConversationBrowser(
-                    threads = threads,
-                    organization = organization,
-                    selectedFolderId = selectedFolderId,
-                    activeThreadId = activeThreadId,
-                    managementSupported = managementSupported,
-                    deleteSupported = deleteSupported,
-                    archiveSupported = archiveSupported,
-                    unarchiveSupported = unarchiveSupported,
-                    renameSupported = renameSupported,
-                    organizationStoredLocally = organizationStoredLocally,
-                    managing = managing,
-                    online = online,
-                    busyThreadIds = busyThreadIds,
-                    onOpenThread = openThreadAndClose,
-                    onCreateThread = createThreadAndClose,
-                    onRefresh = onRefresh,
-                    actions = actions,
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                )
-            }
-            DrawerNavItem(
-                icon = Icons.Default.AttachFile,
-                label = "附件库",
-                onClick = {
-                    onOpenAttachments?.invoke() ?: onOpenSettings()
-                    onCloseDrawer()
-                },
-                modifier = Modifier.padding(horizontal = 12.dp),
+                accountName, gatewayLabel, online, showClose, onCloseDrawer, agentName, avatar, onChangeAvatar,
+                streamHealth, transportRoute, hostMenu, switcherState.hostExpanded, switcherState.canExpandHosts,
+                reduceMotion, switcherState.toggleHost,
+                onSelectHost = { hostId -> switcherState.selectHost(hostMenu, hostId) },
             )
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-            // ===== 页脚：设置与退出登录，常驻吸底 =====
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TextButton(
-                    onClick = onOpenSettings,
-                    contentPadding = PaddingValues(horizontal = Dimensions.SpaceSmall, vertical = Dimensions.SpaceTiny),
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Settings,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(Dimensions.SmallIcon),
-                    )
-                    Spacer(Modifier.width(Dimensions.SpaceTiny))
-                    Text(
-                        text = "设置",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontWeight = FontWeight.Medium,
-                    )
-                }
-
-                TextButton(
-                    onClick = onLogout,
-                    contentPadding = PaddingValues(horizontal = Dimensions.SpaceSmall, vertical = Dimensions.SpaceTiny),
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ExitToApp,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.size(Dimensions.SmallIcon),
-                    )
-                    Spacer(Modifier.width(Dimensions.SpaceTiny))
-                    Text(
-                        text = "退出登录",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.error,
-                        fontWeight = FontWeight.Medium,
-                    )
-                }
-            }
+            DrawerConversationBrowserSlot(
+                workspaceMenu, threads, organization, selectedFolderId, activeThreadId,
+                managementSupported, deleteSupported, archiveSupported, unarchiveSupported, renameSupported,
+                organizationStoredLocally, managing, online, busyThreadIds, actions,
+                onOpenThread, onCreateThread, onRefresh, onCloseDrawer,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+            )
+            DrawerFooterSection(
+                agentMenu, availableAgents, online, switcherState.agentExpanded, switcherState.canExpandAgents,
+                reduceMotion, switcherState.toggleAgent,
+                onSelectAgent = { agentId -> switcherState.selectAgent(agentMenu, availableAgents, agentId) },
+                onOpenSettings = onOpenSettings,
+            )
         }
     }
 }
 
-/**
- * 抽屉头部：`surfaceContainerLow` 上的 tonal 区块 + 顶部安全区，
- * 品牌只用「信号缝线 + 字标」这一处签名，不再有渐变与白字压浅紫。
- */
+private class DrawerSwitcherController(
+    val canExpandHosts: Boolean,
+    val canExpandAgents: Boolean,
+    val hostExpanded: Boolean,
+    val agentExpanded: Boolean,
+    val toggleHost: () -> Unit,
+    val toggleAgent: () -> Unit,
+    private val closeHost: () -> Unit,
+    private val closeAgent: () -> Unit,
+) {
+    fun selectHost(hostMenu: DrawerHostMenuState?, hostId: String) {
+        closeHost()
+        if (hostMenu?.hosts?.none { it.id == hostId && it.selected } == true) {
+            hostMenu.onSelectHost?.invoke(hostId)
+        }
+    }
+
+    fun selectAgent(agentMenu: DrawerAgentMenuState?, agents: List<DrawerAgentOption>, agentId: String) {
+        closeAgent()
+        if (agents.none { it.id == agentId && it.selected }) {
+            agentMenu?.onSelectAgent?.invoke(agentId)
+        }
+    }
+}
+
+private fun canExpandHostMenu(hostMenu: DrawerHostMenuState?): Boolean {
+    if (hostMenu == null || hostMenu.switchingHostId != null) return false
+    return hostMenu.hosts.isNotEmpty() || hostMenu.onRefreshHosts != null
+}
+
+private fun canExpandAgentMenu(agentMenu: DrawerAgentMenuState?, online: Boolean): Boolean {
+    if (agentMenu == null || agentMenu.switchingAgentId != null) return false
+    return online && agentMenu.enabled && agentMenu.agents.size >= 2
+}
+
+@Composable
+private fun rememberDrawerSwitcherState(
+    hostMenu: DrawerHostMenuState?,
+    agentMenu: DrawerAgentMenuState?,
+    online: Boolean,
+): DrawerSwitcherController {
+    var hostExpanded by remember { mutableStateOf(false) }
+    var agentExpanded by remember { mutableStateOf(false) }
+    val canExpandHosts = canExpandHostMenu(hostMenu)
+    val canExpandAgents = canExpandAgentMenu(agentMenu, online)
+    LaunchedEffect(canExpandHosts) { if (!canExpandHosts) hostExpanded = false }
+    LaunchedEffect(canExpandAgents) { if (!canExpandAgents) agentExpanded = false }
+    return DrawerSwitcherController(
+        canExpandHosts = canExpandHosts,
+        canExpandAgents = canExpandAgents,
+        hostExpanded = hostExpanded && canExpandHosts,
+        agentExpanded = agentExpanded && canExpandAgents,
+        toggleHost = { if (canExpandHosts) { hostExpanded = !hostExpanded; if (hostExpanded) agentExpanded = false } },
+        toggleAgent = { if (canExpandAgents) { agentExpanded = !agentExpanded; if (agentExpanded) hostExpanded = false } },
+        closeHost = { hostExpanded = false },
+        closeAgent = { agentExpanded = false },
+    )
+}
+
+@Composable
+private fun DrawerConversationBrowserSlot(
+    workspaceMenu: WorkspaceMenuState?,
+    threads: Loadable<List<ConversationSummary>>,
+    organization: ConversationOrganization,
+    selectedFolderId: String?,
+    activeThreadId: String?,
+    managementSupported: Boolean,
+    deleteSupported: Boolean,
+    archiveSupported: Boolean,
+    unarchiveSupported: Boolean,
+    renameSupported: Boolean,
+    organizationStoredLocally: Boolean,
+    managing: Boolean,
+    online: Boolean,
+    busyThreadIds: Set<String>,
+    actions: ConversationBrowserActions,
+    onOpenThread: (String) -> Unit,
+    onCreateThread: () -> Unit,
+    onRefresh: () -> Unit,
+    onCloseDrawer: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val openThreadAndClose = remember(onOpenThread, onCloseDrawer) {
+        { id: String -> onOpenThread(id); onCloseDrawer() }
+    }
+    val createThreadAndClose = remember(onCreateThread, onCloseDrawer) {
+        { onCreateThread(); onCloseDrawer() }
+    }
+    if (workspaceMenu != null) {
+        val drawerWorkspaceMenu = remember(workspaceMenu, onCloseDrawer) {
+            workspaceMenu.copy(
+                onOpenWorkspaceThread = { key, id -> workspaceMenu.onOpenWorkspaceThread(key, id); onCloseDrawer() },
+                onCreateWorkspaceThread = { key -> workspaceMenu.onCreateWorkspaceThread(key); onCloseDrawer() },
+                onSelectWorkspace = workspaceMenu.onSelectWorkspace?.let { select -> { key -> select(key); onCloseDrawer() } },
+            )
+        }
+        WorkspaceConversationBrowser(
+            drawerWorkspaceMenu, activeThreadId, openThreadAndClose, createThreadAndClose, onRefresh, modifier,
+            organization, managementSupported, deleteSupported, archiveSupported, unarchiveSupported, renameSupported,
+            organizationStoredLocally, managing, online, busyThreadIds, actions,
+        )
+    } else {
+        ConversationBrowser(
+            threads = threads,
+            organization = organization,
+            selectedFolderId = selectedFolderId,
+            activeThreadId = activeThreadId,
+            managementSupported = managementSupported,
+            deleteSupported = deleteSupported,
+            archiveSupported = archiveSupported,
+            unarchiveSupported = unarchiveSupported,
+            renameSupported = renameSupported,
+            organizationStoredLocally = organizationStoredLocally,
+            managing = managing,
+            online = online,
+            busyThreadIds = busyThreadIds,
+            onOpenThread = openThreadAndClose,
+            onCreateThread = createThreadAndClose,
+            onRefresh = onRefresh,
+            actions = actions,
+            modifier = modifier,
+        )
+    }
+}
+
+@Composable
+private fun DrawerFooterSection(
+    agentMenu: DrawerAgentMenuState?,
+    availableAgents: List<DrawerAgentOption>,
+    online: Boolean,
+    agentExpanded: Boolean,
+    canExpandAgents: Boolean,
+    reduceMotion: Boolean,
+    onToggleAgentMenu: () -> Unit,
+    onSelectAgent: (String) -> Unit,
+    onOpenSettings: () -> Unit,
+) {
+    ExpandableRegion(expanded = agentExpanded, reduced = reduceMotion, modifier = Modifier.fillMaxWidth()) {
+        DrawerAgentMenuCard(
+            agents = availableAgents,
+            switchingAgentId = agentMenu?.switchingAgentId,
+            onSelectAgent = onSelectAgent,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceSmall),
+        )
+    }
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceSmall),
+        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        DrawerAgentSwitcherTrigger(
+            agentMenu, online, agentExpanded, canExpandAgents, reduceMotion, onToggleAgentMenu, Modifier.weight(1f),
+        )
+        DrawerSettingsFooterButton(onClick = onOpenSettings)
+    }
+}
+
+@Composable
+private fun DrawerSettingsFooterButton(onClick: () -> Unit) {
+    TextButton(
+        onClick = onClick,
+        shape = RoundedCornerShape(AppRadius.Card),
+        contentPadding = PaddingValues(horizontal = Dimensions.SpaceSmall, vertical = Dimensions.SpaceTiny),
+        modifier = Modifier.wrapContentWidth(unbounded = false).testTag("drawer-settings-button"),
+    ) {
+        Icon(
+            imageVector = Icons.Default.Settings,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(Dimensions.SmallIcon),
+        )
+        Spacer(Modifier.width(Dimensions.SpaceTiny))
+        Text(
+            text = stringResource(UiR.string.conv_drawer_nav_settings),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+/** 抽屉头部：品牌主标题、窄屏关闭按钮与账号/Host 切换区。 */
 @Composable
 private fun DrawerHeader(
     username: String,
@@ -244,194 +320,75 @@ private fun DrawerHeader(
     avatar: ImageBitmap?,
     onChangeAvatar: (() -> Unit)?,
     streamHealth: StreamHealth,
+    transportRoute: RemoteTransportRoute?,
+    hostMenu: DrawerHostMenuState?,
+    hostExpanded: Boolean,
+    canExpandHosts: Boolean,
+    reduceMotion: Boolean,
+    onToggleHostMenu: () -> Unit,
+    onSelectHost: (String) -> Unit,
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .statusBarsPadding()
-            .padding(
-                start = Dimensions.ScreenHorizontal,
-                end = Dimensions.SpaceSmall,
-                top = DrawerHeaderTopPadding,
-                bottom = Dimensions.SpaceMedium,
-            ),
+            .padding(start = Dimensions.ScreenHorizontal, end = Dimensions.SpaceSmall, top = DrawerHeaderTopPadding, bottom = Dimensions.SpaceMedium),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            SignalStitch(modifier = Modifier.height(DrawerStitchHeight).width(DrawerStitchWidth))
-            Spacer(Modifier.width(Dimensions.SpaceCompact))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Open Android Intelligence",
-                    style = AppTextStyles.BrandWordmark,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = "Agent Gateway",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+        Row(
+            modifier = Modifier.fillMaxWidth().testTag("drawer-header-title-row"),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(UiR.string.common_app_name),
+                style = AppTextStyles.BrandWordmark,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
             if (showClose) {
                 IconButton(onClick = onCloseDrawer) {
                     Icon(
                         imageVector = Icons.Default.Close,
-                        contentDescription = "关闭抽屉",
+                        contentDescription = stringResource(UiR.string.conv_drawer_cd_close),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
         }
-
         Spacer(Modifier.height(Dimensions.SpaceMedium))
         DrawerAccountRow(
-            username = username,
-            gatewayLabel = gatewayLabel,
-            online = online,
-            agentName = agentName,
-            avatar = avatar,
-            onChangeAvatar = onChangeAvatar,
-            streamHealth = streamHealth,
+            username, gatewayLabel, online, agentName, avatar, onChangeAvatar,
+            streamHealth, transportRoute, hostMenu, hostExpanded, canExpandHosts, reduceMotion, onToggleHostMenu,
         )
-    }
-}
-
-@Composable
-private fun DrawerAccountRow(
-    username: String,
-    gatewayLabel: String,
-    online: Boolean,
-    agentName: String?,
-    avatar: ImageBitmap?,
-    onChangeAvatar: (() -> Unit)?,
-    streamHealth: StreamHealth,
-) {
-    val stateColors = LocalAppStateColors.current
-    // 在线状态不是只靠颜色：文字始终在场，颜色只做第二通道。
-    val statusColor = if (online && streamHealth == StreamHealth.LIVE) stateColors.success else stateColors.warning
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact),
-    ) {
-        Box(
-            modifier = Modifier
-                .size(DrawerAvatarSize)
-                .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.primaryContainer)
-                .then(if (onChangeAvatar != null) Modifier.clickable(role = Role.Button, onClick = onChangeAvatar) else Modifier)
-                .semantics { contentDescription = if (onChangeAvatar != null) "更换账号头像" else "账号头像" },
-            contentAlignment = Alignment.Center,
-        ) {
-            if (avatar != null) Image(
-                bitmap = avatar,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            ) else Text(
-                text = accountInitial(username),
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onPrimaryContainer,
-            )
-        }
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = username,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = gatewayLabel.removePrefix("https://"),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(top = Dimensions.SpaceTiny),
-            )
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
-                modifier = Modifier.padding(top = Dimensions.SpaceTiny).semantics(mergeDescendants = true) {
-                    contentDescription = accountConnectionLabel(agentName, online, streamHealth)
-                },
+        if (hostMenu != null) {
+            ExpandableRegion(
+                expanded = hostExpanded && canExpandHosts,
+                reduced = reduceMotion,
+                modifier = Modifier.fillMaxWidth().padding(end = Dimensions.SpaceCompact),
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(DrawerStatusDot)
-                        .clip(CircleShape)
-                        .background(statusColor),
-                )
-                agentName?.trim()?.takeIf(String::isNotEmpty)?.let { name ->
-                    Text(
-                        text = name,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = statusColor,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                }
-                Text(
-                    text = accountConnectionLabel(null, online, streamHealth),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = statusColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Spacer(Modifier.height(Dimensions.SpaceSmall))
+                DrawerHostMenuCard(hostMenu = hostMenu, onSelectHost = onSelectHost)
             }
         }
     }
 }
 
-internal fun accountInitial(username: String): String = username.trim().let { name ->
-    if (name.isEmpty()) "?" else String(Character.toChars(name.codePointAt(0))).uppercase(java.util.Locale.ROOT)
-}
-
-internal fun accountConnectionLabel(agentName: String?, online: Boolean, health: StreamHealth): String {
+/** 生成抽屉账号行的连接状态文案。 */
+internal fun accountConnectionLabel(
+    agentName: String?,
+    online: Boolean,
+    health: StreamHealth,
+    transportRoute: RemoteTransportRoute? = null,
+): String {
+    // 离线与在线中文状态文案由连接健康与真实传输路由共同决定。
     val status = when {
         !online -> "离线"
+        health == StreamHealth.LIVE && transportRoute != null -> transportRouteLabel(transportRoute)
         health == StreamHealth.LIVE -> "在线"
-        else -> com.openandroidintelligence.conversation.components.connectionLabel(health)
+        else -> connectionLabel(health)
     }
     return listOfNotNull(agentName?.trim()?.takeIf(String::isNotEmpty), status).joinToString(" ")
 }
 
-/** 抽屉底部的功能入口：与设置页共用同一套官方 ListItem 规范。 */
-@Composable
-private fun DrawerNavItem(
-    icon: ImageVector,
-    label: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    isActive: Boolean = false,
-) {
-    SettingsListItem(
-        headline = label,
-        modifier = modifier
-            .clip(RoundedCornerShape(AppRadius.Medium))
-            .semantics(mergeDescendants = true) {}
-            .testTag("drawer-nav-item-$label"),
-        icon = icon,
-        tone = if (isActive) SettingsTone.PRIMARY else SettingsTone.NEUTRAL,
-        onClick = onClick,
-    )
-}
-
-/** 抽屉头部顶部留白（规格 §5.2：tonal 头部顶部 20dp）。 */
 private val DrawerHeaderTopPadding = 20.dp
-
-/** 品牌缝线宽度：只占极窄一列，不抢字标。 */
-private val DrawerStitchWidth = 8.dp
-
-/** 品牌缝线高度：字标旁边的小尺寸标记，不做整屏品牌墙。 */
-private val DrawerStitchHeight = 28.dp
-
-/** 首字母头像直径。 */
-private val DrawerAvatarSize = 40.dp
-
-/** 在线状态小圆点直径。 */
-private val DrawerStatusDot = 6.dp

@@ -2,6 +2,7 @@ package com.openandroidintelligence.conversation.state
 
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.test.*
@@ -197,7 +198,8 @@ class WorkbenchInitialNavigationTest {
     }
 
     @Test fun omittedOptionsKeepThePreviousConversationDraftAndAutomaticReads() = runTest {
-        val repository = Host()
+        val remoteHistory = CompletableDeferred<Unit>()
+        val repository = Host().apply { historyGate = remoteHistory }
         val saved = checkpoint().copy(attachments = listOf(oldAttachment))
         val controller = WorkbenchController(
             this, repository,
@@ -214,11 +216,13 @@ class WorkbenchInitialNavigationTest {
             assertEquals(saved.title, controller.state.value.activeThreadTitle)
             assertEquals(saved.draft, controller.state.value.draft)
             assertEquals(saved.attachments, controller.state.value.attachments)
-            assertEquals(listOf("缓存中的旧消息"), rows(controller).map { it.text })
+            assertEquals(Loadable.Loading, controller.state.value.timeline)
             runCurrent()
+            assertEquals("完整镜像先于仍在等待的网络显示", listOf("缓存中的旧消息"), rows(controller).map { it.text })
             assertTrue(repository.listReads > 0)
             assertTrue(repository.catalogReads > 0)
             assertEquals(listOf("conv_b"), repository.historyReads)
+            remoteHistory.complete(Unit)
             controller.onForegrounded()
             runCurrent()
             assertEquals("conv_b", controller.state.value.activeThreadId)
@@ -306,6 +310,7 @@ class WorkbenchInitialNavigationTest {
         var listReads = 0
         var catalogReads = 0
         var sends = 0
+        var historyGate: CompletableDeferred<Unit>? = null
         val historyReads = mutableListOf<String>()
         suspend fun catalog(): AgentCommandCatalog {
             catalogReads++
@@ -321,6 +326,7 @@ class WorkbenchInitialNavigationTest {
         override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage {
             historyReads += conversationId
             check(ready) { "NO_ACTIVE_AGENT_SELECTED" }
+            historyGate?.await()
             return TimelinePage(emptyList(), null)
         }
         override suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation =

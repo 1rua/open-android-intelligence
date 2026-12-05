@@ -20,6 +20,19 @@ class SettingsBackupCodecTest {
         streamingHapticFeedback = true,
     )
 
+    private val push = DevicePushSection(
+        scope = PushScopeValue(
+            packageIds = listOf("com.example.chat"),
+            notificationKeywords = listOf("提醒"),
+            senderAddresses = emptyList(),
+            smsScopeMode = "ALL",
+            smsKeywords = emptyList(),
+        ),
+        retentionHours = 24,
+        maxEvents = 500,
+        maxQueueBytes = 2 * 1_024 * 1_024,
+    )
+
     @Test
     fun roundTripKeepsEverySupportedSetting() {
         val sections = SettingsBackupSections(
@@ -42,34 +55,12 @@ class SettingsBackupCodecTest {
             agents = AgentsSection(mapOf("b".repeat(64) to "hermes")),
             capabilities = CapabilitiesSection(
                 mapOf(
-                    "plugin:org.example:${"c".repeat(64)}:capability:read" to CapabilityPolicyValue(
-                        mode = com.openandroidintelligence.kernel.CapabilityAuthorizationMode.READ_ONLY,
-                        allowedSources = listOf("+15550001111"),
-                        includeContent = false,
-                        smsScopeMode = com.openandroidintelligence.kernel.SmsScopeMode.PHONE_NUMBERS,
-                        smsKeywords = listOf("验证码"),
-                    ),
+                    "plugin:org.example:${"c".repeat(64)}:capability:read" to CapabilityPolicyValue(com.openandroidintelligence.kernel.CapabilityAuthorizationMode.READ_ONLY),
                 ),
             ),
             updates = UpdatesSection("STABLE"),
-            notificationCollection = NotificationCollectionSection(
-                packageIds = listOf("com.example.mail"),
-                fieldAccess = "METADATA",
-                mode = "ON_DEMAND",
-            ),
-            devicePush = DevicePushSection(
-                scope = PushScopeValue(
-                    packageIds = listOf("com.example.chat"),
-                    senderAddresses = emptyList(),
-                    smsScopeMode = "ALL",
-                    smsKeywords = emptyList(),
-                    notificationContent = false,
-                    smsContent = true,
-                ),
-                retentionHours = 24,
-                maxEvents = 500,
-                maxQueueBytes = 2 * 1_024 * 1_024,
-            ),
+            notificationCollection = NotificationCollectionSection(packageIds = listOf("com.example.mail")),
+            devicePush = push,
         )
         val text = SettingsBackupCodec.encode(
             sections = sections.encode(),
@@ -83,9 +74,89 @@ class SettingsBackupCodecTest {
         assertEquals("1.2.3", document.appVersionName)
         assertEquals(45L, document.appVersionCode)
         assertTrue(document.ignoredFields.isEmpty())
+        assertTrue("devicePushFilters" in document.sections)
+        assertFalse("devicePush" in document.sections)
+        assertFalse(text.contains("\"notificationContent\""))
+        assertFalse(text.contains("\"smsContent\""))
+        assertFalse(text.contains("\"allowedSources\""))
+        assertFalse(text.contains("\"includeContent\""))
+        val collection = document.sections.getValue(BackupSection.NOTIFICATION_COLLECTION.wireName)
+        assertEquals(listOf("packageIds" to Json.of(listOf("com.example.mail"))), collection.fields)
 
         val restored = SettingsBackupSections.decode(document, setOf("EMBER", "INDIGO"))
         assertEquals(sections, restored)
+    }
+
+    @Test
+    fun legacyPushSectionIsIgnoredWhileOtherSettingsRestore() {
+        val text = """
+            {"schemaVersion":1,"exportedAt":"2026-11-08T10:00:00Z","appVersionName":"1.0.0","appVersionCode":1,
+             "settings":{"updates":{"channel":"PREVIEW"},"devicePush":{
+               "scope":{"packageIds":["com.example.chat"],"senderAddresses":[],"smsScopeMode":"ALL",
+                        "smsKeywords":[],"notificationContent":true,"smsContent":true},
+               "retentionHours":24,"maxEvents":500,"maxQueueBytes":4194304}}}
+        """.trimIndent()
+
+        val document = decode(text)
+        assertEquals(listOf("settings.devicePush"), document.ignoredFields)
+        assertEquals(setOf("updates"), document.sections.keys)
+        assertEquals(SettingsBackupSections(updates = UpdatesSection("PREVIEW")), SettingsBackupSections.decode(document))
+    }
+
+    @Test
+    fun oldReaderCannotRestoreTheNewPushSectionWithoutItsKeywordFilter() {
+        val sections = SettingsBackupSections(updates = UpdatesSection("PREVIEW"), devicePush = push)
+        val text = SettingsBackupCodec.encode(sections.encode(), "1.2.3", 45, "2026-11-08T10:00:00Z")
+        // 用旧版已知节名单验证新版推送节会被整节忽略，其他节仍能读取。
+        val document = SettingsBackupCodec.decode(text, knownSections = setOf("devicePush", "updates"))
+
+        assertEquals(1, document.schemaVersion)
+        assertEquals(setOf("updates"), document.sections.keys)
+        assertEquals(listOf("settings.devicePushFilters"), document.ignoredFields)
+    }
+
+    @Test
+    fun backupFileReaderAcceptsTheExistingByteLimitIncludingPushFilters() {
+        val limit = 2 * 1_024 * 1_024
+        val seed = "\u901a"
+        val keyword = seed + "a".repeat(limit - encodePush(seed).toByteArray(Charsets.UTF_8).size)
+        val bytes = encodePush(keyword).toByteArray(Charsets.UTF_8)
+
+        assertEquals(limit, bytes.size)
+        val read = bytes.inputStream().use(SettingsBackupFile::readText)
+        val restored = requireNotNull(SettingsBackupSections.decode(decode(read)).devicePush)
+        assertEquals(listOf(keyword), restored.scope.notificationKeywords)
+
+        // 真实导出继续使用原有编码规则，外部文件读入保留原有大小保护。
+        val oversize = encodePush(keyword + "a")
+        val importFailure = assertThrows(SettingsBackupFormatException::class.java) {
+            oversize.byteInputStream().use(SettingsBackupFile::readText)
+        }
+        assertEquals(BackupFormatErrorCode.FILE_TOO_LARGE, importFailure.errorCode)
+    }
+
+    @Test
+    fun largeConversationBackupStillExportsWithOrWithoutPushFilters() {
+        val folder = ConversationFolderValue("folder", "a".repeat(2 * 1_024 * 1_024))
+        val conversation = ConversationSection(listOf(
+            ConversationOrganizationValue("profile", "agent", ConversationSection.SORT_CUSTOM, emptyList(), listOf(folder), emptyMap()),
+        ))
+        listOf(null, push).forEach { pushSection ->
+            val sections = SettingsBackupSections(conversation = conversation, devicePush = pushSection)
+            val text = SettingsBackupCodec.encode(sections.encode(), "1.2.3", 45, "2026-11-08T10:00:00Z")
+            assertEquals(sections, SettingsBackupSections.decode(decode(text)))
+
+            val importFailure = assertThrows(SettingsBackupFormatException::class.java) {
+                text.byteInputStream().use(SettingsBackupFile::readText)
+            }
+            assertEquals(BackupFormatErrorCode.FILE_TOO_LARGE, importFailure.errorCode)
+        }
+    }
+
+    private fun encodePush(keyword: String): String {
+        val section = push.copy(scope = push.scope.copy(notificationKeywords = listOf(keyword)))
+        val sections = SettingsBackupSections(devicePush = section)
+        return SettingsBackupCodec.encode(sections.encode(), "1.2.3", 45, "2026-11-08T10:00:00Z")
     }
 
     @Test
@@ -242,13 +313,7 @@ class SettingsBackupCodecTest {
         val messageProcessing = MessageProcessingSection(delayMillis = 30_000)
         val policies = CapabilitiesSection(
             (1..400).associate { index ->
-                "plugin:example:$index" to CapabilityPolicyValue(
-                    mode = com.openandroidintelligence.kernel.CapabilityAuthorizationMode.MANUAL,
-                    allowedSources = emptyList(),
-                    includeContent = true,
-                    smsScopeMode = com.openandroidintelligence.kernel.SmsScopeMode.ALL,
-                    smsKeywords = emptyList(),
-                )
+                "plugin:example:$index" to CapabilityPolicyValue(com.openandroidintelligence.kernel.CapabilityAuthorizationMode.MANUAL)
             },
         )
         val text = SettingsBackupCodec.encode(

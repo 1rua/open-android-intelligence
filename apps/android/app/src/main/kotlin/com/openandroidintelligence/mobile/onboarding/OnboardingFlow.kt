@@ -48,12 +48,9 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.openandroidintelligence.ui.resources.R as UiR
 import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
-import com.openandroidintelligence.conversation.theme.ThemePalette
 import com.openandroidintelligence.mobile.AppearancePreferences
 import com.openandroidintelligence.mobile.AppearanceSettings
-import com.openandroidintelligence.mobile.ThemePreference
 import com.openandroidintelligence.mobile.onboarding.screens.AppearanceSetupScreen
-import com.openandroidintelligence.mobile.onboarding.data.RemoteTutorials
 import com.openandroidintelligence.mobile.onboarding.motion.ButtonRevealTransition
 import com.openandroidintelligence.mobile.onboarding.motion.RevealOrigin
 import com.openandroidintelligence.mobile.onboarding.motion.RevealPhase
@@ -62,6 +59,7 @@ import com.openandroidintelligence.mobile.onboarding.screens.RemoteConnectionCho
 import com.openandroidintelligence.mobile.onboarding.screens.RemoteGuideScreen
 import com.openandroidintelligence.mobile.onboarding.screens.PermissionsScreen
 import com.openandroidintelligence.mobile.onboarding.screens.WelcomeScreen
+import com.openandroidintelligence.mobile.plugins.DeviceCapabilityPermissionRequests
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
 import kotlinx.coroutines.launch
@@ -155,12 +153,9 @@ fun OnboardingFlow(
         pendingPermissionId = null
         refreshPermissions()
     }
-    val multiPermissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions(),
-    ) { results ->
-        results.forEach { (manifestPermission, granted) ->
-            val id = manifestPermissionToEntryId(manifestPermission)
-            if (id != null) {
+    val requestDevicePermissions = rememberOnboardingDevicePermissionLauncher { results ->
+        results.forEach { (permission, granted) ->
+            manifestPermissionToEntryId(permission)?.let { id ->
                 statuses[id] = if (granted) PermissionStatus.GRANTED else PermissionStatus.DENIED
             }
         }
@@ -192,8 +187,7 @@ fun OnboardingFlow(
                 if (needed.isEmpty()) {
                     statuses[id] = PermissionStatus.GRANTED
                 } else {
-                    notePermissionRequested(needed)
-                    multiPermissionLauncher.launch(needed.toTypedArray())
+                    requestDevicePermissions(needed)
                 }
             }
             else -> {
@@ -365,6 +359,24 @@ private enum class AssistantSettingsVisit {
 }
 
 /** 打开本应用的系统详情页：权限被永久拒绝后的唯一可靠出口。 */
+@Composable
+private fun rememberOnboardingDevicePermissionLauncher(
+    onResult: (Map<String, Boolean>) -> Unit,
+): (List<String>) -> Unit {
+    val context = LocalContext.current
+    val requests = remember(context) { DeviceCapabilityPermissionRequests(context) }
+    var retryable by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+        results.forEach { (permission, granted) -> requests.recordResult(permission, permission in retryable, granted) }
+        retryable = arrayListOf()
+        onResult(results)
+    }
+    return { needed ->
+        retryable = needed.filterTo(arrayListOf(), requests::showsRationale)
+        launcher.launch(needed.toTypedArray())
+    }
+}
+
 private fun openAppDetailsSettings(context: Context) {
     context.startActivity(
         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))

@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import base64
 import io
+import logging
 import time
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
+from .device_driver import E2EDeviceError
 from .layout_pruner import SemanticNode, format_pruned_summary
+
+_LOGGER = logging.getLogger(__name__)
 
 # 视觉留痕高亮色值与默认压缩参数
 HIGHLIGHT_HEX = "#FF1744"
@@ -21,7 +25,8 @@ DEFAULT_WEBP_QUALITY = 78
 MASKED_SECRET = "******"
 
 try:
-    from PIL import Image, ImageDraw, features as pil_features
+    from PIL import Image, ImageDraw
+    from PIL import features as pil_features
 
     _HAS_PIL = True
     _HAS_WEBP = bool(pil_features.check("webp"))
@@ -272,23 +277,27 @@ class EvidenceRecorder:
         return masked
 
     def _safe_capture_png(self) -> bytes | None:
-        """容错抓取当前设备截图，任何异常均静默返回 None。"""
+        """截图不可用时保留步骤记录与设备错误类别。"""
         if self.driver is None or not hasattr(self.driver, "capture_screenshot_bytes"):
             return None
         try:
             data = self.driver.capture_screenshot_bytes()
             return data if isinstance(data, (bytes, bytearray)) and len(data) > 0 else None
-        except Exception:
+        except (E2EDeviceError, OSError) as error:
+            # 限定为错误类别，设备输出可能含敏感信息。
+            _LOGGER.warning("证据截图采集失败：%s", type(error).__name__)
             return None
 
     def _safe_dump_summary(self) -> str:
-        """容错抓取当前设备精简语义树摘要，任何异常均不向外抛出。"""
+        """设备语义树不可用时保留步骤记录。"""
         if self.driver is None or not hasattr(self.driver, "dump_semantics"):
             return ""
         try:
             roots = self.driver.dump_semantics()
             return format_pruned_summary(roots)
-        except Exception:
+        except (E2EDeviceError, OSError, ValueError) as error:
+            # 只记录类别，报告中的其余证据仍可保留。
+            _LOGGER.warning("证据语义树采集失败：%s", type(error).__name__)
             return ""
 
     def _encode_safe(
@@ -312,7 +321,9 @@ class EvidenceRecorder:
                 quality=self.webp_quality,
             )
             return (b64 or None), mime
-        except Exception:
+        except (OSError, ValueError) as error:
+            # 图像损坏时保留动作状态和其他证据。
+            _LOGGER.warning("证据图像编码失败：%s", type(error).__name__)
             return None, "image/webp"
 
     def record_action(
@@ -434,60 +445,35 @@ class EvidenceRecorder:
         layout_summary: str = "",
         before_png: bytes | None = None,
     ) -> StepEvidence:
-        """捕获异常瞬间的现场截图、精简堆栈与布局树，保证绝对不二次抛异常。"""
+        """保留主要失败，设备证据不可用时保留其余报告内容。"""
+        raw = self._safe_capture_png() or before_png
+        after_b64, after_mime = self._encode_safe(raw, mode="failure", target_bounds=None, tap_point=None)
+        layout = layout_summary or str(getattr(error, "last_layout_summary", "") or "") or self._safe_dump_summary()
+        crash = self._safe_crash_log()
+        # 缺少步骤名称时提供清楚的中断原因入口。
+        evidence = StepEvidence(
+            index=len(self.steps) + 1,
+            name=step_name or "异常中断",
+            kind="failure",
+            status="FAIL",
+            timestamp=time.time(),
+            target_desc=self.redact_text(target_desc),
+            detail=f"[logcat crash]\n{self.redact_text(crash)}" if crash else "",
+            error_summary=self.redact_text(f"{type(error).__name__}: {error}"),
+            traceback_text=self.redact_text(_compact_traceback(error)),
+            pruned_layout=self.redact_text(layout),
+            after_image_b64=after_b64,
+            after_mime=after_mime,
+        )
+        self.steps.append(evidence)
+        return evidence
+
+    def _safe_crash_log(self) -> str:
+        if self.driver is None or not hasattr(self.driver, "recent_crash_log"):
+            return ""
         try:
-            raw = self._safe_capture_png() or before_png
-            after_b64, after_mime = self._encode_safe(
-                raw,
-                mode="failure",
-                target_bounds=None,
-                tap_point=None,
-            )
-            effective_layout = layout_summary
-            if not effective_layout:
-                effective_layout = str(getattr(error, "last_layout_summary", "") or "")
-            if not effective_layout:
-                effective_layout = self._safe_dump_summary()
-
-            crash_excerpt = ""
-            if self.driver is not None and hasattr(self.driver, "recent_crash_log"):
-                try:
-                    crash_excerpt = str(self.driver.recent_crash_log() or "")[:1500]
-                except Exception:
-                    crash_excerpt = ""
-
-            err_msg = self.redact_text(f"{type(error).__name__}: {error}")
-            tb_text = self.redact_text(_compact_traceback(error))
-            detail_parts = []
-            if crash_excerpt:
-                detail_parts.append(f"[logcat crash]\n{self.redact_text(crash_excerpt)}")
-
-            ev = StepEvidence(
-                index=len(self.steps) + 1,
-                name=step_name or "异常中断",
-                kind="failure",
-                status="FAIL",
-                timestamp=time.time(),
-                target_desc=self.redact_text(target_desc),
-                detail="\n".join(detail_parts),
-                error_summary=err_msg,
-                traceback_text=tb_text,
-                pruned_layout=self.redact_text(effective_layout),
-                after_image_b64=after_b64,
-                after_mime=after_mime,
-            )
-            self.steps.append(ev)
-            return ev
-        except Exception as fallback_exc:
-            ev = StepEvidence(
-                index=len(self.steps) + 1,
-                name=step_name or "异常中断",
-                kind="failure",
-                status="FAIL",
-                timestamp=time.time(),
-                error_summary=self.redact_text(
-                    f"{type(error).__name__}: {error} (采集兜底: {fallback_exc})"
-                ),
-            )
-            self.steps.append(ev)
-            return ev
+            return str(self.driver.recent_crash_log() or "")[:1500]
+        except (E2EDeviceError, OSError) as error:
+            # 失败时保留主要异常，设备诊断只记录分类。
+            _LOGGER.warning("读取设备崩溃日志失败：%s", type(error).__name__)
+            return ""

@@ -1,9 +1,13 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.PageRequest
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.Base64
 import kotlin.test.assertFailsWith
@@ -11,6 +15,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
@@ -31,6 +36,104 @@ class RemoteCarrierTest {
         override suspend fun close() = Unit
     }
 
+    private val conversationScope = ConversationScope("profile", "https://remote.example", "account", "install")
+    private val longTitle = "版本  复盘-" + "长".repeat(160) + "-完整后缀"
+    private val hostContext = "<environment_context><cwd>/work</cwd></environment_context>\n"
+
+    private suspend fun TestScope.repository(carrier: RemoteSessionCarrier) =
+        RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, { null })
+
+    @Test fun `分片提交已确认收到但读回执被拒绝时送达结果未知`() = runTest {
+        val channel = Channel()
+        channel.result = { method, request -> when {
+            method.endsWith(".commit") -> obj("kind" to "chunked", "transferId" to request.requiredText("transferId"),
+                "totalBytes" to 42, "totalChunks" to 1)
+            method.endsWith(".read") -> throw com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException("METHOD_NOT_ALLOWED",
+                origin = com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin.REMOTE)
+            else -> obj()
+        } }
+        val failure = assertFailsWith<RemoteSessionException> {
+            RemoteCarrierWire(channel, "codex.app").call(obj("method" to "turn/start"), transfer = true)
+        }
+        assertEquals(com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome.UNKNOWN, failure.deliveryOutcome)
+        assertEquals("METHOD_NOT_ALLOWED", failure.failure?.code)
+    }
+
+    @Test fun `Typert 双包装拒绝保留错误内容及结构化详情`() = runTest {
+        val channel = Channel()
+        channel.result = { method, _ ->
+            assertEquals("harness.remote.call", method)
+            obj("ok" to true, "value" to obj("ok" to false, "error" to obj(
+                "code" to "provider/rate-limit", "message" to "Provider HTTP 429",
+                "details" to obj("retryAfter" to 60), "reason" to "配额已用尽", "rawText" to "原文\n第二行",
+            )))
+        }
+        val failure = assertFailsWith<RemoteSessionException> {
+            HarnessSessionCarrier(channel).prompt("S", "R", listOf(obj("type" to "text", "text" to "请求")), null)
+        }.failure!!
+        assertEquals("provider/rate-limit", failure.code)
+        assertEquals("Provider HTTP 429", failure.message)
+        assertEquals("配额已用尽", failure.reason)
+        assertEquals("{\"retryAfter\":60}", failure.details)
+        assertEquals("原文\n第二行", failure.rawText)
+    }
+
+    @Test fun `Harness仓储保留会话完整标题与连续空格`() = runTest {
+        val channel = Channel()
+        channel.result = { method, request -> when (method) {
+            "harness.remote.stream.open" -> {
+                assertEquals("workspace/follow", request.text("endpoint"))
+                val workspace = obj("workspaceId" to "workspace", "path" to "/work", "sessionIds" to listOf("named"))
+                val baseline = obj("type" to "baseline", "value" to obj("items" to listOf(workspace)))
+                channel.events.emit(RemoteRpcEvent("harness.remote.frame", obj(
+                    "streamId" to request.requiredText("streamId"), "value" to baseline,
+                )))
+                obj()
+            }
+            "harness.remote.stream.close" -> obj()
+            "harness.remote.call" -> {
+                assertEquals("session/list", request.text("endpoint"))
+                val session = obj("sessionId" to "named", "title" to hostContext + longTitle)
+                obj("ok" to true, "value" to obj("ok" to true, "value" to obj("items" to listOf(session))))
+            }
+            else -> error("意外的 Harness 请求 $method")
+        } }
+        val repo = repository(HarnessSessionCarrier(channel))
+        val listed = repo.listConversations(conversationScope, PageRequest()).conversations.single()
+        assertEquals(longTitle, listed.title)
+        assertEquals(longTitle, repo.readConversation(listed.id.value)?.title)
+    }
+
+    @Test fun `ACP仓储保留会话完整标题与连续空格`() = runTest {
+        val channel = Channel()
+        channel.result = { _, request -> when (request.text("method")) {
+            "dsh/workspaceList" -> JsonValue.JArray(listOf(obj("path" to "/work")))
+            "dsh/sessionList" -> obj("items" to listOf(obj("conversationId" to "named", "title" to hostContext + longTitle)))
+            else -> error("意外的 ACP 请求")
+        } }
+        val repo = repository(AcpSessionCarrier(channel, "hermes"))
+        val listed = repo.listConversations(conversationScope, PageRequest()).conversations.single()
+        assertEquals(longTitle, listed.title)
+        assertEquals(longTitle, repo.readConversation(listed.id.value)?.title)
+    }
+
+    @Test fun `Codex仓储保留完整名称且无名称时仍规整预览`() = runTest {
+        val channel = Channel()
+        channel.result = { _, request -> when (request.text("method")) {
+            "project/list" -> obj("data" to listOf(obj("id" to "project", "roots" to listOf(obj("path" to "/work")))))
+            "thread/list" -> obj("data" to listOf(
+                obj("id" to "named", "name" to hostContext + longTitle, "preview" to "备用预览"),
+                obj("id" to "unnamed", "preview" to hostContext + "摘要  开头\n" + "长".repeat(170)),
+            ))
+            else -> error("意外的 Codex 请求")
+        } }
+        val repo = repository(CodexSessionCarrier(channel))
+        val (named, unnamed) = repo.listConversations(conversationScope, PageRequest()).conversations
+        assertEquals("摘要 开头 " + "长".repeat(154), unnamed.title)
+        assertEquals(longTitle, named.title)
+        assertEquals(longTitle, repo.readConversation(named.id.value)?.title)
+    }
+
     @Test fun `ACP保持后端和原生会话身份且不借用Harness调用`() = runTest {
         val channel = Channel()
         val carrier = AcpSessionCarrier(channel, "hermes")
@@ -45,6 +148,84 @@ class RemoteCarrierTest {
         carrier.prompt("hermes:真实会话", "request", listOf(obj("type" to "text", "text" to "消息")))
         assertTrue(channel.calls.all { it.first == "agent.acp.call" })
         assertEquals("hermes", channel.calls.last().second.at("params")?.text("backend"))
+    }
+
+    @Test fun `赫尔墨斯空工作区从宿主确认目录并保持端点身份`() = runTest {
+        val channel = Channel()
+        channel.result = { method, request ->
+            assertEquals("agent.acp.call", method)
+            when (request.text("method")) {
+                "dsh/workspaceList" -> {
+                    assertEquals(obj("backend" to "hermes"), request.at("params"))
+                    JsonValue.JArray(emptyList())
+                }
+                "dsh/directoryList" -> {
+                    assertEquals(obj("path" to "."), request.at("params"))
+                    obj("path" to "/confirmed/workspace", "entries" to emptyList<JsonValue>())
+                }
+                else -> error("意外的 ACP 请求")
+            }
+        }
+        val workspace = AcpSessionCarrier(channel, "hermes").workspaces().single()
+        val endpoint = workspace.endpoint.key
+        assertEquals("/confirmed/workspace", workspace.path)
+        assertEquals(workspace.path, endpoint.workspaceId)
+        assertEquals(channel.scope.origin, endpoint.origin.value)
+        assertEquals(channel.scope.accountId, endpoint.accountId)
+        assertEquals(channel.scope.hostDeviceId, endpoint.hostId)
+        assertEquals("hermes", endpoint.backendId.value)
+        assertEquals(listOf("dsh/workspaceList", "dsh/directoryList"), channel.calls.map { it.second.text("method") })
+    }
+
+    @Test fun `赫尔墨斯使用固定宿主接受的参数且只派发一次`() = runTest {
+        val channel = Channel()
+        val carrier = AcpSessionCarrier(channel, "hermes")
+        val content = listOf(obj("type" to "text", "text" to "请求"))
+        channel.result = { method, request ->
+            assertEquals("agent.acp.call", method)
+            assertEquals("session/prompt", request.text("method"))
+            assertEquals(obj("sessionId" to "native", "backend" to "hermes", "prompt" to content), request.at("params"))
+            obj("accepted" to true)
+        }
+        assertEquals(true, carrier.prompt("native", "request", content).flag("accepted"))
+        assertEquals(1, channel.calls.size)
+
+        val unknown = RemoteRpcException("RPC_TIMEOUT", RemoteDeliveryOutcome.UNKNOWN, RemoteRpcFailureOrigin.LOCAL_TRANSPORT)
+        channel.calls.clear()
+        channel.result = { _, _ -> throw unknown }
+        assertSame(unknown, assertFailsWith<RemoteRpcException> { carrier.prompt("native", "request", content) })
+        assertEquals(1, channel.calls.size)
+    }
+
+    @Test fun `现有赫尔墨斯工作区优先且其他ACP空工作区语义不变`() = runTest {
+        val channel = Channel()
+        channel.result = { _, request ->
+            assertEquals("dsh/workspaceList", request.text("method"))
+            JsonValue.JArray(if (request.at("params")?.text("backend") == "hermes") {
+                listOf(obj("path" to "/existing", "title" to "已有工作区"))
+            } else emptyList())
+        }
+        assertEquals("/existing", AcpSessionCarrier(channel, "hermes").workspaces().single().path)
+        assertTrue(AcpSessionCarrier(channel, "pi").workspaces().isEmpty())
+        assertEquals(2, channel.calls.size)
+    }
+
+    @Test fun `赫尔墨斯目录请求失败时保留宿主错误`() = runTest {
+        val channel = Channel()
+        val carrier = AcpSessionCarrier(channel, "hermes")
+        for (failedMethod in listOf("dsh/workspaceList", "dsh/directoryList")) {
+            channel.calls.clear()
+            channel.result = { _, request ->
+                if (request.text("method") == failedMethod) {
+                    throw RemoteRpcException("ACP_WORKSPACE_UNAVAILABLE")
+                }
+                JsonValue.JArray(emptyList())
+            }
+            assertEquals("ACP_WORKSPACE_UNAVAILABLE", assertFailsWith<RemoteRpcException> {
+                carrier.workspaces()
+            }.code)
+            assertEquals(failedMethod, channel.calls.last().second.text("method"))
+        }
     }
 
     @Test fun `Harness以原生会话标识获取官方无版本目录数组`() = runTest {

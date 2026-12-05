@@ -1,16 +1,104 @@
 import argparse
 import json
-from pathlib import Path
+import os
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import call, patch
 
 import app_release_metadata as release
 
-
 COMMIT = "1234567890abcdef1234567890abcdef12345678"
 DIGEST = "ab" * 32
+
+
+def write_bash_stub(path: Path, body: str) -> None:
+    path.write_text("#!/usr/bin/env bash\nset -eu\n" + body, encoding="utf-8")
+    path.chmod(0o755)
+
+
+class DebugSigningScriptTest(unittest.TestCase):
+    def test_apksigner_verdict_takes_precedence_over_certificate_output(self):
+        with tempfile.TemporaryDirectory(prefix="oai-debug-signing-test-") as directory:
+            root = Path(directory)
+            apk, keystore, fingerprint = (root / name for name in ("test.apk", "test.keystore", "fingerprint"))
+            apk.touch()
+            keystore.touch()
+            fingerprint.write_text(DIGEST, encoding="utf-8")
+            write_bash_stub(
+                root / "keytool",
+                r'''[[ $1 == -list ]] || exit 1
+printf 'SHA256: %s\n' "$OAI_TEST_SIGNER_DIGEST"
+''',
+            )
+            apksigner = root / "apksigner"
+            write_bash_stub(
+                apksigner,
+                r'''printf 'Signer #1 certificate SHA-256 digest: %s\n' "$OAI_TEST_SIGNER_DIGEST"
+exit "$OAI_TEST_SIGNER_STATUS"
+''',
+            )
+            env = {
+                **os.environ, "PATH": os.pathsep.join((str(root), os.environ["PATH"])), "LC_ALL": "C.UTF-8",
+                "APKSIGNER": str(apksigner), "KEYSTORE": str(keystore), "FINGERPRINT_FILE": str(fingerprint),
+                "OAI_TEST_SIGNER_DIGEST": DIGEST,
+            }
+            script = Path(release.__file__).with_name("verify-debug-signing.sh")
+            for signer_status, expected in [("0", 0), ("17", 1)]:
+                with self.subTest(signer_status=signer_status):
+                    result = subprocess.run(
+                        ["bash", str(script), str(apk)], env={**env, "OAI_TEST_SIGNER_STATUS": signer_status},
+                        capture_output=True, text=True, timeout=10, check=False,
+                    )
+                    self.assertEqual(expected, result.returncode, result.stdout + result.stderr)
+                    if expected:
+                        self.assertIn("apksigner", result.stderr)
+                        self.assertNotIn("校验通过", result.stdout)
+
+
+class DownloadApkScriptTest(unittest.TestCase):
+    def test_reports_the_apk_from_this_run_only(self):
+        with tempfile.TemporaryDirectory(prefix="oai-download-apk-test-") as directory:
+            root = Path(directory)
+            write_bash_stub(
+                root / "gh",
+                r'''case "$1:$2" in
+  auth:status) exit 0 ;;
+  run:view)
+    case "$5" in
+      conclusion) printf 'success\n' ;;
+      *) printf 'completed\thttps://example.invalid/runs/42\n' ;;
+    esac
+    ;;
+  api:*) printf '1\n' ;;
+  run:download) printf '本次下载' > "${@: -1}/$OAI_TEST_ARTIFACT_FILE" ;;
+  *) exit 2 ;;
+esac
+''',
+            )
+            output = root / "APK 输出"
+            output.mkdir()
+            old_apk = output / "stale.apk"
+            old_apk.write_bytes(b"old apk")
+            script = release.REPOSITORY_ROOT / "tools/download-latest-apk"
+            for artifact_file in ("metadata.txt", "app-full-debug.apk"):
+                with self.subTest(artifact_file=artifact_file):
+                    result = subprocess.run(
+                        ["bash", str(script), "--run", "42", "--out", str(output)],
+                        env={**os.environ, "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
+                             "OAI_TEST_ARTIFACT_FILE": artifact_file, "TRASH_DIR": str(root / "trash")},
+                        capture_output=True, text=True, timeout=10, check=False,
+                    )
+                    self.assertEqual(b"old apk", old_apk.read_bytes())
+                    self.assertNotIn(old_apk.name, result.stdout)
+                    if artifact_file.endswith(".apk"):
+                        self.assertEqual(0, result.returncode, result.stderr)
+                        self.assertIn(f"已下载：{output / artifact_file}", result.stdout)
+                        self.assertEqual("本次下载", (output / artifact_file).read_text(encoding="utf-8"))
+                    else:
+                        self.assertNotEqual(0, result.returncode)
+                        self.assertIn("未找到 APK", result.stderr)
 
 
 class AppReleaseMetadataTest(unittest.TestCase):
@@ -221,7 +309,7 @@ class AppReleaseMetadataTest(unittest.TestCase):
         self.assertEqual(environment["OAI_VERSION_CODE"], str(metadata["versionCode"]))
         self.assertEqual(environment["OAI_GIT_COMMIT"], metadata["commit"])
         self.assertEqual(environment["OAI_UPDATE_CHANNEL"], "preview")
-        self.assertEqual(metadata["versionName"], "2.2.1-dev")
+        self.assertEqual(metadata["versionName"], "0.3.1-dev")
 
     @patch.object(release, "git_value", return_value="true")
     def test_prepare_rejects_shallow_checkout_before_writing_outputs(self, _git):

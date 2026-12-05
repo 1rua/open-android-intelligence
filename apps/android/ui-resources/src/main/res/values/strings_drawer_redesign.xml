@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- ================================================================= -->
+    <!-- 功能域: 侧边抽屉 Host / 后端 Agent 快捷切换 (ThreadDrawer Redesign)  -->
+    <!-- 资源前缀: drawer_                                                  -->
+    <!-- ================================================================= -->
+    <string name="drawer_host_switcher_title">切换 Host</string>
+    <string name="drawer_host_switcher_cd">切换 Host：%1$s</string>
+    <string name="drawer_host_refresh_cd">刷新 Host 列表</string>
+    <string name="drawer_host_switching">正在切换 Host…</string>
+    <string name="drawer_host_switching_to">正在切换到 %1$s…</string>
+    <string name="drawer_host_empty">暂无可用 Host</string>
+
+    <string name="drawer_agent_switcher_title">切换后端 Agent</string>
+    <string name="drawer_agent_switcher_cd">后端 Agent：%1$s</string>
+    <string name="drawer_agent_switching">正在切换 Agent…</string>
+    <string name="drawer_agent_switching_to">正在切换到 %1$s…</string>
+    <string name="drawer_agent_empty">暂无可用后端</string>
+    <string name="drawer_agent_offline">离线不可切换</string>
+    <string name="drawer_agent_select_placeholder">选择后端 Agent</string>
+
+    <string name="drawer_expand_cd">展开列表</string>
+    <string name="drawer_collapse_cd">收起列表</string>
+</resources>

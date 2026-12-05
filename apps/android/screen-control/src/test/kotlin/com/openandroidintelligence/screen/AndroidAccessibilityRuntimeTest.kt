@@ -1,6 +1,7 @@
 package com.openandroidintelligence.screen
 
 import android.accessibilityservice.AccessibilityService
+import android.app.KeyguardManager
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.ActivityInfo
@@ -32,6 +33,7 @@ import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowAccessibilityNodeInfo
 import org.robolectric.shadows.ShadowAccessibilityService
 import org.robolectric.shadows.ShadowAccessibilityWindowInfo
+import org.robolectric.shadows.ShadowKeyguardManager
 import org.robolectric.shadows.ShadowPackageManager
 
 @RunWith(RobolectricTestRunner::class)
@@ -51,6 +53,16 @@ class AndroidAccessibilityRuntimeTest {
     }
 
     @After fun disconnect() { ScreenAccessibilityConnection.disconnect(service) }
+
+    private fun dispatch(before: () -> Unit = {}, confirm: () -> Unit = {}) = ScreenDispatch(
+        dispatch = { refreshTarget, checkSystemTarget, submit ->
+            before()
+            refreshTarget?.invoke()
+            checkSystemTarget()
+            submit()
+        },
+        confirm = confirm,
+    )
 
     @Suppress("DEPRECATION")
     @Test fun realAndroidNodeActionsReceiveCorrectActionIdsAndTextBundle() {
@@ -82,24 +94,66 @@ class AndroidAccessibilityRuntimeTest {
         installWindow()
         val windows = runtime.windows().windows
         val snapshot = try {
-            ScreenTreeReader().capture(windows, ScreenDisplay(1080, 1920, 0), runtime.generation(), "org.example", 9)
+            ScreenTreeReader().observe(windows, ScreenDisplay(1080, 1920, 0), runtime.generation(), "org.example", 9).snapshot
         } finally { windows.forEach { it.root.close() } }
         val expected = snapshot.nodes.single()
         installWindow()
-        assertTrue(runtime.nodeAction(expected, NativeNodeAction.CLICK, null, runtime.generation()))
+        assertTrue(runtime.nodeAction(expected, NativeNodeAction.CLICK, null, runtime.generation(), dispatch()))
         installWindow()
-        assertTrue(runtime.nodeAction(expected, NativeNodeAction.SET_TEXT, "输入值", runtime.generation()))
+        assertTrue(runtime.nodeAction(expected, NativeNodeAction.SET_TEXT, "输入值", runtime.generation(), dispatch()))
         installWindow()
-        assertTrue(runtime.nodeAction(expected, NativeNodeAction.SCROLL_DOWN, null, runtime.generation()))
+        assertTrue(runtime.nodeAction(expected, NativeNodeAction.SCROLL_DOWN, null, runtime.generation(), dispatch()))
         assertEquals(listOf(AccessibilityNodeInfo.ACTION_CLICK to null,
             AccessibilityNodeInfo.ACTION_SET_TEXT to "输入值",
             AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id to null), actions)
         root.recycle()
     }
 
+    @Suppress("DEPRECATION")
+    @Config(sdk = [33], shadows = [ScrollCacheServiceShadow::class])
+    @Test fun 重叠滚动在系统派发前发现应用窗失去焦点时拒绝() {
+        val root = AccessibilityNodeInfo.obtain().apply {
+            packageName = "org.example.list"
+            isVisibleToUser = true
+            isEnabled = true
+            isScrollable = true
+            setBoundsInScreen(Rect(0, 277, 1080, 1920))
+        }
+        var dispatched = false
+        Shadow.extract<ShadowAccessibilityNodeInfo>(root).apply {
+            setRefreshReturnValue(true)
+            setOnPerformActionListener { _, _ -> dispatched = true; true }
+        }
+        val bounds = ScreenBounds(0, 0, 1080, 1920)
+        val verifiedWindow = ScreenWindowState(9, AccessibilityWindowInfo.TYPE_APPLICATION, 0, true, true,
+            bounds, "org.example.list")
+        fun installWindow(focused: Boolean) {
+            val window = AccessibilityWindowInfo.obtain()
+            Shadow.extract<ShadowAccessibilityWindowInfo>(window).apply {
+                setId(verifiedWindow.id); setType(verifiedWindow.type); setLayer(verifiedWindow.layer)
+                setActive(true); setFocused(focused); setBoundsInScreen(Rect(0, 0, 1080, 1920)); setRoot(root)
+            }
+            Shadow.extract<ShadowAccessibilityNodeInfo>(root).setAccessibilityWindowInfo(window)
+            shadowService.setWindows(listOf(window))
+        }
+        val node = ScreenTreeReader().describe(AndroidTreeNode(root), "w9:0", 9, null, 0)
+        try {
+            installWindow(true)
+            var reachedDispatch = false
+            val failure = runCatching {
+                runtime.nodeAction(node, NativeNodeAction.SCROLL_FORWARD, null, runtime.generation(),
+                    dispatch(before = { reachedDispatch = true; installWindow(false) }), verifiedWindow)
+            }.exceptionOrNull()
+            assertTrue(reachedDispatch)
+            assertEquals(1, Shadow.extract<ScrollCacheServiceShadow>(service).cacheClears)
+            assertEquals("SCREEN_STALE_REFERENCE", (failure as? ScreenOperationException)?.code)
+            assertFalse(dispatched)
+        } finally { root.recycle() }
+    }
+
     @Test fun backAndHomeUsePlatformGlobalActionConstants() {
-        assertTrue(runtime.global("back", runtime.generation()))
-        assertTrue(runtime.global("home", runtime.generation()))
+        assertTrue(runtime.global("back", runtime.generation(), dispatch()))
+        assertTrue(runtime.global("home", runtime.generation(), dispatch()))
         assertEquals(listOf(AccessibilityService.GLOBAL_ACTION_BACK, AccessibilityService.GLOBAL_ACTION_HOME), shadowService.globalActionsPerformed)
     }
 
@@ -129,10 +183,10 @@ class AndroidAccessibilityRuntimeTest {
         RefreshRevokingNodeShadow.afterRefresh = { resolved = true; authorization.revoke() }
         try {
             val failure = runCatching {
-                runtime.nodeAction(expected, NativeNodeAction.CLICK, null, runtime.generation()) {
+                runtime.nodeAction(expected, NativeNodeAction.CLICK, null, runtime.generation(), dispatch(before = {
                     assertTrue(resolved)
                     authorization.requirePermission(binding, ScreenPermission.CONTROL)
-                }
+                }))
             }.exceptionOrNull()
             assertTrue(resolved)
             assertTrue(failure is ScreenAuthorizationException)
@@ -168,10 +222,10 @@ class AndroidAccessibilityRuntimeTest {
         try {
             val launching = AndroidAccessibilityRuntime(revokingContext)
             val failure = runCatching {
-                launching.launch(packageName, launching.generation()) {
+                launching.launch(packageName, launching.generation(), dispatch(before = {
                     assertTrue(lookupStarted)
                     authorization.requirePermission(binding, ScreenPermission.CONTROL)
-                }
+                }))
             }.exceptionOrNull()
             assertTrue(lookupStarted)
             assertTrue(failure is ScreenAuthorizationException)
@@ -182,7 +236,7 @@ class AndroidAccessibilityRuntimeTest {
 
     @Test fun globalActionRechecksWindowGenerationAfterAuthorizationCallback() {
         val failure = runCatching {
-            runtime.global("back", runtime.generation()) { ScreenAccessibilityConnection.changed() }
+            runtime.global("back", runtime.generation(), dispatch(before = { ScreenAccessibilityConnection.changed() }))
         }.exceptionOrNull()
         assertTrue(failure is ScreenOperationException)
         assertEquals("SCREEN_STALE_REFERENCE", (failure as ScreenOperationException).code)
@@ -191,23 +245,29 @@ class AndroidAccessibilityRuntimeTest {
 
     @Test fun swipeWaitsForSystemCallbackAndDragUsesTheSameContinuedPointer() = runTest {
         var checks = 0
-        val swipe = async { runtime.gesture(listOf(10 to 20, 50 to 80), 400, runtime.generation(), { checks++ }) }
+        var confirmations = 0
+        val dispatch = dispatch(before = { checks++ }, confirm = { confirmations++ })
+        val swipe = async { runtime.gesture(listOf(10 to 20, 50 to 80), 400, runtime.generation(), dispatch) }
         runCurrent()
         assertFalse(swipe.isCompleted)
         val first = shadowService.gesturesDispatched.single()
         assertEquals(400, first.description().getStroke(0).duration)
+        assertEquals(0, confirmations)
         first.callback().onCompleted(first.description())
+        assertEquals(1, confirmations)
         runCurrent()
         assertTrue(swipe.await())
-        val drag = async { runtime.gesture(listOf(20 to 30, 60 to 70), 800, runtime.generation(), { checks++ }, drag = true) }
+        val drag = async { runtime.gesture(listOf(20 to 30, 60 to 70), 800, runtime.generation(), dispatch, drag = true) }
         runCurrent()
         val hold = shadowService.gesturesDispatched[1]
         assertTrue(hold.description().getStroke(0).willContinue())
         hold.callback().onCompleted(hold.description())
+        assertEquals(1, confirmations)
         runCurrent()
         val move = shadowService.gesturesDispatched[2]
         assertFalse(move.description().getStroke(0).willContinue())
         move.callback().onCompleted(move.description())
+        assertEquals(2, confirmations)
         runCurrent()
         assertTrue(drag.await())
         assertEquals(3, checks)
@@ -218,7 +278,7 @@ class AndroidAccessibilityRuntimeTest {
         var nextRan = false
         val first = launch {
             manager.withLease("first", 1_060_000, {}) {
-                runtime.gesture(listOf(10 to 20, 50 to 80), 400, runtime.generation(), {})
+                runtime.gesture(listOf(10 to 20, 50 to 80), 400, runtime.generation(), dispatch())
             }
         }
         runCurrent()
@@ -242,7 +302,7 @@ class AndroidAccessibilityRuntimeTest {
         var nextRan = false
         val first = launch {
             manager.withLease("first", 1_060_000, {}) {
-                runtime.gesture(listOf(10 to 20, 50 to 80), 400, runtime.generation(), {})
+                runtime.gesture(listOf(10 to 20, 50 to 80), 400, runtime.generation(), dispatch())
             }
         }
         runCurrent()
@@ -259,7 +319,7 @@ class AndroidAccessibilityRuntimeTest {
     }
 
     @Test fun missingGestureCallbackProducesUnknownOutcomeWithoutRetry() = runTest {
-        val request = async { runCatching { runtime.gesture(listOf(10 to 20, 50 to 80), 100, runtime.generation(), {}) } }
+        val request = async { runCatching { runtime.gesture(listOf(10 to 20, 50 to 80), 100, runtime.generation(), dispatch()) } }
         runCurrent()
         advanceTimeBy(1601)
         runCurrent()
@@ -270,9 +330,9 @@ class AndroidAccessibilityRuntimeTest {
     @Test fun revocationAfterDragHoldPreservesUnknownOutcomeAndDoesNotMove() = runTest {
         var checks = 0
         val request = async { runCatching {
-            runtime.gesture(listOf(10 to 20, 50 to 80), 800, runtime.generation(), {
+            runtime.gesture(listOf(10 to 20, 50 to 80), 800, runtime.generation(), dispatch(before = {
                 if (++checks > 1) throw ScreenAuthorizationException("SCREEN_SESSION_EXPIRED")
-            }, drag = true)
+            }), drag = true)
         } }
         runCurrent()
         val hold = shadowService.gesturesDispatched.single()
@@ -280,6 +340,35 @@ class AndroidAccessibilityRuntimeTest {
         runCurrent()
         assertEquals("SCREEN_ACTION_OUTCOME_UNKNOWN", (request.await().exceptionOrNull() as ScreenOperationException).code)
         assertEquals(1, shadowService.gesturesDispatched.size)
+    }
+
+    @Test fun 拖拽首段完成且下一段派发前锁屏时仍保留未知() = runTest {
+        val leases = ScreenControlLeaseManager({ 1_000_000L }, testScheduler.timeSource)
+        val confirmation = ScreenEffectConfirmation()
+        val keyguard = RuntimeEnvironment.getApplication().getSystemService(KeyguardManager::class.java)
+        var fences = 0
+        val request = async { runCatching {
+            leases.withLease("drag-locked-after-hold", 1_060_000L, {}, recordDispatch = {
+                if (++fences == 2) Shadow.extract<ShadowKeyguardManager>(keyguard).setKeyguardLocked(true)
+            }, effectConfirmation = confirmation) { lease ->
+                val dispatch = ScreenDispatch(
+                    dispatch = { refreshTarget, checkTarget, submit ->
+                        lease.dispatchSystemEffect(refreshSystemTarget = refreshTarget, finalSystemCheck = checkTarget, submit = submit)
+                    },
+                    confirm = lease::confirmSystemEffect,
+                )
+                runtime.gesture(listOf(10 to 20, 50 to 80), 800, runtime.generation(), dispatch, drag = true)
+            }
+        } }
+        runCurrent()
+        val hold = shadowService.gesturesDispatched.single()
+        hold.callback().onCompleted(hold.description())
+        runCurrent()
+
+        assertEquals(2, fences)
+        assertEquals("SCREEN_ACTION_OUTCOME_UNKNOWN", (request.await().exceptionOrNull() as? ScreenOperationException)?.code)
+        assertEquals(1, shadowService.gesturesDispatched.size)
+        assertFalse(confirmation.isConfirmed)
     }
 
     @Test fun disconnectRevokesAvailabilityAndNotifiesLocalAuthority() {
@@ -324,4 +413,37 @@ class RefreshRevokingNodeShadow : ShadowAccessibilityNodeInfo() {
     companion object { var afterRefresh: (() -> Unit)? = null }
     @Implementation
     protected override fun refresh(): Boolean = super.refresh().also { afterRefresh?.invoke() }
+}
+
+@Implements(AccessibilityService::class)
+class ScrollCacheServiceShadow : ShadowAccessibilityService() {
+    var cacheClears = 0
+        private set
+
+    @Implementation
+    protected fun clearCache(): Boolean {
+        cacheClears++
+        return true
+    }
+}
+
+/** 测试中每次读取返回独立窗口副本，与系统实际交付行为一致。 */
+@Implements(AccessibilityService::class)
+class SnapshotWindowServiceShadow : ShadowAccessibilityService() {
+    var failClear = false
+    var onCacheClear: ((Int) -> Unit)? = null
+    var cacheClears = 0
+        private set
+
+    @Implementation
+    protected override fun getWindows(): List<AccessibilityWindowInfo> =
+        super.getWindows().map { AccessibilityWindowInfo.obtain(it) }
+
+    @Implementation
+    protected fun clearCache(): Boolean {
+        if (failClear) throw IllegalStateException("模拟缓存刷新失败")
+        cacheClears++
+        onCacheClear?.invoke(cacheClears)
+        return true
+    }
 }

@@ -1,0 +1,24 @@
+<?xml version="1.0"?>
+<!DOCTYPE module PUBLIC "-//Checkstyle//DTD Checkstyle Configuration 1.3//EN"
+  "https://checkstyle.org/dtds/configuration_1_3.dtd">
+<module name="Checker">
+  <module name="TreeWalker">
+    <module name="CyclomaticComplexity">
+      <property name="max" value="10"/>
+    </module>
+    <module name="MethodLength">
+      <property name="max" value="50"/>
+    </module>
+    <!-- 混合控制块深度由源码门禁读取 Checkstyle 语法树统一计算。 -->
+    <module name="IllegalCatch"/>
+    <module name="EmptyCatchBlock">
+      <!-- 注释只作说明，空捕获仍需报告。 -->
+      <property name="commentFormat" value="(?!)"/>
+    </module>
+    <module name="TypeName"/>
+    <module name="MethodName"/>
+    <module name="MemberName"/>
+    <module name="LocalVariableName"/>
+    <module name="UnusedImports"/>
+  </module>
+</module>

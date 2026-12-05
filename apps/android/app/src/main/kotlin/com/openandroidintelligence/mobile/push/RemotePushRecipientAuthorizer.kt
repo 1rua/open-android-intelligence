@@ -12,12 +12,12 @@ class RemotePushRecipientAuthorizer(private val runtime: DevicePushRuntime) {
         requireCurrent: () -> Unit,awaitingConfirmation: (Boolean) -> Unit,
         confirmLocally: suspend (String) -> Boolean) {
         requireCurrent()
-        val approval=runtime.recipientApproval(operation,access.principal) ?: return
+        val approval=runtime.remoteLedger.recipientApproval(operation,access.principal) ?: return
         awaitingConfirmation(true)
         try {
             if (!confirmLocally(approval.localParameters())) throw ControlRequestException("LOCAL_USER_REJECTED")
             currentCoroutineContext().ensureActive()
-            runtime.approveRemoteRecipient(approval,requireCurrent)
+            runtime.remoteLedger.approveRemoteRecipient(approval,requireCurrent)
         } finally { awaitingConfirmation(false) }
         requireCurrent()
     }

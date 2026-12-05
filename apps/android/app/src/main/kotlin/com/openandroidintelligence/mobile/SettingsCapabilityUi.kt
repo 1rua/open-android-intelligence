@@ -147,7 +147,7 @@ fun OperationNoticeBanner(
     onRetry: (() -> Unit)? = null,
 ) {
     Surface(
-        shape = RoundedCornerShape(AppRadius.Medium),
+        shape = RoundedCornerShape(AppRadius.Card),
         color = MaterialTheme.colorScheme.secondaryContainer,
         contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
         modifier = modifier.fillMaxWidth(),

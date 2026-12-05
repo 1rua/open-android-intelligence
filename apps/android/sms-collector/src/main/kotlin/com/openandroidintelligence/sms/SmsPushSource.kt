@@ -3,13 +3,12 @@ package com.openandroidintelligence.sms
 import android.content.ContentResolver
 import com.openandroidintelligence.capability.SmsHistoryPolicy
 
-/** Only the installation's push policy supplies these values, never the passive read grant. */
+/** 查询范围来自本机安装的主动推送配置。 */
 data class SmsPushCaptureRequest(
     val fromEpochMs: Long,
     val after: SmsCursor? = null,
     val senders: Set<String> = emptySet(),
     val allSenders: Boolean = false,
-    val includeContent: Boolean = true,
     val maxRecords: Int = 128,
     val keywords: Set<String> = emptySet(),
 ) {
@@ -24,11 +23,7 @@ data class SmsPushCaptureResult(
     val paused: Boolean,
 )
 
-/**
- * Real inbox-reader composition for an IO worker or ContentObserver. Ascending queries allow
- * bounded backlog pages without skipping older SMS. Only durable acceptance advances the
- * returned cursor; the caller stores that cursor together with its encrypted push state.
- */
+/** 按时间升序分页，命中行始终携带正文。仅在本机成功落盘后推进游标。 */
 class SmsPushSource(private val reader: SmsInboxReader) {
     constructor(resolver: ContentResolver) : this(AndroidSmsInboxReader(resolver))
 
@@ -52,7 +47,7 @@ class SmsPushSource(private val reader: SmsInboxReader) {
             cursor = request.after,
             senders = if (request.allSenders || request.keywords.isNotEmpty()) emptySet() else request.senders,
             oldestFirst = true,
-            includeBody = request.includeContent,
+            includeBody = true,
             allSenders = request.allSenders,
             phoneNumbers = request.senders,
             keywords = request.keywords,
@@ -68,7 +63,7 @@ class SmsPushSource(private val reader: SmsInboxReader) {
                 val proof = matchingSmsKeywords(row.body, request.keywords) + row.matchedKeywords.filter { matched ->
                     request.keywords.any { it.equals(matched, ignoreCase = true) }
                 }
-                enqueueDurably(row.copy(body = row.body.takeIf { request.includeContent }, matchedKeywords = proof))
+                enqueueDurably(row.copy(matchedKeywords = proof))
             } else advanceSkippedCursor(nextCursor)
             if (!durable) return SmsPushCaptureResult(rows.size, accepted, cursor, true, true)
             cursor = nextCursor

@@ -2,10 +2,11 @@ package com.openandroidintelligence.mobile
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.openandroidintelligence.kernel.AuditEvent
+import com.openandroidintelligence.kernel.AuditSummarySnapshot
 import com.openandroidintelligence.kernel.DeveloperTrustMode
 import com.openandroidintelligence.kernel.PairingGrantState
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.*
 
 /** 仅呈现真实本机设置；Remote 账号与连接由独立连接页面持有。 */
@@ -18,8 +19,6 @@ data class SettingsUiState(
     val pluginRuntimesWired: Boolean = false,
     val isEmergencyStopped: Boolean = false,
     val emergencyStoppedCount: Int = 0,
-    val auditEvents: List<AuditEvent> = emptyList(),
-    val auditLines: List<String> = emptyList(),
     val replyNotificationsWired: Boolean = false,
     val replyNotificationsEnabled: Boolean = false,
     val replyNotificationsAllowed: Boolean = false,
@@ -57,8 +56,6 @@ class SettingsViewModel(
         pluginRuntimesWired = environment.pluginRuntimesWired,
         isEmergencyStopped = _emergencyStopped.value,
         emergencyStoppedCount = _stoppedCount.value,
-        auditEvents = environment.auditSink.eventsFlow.value,
-        auditLines = environment.auditSink.eventsFlow.value.map(environment.audit::render),
         replyNotificationsWired = localSettingsRuntime != null,
         replyNotificationsEnabled = localSettingsRuntime?.replyNotifications?.enabled?.value ?: false,
         replyNotificationsAllowed = localSettingsRuntime?.replyNotifications?.allowed?.value ?: false,
@@ -66,7 +63,16 @@ class SettingsViewModel(
         localError = _localError.value,
     )
     private val localChanges = combine(environment.appearance.settings, environment.pairingGrants.state,
-        environment.auditSink.eventsFlow, _trustModeEnabled, _emergencyStopped) { _, _, _, _, _ -> Unit }
+        _trustModeEnabled, _emergencyStopped) { _, _, _, _ -> Unit }
+
+    // 追加通知只触发重新读取。两个页面共享同一次读取返回的安全记录和校验状态。
+    internal val auditSummary: StateFlow<AuditSummarySnapshot?> = environment.auditSink.eventsFlow
+        .map {
+            val snapshot = environment.audit.readSummary()
+            snapshot.copy(records = snapshot.records.asReversed().sortedByDescending { it.timestamp })
+        }
+        .flowOn(Dispatchers.IO)
+        .stateIn(scope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), null)
     private val notificationChanges = combine(
         localSettingsRuntime?.replyNotifications?.enabled ?: MutableStateFlow(false),
         localSettingsRuntime?.replyNotifications?.allowed ?: MutableStateFlow(false),

@@ -7,6 +7,7 @@ import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -14,6 +15,31 @@ import org.junit.Test
 /** 经公开草稿/事件入口触发，断言真实持久化端口的失败边界和通知归属。 */
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class WorkbenchCheckpointNoticeRecoveryTest {
+    @Test fun `实时通道恢复只清除对应的断流提示`() = runTest {
+        val health = MutableStateFlow(StreamHealth.LIVE)
+        val fixture = Fixture(this, object : StreamHealthSource { override val streamHealth = health })
+        try {
+            health.value = StreamHealth.FAILED
+            runCurrent()
+            assertEquals("EVENTS_FAILED:EVENT_STREAM_FAILED", fixture.controller.state.value.notice)
+            health.value = StreamHealth.CONNECTING
+            runCurrent()
+            assertNotNull(fixture.controller.state.value.notice)
+            health.value = StreamHealth.LIVE
+            runCurrent()
+            assertNull(fixture.controller.state.value.notice)
+
+            health.value = StreamHealth.FAILED
+            runCurrent()
+            fixture.storage.rejectAllCheckpoints = true
+            fixture.failDraft("断流后的新保存错误")
+            val checkpointFailure = fixture.controller.state.value.notice
+            health.value = StreamHealth.LIVE
+            runCurrent()
+            assertEquals(checkpointFailure, fixture.controller.state.value.notice)
+        } finally { fixture.controller.close() }
+    }
+
     @Test fun successfulRetryClearsOnlyTheCheckpointFailureAndCanBeLoaded() = runTest {
         val fixture = Fixture(this)
         try {
@@ -192,7 +218,7 @@ class WorkbenchCheckpointNoticeRecoveryTest {
         } finally { fixture.controller.close(); GatewayLog.sink = previous }
     }
 
-    private class Fixture(val scope: TestScope) {
+    private class Fixture(val scope: TestScope, streamHealthSource: StreamHealthSource? = null) {
         val host = Host()
         val storage = Storage()
         private val dispatcher = UnconfinedTestDispatcher(scope.testScheduler)
@@ -201,6 +227,7 @@ class WorkbenchCheckpointNoticeRecoveryTest {
                 AgentCommandCatalog(CatalogVersion("synthetic"), emptyList())
         }, { ConversationScope("profile", "gateway", "account", "install") },
             persistence = storage, mediaDispatcher = dispatcher, persistenceDispatcher = dispatcher,
+            streamHealthSource = streamHealthSource,
             replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false))
 
         init { scope.runCurrent(); controller.openThread("chat"); scope.runCurrent() }

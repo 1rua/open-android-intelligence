@@ -6,14 +6,8 @@ import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.kernel.*
 import com.openandroidintelligence.mobile.BuildConfig
-import com.openandroidintelligence.mobile.TestDocumentKeys
 import java.io.File
-import java.io.IOException
-import java.time.Instant
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
@@ -297,7 +291,7 @@ class ProductionPluginHostTest {
                 val restored=com.openandroidintelligence.gateway.schema.JsonFields.obj(Json.parse(Json.canonical(Json.of(record))))!!
                 PluginJobScheduler.executeStoredInvocation(host,restored,"job_test",testBackgroundBinding(grants.state.value!!.revision,"acct_host"),nowMillis = 999_999L) { state,result ->
                     checkpoints+=state
-                    if(state=="succeeded") assertTrue(Json.canonical(result!!).contains("timer-result"))
+                    if(state=="succeeded") assertTrue(Json.canonical(result!!.body).contains("timer-result"))
                 }
             }
             run(metadata);assertEquals(listOf("executing","succeeded"),checkpoints);assertEquals(1,calls)

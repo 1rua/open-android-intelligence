@@ -19,7 +19,7 @@ import com.openandroidintelligence.gateway.schema.JsonValue
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -68,6 +68,7 @@ class CrossAgentContextInjectionProjectionTest {
                         obj(
                             "message" to obj(
                                 "id" to "real-user-1",
+                                "source" to obj("kind" to "user"),
                                 "role" to "user",
                                 "content" to listOf(obj("type" to "text", "text" to "请帮我看下构建日志")),
                             ),
@@ -97,7 +98,7 @@ class CrossAgentContextInjectionProjectionTest {
     }
 
     @Test
-    fun `剥离多Agent动态注入信封时在TimelineMessage中无损保留rawParts且不误杀附件`() {
+    fun `剥离多Agent动态注入信封时生成纯净可见正文且不误杀附件`() {
         val projection = RemoteTimelineProjection(local)
 
         val openClawAndHermesInput = """
@@ -126,6 +127,7 @@ class CrossAgentContextInjectionProjectionTest {
                 data = obj(
                     "message" to obj(
                         "id" to "user-wrapped",
+                                "source" to obj("kind" to "user"),
                         "role" to "user",
                         "content" to listOf(obj("type" to "text", "text" to openClawAndHermesInput)),
                     ),
@@ -134,8 +136,7 @@ class CrossAgentContextInjectionProjectionTest {
         ).filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single()
 
         assertEquals("请总结今天测试结果", textOf(upsertUser.message.parts))
-        assertNotNull("原始分段应保留在 rawParts 中供将来规则升级重算", upsertUser.message.rawParts)
-        assertTrue(textOf(upsertUser.message.rawParts!!).contains("Conversation info (untrusted metadata)"))
+        assertNull("远端注入原件不能进入新时间线事件", upsertUser.message.rawParts)
 
         // 含附件但正文全部为注入上下文的消息：仅剥离注入正文并完整保留附件
         val attachmentMsg = projection.accept(
@@ -145,6 +146,7 @@ class CrossAgentContextInjectionProjectionTest {
                 data = obj(
                     "message" to obj(
                         "id" to "user-att-only",
+                                "source" to obj("kind" to "user"),
                         "role" to "user",
                         "content" to listOf(
                             obj("type" to "text", "text" to "<environment_context><cwd>/app</cwd></environment_context>"),
@@ -263,7 +265,6 @@ class CrossAgentContextInjectionProjectionTest {
         val gen = "gen-alias"
         projection.beginTurn(gen)
         val clientId = ClientMessageId("cli-alias-1")
-        projection.bindUserRequest(gen, clientId)
 
         // 1. 后端回传 sender = "human" 的用户回声，必须归一为 user 并成功关联 clientMessageId，mergeLocalSendAtoms 不产生重复行
         projection.accept(
@@ -274,6 +275,7 @@ class CrossAgentContextInjectionProjectionTest {
                     "turnId" to gen,
                     "message" to obj(
                         "id" to "u-human",
+                        "source" to obj("kind" to "user", "rpcId" to clientId.value),
                         "sender" to "human",
                         "text" to "<environment_context><cwd>/repo</cwd></environment_context>\n真实用户请求",
                     ),
@@ -314,5 +316,77 @@ class CrossAgentContextInjectionProjectionTest {
         assertEquals("assistant", rebasedRow.sender)
         assertEquals("第一步：最终答案。", textOf(rebasedRow.parts))
         assertEquals("第一步：".length, rebasedRow.reasoning.single().bodyOffset)
+    }
+
+    @Test
+    fun `source_kind注入来源与块级meta标记及Codex_input_text多词标签均统一过滤`() {
+        val projection = RemoteTimelineProjection(local)
+
+        // 1. source.kind 为 hook / compaction / schedule 的协议注入消息整条过滤
+        projection.accept(
+            event(
+                seq = 300,
+                kind = "user/message",
+                data = obj(
+                    "source" to obj("kind" to "hook"),
+                    "message" to obj("id" to "u-hook", "role" to "user", "text" to "Hook prompt payload"),
+                ),
+            ),
+        )
+        projection.accept(
+            event(
+                seq = 301,
+                kind = "user/message",
+                data = obj(
+                    "source" to obj("kind" to "compaction"),
+                    "message" to obj("id" to "u-compact", "role" to "user", "text" to "Summary from compaction"),
+                ),
+            ),
+        )
+        assertTrue("hook 与 compaction 来源消息不得上屏", projection.rows.isEmpty())
+
+        // 2. 内容块级 isMeta / visibility=hidden / type=system_reminder 跳过，仅保留真实正文块
+        projection.accept(
+            event(
+                seq = 302,
+                kind = "user/message",
+                data = obj(
+                    "source" to obj("kind" to "user", "rpcId" to "cli-blk-1"),
+                    "message" to obj(
+                        "id" to "u-block-meta",
+                        "role" to "user",
+                        "content" to listOf(
+                            obj("type" to "text", "text" to "secret block", "isMeta" to true),
+                            obj("type" to "text", "text" to "hidden vis", "visibility" to "hidden"),
+                            obj("type" to "system_reminder", "text" to "reminder block"),
+                            obj("type" to "text", "text" to "保留的真实用户内容"),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        assertEquals("保留的真实用户内容", textOf(projection.rows.getValue("u-block-meta").parts))
+
+        // 3. Codex 没有独立来源的旧输入块应保持隐藏。
+        projection.accept(
+            obj(
+                "method" to "item/completed",
+                "params" to obj(
+                    "threadId" to native,
+                    "turnId" to "turn-codex-ctx",
+                    "item" to obj(
+                        "id" to "u-codex-input",
+                        "type" to "userMessage",
+                        "input" to listOf(
+                            obj(
+                                "type" to "input_text",
+                                "text" to "<permissions instructions>\nSandbox policy\n</permissions instructions>\n\n帮我跑单测",
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        assertTrue("u-codex-input" !in projection.rows)
     }
 }

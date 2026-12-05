@@ -8,13 +8,15 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
 import android.telephony.SmsManager
+import com.openandroidintelligence.capability.MAX_SMS_SUBSCRIPTION_ID
 import com.openandroidintelligence.capability.SmsSendRequest
 import com.openandroidintelligence.capability.SmsSendResult
 import com.openandroidintelligence.capability.SmsSendStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.logging.Level
+import java.util.logging.Logger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.UUID
 
@@ -25,23 +27,24 @@ fun interface SmsSegmentCallback {
 
 interface SmsSendPort {
     fun divideMessage(text: String): List<String>
-    fun sendMultipartTextMessage(recipient: String, parts: List<String>, beforeSystemEffect: SmsSendBeforeSystemEffect, callback: SmsSegmentCallback): AutoCloseable
+    fun sendMultipartTextMessage(recipient: String, parts: List<String>, effectAuthority: SmsSendEffectAuthority, callback: SmsSegmentCallback): AutoCloseable
 }
 
-/** Android SmsManager 的窄适配器；subscriptionId 在构造时固定，不从系统默认订阅推断。 */
+/** Android 短信管理器适配器，整个发送过程固定使用传入的订阅。 */
 class AndroidSmsManagerPort(
     private val context: Context,
-    private val subscriptionId: Int,
+    subscriptionId: Int,
 ) : SmsSendPort {
     init {
-        require(subscriptionId >= 0) { "subscription ID must be explicit and non-negative" }
+        require(subscriptionId in 0..MAX_SMS_SUBSCRIPTION_ID) { "invalid SMS subscription ID" }
     }
 
+    @Suppress("DEPRECATION")
     private val manager: SmsManager = SmsManager.getSmsManagerForSubscriptionId(subscriptionId)
 
     override fun divideMessage(text: String): List<String> = manager.divideMessage(text).toList()
 
-    override fun sendMultipartTextMessage(recipient: String, parts: List<String>, beforeSystemEffect: SmsSendBeforeSystemEffect, callback: SmsSegmentCallback): AutoCloseable {
+    override fun sendMultipartTextMessage(recipient: String, parts: List<String>, effectAuthority: SmsSendEffectAuthority, callback: SmsSegmentCallback): AutoCloseable {
         require(parts.isNotEmpty())
         val operationId = UUID.randomUUID().toString()
         val action = "$ACTION_PREFIX.$operationId"
@@ -80,18 +83,21 @@ class AndroidSmsManagerPort(
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
         }
-        try {
-            beforeSystemEffect.check()
-            @Suppress("DEPRECATION")
-            manager.sendMultipartTextMessage(recipient, null, ArrayList(parts), sentIntents, null)
-        } catch (failure: Throwable) {
+        val registration = AutoCloseable {
             sentIntents.forEach { it.cancel() }
             runCatching { context.unregisterReceiver(receiver) }
-            throw failure
         }
-        return AutoCloseable {
-            sentIntents.forEach { it.cancel() }
-            runCatching { context.unregisterReceiver(receiver) }
+        val message = ArrayList(parts)
+        var sentToSystem = false
+        try {
+            effectAuthority.submit {
+                @Suppress("DEPRECATION")
+                manager.sendMultipartTextMessage(recipient, null, message, sentIntents, null)
+                sentToSystem = true
+            }
+            return registration
+        } finally {
+            if (!sentToSystem) registration.close()
         }
     }
 
@@ -102,8 +108,8 @@ class AndroidSmsManagerPort(
     }
 }
 
-fun interface SmsSendBeforeSystemEffect {
-    fun check()
+fun interface SmsSendEffectAuthority {
+    fun submit(effect: () -> Unit)
 }
 
 /**
@@ -114,63 +120,70 @@ class AndroidSmsSendProvider(
     private val timeoutMs: Long = DEFAULT_TIMEOUT_MS,
     private val portFactory: (Int) -> SmsSendPort,
 ) {
-    suspend fun send(request: SmsSendRequest, beforeSystemEffect: SmsSendBeforeSystemEffect): SmsSendResult {
+    suspend fun send(request: SmsSendRequest, effectAuthority: SmsSendEffectAuthority): SmsSendResult {
         require(timeoutMs > 0)
         val port = portFactory(request.subscriptionId)
         val parts = port.divideMessage(request.text).takeIf { it.isNotEmpty() }
             ?: return SmsSendResult(SmsSendStatus.FAILED, 1, 0, 1, "EMPTY_SEGMENTS")
-        val completion = CompletableDeferred<SmsSendResult>()
-        val results = IntArray(parts.size) { Int.MIN_VALUE }
+        val receipts = SmsSegmentReceipts(parts.size)
         var dispatched = false
         var registration: AutoCloseable? = null
-        fun unknown() = synchronized(results) {
-            SmsSendResult(SmsSendStatus.OUTCOME_UNKNOWN, parts.size,
-                results.count { it == Activity.RESULT_OK },
-                results.count { it != Int.MIN_VALUE && it != Activity.RESULT_OK }, "OUTCOME_UNKNOWN")
+        val dispatch = SmsSendEffectAuthority { submit ->
+            effectAuthority.submit {
+                dispatched = true
+                submit()
+            }
         }
         try {
-            run {
-                registration = port.sendMultipartTextMessage(request.recipient, parts, SmsSendBeforeSystemEffect {
-                    beforeSystemEffect.check()
-                    dispatched = true
-                }) { segment, resultCode ->
-                    if (segment !in results.indices) return@sendMultipartTextMessage
-                    synchronized(results) {
-                        if (results[segment] != Int.MIN_VALUE) return@synchronized
-                        results[segment] = resultCode
-                        if (results.all { it != Int.MIN_VALUE }) {
-                            val failed = results.count { it != Activity.RESULT_OK }
-                            completion.complete(
-                                SmsSendResult(
-                                    status = if (failed == 0) SmsSendStatus.SENT else SmsSendStatus.FAILED,
-                                    segmentCount = parts.size,
-                                    sentSegments = parts.size - failed,
-                                    failedSegments = failed,
-                                    failureCode = results.firstOrNull { it != Activity.RESULT_OK }?.toString(),
-                                ),
-                            )
-                        }
-                    }
-                }
-            }
-            return withTimeout(timeoutMs) { completion.await() }
-        } catch (_: TimeoutCancellationException) {
-            return unknown()
-        } catch (_: CancellationException) {
-            // 取消发生在系统调用之后，无法证明系统没有发送，故仍然是未知结果。
-            if (dispatched) return unknown()
-            return SmsSendResult(SmsSendStatus.CANCELED, parts.size, 0, 0)
-        } catch (_: SecurityException) {
-            return SmsSendResult(SmsSendStatus.FAILED, parts.size, 0, parts.size, "SECURITY_EXCEPTION")
+            registration = port.sendMultipartTextMessage(request.recipient, parts, dispatch, receipts)
+            return withTimeoutOrNull(timeoutMs) { receipts.completed.await() } ?: receipts.unknown()
+        } catch (cancelled: CancellationException) {
+            // 系统提交后取消，仍要保留已收到的分段事实。
+            if (!dispatched) throw cancelled
+            return receipts.unknown()
+        } catch (failure: SecurityException) {
+            return platformFailure(parts.size, "SECURITY_EXCEPTION", failure)
         } catch (failure: IllegalArgumentException) {
             if (!dispatched) throw failure
-            return SmsSendResult(SmsSendStatus.FAILED, parts.size, 0, parts.size, "INVALID_ARGUMENT")
+            return platformFailure(parts.size, "INVALID_ARGUMENT", failure)
         } finally {
             registration?.close()
         }
     }
 
+    private fun platformFailure(parts: Int, code: String, failure: RuntimeException): SmsSendResult {
+        Logger.getLogger(AndroidSmsSendProvider::class.java.name).log(Level.FINE, "{0}: {1}", arrayOf(code, failure.javaClass.simpleName))
+        return SmsSendResult(SmsSendStatus.FAILED, parts, 0, parts, code)
+    }
+
     companion object {
         const val DEFAULT_TIMEOUT_MS = 30_000L
+    }
+}
+
+/** 保存分段结果的唯一写入点。系统广播可能在发送协程等待期间到达。 */
+private class SmsSegmentReceipts(private val count: Int) : SmsSegmentCallback {
+    private val results = IntArray(count) { Int.MIN_VALUE }
+    val completed = CompletableDeferred<SmsSendResult>()
+
+    override fun onResult(segment: Int, resultCode: Int) = synchronized(results) {
+        if (segment !in results.indices || results[segment] != Int.MIN_VALUE) return@synchronized
+        results[segment] = resultCode
+        if (results.any { it == Int.MIN_VALUE }) return@synchronized
+        val failed = results.count { it != Activity.RESULT_OK }
+        completed.complete(SmsSendResult(
+            status = if (failed == 0) SmsSendStatus.SENT else SmsSendStatus.FAILED,
+            segmentCount = count,
+            sentSegments = count - failed,
+            failedSegments = failed,
+            failureCode = results.firstOrNull { it != Activity.RESULT_OK }?.toString(),
+        ))
+        Unit
+    }
+
+    fun unknown(): SmsSendResult = synchronized(results) {
+        SmsSendResult(SmsSendStatus.OUTCOME_UNKNOWN, count,
+            results.count { it == Activity.RESULT_OK },
+            results.count { it != Int.MIN_VALUE && it != Activity.RESULT_OK }, "OUTCOME_UNKNOWN")
     }
 }

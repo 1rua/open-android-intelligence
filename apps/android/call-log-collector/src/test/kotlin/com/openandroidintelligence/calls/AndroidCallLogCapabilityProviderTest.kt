@@ -1,7 +1,6 @@
 package com.openandroidintelligence.calls
 
 import com.openandroidintelligence.capability.CallCounterpartyAccess
-import com.openandroidintelligence.capability.CallDirection
 import com.openandroidintelligence.capability.CapabilityAvailability
 import com.openandroidintelligence.capability.CapabilityReadStatus
 import com.openandroidintelligence.capability.NormalizedContent

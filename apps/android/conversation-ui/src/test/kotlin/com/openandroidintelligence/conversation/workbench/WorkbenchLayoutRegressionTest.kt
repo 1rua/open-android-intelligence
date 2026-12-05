@@ -36,6 +36,7 @@ import com.openandroidintelligence.conversation.model.CatalogVersion
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
+import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.conversation.components.noticeText
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchController
@@ -83,7 +84,12 @@ class WorkbenchLayoutRegressionTest {
         compose.onNodeWithText("有什么想聊的？").assertIsDisplayed()
         compose.onNodeWithText("正在连接…", substring = true).assertIsDisplayed()
         compose.onNodeWithText("该网关不支持审批卡片，请用 /approve 文本命令回复。").assertDoesNotExist()
-        compose.onNodeWithContentDescription("发送").assertIsNotEnabled()
+        // 空白草稿下右侧为单一动态主按钮（语音输入），不再永久挂载禁用发送按钮
+        compose.onNodeWithContentDescription("语音输入").assertIsDisplayed()
+        compose.onNodeWithContentDescription("发送").assertDoesNotExist()
+        // 填入草稿后切换为发送按钮，且在 allowSending = false 时保持禁用
+        compose.runOnIdle { controller.editDraft("待发送测试") }
+        compose.onNodeWithContentDescription("发送").assertIsDisplayed().assertIsNotEnabled()
     }
 
     @Test fun liveCorePreservesNativeConnectionFailuresAndNormalIdleInTheTopBar() {
@@ -201,8 +207,9 @@ class WorkbenchLayoutRegressionTest {
         assertTrue("点击设置项必须触发 onOpenSettings", settingsOpened)
         assertFalse("切换到设置时不能关闭并重新打开抽屉", drawerClosed)
 
-        // 页脚同级的退出登录也必须常驻可见
-        compose.onNodeWithText("退出登录").assertIsDisplayed()
+        // 抽屉页脚重构后已移除退出登录与附件库，仅保留右侧设置常驻可见
+        compose.onNodeWithText("退出登录").assertDoesNotExist()
+        compose.onNodeWithText("附件库").assertDoesNotExist()
     }
 
     @Test
@@ -215,36 +222,21 @@ class WorkbenchLayoutRegressionTest {
         var scrollStateHolder: ScrollState? = null
         compose.setContent {
             MaterialTheme {
-                SidebarWorkbench(controller, settingsOpen, {
-                    settingsChanges += it
-                    settingsOpen = it
-                }, header = {
-                    DisposableEffect(Unit) {
-                        mainMounts++
-                        onDispose { mainDisposals++ }
-                    }
+                SidebarWorkbench(controller, settingsOpen, { settingsChanges += it; settingsOpen = it }, header = {
+                    DisposableEffect(Unit) { mainMounts++; onDispose { mainDisposals++ } }
                 }, onScrollState = { scrollStateHolder = it })
             }
         }
-
         compose.onNodeWithContentDescription("打开会话抽屉").performClick()
         compose.waitForIdle()
         compose.onNode(hasText("设置") and hasClickAction()).performSemanticsAction(SemanticsActions.OnClick) { it() }
         compose.waitForIdle()
-        compose.runOnIdle {
-            assertTrue("点击后设置应保持打开；状态变化：$settingsChanges", settingsOpen)
-        }
-        // 手机端全屏展示：设置面板宽度应占满整个可用屏幕宽度（411dp），不再是 320dp 侧栏
+        compose.runOnIdle { assertTrue("点击后设置应保持打开；状态变化：$settingsChanges", settingsOpen) }
         compose.onNodeWithTag("sidebar-test-panel").assertWidthIsEqualTo(411.dp)
         compose.onNodeWithText("测试设置面板").assertIsDisplayed()
         val scrollState = scrollStateHolder ?: error("ScrollState must be captured")
         repeat(3) {
-            compose.runOnIdle {
-                runBlocking {
-                    scrollState.scrollTo(scrollState.maxValue)
-                    scrollState.scrollTo(0)
-                }
-            }
+            compose.runOnIdle { runBlocking { scrollState.scrollTo(scrollState.maxValue); scrollState.scrollTo(0) } }
         }
         compose.waitForIdle()
         compose.onNodeWithText("测试设置面板").assertIsDisplayed()
@@ -253,10 +245,10 @@ class WorkbenchLayoutRegressionTest {
             assertEquals("设置切换不能重建右侧内容", 1, mainMounts)
             assertEquals("设置切换不能销毁右侧内容", 0, mainDisposals)
         }
-
-        compose.onNode(hasText("返回会话") and hasClickAction())
-            .performSemanticsAction(SemanticsActions.OnClick) { it() }
-        compose.onNodeWithText("退出登录").assertIsDisplayed()
+        compose.onNode(hasText("返回会话") and hasClickAction()).performSemanticsAction(SemanticsActions.OnClick) { it() }
+        compose.onNode(hasText("设置") and hasClickAction()).assertIsDisplayed()
+        compose.onNodeWithText("退出登录").assertDoesNotExist()
+        compose.onNodeWithText("附件库").assertDoesNotExist()
         compose.runOnIdle { assertFalse("返回会话列表时应退出设置", settingsOpen) }
     }
 
@@ -361,7 +353,9 @@ class WorkbenchLayoutRegressionTest {
             assertEquals("设置切换不能销毁会话内容", 0, mainDisposals)
         }
         compose.onNodeWithText("返回会话").performClick()
-        compose.onNodeWithText("退出登录").assertIsDisplayed()
+        compose.onNode(hasText("设置") and hasClickAction()).assertIsDisplayed()
+        compose.onNodeWithText("退出登录").assertDoesNotExist()
+        compose.onNodeWithText("附件库").assertDoesNotExist()
     }
 
     @Test
@@ -418,6 +412,50 @@ class WorkbenchLayoutRegressionTest {
         assertTrue(noticeText("STEERING_UNAVAILABLE:ATTACHMENTS").contains("只接受文本"))
         assertTrue(noticeText("STEERED:CURRENT_TURN").contains("已交给 Agent"))
         assertEquals("已创建新对话", noticeText("已创建新对话"))
+    }
+
+    @Test fun remote401ShowsOneCopyableErrorAndRetiresThinking() {
+        val eventFlow = MutableSharedFlow<VerifiedConversationEvent>(extraBufferCapacity = 16)
+        var clientId: ClientMessageId? = null
+        val thread = ConversationId("conv_failure")
+        val gateway = object : ConversationRepository by EmptyGateway() {
+            override suspend fun createConversation(scope: ConversationScope, clientConversationId: String) =
+                Conversation(thread, "", 0)
+            override suspend fun submitMessage(message: OutgoingMessage): MessageAcceptance {
+                clientId = message.clientMessageId
+                return MessageAcceptance("user", message.clientMessageId.value, "gen_failure")
+            }
+            override suspend fun submitMessage(conversationId: String, message: OutgoingMessage) = submitMessage(message)
+            override fun observeEvents(scope: ConversationScope) = eventFlow
+        }
+        val controller = WorkbenchController(scope, gateway, object : AgentCommandCatalogRepository {
+            override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(CatalogVersion("v1"), emptyList())
+        }, { ConversationScope("p", "g", "a", "i") })
+        compose.setContent { MaterialTheme { WorkbenchScreen(controller, "gateway", {}, {}, {}, {}, {}, onLogout = {}) } }
+        compose.runOnIdle { controller.editDraft("请求"); controller.sendDraft() }
+        compose.onNodeWithText("正在思考").assertIsDisplayed()
+
+        val failure = ConversationFailure(ConversationFailureOrigin.REMOTE, "401", "Provider HTTP 401", details = "第一行\n第二行 timeout")
+        compose.runOnIdle {
+            assertTrue(eventFlow.tryEmit(VerifiedConversationEvent.MessageStatus("failed", 1, thread, "user", requireNotNull(clientId),
+                AgentMessageStatus.FAILED, 2, AgentMessageErrorCode.AGENT_REQUEST_FAILED, "gen_failure", failure)))
+        }
+        compose.onNodeWithText("正在思考").assertDoesNotExist()
+        compose.onAllNodesWithText("Provider HTTP 401").assertCountEquals(1)
+        compose.onNodeWithText("AGENT_MESSAGE_FAILED", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("检查连接", substring = true).assertDoesNotExist()
+        val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
+        val copy = context.getString(com.openandroidintelligence.ui.resources.R.string.conv_failure_copy)
+        val details = context.getString(com.openandroidintelligence.ui.resources.R.string.conv_failure_details)
+        val full = "Provider HTTP 401\n\n第一行\n第二行 timeout\n\n401"
+        compose.onNodeWithText(copy).performClick()
+        compose.runOnIdle {
+            val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+            assertEquals(full, clipboard.primaryClip?.getItemAt(0)?.text?.toString())
+        }
+        compose.onNodeWithText(details).performClick()
+        compose.onNodeWithTag("conversation-failure-full-text").assertTextEquals(full)
+        controller.close()
     }
 
     @Test
@@ -767,5 +805,11 @@ class WorkbenchLayoutRegressionTest {
         compose.waitForIdle()
         compose.onNodeWithTag("phone-fullscreen-settings-container").assertIsDisplayed()
         compose.onNodeWithText("设置子页状态").assertIsDisplayed()
+    }
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun narrowTopBarEllipsizesLongHostWhileKeepingTransportRouteFullyVisible() {
+        assertNarrowTopBarKeepsTransportRouteVisible(compose, sidebarController())
     }
 }

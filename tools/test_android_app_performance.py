@@ -1,18 +1,15 @@
 """验证性能证据的身份完整性、真实计时边界与命令失败传播。"""
 
-import importlib.util
 import json
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
+from ci import android_app_performance as perf
+from ci.android_performance_sampler import parse_meminfo, parse_pressure, parse_proc_stat
 
-SCRIPT = Path(__file__).parent / "ci" / "android_app_performance.py"
-spec = importlib.util.spec_from_file_location("android_app_performance", SCRIPT)
-perf = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(perf)
-
+SCRIPT = Path(perf.__file__)
 
 def xml_results(directory, cases, *, tests=None):
     directory.mkdir(parents=True, exist_ok=True)
@@ -178,10 +175,11 @@ def test_case_failure_is_never_a_valid_baseline(tmp_path):
 def test_proc_stat_handles_spaces_parentheses_and_pid_identity():
     fields = ["S", "12"] + ["0"] * 20
     fields[11], fields[12], fields[19], fields[21] = "8", "3", "401", "21"
-    result = perf.parse_proc_stat("123 (java (测试) worker) " + " ".join(fields))
+    # 进程名中的空格及括号不可被误解析为 stat 字段。
+    result = parse_proc_stat("123 (java (测试) worker) " + " ".join(fields))
     assert result == {"pid": 123, "ppid": 12, "cpu_ticks": 11, "starttime_ticks": 401, "rss_pages": 21}
-    assert perf.parse_meminfo("MemAvailable: 123 kB\nVmHWM: 7 kB")["VmHWM"] == 7168
-    assert perf.parse_pressure("some avg10=1.23 avg60=2.0 avg300=3.0 total=17")["some"]["total"] == 17
+    assert parse_meminfo("MemAvailable: 123 kB\nVmHWM: 7 kB")["VmHWM"] == 7168
+    assert parse_pressure("some avg10=1.23 avg60=2.0 avg300=3.0 total=17")["some"]["total"] == 17
 
 
 def test_command_exit_and_timestamp_log_are_preserved(tmp_path):

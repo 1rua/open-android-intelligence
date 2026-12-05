@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -23,18 +22,14 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.LongState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
@@ -45,8 +40,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import com.openandroidintelligence.conversation.model.ApprovalChoice
-import com.openandroidintelligence.conversation.model.ApprovalOption
-import com.openandroidintelligence.conversation.model.ApprovalOptionStyle
 import com.openandroidintelligence.conversation.model.ApprovalOutcome
 import com.openandroidintelligence.conversation.model.ApprovalRequest
 import com.openandroidintelligence.conversation.model.ApprovalSeverity
@@ -61,7 +54,7 @@ import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
 import kotlinx.coroutines.delay
 
-/** Test hooks: a card is asserted through these tags, never by its text alone. */
+/** 测试使用这些标签定位审批卡及按钮。 */
 object ApprovalCardTags {
     const val ROOT = "approval_card"
     const val COUNTDOWN = "approval_countdown"
@@ -71,79 +64,36 @@ object ApprovalCardTags {
     fun button(choice: ApprovalChoice): String = "approval_button_${choice.name}"
 }
 
-/** How often the countdown redraws. One second is the unit the badge shows. */
+/** 倒计时标记以秒显示，每秒刷新一次。 */
 const val APPROVAL_COUNTDOWN_TICK_MILLIS = 1_000L
 
-/** Buttons per row before the group wraps: four tiers do not fit one row. */
-private const val MAX_BUTTONS_PER_ROW = 2
-
 /**
- * One command-execution approval, as a card in the conversation (contract §7.2).
- *
- * The card draws exactly the tiers the Gateway offered and nothing else: the
- * option list is the Gateway's decision, so a "smart deny" shows two buttons and
- * a full prompt shows four. A press locks the whole group at once and shows the
- * spinner on the tier that was pressed — the "已受理" feedback — and the card
- * never reads "已允许" until the Gateway itself settled it.
- *
- * A state change replaces one part of the card, never the card: the button group
- * is the same group while the press travels, so the tier that was pressed turns
- * into the spinner in place, and only the settled conclusion fades in.
- *
- * The countdown lives inside this composable: it ticks on its own so the rest of
- * the timeline is not recomposed every second, and it is derived from the
- * Gateway's `requestedAt`/`timeoutSeconds` rather than from when the row was
- * first drawn, so leaving the thread and coming back resumes the same number.
- * Inside the card the tick is isolated once more: the badge is the only reader of
- * the clock, and the body watches the single fact that the window has closed.
+ * 绘制命令审批卡（协议 §7.2），只显示网关提供的选项。
+ * 提交时锁定按钮组，由按下的选项在原位显示进度，网关确认后再呈现结论。
+ * 倒计时以网关给出的申请时间和超时为准，重进会话不会重置。
  */
 @Composable
 fun ApprovalCard(
     state: ApprovalCardState,
     onDecide: (ApprovalChoice) -> Unit,
     modifier: Modifier = Modifier,
-    /** Wall clock, injectable so a test can advance the countdown. */
+    /** 允许测试注入时钟以推进倒计时。 */
     clock: () -> Long = { System.currentTimeMillis() },
 ) {
     val request = state.request
-    val settled = state.isSettled
-    val waiting = state is ApprovalCardState.Waiting
-    val submitting = (state as? ApprovalCardState.Submitting)?.choice
-    val settledOutcome = (state as? ApprovalCardState.Resolved)?.outcome
-    val textOnly = state as? ApprovalCardState.TextOnly
-    // The ticker is the only writer of this clock, and nothing in this scope reads
-    // it: the badge reads it through the lambda handed to the header, inside the
-    // badge's own scope, so a second passing redraws that badge and not the card.
-    val now = remember { mutableLongStateOf(clock()) }
-    // "The window is closed" reaches the body as a derived boolean rather than as
-    // the clock itself: the body then recomposes once, when the window closes,
-    // instead of once per tick.
+    val now = rememberApprovalClock(state, clock)
+    // 正文只观察是否过期，避免每次计时都重组整个卡片。
     val windowClosed = remember(request) { derivedStateOf { request.countdownAt(now.longValue).expired } }
-    LaunchedEffect(state) {
-        if (state.isSettled || state is ApprovalCardState.TextOnly) return@LaunchedEffect
-        while (true) {
-            val tick = clock()
-            now.longValue = tick
-            // Nothing is left to count once the window closed: the card keeps
-            // showing that fact instead of ticking at a number that cannot move.
-            if (request.countdownAt(tick).expired) return@LaunchedEffect
-            delay(APPROVAL_COUNTDOWN_TICK_MILLIS)
-        }
-    }
     val reduceMotion = LocalMotionPolicy.current.isReduced
-    // A card that already carried its answer when it was first drawn (re-entering
-    // a thread past the fact) is shown as it is; only a card watched until the
-    // Gateway answered earns the conclusion's fade.
+    // 重进会话时若已有结论，直接显示，无需补播淡入。
     val settledWhenFirstDrawn = remember(request) { state.isSettled }
 
     Surface(
-        shape = RoundedCornerShape(AppRadius.Medium),
+        shape = RoundedCornerShape(AppRadius.Card),
         color = MaterialTheme.colorScheme.surfaceContainerHighest,
         contentColor = MaterialTheme.colorScheme.onSurface,
         border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag(ApprovalCardTags.ROOT),
+        modifier = modifier.fillMaxWidth().testTag(ApprovalCardTags.ROOT),
     ) {
         Column(
             modifier = Modifier.padding(Dimensions.SpaceMedium),
@@ -151,82 +101,103 @@ fun ApprovalCard(
         ) {
             CardHeader(
                 request = request,
-                settled = settled,
-                textOnly = textOnly != null,
+                settled = state.isSettled,
+                textOnly = state is ApprovalCardState.TextOnly,
                 countdown = { request.countdownAt(now.longValue) },
             )
             CommandPreview(request.command)
-            if (request.reason.isNotBlank()) {
-                Text(
-                    text = request.reason,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (textOnly != null) {
-                Text(
-                    text = "审批卡当前无法显示或提交。命令仍在等待审批，尚未执行；请手动输入以下命令之一。",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                textOnly.commands.forEach { command ->
-                    Surface(
-                        shape = RoundedCornerShape(AppRadius.Small),
-                        color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            text = command,
-                            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                            modifier = Modifier.padding(Dimensions.SpaceSmall),
-                        )
-                    }
-                }
-            }
-            if (!settled && textOnly == null) {
-                // Read once, ahead of the `waiting &&` shortcut below: a press in
-                // flight has to notice the window closing too, or the card would
-                // keep a spinner over a command that can no longer run.
-                val windowIsClosed = windowClosed.value
-                Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
-                    // Silence is a safe no by contract: the Gateway promises an
-                    // unanswered command never runs, so this line is a fact the
-                    // Gateway published, not a local guess. A press already with the
-                    // Gateway is no different — it may take as long as the link does
-                    // — and saying the window is over keeps a spinner from reading as
-                    // "still waiting" when it is not.
-                    if (windowIsClosed) {
-                        OutcomeRow(ApprovalOutcome.TIMED_OUT, awaitingGateway = true)
-                    }
-                    // One group serves the answering card and the in-flight one, and
-                    // it sits outside every animation scope: the tier that was pressed
-                    // keeps its slot and its identity, so it becomes the spinner in
-                    // place while the rest of the group goes inert around it, instead
-                    // of the whole row being swapped for another one.
-                    OptionGroup(
-                        options = request.options,
-                        submitting = submitting,
-                        enabled = waiting && !windowIsClosed,
-                        // Already with the Gateway: the group goes inert around the
-                        // spinner rather than listening for a second press.
-                        onDecide = if (waiting) onDecide else { _: ApprovalChoice -> },
-                    )
-                }
-            }
-            if (settledOutcome != null) {
-                // The conclusion is the only part that fades in, and it does so at
-                // the moment the Gateway settles the card.
-                AnimatedVisibility(
-                    visibleState = remember { MutableTransitionState(settledWhenFirstDrawn).apply { targetState = true } },
-                    enter = fadeIn(MotionSpecs.fade(reduceMotion)),
-                    exit = fadeOut(MotionSpecs.fade(reduceMotion)),
-                ) {
-                    OutcomeRow(settledOutcome, awaitingGateway = false)
-                }
+            ApprovalReason(request.reason)
+            when (state) {
+                is ApprovalCardState.Waiting, is ApprovalCardState.Submitting ->
+                    PendingApprovalActions(state, windowClosed.value, onDecide)
+                is ApprovalCardState.TextOnly -> ApprovalCommandFallback(state.commands)
+                is ApprovalCardState.Resolved -> ApprovalConclusion(state.outcome, settledWhenFirstDrawn, reduceMotion)
             }
         }
+    }
+}
+
+@Composable
+private fun rememberApprovalClock(state: ApprovalCardState, clock: () -> Long): LongState {
+    val now = remember { mutableLongStateOf(clock()) }
+    LaunchedEffect(state) {
+        if (state.isSettled || state is ApprovalCardState.TextOnly) return@LaunchedEffect
+        while (true) {
+            val tick = clock()
+            now.longValue = tick
+            // 窗口关闭后标记保持在超时状态，停止计时。
+            if (state.request.countdownAt(tick).expired) return@LaunchedEffect
+            delay(APPROVAL_COUNTDOWN_TICK_MILLIS)
+        }
+    }
+    return now
+}
+
+@Composable
+private fun ApprovalReason(reason: String) {
+    if (reason.isBlank()) return
+    Text(
+        text = reason,
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 3,
+        overflow = TextOverflow.Ellipsis,
+    )
+}
+
+/** 卡片无法提交时，保留原命令预览，同时给出网关提供的手工回复命令。 */
+@Composable
+private fun ApprovalCommandFallback(commands: List<String>) {
+    Text(
+        text = "审批卡当前无法显示或提交。命令仍在等待审批，尚未执行；请手动输入以下命令之一。",
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    commands.forEach { command ->
+        Surface(
+            shape = RoundedCornerShape(AppRadius.Small),
+            color = MaterialTheme.colorScheme.surfaceContainerLowest,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                text = command,
+                style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                modifier = Modifier.padding(Dimensions.SpaceSmall),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PendingApprovalActions(
+    state: ApprovalCardState,
+    windowClosed: Boolean,
+    onDecide: (ApprovalChoice) -> Unit,
+) {
+    val waiting = state is ApprovalCardState.Waiting
+    val submitting = (state as? ApprovalCardState.Submitting)?.choice
+    Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
+        // 已提交但仍在等待网关时，也要显示窗口关闭，避免继续显示为可处理。
+        if (windowClosed) OutcomeRow(ApprovalOutcome.TIMED_OUT, awaitingGateway = true)
+        // 等待和提交共用同一个按钮组，按下的选项在原位置切换为进度指示。
+        ApprovalOptionGroup(
+            options = state.request.options,
+            submitting = submitting,
+            enabled = waiting && !windowClosed,
+            onDecide = if (waiting) onDecide else { _: ApprovalChoice -> },
+        )
+    }
+}
+
+/** 网关刚确认时只让结论淡入，卡片本身留在原位。 */
+@Composable
+private fun ApprovalConclusion(outcome: ApprovalOutcome, visibleOnFirstDraw: Boolean, reduceMotion: Boolean) {
+    AnimatedVisibility(
+        visibleState = remember { MutableTransitionState(visibleOnFirstDraw).apply { targetState = true } },
+        enter = fadeIn(MotionSpecs.fade(reduceMotion)),
+        exit = fadeOut(MotionSpecs.fade(reduceMotion)),
+    ) {
+        OutcomeRow(outcome, awaitingGateway = false)
     }
 }
 
@@ -235,10 +206,7 @@ private fun CardHeader(
     request: ApprovalRequest,
     settled: Boolean,
     textOnly: Boolean,
-    /**
-     * Deferred read: the countdown is evaluated inside [CountdownBadge], so the tick
-     * redraws the badge rather than this header, the card, or the timeline.
-     */
+    /** 倒计时延迟到 [CountdownBadge] 内读取，每秒只重组标记。 */
     countdown: () -> ApprovalCountdown,
 ) {
     Row(
@@ -274,8 +242,6 @@ private fun CardHeader(
 
 @Composable
 private fun CountdownBadge(countdown: () -> ApprovalCountdown) {
-    // The only read the clock gets every second, taken in this composable's own
-    // scope: a tick rebuilds this badge and nothing above it.
     val current = countdown()
     Surface(
         shape = RoundedCornerShape(AppRadius.Small),
@@ -292,7 +258,7 @@ private fun CountdownBadge(countdown: () -> ApprovalCountdown) {
         modifier = Modifier.testTag(ApprovalCardTags.COUNTDOWN),
     ) {
         Text(
-            // Monospace keeps the badge from twitching as the number shrinks.
+            // 等宽数字使倒计时更新时保持稳定。
             text = if (current.expired) "已超时" else "⏱️ ${current.remainingSeconds}s",
             style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
             modifier = Modifier.padding(horizontal = Dimensions.SpaceSmall, vertical = Dimensions.SpaceTiny),
@@ -321,101 +287,7 @@ private fun CommandPreview(command: String) {
     }
 }
 
-/**
- * The tiers the Gateway offered, one button each.
- *
- * A press locks the whole group: the chosen button becomes a spinner and every
- * other one goes inert, so a card can never produce two decisions.
- */
-@Composable
-private fun OptionGroup(
-    options: List<ApprovalOption>,
-    submitting: ApprovalChoice?,
-    enabled: Boolean,
-    onDecide: (ApprovalChoice) -> Unit,
-) {
-    if (options.isEmpty()) return
-    // `chunked` already leaves a short tail as its own row, so the cap alone is the
-    // whole rule: a group smaller than a row is simply one row of that size.
-    val rows = options.chunked(MAX_BUTTONS_PER_ROW)
-    Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
-        rows.forEach { row ->
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-            ) {
-                row.forEach { option ->
-                    ApprovalButton(
-                        option = option,
-                        submitting = submitting == option.choice,
-                        enabled = enabled,
-                        onClick = { onDecide(option.choice) },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ApprovalButton(
-    option: ApprovalOption,
-    submitting: Boolean,
-    enabled: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val label = option.label?.takeIf { it.isNotBlank() } ?: choiceLabel(option.choice)
-    val content: @Composable () -> Unit = {
-        if (submitting) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(Dimensions.SmallIcon),
-                strokeWidth = Dimensions.StrokeStitch,
-            )
-        } else {
-            Text(text = label, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-    }
-    val buttonModifier = modifier
-        .heightIn(min = Dimensions.MinimumTouchTarget)
-        .testTag(ApprovalCardTags.button(option.choice))
-    when (option.style) {
-        ApprovalOptionStyle.PRIMARY -> Button(
-            onClick = onClick,
-            enabled = enabled,
-            modifier = buttonModifier,
-            content = { content() },
-        )
-
-        ApprovalOptionStyle.SECONDARY -> FilledTonalButton(
-            onClick = onClick,
-            enabled = enabled,
-            modifier = buttonModifier,
-            content = { content() },
-        )
-
-        ApprovalOptionStyle.DANGER -> Button(
-            onClick = onClick,
-            enabled = enabled,
-            modifier = buttonModifier,
-            colors = ButtonDefaults.buttonColors(
-                containerColor = MaterialTheme.colorScheme.error,
-                contentColor = MaterialTheme.colorScheme.onError,
-            ),
-            content = { content() },
-        )
-
-        ApprovalOptionStyle.NEUTRAL -> OutlinedButton(
-            onClick = onClick,
-            enabled = enabled,
-            modifier = buttonModifier,
-            content = { content() },
-        )
-    }
-}
-
-/** How one approval ended. A settled card keeps this line and loses its buttons. */
+/** 网关给出的结论，已处理的卡片保留结论行。 */
 @Composable
 private fun OutcomeRow(outcome: ApprovalOutcome, awaitingGateway: Boolean) {
     val (icon, tint, text) = when (outcome) {
@@ -426,8 +298,7 @@ private fun OutcomeRow(outcome: ApprovalOutcome, awaitingGateway: Boolean) {
         ApprovalOutcome.TIMED_OUT -> Triple(
             Icons.Default.Schedule,
             MaterialTheme.colorScheme.onSurfaceVariant,
-            // Contract §7.2: silence is a safe no, so this is the Gateway's own
-            // promise rather than the phone concluding anything.
+            // 协议 §7.2 规定，窗口过期后未获批准的命令不会再执行。
             if (awaitingGateway) "审批已超时，命令不会再执行" else "审批已超时，命令没有执行",
         )
         ApprovalOutcome.WITHDRAWN -> Triple(Icons.Default.Close, MaterialTheme.colorScheme.onSurfaceVariant, "审批已撤回，命令没有执行")
@@ -452,13 +323,7 @@ private fun OutcomeRow(outcome: ApprovalOutcome, awaitingGateway: Boolean) {
     }
 }
 
-/**
- * The one line a Gateway without approval cards gets.
- *
- * No card is drawn in that case: a press that cannot be delivered would leave
- * the command blocked while the screen claims it was answered. The text command
- * stays the honest way to reply.
- */
+/** 网关不支持审批卡时，提示用户用文本命令回复。 */
 @Composable
 fun ApprovalUnsupportedHint(onDismiss: (() -> Unit)? = null, modifier: Modifier = Modifier) {
     Surface(
@@ -466,7 +331,7 @@ fun ApprovalUnsupportedHint(onDismiss: (() -> Unit)? = null, modifier: Modifier 
             .fillMaxWidth()
             .padding(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceTiny)
             .testTag(ApprovalCardTags.UNSUPPORTED_HINT),
-        shape = RoundedCornerShape(AppRadius.Small),
+        shape = RoundedCornerShape(AppRadius.Card),
         color = MaterialTheme.colorScheme.surfaceVariant,
         contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
     ) {
@@ -486,9 +351,6 @@ fun ApprovalUnsupportedHint(onDismiss: (() -> Unit)? = null, modifier: Modifier 
                 modifier = Modifier.weight(1f),
             )
             if (onDismiss != null) {
-                // A permanent banner about a Gateway that simply has no such
-                // feature would be noise; the user dismisses it once and the
-                // convention is theirs from then on.
                 TextButton(onClick = onDismiss, modifier = Modifier.testTag(ApprovalCardTags.UNSUPPORTED_HINT_DISMISS)) {
                     Text("知道了", style = MaterialTheme.typography.labelLarge)
                 }
@@ -497,7 +359,7 @@ fun ApprovalUnsupportedHint(onDismiss: (() -> Unit)? = null, modifier: Modifier 
     }
 }
 
-/** The phone's own wording for a tier the Gateway did not label. */
+/** 网关未提供选项标签时，沿用手机端的内置文案。 */
 fun choiceLabel(choice: ApprovalChoice): String = when (choice) {
     ApprovalChoice.ONCE -> "允许一次"
     ApprovalChoice.SESSION -> "本次会话允许"

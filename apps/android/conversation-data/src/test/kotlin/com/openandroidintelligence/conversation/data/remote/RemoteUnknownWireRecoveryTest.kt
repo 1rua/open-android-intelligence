@@ -5,6 +5,8 @@ import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.gateway.schema.JsonValue
+import java.io.IOException
+import kotlin.test.assertFailsWith
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.test.*
 import org.junit.Assert.*
@@ -23,6 +25,7 @@ class RemoteUnknownWireRecoveryTest {
             if (method.endsWith(".stream.open") || method.endsWith(".stream.close")) return obj()
             val nativeMethod = params.text("method")
             if (nativeMethod == "thread/resume") return obj()
+            if (nativeMethod == "initialize") return obj("capabilities" to obj("loadSession" to false))
             if (nativeMethod == "turn/start" || nativeMethod == "session/prompt") {
                 prompts += params
                 executions++
@@ -44,13 +47,19 @@ class RemoteUnknownWireRecoveryTest {
             first.submitMessage(local, OutgoingMessage(original, "执行一次")); runCurrent()
             assertEquals(1, channel.executions)
             assertEquals(GenerationState.OUTCOME_UNKNOWN, first.generationState.value)
-            try { first.queryMessage(local, original); fail("不能把未知当未执行") } catch (_: java.io.IOException) { }
+            assertEquals("REMOTE_MESSAGE_QUERY_UNAVAILABLE", assertFailsWith<IOException> {
+                first.queryMessage(local, original)
+            }.message)
             first.close()
             val reopened = RemoteConversationRepository(carrier, workspace, backgroundScope, { local })
-            try { reopened.queryMessage(local, original); fail("重连空投影也不是权威否定") } catch (_: java.io.IOException) { }
+            assertEquals("REMOTE_MESSAGE_QUERY_UNAVAILABLE", assertFailsWith<IOException> {
+                reopened.queryMessage(local, original)
+            }.message)
             assertEquals(1, channel.executions)
             // 当前公开 Codex/ACP prompt 均没有客户端请求身份字段，不能伪造其幂等能力。
-            assertNull(channel.prompts.single().at("params")?.text("clientRequestId"))
+            val promptParams = channel.prompts.single().at("params")
+            assertNull(promptParams?.text("clientRequestId"))
+            if (backend != "codex") assertNull(promptParams?.at("_meta"))
             reopened.close()
         }
     }

@@ -4,49 +4,153 @@ import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.remote.*
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import com.openandroidintelligence.gateway.remote.question.CursorQuestionAdapter
+import com.openandroidintelligence.gateway.remote.question.RemoteQuestionUpdate
+import com.openandroidintelligence.gateway.remote.question.cursorQuestionRemoval
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.JsonValue
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.onCompletion
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+private const val ACP_SELECT_PERMISSION = "dsh/selectPermission"
+private const val ACP_SESSION_LIST_MAX = 100
+private val unavailableAcpMethods = setOf("METHOD_NOT_ALLOWED", "METHOD_NOT_FOUND")
+private val unsupportedAcpPermission = SessionPermissionState(supported = false)
 
 /** 各 ACP 后端直接走 agent.acp.*，后端标识不会因统一界面而丢失。 */
 class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val backend: String) : RemoteSessionCarrier {
+    /** 每个 RemoteRuntime 持有一个实例，让相同认证身份的连接代次共享 Antigravity 回执。 */
+    class Factory {
+        @Volatile private var antigravityHistories = AcpAntigravityHistory.Registry()
+
+        fun create(channel: RemoteRpcChannel, backend: String): AcpSessionCarrier =
+            AcpSessionCarrier(channel, backend).also { carrier ->
+                if (backend == "antigravity") {
+                    carrier.antigravityHistory = antigravityHistories.forConnection(channel.scope)
+                }
+            }
+
+        /** 显式退出时隔离旧载体。它们的迟到回执只会写入此前绑定的映射。 */
+        fun clear() {
+            antigravityHistories = AcpAntigravityHistory.Registry()
+        }
+    }
+
     private val wire = RemoteCarrierWire(channel, "agent.acp")
-    override val capabilities: Set<SessionCapability> = buildSet {
+    private var antigravityHistory = if (backend == "antigravity") AcpAntigravityHistory() else null
+    private class SessionPreparation(var loaded: Boolean = false) {
+        val mutex = Mutex()
+    }
+    private data class NegotiatedMethods(val loadSession: Boolean, val selectPermission: Boolean)
+    private data class PermissionPreset(val value: String, val order: Long)
+    private data class PermissionEvidence(
+        val methods: NegotiatedMethods? = null,
+        val methodRejected: Boolean = false,
+        val sessions: Map<String, PermissionPreset> = emptyMap(),
+    )
+
+    private val sessionPreparations = ConcurrentHashMap<String, SessionPreparation>()
+    private val capabilityMutex = Mutex()
+    private val permissionOrder = AtomicLong()
+    // 同一个快照保存会话证据和永久拒绝标记，防止迟到的响应恢复权限入口。
+    private val permissionEvidence = MutableStateFlow(PermissionEvidence())
+
+    private val baseCapabilities: Set<SessionCapability> = buildSet {
         if ("agent.acp.v1" in channel.capabilities && "agent.acp.$backend.v1" in channel.capabilities) {
             addAll(setOf(SessionCapability.LIST, SessionCapability.HISTORY, SessionCapability.CREATE,
                 SessionCapability.SEND, SessionCapability.STREAM, SessionCapability.CANCEL, SessionCapability.APPROVAL,
-                SessionCapability.MODEL_SELECTION, SessionCapability.EFFORT_SELECTION))
+                SessionCapability.MODEL_SELECTION, SessionCapability.EFFORT_SELECTION, SessionCapability.SESSION_TASKS))
             if (backend == "opencode" && "agent.acp.opencode.archive.v1" in channel.capabilities) add(SessionCapability.ARCHIVE)
         }
     }
-    private suspend fun call(method: String, params: JsonValue.JObject, transfer: Boolean = false): JsonValue =
-        wire.call(obj("method" to method, "params" to params), transfer,
-            if (method == "session/prompt") 10 * 60_000 else 30_000)
+    override val capabilities: Set<SessionCapability>
+        get() = if (permissionEvidence.value.canSelectPermission()) {
+            baseCapabilities + SessionCapability.PERMISSION_PRESETS
+        } else baseCapabilities
 
-    override suspend fun workspaces(): List<RemoteWorkspace> =
-        call("dsh/workspaceList", obj("backend" to backend)).listValue().map { row ->
-            val path = row.requiredText("path")
-            val key = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(channel.scope.origin), channel.scope.accountId,
-                channel.scope.hostDeviceId, BackendId(backend), path)
-            RemoteWorkspace(AgentEndpoint(key, row.text("title") ?: path, EndpointAvailability.AVAILABLE), path)
+    private suspend fun call(
+        method: String, params: JsonValue.JObject, transfer: Boolean = false, beforeDispatch: (suspend () -> Unit)? = null,
+    ): JsonValue {
+        val timeout = when (method) {
+            "session/prompt" -> 10 * 60_000L
+            "session/load", "dsh/sessionHistory" -> 150_000L
+            else -> 30_000L
         }
+        return wire.call(obj("method" to method, "params" to params), transfer, timeout, beforeDispatch)
+    }
+
+    override suspend fun workspaces(): List<RemoteWorkspace> {
+        val entries = call("dsh/workspaceList", obj("backend" to backend)).listValue()
+        if (backend == "hermes" && entries.isEmpty()) {
+            // 首次使用时没有会话目录，请 Host 解析并确认默认工作目录。
+            val directory = call("dsh/directoryList", obj("path" to "."))
+            return listOf(workspaceFrom(directory))
+        }
+        return entries.map(::workspaceFrom)
+    }
+
+    private fun workspaceFrom(row: JsonValue): RemoteWorkspace {
+        val path = row.requiredText("path")
+        val key = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(channel.scope.origin), channel.scope.accountId,
+            channel.scope.hostDeviceId, BackendId(backend), path)
+        return RemoteWorkspace(AgentEndpoint(key, row.text("title") ?: path, EndpointAvailability.AVAILABLE), path)
+    }
 
     override suspend fun sessions(workspace: RemoteWorkspace, page: PageRequest): RemoteSessionPage {
         if (page.cursor != null) throw RemoteSessionException("CURSOR_EXPIRED")
         val result = call("dsh/sessionList", obj("path" to workspace.path, "backend" to backend))
-        return RemoteSessionPage(result.requiredArray("items").map { row ->
-            RemoteSessionRow(row.requiredText("conversationId"), ContextInjectionFilter.sanitizeSummaryText(row.text("title")),
-                millis(row, "createdAt"), millis(row, "updatedAt"), row.flag("archived") == true)
-        })
+        return RemoteSessionPage(result.requiredArray("items").map(::sessionRow))
     }
+
+    /** 推送选择和投递核对共用固定 Host 支持的最大会话目录。 */
+    suspend fun pushSessions(workspace: RemoteWorkspace): List<RemoteSessionRow> = pushSessionRows(workspace).map(::sessionRow)
+
+    suspend fun containsSession(workspace: RemoteWorkspace, sessionId: String): Boolean =
+        pushSessionRows(workspace).any { it.text("conversationId") == sessionId }
+
+    private suspend fun pushSessionRows(workspace: RemoteWorkspace): List<JsonValue> {
+        requireWorkspaceConnection(workspace)
+        check(workspace.path.isNotBlank() && workspace.endpoint.key.workspaceId == workspace.path) { "REMOTE_WORKSPACE_MISMATCH" }
+        val result = call("dsh/sessionList", obj("path" to workspace.path, "backend" to backend,
+            "limit" to ACP_SESSION_LIST_MAX, "prewarm" to false))
+        // 有些后端由 Host 按请求路径筛选，不返回 cwd。有该字段时应与工作区一致。
+        return result.requiredArray("items").filter { row ->
+            (row.at("cwd") ?: JsonValue.JString(workspace.path)) == JsonValue.JString(workspace.path)
+        }
+    }
+
+    private fun sessionRow(row: JsonValue): RemoteSessionRow = RemoteSessionRow(
+        row.requiredText("conversationId"), ContextInjectionFilter.sanitizeTitleText(row.text("title")),
+        millis(row, "createdAt"), millis(row, "updatedAt"), row.flag("archived") == true,
+    )
 
     override suspend fun create(workspace: RemoteWorkspace): RemoteSessionRow {
         requireWorkspaceConnection(workspace)
         val result = call("session/new", obj("cwd" to workspace.path, "backend" to backend, "mcpServers" to emptyList<Any>()))
-        return RemoteSessionRow(result.requiredText("sessionId"), "", 0, 0)
+        val sessionId = result.requiredText("sessionId")
+        sessionPreparations[sessionId] = SessionPreparation(loaded = true)
+        antigravityHistory?.recordCreation(sessionId)
+        return RemoteSessionRow(sessionId, "", 0, 0)
     }
 
     private fun requireWorkspaceConnection(workspace: RemoteWorkspace) {
@@ -58,12 +162,173 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
 
     override suspend fun history(sessionId: String, page: PageRequest): RemoteHistoryPage {
         if (page.cursor != null) throw RemoteSessionException("CURSOR_EXPIRED")
+        val readOrder = permissionOrder.incrementAndGet()
+        val receipt = antigravityHistory?.creationReceipt(sessionId)
         val result = call("dsh/sessionHistory", obj("sessionId" to sessionId, "backend" to backend), transfer = true)
-        return RemoteHistoryPage(result.requiredArray("events"), activityKnown = false)
+        val records = result.requiredArray("events")
+        val history = antigravityHistory?.page(sessionId, receipt, records) ?: RemoteHistoryPage(
+            if (backend == "pi") records.withPiHistorySources(sessionId) else records,
+            activityKnown = false,
+            origin = RemoteHistoryOrigin.ACP_SESSION_HISTORY,
+        )
+        result.nonBlankText("permissionPreset")?.let { recordPermissionPreset(sessionId, it, readOrder) }
+        return history
     }
+
+    override suspend fun readQuickControlSnapshot(sessionId: String): SessionQuickControlSnapshot =
+        SessionQuickControlSnapshot(permission = readPermissionState(sessionId))
+
+    private suspend fun readPermissionState(sessionId: String): SessionPermissionState {
+        if (baseCapabilities.isEmpty()) return unsupportedAcpPermission
+        negotiateMethods()
+        return permissionEvidence.value.permissionFor(sessionId)
+    }
+
+    override fun observeQuickControl(sessionId: String): Flow<RemoteQuickControlUpdate> = permissionEvidence
+        .map { RemoteQuickControlUpdate.PermissionUpdated(it.permissionFor(sessionId)) }
+        .distinctUntilChanged()
+
+    override suspend fun selectPermissionPreset(sessionId: String, preset: String): SessionPermissionState {
+        if (!readPermissionState(sessionId).supported) return unsupportedAcpPermission
+        val result = try {
+            call(ACP_SELECT_PERMISSION, obj("sessionId" to sessionId, "backend" to backend, "preset" to preset))
+        } catch (failure: RemoteRpcException) {
+            if (!failure.isUnavailableAcpMethod()) throw failure
+            return disablePermissionPresets()
+        } catch (failure: RemoteSessionException) {
+            if (!failure.isUnavailableAcpMethod()) throw failure
+            return disablePermissionPresets()
+        }
+        val confirmed = result.nonBlankText("preset") ?: preset
+        return recordPermissionPreset(sessionId, confirmed, permissionOrder.incrementAndGet()).permissionFor(sessionId)
+    }
+
+    private fun disablePermissionPresets(): SessionPermissionState {
+        permissionEvidence.update { it.copy(methodRejected = true, sessions = emptyMap()) }
+        return unsupportedAcpPermission
+    }
+
+    private fun PermissionEvidence.canSelectPermission(): Boolean =
+        baseCapabilities.isNotEmpty() && methods?.selectPermission == true && !methodRejected
+
+    private fun PermissionEvidence.permissionFor(sessionId: String): SessionPermissionState =
+        if (canSelectPermission()) standardPermissionState(sessions[sessionId]?.value) else unsupportedAcpPermission
+
+    private fun recordPermissionPreset(sessionId: String, preset: String, order: Long): PermissionEvidence =
+        permissionEvidence.updateAndGet { current ->
+            val previous = current.sessions[sessionId]
+            if (current.methodRejected || (previous != null && previous.order >= order)) current
+            else current.copy(sessions = current.sessions + (sessionId to PermissionPreset(preset, order)))
+        }
 
     override fun follow(sessionId: String): Flow<JsonValue> = wire.stream(
         { id -> obj("streamId" to id, "sessionId" to sessionId) }, acceptsSessionId = sessionId)
+        .onCompletion { sessionPreparations.remove(sessionId) }
+
+    override val supportsAgentQuestions: Boolean get() = backend == "cursor" &&
+        "agent.acp.v1" in channel.capabilities && "agent.acp.cursor.v1" in channel.capabilities
+
+    override fun followWithApprovalSource(sessionId: String, questionControls: Flow<JsonValue>?): Flow<RemoteFollowFrame> {
+        if (!supportsAgentQuestions) return super.followWithApprovalSource(sessionId, questionControls)
+        return flow {
+            val approvalSource = RemoteApprovalSource { handle, allow -> respond(sessionId, handle, allow) }
+            val questions = CursorQuestionAdapter(sessionId, channel)
+            try {
+                follow(sessionId).collect { frame ->
+                    val question = questions.acceptLive(frame)
+                    if (question != null) emit(RemoteFollowFrame(JsonValue.JNull, questionUpdate = question))
+                    else emit(RemoteFollowFrame(frame, approvalSource))
+                }
+            } finally {
+                approvalSource.close()
+            }
+        }
+    }
+
+    override fun questionRemovals(onReady: () -> Unit): Flow<RemoteQuestionUpdate.Ended>? {
+        if (!supportsAgentQuestions || "attention.inbox.v1" !in channel.capabilities) return null
+        val rpc = channel
+        return channelFlow {
+            questionConnectionLocks(rpc).cursorAttention.withLock {
+                val events = Channel<JsonValue>(Channel.BUFFERED)
+                val listener = launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        rpc.events.collect { event ->
+                            if (event.event == "attention.follow.event") events.send(event.data)
+                        }
+                    } finally {
+                        events.close()
+                    }
+                }
+                try {
+                    val baseline = rpc.invoke("attention.follow", obj("enabled" to true), timeoutMs = 5_000)
+                    var revision = baseline.number("revision") ?: return@withLock
+                    onReady()
+                    for (event in events) {
+                        val next = event.number("revision") ?: continue
+                        if (next < revision) continue
+                        revision = next
+                        cursorQuestionRemoval(event)?.let { send(it) }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    GatewayLog.protocolEvidence("question.attention", mapOf("code" to "QUESTION_ATTENTION_UNAVAILABLE"))
+                } finally {
+                    onReady()
+                    listener.cancel()
+                    withContext(NonCancellable) {
+                        runCatching { rpc.invoke("attention.unfollow", obj(), timeoutMs = 5_000) }
+                    }
+                }
+            }
+        }
+    }
+
+    override val promptPreparation: suspend (String) -> Unit = ::preparePrompt
+
+    /** 历史由独立读取器提供，发送前要确认当前 ACP 进程也加载过此会话。 */
+    private suspend fun preparePrompt(sessionId: String) {
+        val preparation = sessionPreparations.computeIfAbsent(sessionId) { SessionPreparation() }
+        preparation.mutex.withLock {
+            if (preparation.loaded || !negotiateMethods().loadSession) return
+            val result = call("session/load", obj("sessionId" to sessionId, "backend" to backend)).objectValue()
+            val returnedId = result.at("sessionId")
+            if (returnedId != null && returnedId != JsonValue.JString(sessionId)) {
+                throw RemoteSessionException("ACP_INVALID_SESSION")
+            }
+            preparation.loaded = true
+        }
+    }
+
+    private suspend fun negotiateMethods(): NegotiatedMethods = capabilityMutex.withLock {
+        permissionEvidence.value.methods?.let { return@withLock it }
+        val capabilities = readInitializeCapabilities()
+        val methods = capabilities?.array("methods")?.mapNotNull(JsonValue::stringValue)?.toSet()
+        // 老 Host 只声明 loadSession 时仍可加载会话；权限切换须有方法声明。
+        val negotiated = NegotiatedMethods(
+            loadSession = capabilities?.flag("loadSession") == true && (methods == null || "session/load" in methods),
+            selectPermission = methods?.contains(ACP_SELECT_PERMISSION) == true,
+        )
+        permissionEvidence.update { it.copy(methods = negotiated) }
+        negotiated
+    }
+
+    private suspend fun readInitializeCapabilities(): JsonValue? = try {
+        call("initialize", obj("protocolVersion" to 1, "backend" to backend)).at("capabilities")
+    } catch (failure: RemoteRpcException) {
+        if (!failure.isUnavailableAcpMethod()) throw failure
+        null
+    } catch (failure: RemoteSessionException) {
+        if (!failure.isUnavailableAcpMethod()) throw failure
+        null
+    }
+
+    private fun RemoteRpcException.isUnavailableAcpMethod(): Boolean =
+        code in unavailableAcpMethods || diagnostic?.wireCode in unavailableAcpMethods
+
+    private fun RemoteSessionException.isUnavailableAcpMethod(): Boolean =
+        code in unavailableAcpMethods || failure?.code in unavailableAcpMethods
 
     override fun commandAnnouncements(workspace: RemoteWorkspace): Flow<RemoteCommandAnnouncement> {
         requireWorkspaceConnection(workspace)
@@ -91,8 +356,21 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     }
 
     override suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?): JsonValue =
-        call("session/prompt", obj("sessionId" to sessionId, "backend" to backend, "prompt" to content),
-            transfer = content.any { it.text("type") == "image" })
+        sendPrompt(sessionId, content)
+
+    override suspend fun dispatchPrompt(
+        sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?,
+        beforeDispatch: suspend () -> Unit,
+    ): JsonValue = sendPrompt(sessionId, content, beforeDispatch)
+
+    private suspend fun sendPrompt(sessionId: String, content: List<JsonValue>, beforeDispatch: (suspend () -> Unit)? = null): JsonValue {
+        val params = obj("sessionId" to sessionId, "backend" to backend, "prompt" to content)
+        val transfer = content.any { it.text("type") == "image" }
+        val history = antigravityHistory ?: return call("session/prompt", params, transfer, beforeDispatch)
+        return history.trackPromptDispatch(sessionId, beforeDispatch) { onDispatch ->
+            call("session/prompt", params, transfer, onDispatch)
+        }
+    }
 
     override suspend fun interrupt(sessionId: String, generationId: String): JsonValue =
         call("session/cancel", obj("sessionId" to sessionId))

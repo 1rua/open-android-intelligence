@@ -2,6 +2,10 @@ package com.openandroidintelligence.conversation.state
 
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
+import com.openandroidintelligence.conversation.workbench.ExecutionStep
+import com.openandroidintelligence.conversation.workbench.TimelineDisplayItem
+import com.openandroidintelligence.conversation.workbench.TimelineDisplayModel
+import com.openandroidintelligence.conversation.workbench.ToolCardRevealTracker
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.test.*
@@ -83,13 +87,119 @@ class WorkbenchRenderReuseTest {
             message = live.message.copy(parts = listOf(MessagePart.Text("实时内容同步增加"))),
             presentationOrigin = StreamPresentationOrigin.SNAPSHOT))
         runCurrent()
-        assertEquals(StreamPresentationMetadata(StreamPresentationOrigin.SNAPSHOT, 8), rows(controller).single().presentation)
+        assertEquals(StreamPresentationMetadata(StreamPresentationOrigin.SNAPSHOT, 8,
+            snapshotTextLength = "实时内容同步增加".length), rows(controller).single().presentation)
         controller.openThread("conv_other")
         runCurrent()
         controller.openThread("conv_a")
         runCurrent()
         assertEquals(StreamPresentationOrigin.SNAPSHOT, rows(controller).single().presentation?.origin)
         controller.close()
+    }
+
+    @Test
+    fun `同帧快照补文和实时追加保留各自的普通正文边界`() = runTest {
+        val repository = Repository()
+        val controller = controller(repository)
+        try {
+            runCurrent()
+            val baseline = "已实时显示"
+            val history = baseline + "补入普通历史文字"
+            val live = history + "新实时字符"
+            repository.events.emit(stream("m", "gen_a", baseline).copy(revision = 1, presentationOrigin = StreamPresentationOrigin.LIVE))
+            runCurrent()
+            repository.events.emit(stream("m", "gen_a", history).copy(revision = 2, presentationOrigin = StreamPresentationOrigin.SNAPSHOT))
+            repository.events.emit(stream("m", "gen_a", live).copy(revision = 3, presentationOrigin = StreamPresentationOrigin.LIVE))
+            runCurrent()
+            val latest = rows(controller).single()
+            assertEquals(live, latest.text)
+            assertEquals(StreamPresentationMetadata(StreamPresentationOrigin.LIVE, 3, snapshotTextLength = history.length), latest.presentation)
+        } finally { controller.close() }
+    }
+
+    @Test
+    fun 重连快照和实时续片合并后仅新工具获得入场资格() = runTest {
+        val repository = Repository()
+        val controller = controller(repository)
+        try {
+            runCurrent()
+            val display = TimelineDisplayModel()
+            val reveal = ToolCardRevealTracker(clockMillis = { 0L })
+            assertEquals(Loadable.Empty, controller.state.value.timeline)
+            reveal.sync(emptyList())
+
+            val rowId = "remote-stream:attempt-1"
+            val restored = NativeExecutionStep(
+                "restored", "restored", "read_file", """{"path":""", status = NativeExecutionStatus.RUNNING, revision = 1L,
+            )
+            val snapshot = stream(rowId, "gen_a", "").copy(
+                message = TimelineMessage(
+                    rowId, "assistant", emptyList(), 2L, "STREAMING", ConversationId("conv_a"),
+                    generationId = "gen_a", executionSteps = listOf(restored),
+                ),
+                presentationOrigin = StreamPresentationOrigin.SNAPSHOT,
+            )
+            val continued = restored.copy(stepId = " restored ", arguments = """{"path":"Main.kt"}""", revision = 2L)
+            val fresh = NativeExecutionStep(
+                "fresh", "fresh", "read_file", """{"path":"Other.kt"}""", status = NativeExecutionStatus.RUNNING, revision = 3L,
+            )
+            val live = snapshot.copy(
+                eventId = "chunk-1", revision = 2L, message = snapshot.message.copy(executionSteps = listOf(continued)),
+                presentationOrigin = StreamPresentationOrigin.LIVE,
+            )
+            repository.events.emit(snapshot)
+            repository.events.emit(live)
+            repository.events.emit(live.copy(
+                eventId = "chunk-2", revision = 3L, message = live.message.copy(executionSteps = listOf(continued, fresh)),
+            ))
+            runCurrent()
+
+            // 快照和两条实时续片都被接收后，才绘制一次。同一行保留两张工具卡各自的入场资格。
+            val entries = rows(controller)
+            val entry = entries.single()
+            assertEquals(StreamPresentationOrigin.LIVE, entry.presentation?.origin)
+            assertEquals(mapOf(
+                "restored" to StreamPresentationOrigin.SNAPSHOT,
+                "fresh" to StreamPresentationOrigin.LIVE,
+            ), entry.presentation?.toolOrigins)
+            assertEquals(listOf(continued.arguments, fresh.arguments), entry.executionSteps.map { it.arguments })
+            val items = display.build(entries, controller.state.value.generation)
+            val run = (items.single() as TimelineDisplayItem.Execution).run
+            val tools = run.steps.filterIsInstance<ExecutionStep.ToolCall>()
+            assertEquals(listOf("restored", "fresh"), tools.map { it.nativeStepId })
+            val (restoredKey, freshKey) = tools.map { it.toolCallKey(run.segmentKey) }
+            reveal.sync(items)
+            assertFalse("快照补回的工具不应获得入场资格", reveal.consumeEntranceAnimation(restoredKey))
+            assertTrue("实时新增的工具应获得入场资格", reveal.consumeEntranceAnimation(freshKey))
+            assertFalse(reveal.consumeEntranceAnimation(freshKey))
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun `重连快照里的旧格式工具与同帧新工具各自保留来源`() = runTest {
+        val repository = Repository()
+        val controller = controller(repository)
+        try {
+            runCurrent()
+            val rowId = "remote-stream:legacy-markdown"
+            val recoveredText = "```bash\n\$ adb devices\n设备已连接\n```"
+            val freshText = "```bash\n\$ adb shell pwd\n/data\n```"
+            repository.events.emit(stream(rowId, "gen_a", "$recoveredText\n\n检查中").copy(
+                presentationOrigin = StreamPresentationOrigin.SNAPSHOT,
+            ))
+            repository.events.emit(stream(rowId, "gen_a", "$recoveredText\n\n检查完成\n\n$freshText").copy(
+                revision = 2L, presentationOrigin = StreamPresentationOrigin.LIVE,
+            ))
+            runCurrent()
+
+            val items = TimelineDisplayModel().build(rows(controller), controller.state.value.generation)
+            val tools = (items.single() as TimelineDisplayItem.Execution).run.steps.filterIsInstance<ExecutionStep.ToolCall>()
+            assertEquals(listOf(true, false), tools.map { it.isSnapshot })
+        } finally {
+            controller.close()
+        }
     }
 
     private fun rows(controller: WorkbenchController) = (controller.state.value.timeline as Loadable.Ready).value

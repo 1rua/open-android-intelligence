@@ -16,7 +16,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
@@ -33,7 +32,6 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import com.openandroidintelligence.conversation.components.M3ExpandableExpressiveCard
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
-import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.AppTextStyles
 import com.openandroidintelligence.conversation.theme.Dimensions
@@ -173,6 +171,7 @@ internal fun StreamingThoughtBody(
  *
  * @param timingKey 宿主提供的耗时观察 key（`<entryKey>#<blockIndex>`）；
  *   为 null 时不显示耗时。
+ * @param observeTiming 过程卡已在外层观察步骤耗时时传入 false。
  */
 @Composable
 fun MarkdownThoughtBlockView(
@@ -182,6 +181,7 @@ fun MarkdownThoughtBlockView(
     timingKey: String? = null,
     thoughtKey: String? = timingKey,
     presentations: StreamingPresentationRegistry? = LocalStreamingPresentationRegistry.current,
+    observeTiming: Boolean = true,
 ) {
     val reduceMotion = LocalMotionPolicy.current.isReduced
     val stateColors = LocalAppStateColors.current
@@ -195,17 +195,8 @@ fun MarkdownThoughtBlockView(
     var userExpanded by remember { mutableStateOf<Boolean?>(null) }
     val expanded = userExpanded ?: live
 
-    val timingStore = LocalExecutionTiming.current
-    LaunchedEffect(timingKey, live) {
-        if (timingKey != null) timingStore?.observe(timingKey, live)
-    }
-    // 运行中的卡片被移出组合（滚动/折叠）时在此结账，避免把离开期间也算进耗时。
-    DisposableEffect(timingKey, timingStore) {
-        onDispose {
-            if (timingKey != null) timingStore?.settleOnDispose(timingKey)
-        }
-    }
-    val durationMillis = timingKey?.let { timingStore?.durationOf(it) }
+    if (observeTiming) ObserveExecutionTiming(timingKey, live)
+    val durationMillis = timingKey?.let { LocalExecutionTiming.current?.durationOf(it) }
     val durationSuffix = durationMillis?.let { " · ${formatExecutionDuration(it)}" } ?: ""
 
     val useHostedRegistry = presentations != null && thoughtKey != null
@@ -276,9 +267,9 @@ fun MarkdownThoughtBlockView(
         enabled = expandable,
         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-        collapsedCornerRadius = AppRadius.Compact,
-        expandedCornerRadius = AppRadius.Medium,
-        pressedCornerRadius = AppRadius.Medium,
+        collapsedCornerRadius = AppRadius.Card,
+        expandedCornerRadius = AppRadius.Card,
+        pressedCornerRadius = AppRadius.Large,
         toggleClickLabel = if (expandable) {
             if (expanded) "收起思考过程" else "展开思考过程"
         } else {

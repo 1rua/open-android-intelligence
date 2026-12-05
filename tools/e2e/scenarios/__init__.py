@@ -10,15 +10,15 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from . import test_chat_smoke, test_failure_drill
+from . import chat_smoke, failure_drill
 
 SCENARIOS = {
-    test_chat_smoke.SCENARIO_NAME: test_chat_smoke,
-    test_failure_drill.SCENARIO_NAME: test_failure_drill,
+    chat_smoke.SCENARIO_NAME: chat_smoke,
+    failure_drill.SCENARIO_NAME: failure_drill,
 }
 
 __all__ = [
     "SCENARIOS",
-    "test_chat_smoke",
-    "test_failure_drill",
+    "chat_smoke",
+    "failure_drill",
 ]

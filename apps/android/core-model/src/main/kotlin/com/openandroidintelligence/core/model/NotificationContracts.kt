@@ -32,11 +32,11 @@ data class NotificationCollectionPolicyV1(
     }
 
     companion object {
-        /** Empty allowlist is the safe fresh-install policy. */
+        /** 初始白名单为空。授权范围内的记录包含正文。 */
         fun default(): NotificationCollectionPolicyV1 = NotificationCollectionPolicyV1(
             mode = NotificationRuleMode.ALLOWLIST,
             packageIds = emptyList(),
-            fieldAccess = NotificationFieldAccess.METADATA,
+            fieldAccess = NotificationFieldAccess.CONTENT,
             policyRevision = 0u,
         )
     }

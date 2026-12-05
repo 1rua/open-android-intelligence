@@ -6,8 +6,6 @@ import com.openandroidintelligence.conversation.ports.ConversationOrganization
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.ConversationSortMode
 import com.openandroidintelligence.conversation.theme.ThemePalette
-import com.openandroidintelligence.core.model.NotificationDeliveryMode
-import com.openandroidintelligence.core.model.NotificationFieldAccess
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
 import com.openandroidintelligence.mobile.ServiceAddress
 import com.openandroidintelligence.mobile.LocalProfile
@@ -27,7 +25,6 @@ import com.openandroidintelligence.mobile.updates.AppUpdateChannel
 import com.openandroidintelligence.mobile.updates.AppUpdatePreferences
 import com.openandroidintelligence.mobile.updates.installedAppBuild
 import com.openandroidintelligence.notification.control.NotificationPolicyPort
-import com.openandroidintelligence.notification.control.NotificationPolicySnapshot
 import com.openandroidintelligence.notification.control.NotificationPolicyUpdate
 import com.openandroidintelligence.notification.control.NotificationPolicyUpdateOutcome
 import com.openandroidintelligence.kernel.PairingGrantStateHolder
@@ -36,6 +33,7 @@ import java.time.Clock
 import java.time.Instant
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.CancellationException
 import com.openandroidintelligence.ui.resources.R as UiR
 
 /**
@@ -89,9 +87,8 @@ fun localRuntimeRefresh(runtime: com.openandroidintelligence.mobile.LocalSetting
  * 能力策略 → [PairingGrantStateHolder]，更新渠道 → [AppUpdatePreferences]，
  * 通知采集范围 → 现有的 [NotificationPolicyPort]，主动推送 → [DevicePushRuntime]。
  *
- * 导入采用「先快照、失败整体回滚」：任一步抛错就把已写入的项目恢复为快照值，
- * 并把失败如实返回。写入顺序固定，且每一步都先比较现值——重复导入同一份文件
- * 不会再产生任何写入（通知策略 revision 也不会被无谓推进）。
+ * 导入失败时撤回已写入的设置。授权类设置只有在本次提交的版本仍有效时才回滚，
+ * 回滚冲突与存储错误均如实返回。重复导入相同值不会推进通知策略版本。
  *
  * 安全性由数据模型保证：文件里不存在凭据、主密钥、安装标识、配对原语授权、
  * 系统权限或临时批准字段，导入路径没有任何代码可以「恢复」它们；能力总开关与
@@ -248,11 +245,7 @@ class SettingsBackupCoordinator(
     private fun currentNotificationCollection(): NotificationCollectionSection? {
         val snapshot = runCatching { notificationPolicy.snapshot() }.getOrNull() ?: return null
         if (!snapshot.installed) return null
-        return NotificationCollectionSection(
-            packageIds = snapshot.packageIds.sorted(),
-            fieldAccess = snapshot.fieldAccess.name,
-            mode = snapshot.mode.name,
-        )
+        return NotificationCollectionSection(packageIds = snapshot.packageIds.sorted())
     }
 
     private fun currentDevicePush(): DevicePushSection? {
@@ -260,11 +253,10 @@ class SettingsBackupCoordinator(
         return DevicePushSection(
             scope = PushScopeValue(
                 packageIds = configuration.notifications.scope.packageIds.sorted(),
+                notificationKeywords = configuration.notifications.scope.keywords.sorted(),
                 senderAddresses = configuration.sms.scope.senderAddresses.sorted(),
                 smsScopeMode = configuration.sms.scope.mode.name,
                 smsKeywords = configuration.sms.scope.keywords.sorted(),
-                notificationContent = configuration.notifications.scope.includeContent,
-                smsContent = configuration.sms.scope.includeContent,
             ),
             retentionHours = configuration.retentionHours,
             maxEvents = configuration.maxEvents,
@@ -294,56 +286,41 @@ class SettingsBackupCoordinator(
         )
     }
 
+    private fun decodeSections(document: SettingsBackupDocument): SettingsBackupSections {
+        val sections = SettingsBackupSections.decode(document, ThemePalette.entries.map { it.name }.toSet())
+        if (sections.isEmpty) throw SettingsBackupFormatException(
+            "备份文件中没有可恢复的设置。", BackupFormatErrorCode.NO_RESTORABLE_SETTINGS,
+        )
+        return sections
+    }
+
     // ---------------------------------------------------------------- 导入
 
     /**
      * 校验并导入一份备份文本。
      *
-     * 失败时本机设置已回滚到导入前，返回的异常消息直接可展示给用户。
+     * 失败时尽可能撤回此次导入，返回可直接展示的错误与未恢复的项目。
      */
     fun import(text: String): Result<BackupImportOutcome> {
-        val document = try {
-            SettingsBackupCodec.decode(text)
+        val (document, sections) = try {
+            val decoded = SettingsBackupCodec.decode(text)
+            decoded to decodeSections(decoded)
         } catch (failure: SettingsBackupFormatException) {
             return Result.failure(failure)
-        }
-        val sections = try {
-            SettingsBackupSections.decode(document, ThemePalette.entries.map { it.name }.toSet())
-        } catch (failure: SettingsBackupFormatException) {
-            return Result.failure(failure)
-        }
-        if (sections.isEmpty) {
-            return Result.failure(SettingsBackupFormatException(
-                "备份文件中没有可恢复的设置。", BackupFormatErrorCode.NO_RESTORABLE_SETTINGS,
-            ))
         }
 
         val snapshot = captureSnapshot()
+        val authorizationWrites = SettingsBackupAuthorizationWrites(notificationPolicy, grants)
         pendingRuntimeRefreshes.clear()
         val applied = mutableListOf<String>()
         val skipped = mutableListOf<String>()
         val deferred = mutableListOf<String>()
         try {
-            applyAppearance(sections.appearance, applied)
-            applyNotifications(sections.notifications, applied, skipped)
-            applyMessageProcessing(sections.messageProcessing, applied, skipped, deferred)
-            applyConversation(sections.conversation, applied, skipped, deferred)
-            applyConnection(sections.connection, applied, deferred)
-            applyAgents(sections.agents, applied, skipped)
-            applyUpdates(sections.updates, applied)
-            // 以下三节有不可撤销的副作用，按「最难恢复的排最后」排列：
-            // - 能力策略的审计失败会留下拒绝屏障（本身可被如实报告为部分未恢复）；
-            // - 推送收窄会真正删掉排队事件并排定远端撤销；
-            // - 通知采集范围一旦换 revision，已排队记录的 captureRevision 就不再匹配，
-            //   恢复旧策略也换不回这些记录的投递资格。
-            // 这样任何失败都发生在后面的节之前，不会把不可撤销的结果当成可撤销来承诺。
-            applyCapabilities(sections.capabilities, applied, skipped)
-            applyDevicePush(sections.devicePush, applied, skipped, deferred)
-            applyNotificationCollection(sections.notificationCollection, applied, skipped, deferred)
+            applySections(sections, authorizationWrites, applied, skipped, deferred)
         } catch (failure: Exception) {
-            // restore() 会返回**确认恢复失败**的清单；只有清单为空才敢说「已恢复原状」。
             pendingRuntimeRefreshes.clear()
-            val unrestored = runCatching { snapshot.restore() }.getOrElse { listOf("设置") }
+            val unrestored = runCatching { snapshot.restore(authorizationWrites) }.getOrElse { listOf("设置") }
+            if (failure is CancellationException) throw failure
             return Result.failure(
                 SettingsBackupFormatException(
                     if (unrestored.isEmpty()) {
@@ -368,6 +345,26 @@ class SettingsBackupCoordinator(
                 appVersionName = document.appVersionName,
             ),
         )
+    }
+
+    private fun applySections(
+        sections: SettingsBackupSections,
+        authorizationWrites: SettingsBackupAuthorizationWrites,
+        applied: MutableList<String>,
+        skipped: MutableList<String>,
+        deferred: MutableList<String>,
+    ) {
+        applyAppearance(sections.appearance, applied)
+        applyNotifications(sections.notifications, applied, skipped)
+        applyMessageProcessing(sections.messageProcessing, applied, skipped, deferred)
+        applyConversation(sections.conversation, applied, skipped, deferred)
+        applyConnection(sections.connection, applied, deferred)
+        applyAgents(sections.agents, applied, skipped)
+        applyUpdates(sections.updates, applied)
+        applyCapabilities(sections.capabilities, applied, skipped, authorizationWrites)
+        applyNotificationCollection(sections.notificationCollection, applied, skipped, authorizationWrites)
+        // 范围收窄会移除队列事件并安排撤销，只有前面的可回滚项目都成功后才执行。
+        applyDevicePush(sections.devicePush, applied, skipped, deferred)
     }
 
     private fun applyAppearance(section: AppearanceSection?, applied: MutableList<String>) {
@@ -561,7 +558,7 @@ class SettingsBackupCoordinator(
         section: NotificationCollectionSection?,
         applied: MutableList<String>,
         skipped: MutableList<String>,
-        deferred: MutableList<String>,
+        authorizationWrites: SettingsBackupAuthorizationWrites,
     ) {
         section ?: return
         val current = runCatching { notificationPolicy.snapshot() }.getOrNull()
@@ -569,30 +566,20 @@ class SettingsBackupCoordinator(
             skipped += "通知采集范围未导入：当前版本未装配通知采集。"
             return
         }
-        val fieldAccess = NotificationFieldAccess.valueOf(section.fieldAccess)
-        val mode = NotificationDeliveryMode.valueOf(section.mode)
-        if (current.packageIds.sorted() == section.packageIds.sorted() &&
-            current.fieldAccess == fieldAccess && current.mode == mode
-        ) {
-            applied += section.summary() + "（本机已是该值）"
+        if (current.packageIds.sorted() == section.packageIds.sorted()) {
+            applied += section.summary(context) + "（本机已是该值）"
             return
         }
         val outcome = notificationPolicy.update(
             NotificationPolicyUpdate(
                 expectedRevision = current.revision,
                 packageIds = section.packageIds,
-                fieldAccess = fieldAccess,
-                mode = mode,
-                // granted 传 null：读取授权只能由用户在本机确认，绝不因导入而改变。
-                granted = null,
             ),
         )
         when (outcome) {
             is NotificationPolicyUpdateOutcome.Accepted -> {
-                applied += section.summary()
-                // 换 revision 后，此前按旧策略采集、仍在队列里的通知不再满足投递条件。
-                // 这是不可撤销的，必须说清楚，而不是等用户发现通知没发出去。
-                deferred += "通知采集范围已更新；此前已采集、尚未发送的通知按旧策略记录，不会补发。"
+                authorizationWrites.recordNotificationCommit(current, outcome.snapshot)
+                applied += section.summary(context)
             }
             is NotificationPolicyUpdateOutcome.Rejected -> throw IllegalStateException(
                 if (outcome.reason == "REVISION_STALE") "通知采集范围保存时被其他操作修改，请重试。"
@@ -638,6 +625,7 @@ class SettingsBackupCoordinator(
         section: CapabilitiesSection?,
         applied: MutableList<String>,
         skipped: MutableList<String>,
+        authorizationWrites: SettingsBackupAuthorizationWrites,
     ) {
         section ?: return
         if (section.policies.isEmpty()) return
@@ -659,7 +647,7 @@ class SettingsBackupCoordinator(
             incoming = section.policies,
             installed = installed,
             current = configured,
-            baselineOf = grants::capabilityPolicy,
+            baselineOf = state::capabilityPolicy,
         )
         // 键里有作者指纹、Schema 摘要与风险等级；插件升级后会变化。这不是「已是最新」，
         // 而是「这条策略在本机没有对应声明」——必须让用户知道要手动重配，而不是静默算作已恢复。
@@ -671,7 +659,9 @@ class SettingsBackupCoordinator(
             if (merged.policies.isNotEmpty()) applied += "设备能力：${merged.policies.size} 项（本机已是该值）"
             return
         }
-        grants.updateCapabilityPolicies(changed)
+        check(authorizationWrites.commitCapabilities(state, changed)) {
+            context.getString(UiR.string.common_status_failed)
+        }
         applied += "设备能力：${changed.size} 项的授权模式与读取范围（总开关保持本机值）"
     }
 
@@ -684,8 +674,6 @@ class SettingsBackupCoordinator(
         val preferredGateway: String?,
         val agents: Map<String, String?>,
         val updates: AppUpdateChannel,
-        val notificationCollection: NotificationPolicySnapshot?,
-        val capabilityPolicies: Map<String, com.openandroidintelligence.kernel.CapabilityPolicy>,
         val organizations: List<OrganizationSnapshot>,
         val remoteOrganizations: List<Pair<ConversationScope, ConversationOrganization>>,
         val remoteOrigin: String?,
@@ -693,12 +681,9 @@ class SettingsBackupCoordinator(
         /**
          * 把各类权威写回快照值，返回**确认未恢复**的项目名称。
          *
-         * 返回空列表才等于「已恢复原状」：每一项都收集失败而不是笼统地 `isSuccess`。
-         * 典型场景是能力持有者在审计失败后留下 `LOCAL_AUTHORIZATION_UPDATE_INCOMPLETE`
-         * 拒绝屏障，后续替换会被它拒绝——那种情况必须如实报告，而不是吞掉异常后宣称已恢复。
-         * 同时也不绕开拒绝屏障（不直接改内存态）：屏障本身就是防止权限悄悄放开的保险。
+         * 授权类项目只能使用本次提交的版本回滚，拒绝屏障和并发更新继续生效。
          */
-        fun restore(): List<String> {
+        fun restore(authorizationWrites: SettingsBackupAuthorizationWrites): List<String> {
             val failed = mutableListOf<String>()
             fun attempt(label: String, action: () -> Unit) {
                 if (runCatching(action).isFailure) failed += label
@@ -718,14 +703,7 @@ class SettingsBackupCoordinator(
                 DebouncePreferences(context).restore(debounce)
                 runtimeRefresh?.reloadDebounceSettings()
             }
-            attempt("连接地址") {
-                remoteOrigin?.let { remoteRuntime?.saveLoginOrigin(it) }
-                if (remoteRuntime == null) {
-                    val written = if (preferredGateway == null) LoginGatewayPrefill.clear(context)
-                    else LoginGatewayPrefill.write(context, preferredGateway)
-                    check(written) { "PREFERRED_GATEWAY_PERSISTENCE_FAILED" }
-                }
-            }
+            attempt("连接地址", ::restoreConnection)
             attempt("Agent 选择") {
                 agents.forEach { (profileId, agentId) -> profiles.saveSelectedEndpoint(profileId, agentId) }
             }
@@ -734,27 +712,25 @@ class SettingsBackupCoordinator(
                     "UPDATE_CHANNEL_PERSISTENCE_FAILED"
                 }
             }
-            // 通知采集范围只恢复「设置值」，不承诺恢复投递能力：换 revision 之后，
-            // 排队记录的 captureRevision 已不匹配，回滚策略也无法让它们重新可投递。
-            // 这一步仍要执行（否则白名单/字段访问会停在导入值），但不计入「完全恢复」。
-            notificationCollection?.let { previous ->
-                attempt("通知采集范围") {
-                    val outcome = notificationPolicy.update(
-                        NotificationPolicyUpdate(
-                            expectedRevision = notificationPolicy.snapshot().revision,
-                            packageIds = previous.packageIds,
-                            fieldAccess = previous.fieldAccess,
-                            mode = previous.mode,
-                        ),
-                    )
-                    check(outcome is NotificationPolicyUpdateOutcome.Accepted) { "NOTIFICATION_POLICY_RESTORE_FAILED" }
-                }
+            attempt("通知采集范围") { check(authorizationWrites.restoreNotificationCollection()) }
+            attempt("设备能力策略") { check(authorizationWrites.restoreCapabilities()) }
+            restoreOrganizations(::attempt)
+            attempt("会话列表刷新") {
+                runtimeRefresh?.refreshThreads()
             }
-            if (capabilityPolicies.isNotEmpty() || grants.state.value?.capabilityPolicies != capabilityPolicies) {
-                attempt("设备能力策略") {
-                    grants.replaceCapabilityPolicies(capabilityPolicies)
-                }
+            return failed.distinct()
+        }
+
+        private fun restoreConnection() {
+            remoteOrigin?.let { remoteRuntime?.saveLoginOrigin(it) }
+            if (remoteRuntime == null) {
+                val written = if (preferredGateway == null) LoginGatewayPrefill.clear(context)
+                else LoginGatewayPrefill.write(context, preferredGateway)
+                check(written) { "PREFERRED_GATEWAY_PERSISTENCE_FAILED" }
             }
+        }
+
+        private fun restoreOrganizations(attempt: (String, () -> Unit) -> Unit) {
             organizations.forEach { previous ->
                 attempt(context.getString(UiR.string.conv_browser_sort_cd)) {
                     val store = organizationStore(previous.scope)
@@ -767,10 +743,6 @@ class SettingsBackupCoordinator(
             remoteOrganizations.forEach { (local, organization) ->
                 attempt(context.getString(UiR.string.conv_browser_sort_cd)) { remoteRuntime?.updateLocalOrganization(local, organization) }
             }
-            attempt("会话列表刷新") {
-                runtimeRefresh?.refreshThreads()
-            }
-            return failed.distinct()
         }
     }
 
@@ -787,8 +759,6 @@ class SettingsBackupCoordinator(
         preferredGateway = LoginGatewayPrefill.read(context),
         agents = if (remoteRuntime == null) profiles.list().associate { it.localProfileId to it.selectedEndpointId } else emptyMap(),
         updates = appUpdates.readChannel(),
-        notificationCollection = runCatching { notificationPolicy.snapshot() }.getOrNull(),
-        capabilityPolicies = grants.state.value?.capabilityPolicies.orEmpty(),
         organizations = if (remoteRuntime == null) captureOrganizations() else emptyList(),
         remoteOrganizations = remoteRuntime?.let { remote -> remote.localOrganizationScopes().map { it to remote.readLocalOrganization(it) } }.orEmpty(),
         remoteOrigin = remoteRuntime?.loginOrigin(),
@@ -842,37 +812,6 @@ class SettingsBackupCoordinator(
     }
 }
 
-/** 能力策略合并的结果：可写回的策略，以及在本机没有对应声明的条数。 */
-internal data class MergedCapabilityPolicies(
-    val policies: Map<String, com.openandroidintelligence.kernel.CapabilityPolicy>,
-    val unmatched: Int,
-)
-
-/**
- * 把备份里的能力策略合并到本机现值上。
- *
- * 两条不可动摇的规则：
- * 1. 只写回本机**真实存在**的声明（`installed`），文件里多出来的键不创建条目；
- * 2. 本机基线**必须来自授权权威**（`baselineOf`）。没有显式条目的能力在
- *    `PairingGrantStateHolder.capabilityPolicy()` 里是 `CapabilityPolicy()`（`enabled = true`），
- *    能否真正执行由既有的原语授权检查决定。若在这里自己造一个 `enabled = false`，
- *    导入会把「默认开启」的能力悄悄关掉，与「总开关沿用本机值」的承诺正好相反。
- */
-internal fun mergeCapabilityPolicies(
-    incoming: Map<String, CapabilityPolicyValue>,
-    installed: Set<String>,
-    current: Map<String, com.openandroidintelligence.kernel.CapabilityPolicy>,
-    baselineOf: (String) -> com.openandroidintelligence.kernel.CapabilityPolicy,
-): MergedCapabilityPolicies {
-    val policies = mutableMapOf<String, com.openandroidintelligence.kernel.CapabilityPolicy>()
-    var unmatched = 0
-    incoming.forEach { (key, value) ->
-        if (key !in installed) { unmatched++; return@forEach }
-        policies[key] = value.appliedTo(current[key] ?: baselineOf(key))
-    }
-    return MergedCapabilityPolicies(policies, unmatched)
-}
-
 /**
  * 去掉 URL 里的 user-info，返回可安全写进备份文件的地址；无法安全处理时返回 null。
  *
@@ -903,7 +842,7 @@ private fun PushConfiguration.importing(section: DevicePushSection): PushConfigu
     notifications = notifications.copy(
         scope = notifications.scope.copy(
             packageIds = section.scope.packageIds.toSet(),
-            includeContent = section.scope.notificationContent,
+            keywords = section.scope.notificationKeywords.toSet(),
         ),
     ),
     sms = sms.copy(
@@ -911,7 +850,6 @@ private fun PushConfiguration.importing(section: DevicePushSection): PushConfigu
             senderAddresses = section.scope.senderAddresses.toSet(),
             mode = com.openandroidintelligence.kernel.SmsScopeMode.valueOf(section.scope.smsScopeMode),
             keywords = section.scope.smsKeywords.toSet(),
-            includeContent = section.scope.smsContent,
         ),
     ),
     retentionHours = section.retentionHours,

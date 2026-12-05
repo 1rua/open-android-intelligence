@@ -3,9 +3,11 @@ package com.openandroidintelligence.conversation.workbench
 import android.os.SystemClock
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
+import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 
 /**
  * 执行过程耗时记录器。
@@ -15,8 +17,8 @@ import androidx.compose.runtime.staticCompositionLocalOf
  *   状态变为结束后结算一次；没有观察到开始的步骤 [durationOf] 返回 null，
  *   标题因此省略耗时，绝不编造。
  * - **会话级生命周期**：由宿主在会话级 `remember`，通过 [LocalExecutionTiming] 下发，
- *   保证实时卡片收进聚合面板时耗时状态不丢。
- * - **不持久化**：换成正式 id 或重建会话后耗时归零，这是既有 key 语义。
+ *   同一过程卡及其子卡共享已经观察到的耗时。
+ * - **不持久化**：重建会话后重新观察。时间线会为同一原生调用的身份升级保留计时键。
  */
 class ExecutionTimingStore(
     private val clock: () -> Long = { SystemClock.elapsedRealtime() },
@@ -94,8 +96,20 @@ class ExecutionTimingStore(
  */
 val LocalExecutionTiming = staticCompositionLocalOf<ExecutionTimingStore?> { null }
 
+/** 观察当前组合中步骤的运行区间，离开组合时结算。 */
+@Composable
+internal fun ObserveExecutionTiming(timingKey: String?, running: Boolean) {
+    val timing = LocalExecutionTiming.current ?: return
+    if (timingKey == null) return
+    LaunchedEffect(timing, timingKey, running) { timing.observe(timingKey, running) }
+    DisposableEffect(timing, timingKey) { onDispose { timing.settleOnDispose(timingKey) } }
+}
+
+internal fun TimelineBlock.ToolCallBlock.isRunningForDisplay(streaming: Boolean): Boolean =
+    executionStatus == NativeExecutionStatus.RUNNING || executionStatus == null && isRunning && streaming
+
 /**
- * 会话级耗时记录器：id 变化时重建，同一会话内的实时卡片与聚合面板共享观察结果。
+ * 会话级耗时记录器：会话 ID 变化时重建，同一会话内的过程卡与子卡共享观察结果。
  */
 @Composable
 fun rememberExecutionTimingStore(threadId: String?): ExecutionTimingStore {

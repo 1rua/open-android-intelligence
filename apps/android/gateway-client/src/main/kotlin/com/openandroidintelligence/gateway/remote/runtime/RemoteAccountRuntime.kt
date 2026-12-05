@@ -7,7 +7,6 @@ import com.openandroidintelligence.gateway.remote.authproduction.RemoteCredentia
 import com.openandroidintelligence.gateway.remote.identity.*
 import com.openandroidintelligence.gateway.remote.network.*
 import com.openandroidintelligence.gateway.remote.rpc.*
-import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -60,6 +59,7 @@ class RemoteAccountRuntime(
     )
     val dataConnectionClosures = mutableDataConnectionClosures.asSharedFlow()
     private val store = RemoteIdentityStore(vault, protector)
+    private val pushClient = RemotePushClientConnection(context, vault, store, ::server)
     private val lifecycle = Mutex()
     private val mutableHostStandby = MutableStateFlow(false)
     val hostStandby = mutableHostStandby.asStateFlow()
@@ -352,6 +352,9 @@ class RemoteAccountRuntime(
         requireActive(active)
         if (selectionGeneration.get() != selection) throw RemoteRpcException("CONNECTION_REPLACED", RemoteDeliveryOutcome.NOT_SENT)
     }
+    suspend fun <T> withPushHost(account: RemoteActiveAccount, hostId: String, action: suspend (RemotePushPeerChannel) -> T): T =
+        pushClient.withHost(account, hostId, action)
+
     private suspend fun connectSelected(active: RemoteActiveAccount, hostDeviceId: String, selection: Long): RemoteRpcChannel {
         currentCoroutineContext().ensureActive(); requireSelection(active, selection)
         val peer = authorize(active, RemoteRole.CLIENT, hostDeviceId, RemoteRole.HOST)
@@ -364,11 +367,9 @@ class RemoteAccountRuntime(
         return try {
             val opened = service.connect(peer).also { channel = it }
             currentCoroutineContext().ensureActive(); requireSelection(active, selection)
-            val profile = probeCapabilities(opened)
+            val described = opened.withRemoteCapabilities()
             currentCoroutineContext().ensureActive(); requireSelection(active, selection)
-            object : RemoteRpcChannel by opened {
-                override val capabilities = profile.capabilities
-                override val workspaceTypes = profile.workspaceTypes
+            object : RemoteRpcChannel by described {
                 override suspend fun close() {
                     try {
                         opened.close()
@@ -385,7 +386,10 @@ class RemoteAccountRuntime(
     private fun peerClosed(connection: RemoteRpcConnectionScope, code: String) {
         peers.computeIfPresent(connection.connectionId) { _, peer -> peer.takeUnless { it.scope == connection } }
         mutableDataConnectionClosures.tryEmit(RemoteDataConnectionClosure(connection, safeRoleErrorCode(code, "TRANSPORT_CLOSED")))
-        hostHandler?.connectionClosed(connection)
+        runCatching { hostHandler?.connectionClosed(connection) }.onFailure { failure ->
+            failure.rethrowRemoteFatalOrCancellation()
+            android.util.Log.w(RemoteHostControl.TAG, "PEER_CLEANUP_FAILED")
+        }
     }
     fun authenticatedPeer(connectionId: String): AuthenticatedRemotePeer = peers[connectionId] ?: throw RemoteRpcException("CONNECTION_BINDING_MISMATCH")
     suspend fun logout() {
@@ -394,6 +398,7 @@ class RemoteAccountRuntime(
         lifecycle.withLock { revokeLocal() }
     }
     private fun revokeLocal() {
+        pushClient.cancel()
         var old = mutableAccount.value
         val closingHost = synchronized(selectionLock) {
             hostRegistrationRecoveryJob?.cancel(); hostRegistrationRecoveryJob = null; hostRegistrationRecoveryEpoch = null
@@ -510,6 +515,7 @@ class RemoteAccountRuntime(
                             true
                         }
                         if (online) {
+                            android.util.Log.d("OAI-Remote-Client", "CONTROL_ONLINE")
                             retryAttempt = 0
                             wake.clear()
                             refreshedAfterRejection = false
@@ -517,6 +523,7 @@ class RemoteAccountRuntime(
                         }
                         // 握手确认后也可能立即被接管，是否重连由该连接的首次关闭原因决定。
                         failureCode = safeClientErrorCode(ended.await(), "TRANSPORT_CLOSED")
+                        android.util.Log.d("OAI-Remote-Client", "CONTROL_CLOSED $failureCode")
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (error: Throwable) {
@@ -578,9 +585,7 @@ class RemoteAccountRuntime(
     }
 
     /** 带 ±20% 对称抖动的 1、2、4…30 秒退避；随机源可注入以保证测试确定性。 */
-    private fun nextClientRetryDelay(attempt: Int): Long {
-        return reconnectPolicy.delayMs(attempt, reconnectRandom)
-    }
+    private fun nextClientRetryDelay(attempt: Int): Long = reconnectPolicy.delayMs(attempt, reconnectRandom)
 
     private fun wakeClientReconnect(forceImmediate: Boolean) {
         if (forceImmediate || mutableState.value != RemoteAccountConnectionState.CONNECTED) {
@@ -1043,23 +1048,5 @@ class RemoteAccountRuntime(
             if (updated !== current) store.save(identityScope, updated)
         }
         requireActive(active); return descriptor
-    }
-    private data class CapabilityProfile(val capabilities: Set<String>, val workspaceTypes: List<JsonValue.JObject>)
-    private suspend fun probeCapabilities(channel: RemoteRpcChannel): CapabilityProfile {
-        val describe = channel.invoke("harness.transport.describe", obj()).objectValue()
-        val values = describe.arrayValue("capabilities")
-        if (values.size > 128) throw RemoteRpcException("INVALID_MESSAGE")
-        val capabilities = values.map {
-            (it as? JsonValue.JString)?.value?.takeIf(String::isNotBlank) ?: throw RemoteRpcException("INVALID_MESSAGE")
-        }.toSet()
-        if (capabilities.size != values.size || "harness.remote.v1" in capabilities && "harness.remote.v3" in capabilities) throw RemoteRpcException("INVALID_MESSAGE")
-        val workspaceTypes = describe.fields.firstOrNull { it.first == "workspaceTypes" }?.second?.let { value ->
-            val rows = (value as? JsonValue.JArray)?.items ?: throw RemoteRpcException("INVALID_MESSAGE")
-            if (rows.size > 32) throw RemoteRpcException("INVALID_MESSAGE")
-            rows.map { it.objectValue().also { row ->
-                row.requiredText("id"); row.requiredText("name"); row.requiredText("capability"); row.booleanValue("available")
-            } }
-        } ?: emptyList()
-        return CapabilityProfile(capabilities, workspaceTypes)
     }
 }

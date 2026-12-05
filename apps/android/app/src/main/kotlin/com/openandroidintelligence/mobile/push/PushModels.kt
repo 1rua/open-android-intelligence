@@ -1,55 +1,64 @@
 package com.openandroidintelligence.mobile.push
 
+import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.gateway.schema.JsonFields
+import com.openandroidintelligence.kernel.SmsScopeMatcher
 import com.openandroidintelligence.kernel.SmsScopeMode
 
-/** Names are deliberately absent: a display name is never a routing authority. */
-data class PushEndpoint(
-    val coreInstanceId: String,
-    val accountScope: String,
-    val endpointId: String,
-    val generation: Long?,
-    val remoteTarget: RemotePushTarget? = null,
-) {
-    init {
-        listOf(coreInstanceId, accountScope, endpointId).forEach {
-            require(it.isNotBlank() && it.length <= 256) { "PUSH_ENDPOINT_INVALID" }
-        }
-        require(if (remoteTarget == null) generation != null && generation > 0 else generation == null) { "PUSH_ENDPOINT_GENERATION_INVALID" }
-        if (remoteTarget != null) require(coreInstanceId == remoteTarget.origin && accountScope == remoteTarget.accountId &&
-            endpointId == com.openandroidintelligence.gateway.schema.Json.sha256(remoteTarget.encode())) {
-            "PUSH_REMOTE_ENDPOINT_MISMATCH"
-        }
-    }
+/** 投递端点由完整的 Remote 会话身份确定。 */
+data class PushEndpoint(val remoteTarget: RemotePushTarget)
+
+private fun Set<PushEndpoint>.requireOneSessionPerAgent() {
+    val agents = map { it.remoteTarget.agentKey }
+    require(agents.size == agents.toSet().size) { "PUSH_MULTIPLE_SESSIONS_PER_AGENT" }
 }
 
 data class NotificationPushScope(
     val packageIds: Set<String> = emptySet(),
-    val includeContent: Boolean = true,
+    val keywords: Set<String> = emptySet(),
 ) {
-    init { require(packageIds.all { it.isNotBlank() && it.length <= 256 }) }
-    internal fun frozen() = copy(packageIds = packageIds.toSet())
+    init {
+        require(packageIds.all { it.isNotBlank() && it.length <= 256 })
+        require(keywords.all(String::isNotBlank))
+    }
+    internal fun matches(packageId: String?, title: String?, body: String?): Boolean =
+        packageId in packageIds && (keywords.isEmpty() || keywords.any { keyword ->
+            title.orEmpty().contains(keyword, ignoreCase = true) || body.orEmpty().contains(keyword, ignoreCase = true)
+        })
+
+    internal fun frozen() = copy(packageIds = packageIds.toSet(), keywords = keywords.toSet())
 }
 
 data class SmsPushScope(
     val senderAddresses: Set<String> = emptySet(),
-    val allSenders: Boolean = senderAddresses.isEmpty(),
-    val includeContent: Boolean = true,
-    val mode: SmsScopeMode = if (allSenders) SmsScopeMode.ALL else SmsScopeMode.PHONE_NUMBERS,
+    val mode: SmsScopeMode = if (senderAddresses.isEmpty()) SmsScopeMode.ALL else SmsScopeMode.PHONE_NUMBERS,
     val keywords: Set<String> = emptySet(),
 ) {
     init {
-        require(senderAddresses.size <= 256 && senderAddresses.all { it.isNotBlank() && it.length <= 256 })
-        require(keywords.size <= 256 && keywords.all { it.isNotBlank() && it.length <= 256 })
+        require(senderAddresses.validSmsPushFilters() && keywords.validSmsPushFilters())
     }
+    internal fun matchedKeywordProof(sms: PushSms): Set<String> {
+        if (mode != SmsScopeMode.KEYWORDS) return emptySet()
+        return SmsScopeMatcher.matchingKeywords(sms.body, keywords) + sms.matchedKeywords.filter { matched ->
+            keywords.any { it.equals(matched, ignoreCase = true) }
+        }
+    }
+
     internal fun frozen() = copy(senderAddresses = senderAddresses.toSet(), keywords = keywords.toSet())
 }
+
+private fun Set<String>.validSmsPushFilters() = size <= MAX_SMS_PUSH_FILTER_ENTRIES &&
+    all { it.isNotBlank() && it.length <= MAX_SMS_PUSH_FILTER_ENTRY_LENGTH }
 
 data class NotificationPushSettings(
     val enabled: Boolean = false,
     val scope: NotificationPushScope = NotificationPushScope(),
     val endpoints: Set<PushEndpoint> = emptySet(),
 ) {
-    init { require(endpoints.size <= MAX_PUSH_ENDPOINTS) }
+    init {
+        require(endpoints.size <= MAX_PUSH_ENDPOINTS)
+        endpoints.requireOneSessionPerAgent()
+    }
     internal fun frozen() = copy(scope = scope.frozen(), endpoints = endpoints.toSet())
 }
 
@@ -58,11 +67,14 @@ data class SmsPushSettings(
     val scope: SmsPushScope = SmsPushScope(),
     val endpoints: Set<PushEndpoint> = emptySet(),
 ) {
-    init { require(endpoints.size <= MAX_PUSH_ENDPOINTS) }
+    init {
+        require(endpoints.size <= MAX_PUSH_ENDPOINTS)
+        endpoints.requireOneSessionPerAgent()
+    }
     internal fun frozen() = copy(scope = scope.frozen(), endpoints = endpoints.toSet())
 }
 
-/** Installation-owned settings. No pairing, account, or Core selects a storage partition. */
+/** 配置由本机安装持有，存储位置与远端账号无关。 */
 data class PushConfiguration(
     val notifications: NotificationPushSettings = NotificationPushSettings(),
     val sms: SmsPushSettings = SmsPushSettings(),
@@ -79,6 +91,41 @@ data class PushConfiguration(
 }
 
 enum class PushKind { NOTIFICATION, SMS }
+
+/** 查询和事件回调绑定开始采集时的安装决定、登录与推送配置。 */
+@ConsistentCopyVisibility
+data class PushCollectionRevision internal constructor(val installation: Long, val login: Long, val configuration: Long)
+
+/** 限定本轮可以打开系统数据源的类型和应用。 */
+internal fun PushConfiguration.allowsCollection(kind: PushKind, packageName: String?, accountPermits: (PushEndpoint) -> Boolean): Boolean =
+    endpointsFor(kind).any(accountPermits) && when (kind) {
+        PushKind.NOTIFICATION -> notifications.scope.packageIds.let { packages ->
+            if (packageName == null) packages.isNotEmpty() else packageName in packages
+        }
+        PushKind.SMS -> sms.scope.let { SmsScopeMatcher.hasConditions(it.mode, it.senderAddresses, it.keywords) }
+    }
+
+/** 已入队正文也必须满足当前目标类型的独立筛选。 */
+internal fun PushConfiguration.permitsQueued(queued: QueuedPushEvent): Boolean {
+    val payload = JsonFields.obj(Json.parse(queued.event.payloadJson)) ?: throw PushStateUnavailable()
+    val record = JsonFields.obj(JsonFields.field(payload, "record")) ?: throw PushStateUnavailable()
+    return when (queued.event.kind) {
+        PushKind.NOTIFICATION -> notifications.let { settings ->
+            settings.enabled && settings.scope.matches(
+                JsonFields.string(record, "packageName"), JsonFields.string(record, "title"), JsonFields.string(record, "body"),
+            )
+        }
+        PushKind.SMS -> sms.let { settings ->
+            settings.enabled && SmsScopeMatcher.matches(settings.scope.mode, settings.scope.senderAddresses, settings.scope.keywords,
+                JsonFields.string(record, "senderAddress"), JsonFields.string(record, "body"), queued.smsMatchedKeywords)
+        }
+    }
+}
+
+internal fun PushConfiguration.endpointsFor(kind: PushKind) = when (kind) {
+    PushKind.NOTIFICATION -> if (notifications.enabled) notifications.endpoints else emptySet()
+    PushKind.SMS -> if (sms.enabled) sms.endpoints else emptySet()
+}
 
 data class PushNotification(
     val notificationKey: String,
@@ -129,7 +176,7 @@ data class PushRevocation(val endpoint: PushEndpoint, val eventIds: Set<String>)
     internal fun frozen() = copy(eventIds = eventIds.toSet())
 }
 
-enum class PushReceiptState { ACCEPTED, CONSUMED, MISSING, RETRY }
+enum class PushReceiptState { ACCEPTED, CONSUMED, RETRY }
 
 data class PushReceipt(
     val endpoint: PushEndpoint,
@@ -138,30 +185,20 @@ data class PushReceipt(
     val state: PushReceiptState,
 )
 
-/** Discovery never changes local consent. REVOKED needs positive, irreversible route evidence. */
-enum class EndpointVerification { VALID, UNAVAILABLE, REVOKED }
+/** 目标暂不可用时保留本机配置和队列。 */
+enum class EndpointVerification { VALID, UNAVAILABLE }
 
-internal fun PushEndpoint.replaces(previous: PushEndpoint): Boolean =
-    coreInstanceId == previous.coreInstanceId && accountScope == previous.accountScope &&
-        remoteTarget == null && previous.remoteTarget == null && endpointId == previous.endpointId &&
-        generation != null && previous.generation != null && generation > previous.generation
-
-/**
- * Authenticated Core adapter, implemented by the production composition root.
- * verifyEndpoint must validate the complete stable key against the CURRENT login/connection.
- * send/poll must call stillAuthorized immediately before EACH actual HTTP attempt, including
- * session refresh/replay. They must cooperate with coroutine cancellation.
- * CONSUMED means an authenticated receiver ACK, never HTTP 2xx acceptance.
- */
+/** 按当前授权通知原会话或核对原回执。只有收件方 ACK 表示已消费。 */
 interface PushTransport {
     suspend fun verifyEndpoint(endpoint: PushEndpoint): EndpointVerification
     suspend fun send(delivery: PushDelivery, stillAuthorized: () -> Boolean): PushReceipt
     suspend fun poll(delivery: PushDelivery, deliveryId: String, stillAuthorized: () -> Boolean): PushReceipt
 }
 
-/** Must reflect current Android system permission/special-access state, never remote grants. */
+/** 反映本机访问决定。决策可变的来源同时报告安装策略的变更版本。 */
 fun interface PushSystemAccess {
     fun isGranted(kind: PushKind): Boolean
+    fun authorizationRevision(kind: PushKind): Long? = 0L.takeIf { isGranted(kind) }
 }
 
 data class PushSmsCursor(val providerId: Long, val receivedAtEpochMs: Long) : Comparable<PushSmsCursor> {
@@ -204,6 +241,8 @@ data class PushDeliveryResult(
     val paused: Boolean,
 )
 
+internal const val MAX_SMS_PUSH_FILTER_ENTRIES = 256
+internal const val MAX_SMS_PUSH_FILTER_ENTRY_LENGTH = 256
 internal const val MAX_PUSH_ENDPOINTS = 32
 internal const val MAX_PUSH_RECIPIENTS = MAX_PUSH_ENDPOINTS * 2
 internal const val MAX_PUSH_SEEN_EVENTS = 16_384
@@ -239,3 +278,7 @@ internal data class PushStoredState(
     val remoteRecipients: Map<PushEndpoint,RemotePushRecipientBinding> = emptyMap(),
     val authorizationGeneration: Long = 0,
 )
+
+internal fun PushReceipt.matches(delivery: PushDelivery, pendingId: String?): Boolean =
+    endpoint == delivery.endpoint && eventId == delivery.event.eventId && deliveryId.isNotBlank() &&
+        deliveryId.toByteArray().size <= 512 && (pendingId == null || deliveryId == pendingId)

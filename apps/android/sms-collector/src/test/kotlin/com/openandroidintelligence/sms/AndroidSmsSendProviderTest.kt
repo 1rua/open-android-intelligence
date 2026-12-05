@@ -4,10 +4,8 @@ import android.app.Activity
 import com.openandroidintelligence.capability.SmsSendRequest
 import com.openandroidintelligence.capability.SmsSendStatus
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
-import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -19,16 +17,15 @@ class AndroidSmsSendProviderTest {
         val provider = AndroidSmsSendProvider(portFactory = {
             object : SmsSendPort {
                 override fun divideMessage(text: String) = listOf("a", "b", "c")
-                override fun sendMultipartTextMessage(recipient: String, parts: List<String>, beforeSystemEffect: SmsSendBeforeSystemEffect, callback: SmsSegmentCallback): AutoCloseable {
-                    beforeSystemEffect.check()
-                    sent += parts
+                override fun sendMultipartTextMessage(recipient: String, parts: List<String>, effectAuthority: SmsSendEffectAuthority, callback: SmsSegmentCallback): AutoCloseable {
+                    effectAuthority.submit { sent += parts }
                     parts.indices.forEach { callback.onResult(it, Activity.RESULT_OK) }
                     return AutoCloseable { }
                 }
             }
         })
 
-        val result = provider.send(SmsSendRequest(2, "+15550001", "secret")) { }
+        val result = provider.send(SmsSendRequest(2, "+15550001", "secret")) { it() }
 
         assertEquals(SmsSendStatus.SENT, result.status)
         assertEquals(3, result.segmentCount)
@@ -43,16 +40,15 @@ class AndroidSmsSendProviderTest {
         val provider = AndroidSmsSendProvider(portFactory = {
             object : SmsSendPort {
                 override fun divideMessage(text: String) = listOf("a", "b")
-                override fun sendMultipartTextMessage(recipient: String, parts: List<String>, beforeSystemEffect: SmsSendBeforeSystemEffect, callback: SmsSegmentCallback): AutoCloseable {
-                    beforeSystemEffect.check()
-                    sends++
+                override fun sendMultipartTextMessage(recipient: String, parts: List<String>, effectAuthority: SmsSendEffectAuthority, callback: SmsSegmentCallback): AutoCloseable {
+                    effectAuthority.submit { sends++ }
                     callback.onResult(0, Activity.RESULT_OK)
                     return AutoCloseable { closed++ }
                 }
             }
         }, timeoutMs = 20)
 
-        val result = provider.send(SmsSendRequest(0, "+15550002", "secret")) { }
+        val result = provider.send(SmsSendRequest(0, "+15550002", "secret")) { it() }
 
         assertEquals(SmsSendStatus.OUTCOME_UNKNOWN, result.status)
         assertEquals("OUTCOME_UNKNOWN", result.failureCode)
@@ -64,16 +60,15 @@ class AndroidSmsSendProviderTest {
     @Test fun mixed_segment_results_are_not_reported_as_whole_message_sent() = runBlocking {
         val provider = AndroidSmsSendProvider { object : SmsSendPort {
             override fun divideMessage(text: String) = listOf("a", "b")
-            override fun sendMultipartTextMessage(recipient: String, parts: List<String>, beforeSystemEffect: SmsSendBeforeSystemEffect,
+            override fun sendMultipartTextMessage(recipient: String, parts: List<String>, effectAuthority: SmsSendEffectAuthority,
                 callback: SmsSegmentCallback): AutoCloseable {
-                beforeSystemEffect.check()
-                callback.onResult(0, Activity.RESULT_OK)
+                effectAuthority.submit { callback.onResult(0, Activity.RESULT_OK) }
                 callback.onResult(0, 999)
                 callback.onResult(1, 3)
                 return AutoCloseable { }
             }
         } }
-        val result = provider.send(SmsSendRequest(2, "+15550004", "secret")) { }
+        val result = provider.send(SmsSendRequest(2, "+15550004", "secret")) { it() }
         assertEquals(SmsSendStatus.FAILED, result.status)
         assertEquals(1, result.sentSegments)
         assertEquals(1, result.failedSegments)
@@ -85,9 +80,9 @@ class AndroidSmsSendProviderTest {
         val started = CompletableDeferred<Unit>()
         val provider = AndroidSmsSendProvider { object : SmsSendPort {
             override fun divideMessage(text: String) = listOf("a")
-            override fun sendMultipartTextMessage(recipient: String, parts: List<String>, beforeSystemEffect: SmsSendBeforeSystemEffect,
+            override fun sendMultipartTextMessage(recipient: String, parts: List<String>, effectAuthority: SmsSendEffectAuthority,
                 callback: SmsSegmentCallback): AutoCloseable {
-                beforeSystemEffect.check(); effects++; started.complete(Unit)
+                effectAuthority.submit { effects++; started.complete(Unit) }
                 return AutoCloseable { closed++ }
             }
         } }
@@ -96,7 +91,7 @@ class AndroidSmsSendProviderTest {
         } }.isFailure)
         assertEquals(0, effects)
         var result: com.openandroidintelligence.capability.SmsSendResult? = null
-        val sending = async { provider.send(SmsSendRequest(2, "+15550005", "secret")) { }.also { result = it } }
+        val sending = async { provider.send(SmsSendRequest(2, "+15550005", "secret")) { it() }.also { result = it } }
         started.await(); sending.cancel(); runCatching { sending.await() }
         assertEquals(SmsSendStatus.OUTCOME_UNKNOWN, result?.status)
         assertEquals(1, effects); assertEquals(1, closed)
@@ -108,15 +103,15 @@ class AndroidSmsSendProviderTest {
         val provider = AndroidSmsSendProvider(portFactory = {
             object : SmsSendPort {
                 override fun divideMessage(text: String) = listOf("a")
-                override fun sendMultipartTextMessage(recipient: String, parts: List<String>, beforeSystemEffect: SmsSendBeforeSystemEffect, callback: SmsSegmentCallback): AutoCloseable {
-                    beforeSystemEffect.check()
-                    callback.onResult(0, Activity.RESULT_OK)
+                override fun sendMultipartTextMessage(recipient: String, parts: List<String>, effectAuthority: SmsSendEffectAuthority, callback: SmsSegmentCallback): AutoCloseable {
+                    effectAuthority.submit { callback.onResult(0, Activity.RESULT_OK) }
                     return AutoCloseable { }
                 }
             }
         })
-        val result = provider.send(SmsSendRequest(1, "+15550003", "secret")) {
+        val result = provider.send(SmsSendRequest(1, "+15550003", "secret")) { submit ->
             checks++
+            submit()
         }
         assertEquals(1, checks)
         assertEquals(SmsSendStatus.SENT, result.status)

@@ -1,6 +1,6 @@
 # DSH Remote 手机操控协议与工具参考
 
-本文档汇总 PR #190 确立的 `ds-harness-remote` 手机操控精确操作名、MCP 工具映射、插件参数 Schema 及常见错误码。所有字段名与约束均与手机端 `ControlRequestParser`、`PhoneControlBus`、`oai-android-mcp` 和 `plugins/schemas/*.json` 对齐。
+本文档汇总 `ds-harness-remote` 手机操作名、MCP 工具映射、插件参数与错误码。2026-12-04 的短信发送和推送规则见 [OAI 手机控制 RPC v1](../../../../docs/contracts/oai-control-rpc-v1.md)。运行时使用目标手机实际暴露的能力版本和回执。
 
 ---
 
@@ -75,15 +75,18 @@ ui.tap --request-id f4b76bb2-d134-419f-a948-65059486660b {"snapshotId":"snapshot
 
 | MCP 工具 / 场景 | `pluginId` | `capabilityId` | `method` | `params` Schema（`additionalProperties: false`） |
 | --- | --- | --- | --- | --- |
-| `android_query_sms` | `org.openandroidintelligence.sms` | `org.openandroidintelligence.sms.query@1.0.0` | `query` | `limit` (1..100)、`query` (<=2048)、`receivedAfter` (ISO date-time)、`senders` (string[], <=100 项) |
-| `android_read_notifications` | `org.openandroidintelligence.notifications` | `org.openandroidintelligence.notifications.query@1.0.0` | `query` | `limit` (1..100)、`query` (<=2048)、`receivedAfter` (ISO date-time)、`packageIds` (包名数组, <=100 项) |
+| `android_query_sms` | `org.openandroidintelligence.sms` | `org.openandroidintelligence.sms.query@1.0.0` | `query` | `limit` (1..100)、`query` (<=2048)、`receivedAfter` (ISO date-time)、`senders` (string[], <=100 项)。读取取决于 `READ_SMS` 和本机查询许可，返回正文 |
+| `android_read_notifications` | `org.openandroidintelligence.notifications` | `org.openandroidintelligence.notifications.query@1.0.0` | `query` | `limit` (1..100)、`query` (<=2048)、`receivedAfter` (ISO date-time)、`packageIds` (包名数组, <=100 项)。系统通知使用权及本机读取白名单生效，返回标题和正文 |
 | `android_query_call_log` | `org.openandroidintelligence.call-log` | `org.openandroidintelligence.call-log.query@1.0.0` | `query` | `limit` (1..100)、`query` (<=2048)、`receivedAfter` (ISO date-time)、`directions` (`incoming` \| `outgoing` \| `missed`, <=3 项去重) |
-| `android_send_sms` | `org.openandroidintelligence.sms` | `org.openandroidintelligence.sms.send@1.0.0` | `send` | **必选** `subscriptionId` (>=0 整数)、`recipient` (1..256)、`text` (1..65535)；强制本机确认，缺失回执记为 `outcome_unknown` |
-| `android_invoke_capability`（定时短信） | `org.openandroidintelligence.sms` | `org.openandroidintelligence.sms.schedule@1.0.0` | `schedule` | **必选** `operation: "schedule"`、`runAt` (date-time)、`query` (`{ limit?, query?, receivedAfter? }`) |
-| `android_invoke_capability`（查定时任务） | `org.openandroidintelligence.sms` | `org.openandroidintelligence.sms.job-status@1.0.0` | `job-status` | **必选** `operation: "job-status"`、`jobId` (`^[A-Za-z0-9._~-]{1,128}$`) |
-| `android_invoke_capability`（取消定时） | `org.openandroidintelligence.sms` | `org.openandroidintelligence.sms.cancel@1.0.0` | `cancel` | **必选** `operation: "cancel"`、`jobId` (`^[A-Za-z0-9._~-]{1,128}$`) |
+| `android_send_sms` | `org.openandroidintelligence.sms` | `org.openandroidintelligence.sms.send` 加目录返回的 `@version` | `send` | 必选 `recipient` (1..256)、`text` (1..65535)，可选 `subscriptionId` (0..2147483646 的整数) |
 
 > 注意：`org.openandroidintelligence.screen-reader`、`screen-capture`、`screen-control` 不能通过 `plugin.invoke` 调用，必须走第 2.2 节的 `ui.*` 原生控制操作。
+
+### 3.2 短信发送
+
+提供 `subscriptionId` 时，指定订阅须有效且活动。只有字段缺省才使用系统默认短信卡。Android 在调用系统端口前复核实际订阅，缺省请求还须复核默认卡仍指向同一订阅。指定卡失效或默认卡不可用时，查阅手机返回的原请求回执。
+
+手动发送等待手机用户批准，自动发送由本机策略裁决，两者均须有 `SEND_SMS`、`READ_PHONE_STATE` 和可用发送端口。只读模式仅允许短信查询。短信专用定时、状态和取消工具退役。精确取消当前发送请求使用 `request.cancel`。系统发送结果及未知状态见[发送契约](../../../../docs/contracts/oai-control-rpc-v1.md#短信发送)。
 
 ---
 
@@ -110,4 +113,5 @@ ui.tap --request-id f4b76bb2-d134-419f-a948-65059486660b {"snapshotId":"snapshot
 | `LOCAL_USER_REJECTED` / `CAPABILITY_DENIED` | 手机用户在悬浮确认拒绝，或本机能力未启用/权限缺失 | 尊重用户拒绝；如需使用，引导用户在手机 App 开关或系统权限（无障碍/通知/短信）中手动开启 |
 | `BACKGROUND_PERMISSION_REQUIRED` | 手机锁屏或处于后台，且该能力未开启后台许可 | 锁屏拒绝所有 `ui.*`；数据能力需手机解锁或由用户手动授予后台许可 |
 | `LOCAL_EMERGENCY_STOP` | 手机触发了悬浮急停（Kill Switch） | 停止全部任务与后续读取，提示用户已急停 |
+| `SMS_SUBSCRIPTION_UNAVAILABLE` / `SMS_SUBSCRIPTION_CHANGED` | 指定订阅或默认订阅不可用，或发送前订阅绑定已变化 | 查询原请求回执，请用户确认实际短信卡和后续操作 |
 | `SMS_SEND_OUTCOME_UNKNOWN` | 短信发送进入系统端口后中断或缺少全部分段回调 | **禁止自动重发**，告知用户短信发送结果未知并由用户核对发件箱 |

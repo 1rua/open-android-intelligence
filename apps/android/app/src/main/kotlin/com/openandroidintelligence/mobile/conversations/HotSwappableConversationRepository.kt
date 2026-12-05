@@ -27,12 +27,15 @@ class HotSwappableConversationRepository(
     private val onlineFlow = MutableStateFlow<MirroredConversationRepository?>(null)
     private val bridgeLock = Any()
     private var bridgeJob: Job? = null
+    private var bridgeOwner: Any? = null
 
     private val mutableStreamHealth = MutableStateFlow(initialStreamHealth)
     override val streamHealth: Flow<StreamHealth> = mutableStreamHealth.asStateFlow()
 
     private val mutableStreamFailure = MutableStateFlow<String?>(null)
     override val streamFailure: Flow<String?> = mutableStreamFailure.asStateFlow()
+    private val mutableStreamFailureDetail = MutableStateFlow<ConversationStreamFailure?>(null)
+    override val streamFailureDetail: Flow<ConversationStreamFailure?> = mutableStreamFailureDetail.asStateFlow()
 
     private val mutableGenerationId = MutableStateFlow<String?>(null)
     override val generationId: StateFlow<String?> = mutableGenerationId.asStateFlow()
@@ -58,8 +61,11 @@ class HotSwappableConversationRepository(
     fun attachOnline(online: MirroredConversationRepository) {
         synchronized(bridgeLock) {
             bridgeJob?.cancel()
+            val owner = Any()
+            bridgeOwner = owner
             onlineDelegate = online
             mutableStreamFailure.value = null
+            mutableStreamFailureDetail.value = null
             mutableStreamHealth.value = StreamHealth.LIVE
             val initialState = online.generationState?.value ?: GenerationState.IDLE
             mutableGenerationId.value = online.generationId.value
@@ -70,7 +76,7 @@ class HotSwappableConversationRepository(
                 launch {
                     online.streamHealth.collect { raw ->
                         synchronized(bridgeLock) {
-                            if (onlineDelegate === online) {
+                            if (bridgeOwner === owner) {
                                 mutableStreamHealth.value = if (raw == StreamHealth.IDLE) StreamHealth.LIVE else raw
                             }
                         }
@@ -79,9 +85,16 @@ class HotSwappableConversationRepository(
                 launch {
                     online.streamFailure.collect { failure ->
                         synchronized(bridgeLock) {
-                            if (onlineDelegate === online) {
+                            if (bridgeOwner === owner) {
                                 mutableStreamFailure.value = failure
                             }
+                        }
+                    }
+                }
+                launch {
+                    online.streamFailureDetail.collect { detail ->
+                        synchronized(bridgeLock) {
+                            if (bridgeOwner === owner) mutableStreamFailureDetail.value = detail
                         }
                     }
                 }
@@ -92,7 +105,7 @@ class HotSwappableConversationRepository(
                     launch {
                         snapshots.collect { snapshot ->
                             synchronized(bridgeLock) {
-                                if (onlineDelegate === online) {
+                                if (bridgeOwner === owner) {
                                     mutableGenerationId.value = snapshot.generationId
                                     mutableGenerationState.value = snapshot.state
                                     mutableGenerationSnapshot.value = snapshot
@@ -109,12 +122,14 @@ class HotSwappableConversationRepository(
     /** 网络断开或需要重连时原地退回本地镜像，保留控制器实例和用户输入草稿。 */
     fun detachOnline(nextHealth: StreamHealth = StreamHealth.RECONNECTING) {
         synchronized(bridgeLock) {
+            bridgeOwner = null
             bridgeJob?.cancel()
             bridgeJob = null
             onlineDelegate = null
             onlineFlow.value = null
             mutableStreamHealth.value = nextHealth
             mutableStreamFailure.value = null
+            mutableStreamFailureDetail.value = null
             mutableGenerationId.value = null
             mutableGenerationState.value = GenerationState.IDLE
             mutableGenerationSnapshot.value = GenerationSnapshot(null, GenerationState.IDLE, null)
@@ -199,6 +214,13 @@ class HotSwappableConversationRepository(
     override suspend fun readConversation(conversationId: String): Conversation? =
         currentRepo().readConversation(conversationId)
 
+    override fun observeAgentQuestions(conversationId: String): Flow<List<AgentQuestionCard>> =
+        onlineFlow.flatMapLatest { delegate -> delegate?.observeAgentQuestions(conversationId) ?: flowOf(emptyList()) }
+
+    override suspend fun submitQuestionAction(
+        conversationId: String, questionId: AgentQuestionId, action: AgentQuestionAction,
+    ): Boolean = onlineDelegate?.submitQuestionAction(conversationId, questionId, action) ?: false
+
     override suspend fun submitApprovalDecision(approvalId: ApprovalId, choice: ApprovalChoice): ApprovalSubmissionResult =
         currentRepo().submitApprovalDecision(approvalId, choice)
 
@@ -222,10 +244,10 @@ class HotSwappableAttachmentCoordinator : AttachmentDraftCoordinator {
 
     fun detach() {
         delegate = null
-        delegateFlow.value = null
+        // 本地草稿仍可完成校验或清理；远端操作继续由 delegate 判定离线。
     }
 
-    override fun restoredDrafts(): List<AttachmentDraft> = delegate?.restoredDrafts().orEmpty()
+    override fun restoredDrafts(): List<AttachmentDraft> = delegateFlow.value?.restoredDrafts().orEmpty()
 
     override suspend fun prepare(selection: LocalAttachmentSelection): AttachmentDraft =
         (delegate ?: error("REMOTE_ATTACHMENT_OFFLINE")).prepare(selection)
@@ -255,15 +277,15 @@ class HotSwappableAttachmentCoordinator : AttachmentDraftCoordinator {
         }
 
     override fun retry(draftId: String) {
-        delegate?.retry(draftId)
+        delegateFlow.value?.retry(draftId)
     }
 
     override suspend fun discard(draftId: String) {
-        delegate?.discard(draftId)
+        delegateFlow.value?.discard(draftId)
     }
 
     override suspend fun releaseAfterSubmit(draftId: String) {
-        delegate?.releaseAfterSubmit(draftId)
+        delegateFlow.value?.releaseAfterSubmit(draftId)
     }
 
     override suspend fun archiveSubmitted(conversationId: String, draftId: String, media: HistoricalMediaPort) {
@@ -277,7 +299,7 @@ class HotSwappableAttachmentCoordinator : AttachmentDraftCoordinator {
     override suspend fun retrySubmittedSource(conversationId: String, draftId: String, media: HistoricalMediaPort): AttachmentDraft =
         (delegate ?: error("REMOTE_ATTACHMENT_OFFLINE")).retrySubmittedSource(conversationId, draftId, media)
 
-    override fun remoteAttachmentId(draftId: String): String? = delegate?.remoteAttachmentId(draftId)
+    override fun remoteAttachmentId(draftId: String): String? = delegateFlow.value?.remoteAttachmentId(draftId)
 }
 
 /** 支持冷启动后在线补拉的命令目录仓储（完整透传会话维度的查询与公告流）。 */

@@ -21,8 +21,12 @@ DSH 通用路由继续完全由 `Connection.requestRejection` 保护，不受本
 长期保留下载文件仅由显式 `android_read_artifact` 触发。
 面向智能体的调用工作流与参数约束见 [OAI Phone Control Skill](../skills/oai-phone-control/SKILL.md)。
 
-调用 `android_list_devices` 确定手机目标，首次读树或截图可省略 taskSessionId 并返回新任务；
-后续必须传同一 taskSessionId，动作同时传 snapshotId。等待手机批准时返回
+调用 `android_list_devices` 确认手机。先在 DSH Remote 面板选中手机，然后在创建任务、审批和取回结果期间保持同一条连接。启用本插件后，DSH 原生创建会话或提交手机请求时也会核对选中的目标和连接。目标未选中或连接换代时，未派发的操作会明确返回 `PHONE_TARGET_NOT_CONNECTED` 或 `PHONE_TARGET_CONNECTION_CHANGED`。DSH 原生工具可按原 `operationId` 回查。桥已确认任务 ID 时会保留 `denied/not_started`，同进程、同授权代次可按原 `request_id` 和任务查询。工作区发现、`control-bus` 上的能力预检和原请求状态查询仍支持临时连接。
+
+固定的 DSH 0.6.5 尚无公开的已选连接句柄和派发前校验入口，写入由该版本的兼容层校验。写入适配不可用时返回 `DSH_PHONE_CONNECTION_GUARD_UNAVAILABLE`，能力预检和回执查询继续通过各自入口。
+
+首次读树或截图可省略 taskSessionId 并返回新任务。后续必须传同一 taskSessionId，动作同时传
+snapshotId。等待手机批准时返回
 `awaiting_confirmation`，通过 `android_request_result` 继续读取当前任务正文，
 通过 `android_request_status` 查询最小持久回执，或 `android_cancel_request` 精确取消原请求。
 停止观察、Stdio 退出和本机 HTTP 超时均不代表手机请求已取消。
@@ -53,9 +57,8 @@ Client/pin 与手机已保存的精确目标 Host/pin/backend/workspace/session�
 通过 `TYPE_ACCESSIBILITY_OVERLAY` 显示，所有远端节点、坐标与穿越胶囊的手势均拒绝。
 动作完成后保持手机全局执行权，等待 400ms 布局静默或 3000ms 硬期限后返回最新观测；
 动作执行结果与界面是否稳定分别报告，超时不会重试动作。自动观测仍要求独立的只读许可。
-SoM 使用 Android 34 起的窗口截图排除胶囊，并以本地 Canvas 标记真实可交互节点、输出 WebP；
-较低系统版本因无法证明可靠排除而返回 `SCREEN_OVERLAY_EXCLUSION_UNSUPPORTED`。该能力边界
-须在真机继续验收，不能以本地构建或隔离截图字节证明支持所有 Android 31–36 设备。
+SoM 使用 Android 34 起的窗口截图排除胶囊。较低系统版本仅在能核对安全浮层几何、位置和
+截图时序时使用整屏遮蔽，否则安全拒绝。标记与 WebP 编码均在手机端完成。
 
 固定上游互通探针由项目根目录的完整命令准备当前源码的 Android JVM 类再运行：
 

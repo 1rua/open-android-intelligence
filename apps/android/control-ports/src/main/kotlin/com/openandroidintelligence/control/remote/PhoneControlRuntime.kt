@@ -1,14 +1,25 @@
 package com.openandroidintelligence.control.remote
 
+import com.openandroidintelligence.control.ScreenEffectConfirmation
+
 enum class ControlRequestState(val wire: String) {
     ACCEPTED("accepted"), AWAITING_CONFIRMATION("awaiting_confirmation"), RUNNING("running"),
     COMPLETED("completed"), FAILED("failed"), DENIED("denied"), CANCELLED("cancelled"), OUTCOME_UNKNOWN("outcome_unknown");
-    val terminal: Boolean get() = this in setOf(COMPLETED, FAILED, DENIED, CANCELLED, OUTCOME_UNKNOWN)
+    val terminal: Boolean get() = when (this) {
+        ACCEPTED, AWAITING_CONFIRMATION, RUNNING -> false
+        COMPLETED, FAILED, DENIED, CANCELLED, OUTCOME_UNKNOWN -> true
+    }
 }
 
 enum class ControlExecutionStatus(val wire: String) {
     NOT_STARTED("not_started"), SUCCEEDED("succeeded"), FAILED("failed"), UNKNOWN("unknown")
 }
+
+/** 可信手机执行器在进入插件运行时之前确认缺少后台许可。 */
+class PluginBackgroundPermissionDeniedBeforeStart : IllegalArgumentException("BACKGROUND_PERMISSION_REQUIRED")
+
+/** 可信短信发送路径已消费派发许可，最终检查拒绝后确认未进入系统发送。 */
+class SmsSendDeniedBeforeSystemEffect(val code: String) : IllegalArgumentException(code)
 
 /** 该记录只能包含最小执行元数据；正文、树、输入和产物字节没有持久入口。 */
 data class ControlRequestMetadata(
@@ -22,12 +33,31 @@ data class ControlRequestMetadata(
     val executionFence: Boolean = false,
     val cancellationTarget: String? = null,
     val errorCode: String? = null,
+    /** 原生端口已确认完整屏幕动作，仅保存执行事实。 */
+    val screenEffectConfirmed: Boolean = false,
 ) {
     val key: String get() = "$ownerKey:$requestId"
+
+    /** 生命周期中断与进程恢复使用相同的持久事实，先落账的终态保持有效。 */
+    fun settleInterrupted(code: String): ControlRequestMetadata = when {
+        state.terminal -> this
+        executionFence && screenEffectConfirmed -> copy(
+            state = ControlRequestState.COMPLETED, execution = ControlExecutionStatus.SUCCEEDED, errorCode = null,
+        )
+        executionFence -> copy(
+            state = ControlRequestState.OUTCOME_UNKNOWN, execution = ControlExecutionStatus.UNKNOWN, errorCode = code,
+        )
+        else -> copy(
+            state = ControlRequestState.CANCELLED, execution = ControlExecutionStatus.NOT_STARTED, errorCode = code,
+        )
+    }
 }
 
 /** 实现必须在写入成功后才发布新状态，失败时不能授予副作用执行权。 */
 interface ControlMetadataLedger {
+    /** 读取已发布的快照，同一映射实例发布后不能再修改。 */
+    fun <T> read(query: (Map<String, ControlRequestMetadata>) -> T): T = transaction { query(it.toMap()) }
+
     fun <T> transaction(change: (MutableMap<String, ControlRequestMetadata>) -> T): T
 }
 
@@ -39,8 +69,11 @@ data class PhoneControlResult(
     val artifacts: List<ControlArtifact> = emptyList(),
     val ui: ControlValue.Object? = null,
     val completion: PhoneControlCompletion = PhoneControlCompletion.SUCCEEDED,
-    /** 敏感正文仅内存保存；回读历史、流和产物时也必须重新复核本机许可。 */
-    val requireContentAccess: (() -> Unit)? = null,
+    /** 首次交付或回读正文、流和产物时，使用此时已认证的连接重新复核本机许可。 */
+    val requireContentAccess: ((ControlAccessBinding) -> Unit)? = null,
+    /** 由可信执行器核实的安全元数据，仅在正文失权且复核通过后交付。 */
+    val contentUnavailableResult: ControlValue.Object? = null,
+    val requireContentUnavailableAccess: ((ControlAccessBinding) -> Unit)? = null,
 )
 
 data class ControlArtifact(val id: String, val mimeType: String, val version: String, val bytes: ByteArray)
@@ -55,6 +88,12 @@ data class PhoneExecutionContext(
     val awaitingConfirmation: (Boolean) -> Unit,
     /** 短信专用：持久消费本请求唯一发送权；不能复用可重复的普通执行检查。 */
     val consumeSmsSendEffect: () -> Unit = { throw ControlRequestException("SMS_EXECUTION_FENCE_REQUIRED") },
+    /** 原生屏幕端口在系统动作完成后持久记录执行事实。 */
+    val confirmScreenEffect: () -> Unit = {},
+    /** 租约可在系统确认时立即写入，供持久写入前发生的中断读取。 */
+    val screenEffectConfirmation: ScreenEffectConfirmation = ScreenEffectConfirmation(),
+    /** 挂窗前快速复核原请求与原连接的展示许可。 */
+    val requirePresentationCurrent: () -> Unit = {},
 )
 
 interface PhoneControlExecutor {

@@ -10,6 +10,8 @@ supersedes:
 # Open Android Intelligence 模块化插件架构规格
 
 > **2026-11-13 目标范围更新**：本文件关于旧服务拓扑、Gateway 协议和身份/迁移的目标规则已被新规格取代；Android 最小宿主、插件隔离与本机权威原则继续有效。 见[新架构文档](../specs/2026-11-13-dsh-remote-architecture-refactor.md)。本次只更新文档，既有运行代码及历史证据不因此改变。
+>
+> **2026-12-04** 将短信受保护插件的能力调整为统一内核下的查询和真实发送，退役旧短信专用调度原语。见[短信发送](2026-12-04-device-capability-authorization-ui-and-sms-send.md#短信发送)及[退役范围](2026-12-04-device-capability-authorization-ui-and-sms-send.md#退役范围)。
 
 ## 1. 权威范围
 

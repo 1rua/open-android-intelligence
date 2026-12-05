@@ -2,7 +2,6 @@ package com.openandroidintelligence.conversation.reducer
 
 import com.openandroidintelligence.conversation.model.*
 import org.junit.Test
-import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 
 class ConversationReducerTest {

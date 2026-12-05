@@ -9,15 +9,16 @@ class NotificationPushSourceTest {
         var reads = 0
         val records = mutableListOf<RawNotification>()
         val observer = object : NotificationPushObserver {
-            override fun accepts(packageName: String) = allow && packageName == "allowed.app"
-            override fun includesContent() = false
-            override fun onPosted(notification: RawNotification) { records += notification }
+            override fun canCaptureActiveNotifications() = allow
+
+            override fun capture(packageName: String, read: () -> RawNotification?) {
+                if (allow && packageName == "allowed.app") read()?.let(records::add)
+            }
         }
         NotificationPushSource.install(observer)
         try {
-            val raw: (Boolean) -> RawNotification = { content ->
+            val raw: () -> RawNotification = {
                 reads++
-                assertFalse(content)
                 RawNotification("allowed.app", "key", null, null, null, null, 100)
             }
             NotificationPushSource.posted("allowed.app", raw)
@@ -30,18 +31,19 @@ class NotificationPushSourceTest {
         } finally { NotificationPushSource.clear(observer) }
     }
 
-    @Test fun revokeBetweenGateAndExtractionPreventsDurableAdmission() {
-        var allow = true
+    @Test fun 观察者在提取期间移除时不交付正文() {
         var writes = 0
         val observer = object : NotificationPushObserver {
-            override fun accepts(packageName: String) = allow
-            override fun includesContent() = true
-            override fun onPosted(notification: RawNotification) { writes++ }
+            override fun canCaptureActiveNotifications() = true
+
+            override fun capture(packageName: String, read: () -> RawNotification?) {
+                if (read() != null) writes++
+            }
         }
         NotificationPushSource.install(observer)
         try {
             NotificationPushSource.posted("app") {
-                allow = false
+                NotificationPushSource.clear(observer)
                 RawNotification("app", "key", null, "private", "text", null, 100)
             }
             assertEquals(0, writes)
@@ -50,27 +52,33 @@ class NotificationPushSourceTest {
     @Test fun activeSnapshotReconcilesOnlyWhileTheSameOsListenerIsConnected() {
         val owner = Any()
         var reads = 0
-        var loggedIn = false
-        NotificationCollectionAccess.install { loggedIn }
+        var pushAllowed = false
+        val observer = object : NotificationPushObserver {
+            override fun canCaptureActiveNotifications() = pushAllowed
+            override fun capture(packageName: String, read: () -> RawNotification?) = error("不应收到单条通知")
+        }
+        NotificationCollectionAccess.install { false }
+        NotificationPushSource.install(observer)
         NotificationPushSource.connected(owner) { reads++ }
         try {
             NotificationPushSource.captureActive()
             assertEquals(0, reads)
-            loggedIn = true
+            pushAllowed = true
             NotificationPushSource.captureActive()
             assertEquals(1, reads)
             NotificationPushSource.disconnected(Any())
             NotificationPushSource.captureActive()
             assertEquals(2, reads)
-            loggedIn = false
+            pushAllowed = false
             NotificationPushSource.captureActive()
             assertEquals(2, reads)
             NotificationPushSource.disconnected(owner)
-            loggedIn = true
+            pushAllowed = true
             NotificationPushSource.captureActive()
             assertEquals(2, reads)
         } finally {
             NotificationPushSource.disconnected(owner)
+            NotificationPushSource.clear(observer)
             NotificationCollectionAccess.install { false }
         }
     }

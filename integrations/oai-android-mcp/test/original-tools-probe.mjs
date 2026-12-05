@@ -9,6 +9,8 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { rename, mkdir, mkdtemp } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
+import { PhoneMcpBridge } from '../src/bridge.mjs';
+import { installPhoneToolConnectionGuard, runPhoneSessionTool, selectedPhoneToolConnection } from '../src/phone-tool-connection.mjs';
 const root = resolve(process.argv[2] ?? '.');
 assert.ok(process.env.JAVA_HOME, '互通探针需要 JAVA_HOME 指向 JDK 21');
 const probeHome = await mkdtemp(join(tmpdir(), 'oai-phone-tools-probe-'));
@@ -125,5 +127,92 @@ try{
  assert.equal(statusEnvelope.result.taskSessionId,second.sessionId);
  assert.equal(statusEnvelope.result.state,'completed');
  assert.equal(statusEnvelope.result.resultAvailable,true);
- console.log(JSON.stringify({nativeTools:'PASS',sessionId,secondSessionId:second.sessionId,records:history.records.length,summaryRecordLength:summaryRecord.json.length,download:downloaded,artifact:{bytes:artifact.bytes,sha256:artifactSha256}}));
+
+ const approvalTask = await tools.run('remote_create_session', { ...target, operationId: 'create-approval-task' }, signal);
+ assert.equal(approvalTask.status, 'accepted');
+ const binding = { ...target, taskSessionId: approvalTask.sessionId };
+ const session = { ...target, sessionId: approvalTask.sessionId };
+ const awaitingId = 'probe-approval-awaiting';
+ const queuedId = 'probe-approval-queued';
+ const bridge = new PhoneMcpBridge({
+   status: () => ({ connected: true, connectedTargetDeviceId: target.hostId, recoveryGeneration: 0 }),
+   discoverToolWorkspaces: async () => ({ workspaces: [target] }),
+   runSessionTool: (operation, args, active) => tools.run(operation, args, active),
+ }, { snapshot: async () => 'probe-epoch' });
+ const sentForApproval = await tools.run('remote_send_message', {
+   ...session, operationId: awaitingId,
+   message: JSON.stringify({ request_id: awaitingId, op: 'ui.dump_tree', args: { text: 'local-approval-probe' } }),
+ }, signal);
+ assert.equal(sentForApproval.status, 'accepted');
+ const waiting = await tools.run('remote_wait_sessions', { targets: [session], timeoutMs: 1000 }, signal);
+ assert.equal(waiting.sessions[0].status, 'needs_user_input');
+ const queued = await bridge.call('start', {
+   ...binding, request: { request_id: queuedId, op: 'ui.dump_tree', args: {} },
+ }, signal);
+ assert.equal(queued.state, 'accepted');
+ assert.equal(queued.request_id, queuedId);
+ assert.equal((await bridge.call('request_result', { ...binding, targetRequestId: awaitingId }, signal)).state, 'awaiting_confirmation');
+ await bridge.call('cancel', { ...binding, request_id: 'probe-approval-cancel', targetRequestId: awaitingId }, signal);
+ const drained = await tools.run('remote_wait_sessions', { targets: [session], timeoutMs: 1000 }, signal);
+ assert.equal(drained.sessions[0].status, 'idle');
+ assert.equal((await bridge.call('request_result', { ...binding, targetRequestId: awaitingId }, signal)).state, 'cancelled');
+ assert.equal((await bridge.call('request_result', { ...binding, targetRequestId: queuedId }, signal)).state, 'completed');
+ bridge.close();
+
+ // 用未修改的固定版工具及真实门面复现两处换线时序。只替换所选连接对象，不触发设备操作。
+ let selected;
+ let beforeCatalog;
+ let wireWrites = 0;
+ const select = () => {
+   selected = { target: { deviceId: target.hostId }, features: remote.features, client: {
+     ...client,
+     async rpc(method, params) {
+       if (method === 'harness.remote.call' && params.endpoint === 'session/create') wireWrites++;
+       return client.rpc(method, params);
+     },
+   } };
+ };
+ const nativeRuntime = {
+   activeRemote: () => selected,
+   async withToolRemote(_hostId, active, query) {
+     const origin = selected;
+     const result = await query(origin, active);
+     if (selected !== origin) throw new Error('CANCELLED');
+     return result;
+   },
+   runSessionTool: (operation, args, active) => guardedTools.run(operation, args, active),
+ };
+ const guardedTools = new (modules.get('./remote-session-tools.js').namespace.RemoteSessionTools)(
+   (hostId, active, query) => nativeRuntime.withToolRemote(hostId, active, async (carrier, verified) => {
+     // 目录回复后，Tool 尚未执行真实载体写入。
+     const wrapped = { ...carrier, client: { ...carrier.client, onEvent(handler) {
+       return carrier.client.onEvent(event => {
+         beforeCatalog?.();
+         beforeCatalog = undefined;
+         handler(event);
+       });
+     } } };
+     return query(wrapped, verified);
+   }),
+ );
+ const release = installPhoneToolConnectionGuard(nativeRuntime);
+ try {
+   for (const point of ['entry', 'catalog']) {
+     select();
+     const operationId = `probe-switch-${point}-0001`;
+     const args = { ...target, operationId };
+     const expected = selectedPhoneToolConnection(nativeRuntime);
+     if (point === 'entry') select();
+     else beforeCatalog = select;
+     const receipt = await runPhoneSessionTool(nativeRuntime, 'remote_create_session', args, signal, { expectedConnection: expected });
+     assert.equal(receipt.dispatched, false);
+     assert.equal(receipt.error.code, 'PHONE_TARGET_CONNECTION_CHANGED');
+     assert.equal(beforeCatalog, undefined);
+     assert.deepEqual(await nativeRuntime.runSessionTool('remote_get_operation', { operationId }, signal), receipt);
+     assert.deepEqual(await nativeRuntime.runSessionTool('remote_create_session', args, signal), receipt);
+   }
+   assert.equal(wireWrites, 0);
+ } finally { release(); }
+
+ console.log(JSON.stringify({nativeTools:'PASS',connectionFence:'PASS',sessionId,secondSessionId:second.sessionId,records:history.records.length,summaryRecordLength:summaryRecord.json.length,download:downloaded,artifact:{bytes:artifact.bytes,sha256:artifactSha256}}));
 }finally{clearTimeout(deadline);lines.close();child.stdin.end();child.kill();}

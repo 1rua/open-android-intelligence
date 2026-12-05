@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import io
-import json
 import os
 import shutil
 import subprocess
@@ -39,7 +38,6 @@ from tools.e2e.core import (
     format_pruned_summary,
     prune_android_cli_json,
     prune_layout_xml,
-    resolve_main_repo_root,
     resolve_repo_root,
     resolve_toolchains_root,
     strip_resource_id_prefix,
@@ -476,10 +474,10 @@ def test_evidence_red_dot_annotation_redaction_and_safe_failure() -> None:
 
     class _BrokenDriver:
         def capture_screenshot_bytes(self) -> bytes:
-            raise RuntimeError("device disconnected")
+            raise E2EDeviceError("device disconnected")
 
         def dump_semantics(self) -> list[SemanticNode]:
-            raise RuntimeError("uiautomator died")
+            raise E2EDeviceError("uiautomator died")
 
         def recent_crash_log(self) -> str:
             return "FATAL secret-token-xyz"
@@ -812,12 +810,21 @@ await rpc('harness.remote.stream.open', {
   payload: { args: { request: { address: { kind: 'session', sessionId: sid }, assistantStream: true } } },
 });
 
-const models = await rpc('harness.remote.call', {
-  endpoint: 'session/models',
-  payload: { args: { request: { sessionId: sid } } },
-});
+function sessionCall(endpoint, args) {
+  return rpc('harness.remote.call', { endpoint, payload: { args } });
+}
+
+const models = await sessionCall('session/modelCatalog', {});
 assert.equal(models.ok, true);
-assert.ok(models.value.groups.length > 0);
+assert.deepEqual(models.value.default, { provider: 'sim', model: 'e2e-sim-model' });
+const group = models.value.groups.find(({ id }) => id === models.value.default.provider);
+const alternate = group.models.find(({ id }) => id !== models.value.default.model);
+const selected = { provider: group.id, model: alternate.id };
+const switched = await sessionCall('session/selectModel', { request: { sessionId: sid, ...selected } });
+assert.equal(switched.ok, true);
+assert.deepEqual(switched.value.selected, selected);
+const beforePrompt = await sessionCall('session/projections', { request: { sessionId: sid } });
+assert.deepEqual(beforePrompt.value.values.modelSelection, { next: selected, lastUsed: null });
 
 const cmds = await rpc('harness.remote.call', {
   endpoint: 'commands/list',
@@ -848,6 +855,10 @@ const promptRes = await rpc('harness.remote.call', {
   payload: { args: { request: { sessionId: sid, requestId: 'req-e2e-1', mode: 'queue', content: [{ type: 'text', text: 'Hello OAI E2E' }] } } },
 });
 assert.equal(promptRes.value.accepted, true);
+const afterPrompt = await sessionCall('session/projections', { request: { sessionId: sid } });
+assert.deepEqual(afterPrompt.value.values.modelSelection, { next: selected, lastUsed: selected });
+const original = await sessionCall('session/projections', { request: { sessionId: 'e2e-session-1' } });
+assert.deepEqual(original.value.values.modelSelection, { next: null, lastUsed: null });
 
 // 等待推送包含 E2E_PONG: Hello OAI E2E 与 turn/end
 const deadline = Date.now() + 5000;
@@ -1109,15 +1120,12 @@ def test_cold_boot_emulator_snapshot_and_close(
     shutil.move(str(fake_tc), str(trash_dir / f"ut-tc-{int(time.time() * 1000)}"))
 
 
-def test_report_secrets_redaction_and_os_pathsep_resolution(tmp_path: Path) -> None:
-    """验证 EvidenceRecorder.secrets -> write_html_report 全链路脱敏与 os.pathsep 路径解析。"""
-    repo_root = resolve_repo_root()
-    main_root = resolve_main_repo_root(repo_root)
-    assert main_root is not None and main_root.is_dir()
-
+def test_report_redacts_secrets(tmp_path: Path) -> None:
+    """验证生成的 HTML 和 JSON 报告都不包含录入的密钥。"""
     secret_val = "fixture-secret-value-98765"
     rec = EvidenceRecorder()
     png = _make_png_bytes(400, 600)
+    # 记录秘密类型的输入，随后验证其不会出现在报告中。
     rec.record_action(
         "输入隔离秘钥",
         before_png=png,
@@ -1126,7 +1134,6 @@ def test_report_secrets_redaction_and_os_pathsep_resolution(tmp_path: Path) -> N
         input_value=secret_val,
         secret=True,
     )
-    assert rec.secrets == (secret_val,)
 
     report_dir = tmp_path / "secret_report"
     html_path = write_html_report(
@@ -1144,14 +1151,12 @@ def test_report_secrets_redaction_and_os_pathsep_resolution(tmp_path: Path) -> N
     assert "******" in html_text
     assert "******" in json_text
 
-    # 验证 ESM hook 与 sim_remote_crypto.mjs 均使用跨平台 path.delimiter / os.pathsep
-    from tools.e2e.core.auth_env import _build_esm_fallback_import_arg, _resolve_node_binary
-    import urllib.parse
 
-    decoded_hook = urllib.parse.unquote(_build_esm_fallback_import_arg())
-    assert "path.delimiter" in decoded_hook
-    assert "path.join" in decoded_hook
 
+def test_node_modules_path_list_uses_os_separator(tmp_path: Path) -> None:
+    from tools.e2e.core.auth_env import _resolve_node_binary
+
+    repo_root = resolve_repo_root()
     extra_nm_a = tmp_path / "nm_a"
     extra_nm_b = tmp_path / "nm_b"
     extra_nm_a.mkdir()
@@ -1184,9 +1189,3 @@ def test_report_secrets_redaction_and_os_pathsep_resolution(tmp_path: Path) -> N
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "PATHSEP_OK" in proc.stdout
-
-    trash_dir = repo_root / ".worktrees" / "trash"
-    trash_dir.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(report_dir), str(trash_dir / f"ut-secret-report-{int(time.time() * 1000)}"))
-    shutil.move(str(extra_nm_a), str(trash_dir / f"ut-nm-a-{int(time.time() * 1000)}"))
-    shutil.move(str(extra_nm_b), str(trash_dir / f"ut-nm-b-{int(time.time() * 1000)}"))

@@ -6,7 +6,6 @@ import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
-import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import org.junit.Assert.*
 import org.junit.Test
@@ -17,7 +16,9 @@ class RemoteTimelineProjectionTest {
     private val local = RemoteLocalIds.encode(native)
     private fun acp(kind: String, content: String? = null, extra: List<Pair<String, Any?>> = emptyList()): JsonValue =
         obj("method" to "session/update", "params" to obj("sessionId" to native,
-            "update" to obj(*(listOf("sessionUpdate" to kind) + listOfNotNull(content?.let { "content" to obj("type" to "text", "text" to it) }) + extra).toTypedArray())))
+            "update" to obj(*(listOf("sessionUpdate" to kind) + listOfNotNull(content?.let { "content" to if (kind == "user_message_chunk") {
+                        obj("type" to "text", "text" to it, "source" to obj("kind" to "user"))
+                    } else obj("type" to "text", "text" to it) }) + extra).toTypedArray())))
     private fun event(seq: Int, kind: String, data: JsonValue): JsonValue = obj("type" to "event", "event" to obj("seq" to seq,
         "type" to kind, "time" to 100, "data" to data))
     private fun text(projection: RemoteTimelineProjection): String = projection.rows.values.joinToString("\n") {
@@ -55,6 +56,39 @@ class RemoteTimelineProjectionTest {
         val completed = projection.accept(acp("prompt_completed", extra = listOf("stopReason" to "end_turn", "catchUp" to listOf(acp("agent_message_chunk", "第二轮")))))
         assertEquals(listOf("第二轮"), completed.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().map { it.message.parts.filterIsInstance<MessagePart.Text>().joinToString("") { part -> part.value } }.distinct())
         assertEquals("第一轮\n第二轮", text(projection))
+    }
+
+    @Test fun `ACP完成补帧的每次更新均为展示快照且下一轮增量仍实时`() {
+        val projection = RemoteTimelineProjection(local, backend = "claude")
+        projection.beginTurn("request:catch-up")
+        val recovered = projection.accept(acp("prompt_completed", extra = listOf(
+            "stopReason" to "end_turn",
+            "catchUp" to listOf(
+                acp("agent_thought_chunk", "补回思考"),
+                acp("tool_call", extra = listOf("toolCallId" to "read-1", "title" to "read_file", "status" to "in_progress")),
+                acp("tool_call_update", extra = listOf("toolCallId" to "read-1", "status" to "completed", "rawOutput" to "文件结果")),
+                acp("agent_message_chunk", "补回答案"),
+            ),
+        ))).filterIsInstance<VerifiedConversationEvent.TimelineUpsert>()
+
+        val final = recovered.last().message
+        assertEquals(listOf("STREAMING", "STREAMING", "STREAMING", "STREAMING", "CONFIRMED"), recovered.map { it.message.state })
+        assertEquals("request:catch-up", final.generationId)
+        assertTrue(recovered.all { it.message.id == final.id && it.message.generationId == final.generationId && it.message.orderSequence == final.orderSequence })
+        assertTrue(recovered.zipWithNext().all { (first, next) -> first.revision < next.revision })
+        assertEquals("补回思考", final.reasoning.single().text)
+        assertEquals(listOf(MessagePart.Text("补回答案")), final.parts)
+        assertEquals("read-1", final.executionSteps.single().stepId)
+        assertEquals(NativeExecutionStatus.COMPLETED, final.executionSteps.single().status)
+        assertEquals("文件结果", final.executionSteps.single().output)
+
+        projection.beginTurn("request:next")
+        val live = projection.accept(acp("agent_message_chunk", "下一轮答案"))
+            .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single()
+        assertEquals("request:next", live.message.generationId)
+        assertNotEquals(final.id, live.message.id)
+        assertEquals(StreamPresentationOrigin.LIVE, live.presentationOrigin)
+        assertEquals(List(recovered.size) { StreamPresentationOrigin.SNAPSHOT }, recovered.map { it.presentationOrigin })
     }
 
     @Test fun `ACP同轮已有实时正文时终态追赶副本不能重复追加`() {
@@ -280,14 +314,27 @@ class RemoteTimelineProjectionTest {
         assertTrue(historical.eventId.startsWith("history:"))
     }
 
+    @Test fun `失败诊断保留当前事件的实时或历史来源`() {
+        val failed = event(1, "turn/end", obj("turn" to 1, "reason" to obj("kind" to "error", "message" to "远端失败")))
+        for (historical in listOf(false, true)) {
+            val diagnostic = RemoteTimelineProjection(local).accept(failed, history = historical)
+                .filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single { it.message.failure != null }
+            assertEquals(if (historical) StreamPresentationOrigin.SNAPSHOT else StreamPresentationOrigin.LIVE,
+                diagnostic.presentationOrigin)
+            assertEquals("远端失败", diagnostic.message.failure?.message)
+        }
+    }
+
     @Test fun `取消或失败的思考保持未闭合而成功终态明确闭合`() {
         listOf("cancelled" to false, "failed" to false, "completed" to true).forEach { (status, complete) ->
             val projection = RemoteTimelineProjection(local)
             projection.accept(obj("method" to "turn/started", "params" to obj("threadId" to native, "turn" to obj("id" to "T"))))
             projection.accept(obj("method" to "item/reasoning/textDelta", "params" to obj("threadId" to native, "itemId" to "reasoning", "delta" to "尚在推理")))
             projection.accept(obj("method" to "turn/completed", "params" to obj("threadId" to native, "turn" to obj("id" to "T", "status" to status))))
-            assertEquals(status, complete, projection.rows.values.single().reasoning.single().complete)
-            assertEquals("CONFIRMED", projection.rows.values.single().state)
+            val reasoning = projection.rows.values.single { it.reasoning.isNotEmpty() }
+            assertEquals(status, complete, reasoning.reasoning.single().complete)
+            assertEquals("CONFIRMED", reasoning.state)
+            assertEquals(if (status == "failed") 1 else 0, projection.rows.values.count { it.failure != null })
         }
     }
 
@@ -304,11 +351,11 @@ class RemoteTimelineProjectionTest {
             obj("title" to "Fetch User Info") to "Fetch User Info",
             obj("function" to obj("name" to "get_weather")) to "get_weather",
             obj("type" to "web_fetch") to "web_fetch",
-            obj("unrelated" to "value") to "tool",
+            obj("unrelated" to "value") to "",
         )
         for ((data, expectedToolName) in candidates) {
             val projection = RemoteTimelineProjection(local)
-            val events = projection.accept(event(1, "tool/call", data))
+            val events = projection.accept(event(1, "tool/call", JsonValue.JObject(data.fields + ("callId" to JsonValue.JString("call-1")))))
             val stepEvent = events.filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single()
             assertEquals("工具名称必须准确按候选键顺序提取", expectedToolName, stepEvent.steps.single().toolName)
         }
@@ -319,22 +366,22 @@ class RemoteTimelineProjectionTest {
         val projection = RemoteTimelineProjection(local)
 
         // 1. input 为 JObject
-        val objCall = event(1, "tool/call", obj("name" to "api_post", "input" to obj("query" to "android", "limit" to 10)))
+        val objCall = event(1, "tool/call", obj("callId" to "call-1", "name" to "api_post", "input" to obj("query" to "android", "limit" to 10)))
         val objStep = projection.accept(objCall).filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
         assertEquals("""{"limit":10,"query":"android"}""", objStep.arguments)
 
         // 2. args 为 JArray
-        val arrCall = event(2, "tool/call", obj("name" to "exec", "args" to listOf("ls", "-la")))
+        val arrCall = event(2, "tool/call", obj("callId" to "call-2", "name" to "exec", "args" to listOf("ls", "-la")))
         val arrStep = projection.accept(arrCall).filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
         assertEquals("""["ls","-la"]""", arrStep.arguments)
 
         // 3. command 为字符串
-        val cmdCall = event(3, "tool/call", obj("name" to "shell", "command" to "cat /etc/hosts"))
+        val cmdCall = event(3, "tool/call", obj("callId" to "call-3", "name" to "shell", "command" to "cat /etc/hosts"))
         val cmdStep = projection.accept(cmdCall).filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
         assertEquals("cat /etc/hosts", cmdStep.arguments)
 
         // 4. parameters 为 JObject
-        val paramCall = event(4, "tool/call", obj("name" to "sql", "parameters" to obj("table" to "users")))
+        val paramCall = event(4, "tool/call", obj("callId" to "call-4", "name" to "sql", "parameters" to obj("table" to "users")))
         val paramStep = projection.accept(paramCall).filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
         assertEquals("""{"table":"users"}""", paramStep.arguments)
     }
@@ -344,23 +391,27 @@ class RemoteTimelineProjectionTest {
         val projection = RemoteTimelineProjection(local)
 
         // 1. result 为 JObject 结构化对象
-        val resultCall = event(1, "tool/result", obj("name" to "api", "result" to obj("code" to 200, "status" to "success")))
+        projection.accept(event(1, "tool/call", obj("callId" to "call-api", "name" to "api")))
+        val resultCall = event(2, "tool/result", obj("callId" to "call-api", "name" to "api", "result" to obj("code" to 200, "status" to "success")))
         val resultStep = projection.accept(resultCall).filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
         assertEquals("""{"code":200,"status":"success"}""", resultStep.output)
         assertEquals(NativeExecutionStatus.COMPLETED, resultStep.status)
 
         // 2. output 为字符串
-        val outputCall = event(2, "tool/result", obj("name" to "ping", "output" to "64 bytes from 127.0.0.1"))
+        projection.accept(event(3, "tool/call", obj("callId" to "call-ping", "name" to "ping")))
+        val outputCall = event(4, "tool/result", obj("callId" to "call-ping", "name" to "ping", "output" to "64 bytes from 127.0.0.1"))
         val outputStep = projection.accept(outputCall).filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
         assertEquals("64 bytes from 127.0.0.1", outputStep.output)
 
         // 3. content 为字符串
-        val contentCall = event(3, "tool/result", obj("name" to "read", "content" to "file payload data"))
+        projection.accept(event(5, "tool/call", obj("callId" to "call-read", "name" to "read")))
+        val contentCall = event(6, "tool/result", obj("callId" to "call-read", "name" to "read", "content" to "file payload data"))
         val contentStep = projection.accept(contentCall).filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
         assertEquals("file payload data", contentStep.output)
 
         // 4. response 为字符串
-        val responseCall = event(4, "tool/result", obj("name" to "query", "response" to "OK"))
+        projection.accept(event(7, "tool/call", obj("callId" to "call-query", "name" to "query")))
+        val responseCall = event(8, "tool/result", obj("callId" to "call-query", "name" to "query", "response" to "OK"))
         val responseStep = projection.accept(responseCall).filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
         assertEquals("OK", responseStep.output)
     }
@@ -368,7 +419,7 @@ class RemoteTimelineProjectionTest {
     @Test
     fun t1_F1_04_No_Params_Hide_Label() {
         val projection = RemoteTimelineProjection(local)
-        val noParamCall = event(1, "tool/call", obj("name" to "get_device_id"))
+        val noParamCall = event(1, "tool/call", obj("callId" to "call-1", "name" to "get_device_id"))
         val step = projection.accept(noParamCall).filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
         assertEquals("无参数调用时arguments必须为空字符串而非null字符串", "", step.arguments)
     }
@@ -378,22 +429,25 @@ class RemoteTimelineProjectionTest {
         val projection = RemoteTimelineProjection(local)
 
         // 未完成: RUNNING
-        val runningCall = event(1, "tool/call", obj("name" to "long_task"))
+        val runningCall = event(1, "tool/call", obj("callId" to "call-long", "name" to "long_task"))
         val runningStep = projection.accept(runningCall).filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
         assertEquals(NativeExecutionStatus.RUNNING, runningStep.status)
 
         // isError 标记为 true: FAILED
-        val errorCall = event(2, "tool/result", obj("name" to "task", "isError" to true, "output" to "disk full"))
+        projection.accept(event(2, "tool/call", obj("callId" to "call-err", "name" to "task")))
+        val errorCall = event(3, "tool/result", obj("callId" to "call-err", "name" to "task", "isError" to true, "output" to "disk full"))
         val errorStep = projection.accept(errorCall).filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
         assertEquals(NativeExecutionStatus.FAILED, errorStep.status)
 
         // status 为 failed: FAILED
-        val failedCall = event(3, "tool/result", obj("name" to "task", "status" to "failed", "output" to "timed out"))
+        projection.accept(event(4, "tool/call", obj("callId" to "call-fail", "name" to "task")))
+        val failedCall = event(5, "tool/result", obj("callId" to "call-fail", "name" to "task", "status" to "failed", "output" to "timed out"))
         val failedStep = projection.accept(failedCall).filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
         assertEquals(NativeExecutionStatus.FAILED, failedStep.status)
 
         // 成功完成: COMPLETED
-        val completedCall = event(4, "tool/result", obj("name" to "task", "status" to "completed", "output" to "all done"))
+        projection.accept(event(6, "tool/call", obj("callId" to "call-ok", "name" to "task")))
+        val completedCall = event(7, "tool/result", obj("callId" to "call-ok", "name" to "task", "status" to "completed", "output" to "all done"))
         val completedStep = projection.accept(completedCall).filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
         assertEquals(NativeExecutionStatus.COMPLETED, completedStep.status)
     }
@@ -402,7 +456,7 @@ class RemoteTimelineProjectionTest {
     fun t2_F1_02_Deeply_Nested_Arguments() {
         val projection = RemoteTimelineProjection(local)
         val deeplyNested = obj("config" to obj("database" to obj("host" to "localhost", "port" to 5432)))
-        val call = event(1, "tool/call", obj("name" to "db_connect", "input" to deeplyNested))
+        val call = event(1, "tool/call", obj("callId" to "call-1", "name" to "db_connect", "input" to deeplyNested))
         val step = projection.accept(call).filterIsInstance<VerifiedConversationEvent.ExecutionStepsUpdated>().single().steps.single()
         assertEquals("""{"config":{"database":{"host":"localhost","port":5432}}}""", step.arguments)
     }
@@ -494,6 +548,7 @@ class RemoteTimelineProjectionTest {
     fun `OpenAI风格带type为function时function_name优先于type提取`() {
         val projection = RemoteTimelineProjection(local)
         val openAiCall = event(1, "tool/call", obj(
+            "callId" to "openai-call",
             "type" to "function",
             "function" to obj("name" to "read_file", "arguments" to obj("path" to "src/Main.kt", "line" to 42))
         ))
@@ -602,5 +657,6 @@ class RemoteTimelineProjectionTest {
         assertTrue("外层 data.isMeta 翻转为 true 后必须移除旧行", projection.rows.isEmpty())
         val tombstone = flipEvents.filterIsInstance<VerifiedConversationEvent.TimelineTombstoned>().single()
         assertEquals("a_flip_meta", tombstone.messageId)
+        assertTrue(tombstone.projectionOnly)
     }
 }

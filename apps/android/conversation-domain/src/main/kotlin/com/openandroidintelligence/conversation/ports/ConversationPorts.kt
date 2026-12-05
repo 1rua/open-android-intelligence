@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.ports
 
 import com.openandroidintelligence.conversation.model.*
+import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import java.io.InputStream
 import java.io.FilterInputStream
 import java.io.IOException
@@ -30,7 +31,23 @@ data class TimelinePage(
     val deletedMessageIds: Set<String> = emptySet(),
     /** Local fence for a verified idle-generation receipt; distinct from the Gateway history revision. */
     val idleGenerationRevision: Long? = null,
+    /** 已确认不应展示的行，保留原档和附件。 */
+    val projectionRetractions: Map<String, Long> = emptyMap(),
+    /** 仅由本地镜像标记为 false，表示返回的缓存缺少一次完整的历史读取。 */
+    val hasCompleteHistory: Boolean = true,
+    /** 轮次级文件变动权威快照（键为 generationId），供冷启动、离线镜像与历史同步回填。 */
+    val turnFileChanges: Map<String, TurnFileChangeSummary> = emptyMap(),
 )
+
+/** 正文来源由 Android 的构造入口或加密镜像确定，与消息身份和修订号独立。 */
+enum class MessageBodyOrigin {
+    LOCAL_SUBMISSION,
+    REMOTE_VISIBLE,
+    UNVERIFIED,
+    /** 仅供仍使用旧过滤规则的非 Remote 构造入口。旧缓存缺字段时读取为 UNVERIFIED。 */
+    LEGACY_COMPAT,
+}
+
 data class TimelineMessage(
     val id: String,
     val sender: String,
@@ -62,7 +79,19 @@ data class TimelineMessage(
     val timelineSteps: List<ExecutionTimelineStep> = emptyList(),
     /** 该消息首次出现在会话时间线中的单调顺序号（协议 seq 或实时到达序），结果更新不改写。 */
     val orderSequence: Long? = null,
+    val bodyOrigin: MessageBodyOrigin = MessageBodyOrigin.LEGACY_COMPAT,
+    /** 当前帧缺少可信正文，附件、思考或工具可独立更新。 */
+    val hasUnverifiedBody: Boolean = false,
+    /** 继承正文时记录它实际通过校验的修订。 */
+    val verifiedBodyRevision: Long? = null,
+    val failure: ConversationFailure? = null,
 ) {
+    val bodyVisibilityRevision: Long get() = when {
+        bodyOrigin == MessageBodyOrigin.UNVERIFIED -> 0L
+        hasUnverifiedBody -> verifiedBodyRevision ?: 0L
+        else -> contentRevision ?: 0L
+    }
+
     /** 明确删除的消息身份不能因缺少正文而被本地发送副本补回。 */
     val isDeleted: Boolean get() = state.equals("DELETED", ignoreCase = true) || state.equals("TOMBSTONED", ignoreCase = true)
 
@@ -73,6 +102,57 @@ data class TimelineMessage(
     /** 是否包含思考块或统一时间线中的思考步骤。 */
     val hasReasoningSteps: Boolean
         get() = reasoning.isNotEmpty() || timelineSteps.any { it is ExecutionTimelineStep.ThinkingStep }
+
+    /** 在同一助手消息内沿用已验证的正文和思考，并独立合并附件和工具事实。 */
+    fun retainingVerifiedBody(previous: TimelineMessage?): TimelineMessage {
+        if (!hasUnverifiedBody || previous == null || id != previous.id ||
+            conversationId == null || conversationId != previous.conversationId ||
+            !hasVerifiedAssistantProjection() || !previous.hasVerifiedAssistantProjection()
+        ) return this
+
+        val previousBodyLength = previous.parts.filterIsInstance<MessagePart.Text>().sumOf { it.value.length }
+        if (previousBodyLength == 0 && !previous.hasReasoningSteps) return this
+
+        val updatedAttachments = parts.filterIsInstance<MessagePart.Attachment>().associateBy { it.draftId }
+        val existingAttachmentIds = previous.parts.filterIsInstance<MessagePart.Attachment>().mapTo(hashSetOf()) { it.draftId }
+        val mergedParts = previous.parts.map { part ->
+            if (part is MessagePart.Attachment) updatedAttachments[part.draftId] ?: part else part
+        } + updatedAttachments.values.filterNot { it.draftId in existingAttachmentIds }
+
+        fun toolId(step: NativeExecutionStep) = ToolCallPairing.normalizeCallId(step.stepId) ?: step.stepId
+        val previousTools = previous.timelineSteps.filterIsInstance<ExecutionTimelineStep.ToolCallStep>()
+        val incomingTools = timelineSteps.filterIsInstance<ExecutionTimelineStep.ToolCallStep>()
+        val tools = linkedMapOf<String, NativeExecutionStep>()
+        (previous.executionSteps + previousTools.map { it.step } + executionSteps + incomingTools.map { it.step }).forEach { step ->
+            val key = toolId(step)
+            tools[key] = tools[key]?.applyNewerSnapshot(step) ?: step
+        }
+        val anchoredTools = previousTools.mapTo(hashSetOf()) { toolId(it.step) }
+        val previousOrder = previous.timelineSteps.maxOfOrNull { it.orderIndex } ?: -1
+        val addedThoughts = timelineSteps.filterIsInstance<ExecutionTimelineStep.ThinkingStep>()
+            .takeUnless { previous.hasReasoningSteps }.orEmpty()
+            .mapIndexed { index, thought ->
+                thought.copy(bodyOffset = thought.bodyOffset.coerceIn(0, previousBodyLength), orderIndex = previousOrder + index + 1)
+            }
+        val mergedSteps = previous.timelineSteps.map { step ->
+            if (step is ExecutionTimelineStep.ToolCallStep) step.copy(step = tools.getValue(toolId(step.step))) else step
+        } + addedThoughts + incomingTools.filterNot { toolId(it.step) in anchoredTools }.distinctBy { toolId(it.step) }
+            .mapIndexed { index, tool -> tool.copy(step = tools.getValue(toolId(tool.step)),
+                bodyOffset = previousBodyLength, orderIndex = previousOrder + addedThoughts.size + index + 1) }
+
+        return copy(
+            parts = mergedParts,
+            rawParts = null,
+            reasoning = if (previous.hasReasoningSteps) previous.reasoning else reasoning,
+            executionSteps = tools.values.toList(),
+            timelineSteps = mergedSteps,
+            verifiedBodyRevision = previous.bodyVisibilityRevision,
+        )
+    }
+
+    private fun hasVerifiedAssistantProjection(): Boolean = bodyOrigin == MessageBodyOrigin.REMOTE_VISIBLE && !isDeleted &&
+        ContextInjectionFilter.classifySender(sender) == ContextInjectionFilter.SenderRole.ASSISTANT &&
+        !ContextInjectionFilter.isNonConversationalMessage(sender, isMeta, visibility, messageType)
 }
 
 data class MessageBatch(
@@ -116,6 +196,7 @@ data class PendingDelivery(
     val state: PendingDeliveryState,
     val errorCode: String? = null,
     val generationId: String? = null,
+    val failure: ConversationFailure? = null,
 )
 
 /**
@@ -338,6 +419,7 @@ sealed interface VerifiedConversationEvent {
         val revision: Long,
         val errorCode: AgentMessageErrorCode?,
         val generationId: String? = null,
+        val failure: ConversationFailure? = null,
     ) : VerifiedConversationEvent
 
     data class GenerationCancelled(
@@ -399,6 +481,17 @@ sealed interface VerifiedConversationEvent {
         val steps: List<NativeExecutionStep>,
         val clientMessageId: String? = null,
         val userMessageId: String? = null,
+        /** 仅供临时呈现区分实时执行与快照同步，不影响执行步骤事实。 */
+        val presentationOrigin: StreamPresentationOrigin = StreamPresentationOrigin.SNAPSHOT,
+    ) : VerifiedConversationEvent
+
+    /** 单轮次文件变动汇总更新（支持协议原生权威 Diff 或聚合结果）。 */
+    data class TurnFileChangesUpdated(
+        override val eventId: String,
+        override val occurredAt: Long,
+        val conversationId: ConversationId,
+        val generationId: String,
+        val summary: TurnFileChangeSummary,
     ) : VerifiedConversationEvent
 
     data class TimelineTombstoned(
@@ -407,6 +500,8 @@ sealed interface VerifiedConversationEvent {
         val messageId: String,
         val revision: Long,
         val conversationId: ConversationId? = null,
+        /** 仅撤下临时展示，不产生正文或附件删除事实。 */
+        val projectionOnly: Boolean = false,
     ) : VerifiedConversationEvent
 
     data class SnapshotInvalidated(
@@ -548,6 +643,16 @@ interface ConversationRepository {
         )
 
     /** Text approval prompts that remain pending on this host. */
+    /** 只观察当前会话的问答状态。有操作权限的请求由实时仓储维护。 */
+    fun observeAgentQuestions(conversationId: String): Flow<List<AgentQuestionCard>> =
+        kotlinx.coroutines.flow.flowOf(emptyList())
+
+    suspend fun submitQuestionAction(
+        conversationId: String,
+        questionId: AgentQuestionId,
+        action: AgentQuestionAction,
+    ): Boolean = false
+
     suspend fun pendingApprovalFallbacks(conversationId: String): List<VerifiedConversationEvent.ApprovalTextFallback> =
         emptyList()
 }
@@ -590,39 +695,15 @@ suspend fun ConversationRepository.completeConversations(scope: ConversationScop
     error("CONVERSATIONS_RESYNC_FAILED")
 }
 
-/** Complete a snapshot before exposing it. A changing snapshot is restarted, never mixed. */
+/** 顺序读取完整时间轴，分页快照失效时从首页重读。 */
 suspend fun ConversationRepository.completeTimeline(conversationId: String): TimelinePage {
     repeat(3) { attempt ->
-        val messages = linkedMapOf<String, TimelineMessage>()
-        val deletedMessageIds = linkedSetOf<String>()
-        val cursors = mutableSetOf<String>()
-        var cursor: String? = null
-        var revision: Long? = null
-        var idleGenerationRevision: Long? = null
-        try {
-            do {
-                val page = timeline(conversationId, PageRequest(cursor, 100))
-                if (revision != null && page.snapshotRevision != revision) error("CURSOR_EXPIRED")
-                revision = page.snapshotRevision
-                idleGenerationRevision = page.idleGenerationRevision
-                page.messages.forEach { messages[it.id] = it }
-                deletedMessageIds.addAll(page.deletedMessageIds)
-                page.messages.filter { it.isDeleted }.forEach { deletedMessageIds.add(it.id) }
-                cursor = page.nextCursor
-                check(cursor == null || cursors.add(cursor)) { "TIMELINE_CURSOR_CYCLE" }
-            } while (cursor != null)
-            val idleReceiptIsCurrent = idleGenerationRevision?.let {
-                isIdleGenerationReceiptCurrent(conversationId, it)
-            } == true
-            val completeMessages = messages.values.map { message ->
-                if (idleReceiptIsCurrent && message.sender == "assistant" && message.state == "STREAMING")
-                    message.copy(state = "CONFIRMED") else message
-            }
-            return TimelinePage(completeMessages, null, revision, deletedMessageIds, idleGenerationRevision)
-        } catch (cancelled: kotlinx.coroutines.CancellationException) {
-            throw cancelled
-        } catch (cause: Exception) {
-            if (attempt == 2 || !cause.message.orEmpty().contains("CURSOR_EXPIRED")) throw cause
+        val snapshot = runCatching { readTimelineSnapshot(conversationId) }
+        val cause = snapshot.exceptionOrNull() ?: return snapshot.getOrThrow()
+        if (cause is kotlinx.coroutines.CancellationException || cause !is Exception ||
+            attempt == 2 || !cause.isExpiredTimelineCursor()
+        ) {
+            throw cause
         }
     }
     error("TIMELINE_RESYNC_FAILED")
@@ -698,7 +779,12 @@ interface ConversationMirrorStore {
  * UI must say so rather than invent an id or pretend the stop succeeded.
  */
 /** 同一次来源更新中的轮次身份和状态，界面不得从两个独立流拼接终态。 */
-data class GenerationSnapshot(val generationId: String?, val state: GenerationState, val conversationId: String? = null)
+data class GenerationSnapshot(
+    val generationId: String?,
+    val state: GenerationState,
+    val conversationId: String? = null,
+    val failure: ConversationFailure? = null,
+)
 
 interface GenerationTracker {
     val generationId: kotlinx.coroutines.flow.StateFlow<String?>

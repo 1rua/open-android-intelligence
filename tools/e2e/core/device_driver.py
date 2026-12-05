@@ -10,11 +10,13 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .adb_command import E2EDeviceError, run_adb_command
 from .layout_pruner import (
     SemanticNode,
     prune_android_cli_json,
     prune_layout_xml,
 )
+from .project_paths import resolve_repo_root, resolve_toolchains_root
 
 # Android 应用默认包名与主启动入口（见 AndroidManifest.xml）
 DEFAULT_APP_PACKAGE = "com.openandroidintelligence.mobile"
@@ -22,66 +24,6 @@ DEFAULT_APP_ACTIVITY = ".MainActivityThemed"
 DEFAULT_APK_REL_PATH = Path(
     "apps/android/app/build/outputs/apk/full/debug/app-full-debug.apk"
 )
-
-
-class E2EDeviceError(RuntimeError):
-    """设备连接、ADB 命令执行或超时错误。"""
-
-
-def resolve_repo_root() -> Path:
-    """从当前脚本路径相对向上推导出当前工作区仓库根目录。"""
-    current = Path(__file__).resolve()
-    for parent in current.parents:
-        if (parent / ".git").exists() and (parent / "apps/android").is_dir():
-            return parent
-    # 默认 `tools/e2e/core/device_driver.py` 的上三级即为仓库根
-    return current.parents[3]
-
-
-def resolve_main_repo_root(repo_root: Path | None = None) -> Path | None:
-    """通过 `git rev-parse --git-common-dir` 推导主仓库根目录（适配 git worktree）。"""
-    root = (repo_root or resolve_repo_root()).resolve()
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--git-common-dir"],
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-            check=True,
-        )
-        common_raw = proc.stdout.strip()
-        if not common_raw:
-            return None
-        common_path = Path(common_raw)
-        if not common_path.is_absolute():
-            common_path = (root / common_path).resolve()
-        return common_path.resolve().parent
-    except (OSError, subprocess.SubprocessError):
-        return None
-
-
-def resolve_toolchains_root(repo_root: Path | None = None) -> Path:
-    """按环境变量 -> 当前工作区 -> 主仓库共有目录顺序解析 `.toolchains` 根目录。"""
-    root = (repo_root or resolve_repo_root()).resolve()
-
-    env_val = os.environ.get("OAI_TOOLCHAINS_ROOT", "").strip()
-    if env_val:
-        candidate = Path(env_val)
-        if not candidate.is_absolute():
-            candidate = (root / candidate).resolve()
-        return candidate
-
-    local_tc = root / ".toolchains"
-    if local_tc.is_dir():
-        return local_tc
-
-    main_root = resolve_main_repo_root(root)
-    if main_root is not None:
-        main_tc = main_root / ".toolchains"
-        if main_tc.is_dir():
-            return main_tc
-
-    return local_tc
 
 
 def _encode_adb_input_text(text: str) -> str:
@@ -146,41 +88,14 @@ class AdbAndroidDriver:
         with_serial: bool = True,
         binary: bool = False,
         check: bool = True,
+        accepted_error: str | None = None,
     ) -> subprocess.CompletedProcess[Any]:
         """执行带严格超时的 adb 子进程命令。"""
         effective_timeout = self.command_timeout if timeout is None else float(timeout)
         cmd = self._adb_base_cmd(with_serial=with_serial) + args
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=not binary,
-                timeout=effective_timeout,
-                cwd=str(self.repo_root),
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise E2EDeviceError(
-                f"ADB 命令执行超时 ({effective_timeout:.1f}s): {' '.join(cmd)}"
-            ) from exc
-        except OSError as exc:
-            raise E2EDeviceError(f"无法启动 ADB 命令 {' '.join(cmd)}: {exc}") from exc
-
-        if check and proc.returncode != 0:
-            stderr = (
-                proc.stderr.decode("utf-8", errors="replace")
-                if binary and isinstance(proc.stderr, (bytes, bytearray))
-                else str(proc.stderr or "")
-            )
-            stdout = (
-                proc.stdout.decode("utf-8", errors="replace")
-                if binary and isinstance(proc.stdout, (bytes, bytearray))
-                else str(proc.stdout or "")
-            )
-            detail = (stderr or stdout).strip()
-            raise E2EDeviceError(
-                f"ADB 命令失败 (code={proc.returncode}): {' '.join(cmd)} -> {detail}"
-            )
-        return proc
+        return run_adb_command(
+            cmd, timeout=effective_timeout, cwd=self.repo_root, binary=binary, check=check, accepted_error=accepted_error,
+        )
 
     def list_connected_devices(self) -> list[str]:
         """列出当前处于在线 `device` 状态的全部 ADB 设备序列号。"""
@@ -696,15 +611,15 @@ class AdbAndroidDriver:
         )
 
     def remove_reverse_tcp(self, remote_port: int | None = None) -> None:
-        """移除指定或全部 ADB 反向端口转发规则。"""
+        """移除指定或全部 ADB 反向转发规则，指定映射已不存在时视为已清理。"""
         if not self.serial and not self.list_connected_devices():
             return
         if remote_port is None:
-            self._run(["reverse", "--remove-all"], check=False)
-        else:
-            self._run(
-                ["reverse", "--remove", f"tcp:{int(remote_port)}"], check=False
-            )
+            self._run(["reverse", "--remove-all"])
+            return
+        target = f"tcp:{int(remote_port)}"
+        # ADB 仅在指定监听器缺失时返回这条诊断。
+        self._run(["reverse", "--remove", target], accepted_error=f"error: listener '{target}' not found")
 
     @staticmethod
     def _terminate_process(
@@ -715,10 +630,10 @@ class AdbAndroidDriver:
             return
         try:
             proc.wait(timeout=timeout)
-            return
         except subprocess.TimeoutExpired:
-            pass
-        proc.terminate()
+            proc.terminate()
+        else:
+            return
         try:
             proc.wait(timeout=3.0)
         except subprocess.TimeoutExpired:

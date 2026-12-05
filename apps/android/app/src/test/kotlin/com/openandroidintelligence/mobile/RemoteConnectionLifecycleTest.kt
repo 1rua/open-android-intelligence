@@ -3,7 +3,6 @@ package com.openandroidintelligence.mobile
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.conversation.data.remote.RemoteSessionException
-import com.openandroidintelligence.conversation.data.remote.RemoteWorkspace
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.remote.*
@@ -1091,7 +1090,7 @@ class RemoteConnectionLifecycleTest {
     }
 
     @Test
-    fun `离线态未缓存兄弟工作区标记为Empty而非停留Loading或Idle`() = runBlocking {
+    fun `离线态可切入没有缓存会话的兄弟工作区`() = runBlocking {
         seedSavedWorkspaceWithCachedTimeline(workspaceId = "one")
         val backgroundReconnectGate = CompletableDeferred<Unit>()
         val coldAccount = FakeAccountConnection().apply {
@@ -1125,6 +1124,12 @@ class RemoteConnectionLifecycleTest {
             assertEquals(WorkspaceCatalogPhase.READY, ctx.catalogPhase)
             assertTrue(ctx.sessionsByWorkspace[wsOne.endpoint.key] is Loadable.Ready)
             assertEquals(Loadable.Empty, ctx.sessionsByWorkspace[wsTwo.endpoint.key])
+
+            coldAccount.nextConnectError = RemoteRpcException("NETWORK_UNREACHABLE")
+            coldRuntime.selectWorkspace(wsTwo).join()
+            assertEquals(wsTwo.endpoint.key, coldRuntime.workspaceContext.value.activeWorkspace)
+            assertFalse(requireNotNull(coldRuntime.controller.value).state.value.isOnline)
+            assertEquals(0, coldAccount.createdSessionsCount.get())
         } finally {
             backgroundReconnectGate.complete(Unit)
             coldRuntime.logout().join()
@@ -1419,6 +1424,34 @@ class RemoteConnectionLifecycleTest {
         } finally {
             collectorJob.cancelAndJoin()
         }
+    }
+
+    @Test
+    fun `附件断线期间仍可观察本地校验并丢弃`() = runBlocking {
+        val hot = HotSwappableAttachmentCoordinator()
+        val local = MutableStateFlow(AttachmentDraftState(AttachmentDraftId("draft-1"), AttachmentState.LOCAL_PREPARING))
+        val discarded = mutableListOf<String>()
+        val coordinator = object : AttachmentDraftCoordinator {
+            override fun restoredDrafts(): List<AttachmentDraft> = emptyList()
+            override suspend fun prepare(selection: LocalAttachmentSelection) = error("unused")
+            override suspend fun armSubmission(draftId: String, revision: Long) = error("unused")
+            override suspend fun cancelSubmission(intentId: String) = CancelSubmissionResult(false)
+            override fun observe(draftId: String): Flow<AttachmentDraftState> = local
+            override fun retry(draftId: String) = Unit
+            override suspend fun discard(draftId: String) { discarded += draftId }
+            override suspend fun releaseAfterSubmit(draftId: String) = Unit
+            override suspend fun archiveSubmitted(conversationId: String, draftId: String, media: HistoricalMediaPort) = Unit
+            override suspend fun ensureSubmittedSource(conversationId: String, draftId: String, media: HistoricalMediaPort) = Unit
+            override suspend fun retrySubmittedSource(conversationId: String, draftId: String, media: HistoricalMediaPort): AttachmentDraft = error("unused")
+            override fun remoteAttachmentId(draftId: String): String? = null
+        }
+        hot.attach(coordinator)
+        hot.detach()
+        local.value = AttachmentDraftState(AttachmentDraftId("draft-1"), AttachmentState.VERIFIED)
+        assertEquals(AttachmentState.VERIFIED, hot.observe("draft-1").first().state)
+        hot.discard("draft-1")
+        assertEquals(listOf("draft-1"), discarded)
+        assertFalse(hot.isAttached)
     }
 
     @Test
@@ -1869,10 +1902,11 @@ class RemoteConnectionLifecycleTest {
                             }
                             Json.of(mapOf("cursor" to records.size, "records" to records, "hasMore" to false))
                         }
-                        "session/models" -> {
+                        "session/modelCatalog" -> {
                             owner.modelsError?.let { throw it }
-                            Json.of(mapOf("groups" to emptyList<Any>()))
+                            Json.of(mapOf("default" to mapOf("provider" to "provider", "model" to "model"), "routableProviders" to emptyList<Any>(), "groups" to emptyList<Any>(), "failures" to emptyList<Any>()))
                         }
+                        "session/projections" -> Json.of(mapOf("kind" to "sequenced", "asOfSeq" to 0, "values" to emptyMap<String, Any>()))
                         "commands/list" -> Json.of(mapOf("items" to emptyList<Any>()))
                         else -> Json.of(emptyMap<String, Any>())
                     }

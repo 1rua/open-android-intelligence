@@ -2,7 +2,10 @@ package com.openandroidintelligence.kernel
 
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.time.Duration
 import java.time.Instant
 import java.time.ZoneOffset
@@ -13,15 +16,7 @@ import kotlinx.coroutines.flow.asStateFlow
 
 enum class AuditOutcome { ALLOWED, DENIED, FAILED }
 
-/**
- * One audit record.
- *
- * The fields are exactly what the contract permits: who acted, what they
- * attempted, whether it was allowed, and the correlation ID that ties the
- * record to a request. There is deliberately nowhere to put a message body,
- * an attachment, a capability argument or a result payload, so a caller cannot
- * leak content even by trying to.
- */
+/** 内核使用的原始审计记录。面向用户的展示和导出使用 [AuditEventSummary]。 */
 data class AuditEvent(
     val pluginId: String,
     val accountId: String,
@@ -100,6 +95,26 @@ class PersistentAuditSink(
     }
 
     override fun events(): List<AuditEvent> = eventsFlow.value
+
+    internal fun readSummary(): AuditSummarySnapshot {
+        val (lines, cutoff) = synchronized(lock) {
+            val lines = readSnapshotLines()
+                ?: return AuditSummarySnapshot(emptyList(), AuditSummaryStatus.UNREADABLE, 0, null)
+            lines to clock().minus(retention)
+        }
+        // 文件行已在写锁内固定，后续解析和校验可在锁外共用这一份内容。
+        return summarizeAuditFile(lines, cutoff)
+    }
+
+    private fun readSnapshotLines(): List<String>? = runCatching {
+        Files.newInputStream(file.toPath()).bufferedReader(StandardCharsets.UTF_8).use { it.readLines() }
+    }.getOrElse { failure ->
+        when (failure) {
+            is NoSuchFileException -> emptyList()
+            is IOException, is SecurityException -> null
+            else -> throw failure
+        }
+    }
 
     /**
      * Walks the file as it exists on disk right now — not the in-memory view —
@@ -213,14 +228,7 @@ class PersistentAuditSink(
         runCatching { Instant.parse(event.timestampUtc).isBefore(cutoff) }.getOrDefault(true)
 }
 
-/**
- * The authoritative Android audit log.
- *
- * Actions are identifiers, not free text: a plugin that tries to record its
- * payload under `action` gets a redacted record instead. That is what keeps the
- * audit log useful as evidence without turning it into a second copy of the
- * user's data.
- */
+/** 平台内核的审计入口。记录保存授权链关联字段，展示使用安全摘要。 */
 class AndroidAuditStore(
     private val sink: AuditSink = InMemoryAuditSink(),
     private val clock: () -> Instant = { Instant.now() },
@@ -261,20 +269,23 @@ class AndroidAuditStore(
         return event
     }
 
-    /**
-     * Renders one record with exactly the permitted fields. Any value that does
-     * not look like an identifier is replaced, so a malformed action cannot
-     * smuggle content into the log through the renderer.
-     */
-    fun render(event: AuditEvent): String = listOf(
-        "ts=" + event.timestampUtc,
-        "plugin=" + sanitiseToken(event.pluginId),
-        "account=" + sanitiseToken(event.accountId),
-        "pairing=" + sanitiseToken(event.pairingId),
-        "action=" + sanitiseAction(event.action),
-        "outcome=" + event.outcome.name,
-        "correlation=" + sanitiseToken(event.correlationId),
-    ).joinToString(" ")
+    /** 同步读取安全摘要，调用者负责在后台调度磁盘 IO。 */
+    fun readSummary(): AuditSummarySnapshot = if (sink is PersistentAuditSink) {
+        sink.readSummary()
+    } else {
+        AuditSummarySnapshot(
+            records = (sink as? ObservableAuditSink)?.events()?.map(AuditEvent::toSummary).orEmpty(),
+            status = AuditSummaryStatus.UNAVAILABLE,
+            verifiedRecords = 0,
+            firstBrokenRecord = null,
+        )
+    }
+
+    fun render(event: AuditEvent): String {
+        val summary = event.toSummary()
+        return "ts=${summary.timestamp ?: "unknown"} source=${summary.source.name} " +
+            "action=${summary.action} outcome=${summary.outcome.name}"
+    }
 
     private fun sanitiseAction(action: String): String =
         if (action.length <= MAX_ACTION_LENGTH && ACTION_PATTERN.matches(action)) action else REDACTED

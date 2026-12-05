@@ -1,95 +1,242 @@
 package com.openandroidintelligence.mobile.plugins
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.displayCutout
-import androidx.compose.foundation.layout.only
-import androidx.compose.foundation.layout.systemBars
-import androidx.compose.foundation.layout.union
-import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Extension
-import androidx.compose.material.icons.filled.HourglassEmpty
-import androidx.compose.material.icons.filled.InstallMobile
-import androidx.compose.material.icons.filled.SyncProblem
-import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material3.*
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
-import com.openandroidintelligence.conversation.components.SettingsIconBadge
-import com.openandroidintelligence.conversation.theme.AppTextStyles
-import com.openandroidintelligence.conversation.theme.LocalAppStateColors
-import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
-import com.openandroidintelligence.mobile.SettingsPresentation
-import com.openandroidintelligence.mobile.settings.SectionLabel
-import com.openandroidintelligence.mobile.settings.SettingsPageColumn
-import com.openandroidintelligence.mobile.settings.SettingsPageScaffold
-import com.openandroidintelligence.mobile.settings.capabilities.isBuiltInPlugin
-import com.openandroidintelligence.plugin.ui.UiActionId
-import com.openandroidintelligence.plugin.ui.PluginUiActionValue
-import com.openandroidintelligence.gateway.schema.Json
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.runInterruptible
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.DialogWindowProvider
+import android.content.Context
+import android.net.Uri
+import android.util.Log
 import android.view.Gravity
 import android.view.WindowManager
-import androidx.compose.ui.platform.testTag
-import com.openandroidintelligence.conversation.components.SettingsListItem
-import com.openandroidintelligence.conversation.components.SettingsNavigationItem
-import com.openandroidintelligence.conversation.components.SettingsSectionCard
-import com.openandroidintelligence.conversation.components.SettingsSwitchItem
-import com.openandroidintelligence.conversation.components.SettingsTone
-import com.openandroidintelligence.conversation.theme.Dimensions
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.*
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.window.*
+import com.openandroidintelligence.conversation.components.*
+import com.openandroidintelligence.conversation.theme.*
+import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.gateway.schema.JsonError
+import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import com.openandroidintelligence.mobile.OperationNoticeBanner
+import com.openandroidintelligence.mobile.SettingsPresentation
+import com.openandroidintelligence.mobile.settings.*
+import com.openandroidintelligence.mobile.settings.capabilities.isBuiltInPlugin
 import com.openandroidintelligence.plugin.pkg.PackageRejected
-import com.openandroidintelligence.plugin.ui.DeclarativeUiSchema
-import com.openandroidintelligence.plugin.ui.PluginDeclarativeUi
-import com.openandroidintelligence.plugin.ui.PluginUiActionSink
-import com.openandroidintelligence.plugin.ui.UiRejected
+import com.openandroidintelligence.plugin.ui.*
+import com.openandroidintelligence.ui.resources.R as UiR
+import java.io.IOException
+import java.net.URISyntaxException
+import java.security.GeneralSecurityException
+import java.util.UUID
+import kotlinx.coroutines.*
+
+private const val PLUGIN_MGMT_LOG_TAG = "PluginManagementScreen"
 
 /** 安装入口条目的 testTag，供渠道策略的点击门控测试定位。 */
 const val PLUGIN_INSTALL_ENTRY_TAG = "plugin-install-entry"
 
 /** 插件运行环境未就绪这一事实的统一措辞（对用户不使用「内核」这类内部术语）。 */
 const val KERNEL_ABSENT_NOTICE = "当前版本暂不支持插件运行，这里的设置无法操作"
+
+private data class PluginCapabilityNavigator(
+    val onOpenCapability: ((String, String) -> Unit)?, val onOpenScreen: (() -> Unit)?,
+    val onOpenNotificationSettings: (() -> Unit)?, val onOpenAuthorizations: (() -> Unit)?,
+) {
+    fun canOpen(entry: VerifiedCapability): Boolean = onOpenCapability != null || onOpenAuthorizations != null ||
+        (onOpenScreen != null && entry.primitives.any { it.startsWith("kernel.screen.") }) ||
+        (onOpenNotificationSettings != null && "kernel.notifications.read" in entry.primitives)
+    fun canOpenAny(): Boolean = onOpenCapability != null || onOpenScreen != null || onOpenNotificationSettings != null || onOpenAuthorizations != null
+    fun canOpenNotifications(): Boolean = onOpenCapability != null || onOpenNotificationSettings != null || onOpenAuthorizations != null
+}
+
+private class PluginSavedDialogState(
+    grantPluginState: MutableState<String?>, grantFilterState: MutableState<String?>,
+    removePluginState: MutableState<String?>, invokePluginState: MutableState<String?>,
+    invokeCapabilityState: MutableState<String>, showRemoteState: MutableState<Boolean>,
+    sourceUrlState: MutableState<String>, sourcePinState: MutableState<String>,
+    sourceDigestState: MutableState<String>, indexPluginIdState: MutableState<String>,
+) {
+    var grantPlugin by grantPluginState
+    var grantCapabilityFilter by grantFilterState
+    var removePlugin by removePluginState
+    var invokePlugin by invokePluginState
+    var invokeCapability by invokeCapabilityState
+    var showRemote by showRemoteState
+    var sourceUrl by sourceUrlState
+    var sourcePin by sourcePinState
+    var sourceDigest by sourceDigestState
+    var indexPluginId by indexPluginIdState
+}
+
+private class PluginManagementController(
+    val context: Context, val resolvedStore: PluginInstallStore,
+    var app: OpenAndroidIntelligenceApplication?, var host: ProductionPluginHost?,
+    var scope: CoroutineScope, var navigator: PluginCapabilityNavigator, val saved: PluginSavedDialogState,
+) {
+    var installed by mutableStateOf(resolvedStore.listInstalled())
+    var pendingApproval by mutableStateOf<ByteArray?>(null)
+    var removeDamagedPlugin by mutableStateOf<String?>(null)
+    var invokeParameters by mutableStateOf("{}")
+    var notice by mutableStateOf<String?>(null)
+    var installing by mutableStateOf(false)
+
+    fun refresh() { host?.reload(); installed = resolvedStore.listInstalled() }
+
+    fun installBytes(bytes: ByteArray, approved: Boolean = false) {
+        if (installing) return
+        installing = true
+        scope.launch {
+            try {
+                runPluginIoAction("PLUGIN_INSTALL_FAILED") { runInterruptible(Dispatchers.IO) { resolvedStore.install(bytes, approved) } }
+                    .onSuccess { view ->
+                        refresh(); pendingApproval = null
+                        notice = "已安装 ${view.pluginId} v${view.version}；启用插件后，设备请求仍按各项能力的本机授权模式处理。"
+                    }.onFailure { cause -> handleInstallFailure(bytes, cause) }
+            } finally { installing = false }
+        }
+    }
+
+    private fun handleInstallFailure(bytes: ByteArray, cause: Throwable) {
+        if ((cause as? PackageRejected)?.message?.startsWith("APPROVAL_REQUIRED:") == true) {
+            pendingApproval = bytes.copyOf(); notice = "更新扩大了权限或资源范围，需要确认。"
+        } else notice = installFailureNotice(cause)
+    }
+
+    fun installFromUri(uri: Uri) {
+        scope.launch {
+            runPluginIoAction("PLUGIN_PICK_PACKAGE_FAILED") {
+                runInterruptible(Dispatchers.IO) { context.contentResolver.openInputStream(uri)?.use(::readPluginPackageBytes) ?: error("SOURCE_UNAVAILABLE") }
+            }.onSuccess(::installBytes).onFailure { cause -> notice = installFailureNotice(cause) }
+        }
+    }
+
+    // 能力策略、提供者及系统授权均由相应能力详情统一编辑。
+    fun openCapability(id: String, entry: VerifiedCapability) {
+        saved.grantPlugin = null
+        val nav = navigator
+        when {
+            nav.onOpenCapability != null -> nav.onOpenCapability.invoke(id, entry.key)
+            entry.primitives.any { it.startsWith("kernel.screen.") } && nav.onOpenScreen != null -> nav.onOpenScreen.invoke()
+            "kernel.notifications.read" in entry.primitives && nav.onOpenNotificationSettings != null -> nav.onOpenNotificationSettings.invoke()
+            nav.onOpenAuthorizations != null -> nav.onOpenAuthorizations.invoke()
+            else -> notice = "无法打开能力设置，请从设备能力与授权中配置。"
+        }
+    }
+
+    fun openCapabilitiesForAction(id: String, value: PluginUiActionValue) {
+        val nav = navigator
+        val requested = (value as? PluginUiActionValue.CapabilityValue)?.capability
+        val matches = filterCapabilityMatches(host?.entries(id).orEmpty(), requested)
+        when {
+            matches.size == 1 -> openCapability(id, matches.single())
+            matches.isNotEmpty() -> { saved.grantCapabilityFilter = requested; saved.grantPlugin = id }
+            requested != null -> notice = "插件请求的能力未声明，无法打开能力设置。"
+            nav.onOpenAuthorizations != null -> nav.onOpenAuthorizations.invoke()
+            else -> notice = "这个插件没有可配置的能力。"
+        }
+    }
+
+    fun sink(id: String) = PluginUiActionSink { component, action, value ->
+        if (host == null) notice = "已提交 $action（$component）——$KERNEL_ABSENT_NOTICE"
+        else handlePluginUiAction(id, component, action, value)
+    }
+
+    private fun handlePluginUiAction(id: String, component: String, action: UiActionId, value: PluginUiActionValue) {
+        val activeHost = host ?: return
+        when (action) {
+            UiActionId.REQUEST_GRANT, UiActionId.SELECT_PROVIDER -> openCapabilitiesForAction(id, value)
+            UiActionId.INVOKE_CAPABILITY, UiActionId.REFRESH_CARD -> {
+                saved.invokePlugin = id; saved.invokeCapability = activeHost.entries(id).firstOrNull()?.key.orEmpty(); invokeParameters = "{}"
+            }
+            UiActionId.SET_SETTING -> runCatching {
+                activeHost.setting(id, app?.remoteRuntime?.connectedAccountId ?: error("PAIRING_REQUIRED"), component, pluginSettingValue(value))
+            }.fold(onSuccess = { notice = "设置已保存到当前账号。" }, onFailure = { notice = "保存失败：请先登录 Gateway。" })
+        }
+    }
+
+    fun invokeSelectedCapability(id: String) {
+        val selected = saved.invokeCapability; val parameters = invokeParameters; saved.invokePlugin = null
+        scope.launch {
+            runPluginIoAction("PLUGIN_CAPABILITY_INVOKE_FAILED") {
+                val activeHost = host ?: error("PLUGIN_HOST_UNAVAILABLE")
+                val entry = activeHost.entries(id).firstOrNull { it.key == selected } ?: error("CAPABILITY_NOT_DECLARED")
+                val parsed = runInterruptible(Dispatchers.IO) { Json.parse(parameters) }
+                val accountId = app?.remoteRuntime?.connectedAccountId ?: error("PAIRING_REQUIRED")
+                runInterruptible(Dispatchers.IO) { activeHost.invoke(entry.identity, accountId, selected, parsed, "ui_${UUID.randomUUID()}") }
+            }.onSuccess { result -> notice = result.decodeToString().take(4096) }
+                .onFailure { notice = context.getString(UiR.string.settings_plugin_invoke_failed_notice) }
+        }
+    }
+
+    fun downloadRemotePlugin() {
+        saved.showRemote = false
+        scope.launch {
+            runPluginIoAction("PLUGIN_REMOTE_DOWNLOAD_FAILED") {
+                runInterruptible(Dispatchers.IO) { RemotePluginSource.resolve(saved.sourceUrl, saved.sourcePin, saved.sourceDigest, saved.indexPluginId) }
+            }.onSuccess(::installBytes).onFailure { notice = "下载失败，请检查地址、公钥指纹（SPKI）或文件摘要。" }
+        }
+    }
+}
+
+private fun filterCapabilityMatches(entries: List<VerifiedCapability>, requested: String?): List<VerifiedCapability> = when {
+    requested == null -> entries
+    requested.startsWith("kernel.") -> entries.filter { requested in it.primitives }
+    else -> entries.filter { it.key == requested || it.id == requested }
+}
+
+private fun pluginSettingValue(value: PluginUiActionValue): Any = when (value) {
+    is PluginUiActionValue.ToggleValue -> value.checked
+    is PluginUiActionValue.ChoiceValue -> value.optionId
+    else -> error("UI_ACTION_INVALID")
+}
+
+/** 安全执行插件 IO 与解析操作：继续传播协程取消，按具体异常类型记录告警并返回失败结果。 */
+internal suspend fun <T> runPluginIoAction(operation: String, block: suspend () -> T): Result<T> = try { runPluginParseOrStateAction(operation, block) }
+catch (cancelled: CancellationException) { throw cancelled }
+catch (cause: IOException) { logPluginFailure(operation, cause) }
+catch (cause: SecurityException) { logPluginFailure(operation, cause) }
+catch (cause: GeneralSecurityException) { logPluginFailure(operation, cause) }
+catch (cause: InterruptedException) { logPluginFailure(operation, cause) }
+catch (cause: URISyntaxException) { logPluginFailure(operation, cause) }
+
+private suspend fun <T> runPluginParseOrStateAction(operation: String, block: suspend () -> T): Result<T> = try { Result.success(block()) }
+catch (cancelled: CancellationException) { throw cancelled }
+catch (cause: JsonError) { logPluginFailure(operation, cause) }
+catch (cause: IllegalArgumentException) { logPluginFailure(operation, cause) }
+catch (cause: StringIndexOutOfBoundsException) { logPluginFailure(operation, cause) }
+catch (cause: IllegalStateException) { logPluginFailure(operation, cause) }
+
+private fun <T> logPluginFailure(operation: String, cause: Throwable): Result<T> { Log.w(PLUGIN_MGMT_LOG_TAG, operation, cause); return Result.failure(cause) }
+
+@Composable
+private fun rememberPluginManagementController(pluginRuntimesWired: Boolean, store: PluginInstallStore?, navigator: PluginCapabilityNavigator): PluginManagementController {
+    val context = LocalContext.current
+    // 未显式给 store 时按应用上下文自建（真实存储：filesDir/plugins）。
+    val resolvedStore = store ?: remember { PluginInstallStore(context.applicationContext) }
+    val app = context.applicationContext as? OpenAndroidIntelligenceApplication
+    val host = app?.pluginHost?.takeIf { pluginRuntimesWired }
+    val installScope = rememberCoroutineScope()
+    val saved = PluginSavedDialogState(
+        rememberSaveable { mutableStateOf<String?>(null) }, rememberSaveable { mutableStateOf<String?>(null) },
+        rememberSaveable { mutableStateOf<String?>(null) }, rememberSaveable { mutableStateOf<String?>(null) },
+        rememberSaveable { mutableStateOf("") }, rememberSaveable { mutableStateOf(false) },
+        rememberSaveable { mutableStateOf("") }, rememberSaveable { mutableStateOf("") },
+        rememberSaveable { mutableStateOf("") }, rememberSaveable { mutableStateOf("") },
+    )
+    return remember(resolvedStore) { PluginManagementController(context, resolvedStore, app, host, installScope, navigator, saved) }
+        .also { it.app = app; it.host = host; it.scope = installScope; it.navigator = navigator }
+}
 
 /**
  * 设置内插件管理区域（规格 modular-plugin-architecture §4.1）。
@@ -103,421 +250,272 @@ const val KERNEL_ABSENT_NOTICE = "当前版本暂不支持插件运行，这里�
  * - 安装入口走真实 SAF 文件选择 → AlpVerifier 校验 → PluginInstaller 落盘，
  *   校验失败显示契约拒绝码；渠道策略禁止时入口禁用并说明。
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun PluginManagementScreen(
-    allowRuntimePlugins: Boolean,
-    pluginRuntimesWired: Boolean,
-    onBack: () -> Unit,
-    modifier: Modifier = Modifier,
-    store: PluginInstallStore? = null,
+    allowRuntimePlugins: Boolean, pluginRuntimesWired: Boolean, onBack: () -> Unit,
+    modifier: Modifier = Modifier, store: PluginInstallStore? = null,
     onOpenNotificationSettings: (() -> Unit)? = null,
     presentation: SettingsPresentation = SettingsPresentation.SCREEN,
     onOpenCapability: ((String, String) -> Unit)? = null,
-    onOpenScreen: (() -> Unit)? = null,
-    onOpenAuthorizations: (() -> Unit)? = null,
+    onOpenScreen: (() -> Unit)? = null, onOpenAuthorizations: (() -> Unit)? = null,
 ) {
-    val context = LocalContext.current
-    // 未显式给 store 时按应用上下文自建（真实存储：filesDir/plugins）。
-    val resolvedStore = store ?: remember { PluginInstallStore(context.applicationContext) }
-    val app = context.applicationContext as? OpenAndroidIntelligenceApplication
-    val host = app?.pluginHost?.takeIf { pluginRuntimesWired }
-    val pluginRevision = host?.revision?.collectAsState()?.value
-    val gatewayState = app?.remoteRuntime?.deviceCapabilityState?.collectAsState()?.value ?: DeviceCapabilitySyncState()
+    val navigator = PluginCapabilityNavigator(onOpenCapability, onOpenScreen, onOpenNotificationSettings, onOpenAuthorizations)
+    val controller = rememberPluginManagementController(pluginRuntimesWired, store, navigator)
+    val pluginRevision = controller.host?.revision?.collectAsState()?.value
+    val gatewayState = controller.app?.remoteRuntime?.deviceCapabilityState?.collectAsState()?.value ?: DeviceCapabilitySyncState()
     // 只用于隐藏旧的发布回执，不将连接或配对状态作为本机设置的门槛。
-    val localAuthorizationRevision = app?.pairingGrants?.state?.collectAsState()?.value?.revision ?: -1L
+    val localAuthorizationRevision = controller.app?.pairingGrants?.state?.collectAsState()?.value?.revision ?: -1L
     val currentGatewayState = gatewayState.forLocalState(localAuthorizationRevision, pluginRevision ?: -1L)
-    var installed by remember { mutableStateOf(resolvedStore.listInstalled()) }
-    var pendingApproval by remember { mutableStateOf<ByteArray?>(null) }
-    var grantPlugin by rememberSaveable { mutableStateOf<String?>(null) }
-    var grantCapabilityFilter by rememberSaveable { mutableStateOf<String?>(null) }
-    var removeDamagedPlugin by remember { mutableStateOf<String?>(null) }
-    var removePlugin by rememberSaveable { mutableStateOf<String?>(null) }
-    var invokePlugin by rememberSaveable { mutableStateOf<String?>(null) }
-    var invokeCapability by rememberSaveable { mutableStateOf("") }
-    var invokeParameters by remember { mutableStateOf("{}") }
-    var showRemote by rememberSaveable { mutableStateOf(false) }
-    var sourceUrl by rememberSaveable { mutableStateOf("") }
-    var sourcePin by rememberSaveable { mutableStateOf("") }
-    var sourceDigest by rememberSaveable { mutableStateOf("") }
-    var indexPluginId by rememberSaveable { mutableStateOf("") }
-    var notice by remember { mutableStateOf<String?>(null) }
-    val installScope = rememberCoroutineScope()
-    var installing by remember { mutableStateOf(false) }
-
-    fun refresh() { host?.reload(); installed = resolvedStore.listInstalled() }
-    fun installBytes(bytes: ByteArray, approved: Boolean = false) {
-        if (installing) return
-        installing = true
-        installScope.launch {
-            try {
-                val view = runInterruptible(Dispatchers.IO) { resolvedStore.install(bytes, approved) }
-                refresh(); pendingApproval = null
-                notice = "已安装 ${view.pluginId} v${view.version}；启用插件后，设备请求仍按各项能力的本机授权模式处理。"
-            } catch (cancelled: CancellationException) { throw cancelled }
-            catch (cause: Exception) {
-                if ((cause as? PackageRejected)?.message?.startsWith("APPROVAL_REQUIRED:") == true) {
-                    pendingApproval = bytes.copyOf(); notice = "更新扩大了权限或资源范围，需要确认。"
-                } else notice = installFailureNotice(cause)
-            } finally { installing = false }
-        }
-    }
-    val pickPackage = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) installScope.launch {
-            try {
-                val bytes = runInterruptible(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.use(::readPluginPackageBytes) ?: error("SOURCE_UNAVAILABLE")
-                }
-                installBytes(bytes)
-            } catch (cancelled: CancellationException) { throw cancelled }
-            catch (cause: Exception) { notice = installFailureNotice(cause) }
-        }
-    }
-    // 能力策略、提供者及系统授权均由相应能力详情统一编辑。
-    fun openCapability(id: String, entry: VerifiedCapability) {
-        grantPlugin = null
-        when {
-            onOpenCapability != null -> onOpenCapability(id, entry.key)
-            entry.primitives.any { it.startsWith("kernel.screen.") } && onOpenScreen != null -> onOpenScreen()
-            "kernel.notifications.read" in entry.primitives && onOpenNotificationSettings != null -> onOpenNotificationSettings()
-            onOpenAuthorizations != null -> onOpenAuthorizations()
-            else -> notice = "无法打开能力设置，请从设备能力与授权中配置。"
-        }
-    }
-    fun openCapabilitiesForAction(id: String, value: PluginUiActionValue) {
-        val entries = host?.entries(id).orEmpty()
-        val requested = (value as? PluginUiActionValue.CapabilityValue)?.capability
-        val matches = when {
-            requested == null -> entries
-            requested.startsWith("kernel.") -> entries.filter { requested in it.primitives }
-            else -> entries.filter { it.key == requested || it.id == requested }
-        }
-        when {
-            matches.size == 1 -> openCapability(id, matches.single())
-            matches.isNotEmpty() -> { grantCapabilityFilter = requested; grantPlugin = id }
-            requested != null -> notice = "插件请求的能力未声明，无法打开能力设置。"
-            onOpenAuthorizations != null -> onOpenAuthorizations()
-            else -> notice = "这个插件没有可配置的能力。"
-        }
-    }
-    fun sink(id: String) = PluginUiActionSink { component, action, value ->
-        if (host == null) notice = "已提交 $action（$component）——$KERNEL_ABSENT_NOTICE"
-        else when (action) {
-            UiActionId.REQUEST_GRANT, UiActionId.SELECT_PROVIDER -> openCapabilitiesForAction(id, value)
-            UiActionId.INVOKE_CAPABILITY, UiActionId.REFRESH_CARD -> {
-                invokePlugin = id; invokeCapability = host.entries(id).firstOrNull()?.key.orEmpty(); invokeParameters = "{}"
-            }
-            UiActionId.SET_SETTING -> runCatching {
-                host.setting(id,app.remoteRuntime.connectedAccountId ?: error("PAIRING_REQUIRED"),component,when(value) {
-                    is PluginUiActionValue.ToggleValue -> value.checked
-                    is PluginUiActionValue.ChoiceValue -> value.optionId
-                    else -> error("UI_ACTION_INVALID")
-                })
-            }.fold(onSuccess = { notice = "设置已保存到当前账号。" },onFailure = { notice = "保存失败：请先登录 Gateway。" })
-        }
-    }
-    pendingApproval?.let { candidate ->
-        AlertDialog(onDismissRequest = { pendingApproval = null },title = { Text("确认插件更新") },
-            text = { Text("该更新扩大了系统调用、联网、后台或资源范围。批准后，本机能力开关、系统权限和后台设置仍分别生效；作者和签名将再次核验。") },
-            confirmButton = { TextButton(onClick = { installBytes(candidate,true) },enabled = !installing) { Text("批准更新") } },
-            dismissButton = { TextButton(onClick = { pendingApproval = null }) { Text("取消") } })
-    }
-    removeDamagedPlugin?.let { directoryName ->
-        AlertDialog(
-            onDismissRequest = { removeDamagedPlugin = null },
-            title = { Text("卸载损坏包") },
-            text = { Text("将删除插件目录 $directoryName 的损坏包及其本机设置。重新安装后需要重新启用插件，并重新检查系统权限与通知读取范围。") },
-            confirmButton = {
-                TextButton(onClick = {
-                    removeDamagedPlugin = null
-                    runCatching {
-                        require(isSafePluginDirectoryName(directoryName)) { "INVALID_PLUGIN_DIRECTORY" }
-                        if (app != null) app.pluginHost.uninstall(directoryName) else resolvedStore.uninstall(directoryName)
-                        refresh()
-                    }.fold(onSuccess = { notice = "损坏插件包已卸载，请重新安装并启用。" },
-                        onFailure = { notice = "损坏插件包未能卸载，请检查本机存储。" })
-                }, modifier = Modifier.testTag("damaged-plugin-delete-confirm")) { Text("确认卸载") }
-            },
-            dismissButton = { TextButton(onClick = { removeDamagedPlugin = null }) { Text("取消") } },
-        )
-    }
-    removePlugin?.let { id ->
-        AlertDialog(
-            onDismissRequest = { removePlugin = null },
-            title = { Text("确认卸载插件") },
-            text = { Text("将停用并卸载插件 $id，清理其插件私有数据、已保存的插件专属授权和后台任务。重新安装后需要重新启用并检查相关权限。") },
-            confirmButton = {
-                TextButton(onClick = {
-                    removePlugin = null
-                    runCatching { host?.uninstall(id) ?: error("PLUGIN_HOST_UNAVAILABLE"); refresh() }
-                        .fold(onSuccess = { notice = "已卸载并清理插件数据。" },
-                            onFailure = { notice = "卸载未完成，请检查存储。" })
-                }, modifier = Modifier.testTag("plugin-uninstall-confirm")) { Text("确认卸载") }
-            },
-            dismissButton = { TextButton(onClick = { removePlugin = null }) { Text("取消") } },
-        )
-    }
-    grantPlugin?.let { id ->
-        val entries = host?.entries(id).orEmpty()
-        AlertDialog(
-            onDismissRequest = { grantPlugin = null },
-            title = { Text("权限与能力设置") },
-            text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-                ) {
-                    if (entries.isEmpty()) Text("这个插件没有可配置的能力。")
-                    entries.filter { entry ->
-                        val target = grantCapabilityFilter
-                        target == null || entry.key == target || entry.id == target || target in entry.primitives
-                    }.forEach { entry ->
-                        SettingsNavigationItem(
-                            headline = entry.key,
-                            supporting = "风险：${entry.risk}；需要：${entry.primitives.joinToString()}",
-                            onClick = { openCapability(id, entry) },
-                            enabled = onOpenCapability != null || onOpenAuthorizations != null ||
-                                (onOpenScreen != null && entry.primitives.any { it.startsWith("kernel.screen.") }) ||
-                                (onOpenNotificationSettings != null && "kernel.notifications.read" in entry.primitives),
-                            modifier = Modifier.testTag("plugin-capability-choice:$id:${entry.key}"),
-                        )
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = { grantPlugin = null }) { Text("关闭") } },
-        )
-    }
-    invokePlugin?.let { id ->
-        AlertDialog(onDismissRequest = { invokePlugin = null },title = { Text("调用插件能力") },
-            text = {
-                Column(
-                    modifier = Modifier.imePadding().verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-                ) {
-                    Text(host?.entries(id).orEmpty().joinToString("\n") { it.key })
-                    OutlinedTextField(invokeCapability, { invokeCapability = it }, label = { Text("能力 ID@版本") }, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(invokeParameters, { invokeParameters = it }, label = { Text("JSON 参数") }, modifier = Modifier.fillMaxWidth())
-                }
-            },
-            confirmButton = { TextButton(onClick = {
-                val selected = invokeCapability; val parameters = invokeParameters; invokePlugin = null
-                installScope.launch {
-                    try {
-                        val entry = host?.entries(id)?.firstOrNull { it.key == selected } ?: error("CAPABILITY_NOT_DECLARED")
-                        val accountId = app?.remoteRuntime?.connectedAccountId ?: error("PAIRING_REQUIRED")
-                        val result = runInterruptible(Dispatchers.IO) { host.invoke(entry.identity,accountId,selected,Json.parse(parameters),"ui_${java.util.UUID.randomUUID()}") }
-                        notice = result.decodeToString().take(4096)
-                    } catch (cancelled: CancellationException) { throw cancelled }
-                    catch (_: Exception) { notice = "调用被拒绝或失败，请检查设备连接、本机能力开关、系统权限和参数。" }
-                }
-            }) { Text("执行") } },dismissButton = { TextButton(onClick = { invokePlugin = null }) { Text("取消") } })
-    }
-    if (showRemote) {
-        // 四个输入框在大字号和横屏下可滚动；侧栏模式不扩大弹窗窗口。
-        val remoteContent: @Composable () -> Unit = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .imePadding()
-                    .verticalScroll(rememberScrollState())
-                    .padding(
-                        start = Dimensions.ScreenHorizontal,
-                        end = Dimensions.ScreenHorizontal,
-                        bottom = Dimensions.SpaceLarge,
-                    ),
-                verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceMedium),
-            ) {
-                Text("从网络地址安装", style = MaterialTheme.typography.titleLarge)
-                Text(
-                    "需要提供服务器证书的公钥指纹（SPKI，不是证书本身指纹）或文件摘要；下载后仍会校验插件作者签名与内容。",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                OutlinedTextField(sourceUrl,{sourceUrl=it},label={Text("插件包或索引的 HTTPS 地址")},modifier=Modifier.fillMaxWidth())
-                OutlinedTextField(sourcePin,{sourcePin=it},label={Text("证书公钥指纹 SPKI（sha256:…）")},modifier=Modifier.fillMaxWidth())
-                OutlinedTextField(sourceDigest,{sourceDigest=it},label={Text("文件摘要 SHA-256（可代替公钥指纹）")},modifier=Modifier.fillMaxWidth())
-                OutlinedTextField(indexPluginId,{indexPluginId=it},label={Text("清单中的插件 ID（直接下载插件包时留空）")},modifier=Modifier.fillMaxWidth())
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
-                    TextButton(onClick = { showRemote = false }) { Text("取消") }
-                    Button(onClick = {
-                        showRemote = false
-                        installScope.launch { try { val bytes = runInterruptible(Dispatchers.IO) { RemotePluginSource.resolve(sourceUrl,sourcePin,sourceDigest,indexPluginId) }; installBytes(bytes) }
-                        catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { notice = "下载失败，请检查地址、公钥指纹（SPKI）或文件摘要。" } }
-                    }) { Text("下载并校验") }
-                }
-            }
-        }
-        if (presentation == SettingsPresentation.SIDEBAR) {
-            Dialog(onDismissRequest = { showRemote = false }, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
-                val window = (LocalView.current.parent as? DialogWindowProvider)?.window
-                val drawerWidth = with(LocalDensity.current) { Dimensions.DrawerWidth.roundToPx() }
-                androidx.compose.runtime.SideEffect {
-                    window?.setDimAmount(0f)
-                    window?.setGravity(Gravity.START or Gravity.TOP)
-                    window?.setLayout(drawerWidth, WindowManager.LayoutParams.MATCH_PARENT)
-                }
-                Surface(
-                    modifier = Modifier.widthIn(max = Dimensions.DrawerWidth)
-                        .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Vertical + WindowInsetsSides.Start)),
-                ) { remoteContent() }
-            }
-        } else {
-            ModalBottomSheet(
-                onDismissRequest = { showRemote = false },
-                sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            ) { remoteContent() }
-        }
-    }
-
-    SettingsPageScaffold(
-        title = "插件管理",
-        presentation = presentation,
-        onBack = onBack,
-        modifier = modifier,
-    ) { padding ->
+    val pickPackage = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) controller.installFromUri(uri) }
+    PluginApprovalAndRemovalDialogs(controller)
+    PluginGrantCapabilitiesDialog(controller)
+    PluginInvokeCapabilityDialog(controller)
+    if (controller.saved.showRemote) RemotePluginInstallModal(controller, presentation)
+    SettingsPageScaffold(title = "插件管理", presentation = presentation, onBack = onBack, modifier = modifier) { padding ->
         SettingsPageColumn(contentPadding = padding) {
-            notice?.let { text ->
-                OperationNoticeBanner(text = text, onDismiss = { notice = null })
-            }
+            controller.notice?.let { text -> OperationNoticeBanner(text = text, onDismiss = { controller.notice = null }) }
+            PluginRuntimeEnvironmentSection(pluginRuntimesWired, controller.host != null, controller.host?.loadFailures?.containsKey("*") == true, onOpenAuthorizations)
+            InstalledPluginsSection(controller, pluginRevision, currentGatewayState)
+            PluginInstallEntrySection(allowRuntimePlugins, { pickPackage.launch(arrayOf("*/*")) }, { controller.saved.showRemote = true })
+        }
+    }
+}
 
-            // 运行时事实：能否执行、能否启用，只由内核装配状态决定。
-            SectionLabel("插件运行环境")
-            SettingsSectionCard {
-                SettingsListItem(
-                    headline = if (pluginRuntimesWired) "插件可用" else "当前版本暂不支持运行插件",
-                    supporting = if (pluginRuntimesWired) {
-                        "已安装并启用的插件，只有在本机能力开关、应用声明和系统权限均满足时才会执行"
-                    } else {
-                        "已安装插件不会运行，「启用」不可用；安装仍会校验并保管包内容"
-                    },
-                    icon = Icons.Default.Extension,
-                    tone = if (pluginRuntimesWired) SettingsTone.PRIMARY else SettingsTone.NEUTRAL,
-                )
-                if (host != null && onOpenAuthorizations != null) {
-                    TextButton(
-                        onClick = onOpenAuthorizations,
-                        modifier = Modifier.testTag("revoke-temporary-approvals"),
-                    ) { Text("撤销临时授权") }
-                }
-                if (host?.loadFailures?.containsKey("*") == true) {
-                    SettingsListItem(headline = "无法读取插件列表", supporting = "无法确认已安装的插件，请检查手机存储后重试。", tone = SettingsTone.DANGER)
-                }
-            }
+@Composable
+private fun PluginApprovalAndRemovalDialogs(controller: PluginManagementController) {
+    controller.pendingApproval?.let { candidate ->
+        AlertDialog(
+            onDismissRequest = { controller.pendingApproval = null }, shape = RoundedCornerShape(AppRadius.Card),
+            title = { Text(stringResource(UiR.string.settings_plugin_update_dialog_title)) },
+            text = { Text(stringResource(UiR.string.settings_plugin_update_dialog_message)) },
+            confirmButton = { TextButton(onClick = { controller.installBytes(candidate, true) }, enabled = !controller.installing) { Text(stringResource(UiR.string.settings_plugin_update_dialog_confirm)) } },
+            dismissButton = { TextButton(onClick = { controller.pendingApproval = null }) { Text(stringResource(UiR.string.settings_plugin_dialog_cancel)) } },
+        )
+    }
+    controller.removeDamagedPlugin?.let { directoryName ->
+        AlertDialog(
+            onDismissRequest = { controller.removeDamagedPlugin = null }, shape = RoundedCornerShape(AppRadius.Card),
+            title = { Text(stringResource(UiR.string.settings_plugin_remove_damaged_dialog_title)) },
+            text = { Text(stringResource(UiR.string.settings_plugin_remove_damaged_dialog_message, directoryName)) },
+            confirmButton = { TextButton(onClick = { uninstallDamagedPlugin(controller, directoryName) }, modifier = Modifier.testTag("damaged-plugin-delete-confirm")) { Text(stringResource(UiR.string.settings_plugin_remove_dialog_confirm)) } },
+            dismissButton = { TextButton(onClick = { controller.removeDamagedPlugin = null }) { Text(stringResource(UiR.string.settings_plugin_dialog_cancel)) } },
+        )
+    }
+    controller.saved.removePlugin?.let { id ->
+        AlertDialog(
+            onDismissRequest = { controller.saved.removePlugin = null }, shape = RoundedCornerShape(AppRadius.Card),
+            title = { Text(stringResource(UiR.string.settings_plugin_uninstall_dialog_title)) },
+            text = { Text(stringResource(UiR.string.settings_plugin_uninstall_dialog_message, id)) },
+            confirmButton = { TextButton(onClick = { uninstallInstalledPlugin(controller, id) }, modifier = Modifier.testTag("plugin-uninstall-confirm")) { Text(stringResource(UiR.string.settings_plugin_remove_dialog_confirm)) } },
+            dismissButton = { TextButton(onClick = { controller.saved.removePlugin = null }) { Text(stringResource(UiR.string.settings_plugin_dialog_cancel)) } },
+        )
+    }
+}
 
-            // 已安装列表：真实存储扫描。
-            SectionLabel("已安装插件")
-            SettingsSectionCard {
-                Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
-                    installed.filterNot { view -> isBuiltInPlugin(view.pluginId ?: view.directory.name) }.let { thirdParty ->
-                    if (thirdParty.isEmpty()) {
-                        Text(
-                            text = "未安装任何插件",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(vertical = Dimensions.SpaceSmall),
-                        )
-                    }
-                    thirdParty.forEachIndexed { index, view ->
-                        if (index > 0) {
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        }
-                        InstalledPluginBlock(view = view, onAction = sink(view.pluginId ?: view.directory.name),host = host)
-                        if (pluginLoadFailure(view,host) != null) {
-                            TextButton(
-                                onClick = { removeDamagedPlugin = view.directory.name },
-                                enabled = isSafePluginDirectoryName(view.directory.name),
-                                modifier = Modifier.testTag("damaged-plugin-delete:${view.directory.name}"),
-                                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                            ) { Text("卸载损坏包") }
-                        } else view.pluginId?.let { id ->
-                            if (host != null) {
-                                Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
-                                    // 能力状态：图标 + 语义色 + 文字三件套，颜色不是唯一信号。
-                                    val entries = remember(host, id, pluginRevision) { host.entries(id) }
-                                    entries.forEach { entry ->
-                                        val diagnostic = currentGatewayState.diagnostic(DeviceCapabilityIdentity(id, entry.id, entry.version))
-                                        CapabilityStatusRow(entryId = entry.id, status = diagnostic.status, reason = diagnostic.reason)
-                                        if (onOpenCapability != null || onOpenAuthorizations != null ||
-                                            (onOpenScreen != null && entry.primitives.any { it.startsWith("kernel.screen.") }) ||
-                                            (onOpenNotificationSettings != null && "kernel.notifications.read" in entry.primitives)
-                                        ) {
-                                            TextButton(
-                                                onClick = { openCapability(id, entry) },
-                                                modifier = Modifier.testTag("plugin-open-capability:$id:${entry.key}"),
-                                            ) { Text("设置此项能力") }
-                                        }
-                                    }
-                                    if (host.supportsBackground(id)) {
-                                        val backgroundEnabled = host.isBackgroundEnabled(id)
-                                        SettingsSwitchItem(
-                                            headline = "允许后台任务",
-                                            supporting = if (backgroundEnabled) "已在本机明确允许后台任务" else "普通查询无需此许可；定时/后台操作仍受系统调度和当前本地授权约束",
-                                            checked = backgroundEnabled,
-                                            onCheckedChange = { enabled ->
-                                                runCatching { host.setBackgroundEnabled(id, enabled) }.fold(
-                                                    onSuccess = { notice = if (enabled) "已明确允许此插件执行后台任务。" else "已在本机关闭此插件的后台任务许可。" },
-                                                    onFailure = { notice = "后台任务许可未能保存，请稍后重试。" },
-                                                )
-                                            },
-                                            modifier = Modifier.testTag("plugin-background-toggle:$id"),
-                                        )
-                                    }
-                                    // 常规动作：FlowRow 自动换行，窄屏不会再被挤成一条溢出屏幕的长行。
-                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
-                                        TextButton(onClick = { runCatching { host.enable(id,!host.isEnabled(id)) }.fold(onSuccess={notice="插件状态已更新。"},onFailure={notice="启用失败：请检查开发者信任模式、插件兼容性或安全限制。"}) }) { Text(if(host.isEnabled(id)) "停用" else "启用") }
-                                        if (entries.isNotEmpty() && (onOpenCapability != null || onOpenScreen != null || onOpenNotificationSettings != null || onOpenAuthorizations != null)) {
-                                            TextButton(onClick = { grantCapabilityFilter = null; grantPlugin = id }) { Text("系统权限与后台任务") }
-                                        }
-                                        if (host.hasNativeUi(id)) TextButton(onClick = { runCatching { host.selectNativeUi(id) }.fold(onSuccess={notice="已切换为该插件自带的界面，随时可以切回来。"},onFailure={notice="需要先开启开发者信任模式并启用插件。"}) }) { Text("使用插件界面") }
-                                        if (host.isQuarantined(id)) TextButton(onClick = { host.recoverNative(id); refresh() }) { Text("解除安全限制（保持停用）") }
-                                        entries.firstOrNull { "kernel.notifications.read" in it.primitives }?.let { notification ->
-                                            if (onOpenCapability != null || onOpenNotificationSettings != null || onOpenAuthorizations != null) {
-                                                TextButton(onClick = { openCapability(id, notification) }) { Text("通知读取范围") }
-                                            }
-                                        }
-                                    }
-                                    // 卸载与日常可逆设置分开呈现。
-                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
-                                        val dangerColors = ButtonDefaults.textButtonColors(
-                                            contentColor = MaterialTheme.colorScheme.error,
-                                        )
-                                        TextButton(
-                                            onClick = { removePlugin = id },
-                                            modifier = Modifier.testTag("plugin-uninstall:$id"),
-                                            colors = dangerColors,
-                                        ) { Text("卸载") }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    }
-                }
-            }
+private fun uninstallDamagedPlugin(controller: PluginManagementController, directoryName: String) {
+    controller.removeDamagedPlugin = null
+    runCatching {
+        require(isSafePluginDirectoryName(directoryName)) { "INVALID_PLUGIN_DIRECTORY" }
+        val app = controller.app
+        if (app != null) app.pluginHost.uninstall(directoryName) else controller.resolvedStore.uninstall(directoryName)
+        controller.refresh()
+    }.fold(onSuccess = { controller.notice = "损坏插件包已卸载，请重新安装并启用。" }, onFailure = { controller.notice = "损坏插件包未能卸载，请检查本机存储。" })
+}
 
-            // 安装入口：渠道策略真实控制可用性。
-            SectionLabel("安装新插件")
-            SettingsSectionCard {
-                if (allowRuntimePlugins) {
-                    SettingsListItem(
-                        headline = "从文件安装插件",
-                        supporting = "选择一个插件包文件，应用会先校验它的签名与内容再安装",
-                        icon = Icons.Default.InstallMobile,
-                        onClick = { pickPackage.launch(arrayOf("*/*")) },
-                        modifier = Modifier.testTag(PLUGIN_INSTALL_ENTRY_TAG),
-                    )
-                    SettingsListItem(headline="从网络地址安装", supporting="需要提供服务器证书公钥指纹或文件摘要，安装前仍会校验插件作者签名", onClick={showRemote=true})
-                } else {
-                    SettingsListItem(
-                        headline = "从文件安装插件",
-                        supporting = "当前版本不允许安装插件",
-                        icon = Icons.Default.InstallMobile,
-                        enabled = false,
-                        modifier = Modifier.testTag(PLUGIN_INSTALL_ENTRY_TAG),
-                    )
+private fun uninstallInstalledPlugin(controller: PluginManagementController, id: String) {
+    controller.saved.removePlugin = null
+    runCatching { controller.host?.uninstall(id) ?: error("PLUGIN_HOST_UNAVAILABLE"); controller.refresh() }
+        .fold(onSuccess = { controller.notice = "已卸载并清理插件数据。" }, onFailure = { controller.notice = "卸载未完成，请检查存储。" })
+}
+
+@Composable
+private fun PluginGrantCapabilitiesDialog(controller: PluginManagementController) {
+    val id = controller.saved.grantPlugin ?: return
+    val entries = controller.host?.entries(id).orEmpty()
+    val target = controller.saved.grantCapabilityFilter
+    AlertDialog(onDismissRequest = { controller.saved.grantPlugin = null }, shape = RoundedCornerShape(AppRadius.Card), title = { Text(stringResource(UiR.string.settings_plugin_grant_dialog_title)) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
+                if (entries.isEmpty()) Text(stringResource(UiR.string.settings_plugin_grant_dialog_empty))
+                entries.filter { entry -> target == null || entry.key == target || entry.id == target || target in entry.primitives }.forEach { entry ->
+                    SettingsNavigationItem(headline = entry.key, supporting = stringResource(UiR.string.settings_plugin_grant_dialog_risk, entry.risk, entry.primitives.joinToString()),
+                        onClick = { controller.openCapability(id, entry) }, enabled = controller.navigator.canOpen(entry),
+                        modifier = Modifier.testTag("plugin-capability-choice:$id:${entry.key}"))
                 }
             }
+        }, confirmButton = { TextButton(onClick = { controller.saved.grantPlugin = null }) { Text(stringResource(UiR.string.settings_plugin_grant_dialog_close)) } })
+}
+
+@Composable
+private fun PluginInvokeCapabilityDialog(controller: PluginManagementController) {
+    val id = controller.saved.invokePlugin ?: return
+    AlertDialog(
+        onDismissRequest = { controller.saved.invokePlugin = null }, shape = RoundedCornerShape(AppRadius.Card),
+        title = { Text(stringResource(UiR.string.settings_plugin_invoke_dialog_title)) },
+        text = {
+            Column(Modifier.imePadding().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
+                Text(controller.host?.entries(id).orEmpty().joinToString("\n") { it.key })
+                OutlinedTextField(controller.saved.invokeCapability, { controller.saved.invokeCapability = it }, label = { Text(stringResource(UiR.string.settings_plugin_invoke_capability_label)) }, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(controller.invokeParameters, { controller.invokeParameters = it }, label = { Text(stringResource(UiR.string.settings_plugin_invoke_params_label)) }, modifier = Modifier.fillMaxWidth())
+            }
+        },
+        confirmButton = { TextButton(onClick = { controller.invokeSelectedCapability(id) }) { Text(stringResource(UiR.string.settings_plugin_invoke_dialog_confirm)) } },
+        dismissButton = { TextButton(onClick = { controller.saved.invokePlugin = null }) { Text(stringResource(UiR.string.settings_plugin_dialog_cancel)) } },
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RemotePluginInstallModal(controller: PluginManagementController, presentation: SettingsPresentation) {
+    // 四个输入框在大字号和横屏下可滚动；侧栏模式不扩大弹窗窗口。
+    if (presentation == SettingsPresentation.SIDEBAR) {
+        Dialog(onDismissRequest = { controller.saved.showRemote = false }, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+            val window = (LocalView.current.parent as? DialogWindowProvider)?.window
+            val drawerWidth = with(LocalDensity.current) { Dimensions.DrawerWidth.roundToPx() }
+            SideEffect { window?.setDimAmount(0f); window?.setGravity(Gravity.START or Gravity.TOP); window?.setLayout(drawerWidth, WindowManager.LayoutParams.MATCH_PARENT) }
+            Surface(modifier = Modifier.widthIn(max = Dimensions.DrawerWidth).windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Vertical + WindowInsetsSides.Start))) {
+                RemotePluginInstallForm(controller)
+            }
+        }
+    } else {
+        ModalBottomSheet(onDismissRequest = { controller.saved.showRemote = false }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) { RemotePluginInstallForm(controller) }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RemotePluginInstallForm(controller: PluginManagementController) {
+    Column(
+        modifier = Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState()).padding(start = Dimensions.ScreenHorizontal, end = Dimensions.ScreenHorizontal, bottom = Dimensions.SpaceLarge),
+        verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceMedium),
+    ) {
+        Text(stringResource(UiR.string.settings_plugin_remote_install_title), style = MaterialTheme.typography.titleLarge)
+        Text(stringResource(UiR.string.settings_plugin_remote_install_message), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        OutlinedTextField(controller.saved.sourceUrl, { controller.saved.sourceUrl = it }, label = { Text(stringResource(UiR.string.settings_plugin_remote_install_url)) }, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(controller.saved.sourcePin, { controller.saved.sourcePin = it }, label = { Text(stringResource(UiR.string.settings_plugin_remote_install_spki)) }, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(controller.saved.sourceDigest, { controller.saved.sourceDigest = it }, label = { Text(stringResource(UiR.string.settings_plugin_remote_install_digest)) }, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(controller.saved.indexPluginId, { controller.saved.indexPluginId = it }, label = { Text(stringResource(UiR.string.settings_plugin_remote_install_index_id)) }, modifier = Modifier.fillMaxWidth())
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
+            TextButton(onClick = { controller.saved.showRemote = false }) { Text(stringResource(UiR.string.settings_plugin_dialog_cancel)) }
+            Button(onClick = controller::downloadRemotePlugin) { Text(stringResource(UiR.string.settings_plugin_remote_install_download)) }
+        }
+    }
+}
+
+@Composable
+private fun PluginRuntimeEnvironmentSection(pluginRuntimesWired: Boolean, hostReady: Boolean, loadFailed: Boolean, onOpenAuthorizations: (() -> Unit)?) {
+    // 运行时事实：能否执行、能否启用，只由内核装配状态决定。
+    SectionLabel("插件运行环境")
+    SettingsSectionCard {
+        SettingsListItem(
+            headline = if (pluginRuntimesWired) "插件可用" else "当前版本暂不支持运行插件",
+            supporting = if (pluginRuntimesWired) "已安装并启用的插件，只有在本机能力开关、应用声明和系统权限均满足时才会执行" else "已安装插件不会运行，「启用」不可用；安装仍会校验并保管包内容",
+            icon = Icons.Default.Extension, tone = if (pluginRuntimesWired) SettingsTone.PRIMARY else SettingsTone.NEUTRAL,
+        )
+        if (hostReady && onOpenAuthorizations != null) TextButton(onClick = onOpenAuthorizations, modifier = Modifier.testTag("revoke-temporary-approvals")) { Text("撤销临时授权") }
+        if (loadFailed) SettingsListItem(headline = "无法读取插件列表", supporting = "无法确认已安装的插件，请检查手机存储后重试。", tone = SettingsTone.DANGER)
+    }
+}
+
+@Composable
+private fun InstalledPluginsSection(controller: PluginManagementController, pluginRevision: Long?, currentGatewayState: DeviceCapabilitySyncState) {
+    // 已安装列表：真实存储扫描。
+    SectionLabel("已安装插件")
+    SettingsSectionCard {
+        Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
+            val thirdParty = controller.installed.filterNot { view -> isBuiltInPlugin(view.pluginId ?: view.directory.name) }
+            if (thirdParty.isEmpty()) Text("未安装任何插件", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = Dimensions.SpaceSmall))
+            thirdParty.forEachIndexed { index, view ->
+                if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                InstalledPluginBlock(view = view, onAction = controller.sink(view.pluginId ?: view.directory.name), host = controller.host)
+                InstalledPluginFooter(controller, view, pluginRevision, currentGatewayState)
+            }
+        }
+    }
+}
+
+@Composable
+private fun InstalledPluginFooter(controller: PluginManagementController, view: InstalledPluginView, pluginRevision: Long?, currentGatewayState: DeviceCapabilitySyncState) {
+    if (pluginLoadFailure(view, controller.host) != null) {
+        TextButton(onClick = { controller.removeDamagedPlugin = view.directory.name }, enabled = isSafePluginDirectoryName(view.directory.name),
+            modifier = Modifier.testTag("damaged-plugin-delete:${view.directory.name}"),
+            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("卸载损坏包") }
+        return
+    }
+    val id = view.pluginId ?: return
+    val host = controller.host ?: return
+    InstalledPluginHostControls(controller, host, id, pluginRevision, currentGatewayState)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun InstalledPluginHostControls(controller: PluginManagementController, host: ProductionPluginHost, id: String, pluginRevision: Long?, currentGatewayState: DeviceCapabilitySyncState) {
+    Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
+        // 能力状态：图标 + 语义色 + 文字三件套，颜色不是唯一信号。
+        val entries = remember(host, id, pluginRevision) { host.entries(id) }
+        entries.forEach { entry ->
+            val diagnostic = currentGatewayState.diagnostic(DeviceCapabilityIdentity(id, entry.id, entry.version))
+            CapabilityStatusRow(entryId = entry.id, status = diagnostic.status, reason = diagnostic.reason)
+            if (controller.navigator.canOpen(entry)) TextButton(onClick = { controller.openCapability(id, entry) }, modifier = Modifier.testTag("plugin-open-capability:$id:${entry.key}")) { Text("设置此项能力") }
+        }
+        if (host.supportsBackground(id)) PluginBackgroundToggle(controller, host, id, host.isBackgroundEnabled(id))
+        // 常规动作：FlowRow 自动换行，窄屏不会再被挤成一条溢出屏幕的长行。
+        PluginActionsFlowRow(controller, host, id, entries, host.isEnabled(id), host.hasNativeUi(id), host.isQuarantined(id))
+        // 卸载与日常可逆设置分开呈现。
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
+            TextButton(onClick = { controller.saved.removePlugin = id }, modifier = Modifier.testTag("plugin-uninstall:$id"),
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("卸载") }
+        }
+    }
+}
+
+@Composable
+private fun PluginBackgroundToggle(controller: PluginManagementController, host: ProductionPluginHost, id: String, backgroundEnabled: Boolean) {
+    SettingsSwitchItem(
+        headline = "允许后台任务",
+        supporting = if (backgroundEnabled) "已在本机明确允许后台任务" else "普通查询无需此许可；定时/后台操作仍受系统调度和当前本地授权约束",
+        checked = backgroundEnabled, modifier = Modifier.testTag("plugin-background-toggle:$id"),
+        onCheckedChange = { enabled ->
+            runCatching { host.setBackgroundEnabled(id, enabled) }.fold(
+                onSuccess = { controller.notice = if (enabled) "已明确允许此插件执行后台任务。" else "已在本机关闭此插件的后台任务许可。" },
+                onFailure = { controller.notice = "后台任务许可未能保存，请稍后重试。" },
+            )
+        },
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PluginActionsFlowRow(
+    controller: PluginManagementController, host: ProductionPluginHost, id: String,
+    entries: List<VerifiedCapability>, pluginEnabled: Boolean, hasNativeUi: Boolean, quarantined: Boolean,
+) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
+        TextButton(onClick = { runCatching { host.enable(id, !host.isEnabled(id)) }.fold(onSuccess = { controller.notice = "插件状态已更新。" }, onFailure = { controller.notice = "启用失败：请检查开发者信任模式、插件兼容性或安全限制。" }) }) {
+            Text(if (pluginEnabled) "停用" else "启用")
+        }
+        if (entries.isNotEmpty() && controller.navigator.canOpenAny()) TextButton(onClick = { controller.saved.grantCapabilityFilter = null; controller.saved.grantPlugin = id }) { Text("系统权限与后台任务") }
+        if (hasNativeUi) TextButton(onClick = { runCatching { host.selectNativeUi(id) }.fold(onSuccess = { controller.notice = "已切换为该插件自带的界面，随时可以切回来。" }, onFailure = { controller.notice = "需要先开启开发者信任模式并启用插件。" }) }) {
+            Text("使用插件界面")
+        }
+        if (quarantined) TextButton(onClick = { host.recoverNative(id); controller.refresh() }) { Text("解除安全限制（保持停用）") }
+        entries.firstOrNull { "kernel.notifications.read" in it.primitives }?.let { notification ->
+            if (controller.navigator.canOpenNotifications()) TextButton(onClick = { controller.openCapability(id, notification) }) { Text("通知读取范围") }
+        }
+    }
+}
+
+@Composable
+private fun PluginInstallEntrySection(allowRuntimePlugins: Boolean, onPickFile: () -> Unit, onOpenRemote: () -> Unit) {
+    // 安装入口：渠道策略真实控制可用性。
+    SectionLabel("安装新插件")
+    SettingsSectionCard {
+        if (allowRuntimePlugins) {
+            SettingsListItem(headline = "从文件安装插件", supporting = "选择一个插件包文件，应用会先校验它的签名与内容再安装", icon = Icons.Default.InstallMobile, onClick = onPickFile, modifier = Modifier.testTag(PLUGIN_INSTALL_ENTRY_TAG))
+            SettingsListItem(headline = "从网络地址安装", supporting = "需要提供服务器证书公钥指纹或文件摘要，安装前仍会校验插件作者签名", onClick = onOpenRemote)
+        } else {
+            SettingsListItem(headline = "从文件安装插件", supporting = "当前版本不允许安装插件", icon = Icons.Default.InstallMobile, enabled = false, modifier = Modifier.testTag(PLUGIN_INSTALL_ENTRY_TAG))
         }
     }
 }
@@ -705,16 +703,8 @@ private fun CapabilityStatusRow(entryId: String, status: String, reason: String?
         Spacer(modifier = Modifier.width(Dimensions.SpaceSmall))
         Column(modifier = Modifier.weight(1f)) {
             // 能力 ID 是技术元数据，用等宽样式；状态说明走正文辅助样式。
-            Text(
-                text = entryId,
-                style = AppTextStyles.MonoSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Text(
-                text = capabilityStatusLabel(status, reason),
-                style = MaterialTheme.typography.bodySmall,
-                color = textColor,
-            )
+            Text(text = entryId, style = AppTextStyles.MonoSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(text = capabilityStatusLabel(status, reason), style = MaterialTheme.typography.bodySmall, color = textColor)
         }
     }
 }

@@ -6,6 +6,7 @@ import java.net.URI
 import java.nio.CharBuffer
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 class ControlRequestException(val code: String) : IllegalArgumentException(code)
 
@@ -48,7 +49,7 @@ data class RemoteControlPrincipal(
     internal fun coordinates(): List<String> = listOf(origin.value, accountId, controllerDeviceId, hostDeviceId,
         controllerKeyFingerprint, hostKeyFingerprint)
 
-    val storageKey: String get() = scopeDigest("oai-control-principal-v1", coordinates())
+    val storageKey: String by lazy { scopeDigest("oai-control-principal-v1", coordinates()) }
 }
 
 /** 本机装配提供的当前访问关系；参数解析器没有构造该关系的入口。 */
@@ -58,9 +59,20 @@ data class ControlAccessBinding(
     val connectionId: String,
     val connectionGeneration: Long,
 ) {
+    // 展示许可属于连接实例，关闭后不改变主体、代次和持久键。
+    private val presentationCurrent = AtomicBoolean(true)
+
     init {
         require(authorizationEpoch >= 0 && connectionGeneration >= 0 && connectionId.isNotEmpty()) { "CONTROL_ACCESS_INVALID" }
         strictUtf8(connectionId)
+    }
+
+    fun retirePresentation() {
+        presentationCurrent.set(false)
+    }
+
+    fun requirePresentationCurrent() {
+        if (!presentationCurrent.get()) throw ControlRequestException("REMOTE_CONNECTION_CLOSED")
     }
 }
 

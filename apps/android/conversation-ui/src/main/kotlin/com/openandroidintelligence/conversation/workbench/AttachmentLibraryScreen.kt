@@ -83,7 +83,7 @@ fun AttachmentLibraryScreen(
         item(key = "library-pickers") {
             // 三个入口共用同一套 ListItem 节奏：32dp tonal 前置图标 + 56dp 行高。
             Surface(
-                shape = RoundedCornerShape(AppRadius.Medium),
+                shape = RoundedCornerShape(AppRadius.Card),
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 modifier = Modifier.fillMaxWidth(),
             ) {
@@ -119,7 +119,7 @@ fun AttachmentLibraryScreen(
         if (attachments.isEmpty()) {
             item(key = "library-pending-empty") {
                 Surface(
-                    shape = RoundedCornerShape(AppRadius.Medium),
+                    shape = RoundedCornerShape(AppRadius.Card),
                     color = MaterialTheme.colorScheme.surfaceContainer,
                     modifier = Modifier.fillMaxWidth(),
                 ) {

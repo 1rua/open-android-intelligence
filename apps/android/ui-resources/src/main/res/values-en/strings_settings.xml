@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_backup_notification_read_scope">Notification reading scope (%1$d apps)</string>
+    <!-- ================================================================= -->
+    <!-- Settings Plugin Dialogs (English)                                 -->
+    <!-- ================================================================= -->
+    <string name="settings_plugin_dialog_cancel">Cancel</string>
+    <string name="settings_plugin_update_dialog_title">Confirm plugin update</string>
+    <string name="settings_plugin_update_dialog_message">This update expands system calls, network access, background execution, or resource scope. Local capability switches, system permissions, and background settings remain enforced separately; author identity and signature will be verified again.</string>
+    <string name="settings_plugin_update_dialog_confirm">Approve update</string>
+    <string name="settings_plugin_remove_damaged_dialog_title">Remove damaged package</string>
+    <string name="settings_plugin_remove_damaged_dialog_message">This will delete the damaged package in plugin directory %1$s and its local settings. After reinstalling, you must re-enable the plugin and review system permissions and notification access.</string>
+    <string name="settings_plugin_remove_dialog_confirm">Uninstall</string>
+    <string name="settings_plugin_uninstall_dialog_title">Confirm plugin uninstall</string>
+    <string name="settings_plugin_uninstall_dialog_message">This will disable and uninstall plugin %1$s, clearing its private data, saved plugin-specific authorizations, and background tasks. After reinstalling, you must re-enable it and review permissions.</string>
+    <string name="settings_plugin_invoke_dialog_title">Invoke plugin capability</string>
+    <string name="settings_plugin_invoke_capability_label">Capability ID@version</string>
+    <string name="settings_plugin_invoke_params_label">JSON parameters</string>
+    <string name="settings_plugin_invoke_dialog_confirm">Run</string>
+    <string name="settings_plugin_invoke_failed_notice">Invocation was refused or failed. Check device connection, local capability switches, system permissions, and parameters.</string>
+    <string name="settings_plugin_grant_dialog_title">Permissions and capabilities</string>
+    <string name="settings_plugin_grant_dialog_empty">This plugin has no configurable capabilities.</string>
+    <string name="settings_plugin_grant_dialog_risk">Risk: %1$s; requires: %2$s</string>
+    <string name="settings_plugin_grant_dialog_close">Close</string>
+    <string name="settings_plugin_remote_install_title">Install from URL</string>
+    <string name="settings_plugin_remote_install_message">Provide the server certificate public key fingerprint (SPKI, not the certificate fingerprint) or a file digest. After downloading, the app still verifies the plugin author’s signature and the package contents.</string>
+    <string name="settings_plugin_remote_install_url">HTTPS URL of the plugin package or index</string>
+    <string name="settings_plugin_remote_install_spki">Certificate public key fingerprint (SPKI, sha256:…)</string>
+    <string name="settings_plugin_remote_install_digest">SHA-256 file digest (alternative to the public key fingerprint)</string>
+    <string name="settings_plugin_remote_install_index_id">Plugin ID in the index (leave blank for direct package downloads)</string>
+    <string name="settings_plugin_remote_install_download">Download and verify</string>
+</resources>

@@ -1,11 +1,16 @@
 package com.openandroidintelligence.conversation.state
 
+import com.openandroidintelligence.conversation.model.AgentQuestionCard
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.ComposerState
+import com.openandroidintelligence.conversation.model.ConversationFailure
+import com.openandroidintelligence.conversation.model.ConversationStreamFailure
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.ConversationOrganization
 import com.openandroidintelligence.conversation.ports.ConversationSummary
+import com.openandroidintelligence.conversation.ports.GenerationSnapshot
 
 /**
  * 供界面渲染的单条时间线条目：既可能是服务端镜像消息，也可能是等待网关受理的本地发送单元。
@@ -57,6 +62,9 @@ data class TimelineEntry(
     /** 该条目首次出现在时间线中的单调顺序号（协议 seq 或本地到达序）。 */
     val orderSequence: Long? = null,
     val isMeta: Boolean = false,
+    val failure: ConversationFailure? = null,
+    /** 独立错误行，不参与正文及执行过程分组。 */
+    val failureDiagnostic: Boolean = false,
 ) {
     /** 是否包含原生或统一时间线中的工具调用步骤。 */
     val hasExecutionSteps: Boolean
@@ -75,6 +83,7 @@ data class WorkbenchUiState(
     val catalog: Loadable<AgentCommandCatalog> = Loadable.Idle,
     val activeThreadId: String? = null,
     val activeThreadTitle: String = "",
+    val streamFailureDetail: ConversationStreamFailure? = null,
     val generation: GenerationState = GenerationState.IDLE,
     val draft: String = "",
     val draftEpoch: Long = 0L,
@@ -112,6 +121,8 @@ data class WorkbenchUiState(
     val hasRecoverableSubmissions: Boolean = false,
     /** 未确认的发送结果单独保留，不阻止用户继续发送新消息。 */
     val hasUnknownSubmissionOutcome: Boolean = false,
+    /** 当前会话的问答投影，独立于消息和流式内容。 */
+    val agentQuestions: List<AgentQuestionCard> = emptyList(),
     /** 本地发送身份装载完成之前不允许把旧消息误作一条新提交。 */
     val historyHydrated: Boolean = true,
     val organization: ConversationOrganization = ConversationOrganization(),
@@ -129,7 +140,22 @@ data class WorkbenchUiState(
     val busyThreadIds: Set<String> = emptySet(),
     /** 正在随网关发送请求上传中的附件 ID，不再作为新输入草稿的一部分。 */
     val inFlightAttachmentIds: Set<String> = emptySet(),
+    /** 最近一次已应用的同会话生成快照。 */
+    val generationSnapshot: GenerationSnapshot? = null,
+    /** 历史尚未就绪时，仍可呈现本次打开后主动发起的本地发送。 */
+    val openingSubmissionRows: List<TimelineEntry> = emptyList(),
+    /** 当前会话各轮次（按 generationId 索引）的文件变动汇总，供时间线后处理挂载。 */
+    val turnFileChangesByGeneration: Map<String, TurnFileChangeSummary> = emptyMap(),
+    /** 当前会话中先经实时事件看到的摘要轮次，从最近到最早，供助手分配补丁正文预算。 */
+    val recentLiveTurnFileChangeGenerationIds: List<String> = emptyList(),
 ) {
+    val displayedTimeline: Loadable<List<TimelineEntry>> get() =
+        if (openingSubmissionRows.isEmpty()) timeline else Loadable.Ready(openingSubmissionRows)
+
+    val generationId: String? get() = generationSnapshot
+        ?.takeIf { it.conversationId != null && it.conversationId == activeThreadId && it.state == generation }
+        ?.generationId
+
     /** 在持久化目录分配请求尚未落盘前，保持已确认新建会话在对应文件夹下可见。 */
     val browserOrganization: ConversationOrganization get() =
         if (pendingFolderAssignments.isEmpty()) organization

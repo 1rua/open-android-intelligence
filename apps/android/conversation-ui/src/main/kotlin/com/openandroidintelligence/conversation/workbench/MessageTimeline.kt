@@ -32,8 +32,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -47,9 +47,11 @@ import androidx.compose.ui.unit.sp
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.AttachmentDownloadState
 import com.openandroidintelligence.conversation.model.AttachmentLocalState
+import com.openandroidintelligence.conversation.model.ConversationFailure
+import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.conversation.model.GenerationState
-import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.model.TimelineAttachment
+import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.ports.AgentMessageErrorCode
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
@@ -62,6 +64,7 @@ import com.openandroidintelligence.conversation.voice.formatVoiceDuration
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import com.openandroidintelligence.ui.resources.R as UiR
 import kotlinx.coroutines.delay
 import java.time.Instant
 import java.time.ZoneId
@@ -87,30 +90,54 @@ fun MessageTimeline(
     onDownloadAttachment: ((String) -> Unit)? = null,
     onRequestOriginalAttachment: ((String) -> Unit)? = null,
     generation: GenerationState? = null,
+    ready: Boolean = true,
+    turnFileChangesByGeneration: Map<String, TurnFileChangeSummary> = emptyMap(),
+    onOpenFileDiff: ((TurnFileChangeSummary, Int) -> Unit)? = null,
+    generationId: String? = null,
 ) {
-    val displayItems = rememberTimelineDisplayItems(entries, generation = generation)
+    val displayItems = rememberTimelineDisplayItems(
+        entries = entries,
+        generation = generation,
+        generationId = generationId,
+        turnFileChangesByGeneration = turnFileChangesByGeneration,
+    )
     val timing = rememberExecutionTimingStore(threadId = null)
     val presentations = rememberStreamingPresentations(entries, owner = null, generation = generation)
+    val toolCardRevealTracker = LocalToolCardRevealTracker.current ?: rememberToolCardRevealTracker(
+        threadId = null,
+        displayItems = displayItems,
+        ready = ready,
+    )
     AttachmentPreviewHost(
         attachments = entries.flatMap { it.attachments },
         onDownload = onDownloadAttachment,
         onRequestOriginal = onRequestOriginalAttachment,
         modifier = modifier.fillMaxWidth(),
     ) { openPreview ->
-        Column(
+        FileDiffSheetHost(
+            useModalBottomSheet = true,
             modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(Dimensions.TimelineSpacing),
-        ) {
-            displayItems.forEach { item ->
-                TimelineDisplayRow(
-                    item = item,
-                    onDecide = onDecide,
-                    timing = timing,
-                    presentations = presentations,
-                    onDownloadAttachment = onDownloadAttachment,
-                    onRequestOriginalAttachment = onRequestOriginalAttachment,
-                    onOpenAttachmentPreview = openPreview,
-                )
+        ) { openHostFileDiff ->
+            val resolvedOpenFileDiff = onOpenFileDiff ?: openHostFileDiff
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(Dimensions.TimelineSpacing),
+            ) {
+                displayItems.forEach { item ->
+                    key(item.key) {
+                        TimelineDisplayRow(
+                            item = item,
+                            onDecide = onDecide,
+                            timing = timing,
+                            presentations = presentations,
+                            toolCardRevealTracker = toolCardRevealTracker,
+                            onDownloadAttachment = onDownloadAttachment,
+                            onRequestOriginalAttachment = onRequestOriginalAttachment,
+                            onOpenAttachmentPreview = openPreview,
+                            onOpenFileDiff = resolvedOpenFileDiff,
+                        )
+                    }
+                }
             }
         }
     }
@@ -131,7 +158,13 @@ fun TimelineRow(
     onDownloadAttachment: ((String) -> Unit)? = null,
     onRequestOriginalAttachment: ((String) -> Unit)? = null,
     onOpenAttachmentPreview: ((String) -> Unit)? = null,
+    turnFileChanges: TurnFileChangeSummary? = null,
+    onOpenFileDiff: ((TurnFileChangeSummary, Int) -> Unit)? = null,
 ) {
+    if (entry.failureDiagnostic) {
+        ConversationFailureRow(entry.key, entry.failure, modifier, entry.messageStatusErrorCode)
+        return
+    }
     val approval = entry.approval
     if (approval != null) {
         // A request the Gateway made, not something anyone said: it owns
@@ -139,7 +172,7 @@ fun TimelineRow(
         ApprovalCard(
             state = approval,
             onDecide = { choice -> onDecide(approval.request.approvalId.value, choice) },
-            modifier = modifier.fillMaxWidth(0.85f),
+            modifier = modifier.fillMaxWidth(),
         )
     } else if (entry.isUser) {
         UserMessageBubble(
@@ -160,6 +193,8 @@ fun TimelineRow(
             onDownloadAttachment = onDownloadAttachment,
             onRequestOriginalAttachment = onRequestOriginalAttachment,
             onOpenAttachmentPreview = onOpenAttachmentPreview,
+            turnFileChanges = turnFileChanges,
+            onOpenFileDiff = onOpenFileDiff,
             modifier = modifier.semantics {
                 contentDescription = "OaiMessage:${entry.key}:${if (entry.isStreaming) "streaming" else "completed"}"
             },
@@ -210,32 +245,49 @@ private fun UserMessageBubble(
     }
 }
 
-/** The row owns the width limit; each bubble is measured with a zero minimum width. */
+/**
+ * 用户与助手行宽策略分离：
+ * - 用户消息：右对齐，保持 `0.86f` 比例与 [Dimensions.MessageWidth] 上限；
+ * - 助手消息与过程/工具卡片：全宽铺满可用阅读区，与工具卡片左右严格对齐。
+ */
 @Composable
 private fun MessageRowLayout(
     isUser: Boolean,
     modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val alignment = if (isUser) Alignment.TopEnd else Alignment.TopStart
-    Box(modifier.fillMaxWidth(), contentAlignment = alignment) {
-        // Use ordinary layout nodes so expandable step cards can remeasure
-        // the bubble directly, without a subcomposition in the animated parent.
-        Box(Modifier.fillMaxWidth(Dimensions.MessageWidthFraction), contentAlignment = alignment) {
-            Column(
-                modifier = Modifier.widthIn(max = Dimensions.MessageWidth),
-                horizontalAlignment = if (isUser) Alignment.End else Alignment.Start,
-                verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-                content = content,
-            )
+    if (isUser) {
+        Box(modifier.fillMaxWidth(), contentAlignment = Alignment.TopEnd) {
+            // Use ordinary layout nodes so expandable step cards can remeasure
+            // the bubble directly, without a subcomposition in the animated parent.
+            Box(Modifier.fillMaxWidth(Dimensions.MessageWidthFraction), contentAlignment = Alignment.TopEnd) {
+                Column(
+                    modifier = Modifier.widthIn(max = Dimensions.MessageWidth),
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+                    content = content,
+                )
+            }
         }
+    } else {
+        Column(
+            modifier = modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.Start,
+            verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+            content = content,
+        )
     }
 }
 
 @Composable
-private fun MessageBubble(isUser: Boolean, messageKey: String, content: @Composable ColumnScope.() -> Unit) {
+private fun MessageBubble(
+    isUser: Boolean,
+    messageKey: String,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
     Surface(
-        modifier = Modifier.testTag("message-bubble:$messageKey"),
+        modifier = modifier.testTag("message-bubble:$messageKey"),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurface,
         shape = RoundedCornerShape(
@@ -253,23 +305,97 @@ private fun MessageBubble(isUser: Boolean, messageKey: String, content: @Composa
     }
 }
 
-fun messageStatusLabel(status: AgentMessageStatus, errorCode: AgentMessageErrorCode?): String = when (status) {
-    AgentMessageStatus.QUEUED -> "等待 Agent 接收"
-    AgentMessageStatus.DELIVERED -> "Agent 已接收"
-    AgentMessageStatus.COMPLETED -> "Agent 处理完成"
-    AgentMessageStatus.FAILED -> "Agent 处理失败：" + when (errorCode) {
-        AgentMessageErrorCode.AGENT_UNAVAILABLE -> "Agent 暂不可用"
-        AgentMessageErrorCode.INVALID_MESSAGE -> "消息内容或附件参数无效"
-        AgentMessageErrorCode.UNSUPPORTED_CAPABILITY -> "当前 Agent 不支持此消息或附件功能"
-        AgentMessageErrorCode.PROTOCOL_ERROR -> "会话协议响应无效，请更新 Core 与适配器"
-        AgentMessageErrorCode.AGENT_REQUEST_FAILED -> "请求未能完成，请检查会话连接或服务日志"
-        AgentMessageErrorCode.ATTACHMENT_READ_FAILED -> "Agent 读取附件失败"
-        AgentMessageErrorCode.AGENT_MEDIA_REJECTED -> "Agent 无法处理此媒体"
-        AgentMessageErrorCode.MODEL_REQUEST_REJECTED -> "模型请求格式不接受"
-        AgentMessageErrorCode.APPROVAL_UNSUPPORTED ->
-            "审批卡不可用，命令尚未执行；请回复 /approve 或 /deny"
-        null -> "请重试或重新选择附件"
+internal fun messageStatusResource(status: AgentMessageStatus, errorCode: AgentMessageErrorCode?): Int = when (status) {
+    AgentMessageStatus.QUEUED -> UiR.string.conv_timeline_status_queued
+    AgentMessageStatus.DELIVERED -> UiR.string.conv_timeline_status_delivered
+    AgentMessageStatus.COMPLETED -> UiR.string.conv_timeline_status_completed
+    AgentMessageStatus.FAILED -> when (errorCode) {
+        AgentMessageErrorCode.AGENT_UNAVAILABLE -> UiR.string.conv_timeline_err_agent_unavailable
+        AgentMessageErrorCode.INVALID_MESSAGE -> UiR.string.conv_timeline_err_invalid_message
+        AgentMessageErrorCode.UNSUPPORTED_CAPABILITY -> UiR.string.conv_timeline_err_unsupported_capability
+        AgentMessageErrorCode.PROTOCOL_ERROR -> UiR.string.conv_timeline_err_protocol_error
+        AgentMessageErrorCode.ATTACHMENT_READ_FAILED -> UiR.string.conv_timeline_err_attachment_read_failed
+        AgentMessageErrorCode.AGENT_MEDIA_REJECTED -> UiR.string.conv_timeline_err_agent_media_rejected
+        AgentMessageErrorCode.MODEL_REQUEST_REJECTED -> UiR.string.conv_timeline_err_model_request_rejected
+        AgentMessageErrorCode.APPROVAL_UNSUPPORTED -> UiR.string.conv_timeline_err_approval_fallback
+        AgentMessageErrorCode.AGENT_REQUEST_FAILED, null -> UiR.string.conv_failure_no_detail
     }
+}
+
+@Composable
+private fun messageStatusLabel(status: AgentMessageStatus, errorCode: AgentMessageErrorCode?): String {
+    val resource = messageStatusResource(status, errorCode)
+    val text = stringResource(resource)
+    return if (status == AgentMessageStatus.FAILED && resource != UiR.string.conv_failure_no_detail) {
+        stringResource(UiR.string.conv_timeline_status_failed_prefix, text)
+    } else text
+}
+
+@Composable
+internal fun ConversationFailureRow(
+    key: String,
+    failure: ConversationFailure?,
+    modifier: Modifier = Modifier,
+    legacyCode: AgentMessageErrorCode? = null,
+    subscription: Boolean = false,
+    onRetry: (() -> Unit)? = null,
+) {
+    val fields = remember(failure) {
+        listOfNotNull(failure?.message, failure?.reason, failure?.details, failure?.rawText)
+            .filter { it.isNotBlank() }.distinct()
+    }
+    val code = failure?.code?.takeIf { it.isNotBlank() && it !in fields }
+    val fullText = remember(fields, code) { (fields + listOfNotNull(code)).joinToString("\n\n") }
+    val fallback = conversationFailureFallback(failure, legacyCode, subscription)
+    val preview = fields.firstOrNull() ?: fallback
+    val clipboard = LocalClipboardManager.current
+    var detailsOpen by rememberSaveable(key) { mutableStateOf(false) }
+    val copyLabel = stringResource(UiR.string.conv_failure_copy)
+    val copyText = fullText.ifBlank { fallback }
+    MessageRowLayout(isUser = false, modifier = modifier.testTag("conversation-failure:$key")) {
+        Text(
+            text = preview,
+            color = MaterialTheme.colorScheme.error,
+            style = MaterialTheme.typography.bodySmall,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (failure?.origin == ConversationFailureOrigin.LOCAL_TRANSPORT && fields.isNotEmpty()) {
+            Text(fallback, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
+        }
+        if (fullText.isNotBlank() || onRetry != null) {
+            Row {
+                if (onRetry != null) {
+                    TextButton(onClick = onRetry) { Text(stringResource(UiR.string.common_action_retry)) }
+                }
+                if (fullText.isNotBlank()) {
+                    TextButton(onClick = { detailsOpen = true }) { Text(stringResource(UiR.string.conv_failure_details)) }
+                    TextButton(onClick = { clipboard.setText(AnnotatedString(copyText)) }) { Text(copyLabel) }
+                }
+            }
+        }
+    }
+    if (detailsOpen) {
+        ConversationFailureDetailsDialog(
+            copyText = copyText,
+            copyLabel = copyLabel,
+            onCopy = { clipboard.setText(AnnotatedString(copyText)) },
+            onDismiss = { detailsOpen = false },
+        )
+    }
+}
+
+@Composable
+private fun conversationFailureFallback(
+    failure: ConversationFailure?,
+    legacyCode: AgentMessageErrorCode?,
+    subscription: Boolean,
+): String = when {
+    failure?.origin == ConversationFailureOrigin.LOCAL_TRANSPORT -> stringResource(UiR.string.conv_failure_local_transport)
+    subscription -> stringResource(UiR.string.conv_failure_subscription)
+    legacyCode != null && legacyCode != AgentMessageErrorCode.AGENT_REQUEST_FAILED ->
+        messageStatusLabel(AgentMessageStatus.FAILED, legacyCode)
+    else -> stringResource(UiR.string.conv_failure_no_detail)
 }
 
 @Composable
@@ -714,9 +840,13 @@ private fun AssistantMessageRow(
     onDownloadAttachment: ((String) -> Unit)? = null,
     onRequestOriginalAttachment: ((String) -> Unit)? = null,
     onOpenAttachmentPreview: ((String) -> Unit)? = null,
+    turnFileChanges: TurnFileChangeSummary? = null,
+    onOpenFileDiff: ((TurnFileChangeSummary, Int) -> Unit)? = null,
 ) {
     val failed = entry.messageStatus == AgentMessageStatus.FAILED || entry.submissionFailureCode != null
     val fileMetadataVisible = entry.attachments.any { !it.isImage }
+    val hasVisibleContent = hasVisibleAssistantEntryContent(entry, presentations)
+    val showMetadata = shouldShowAssistantRowMetadata(entry, fileMetadataVisible, hasVisibleContent, turnFileChanges, failed)
     MessageRowLayout(isUser = false, modifier = modifier) {
         MessageAttachments(
             attachments = entry.attachments,
@@ -725,32 +855,31 @@ private fun AssistantMessageRow(
             onOpenPreview = onOpenAttachmentPreview,
             fileMetadata = if (fileMetadataVisible) { { MessageMetadata(entry, failed) } } else null,
         )
-
-        // 与 AssistantMessageContent 的流式光标门禁保持严格一致：仅当存在可见正文、思考、步骤或处于活跃流式时才挂载气泡，
-        // 避免在非活跃流式快照下挂载无内容的空 MessageBubble。
-        val streamingBubbleActive = entry.isStreaming &&
-            (presentations == null || presentations.frameFor(entry)?.active == true)
-        val hasVisibleContent = entry.text.isNotBlank() ||
-            entry.reasoning.isNotEmpty() ||
-            entry.executionSteps.isNotEmpty() ||
-            entry.timelineSteps.isNotEmpty() ||
-            streamingBubbleActive
-
         if (hasVisibleContent) {
-            MessageBubble(isUser = false, messageKey = entry.key) {
-                AssistantMessageContent(entry = entry, presentations = presentations)
-            }
+            AssistantMessageContent(
+                entry = entry,
+                presentations = presentations,
+                bubbleWrapper = { bubbleContent ->
+                    MessageBubble(isUser = false, messageKey = entry.key, modifier = Modifier.fillMaxWidth(), content = bubbleContent)
+                },
+            )
         }
-
-        if (!fileMetadataVisible && (hasVisibleContent || entry.isStreaming || entry.attachments.isNotEmpty() || failed)) {
-            MessageMetadata(entry = entry, failed = failed)
-        }
-
-        // 与用户气泡一致的「原文复制」入口：复制的是含 Markdown 标记的原始内容。
-        if (entry.text.isNotBlank()) {
-            MessageCopyAction(messageKey = entry.key, text = entry.text)
-        }
+        TimelineTurnFileChangesSlot(turnFileChanges, onOpenFileDiff)
+        if (showMetadata) MessageMetadata(entry = entry, failed = failed)
+        if (entry.text.isNotBlank()) MessageCopyAction(messageKey = entry.key, text = entry.text)
     }
+}
+
+private fun shouldShowAssistantRowMetadata(
+    entry: TimelineEntry,
+    fileMetadataVisible: Boolean,
+    hasVisibleContent: Boolean,
+    turnFileChanges: TurnFileChangeSummary?,
+    failed: Boolean,
+): Boolean {
+    if (fileMetadataVisible) return false
+    val hasTurnFileChanges = turnFileChanges?.files?.isNotEmpty() == true
+    return hasVisibleContent || hasTurnFileChanges || entry.isStreaming || entry.attachments.isNotEmpty() || failed
 }
 
 /**
@@ -769,88 +898,50 @@ fun TimelineDisplayRow(
     onOpenAttachmentPreview: ((String) -> Unit)? = null,
     evidenceOwner: Any? = null,
     presentations: StreamingPresentationRegistry? = null,
+    toolCardRevealTracker: ToolCardRevealTracker? = LocalToolCardRevealTracker.current,
+    onOpenFileDiff: ((TurnFileChangeSummary, Int) -> Unit)? = null,
+    questionActionsAvailable: Boolean = true,
+    onQuestionAction: AgentQuestionActionHandler? = null,
 ) {
     val inheritedPreviewScope = LocalImagePreviewScope.current
-    if (GatewayLog.protocolEvidenceEnabled) {
-        val entry = when (item) {
-            is TimelineDisplayItem.Single -> item.entry
-            is TimelineDisplayItem.Execution -> item.run.finalEntry
-        }
-        val steps = (item as? TimelineDisplayItem.Execution)?.run?.steps.orEmpty()
-        val hasContent = entry.text.isNotBlank() || entry.attachments.isNotEmpty() || steps.isNotEmpty()
-        val streaming = when (item) {
-            is TimelineDisplayItem.Single -> entry.isStreaming
-            is TimelineDisplayItem.Execution -> item.run.isStreaming
-        }
-        val unknownStep = steps.filterIsInstance<ExecutionStep.ToolCall>()
-            .any { it.block.executionStatus == NativeExecutionStatus.UNKNOWN }
-        var observed by rememberSaveable(evidenceOwner, item.key, entry.clientMessageId, entry.generationId) { mutableIntStateOf(0) }
-        val view = LocalView.current
-        val frameCallbacks = remember(view, evidenceOwner, item.key, entry.clientMessageId, entry.generationId) { mutableSetOf<Runnable>() }
-        DisposableEffect(view, evidenceOwner, item.key, entry.clientMessageId, entry.generationId) {
-            val observer = view.viewTreeObserver
-            onDispose {
-                if (observer.isAlive) frameCallbacks.toList().forEach(observer::unregisterFrameCommitCallback)
-                frameCallbacks.clear()
-            }
-        }
-        // SideEffect 只在本次组合成功应用后执行。首个可见内容与非流式快照
-        // 各记录一次，不按 token 记录，也不把此边界冒充屏幕/GPU呈现测量。
-        SideEffect {
-            if (hasContent) {
-                val phases = buildList {
-                    if ((observed and 1) == 0) add(1 to "first_visible")
-                    if (!streaming && !entry.pendingAcceptance && !unknownStep && (observed and 2) == 0)
-                        add(2 to "non_streaming_visible")
-                }
-                phases.forEach { (bit, phase) ->
-                    GatewayLog.protocolEvidence("T9.compose_applied", mapOf(
-                        "messageId" to entry.key, "clientMessageId" to entry.clientMessageId?.value,
-                        "generationId" to entry.generationId, "phase" to phase, "stepCount" to steps.size,
-                    ))
-                    // 真正的渲染帧提交回调与组合应用分别记时；软件渲染没有这个事实。
-                    if (GatewayLog.protocolEvidenceEnabled && view.isHardwareAccelerated) {
-                        val observer = view.viewTreeObserver
-                        lateinit var callback: Runnable
-                        callback = Runnable {
-                            frameCallbacks.remove(callback)
-                            GatewayLog.protocolEvidence("T10.frame_committed", mapOf(
-                                "messageId" to entry.key, "clientMessageId" to entry.clientMessageId?.value,
-                                "generationId" to entry.generationId, "phase" to phase))
-                        }
-                        frameCallbacks.add(callback)
-                        observer.registerFrameCommitCallback(callback)
-                    }
-                    observed = observed or bit
-                }
-            }
-        }
-    }
+    ObserveTimelineDisplayEvidence(item = item, evidenceOwner = evidenceOwner)
     CompositionLocalProvider(
         LocalExecutionTiming provides timing,
         LocalStreamingPresentationRegistry provides presentations,
+        LocalToolCardRevealTracker provides toolCardRevealTracker,
+        LocalImagePreviewScope provides (evidenceOwner ?: inheritedPreviewScope),
     ) {
-        CompositionLocalProvider(
-            LocalImagePreviewScope provides (evidenceOwner ?: inheritedPreviewScope),
-        ) {
-            when (item) {
-                is TimelineDisplayItem.Single -> TimelineRow(
-                    entry = item.entry,
-                    presentations = presentations,
-                    onDecide = onDecide,
-                    modifier = modifier,
-                    onDownloadAttachment = onDownloadAttachment,
-                    onRequestOriginalAttachment = onRequestOriginalAttachment,
-                    onOpenAttachmentPreview = onOpenAttachmentPreview,
-                )
+        when (item) {
+            is TimelineDisplayItem.Single -> TimelineRow(
+                entry = item.entry,
+                presentations = presentations,
+                onDecide = onDecide,
+                modifier = modifier,
+                onDownloadAttachment = onDownloadAttachment,
+                onRequestOriginalAttachment = onRequestOriginalAttachment,
+                onOpenAttachmentPreview = onOpenAttachmentPreview,
+                turnFileChanges = item.turnFileChanges,
+                onOpenFileDiff = onOpenFileDiff,
+            )
 
-                is TimelineDisplayItem.Execution -> ExecutionTurnRow(
-                    run = item.run,
-                    presentations = presentations,
+            is TimelineDisplayItem.Execution -> ExecutionTurnRow(
+                run = item.run,
+                presentations = presentations,
+                modifier = modifier,
+                onDownloadAttachment = onDownloadAttachment,
+                onRequestOriginalAttachment = onRequestOriginalAttachment,
+                onOpenAttachmentPreview = onOpenAttachmentPreview,
+                onOpenFileDiff = onOpenFileDiff,
+            )
+
+            is TimelineDisplayItem.Question -> key(evidenceOwner) {
+                AgentQuestionCardView(
+                    card = item.card,
+                    actionsAvailable = questionActionsAvailable,
+                    onAction = onQuestionAction?.let { dispatch ->
+                        { action -> dispatch(item.card.conversationId, item.card.id, action) }
+                    },
                     modifier = modifier,
-                    onDownloadAttachment = onDownloadAttachment,
-                    onRequestOriginalAttachment = onRequestOriginalAttachment,
-                    onOpenAttachmentPreview = onOpenAttachmentPreview,
                 )
             }
         }
@@ -859,9 +950,6 @@ fun TimelineDisplayRow(
 
 /**
  * 一个助手执行段：最终消息附件 → 按时序平铺的独立步骤卡片 + 最终回答 → 元数据/复制。
- *
- * 过程条目自身的附件由 [AssistantExecutionTurnBody] 的 slot 在过程区域内部渲染；
- * 没有最终回答时，最终消息的附件也属于过程内容，因此不在外层重复渲染。
  */
 @Composable
 private fun ExecutionTurnRow(
@@ -871,10 +959,13 @@ private fun ExecutionTurnRow(
     onDownloadAttachment: ((String) -> Unit)?,
     onRequestOriginalAttachment: ((String) -> Unit)?,
     onOpenAttachmentPreview: ((String) -> Unit)?,
+    onOpenFileDiff: ((TurnFileChangeSummary, Int) -> Unit)? = null,
 ) {
     val failed = run.finalEntry.messageStatus == AgentMessageStatus.FAILED ||
         run.finalEntry.submissionFailureCode != null
     val fileMetadataVisible = run.hasFinalAnswer && run.finalEntry.attachments.any { !it.isImage }
+    val hasTurnFileChanges = run.turnFileChanges?.files?.isNotEmpty() == true
+    val showMetadata = !fileMetadataVisible && (hasVisibleExecutionTurnContent(run, hasTurnFileChanges) || failed)
     MessageRowLayout(isUser = false, modifier = modifier) {
         if (run.hasFinalAnswer) {
             MessageAttachments(
@@ -885,46 +976,48 @@ private fun ExecutionTurnRow(
                 fileMetadata = if (fileMetadataVisible) { { MessageMetadata(run.finalEntry, failed) } } else null,
             )
         }
-
-        AssistantExecutionTurnBody(
+        ExecutionTurnBodySlot(
             run = run,
             presentations = presentations,
-            finalAnswerSlot = { _, _ ->
-                MessageBubble(isUser = false, messageKey = run.finalEntry.key) {
-                    StreamingReplyBody(
-                        entry = run.finalEntry,
-                        registry = presentations,
-                        finalOnly = true,
-                    ) { shownBlocks, presenting ->
-                        MarkdownDocumentView(blocks = shownBlocks, isStreaming = presenting)
-                    }
-                }
-            },
-            processAttachmentsSlot = { processEntry ->
-                if (processEntry.attachments.isNotEmpty()) {
-                    MessageAttachments(
-                        attachments = processEntry.attachments,
-                        onDownload = onDownloadAttachment,
-                        onRequestOriginal = onRequestOriginalAttachment,
-                        onOpenPreview = onOpenAttachmentPreview,
-                    )
-                }
-            },
+            onDownloadAttachment = onDownloadAttachment,
+            onRequestOriginalAttachment = onRequestOriginalAttachment,
+            onOpenAttachmentPreview = onOpenAttachmentPreview,
         )
-
-        val hasVisibleTurnContent = run.steps.isNotEmpty() ||
-            (run.hasFinalAnswer && run.finalBlocks.isNotEmpty()) ||
-            run.finalEntry.attachments.isNotEmpty() ||
-            run.isStreaming
-        if (!fileMetadataVisible && (hasVisibleTurnContent || failed)) {
-            MessageMetadata(entry = run.finalEntry, failed = failed)
-        }
-
-        // 复制的是最终消息的原始文本（含 Markdown 标记），与既有逐条复制语义一致。
-        if (run.finalEntry.text.isNotBlank()) {
-            MessageCopyAction(messageKey = run.finalEntry.key, text = run.finalEntry.text)
-        }
+        TimelineTurnFileChangesSlot(run.turnFileChanges, onOpenFileDiff)
+        if (showMetadata) MessageMetadata(entry = run.finalEntry, failed = failed)
+        if (run.finalEntry.text.isNotBlank()) MessageCopyAction(messageKey = run.finalEntry.key, text = run.finalEntry.text)
     }
+}
+
+@Composable
+private fun ExecutionTurnBodySlot(
+    run: AssistantExecutionRun,
+    presentations: StreamingPresentationRegistry?,
+    onDownloadAttachment: ((String) -> Unit)?,
+    onRequestOriginalAttachment: ((String) -> Unit)?,
+    onOpenAttachmentPreview: ((String) -> Unit)?,
+) {
+    AssistantExecutionTurnBody(
+        run = run,
+        presentations = presentations,
+        finalAnswerSlot = { _, _ ->
+            MessageBubble(isUser = false, messageKey = run.finalEntry.key, modifier = Modifier.fillMaxWidth()) {
+                StreamingReplyBody(entry = run.finalEntry, registry = presentations, finalOnly = true) { shownBlocks, presenting ->
+                    MarkdownDocumentView(blocks = shownBlocks, isStreaming = presenting)
+                }
+            }
+        },
+        processAttachmentsSlot = { processEntry ->
+            if (processEntry.attachments.isNotEmpty()) {
+                MessageAttachments(
+                    attachments = processEntry.attachments,
+                    onDownload = onDownloadAttachment,
+                    onRequestOriginal = onRequestOriginalAttachment,
+                    onOpenPreview = onOpenAttachmentPreview,
+                )
+            }
+        },
+    )
 }
 
 /** 复制成功提示的展示时长：足够看清，又不会长期占位。 */
@@ -997,6 +1090,7 @@ private fun MessageMetadata(
 ) {
     val stateColors = LocalAppStateColors.current
     val meta: Pair<String, Color>? = when {
+        entry.failure != null -> null // 已在独立错误行展示。
         entry.submissionFailureCode != null ->
             "发送失败 · ${entry.submissionFailureCode}" to MaterialTheme.colorScheme.error
         entry.messageStatus != null ->

@@ -25,7 +25,7 @@ object SettingsBackupSchema {
     /**
      * 旧版本 → 当前版本的迁移表。
      *
-     * 目前只有版本 1，因此为空。将来改名或放宽字段时，迁移函数必须登记在这里，
+     * 目前只有版本 1，因此为空。需要跨版本兼容时，迁移函数登记在这里，
      * 由 [SettingsBackupCodec.decode] 统一执行，而不是散落在读取处。
      */
     val MIGRATIONS: Map<Int, (JsonValue.JObject) -> JsonValue.JObject> = emptyMap()

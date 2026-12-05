@@ -2,7 +2,6 @@ package com.openandroidintelligence.mobile
 
 import android.Manifest
 import android.app.Application
-import android.app.NotificationManager
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.test.core.app.ApplicationProvider
@@ -22,9 +21,10 @@ class SettingsStateIntegrityTest {
         assertEquals(listOf("外观与交互", "连接与账号", "通知与提醒", "设备能力与授权", "安全与隐私", "高级设置与关于"), SettingsCategory.entries.map { it.label })
         assertEquals(SettingsRoutes.PAIRING, settingsOwner(SettingsRoutes.NOTIFICATIONS))
         assertEquals(SettingsRoutes.PAIRING, settingsOwner(SettingsRoutes.PLUGINS))
-        assertEquals(SettingsRoutes.PAIRING, settingsOwner(SettingsRoutes.DEVICE_PUSH))
+        assertEquals(SettingsRoutes.PAIRING, settingsOwner("settings/device-capability/sms"))
         assertEquals(SettingsRoutes.ADVANCED, settingsOwner(SettingsRoutes.APP_UPDATES))
         assertEquals(SettingsRoutes.ADVANCED, settingsOwner(SettingsRoutes.BACKUP))
+        assertEquals(SettingsRoutes.ADVANCED, settingsOwner(SettingsRoutes.LOGS))
         assertEquals(SettingsRoutes.SECURITY, settingsOwner(SettingsRoutes.AUDIT_LOG))
     }
 

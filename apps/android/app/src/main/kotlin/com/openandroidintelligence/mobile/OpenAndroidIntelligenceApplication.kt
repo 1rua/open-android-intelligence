@@ -1,19 +1,33 @@
 package com.openandroidintelligence.mobile
 
 import android.app.Application
+import android.content.Context
+import androidx.compose.ui.graphics.toArgb
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import com.openandroidintelligence.capability.DevicePushSourcesRegistry
+import com.openandroidintelligence.control.remote.PhoneControlOverlayColors
+import com.openandroidintelligence.control.remote.PhoneControlOverlayTheme
+import com.openandroidintelligence.conversation.theme.resolveAppColorScheme
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import com.openandroidintelligence.gateway.remote.authproduction.RemoteCredentialVault
+import com.openandroidintelligence.mobile.diagnostics.AppCrashLogHandler
+import com.openandroidintelligence.mobile.diagnostics.RuntimeDiagnostics
+import com.openandroidintelligence.mobile.diagnostics.RuntimeLogProcess
+import com.openandroidintelligence.mobile.diagnostics.RuntimeLogStore
+import com.openandroidintelligence.mobile.diagnostics.syncLogDirectoryAndroid
 import com.openandroidintelligence.kernel.PairingGrantStateHolder
 import com.openandroidintelligence.kernel.AndroidAuditStore
-import com.openandroidintelligence.kernel.CapabilityProviderSelector
 import com.openandroidintelligence.kernel.DeveloperTrustMode
 import com.openandroidintelligence.kernel.HostEnvelope
 import com.openandroidintelligence.kernel.NativePluginLoader
 import com.openandroidintelligence.kernel.PhoneLimits
 import com.openandroidintelligence.kernel.PersistentAuditSink
 import com.openandroidintelligence.kernel.PluginKernel
+import com.openandroidintelligence.notification.control.NotificationControlRegistry
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -30,11 +44,27 @@ import kotlinx.coroutines.launch
  * 2. 零插件状态下仍具备完整的 Gateway v2 连接、多账号与对话附件支持；
  * 3. 平台内核（PluginKernel）独立初始化并管理受保护插件与审计。
  */
-class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner {
+class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, PhoneControlOverlayTheme {
 
     /** User controlled shell appearance, kept outside all Gateway secrets. */
     val appearancePreferences: AppearancePreferences by lazy {
         AppearancePreferences(this)
+    }
+
+    override fun phoneControlOverlayColors(context: Context): PhoneControlOverlayColors {
+        val appearance = appearancePreferences.settings.value
+        val scheme = resolveAppColorScheme(context, context.appearanceIsDark(appearance), appearance.dynamicColor, appearance.palette)
+        return PhoneControlOverlayColors(
+            surfaceContainerHigh = scheme.surfaceContainerHigh.toArgb(),
+            onSurface = scheme.onSurface.toArgb(),
+            onSurfaceVariant = scheme.onSurfaceVariant.toArgb(),
+            primary = scheme.primary.toArgb(),
+            onPrimary = scheme.onPrimary.toArgb(),
+            secondaryContainer = scheme.secondaryContainer.toArgb(),
+            onSecondaryContainer = scheme.onSecondaryContainer.toArgb(),
+            errorContainer = scheme.errorContainer.toArgb(),
+            onErrorContainer = scheme.onErrorContainer.toArgb(),
+        )
     }
 
     /**
@@ -64,6 +94,11 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner {
 
     var devicePush: DevicePushComposition? = null
         private set
+
+    internal var runtimeLogStore: RuntimeLogStore? = null
+        private set
+
+    internal val runtimeDiagnostics by lazy { runtimeLogStore?.let(::RuntimeDiagnostics) }
 
     private lateinit var auditSink: PersistentAuditSink
 
@@ -127,17 +162,17 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner {
         allowRuntimePlugins = BuildConfig.ALLOW_RUNTIME_PLUGINS,
         pluginRuntimesWired = pluginRuntimesWired,
         emergencyStoppedCount = emergencyStoppedCount,
+        devicePush = devicePush,
     )
 
     override fun onCreate() {
         super.onCreate()
-        if (Application.getProcessName() != packageName) return
-        com.openandroidintelligence.gateway.diagnostics.GatewayLog.protocolEvidenceEnabled = BuildConfig.DEBUG
-        // The transport writes diagnostics through GatewayLog so it stays testable
-        // on a JVM; the app is the only place that knows what Logcat is.
-        com.openandroidintelligence.gateway.diagnostics.GatewayLog.sink = { tag, message ->
-            android.util.Log.d(tag, message)
-        }
+        val process = installRuntimeLogs()
+        if (process != RuntimeLogProcess.MAIN) return
+        GatewayLog.protocolEvidenceEnabled = BuildConfig.DEBUG
+        // 原有调试出口和本地结构化日志独立，调试文本不进入查看与导出。
+        GatewayLog.sink = { tag, message -> android.util.Log.d(tag, message) }
+        GatewayLog.rtcWarningSink = runtimeDiagnostics?.let { it::rtc }
         trustMode = DeveloperTrustMode(SharedPreferencesTrustModePersistence.from(this))
         auditSink = PersistentAuditSink(File(filesDir, "platform-kernel/audit-events.log"))
         auditStore = AndroidAuditStore(sink = auditSink)
@@ -178,6 +213,7 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner {
             }
         }
 
+        installNotificationReadPolicy()
         devicePush = DevicePushComposition(this,installId).also { it.start() }
         val visibility = ProcessLifecycleOwner.get().lifecycle.currentStateFlow
         remoteScope.launch {
@@ -188,9 +224,6 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner {
             }
         }
 
-        remoteScope.launch(Dispatchers.IO) {
-            runCatching { pluginHost.reconcileNotificationPolicyGrant() }
-        }
         remoteScope.launch {
             com.openandroidintelligence.control.ScreenHostRegistry.accessibilityConnected.drop(1).collect {
                 pluginHost.notifyCapabilityStateChanged()
@@ -201,18 +234,6 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner {
                 pluginHost.notifyCapabilityStateChanged()
             }
         }
-        remoteScope.launch(Dispatchers.IO) {
-            com.openandroidintelligence.notification.control.NotificationControlRegistry
-                .bindingPort()
-                .observeListenerConnected()
-                .drop(1)
-                .collect {
-                    val reconciled = runCatching { pluginHost.reconcileNotificationPolicyGrant() }.getOrDefault(false)
-                    if (!reconciled) pluginHost.notifyCapabilityStateChanged()
-                }
-        }
-
-
         // Visibility is a process fact, not an Activity one: a background gap
         // can leave the event stream nominally alive while the Gateway dropped
         // frames into a queue nobody was draining, so the app re-synchronizes
@@ -224,7 +245,7 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner {
                     gatewayNetworkMonitor.start()
                     devicePush?.onVisibilityChanged(true)
                     remoteScope.launch(Dispatchers.IO) {
-                        runCatching { pluginHost.reconcileNotificationPolicyGrant() }
+                        reconcileNotificationReadPolicy()
                     }
                 }
                 override fun onResume(owner: LifecycleOwner) {
@@ -238,6 +259,43 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner {
             },
         )
     }
+    private fun installNotificationReadPolicy() {
+        val credentials = RemoteCredentialVault(this)
+        DevicePushSourcesRegistry.current?.setNotificationCollectionAccess {
+            !kernel.isEmergencyStopped() && pluginHost.hasEnabledNotificationCapability() &&
+                NotificationControlRegistry.policyPort().snapshot().granted &&
+                NotificationControlRegistry.bindingPort().isListenerBound() && credentials.activeAccount() != null
+        }
+        remoteScope.launch(Dispatchers.IO) { reconcileNotificationReadPolicy() }
+        remoteScope.launch(Dispatchers.IO) {
+            NotificationControlRegistry.bindingPort().observeListenerConnected().drop(1).collect {
+                if (!reconcileNotificationReadPolicy()) pluginHost.notifyCapabilityStateChanged()
+            }
+        }
+    }
+
+    private fun reconcileNotificationReadPolicy(): Boolean = try {
+        pluginHost.reconcileNotificationPolicyGrant()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: IllegalStateException) {
+        android.util.Log.w("OaiNotifications", "NOTIFICATION_POLICY_RECONCILE_FAILED:${failure.javaClass.simpleName}")
+        false
+    }
+
+    private fun installRuntimeLogs(): RuntimeLogProcess? {
+        val process = when (Application.getProcessName()) {
+            packageName -> RuntimeLogProcess.MAIN
+            "$packageName:assistant_session" -> RuntimeLogProcess.ASSISTANT_SESSION
+            "$packageName:assistant_keeper" -> RuntimeLogProcess.ASSISTANT_KEEPER
+            else -> return null
+        }
+        val store = RuntimeLogStore(File(noBackupFilesDir, "diagnostics"), process, ::syncLogDirectoryAndroid)
+        runtimeLogStore = store
+        AppCrashLogHandler.install(store)
+        return process
+    }
+
     override fun onTerminate() {
         devicePush?.close()
         super.onTerminate()

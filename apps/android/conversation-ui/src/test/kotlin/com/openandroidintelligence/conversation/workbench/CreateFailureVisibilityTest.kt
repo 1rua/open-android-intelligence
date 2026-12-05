@@ -26,6 +26,22 @@ class CreateFailureVisibilityTest {
     @Test fun uncertainCreationRetainsTheExistingUnknownOutcomeExplanation() = scenario(
         "OUTCOME_UNKNOWN", "操作结果尚未确认。请刷新核实，避免重复提交。")
 
+    @Test fun `会话仍有正文时可从订阅告警重试`() {
+        var retries = 0
+        compose.setContent {
+            MaterialTheme {
+                ConversationFailureRow(
+                    key = "subscription:source",
+                    failure = ConversationFailure(ConversationFailureOrigin.UNKNOWN, "HARNESS_EVENTS_UNAVAILABLE"),
+                    subscription = true,
+                    onRetry = { retries++ },
+                )
+            }
+        }
+        compose.onNodeWithText("重试").performClick()
+        compose.runOnIdle { assertEquals(1, retries) }
+    }
+
     private fun scenario(errorCode: String, expectedText: String) {
         val failure = CompletableDeferred<Unit>()
         val repository = object : ConversationRepository {

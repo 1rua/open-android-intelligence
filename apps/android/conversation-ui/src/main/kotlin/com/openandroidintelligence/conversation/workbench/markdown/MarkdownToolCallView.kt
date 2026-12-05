@@ -1,7 +1,5 @@
 package com.openandroidintelligence.conversation.workbench
 
-import com.openandroidintelligence.conversation.model.NativeExecutionStatus
-
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -22,51 +20,38 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.openandroidintelligence.conversation.components.M3ExpandableExpressiveCard
-import com.openandroidintelligence.conversation.motion.MotionSpecs
+import com.openandroidintelligence.conversation.components.rememberExpandChevronRotation
+import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.theme.AppRadius
-import com.openandroidintelligence.conversation.theme.AppTextStyles
 import com.openandroidintelligence.conversation.theme.Dimensions
-import com.openandroidintelligence.conversation.theme.LocalAppStateColors
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
+import com.openandroidintelligence.ui.resources.R as UiR
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -74,15 +59,16 @@ import kotlinx.coroutines.launch
  * 工具调用卡片（规格 §4.2）。
  *
  * 摘要栏始终可见：状态图标 + 等宽 `[toolName]` + 状态文字 + 可选耗时 + chevron。
- * - 执行中（`isRunning && 消息仍在流式`）：`执行中` + 跳动点，默认展开；
- * - 成功 / 失败 / 中断：默认收起，展开后完整呈现命令与输出/错误输出。
- *
- * 展开内容只有一层：命令代码块（可横向滚动、可复制）与输出代码块
- * （纵横向滚动、最大高度 [Dimensions.CommandMenuHeight]、可选中），
- * 不再保留第二层「查看输出」开关。用户手动展开/收起优先于自动状态。
+ * - 默认收起（含运行中态），点击后展开命令/参数与输出/错误输出，并记住用户展开选择；
+ * - 新出现的实时工具卡片播放一次垂直展开和淡入，减少动态时只淡入；
+ *   历史加载、滚动回收及随父卡展开的工具卡首帧完整挂载；
+ * - 当回合结束确实未收到工具结果（[NativeExecutionStatus.UNKNOWN]）时，显式标注「未返回结果」。
  *
  * @param isStreaming 所属消息是否仍在流式输出，用于区分「执行中」与「执行已中断」。
  * @param timingKey 宿主提供的耗时观察 key；为 null 时不显示耗时。
+ * @param revealKey 工具卡片入场追踪与展开态记忆 key，默认沿用 [timingKey]。
+ * @param animateEntrance 显式指定是否播放本次入场显现；为 null 时自动交由 [LocalToolCardRevealTracker] 决策。
+ * @param observeTiming 过程卡已在外层观察步骤耗时时传入 false。
  */
 @Composable
 fun MarkdownToolCallView(
@@ -90,188 +76,71 @@ fun MarkdownToolCallView(
     modifier: Modifier = Modifier,
     isStreaming: Boolean = false,
     timingKey: String? = null,
+    revealKey: String? = timingKey,
+    animateEntrance: Boolean? = null,
+    observeTiming: Boolean = true,
 ) {
     val reduceMotion = LocalMotionPolicy.current.isReduced
-    val stateColors = LocalAppStateColors.current
-
-    // 只有消息仍在流式时，未闭合的 tool_call 才代表「真的在执行」；
-    // 流已经结束却仍未闭合，就是中断，结果未知。
-    val nativeStatus = block.executionStatus
-    val running = nativeStatus == NativeExecutionStatus.RUNNING ||
-        nativeStatus == null && block.isRunning && isStreaming
-    val interrupted = nativeStatus == null && block.isRunning && !isStreaming
-    val failed = nativeStatus == NativeExecutionStatus.FAILED ||
-        nativeStatus == null && !block.isSuccess && !running
-    val unknown = nativeStatus == NativeExecutionStatus.UNKNOWN
-    val completed = nativeStatus == NativeExecutionStatus.COMPLETED
-    // Hermes 的纯文本「调用工具：xxx」只有调用事实，没有参数/返回值：显示「已调用」，
-    // 不把未知结果伪装成「执行成功」。
-    val invocationOnly = block.invocationOnly &&
-        block.summary.isNullOrBlank() && block.output.isNullOrBlank() && !running && !interrupted && !failed
-
-    var userExpanded by remember { mutableStateOf<Boolean?>(null) }
-    val expanded = userExpanded ?: running
-
-    val timingStore = LocalExecutionTiming.current
-    LaunchedEffect(timingKey, running) {
-        if (timingKey != null) timingStore?.observe(timingKey, running)
-    }
-    // 运行中的卡片被移出组合（滚动/折叠）时在此结账，避免把离开期间也算进耗时。
-    DisposableEffect(timingKey, timingStore) {
-        onDispose {
-            if (timingKey != null) timingStore?.settleOnDispose(timingKey)
-        }
-    }
-    val durationMillis = timingKey?.let { timingStore?.durationOf(it) }
-
-    val statusColor: Color = when {
-        running -> MaterialTheme.colorScheme.primary
-        interrupted -> stateColors.warning
-        unknown -> stateColors.warning
-        failed -> MaterialTheme.colorScheme.error
-        invocationOnly -> MaterialTheme.colorScheme.onSurfaceVariant
-        else -> stateColors.success
-    }
-    val statusDescription = when {
-        running -> "执行中"
-        interrupted -> "执行已中断"
-        unknown -> "结果未知"
-        failed -> "执行失败"
-        invocationOnly -> "已调用"
-        completed -> "已完成"
-        else -> "执行成功"
-    }
-    val statusIcon: ImageVector = when {
-        running -> Icons.Default.PlayArrow
-        interrupted -> Icons.Default.Warning
-        unknown -> Icons.Default.Warning
-        failed -> Icons.Default.Cancel
-        invocationOnly -> Icons.Default.Check
-        else -> Icons.Default.CheckCircle
-    }
-    // 摘要栏优先展示真实结果 summary（规格 §4.2「执行成功（或 summary）」）；
-    // 只有通用成功/失败文案才退回状态词，长文本在摘要栏单行省略，详情里仍完整展示。
-    val summaryText = block.summary
-        ?.trim()
-        ?.takeIf { it.isNotEmpty() && it != "执行成功" && it != "执行失败" }
-    val statusText = when {
-        running -> "执行中"
-        interrupted -> "执行已中断 · 结果未知"
-        unknown -> "结果未知"
-        failed -> summaryText ?: "执行失败"
-        invocationOnly -> "已调用"
-        completed -> "已完成"
-        else -> summaryText ?: "执行成功"
-    }
-    // 只展示真实观察到的耗时：中断/完成的步骤才可能有结算值。
-    val durationSuffix = if (!running && durationMillis != null) {
-        " · ${formatExecutionDuration(durationMillis)}"
-    } else {
-        ""
-    }
-
-    val badgeText = toolBadgeText(block.toolName)
-
-    val chevronRotation = com.openandroidintelligence.conversation.components.rememberExpandChevronRotation(
+    val status = block.displayStatus(isStreaming)
+    // 列表复用与状态刷新时，按工具卡身份记住用户的展开选择。
+    var expanded by rememberSaveable(revealKey) { mutableStateOf(false) }
+    val shouldAnimateEntrance = rememberToolCardEntrance(revealKey, animateEntrance)
+    if (observeTiming) ObserveExecutionTiming(timingKey, status == ToolCallDisplayStatus.RUNNING)
+    val durationMillis = timingKey?.let { LocalExecutionTiming.current?.durationOf(it) }
+    val chevronRotation = rememberExpandChevronRotation(
         expanded = expanded,
         reduced = reduceMotion,
         label = "tool-call-chevron",
     )
 
-    M3ExpandableExpressiveCard(
-        expanded = expanded,
-        onExpandedChange = { userExpanded = it },
+    ExecutionCardEntrance(
+        cardKey = revealKey,
+        animateEntrance = shouldAnimateEntrance,
         modifier = modifier.fillMaxWidth(),
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
-        collapsedCornerRadius = AppRadius.Compact,
-        expandedCornerRadius = AppRadius.Medium,
-        pressedCornerRadius = AppRadius.Medium,
-        toggleClickLabel = if (expanded) "收起工具详情" else "展开工具详情",
-        toggleStateDescription = if (expanded) "已展开" else "已收起",
-        header = {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceSmall),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-            ) {
-                Icon(
-                    imageVector = statusIcon,
-                    contentDescription = statusDescription,
-                    tint = statusColor,
-                    modifier = Modifier.size(Dimensions.SmallIcon),
-                )
-                Text(
-                    text = badgeText,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Row(
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
-                ) {
-                    Text(
-                        text = statusText + durationSuffix,
-                        style = AppTextStyles.Thought,
-                        color = statusColor,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = if (running) {
-                            Modifier.semantics { liveRegion = LiveRegionMode.Polite }
-                        } else {
-                            Modifier
-                        },
-                    )
-                    if (running) {
-                        TypingDots(reduced = reduceMotion)
-                    }
-                }
-                Icon(
-                    imageVector = Icons.Default.ExpandMore,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier
-                        .size(Dimensions.SmallIcon)
-                        .rotate(chevronRotation),
-                )
-            }
-        },
-        expandedContent = {
-            ToolCallDetails(block = block, running = running)
-        },
-    )
+    ) {
+        M3ExpandableExpressiveCard(
+            expanded = expanded,
+            onExpandedChange = { expanded = it },
+            modifier = Modifier.fillMaxWidth(),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
+            collapsedCornerRadius = AppRadius.Card,
+            expandedCornerRadius = AppRadius.Card,
+            pressedCornerRadius = AppRadius.Large,
+            toggleClickLabel = stringResource(
+                if (expanded) UiR.string.conv_tool_action_collapse_label else UiR.string.conv_tool_action_expand_label,
+            ),
+            toggleStateDescription = stringResource(
+                if (expanded) UiR.string.conv_assistant_state_expanded else UiR.string.conv_assistant_state_collapsed,
+            ),
+            header = {
+                MarkdownToolCallSummary(block, status, durationMillis, chevronRotation, reduceMotion)
+            },
+            expandedContent = { ToolCallDetails(block, status) },
+        )
+    }
 }
 
-/** 工具名称徽标：空名/占位名归一为 `[执行命令]`，其余统一加方括号。 */
-private fun toolBadgeText(toolName: String): String = when {
-    toolName.isBlank() ||
-        toolName.equals("tool_call", ignoreCase = true) ||
-        toolName == "执行命令" -> "[执行命令]"
-
-    toolName.startsWith("[") && toolName.endsWith("]") -> toolName
-    else -> "[$toolName]"
+@Composable
+private fun rememberToolCardEntrance(revealKey: String?, animateEntrance: Boolean?): Boolean {
+    val tracker = LocalToolCardRevealTracker.current
+    return remember(tracker, revealKey, animateEntrance) {
+        // 随父卡展开时也消费资格，避免父卡展开完成后补播子卡入场。
+        val pending = revealKey?.let { tracker?.consumeEntranceAnimation(it) } == true
+        animateEntrance ?: pending
+    }
 }
 
 /**
- * 展开后的详情：命令 → 摘要 → 输出/错误输出。
+ * 展开后的详情：命令/参数 → 摘要 → 输出/错误输出。
  *
- * 没有输出时明确显示「无输出」，而不是留一片空白让用户猜是否还在加载。
+ * 没有输出时按真实状态明确标注「未返回结果」/「此调用未附带返回值」/「无输出」，
+ * 而不是留一片空白让用户猜是否还在加载。
  */
 @Composable
-private fun ToolCallDetails(
-    block: TimelineBlock.ToolCallBlock,
-    running: Boolean,
-) {
-    val summaryText = block.summary
-        ?.trim()
-        ?.takeIf { it.isNotEmpty() && it != "执行成功" && it != "执行失败" }
-
+private fun ToolCallDetails(block: TimelineBlock.ToolCallBlock, status: ToolCallDisplayStatus) {
+    val summary = block.toolResultSummary()
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
@@ -292,75 +161,72 @@ private fun ToolCallDetails(
                 ),
             verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
         ) {
-            if (block.command.isNotBlank()) {
-                val isShellCommand = block.toolName.lowercase() in listOf(
-                    "bash", "sh", "shell", "adb", "adb_shell", "terminal", "cmd",
-                )
-                val parameterLabel = if (isShellCommand) "命令" else "参数" // i18n-ignore: UI 展示标签
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-                ) {
-                    Text(
-                        text = parameterLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
-                    )
-                    CopyCommandAction(command = block.command)
-                }
-
-                CodeSurface(
-                    text = block.command,
-                    fontSizeSp = 12.5f,
-                    lineHeightSp = null,
-                    maxHeight = false,
-                )
-
-                if (block.command.endsWith("...")) {
-                    Text(
-                        text = "参数可能已被截断", // i18n-ignore: 截断提示文案
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-
-            if (summaryText != null) {
+            ToolCallCommand(block)
+            if (summary != null) {
                 Text(
-                    text = summaryText,
+                    text = summary,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
             }
-
-            val output = block.output
-            if (!output.isNullOrBlank()) {
-                Text(
-                    text = if (block.isSuccess) "输出" else "错误输出",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                CodeSurface(
-                    text = output,
-                    fontSizeSp = 11.5f,
-                    lineHeightSp = 16f,
-                    maxHeight = true,
-                )
-            } else if (!running) {
-                Text(
-                    text = when {
-                        block.executionStatus == NativeExecutionStatus.UNKNOWN -> "未收到工具结果"
-                        block.invocationOnly -> "此调用未附带返回值"
-                        else -> "无输出"
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+            ToolCallOutput(block, status)
         }
     }
+}
+
+@Composable
+private fun ToolCallCommand(block: TimelineBlock.ToolCallBlock) {
+    if (block.command.isBlank()) return
+    val isShellCommand = block.toolName.lowercase() in listOf(
+        "bash", "sh", "shell", "adb", "adb_shell", "terminal", "cmd",
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+    ) {
+        ToolCallDetailLabel(
+            if (isShellCommand) UiR.string.conv_tool_section_command else UiR.string.conv_tool_section_arguments,
+            modifier = Modifier.weight(1f),
+        )
+        CopyCommandAction(command = block.command)
+    }
+    CodeSurface(text = block.command, fontSizeSp = 12.5f, lineHeightSp = null, maxHeight = false)
+    if (block.command.endsWith("...")) {
+        ToolCallDetailLabel(UiR.string.conv_tool_params_truncated)
+    }
+}
+
+@Composable
+private fun ToolCallOutput(block: TimelineBlock.ToolCallBlock, status: ToolCallDisplayStatus) {
+    val output = block.output
+    if (output.isNullOrBlank()) {
+        if (status != ToolCallDisplayStatus.RUNNING) {
+            ToolCallDetailLabel(
+                when {
+                    status == ToolCallDisplayStatus.NO_RESULT || status == ToolCallDisplayStatus.INTERRUPTED ->
+                        UiR.string.conv_tool_status_no_result
+                    block.invocationOnly -> UiR.string.conv_tool_invocation_no_return
+                    else -> UiR.string.conv_tool_no_output
+                },
+            )
+        }
+        return
+    }
+    ToolCallDetailLabel(
+        if (block.isSuccess) UiR.string.conv_tool_section_output else UiR.string.conv_tool_section_error_output,
+    )
+    CodeSurface(text = output, fontSizeSp = 11.5f, lineHeightSp = 16f, maxHeight = true)
+}
+
+@Composable
+private fun ToolCallDetailLabel(label: Int, modifier: Modifier = Modifier) {
+    Text(
+        text = stringResource(label),
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = modifier,
+    )
 }
 
 /**
@@ -410,6 +276,12 @@ private fun CopyCommandAction(command: String) {
     val coroutineScope = rememberCoroutineScope()
     var copied by remember { mutableStateOf(false) }
 
+    val copyCommandLabel = stringResource(UiR.string.conv_tool_action_copy_command)
+    val announcedCopied = stringResource(UiR.string.conv_tool_announced_copied)
+    val toastCopied = stringResource(UiR.string.conv_tool_toast_copied)
+    val label = stringResource(if (copied) UiR.string.conv_tool_btn_copied else UiR.string.conv_tool_btn_copy)
+    val tint = if (copied) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+
     Row(
         modifier = Modifier
             .defaultMinSize(
@@ -417,11 +289,11 @@ private fun CopyCommandAction(command: String) {
                 minHeight = Dimensions.MinimumTouchTarget,
             )
             .clip(RoundedCornerShape(AppRadius.ExtraSmall))
-            .clickable(role = Role.Button, onClickLabel = "复制命令") {
+            .clickable(role = Role.Button, onClickLabel = copyCommandLabel) {
                 clipboardManager.setText(AnnotatedString(command))
                 copied = true
-                runCatching { view.announceForAccessibility("已复制命令") }
-                runCatching { Toast.makeText(context, "已复制到剪贴板", Toast.LENGTH_SHORT).show() }
+                runCatching { view.announceForAccessibility(announcedCopied) }
+                runCatching { Toast.makeText(context, toastCopied, Toast.LENGTH_SHORT).show() }
                 coroutineScope.launch {
                     delay(1500)
                     copied = false
@@ -433,22 +305,10 @@ private fun CopyCommandAction(command: String) {
     ) {
         Icon(
             imageVector = if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
-            contentDescription = if (copied) "已复制" else "复制",
-            tint = if (copied) {
-                MaterialTheme.colorScheme.primary
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            },
+            contentDescription = label,
+            tint = tint,
             modifier = Modifier.size(14.dp),
         )
-        Text(
-            text = if (copied) "已复制" else "复制",
-            style = MaterialTheme.typography.labelSmall,
-            color = if (copied) {
-                MaterialTheme.colorScheme.primary
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            },
-        )
+        Text(text = label, style = MaterialTheme.typography.labelSmall, color = tint)
     }
 }

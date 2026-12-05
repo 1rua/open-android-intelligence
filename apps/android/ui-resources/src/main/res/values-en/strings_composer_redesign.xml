@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Unified composer model, reasoning effort, and accessibility strings -->
+    <string name="composer_model_selector_default">Select model</string>
+    <string name="composer_model_selector_cd">Switch model: %1$s</string>
+    <string name="composer_effort_selector_default">Reasoning effort</string>
+    <string name="composer_effort_selector_cd">Switch reasoning effort: %1$s</string>
+    <string name="composer_expanded_state_desc">Composer expanded</string>
+    <string name="composer_input_cd">Message input</string>
+</resources>

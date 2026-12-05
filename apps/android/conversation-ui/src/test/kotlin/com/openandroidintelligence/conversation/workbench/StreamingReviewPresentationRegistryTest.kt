@@ -42,6 +42,30 @@ class StreamingReviewPresentationRegistryTest {
         assertEquals(text, entry.text)
     }
 
+    @Test fun 合并帧的历史边界与最终回答起点分开计算且不拆分字素() {
+        val registry = StreamingPresentationRegistry(emptyList())
+        val process = "<think>历史思考</think>\n\n"
+        val history = process + "旧回答 e"
+        val completeGrapheme = history + "\u0301"
+        val merged = reply(completeGrapheme + "新答复".repeat(30)).copy(
+            presentation = StreamPresentationMetadata(LIVE, 3, snapshotTextLength = history.length),
+        )
+        registry.accept(listOf(merged), true, 0)
+        val restored = requireNotNull(registry.frameFor(merged))
+        assertEquals(process.length, restored.sourceStart)
+        assertEquals("旧回答 e\u0301", restored.text.drop(restored.sourceStart))
+        assertEquals(completeGrapheme.length, restored.start)
+        assertEquals(restored.start, restored.end)
+        assertFalse(registry.consumeHaptic(restored.batchId))
+
+        registry.advance(34_000_000)
+        val advanced = requireNotNull(registry.frameFor(merged))
+        assertEquals(process.length, advanced.sourceStart)
+        assertEquals(completeGrapheme.length, advanced.start)
+        assertEquals(listOf(completeGrapheme.length until advanced.end), advanced.liveSourceRanges)
+        assertTrue(registry.consumeHaptic(advanced.batchId))
+    }
+
     @Test fun 同轮次执行事实的明确终态也结束正文而旧轮次不影响当前() {
         val registry = StreamingPresentationRegistry(emptyList())
         val entry = reply("字".repeat(150))

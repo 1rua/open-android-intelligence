@@ -22,7 +22,6 @@ com.openandroidintelligence.mobile.onboarding.motion.ButtonRevealGeometryTest
 com.openandroidintelligence.mobile.plugins.DeviceCapabilityBlockTest
 com.openandroidintelligence.mobile.plugins.PluginCapabilityRiskTest
 com.openandroidintelligence.mobile.plugins.PluginPackageInputTest
-com.openandroidintelligence.mobile.push.PushStateCodecMigrationTest
 com.openandroidintelligence.mobile.screen.AccessibilityServiceWiringTest
 com.openandroidintelligence.mobile.screen.DeviceAuthorizationCopyTest
 com.openandroidintelligence.mobile.screen.ScreenCapabilityPresentationTest
@@ -32,7 +31,6 @@ com.openandroidintelligence.mobile.screen.ScreenErrorMessagesTest
 com.openandroidintelligence.mobile.settings.SettingsShortcutsTest
 com.openandroidintelligence.mobile.settings.backup.SettingsBackupCodecTest
 com.openandroidintelligence.mobile.settings.capabilities.CapabilityCatalogTest
-com.openandroidintelligence.mobile.settings.capabilities.CapabilityStateTest
 
 # 轻量 Robolectric：显式使用普通 Application，保留各类原有的 SDK 版本矩阵。
 # 这些类仅使用 Robolectric 管理的 Android 权限、Intent、AccountManager、

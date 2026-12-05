@@ -52,13 +52,26 @@ data class PairingGrantState(
     val explicitDisabled: Set<String> = emptySet(),
     val capabilityPolicies: Map<String, CapabilityPolicy> = emptyMap(),
     val localError: String? = null,
+    /** 决策最后变更时的安装版本，供已完成任务按原读取范围复核。 */
+    val decisionRevisions: Map<String, Long> = emptyMap(),
 ) {
     val migrationRequired: Boolean get() = authorizationModelVersion != CURRENT_AUTHORIZATION_MODEL
 
     init {
         require(pairingId.isNotBlank()) { "pairing grant ID must not be blank" }
         require(revision >= 0L) { "pairing grant revision must not be negative" }
+        require(decisionRevisions.values.all { it in 1..revision }) { "LOCAL_POLICY_CORRUPTED" }
         require(authorizationModelVersion in 0..CURRENT_AUTHORIZATION_MODEL) { "unknown local authorization model" }
+    }
+
+    fun decisionRevision(keys: Iterable<String>): Long = keys.maxOfOrNull { decisionRevisions[it] ?: 0L } ?: 0L
+
+    internal fun revisedFrom(previous: PairingGrantState): PairingGrantState {
+        val nextRevision = Math.addExact(previous.revision, 1L)
+        val keys = (granted - previous.granted) + (previous.granted - granted) +
+            (explicitDisabled - previous.explicitDisabled) + (previous.explicitDisabled - explicitDisabled) +
+            (capabilityPolicies.keys + previous.capabilityPolicies.keys).filter { capabilityPolicies[it] != previous.capabilityPolicies[it] }
+        return copy(revision = nextRevision, decisionRevisions = previous.decisionRevisions + keys.associateWith { nextRevision })
     }
 
     fun asKernelGrant(): PairingGrant = PairingGrant(
@@ -72,13 +85,17 @@ data class PairingGrantState(
 
     fun permits(capability: String): Boolean = asKernelGrant().permits(capability)
 
+    fun capabilityPolicy(key: String): CapabilityPolicy =
+        if (localError != null || migrationRequired) CapabilityPolicy(enabled = false)
+        else capabilityPolicies[key] ?: CapabilityPolicy()
+
     fun withStablePluginCapabilityDenials(): PairingGrantState {
         val disabled = stablePluginCapabilityDenials(explicitDisabled)
         return if (disabled == explicitDisabled) this else copy(explicitDisabled = disabled)
     }
 
     companion object {
-        const val CURRENT_AUTHORIZATION_MODEL = 4
+        const val CURRENT_AUTHORIZATION_MODEL = 5
 
         /** Legacy representation accepted only by migration readers, never an execution permit. */
         fun legacy(pairingId: String, revision: Long = 0L) = PairingGrantState(
@@ -136,51 +153,63 @@ class PairingGrantStateHolder(
     fun bind(nextBinding: PairingGrantBinding, connectionCurrent: () -> Boolean = { true }) {
         boundGrant = null
         _state.value = _state.value?.copy(pairingId = INSTALLATION_POLICY_ID)
-        var loaded = loadPolicy(nextBinding)
-        if (loaded.localError == "LOCAL_AUTHORIZATION_UPDATE_INCOMPLETE") {
-            // Recover an interrupted transaction to manual mode without expanding data access.
-            // Explicit off decisions and saved scopes survive; a failed audit remains a deny barrier.
-            val recovered = loaded.copy(localError = null, revision = Math.addExact(loaded.revision, 1L),
-                capabilityPolicies = loaded.capabilityPolicies.mapValues { (_, policy) ->
-                    policy.copy(mode = CapabilityAuthorizationMode.MANUAL)
-                })
-            loaded = try {
-                audit.record("platform", nextBinding.accountId, nextBinding.pairingId,
-                    "capability.policy.recovered", AuditOutcome.ALLOWED, "policy-recovery-${recovered.revision}")
-                store.save(nextBinding, recovered)
-                recovered
-            } catch (_: Exception) { loaded }
-        }
+        val loaded = recoverInterruptedPolicyWrite(loadPolicy(nextBinding), nextBinding)
         if (loaded.localError == null) {
             boundGrant = BoundGrant(nextBinding, loaded, connectionCurrent)
             _state.value = loaded
         } else _state.value = loaded.copy(pairingId = INSTALLATION_POLICY_ID)
     }
 
+    // 恢复当前格式中断的写入，保留只读和关闭决定，自动模式降为手动。
+    private fun recoverInterruptedPolicyWrite(state: PairingGrantState, binding: PairingGrantBinding): PairingGrantState {
+        if (state.localError != "LOCAL_AUTHORIZATION_UPDATE_INCOMPLETE") return state
+        val policies = state.capabilityPolicies.mapValues { (_, policy) ->
+            if (policy.mode == CapabilityAuthorizationMode.AUTOMATIC) policy.copy(mode = CapabilityAuthorizationMode.MANUAL)
+            else policy
+        }
+        val recovered = state.copy(localError = null, capabilityPolicies = policies).revisedFrom(state)
+        return try {
+            audit.record("platform", binding.accountId, binding.pairingId,
+                "capability.policy.recovered", AuditOutcome.ALLOWED, "policy-recovery-${recovered.revision}")
+            store.save(binding, recovered)
+            recovered
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (failure: IllegalStateException) {
+            java.util.logging.Logger.getLogger(PairingGrantStateHolder::class.java.name)
+                .log(java.util.logging.Level.WARNING, "LOCAL_AUTHORIZATION_RECOVERY_FAILED", failure)
+            state
+        }
+    }
+
     fun capabilityPolicy(key: String): CapabilityPolicy =
-        if (_state.value?.localError != null) CapabilityPolicy(enabled = false)
-        else _state.value?.capabilityPolicies?.get(key) ?: CapabilityPolicy()
+        _state.value?.capabilityPolicy(key) ?: CapabilityPolicy(enabled = false)
 
     @Synchronized
     fun updateCapabilityPolicy(key: String, policy: CapabilityPolicy): PairingGrantState {
         require(key.isNotBlank())
-        return update { it.copy(capabilityPolicies = it.capabilityPolicies + (key to policy.freeze())) }
+        return update { it.copy(capabilityPolicies = it.capabilityPolicies + (key to policy)) }
     }
 
     @Synchronized
     fun updateCapabilityPolicies(policies: Map<String, CapabilityPolicy>): PairingGrantState =
-        update { it.copy(capabilityPolicies = it.capabilityPolicies + policies.mapValues { (_, p) -> p.freeze() }) }
+        update { it.copy(capabilityPolicies = it.capabilityPolicies + policies.toMap()) }
 
-    /**
-     * 用给定映射**整体替换**能力策略表。
-     *
-     * 只有恢复语义需要它：设置导入失败回滚时，导入期间新建的策略条目必须一并消失，
-     * 否则「恢复原状」会留下一条本机从未存在过的（哪怕当前是关闭的）策略。
-     * 与其它写入一样走 [update]：先落盘拒绝屏障、再审计、最后提交，失败即拒绝。
-     */
+    /** 只修改给定键，null 移除条目。版本已变化时返回 null，保留现有决策。 */
     @Synchronized
-    fun replaceCapabilityPolicies(policies: Map<String, CapabilityPolicy>): PairingGrantState =
-        update { it.copy(capabilityPolicies = policies.mapValues { (_, p) -> p.freeze() }) }
+    fun compareAndSetCapabilityPolicies(
+        expectedRevision: Long,
+        changes: Map<String, CapabilityPolicy?>,
+    ): PairingGrantState? {
+        if (_state.value?.revision != expectedRevision) return null
+        return update { current ->
+            val policies = current.capabilityPolicies.toMutableMap()
+            for ((key, policy) in changes) {
+                if (policy == null) policies.remove(key) else policies[key] = policy
+            }
+            current.copy(capabilityPolicies = policies.toMap())
+        }
+    }
 
     fun recordRequestDecision(requestId: String, accountId: String, pairingId: String, action: String, allowed: Boolean) {
         audit.record("platform", accountId, pairingId, action,
@@ -258,11 +287,20 @@ class PairingGrantStateHolder(
             verifiedBindings.entries.any { it.value == binding && connectionChecks[it.key]?.let(::current) == true }
 
     fun currentKernelGrant(pairingId: String): PairingGrant? =
-        _state.value?.takeIf { remoteBackgroundCalls.values.any { it.id == pairingId && it.isCurrent() && it.localGrantRevision == _state.value?.revision } ||
+        currentGrantSnapshot(pairingId)?.copy(pairingId = pairingId)?.asKernelGrant()
+
+    internal fun currentGrantSnapshot(pairingId: String): PairingGrantState? =
+        _state.value?.takeIf { snapshot ->
+            remoteBackgroundCalls.values.any { it.id == pairingId && it.isCurrent() && it.localGrantRevision == snapshot.revision } ||
             remoteConnections.values.any { it.id == pairingId && it.isCurrent() } ||
             boundGrant?.let { it.binding.pairingId == pairingId && current(it.current) } == true ||
-            verifiedBindings.entries.any { it.value.pairingId == pairingId && connectionChecks[it.key]?.let(::current) == true } }
-            ?.copy(pairingId = pairingId)?.asKernelGrant()
+            verifiedBindings.entries.any { it.value.pairingId == pairingId && connectionChecks[it.key]?.let(::current) == true }
+        }
+
+    /** 安装授权变更与当前快照内的同步操作按同一把锁排序。操作不得等待异步回执。 */
+    @Synchronized
+    fun <T : Any> withCurrentGrantSnapshot(snapshot: PairingGrantState, evaluate: () -> T): T? =
+        if (_state.value === snapshot) evaluate() else null
 
     /** 复用安装级用户决策，仅为已认证 Remote 连接提供内核投影。 */
     fun attachRemoteConnection(binding: RemoteCapabilityBinding): AutoCloseable {
@@ -316,7 +354,7 @@ class PairingGrantStateHolder(
         check(current.localError == null) { current.localError ?: "LOCAL_AUTHORIZATION_STATE_UNAVAILABLE" }
         val next = transform(current).withStablePluginCapabilityDenials()
         if (next == current) return current
-        val persisted = next.copy(revision = Math.addExact(current.revision, 1L))
+        val persisted = next.revisedFrom(current)
         // Commit a durable deny barrier before auditing. A crash or audit failure must never
         // resurrect the previous automatic grant or complete an unconfirmed permission expansion.
         val barrier = persisted.copy(localError = "LOCAL_AUTHORIZATION_UPDATE_INCOMPLETE")

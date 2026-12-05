@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -64,11 +63,13 @@ internal fun AssistantFrozenSelectionScene(
     isStopping: Boolean,
     hasUnknownOutcome: Boolean,
     onSend: () -> Boolean,
+    onSendDraft: ((String) -> Boolean)? = null,
     onStop: () -> Unit,
     controller: AssistantSessionUiController,
     modifier: Modifier = Modifier,
     notice: String? = null,
     onDismissNotice: (() -> Unit)? = null,
+    onRetryTimeline: (() -> Unit)? = null,
     attachments: List<AssistantCompactAttachment> = emptyList(),
     onRemoveAttachment: (String) -> Unit = {},
     onStartRecording: () -> Unit = {},
@@ -78,6 +79,7 @@ internal fun AssistantFrozenSelectionScene(
     onFinishRecording: () -> Unit = {},
     onAddAttachment: (AssistantAttachmentKind) -> Unit = {},
     onRequestHandoff: () -> Unit = {},
+    handoffEnabled: Boolean = enabled,
     /** 拖动横条期间窗口是否需要临时铺满；定格态本身已是满屏，透传保持语义一致。 */
     onDragWindowExpanded: (Boolean) -> Unit = {},
     onSelectionReady: (AssistantSelectionResult) -> Unit = {},
@@ -109,7 +111,7 @@ internal fun AssistantFrozenSelectionScene(
         onDraftChange(bounded)
     }
     val send: () -> Unit = {
-        val accepted = onSend()
+        val accepted = onSendDraft?.invoke(editor.text.toString()) ?: onSend()
         controller.dispatch(AssistantUiEvent.SendRequested(accepted = accepted))
         // 只有被真正接收的发送才会离开定格；失败保持定格，用户可以继续编辑/重试。
         if (accepted) onExitFrozen()
@@ -159,12 +161,13 @@ internal fun AssistantFrozenSelectionScene(
                     text = notice,
                     onDismiss = onDismissNotice,
                     modifier = Modifier.testTag(AssistantSessionRootTags.NOTICE),
+                    onRetry = onRetryTimeline,
                 )
             }
             AssistantDragHandle(
                 onRequestHandoff = onRequestHandoff,
                 onDragWindowExpanded = onDragWindowExpanded,
-                enabled = enabled,
+                enabled = handoffEnabled,
                 stateDescription = stringResource(UiR.string.assistant_selection_state_crop),
             )
             AssistantCompactBar(

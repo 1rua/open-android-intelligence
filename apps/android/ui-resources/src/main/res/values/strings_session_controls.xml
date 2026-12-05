@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- ================================================================= -->
+    <!-- 轮次文件变动汇总卡片与 Diff 查看器                                   -->
+    <!-- ================================================================= -->
+    <plurals name="conv_file_changes_summary_title">
+        <item quantity="other">改动了 %1$d 个文件</item>
+    </plurals>
+    <plurals name="conv_file_changes_more_files">
+        <item quantity="other">还有 %1$d 个文件</item>
+    </plurals>
+    <string name="conv_file_changes_kind_create">新建</string>
+    <string name="conv_file_changes_kind_modify">修改</string>
+    <string name="conv_file_changes_kind_delete">删除</string>
+    <string name="conv_file_changes_kind_rename">重命名</string>
+    <string name="conv_file_changes_kind_unknown">变动</string>
+    <string name="conv_file_changes_view_action">查看改动</string>
+    <string name="conv_file_changes_open_file_cd">查看 %1$s 的改动</string>
+    <string name="conv_file_changes_diff_sheet_title">文件改动详情</string>
+    <string name="conv_file_changes_close">关闭</string>
+    <string name="conv_file_changes_copy_diff">复制 Diff</string>
+    <string name="conv_file_changes_copied_diff">已复制</string>
+    <string name="conv_file_changes_copy_diff_announced">已复制差异内容</string>
+    <string name="conv_file_changes_copy_diff_toast">已复制 Diff 到剪贴板</string>
+    <string name="conv_file_changes_no_diff">该后端未提供详细差异内容</string>
+    <string name="conv_file_changes_rename_arrow">%1$s → %2$s</string>
+    <string name="conv_file_changes_added_lines">+%1$d</string>
+    <string name="conv_file_changes_removed_lines">-%1$d</string>
+    <string name="conv_file_changes_scrim_dismiss_cd">关闭文件改动详情</string>
+
+    <!-- ================================================================= -->
+    <!-- 输入框上方快捷状态与控制栏（任务、后台任务、智能体团队、权限管理）     -->
+    <!-- ================================================================= -->
+    <string name="conv_quick_control_close">关闭</string>
+
+    <!-- 任务进度 -->
+    <string name="conv_quick_control_tasks_pill">任务 %1$d/%2$d</string>
+    <string name="conv_quick_control_tasks_status_all_done">全部完成</string>
+    <string name="conv_quick_control_tasks_status_in_progress">进行中</string>
+    <string name="conv_quick_control_tasks_header">%1$d/%2$d · %3$s</string>
+    <string name="conv_quick_control_tasks_expand_cd">展开任务进度</string>
+    <string name="conv_quick_control_tasks_collapse_cd">收起任务进度</string>
+    <string name="conv_quick_control_task_status_completed_cd">已完成</string>
+    <string name="conv_quick_control_task_status_in_progress_cd">进行中</string>
+    <string name="conv_quick_control_task_status_pending_cd">待处理</string>
+
+    <!-- 后台任务 -->
+    <string name="conv_quick_control_jobs_pill">后台 %1$d/%2$d</string>
+    <string name="conv_quick_control_jobs_sheet_title">后台任务</string>
+    <string name="conv_quick_control_jobs_summary">运行中 %1$d / 共 %2$d</string>
+    <string name="conv_quick_control_job_status_running">运行中</string>
+    <string name="conv_quick_control_job_status_stopping">正在停止</string>
+    <string name="conv_quick_control_job_status_completed">已完成</string>
+    <string name="conv_quick_control_job_status_killed">已停止</string>
+    <string name="conv_quick_control_job_status_failed">失败</string>
+    <string name="conv_quick_control_job_action_stop">停止</string>
+    <string name="conv_quick_control_job_action_show_log">查看日志</string>
+    <string name="conv_quick_control_job_action_hide_log">收起日志</string>
+    <string name="conv_quick_control_job_log_loading">正在加载日志…</string>
+    <string name="conv_quick_control_job_log_empty">暂无日志输出</string>
+    <string name="conv_quick_control_job_log_truncated">较早的日志已截断</string>
+    <string name="conv_quick_control_job_log_lossy">部分日志输出可能已丢失</string>
+    <string name="conv_quick_control_job_error_dismiss_cd">清除错误提示</string>
+
+    <!-- 智能体团队 -->
+    <string name="conv_quick_control_team_pill_count">团队 %1$d</string>
+    <string name="conv_quick_control_team_pill_count_active">团队 %1$d · %2$d 活跃</string>
+    <string name="conv_quick_control_team_pill_default">智能体团队</string>
+    <string name="conv_quick_control_team_sheet_title">智能体团队</string>
+    <string name="conv_quick_control_team_readonly_badge">只读</string>
+    <string name="conv_quick_control_team_readonly_hint">当前后端仅提供只读协作记录，不支持切换团队开关或跟随子会话</string>
+    <string name="conv_quick_control_team_toggle_title">启用智能体团队</string>
+    <string name="conv_quick_control_team_toggle_desc">允许当前主会话协作调度多个智能体成员与子会话</string>
+    <string name="conv_quick_control_team_section_members">团队成员</string>
+    <string name="conv_quick_control_team_section_tasks">团队任务板</string>
+    <string name="conv_quick_control_team_section_subagents">子智能体</string>
+    <string name="conv_quick_control_team_member_running">运行中</string>
+    <string name="conv_quick_control_team_member_provisioning">准备中</string>
+    <string name="conv_quick_control_team_member_active">活跃</string>
+    <string name="conv_quick_control_team_member_failed">失败</string>
+    <string name="conv_quick_control_team_member_idle">空闲</string>
+    <string name="conv_quick_control_team_task_owner">负责：%1$s</string>
+    <string name="conv_quick_control_team_task_blocked">依赖：%1$s</string>
+    <string name="conv_quick_control_subagent_follow_action">查看</string>
+    <string name="conv_quick_control_subagent_preview_badge">只读预览</string>
+    <string name="conv_quick_control_subagent_preview_back">返回团队列表</string>
+    <string name="conv_quick_control_subagent_preview_loading">正在加载子会话记录…</string>
+    <string name="conv_quick_control_subagent_preview_empty">暂无子会话记录</string>
+    <string name="conv_quick_control_team_empty_disabled">开启后可在当前会话中协作调度多个智能体</string>
+    <string name="conv_quick_control_team_empty_enabled">当前暂无成员、团队任务或子智能体</string>
+
+    <!-- 权限管理 -->
+    <string name="conv_quick_control_permission_sheet_title">权限管理</string>
+    <string name="conv_quick_control_permission_default_label">权限</string>
+    <string name="conv_quick_control_permission_preset_readonly">只读模式</string>
+    <string name="conv_quick_control_permission_preset_readonly_desc">仅允许读取和检索，禁止修改文件或执行写操作</string>
+    <string name="conv_quick_control_permission_preset_workspace">标准模式</string>
+    <string name="conv_quick_control_permission_preset_workspace_desc">允许在工作区内读写，高风险操作仍需逐次确认</string>
+    <string name="conv_quick_control_permission_preset_full">完全权限</string>
+    <string name="conv_quick_control_permission_preset_full_desc">跳过审批限制并允许完全访问，请仅在受信任环境中开启</string>
+    <string name="conv_quick_control_permission_switching">正在切换权限模式…</string>
+    <string name="conv_quick_control_permission_selected_cd">当前已选中</string>
+</resources>

@@ -1,5 +1,7 @@
 package com.openandroidintelligence.mobile
 
+import android.util.Log
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Hub
@@ -14,10 +16,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import com.openandroidintelligence.conversation.components.SettingsListItem
 import com.openandroidintelligence.conversation.components.SettingsNavigationItem
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
 import com.openandroidintelligence.conversation.components.SettingsTone
+import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountConnectionState
 import com.openandroidintelligence.gateway.remote.runtime.RemoteHostConnectionState
 import com.openandroidintelligence.gateway.remote.authproduction.AndroidRemoteIdentityProtector
@@ -27,26 +32,33 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
+import java.io.IOException
+import java.security.GeneralSecurityException
 import com.openandroidintelligence.mobile.settings.SectionLabel
 import com.openandroidintelligence.mobile.settings.SettingsPageColumn
 import com.openandroidintelligence.mobile.settings.SettingsPageScaffold
 import com.openandroidintelligence.ui.resources.R as UiR
 
-/** 登录页已登录态专用：只负责发现 Host 与选择/连接 Agent，彻底移除工作区展示与选择交互。 */
+/** 登录后选择 Host 与 Agent。 */
 @Composable
 internal fun RemoteLoginAgentSelector(runtime: RemoteRuntime) {
     val agentConn by runtime.agentConnection.collectAsState()
-    var autoDiscoveredHost by remember(agentConn.account?.accountId) { mutableStateOf<String?>(null) }
+    val soleOnlineHost = agentConn.hosts.singleOrNull { it.online }
+    val selectedHostId = agentConn.selectedHostId
+        ?: soleOnlineHost?.deviceId?.takeIf { agentConn.agentsForHost(it).isNotEmpty() }
+    var autoDiscoveredHost by remember(agentConn.account?.origin, agentConn.account?.accountId) {
+        mutableStateOf<String?>(null)
+    }
 
-    LaunchedEffect(agentConn.hosts, agentConn.agents.size, agentConn.busy, agentConn.errorCode) {
-        val onlineHosts = agentConn.hosts.filter { it.online }
-        if (onlineHosts.size == 1 &&
+    LaunchedEffect(agentConn.account, soleOnlineHost, selectedHostId, agentConn.agents.isEmpty(), agentConn.busy, agentConn.errorCode) {
+        val sole = soleOnlineHost ?: return@LaunchedEffect
+        if (agentConn.account != null &&
+            selectedHostId == null &&
             agentConn.agents.isEmpty() &&
             !agentConn.busy &&
             agentConn.errorCode == null &&
-            autoDiscoveredHost != onlineHosts.single().deviceId
+            autoDiscoveredHost != sole.deviceId
         ) {
-            val sole = onlineHosts.single()
             autoDiscoveredHost = sole.deviceId
             runtime.discover(sole)
         }
@@ -55,58 +67,30 @@ internal fun RemoteLoginAgentSelector(runtime: RemoteRuntime) {
     RemoteHostAndAgentSections(
         runtime = runtime,
         agentConn = agentConn,
-        fallbackAgentHint = { stringResource(UiR.string.remote_agent_select_hint) },
+        selectedHostId = selectedHostId,
+        agentSelectionHint = stringResource(UiR.string.remote_agent_select_hint),
     )
-}
-
-/** 设置页「连接与账号」：Host 主机 + 可用 Agent（已连接可即时切换）+ 当前 Agent 下工作区（同 Agent 复用通道切换）。 */
-@Composable
-internal fun RemoteHostAndAgentSettings(runtime: RemoteRuntime) {
-    val agentConn by runtime.agentConnection.collectAsState()
-    val workspaceCtx by runtime.workspaceContext.collectAsState()
-
-    RemoteHostAndAgentSections(
-        runtime = runtime,
-        agentConn = agentConn,
-        fallbackAgentHint = { it.backendName },
-    )
-
-    if (workspaceCtx.workspaces.isNotEmpty()) {
-        SectionLabel(stringResource(UiR.string.remote_current_agent_workspaces))
-        SettingsSectionCard {
-            workspaceCtx.workspaces.forEach { ws ->
-                val selected = workspaceCtx.activeWorkspace == ws.endpoint.key
-                val title = ws.endpoint.displayName.substringAfterLast(" · ").ifBlank { ws.endpoint.displayName }
-                SettingsListItem(
-                    headline = title,
-                    supporting = ws.path.takeIf { it.isNotBlank() }
-                        ?: if (selected) stringResource(UiR.string.remote_workspace_active) else null,
-                    selected = selected,
-                    icon = if (selected) Icons.Default.Check else Icons.Default.Hub,
-                    enabled = agentConn.switchingAgent == null,
-                    onClick = { runtime.selectWorkspace(ws) },
-                )
-            }
-        }
-    }
 }
 
 @Composable
 private fun RemoteHostAndAgentSections(
     runtime: RemoteRuntime,
     agentConn: AgentConnectionState,
-    fallbackAgentHint: @Composable (DiscoveredAgent) -> String,
+    selectedHostId: String? = agentConn.selectedHostId,
+    agentSelectionHint: String? = null,
 ) {
+    val agents = agentConn.agentsForHost(selectedHostId)
     SectionLabel(stringResource(UiR.string.remote_hosts))
     SettingsSectionCard {
         agentConn.hosts.forEach { host ->
-            val selected = agentConn.activeAgent?.hostId == host.deviceId
+            val isSelected = selectedHostId == host.deviceId
             SettingsListItem(
                 headline = host.name,
-                modifier = Modifier.testTag("remote-host-item:${host.deviceId}"),
+                modifier = Modifier.testTag("remote-host-item:${host.deviceId}")
+                    .semantics { selected = isSelected },
                 supporting = stringResource(if (host.online) UiR.string.common_status_online else UiR.string.common_status_offline),
-                selected = selected,
-                icon = if (selected) Icons.Default.Check else Icons.Default.Hub,
+                selected = isSelected,
+                icon = if (isSelected) Icons.Default.Check else Icons.Default.Hub,
                 enabled = !agentConn.busy && host.online,
                 onClick = { runtime.discover(host) },
             )
@@ -121,23 +105,23 @@ private fun RemoteHostAndAgentSections(
 
     SectionLabel(stringResource(UiR.string.remote_available_agents))
     SettingsSectionCard {
-        if (agentConn.agents.isEmpty()) {
+        if (agents.isEmpty()) {
             SettingsListItem(
                 headline = stringResource(UiR.string.remote_agent_none_discovered),
-                supporting = stringResource(UiR.string.remote_agent_select_host_hint),
+                supporting = if (selectedHostId == null) stringResource(UiR.string.remote_agent_select_host_hint) else null,
             )
         } else {
-            agentConn.agents.forEach { agent ->
+            agents.forEach { agent ->
                 val selected = agentConn.activeAgent == agent.key
                 val switching = agentConn.switchingAgent == agent.key
                 val statusHint = when {
                     switching -> stringResource(UiR.string.remote_agent_switching)
                     selected -> stringResource(UiR.string.remote_agent_active)
                     !agent.hostOnline -> stringResource(UiR.string.common_status_offline)
-                    else -> fallbackAgentHint(agent)
+                    else -> agentSelectionHint
                 }
                 SettingsListItem(
-                    headline = agent.displayName,
+                    headline = agent.backendName,
                     modifier = Modifier.testTag("remote-agent-item:${agent.key.backendId.value}"),
                     supporting = statusHint,
                     selected = selected,
@@ -147,8 +131,10 @@ private fun RemoteHostAndAgentSections(
                 )
             }
         }
-        agentConn.backendFailures.forEach { (backend, code) ->
-            SettingsListItem(backend, supporting = remoteConnectionFailureText(code), tone = SettingsTone.DANGER)
+        if (selectedHostId != null && selectedHostId == agentConn.browsedHostId) {
+            agentConn.backendFailures.forEach { (backend, code) ->
+                SettingsListItem(backend, supporting = remoteConnectionFailureText(code), tone = SettingsTone.DANGER)
+            }
         }
     }
 }
@@ -187,7 +173,7 @@ internal fun RemoteConnectionSettingsScreen(
                 }
                 SettingsNavigationItem(stringResource(UiR.string.conn_item_diagnostics), onClick = onOpenDiagnostics)
             }
-            RemoteHostAndAgentSettings(runtime)
+            RemoteHostAndAgentSections(runtime, agentConn)
             SectionLabel(stringResource(UiR.string.conn_section_account_management))
             SettingsSectionCard {
                 SettingsListItem(stringResource(UiR.string.conn_item_current_account), icon = Icons.Default.Person,
@@ -196,26 +182,48 @@ internal fun RemoteConnectionSettingsScreen(
                     tone = SettingsTone.DANGER, onClick = { confirmLogout = true })
             }
             SectionLabel(stringResource(UiR.string.conn_section_security))
-            SettingsSectionCard {
-                val connected = client == RemoteAccountConnectionState.CONNECTED || host == RemoteHostConnectionState.ONLINE
-                val address = agentConn.account?.origin?.let(ServiceAddress::parse).takeIf { connected }
-                SettingsListItem(stringResource(UiR.string.conn_item_transport_encryption), supporting = stringResource(when {
+            RemoteTransportSecurityCard(agentConn.account?.origin, client, host)
+        }
+    }
+    if (confirmLogout) {
+        RemoteLogoutConfirmDialog(
+            onConfirm = { confirmLogout = false; runtime.logout() },
+            onDismiss = { confirmLogout = false },
+        )
+    }
+}
+
+@Composable
+private fun RemoteTransportSecurityCard(
+    origin: String?,
+    client: RemoteAccountConnectionState,
+    host: RemoteHostConnectionState,
+) {
+    SettingsSectionCard {
+        val connected = client == RemoteAccountConnectionState.CONNECTED || host == RemoteHostConnectionState.ONLINE
+        val address = origin?.let(ServiceAddress::parse).takeIf { connected }
+        SettingsListItem(
+            stringResource(UiR.string.conn_item_transport_encryption),
+            supporting = stringResource(
+                when {
                     address == null -> UiR.string.conn_encryption_none
                     address.scheme.equals("https", ignoreCase = true) -> UiR.string.conn_encryption_system_ca
                     else -> UiR.string.conn_encryption_http_warning
-                }))
-
-            }
-        }
+                },
+            ),
+        )
     }
-    if (confirmLogout) AlertDialog(
-        onDismissRequest = { confirmLogout = false },
+}
+
+@Composable
+private fun RemoteLogoutConfirmDialog(onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(AppRadius.Card),
         title = { Text(stringResource(UiR.string.conn_dialog_logout_title)) },
         text = { Text(stringResource(UiR.string.conn_dialog_logout_message)) },
-        confirmButton = { TextButton(onClick = { confirmLogout = false; runtime.logout() }) {
-            Text(stringResource(UiR.string.common_action_logout))
-        } },
-        dismissButton = { TextButton(onClick = { confirmLogout = false }) { Text(stringResource(UiR.string.common_action_cancel)) } },
+        confirmButton = { TextButton(onClick = onConfirm) { Text(stringResource(UiR.string.common_action_logout)) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(UiR.string.common_action_cancel)) } },
     )
 }
 
@@ -231,6 +239,7 @@ internal fun RemoteDeviceNameSetting(name: String?, onSave: suspend (String) -> 
         enabled = name != null && !saving, onClick = { draft = name.orEmpty(); failed = false; editing = true })
     if (editing) AlertDialog(
         onDismissRequest = { if (!saving) editing = false },
+        shape = RoundedCornerShape(AppRadius.Card),
         title = { Text(stringResource(UiR.string.remote_device_name)) },
         text = {
             OutlinedTextField(value = draft, onValueChange = { draft = it; failed = false }, singleLine = true,
@@ -243,14 +252,42 @@ internal fun RemoteDeviceNameSetting(name: String?, onSave: suspend (String) -> 
             onClick = {
                 saving = true
                 scope.launch {
-                    try { onSave(draft); editing = false }
-                    catch (cancelled: CancellationException) { throw cancelled }
-                    catch (_: Exception) { failed = true }
-                    finally { saving = false }
+                    try {
+                        if (saveRemoteDeviceName(draft, onSave)) editing = false else failed = true
+                    } finally {
+                        saving = false
+                    }
                 }
             }) { Text(stringResource(UiR.string.common_action_save)) } },
         dismissButton = { TextButton(enabled = !saving, onClick = { editing = false }) { Text(stringResource(UiR.string.common_action_cancel)) } },
     )
+}
+
+private const val REMOTE_SETTINGS_LOG_TAG = "RemoteConnectionSettings"
+
+private suspend fun saveRemoteDeviceName(
+    draft: String,
+    onSave: suspend (String) -> Unit,
+): Boolean = try {
+    onSave(draft)
+    true
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (cause: IllegalArgumentException) {
+    Log.w(REMOTE_SETTINGS_LOG_TAG, "REMOTE_DEVICE_NAME_SAVE_FAILED", cause)
+    false
+} catch (cause: IllegalStateException) {
+    Log.w(REMOTE_SETTINGS_LOG_TAG, "REMOTE_DEVICE_NAME_SAVE_FAILED", cause)
+    false
+} catch (cause: IOException) {
+    Log.w(REMOTE_SETTINGS_LOG_TAG, "REMOTE_DEVICE_NAME_SAVE_FAILED", cause)
+    false
+} catch (cause: GeneralSecurityException) {
+    Log.w(REMOTE_SETTINGS_LOG_TAG, "REMOTE_DEVICE_NAME_SAVE_FAILED", cause)
+    false
+} catch (cause: SecurityException) {
+    Log.w(REMOTE_SETTINGS_LOG_TAG, "REMOTE_DEVICE_NAME_SAVE_FAILED", cause)
+    false
 }
 
 @Composable

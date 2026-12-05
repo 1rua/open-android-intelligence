@@ -5,7 +5,13 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Semaphore
 
 /** Raised when an invocation exceeds a resource the plugin declared. */
-class BudgetExceeded(code: String) : IllegalArgumentException("BUDGET_EXCEEDED:$code")
+open class BudgetExceeded(code: String) : IllegalArgumentException("BUDGET_EXCEEDED:$code")
+
+/** 仅内核在插件尚未进入执行时发出，保留原并发预算错误的兼容性。 */
+class PluginInvocationSlotBusy internal constructor() : BudgetExceeded("CONCURRENCY")
+
+/** 只在内核已确认指定调用尚未进入插件运行时的情况下发出。 */
+class PluginInvocationInterruptedBeforeStart internal constructor(val correlationId: String) : InterruptedException()
 
 /** Raised when an operation names a plugin the kernel has not registered. */
 class PluginNotRegistered(val pluginId: String) :
@@ -229,6 +235,8 @@ class PluginKernel(
         capability: String,
         input: ByteArray,
         session: SessionConstraints,
+        beforeInvocation: (() -> Unit)? = null,
+        backgroundAtStart: (() -> Boolean)? = null,
     ): PluginResult {
         val correlationId = session.correlationId
         // A tripped cut-off denies everything before any other term is even
@@ -278,7 +286,7 @@ class PluginKernel(
                 // acquire preserves FIFO and removes cancelled waiters by interruption.
                 semaphore.acquire()
             } else if (!semaphore.tryAcquire()) {
-                throw BudgetExceeded("CONCURRENCY")
+                throw PluginInvocationSlotBusy()
             }
             val output = try {
                 if (screenControl) {
@@ -295,7 +303,30 @@ class PluginKernel(
                     // RemoteScreenRuntime still acquires the real exclusive lease
                     // and checks request/session/expiry and expected screen revision.
                 }
-                currentCall.set(KernelCallContext(identity, accountId, pairingId, session, registration.budget,grantRevision))
+                val runtimeSession = if (beforeInvocation != null || backgroundAtStart != null) {
+                    try {
+                        // 拿到名额后落盘。落盘期间可能撤回临时批准、切换提供者或取消请求。
+                        requireCurrentInvocation(registration, semaphore, pairingId, grantRevision, capability)
+                        if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                        beforeInvocation?.invoke()
+                        authorizeInvocation(identity, capability, input, session)
+                        if (providerSelector.select(capability, pairingId) != selected) throw ProviderRejected("NOT_PROVIDER:$capability")
+                        // 由可信宿主重新判定前后台，进入运行时前按新状态核对内核权限。
+                        val currentSession = backgroundAtStart?.let { session.copy(background = it()) } ?: session
+                        if (currentSession.background && !session.background) {
+                            requireInvocationCapabilities(registration, pairingId, capability, currentSession)
+                        }
+                        requireCurrentInvocation(registration, semaphore, pairingId, grantRevision, capability)
+                        if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                        currentSession
+                    } catch (failure: Exception) {
+                        if (failure is InterruptedException || Thread.currentThread().isInterrupted) {
+                            throw PluginInvocationInterruptedBeforeStart(correlationId)
+                        }
+                        throw failure
+                    }
+                } else session
+                currentCall.set(KernelCallContext(identity, accountId, pairingId, runtimeSession, registration.budget, grantRevision))
                 try {
                     when (registration.runtimeType) {
                         RUNTIME_PROTECTED_WASM -> runProtected(registration, registration.identity, input)

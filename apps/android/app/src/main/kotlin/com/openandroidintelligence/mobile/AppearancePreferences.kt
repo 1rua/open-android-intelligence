@@ -2,7 +2,6 @@ package com.openandroidintelligence.mobile
 
 import android.content.Context
 import com.openandroidintelligence.conversation.theme.ThemePalette
-import com.openandroidintelligence.conversation.theme.supportsDynamicColor
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow

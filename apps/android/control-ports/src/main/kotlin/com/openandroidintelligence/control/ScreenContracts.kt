@@ -53,6 +53,8 @@ data class ScreenSnapshot(
     val revision: String, val hash: String, val changed: Boolean?, val display: ScreenDisplay,
     val foregroundPackage: String?, val activeWindowId: Int?, val windows: List<ScreenWindow>,
     val nodes: List<ScreenNode>, val truncated: Boolean,
+    /** 仅本机用于核对前台动作，不随语义树序列化。 */
+    val foregroundRevision: String? = null,
 ) {
     fun toMap(): Map<String, Any?> = mapOf("revision" to revision, "hash" to hash, "changed" to changed,
         "display" to display.toMap(), "foregroundPackage" to foregroundPackage, "activeWindowId" to activeWindowId,
@@ -88,5 +90,11 @@ interface ScreenBackend {
     /** Null means the Android service is ready; local grants are checked by the caller. */
     fun availability(): String?
     fun read(query: ScreenReadQuery = ScreenReadQuery()): ScreenSnapshot
-    suspend fun execute(expectedRevision: String, action: ScreenAction, beforeDispatch: () -> Unit = {}): ScreenActionResult
+    /** observeAfterAction 仅控制动作完成后的即时观察，派发前仍校验当前目标。 */
+    suspend fun execute(
+        expectedRevision: String,
+        action: ScreenAction,
+        observeAfterAction: Boolean = true,
+        beforeDispatch: () -> Unit = {},
+    ): ScreenActionResult
 }

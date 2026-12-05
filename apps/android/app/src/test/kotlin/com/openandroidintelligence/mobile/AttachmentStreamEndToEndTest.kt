@@ -5,11 +5,9 @@ import com.openandroidintelligence.conversation.ports.LocalAttachmentSelection
 import com.openandroidintelligence.encrypted.store.EncryptedAttachmentStagingStore
 import java.io.InputStream
 import java.security.MessageDigest
-import java.util.Base64
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder

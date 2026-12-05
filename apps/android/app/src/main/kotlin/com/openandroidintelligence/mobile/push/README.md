@@ -1,6 +1,6 @@
 # 安装实例主动推送接口
 
-此目录拥有独立的短信/通知推送策略、加密队列、逐端消费确认，以及持久化的远端撤回工作。生产 Application、连接、JobScheduler 和系统事件装配由应用 composition 持有。
+此目录拥有独立的短信/通知推送策略、加密队列、逐端消费确认，以及持久化的本机撤回工作。生产 Application、连接、JobScheduler 和系统事件装配由应用 composition 持有。
 
 ## 可直接接线的入口
 
@@ -12,7 +12,7 @@ runtime.onRevocationAvailable = {
 }
 ```
 
-一个有合法登录连接的有界任务应当先取回撤回工作，再采集和投递：
+一个有合法登录连接的有界任务应当按授权采集，再处理撤回批次和待确认投递：
 
 ```kotlin
 for (batch in runtime.pendingRevocations()) {
@@ -21,9 +21,9 @@ for (batch in runtime.pendingRevocations()) {
 }
 ```
 
-异常时保留批次，由系统任务重试；不得在 `finally` 中确认，不得因没有待发正文就提前退出。全部退出时不发网络请求，保留清理元数据和有效正文。重新登录后核验合法连接，再清理、采集、投递。
+异常时保留批次，由系统任务重试；不得在 `finally` 中确认，不得因没有待发正文就提前退出。全部退出时不发网络请求，保留清理元数据和有效正文。重新登录后核验合法连接，再执行对应的采集、清理和投递。
 
-`PushRevocation(endpoint, eventIds)` 每批最多 128 个事件 ID，不能为空。完整端点包括 `coreInstanceId/accountScope/endpointId/generation`。`GatewayPushTransport.revoke(batch)` 总是发送 `{route,eventIds}`，不会省略事件范围而撤销整条路由。
+`PushRevocation(endpoint, eventIds)` 每批最多 128 个事件 ID。`RemotePushTransport.revoke(batch)` 按完整 Remote 端点和精确事件 ID 清理本机回执。
 
 ## 持久化与确认
 
@@ -32,14 +32,14 @@ for (batch in runtime.pendingRevocations()) {
 - `pendingRevocations()` 返回独立的有界批次；接收批次之后新增的撤回 ID 不会被旧批次确认清除。
 - `acknowledgeRevocation(batch)` 只删除该稳定端点、该批事件 ID，重复确认返回 `false`。
 - 新事件入队预留收据及撤回元数据空间。清理元数据有独立硬上限，不依赖用户设置的正文容量。
-- 新格式为 v6，读取 v1–v5；保留原事件、正文、稳定 ID、逐端收据、短信游标、撤回账本和原过期时间。v5 tokenHash/readerKey仅保存审计，不继承收件许可。v1/v2 没有撤回账本，读为清理队列为空，不重置待发送队列；旧明确关闭的 allSenders 空范围仍不放行。未来未知版本拒绝读取，不能用默认配置替换。
+- 加密状态 v7 接受完整 Remote 目标，沿用 v7 已保存的 Remote 字节布局，保留原事件、正文、投递编号、收件绑定、短信游标和到期时间。格式或目标无效时拒绝打开并保留原密文。
 - 本地损坏、写失败和并发写入冲突停止出站，不生成替换密钥解读已有数据。
 
 ## Remote取件与消费
 
 生产继续使用同一安装的 `device-push-v1` 文件及 `oai_device_push_v1` key alias；不能新建空Remote库。
 Remote目标保存完整账号epoch、手机Client/pin、目标Host/pin、手机Virtual Host/pin、backend/workspace/session。
-账号epoch不是端点租约，Remote `generation=null`；旧Core真实generation只在旧接口中保留。
+账号代次、两端身份和会话路径共同限定原投递目标。
 
 当前精确会话只接收非秘密delivery引用，普通prompt不包含token或正文。首次MCP取件由本机可信确认
 展示认证来访设备与完整目标，批准后持久绑定target→principal；同账号和公开引用本身不授权，
@@ -47,7 +47,9 @@ Remote目标保存完整账号epoch、手机Client/pin、目标Host/pin、手机
 配置、账号或身份变化撤销旧绑定；正常手动切换只改变可用性，保留原队列且不改投。
 
 只有同一已读取主体的精确事件ACK推进CONSUMED；读取、prompt受理及turn结束均不消费。
-ACK清理原子提交，未知结果不重发通知，缓冲历史与结果交付时重新复核授权。
+ACK 清理与回执更新原子提交，缓冲历史与结果交付时重新复核授权。
+
+每次提交会话引用前，账本先以 `prepared` 保存投递编号，再写入 `dispatched`，然后才调用发送端。重启后 `prepared` 使用同一编号继续。实际本机 RPC 明确未发帧时，记录 `not_sent`，包括写帧前通道关闭与并发背压。受支持的 ACP Host 明确报告会话被占用时也沿用原编号。`dispatched`、`outcome_unknown` 和 `accepted` 后续只核对原回执，由 ACK 或原到期时间收尾。重试逐次核验账号、精确目标和本机许可。
 
 
 本机收件绑定采用两阶段持久提交：候选`pending`不授信，保存候选后复核原认证连接和本机授权代次；
@@ -60,24 +62,15 @@ ACK清理原子提交，未知结果不重发通知，缓冲历史与结果交�
 
 通知复用原已安装应用选择器，支持搜索、正选、反选、草稿取消与保存，不设256个或其他自行指定的应用数量上限，空应用集合表示不推送任何通知；不可见或卸载的已选项保留至用户主动移除。选择器不修改被动通知策略。
 
-短信范围为 `ALL`、`KEYWORDS` 或 `PHONE_NUMBERS`，新配置默认为全部，主动推送总开关仍默认关闭。关键词按正文做不区分大小写的字面子串匹配，多个条件取任一匹配；电话号码使用精确匹配以保持历史限制，关键词或号码模式条件为空时不放行。范围和正文开关独立：关键词只在本机判定，正文关闭时交付负载不包含正文。
+短信范围为 `ALL`、`KEYWORDS` 或 `PHONE_NUMBERS`，新配置默认为全部，主动推送总开关仍默认关闭。关键词按正文做不区分大小写的字面子串匹配，多个条件取任一匹配；电话号码使用精确匹配以保持历史限制，关键词或号码模式条件为空时不放行。关键词在本机判定。获准入队的短信始终包含原正文。
 
-采集入口、入队与每次交付/重投均复核当前范围。加密队列仅为关键词匹配保存本机证明，不将该证明发给 Core；范围变化后无法证明符合新条件的旧事件须撤回，不能推断允许。未匹配行可推进扫描游标，防止范围之外的短信卡住后续合法事件。
+采集入口、入队与每次交付/重投均复核当前范围。加密队列仅为关键词匹配保存本机证明，该证明仅留在本机。范围变化后无法证明符合新条件的旧事件须撤回。未匹配行可推进扫描游标，防止范围之外的短信卡住后续合法事件。
 
-`configure(configuration, expectedConfiguration)` 在同一把锁下校验编辑时配置与当前配置一致；冲突不覆盖新配置，界面保留草稿并显示重载提示。账号登录、系统权限、端点白名单、正文许可和被动查询策略各自独立。
+`configure(configuration, expectedConfiguration)` 在同一把锁下校验编辑时配置与当前配置一致；冲突不覆盖新配置，界面保留草稿并显示重载提示。账号登录、系统权限、端点白名单和被动查询策略各自独立。
 
 ## 端点可用性与用户选择
 
-认证发现只提供当前可用端点，不是用户授权账本：
-
-- 活动列表缺席、租约到期或 Core 断线均暂停投递，保留原白名单和未确认队列。
-- 只有完整 Core/账号/endpointId 一致且发现更高有效代次时，才认为原路由已被替换；仍不自动移除选择或清队列。
-- 同一代次恢复后，重新核验端点并继续原收据或同 ID 投递。
-- 新代次必须由用户显式选择；已有旧代次事件不自动改投新代次，同名接收端也不能代替旧身份。
-- 用户本地撤销/移除、消费 ACK 及既定保留策略仍按各自规则清理；远端发现失败不调用 `configure()`。
-- 当前 Core 过期后重新注册会推进代次。这种恢复需要手动重选，不承诺旧代次自动恢复。
-
-对应 `PushEndpointAvailabilityTest` 通过实际 GatewayPushTransport 的认证发现响应解析验证，不把验证接口固定为 VALID。测试用例不等于真机或生产 Core 的完整链路验收。
+认证目录用于核对原目标。Host 离线、不可达或身份变化时保留设置及有效队列。原可信身份恢复后重新核验目标，再按账本状态投递或查询回执。用户选择新会话时，原队列仍绑定原目标，本机撤销、ACK 或到期分别执行清理。
 
 ## 通知登录门槛
 
@@ -92,9 +85,8 @@ ACK清理原子提交，未知结果不重发通知，缓冲历史与结果交�
 ## 验证与边界
 
 推送使用独立 Remote 连接与手机接收确认，不再依赖旧 Core `/v2/push`。
-PR 的 `push-notifications` 分组实际执行 `RemotePushTransportTest`、
-`RemotePushRecipientAuthorizationTest`、`RemotePushAuthorizationProtocolTest` 与持久队列测试。
-手机接收端、授权撤销、确认签名和丢失确认后的重投分别使用生产入口验证。
+PR 的 `push-notifications` 分组覆盖 `RemotePushTransportTest`、`RemotePushAcpDeliveryTest`、
+`RemotePushRecipientAuthorizationTest` 与持久队列测试。同步切点读取实际加密持久化结果，帧测试经过 `RemoteRpcSession` 和 ACP 会话适配器。
 完整测试由 `npm run test:pr` / `npm run test:full` 选择；隔离回归不代表真实 Host 或手机设备已验收。
 
 系统时钟回拨和进程重启不会直接清空未确认队列，也不会重写原事件的到期时间。

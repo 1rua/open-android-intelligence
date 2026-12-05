@@ -4,7 +4,6 @@ import android.app.Application
 import androidx.compose.runtime.Composable
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -210,7 +209,7 @@ class SettingsCapabilityUiTest {
         compose.onNodeWithText("设备能力与授权").performScrollTo().performClick()
         // 主页面只保留三组六项与一个插件入口：新能力默认每次手动、系统权限独立检查这类
         // 技术说明已经移出这一层，改由各能力详情按真实状态呈现。
-        listOf("屏幕内容读取", "屏幕截图", "屏幕控制", "短信", "通知读取", "通话记录", "插件管理").forEach { label ->
+        listOf("屏幕", "短信", "通知", "通话", "插件管理").forEach { label ->
             compose.onNodeWithText(label).performScrollTo().assertExists()
         }
         compose.onNodeWithText("新能力默认每次手动", substring = true).assertDoesNotExist()

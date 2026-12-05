@@ -1,6 +1,7 @@
 ---
 status: accepted
 date: 2026-11-13
+updated: 2026-12-04
 implementation_status: in_progress
 acceptance_status: pending
 issue: 185
@@ -32,7 +33,7 @@ upstream_commit: ea1c0925f8be825a5f5afac32ad2d0b2c699f7f7
   多步操作推荐创建独立任务，任务快照不得转用于总线或另一任务。
 - 控制任务的消息、Prompt、轮次、语义树、截图与结果正文只保存在当前进程内存，不写入
   聊天历史或持久执行队列；进程重启后不恢复旧任务、不回放、不自动续做。正常聊天镜像、
-  主动推送队列与短信定时任务仍按各自已确认功能加密持久，不受此控制任务边界替代。
+  主动推送队列与仍受支持的通用插件任务各自加密持久。
 - 持久化的旧任务拥有者关联和失效标记仅用于最小回执查询及防止旧 ID 被冒用，不恢复
   旧任务 Session 的可执行状态。旧 taskSessionId 不接受后续业务 Prompt；新工作建立新任务。
 - 任务拥有者来自已认证 Remote 对端的身份与本机授权，不能来自 Prompt 中自报的
@@ -92,6 +93,8 @@ ui.tap --request-id f4b76bb2-d134-419f-a948-65059486660b {"snapshotId":"snapshot
 | `push.read_delivery` | `deliveryId`、`eventId`、`payloadDigest`；首次本机确认绑定实际收件主体与精确目标，读取不等于消费 | `android_read_delivery` |
 | `push.ack_delivery` | 相同三个引用；仅已读取的同一可信主体确认，原子清理该端点正文 | `android_ack_delivery` |
 
+主动推送精确寻址当前账号中已选的 Host、Agent、工作区与会话，工作台当前选择保持原样。设置保存稳定身份，按用户展开动作读目录。每类推送内每个 Agent 绑定一个目标会话。见[目标选择规格](../specs/2026-12-04-device-capability-authorization-ui-and-sms-send.md#推送目标)。
+
 主动推送的普通 `session/prompt` 只携带非秘密事件引用，不携带 bearer、正文或可转授凭证。
 引用和摘要是定位/完整性信息，本身不授权；接口拒绝 token、自报账号、收件人及目标身份字段。
 首次 `push.read_delivery` 经手机既有 `TYPE_ACCESSIBILITY_OVERLAY` 展示认证通道的实际来访
@@ -122,15 +125,20 @@ ACK 必须来自已实际读取原事件的同一主体，精确匹配事件与�
 
 | MCP 工具 | 插件能力与边界 |
 | --- | --- |
-| `android_query_sms` | 现有 `org.openandroidintelligence.sms.query`；查询参数和脱敏沿用真实 schema |
-| `android_read_notifications` | 现有 `org.openandroidintelligence.notifications.query`；系统权限与本机范围继续有效 |
+| `android_query_sms` | `org.openandroidintelligence.sms.query`。`READ_SMS` 就绪后按请求级筛选读取收件箱，结果包含正文 |
+| `android_read_notifications` | `org.openandroidintelligence.notifications.query`。须有系统通知使用权，请求范围与本机读取白名单取交集，结果包含标题和正文 |
 | `android_query_call_log` | 现有 `org.openandroidintelligence.call-log.query`；不伪造缺失号码或权限数据 |
-| `android_send_sms` | 目标新增的短信发送能力；只有真实 schema、发送端口、结果回执和强制本机确认全部落实后才可宣告可用 |
+| `android_send_sms` | `org.openandroidintelligence.sms.send`，经 `kernel.sms.send` 执行。参数、订阅和结果见下文 |
 
-当前[短信插件声明](../../plugins/sms/manifest.json)只有读取、定时读取、任务状态和取消，
-没有发送能力。不能将定时读取改名为短信发送；现有 `sms.schedule/job-status/cancel`
-继续经 `plugin.invoke` 暴露。具体能力版本以安装的已验证插件目录为准，不能由 MCP 硬编码
-“已安装”或绕过能力开关。WASM 不持有网络身份、不管理 Noise，也不执行屏幕高频遍历与手势。
+能力版本取自手机实际暴露且已验证的目录。目录及请求均以真实插件声明和端口为准。短信专用定时、状态与取消工具退役，通用 `request.cancel` 仍可精确取消原手机控制请求。WASM 不持有网络身份、不管理 Noise，也不执行屏幕高频遍历与手势。
+
+### 短信发送
+
+`plugin.invoke` 使用 `pluginId: "org.openandroidintelligence.sms"`、手机目录返回的版本化 `capabilityId` 及 `method: "send"`。MCP 的 `android_send_sms` 复用同一调用、任务归属和回执。`params` 仅接受必选字符串 `recipient`、`text` 和可选非负整数 `subscriptionId`。边界由[发送 Schema](../../plugins/schemas/sms-send.json)和[短信插件声明](../../plugins/sms/manifest.json)定义。
+
+显式提供 `subscriptionId` 时，Android 只使用该活动订阅。无效值、不可用或绑定变化均在派发前拒绝，只有字段缺省才解析系统默认短信卡。系统默认卡必须有效且活动。实际选中的订阅绑定到请求，并在系统调用前复核。同一显式订阅不受系统默认卡切换影响。只读拒绝发送，手动在系统发送前取得本机确认，自动在本机策略允许且 `SEND_SMS`、`READ_PHONE_STATE` 和提供者就绪时执行。手动和自动均须核验实际调用身份、任务会话、授权代次、权限及最终系统发送栅栏。适用的后台和锁屏门禁仍独立生效。见[短信发送规格](../specs/2026-12-04-device-capability-authorization-ui-and-sms-send.md#短信发送)。
+
+Android 在消费持久派发许可后，将本机授权终检与短信系统提交串行于安装策略写入。系统回执在锁外按分段汇总，`sent` 表示所有分段均收到系统发送成功回调。提交后切换本机模式，仍向原请求的有效连接交付已确认的原生分段统计。账本记录执行栅栏后，`not_started` 需要可信发送端口提供未派发证据。进入系统发送后，回执缺失、取消或中断且无法确定副作用时使用 `SMS_SEND_OUTCOME_UNKNOWN`，持久账本记录 `outcome_unknown/unknown`。调用者用原请求与任务引用查询回执，同一请求的重放仅返回已有状态，未知结果禁止自动重发。
 
 ## 3. 受理、持久回执与结果
 
@@ -177,17 +185,23 @@ Prompt、输入文本、短信/通知正文、完整树、截图或结果正文�
 
 `ui` 仅用于屏幕动作后的观测；读取操作在 `result` 中返回相应快照。无法取得新树时
 `snapshotId` 为空且附带观测错误，不能把旧树冒充新快照。无 artifact 时返回空数组。
+端口确认动作完成后，首次交付或历史回读失去观察许可时，仍保留 `performed`、空 `snapshotId`、
+`observationError` 和空 `artifacts`。撤权后不再交付观察正文及产物。
 `completed` 与 Session 的 `idle` 均不证明 Agent 的业务目标已经达成；调用者必须读取
 匹配 request_id 的结构化结果。拒绝、失效、取消和失败使用 `error:{code,message}`；
 错误文案不泄露输入文本、短信正文、凭据或内部异常。
 
 - 手动审批前不得进入执行。执行前再次核验授权代际、锁屏状态、快照及 task owner；
   审批期间参数或界面失效必须重新拒绝或重新发起本机确认，不能沿用旧批准。
+  本机等待确认超时返回 `LOCAL_CONFIRMATION_TIMEOUT` 和 `not_started`。主动点按拒绝
+  返回 `LOCAL_USER_REJECTED`，并发布带原请求标识的 `approval/decided`。
 - 执行前已确定没有进入端口的请求可回报 `not_started`。若进程崩溃、断线或端口超时后
   不能证明副作用是否发生，回执为 `outcome_unknown/unknown`，不能当作失败自动重发。
 - 重启恢复时保留最小回执与未知事实，不恢复结果正文或执行队列。尚未进入执行栅栏的
   待执行/待确认请求结束为未执行；进入栅栏后无法证明副作用结果的请求记为
   `outcome_unknown/unknown`。已经持久确定的原终态保持原事实，不能因正文丢失改成执行失败。
+  原生屏幕端口在等待动作后的观测前持久记录系统已确认的动作。此后若发生断线、取消或重启，
+  回执保留 `completed/succeeded` 的执行事实，观测正文不可用。
   不通过新的 request_id 或重新创建任务绕过去重。账本不可用时拒绝新的副作用操作。
 - 当前进程仍保有结果正文时 `resultAvailable:true`；正文未保留时为 `false`。后者不代表
   没有执行，不能返回伪造空结果、旧树或占位截图；读取正文应明确报告不可用。
@@ -259,14 +273,17 @@ Prompt、输入文本、短信/通知正文、完整树、截图或结果正文�
 持续动画、无障碍事件缺失或截图失败不能改写动作执行结果，超时不能触发动作重试。
 无障碍与可选 Shizuku 引擎必须共用该状态机、执行互斥和门禁，不能以更换引擎绕过拒绝。
 
-新能力默认每次手动。用户在手机明确选择允许只读后，仅批准范围内的数据读取免逐次确认；
-短信发送、敏感输入及其他高风险动作始终要求本机手动。聊天中的 Agent Approval 是后端
-工具审批，不能替代手机的设备能力授权，也不能由 MCP 自动回答手机确认。
+屏幕读取与截图按本机只读范围裁决。屏幕控制和短信发送仅在手动、自动模式启用，手动的批准权属于手机用户，自动以本机策略和系统权限为前提。通知与通话仅提供只读。聊天中的 Agent Approval 仍属于 Agent 后端的工具审批，手机设备能力的人工确认只能由本机用户完成。
+屏幕请求使用同一安装授权快照裁决允许范围与模式，手动确认和待执行请求绑定该版本。系统动作提交与最后一次版本复核串行于本机策略写入。切档先提交且尚未开始系统动作时，回复 `LOCAL_AUTHORIZATION_CHANGED/not_started`。
+插件后台调用另需该能力声明、连接后台授权和本机对该插件的独立许可。缺失时在请求派发前返回
+`BACKGROUND_PERMISSION_REQUIRED/not_started`。前台查询已经执行成功时，锁屏后的正文交付仍须重新核对权限。
 
 确认、执行状态和 Kill Switch 通过无障碍服务的 `TYPE_ACCESSIBILITY_OVERLAY` 呈现，
 不得拉起主 Activity 抢走第三方应用焦点。胶囊及其文本、按钮不进入远端语义树、SoM 或截图；
-捕获路径不能可靠排除时拒绝本次捕获，不能上传含审批界面的图。所有远端坐标与节点操作
-均拒绝命中胶囊区域，远端不能点击“允许”或 Kill Switch。
+捕获路径不能可靠排除时拒绝本次捕获。远端坐标、手势轨迹和节点点击均受胶囊区域保护。
+语义滚动直达 Android 应用节点。列表与胶囊区域相交时，手机须在系统调用前重新核对当前唯一活动且有焦点的应用窗、节点与包名。
+已验证的被动状态栏内容刷新不使已核对前台应用的操作失效。此时须验证完整前台子树、窗口组成、焦点与本机权限。整屏修订已变化且前台证明仍匹配时，返回、桌面、最近任务、通知栏和快捷设置还须在最后一次授权复核后重新读取系统窗口，确认同一应用仍是唯一活动且获焦的窗口，随后在派发前确认租约仍有效。出现外部无障碍浮层、焦点冲突或输入法可见时的返回请求，继续校验整屏修订。观测回执和截图仍跟踪状态栏变化。
+浮窗自身的允许、拒绝和 Kill Switch 只接受本机用户操作。
 Kill Switch 在手机本地立即使屏幕执行授权失效、停止后续注入并拒绝待执行动作；
 正在发生且不可撤销的副作用据实记录，不把紧急停止描述成回滚成功。
 
@@ -336,9 +353,11 @@ Bridge 专属 bearer 通过 `0700` 目录、`0600` 权限的用户私有配置�
 固定本机操作为 `status`、`list_endpoints`、`start`、`request_status`、`cancel`、
 `read_artifact`，分别用于版本/可用性、已授权目标、受理有类型请求、查询原回执、请求取消、
 读取本任务产物。`start` 在发送前返回或持久保存调用者可查询的 request_id 与任务关联；
-RPC 等待中断后仍能用同一标识查状态。`request_status` 通过当前 control-bus 的
-`session/prompt` 发送 `request.status`，原 task ID 核对原回执归属。`android_request_result` 遇到已退出目录的任务时，
-也经同一手机的控制总线回查。回查未完成时，查询自身的状态记录在 `query` 中，原请求状态留空。
+RPC 等待中断后仍能用同一标识查状态。已受理的建会话回执会保留任务关联，即使随后换线阻止了业务请求。
+固定上游连接校验明确拦截的请求以 `denied/not_started` 返回。桥在当前进程和授权代次内保留这份裁决，
+同一 ID 再调用或按同一手机及任务回查时返回原裁决。手机已经受理的请求由手机账本裁决，发送结果未知时仅查询。
+查询手机回执时，`request_status` 通过当前 control-bus 的 `session/prompt` 发送 `request.status`，原 task ID 核对原回执归属。
+`android_request_result` 遇到已退出目录的任务时，也经同一手机的控制总线回查。回查未完成时，查询自身的状态记录在 `query` 中，原请求状态留空。
 长回执在内存中按任务范围读取并核验。显式 `read_artifact` 只下载相同任务的产物。
 接口只接受本契约的手机操作，不提供任意 namespace/method 代理，也不定义
 `remote_agent_delegate` 或其他后台 Agent 委派操作。非手机操作按未知/不支持操作拒绝，
@@ -385,8 +404,9 @@ MCP 首次 `android_get_ui_tree` 或截图调用可以真实创建任务，并�
 - MCP 树→截图→动作复用显式 task/snapshot，并发任务不串线；动作缺失任务或使用重启前快照拒绝。
 - 相同 request_id 重复、参数冲突、任务冲突、发送回执丢失、执行前/后崩溃、进程恢复、
   账本失败、取消竞态均不重复副作用；unknown 查询不被当作“尚未执行”。
-- 首次手动、范围内只读免逐次确认、敏感强制确认、系统权限撤销、锁屏与授权代际变化；
-  Remote Approval 不能替代手机批准，远端节点/坐标无法操作确认胶囊。
+- 屏幕和短信的只读、手动、自动分别走真实授权路径。核对系统权限撤销、锁屏、授权代次变化和本机确认胶囊的远端操作隔离。
+- 短信显式有效 SIM、指定卡失效（默认卡可用）、缺省使用有效默认卡、默认卡缺失或派发前切换，均检查实际系统调用次数和原任务回执。
+- 主动推送只抵达已选的可信会话。首次取件、同主体精确 ACK、重复 ACK、离线保留和未知投递结果按原目标核验。
 - 控制胶囊不抢焦点、不进入树/截图；无法排除的捕获显式失败。Kill Switch 可阻止后续
   注入，原生与 Shizuku 共用门禁；原生运行、前后台和锁屏真机分别验收。
 - 快照跨任务、布局变化、旋转、缩放和 SoM 编号重用均拒绝旧引用；400ms 静默、3000ms

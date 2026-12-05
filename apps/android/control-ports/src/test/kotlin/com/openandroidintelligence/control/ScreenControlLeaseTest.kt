@@ -349,8 +349,7 @@ class ScreenControlLeaseTest {
         val first = async {
             failureCode {
                 manager.withLease("first", epoch + 600_000, {}) { lease ->
-                    lease.beforeSystemEffect()
-                    effects++
+                    lease.dispatchSystemEffect { effects++; true }
                     awaitCancellation()
                 }
             }
@@ -367,7 +366,7 @@ class ScreenControlLeaseTest {
         val first = async {
             failureCode {
                 manager.withLease("first", epoch + 600_000, {}) { lease ->
-                    lease.beforeSystemEffect()
+                    lease.dispatchSystemEffect { true }
                     awaitCancellation()
                 }
             }
@@ -381,11 +380,83 @@ class ScreenControlLeaseTest {
         val manager = manager()
         assertEquals("SCREEN_ACTION_OUTCOME_UNKNOWN", failureCode {
             manager.withLease("request", epoch + 60_000, {}) { lease ->
-                lease.beforeSystemEffect()
+                lease.dispatchSystemEffect { true }
                 manager.cancel("request")
                 lease.ensureCurrent()
             }
         })
+    }
+
+    @Test fun 记录派发期间撤权时明确返回未执行() = runTest {
+        val manager = manager()
+        var allowed = true
+        var records = 0
+        var effects = 0
+        val failure = runCatching {
+            manager.withLease("remote-action", epoch + 60_000,
+                revalidate = { if (!allowed) throw ScreenAuthorizationException("SCREEN_CONTROL_REVOKED") },
+                recordDispatch = { records++; allowed = false },
+            ) { lease ->
+                lease.dispatchSystemEffect { effects++; true }
+            }
+        }.exceptionOrNull()
+        assertEquals(1, records)
+        assertEquals(0, effects)
+        assertEquals("SCREEN_CONTROL_REVOKED", (failure as? ScreenEffectNotStartedException)?.code)
+    }
+
+    @Test fun 系统目标刷新期间撤权时确认未派发() = runTest {
+        val manager = manager()
+        var allowed = true
+        var recorded = false
+        var dispatched = false
+        val failure = runCatching {
+            manager.withLease("remote-scroll", epoch + 60_000,
+                revalidate = { if (!allowed) throw ScreenAuthorizationException("SCREEN_CONTROL_REVOKED") },
+                recordDispatch = { recorded = true },
+            ) { lease ->
+                lease.dispatchSystemEffect(refreshSystemTarget = { allowed = false }) { dispatched = true; true }
+            }
+        }.exceptionOrNull()
+        assertTrue(recorded)
+        assertFalse(dispatched)
+        assertEquals("SCREEN_CONTROL_REVOKED", (failure as? ScreenEffectNotStartedException)?.code)
+    }
+
+    @Test fun 系统目标最终检查期间撤权时确认未派发() = runTest {
+        var allowed = true
+        var recorded = false
+        var dispatched = false
+        val failure = runCatching {
+            manager().withLease("remote-final-check", epoch + 60_000,
+                revalidate = { if (!allowed) throw ScreenAuthorizationException("SCREEN_CONTROL_REVOKED") },
+                recordDispatch = { recorded = true },
+            ) { lease ->
+                lease.dispatchSystemEffect(finalSystemCheck = { allowed = false }) { dispatched = true; true }
+            }
+        }.exceptionOrNull()
+        assertTrue(recorded)
+        assertFalse(dispatched)
+        assertEquals("SCREEN_CONTROL_REVOKED", (failure as? ScreenEffectNotStartedException)?.code)
+    }
+
+    @Test fun 已派发拖拽首段时后续撤权仍是结果未知() = runTest {
+        val manager = manager()
+        var records = 0
+        var effects = 0
+        val failure = failureCode {
+            manager.withLease("remote-drag", epoch + 60_000,
+                revalidate = { if (records == 2) throw ScreenAuthorizationException("SCREEN_CONTROL_REVOKED") },
+                recordDispatch = { records++ },
+            ) { lease ->
+                repeat(2) {
+                    lease.dispatchSystemEffect { effects++; true }
+                }
+            }
+        }
+        assertEquals(2, records)
+        assertEquals(1, effects)
+        assertEquals("SCREEN_ACTION_OUTCOME_UNKNOWN", failure)
     }
 
     @Test fun throwingActionAlwaysReleasesOwnership() = runTest {
