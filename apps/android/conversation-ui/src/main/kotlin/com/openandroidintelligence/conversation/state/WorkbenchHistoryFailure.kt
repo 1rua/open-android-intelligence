@@ -3,6 +3,7 @@ package com.openandroidintelligence.conversation.state
 import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.conversation.model.ConversationHistoryFailureException
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.LocalTimelineCorruptionException
 
 internal enum class WorkbenchHistoryFailure {
     REMOTE_HISTORY_NOT_RETURNED,
@@ -22,7 +23,7 @@ internal enum class WorkbenchHistoryFailure {
 
         fun fromCause(cause: Throwable): WorkbenchHistoryFailure? {
             if (cause.message == REMOTE_HISTORY_NOT_RETURNED.name) return REMOTE_HISTORY_NOT_RETURNED
-            if (cause.isMirrorHistoryCorruption()) return LOCAL_HISTORY_UNAVAILABLE
+            if (cause is LocalTimelineCorruptionException) return LOCAL_HISTORY_UNAVAILABLE
             // Pi 历史使用专用异常，连接提示取决于已确认的错误来源。
             val failure = (cause as? ConversationHistoryFailureException)?.failure ?: return null
             return when (failure.origin) {

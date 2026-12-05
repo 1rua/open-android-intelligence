@@ -8,6 +8,7 @@ import com.openandroidintelligence.conversation.data.remote.CodexSessionCarrier
 import com.openandroidintelligence.conversation.data.remote.RemoteConversationRepository
 import com.openandroidintelligence.conversation.data.remote.RemoteWorkspace
 import com.openandroidintelligence.conversation.model.ConversationId
+import com.openandroidintelligence.conversation.model.LocalTimelineCorruptionException
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
@@ -30,6 +31,7 @@ import com.openandroidintelligence.gateway.schema.JsonValue
 import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
 import com.openandroidintelligence.mobile.conversations.MirroredConversationRepository
 import com.openandroidintelligence.mobile.conversations.SqliteConversationRecords
+import com.openandroidintelligence.mobile.plugins.EncryptedDocuments
 import java.io.File
 import java.io.IOException
 import java.security.KeyStoreException
@@ -166,6 +168,8 @@ class MirrorCodexArchiveAuthenticationTest {
             ))
             replaceCiphertext("damaged") { it.copyOf(it.size - 1) }
             val before = (ids + "cached-only").associateWith(::storedMessageCiphertext)
+            val localFailure = runCatching { store.loadTimeline(local) }.exceptionOrNull()
+            assertTrue(localFailure is LocalTimelineCorruptionException)
 
             val page = workbench.completeTimeline(local)
             assertTrue(page.hasCompleteHistory)
@@ -188,10 +192,32 @@ class MirrorCodexArchiveAuthenticationTest {
             assertEquals("damaged", workbench.completeTimeline(local).messages.single().id)
             replaceCiphertext("damaged") { it.copyOf(it.size - 1) }
             val failure = runCatching { workbench.completeTimeline(local) }.exceptionOrNull()
+            assertTrue(failure is LocalTimelineCorruptionException)
             assertEquals("MIRROR_CORRUPTED", failure?.message)
             assertEquals("MIRROR_CORRUPTED", failure?.cause?.message)
         } finally {
             repository.close()
+            store.wipe()
+        }
+    }
+
+    @Test fun `旧发送记录缺字段时不会被标记为时间线损坏`() = runBlocking {
+        val store = mirror()
+        try {
+            storeVerifiedBody(store, "healthy", "可读的时间线", 8)
+            val documentScope = fixtureDocumentScope()
+            val records = SqliteConversationRecords(context, SqliteConversationRecords.digest(documentScope), key,
+                EncryptedDocuments(context, documentScope, key))
+            try {
+                val row = Json.of(mapOf("id" to "legacy"))
+                records.write("legacy-sent:$local", Json.canonical(Json.of(mapOf("messages" to listOf(row)))).encodeToByteArray())
+            } finally {
+                records.close()
+            }
+            val failure = runCatching { store.loadTimeline(local) }.exceptionOrNull()
+            assertEquals("MIRROR_CORRUPTED", failure?.message)
+            assertEquals(IllegalStateException::class.java, failure?.javaClass)
+        } finally {
             store.wipe()
         }
     }
@@ -310,10 +336,14 @@ class MirrorCodexArchiveAuthenticationTest {
         }
 
     private fun fixtureDatabase(): SQLiteDatabase {
-        val scopeParts = listOf(account.profileId, account.gatewayId, account.accountId, account.installId)
-        val scopeHash = SqliteConversationRecords.digest("conversation-mirror-v1:" + Json.canonical(Json.of(scopeParts)))
+        val scopeHash = SqliteConversationRecords.digest(fixtureDocumentScope())
         val path = File(context.noBackupFilesDir, "conversation-mirror/$scopeHash/mirror-v1.db")
         return SQLiteDatabase.openDatabase(path.path, null, SQLiteDatabase.OPEN_READWRITE)
+    }
+
+    private fun fixtureDocumentScope(): String {
+        val scopeParts = listOf(account.profileId, account.gatewayId, account.accountId, account.installId)
+        return "conversation-mirror-v1:" + Json.canonical(Json.of(scopeParts))
     }
 }
 

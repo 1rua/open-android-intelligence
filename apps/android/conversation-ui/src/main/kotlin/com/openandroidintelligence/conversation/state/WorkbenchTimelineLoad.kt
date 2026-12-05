@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.state
 
+import com.openandroidintelligence.conversation.model.LocalTimelineCorruptionException
 import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import kotlinx.coroutines.CancellationException
@@ -19,16 +20,13 @@ internal suspend fun AwaitableWorkbenchPersistence.loadHistoryTimeline(
     conversationId: String,
     dispatcher: CoroutineDispatcher,
     canReadRemote: () -> Boolean,
-): TimelinePage? = timelineLoadResult {
+): TimelinePage? = try {
     withContext(dispatcher) { loadTimeline(conversationId) }
-}.getOrElse { failure ->
-    if (!failure.isMirrorHistoryCorruption() || !canReadRemote()) throw failure
+} catch (failure: LocalTimelineCorruptionException) {
+    if (!canReadRemote()) throw failure
     GatewayLog.w("OaiWorkbench", "stage=timeline.local_read code=MIRROR_CORRUPTED")
     null
 }
-
-internal fun Throwable.isMirrorHistoryCorruption(): Boolean =
-    this is IllegalStateException && message == "MIRROR_CORRUPTED"
 
 internal fun TimelinePage.deletedTimelineIds(): Set<String> =
     deletedMessageIds + messages.filter { it.isDeleted }.map { it.id }

@@ -1135,7 +1135,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         }
     }
     override suspend fun loadTimeline(conversationId: String): TimelinePage? = withContext(ioDispatcher) {
-        val page = timeline(conversationId)
+        val page = readStoredTimeline(conversationId, reportLocalFailure = true)
         if (page == null && loadSendAtoms(conversationId).isEmpty() && legacySent(conversationId).isEmpty() &&
             projectionRetractionIds(conversationId).isEmpty() && readTurnFileChanges(conversationId).isEmpty()) null
         else mergeTimeline(conversationId, page ?: TimelinePage(emptyList(), null, hasCompleteHistory = false))
@@ -1307,11 +1307,18 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
             deletedMessageIds=canonical.deletedMessageIds + previous?.deletedMessageIds.orEmpty() + canonical.messages.filter { it.isDeleted }.map { it.id }))
         turnFileChanges.saveHistory(id, page.turnFileChanges, turnFileChangeReadVersion)
     }
-    @Synchronized fun timeline(id: String): TimelinePage? =
-        if (isConversationDeleted(id)) null else read("timeline:$id")?.let { document ->
-            val page = decodeTimeline(document)
-            page.copy(messages = page.messages.map { settleFailedStreamingRow(id, it) })
-        }
+    fun timeline(id: String): TimelinePage? = readStoredTimeline(id)
+
+    @Synchronized private fun readStoredTimeline(id: String, reportLocalFailure: Boolean = false): TimelinePage? {
+        if (isConversationDeleted(id)) return null
+        val page = try {
+            read("timeline:$id")?.let(::decodeTimeline)
+        } catch (failure: MirrorRecordCorruptionException) {
+            if (reportLocalFailure) throw LocalTimelineCorruptionException(failure)
+            throw failure
+        } ?: return null
+        return page.copy(messages = page.messages.map { settleFailedStreamingRow(id, it) })
+    }
     @Synchronized fun apply(event: VerifiedConversationEvent): Unit = documents.transaction {
         if (eventConversationId(event)?.let(::isConversationDeleted) == true && event !is VerifiedConversationEvent.ConversationsChanged) {
             return@transaction

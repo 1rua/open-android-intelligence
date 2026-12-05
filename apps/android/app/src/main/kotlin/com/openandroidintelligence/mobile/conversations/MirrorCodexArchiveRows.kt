@@ -2,6 +2,7 @@ package com.openandroidintelligence.mobile.conversations
 
 import android.util.Log
 import com.openandroidintelligence.conversation.data.remote.CodexArchiveEvidence
+import com.openandroidintelligence.conversation.model.LocalTimelineCorruptionException
 import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.TimelinePage
@@ -86,7 +87,7 @@ private fun SqliteConversationRecords.recoverCodexTimeline(
         }
     }
     if (page.turnFileChanges.isEmpty() && messages.none { it.parts.isNotEmpty() || it.hasExecutionSteps || it.hasReasoningSteps }) {
-        throw IllegalStateException("MIRROR_CORRUPTED", failure)
+        throw LocalTimelineCorruptionException(failure)
     }
     return page.copy(messages = messages)
 }

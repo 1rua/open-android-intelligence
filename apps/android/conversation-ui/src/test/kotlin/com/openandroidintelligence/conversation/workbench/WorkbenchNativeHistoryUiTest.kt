@@ -16,6 +16,7 @@ import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.FileChangeEntry
 import com.openandroidintelligence.conversation.model.FileChangeKind
 import com.openandroidintelligence.conversation.model.LocalSendAtom
+import com.openandroidintelligence.conversation.model.LocalTimelineCorruptionException
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
@@ -225,7 +226,7 @@ class WorkbenchNativeHistoryUiTest {
 
     @Test
     fun `镜像读取损坏显示本地缓存提示并允许重试`() {
-        repository.replies[HISTORY] = Result.failure(IllegalStateException("MIRROR_CORRUPTED"))
+        repository.replies[HISTORY] = Result.failure(damagedTimeline())
         showWorkbench()
 
         open(HISTORY)
@@ -238,7 +239,7 @@ class WorkbenchNativeHistoryUiTest {
 
     @Test
     fun `冷打开遇到坏镜像仍显示在线历史正文`() {
-        disk.timelineFailure = IllegalStateException("MIRROR_CORRUPTED")
+        disk.timelineFailure = damagedTimeline()
         repository.replies[HISTORY] = Result.success(historyPage())
         showWorkbench()
 
@@ -249,7 +250,7 @@ class WorkbenchNativeHistoryUiTest {
 
     @Test
     fun `坏镜像仍在时可重试读取在线历史`() {
-        disk.timelineFailure = IllegalStateException("MIRROR_CORRUPTED")
+        disk.timelineFailure = damagedTimeline()
         repository.replies[HISTORY] = historyNotReturned()
         showWorkbench()
         open(HISTORY)
@@ -269,7 +270,19 @@ class WorkbenchNativeHistoryUiTest {
 
         open(HISTORY)
 
-        compose.onNodeWithText("暂时无法加载").assertIsDisplayed()
+        compose.onNodeWithText(ORIGINAL_FALLBACK).assertIsDisplayed()
+        compose.onNodeWithText(ANSWER).assertDoesNotExist()
+    }
+
+    @Test
+    fun `合并旧发送记录报同名错误时仍停止历史恢复`() {
+        disk.timelineFailure = IllegalStateException("MIRROR_CORRUPTED")
+        repository.replies[HISTORY] = Result.success(historyPage())
+        showWorkbench()
+
+        open(HISTORY)
+
+        compose.onNodeWithText(ORIGINAL_FALLBACK).assertIsDisplayed()
         compose.onNodeWithText(ANSWER).assertDoesNotExist()
     }
 
@@ -353,6 +366,8 @@ class WorkbenchNativeHistoryUiTest {
     }
 
     private fun historyNotReturned(): Result<TimelinePage> = Result.failure(IllegalStateException("REMOTE_HISTORY_NOT_RETURNED"))
+
+    private fun damagedTimeline() = LocalTimelineCorruptionException(IllegalStateException("MIRROR_CORRUPTED"))
 
     private fun historyPage(answerRevision: Long? = null) = TimelinePage(listOf(
         TimelineMessage("prompt", "user", listOf(MessagePart.Text(PROMPT)), 1L, conversationId = ConversationId(HISTORY)),
