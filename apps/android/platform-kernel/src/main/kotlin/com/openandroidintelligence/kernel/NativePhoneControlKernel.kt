@@ -1,6 +1,7 @@
 package com.openandroidintelligence.kernel
 
 import com.openandroidintelligence.control.ScreenReadQuery
+import com.openandroidintelligence.control.ScreenEffectAuthority
 import com.openandroidintelligence.control.remote.*
 import java.util.logging.Level
 import java.util.logging.Logger
@@ -28,15 +29,17 @@ class NativePhoneControlKernel(
         if (primitive == "kernel.screen.control") DeviceOperation.CONTROL else DeviceOperation.READ, digest)
     fun evaluate(context: PhoneExecutionContext, binding: RemoteCapabilityBinding, operation: ControlOperation): Assessment {
         val snapshot = checkBinding(binding, operation)
-        return Assessment(evaluate(context, binding, operation, snapshot), snapshot.revision)
+        return evaluateWithSnapshot(context, binding, operation, snapshot) { Assessment(it, snapshot.revision) }
     }
 
-    private fun evaluate(context: PhoneExecutionContext, binding: RemoteCapabilityBinding, operation: ControlOperation,
-        snapshot: PairingGrantState): CapabilityAuthorization {
+    private fun <T : Any> evaluateWithSnapshot(context: PhoneExecutionContext, binding: RemoteCapabilityBinding,
+        operation: ControlOperation, snapshot: PairingGrantState, use: (CapabilityAuthorization) -> T): T {
         val policies = primitives(operation).associateWith { policy(it, snapshot) }
         val key = binding.requestKey(context.scope.requestId)
-        return grants.withCurrentGrantSnapshot(snapshot) { evaluatePolicies(key, context.parameterDigest, policies, snapshot.revision) }
-            ?: throw ControlRequestException("LOCAL_AUTHORIZATION_CHANGED")
+        return grants.withCurrentGrantSnapshot(snapshot) {
+            requireRemoteBinding(binding)
+            use(evaluatePolicies(key, context.parameterDigest, policies, snapshot.revision))
+        } ?: throw ControlRequestException("LOCAL_AUTHORIZATION_CHANGED")
     }
 
     private fun evaluatePolicies(key: String, digest: String, policies: Map<String, CapabilityPolicy>,
@@ -53,6 +56,7 @@ class NativePhoneControlKernel(
     fun approve(context: PhoneExecutionContext, binding: RemoteCapabilityBinding, operation: ControlOperation, revision: Long) {
         val snapshot = checkBinding(binding, operation, revision)
         grants.withCurrentGrantSnapshot(snapshot) {
+            requireRemoteBinding(binding)
             primitives(operation).forEach { primitive -> authorization.approve(binding.requestKey(context.scope.requestId),
                 scope(primitive, context.parameterDigest), 0, snapshot.revision, 5 * 60_000) }
         } ?: throw ControlRequestException("LOCAL_AUTHORIZATION_CHANGED")
@@ -61,22 +65,25 @@ class NativePhoneControlKernel(
         revision: Long,
         confirmationUi: PhoneLocalControlUi? = null,
         resolveDeliveryBinding: (ControlAccessBinding) -> RemoteCapabilityBinding): PhoneControlResult {
-        fun requireAllowed(): CapabilityAuthorization.Allowed {
+        fun <T : Any> withAllowed(use: (CapabilityAuthorization.Allowed) -> T): T {
             val snapshot = checkBinding(binding, operation, revision)
-            return evaluate(context, binding, operation, snapshot) as? CapabilityAuthorization.Allowed
-                ?: throw ControlRequestException("LOCAL_AUTHORIZATION_CHANGED")
+            return evaluateWithSnapshot(context, binding, operation, snapshot) { decision ->
+                use(decision as? CapabilityAuthorization.Allowed ?: throw ControlRequestException("LOCAL_AUTHORIZATION_CHANGED"))
+            }
         }
-        fun revalidate() { requireAllowed() }
+        fun revalidate() { withAllowed { Unit } }
         currentCoroutineContext().ensureActive()
         context.requirePresentationCurrent()
-        val decision = requireAllowed()
+        val decision = withAllowed { it }
         val provider = NativePhoneScreenRegistry.current ?: throw ControlRequestException("SCREEN_PROVIDER_UNAVAILABLE")
         requireAvailable(provider)
         val ui = executionUi(operation, confirmationUi, decision)
         val requestId = context.scope.key.storageKey
         return try {
             ui?.executing(requestId, context.requirePresentationCurrent)
-            val result = provider.execute(context, operation, ::revalidate) { mayObserve(binding, revision) }
+            // Android 同步提交在安装授权锁内，手势异步回调和观察留在锁外。
+            val authority = ScreenEffectAuthority { submit -> withAllowed { submit() } }
+            val result = provider.execute(context, operation, ::revalidate, authority) { mayObserve(binding, revision) }
             currentCoroutineContext().ensureActive()
             // 原生端口确认的动作事实独立于当前的观察许可。
             if (!result.confirmsScreenEffect(operation)) revalidate()
@@ -146,7 +153,7 @@ class NativePhoneControlKernel(
     fun finish(context: PhoneExecutionContext, binding: RemoteCapabilityBinding) = authorization.finish(binding.requestKey(context.scope.requestId))
     private fun checkBinding(binding: RemoteCapabilityBinding, operation: ControlOperation,
         revision: Long? = null): PairingGrantState {
-        if (!binding.isCurrent() || emergencyStopped()) throw ControlRequestException("REMOTE_AUTHORIZATION_CHANGED")
+        requireRemoteBinding(binding)
         val snapshot = grants.currentGrantSnapshot(binding.id) ?: throw ControlRequestException("REMOTE_AUTHORIZATION_CHANGED")
         if (revision != null && snapshot.revision != revision) throw ControlRequestException("LOCAL_AUTHORIZATION_CHANGED")
         val grant = snapshot.asKernelGrant()
@@ -154,6 +161,10 @@ class NativePhoneControlKernel(
             if (primitive !in hostEnvelope() || primitive !in phoneLimits() || !grant.permits(primitive)) throw ControlRequestException("CAPABILITY_DENIED")
         }
         return snapshot
+    }
+
+    private fun requireRemoteBinding(binding: RemoteCapabilityBinding) {
+        if (!binding.isCurrent() || emergencyStopped()) throw ControlRequestException("REMOTE_AUTHORIZATION_CHANGED")
     }
 
     private val readTree = ControlOperation.DumpTree(ScreenReadQuery())

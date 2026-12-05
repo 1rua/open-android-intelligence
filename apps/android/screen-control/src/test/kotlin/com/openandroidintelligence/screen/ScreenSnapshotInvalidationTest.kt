@@ -1415,9 +1415,7 @@ class ScreenSnapshotInvalidationTest {
             dispatch: ScreenDispatch, drag: Boolean): Boolean = false
         override fun global(action: String, generation: Long, dispatch: ScreenDispatch): Boolean {
             beforeNative()
-            dispatch.before {}
-            effects += action
-            return true
+            return dispatch.perform(checkTarget = {}) { effects += action; true }
         }
         override fun launch(packageName: String, generation: Long, dispatch: ScreenDispatch): Boolean = false
     }

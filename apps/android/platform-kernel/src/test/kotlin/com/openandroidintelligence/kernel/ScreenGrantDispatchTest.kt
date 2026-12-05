@@ -2,6 +2,7 @@ package com.openandroidintelligence.kernel
 
 import com.openandroidintelligence.control.ScreenAction
 import com.openandroidintelligence.control.ScreenControlLeaseManager
+import com.openandroidintelligence.control.ScreenEffectAuthority
 import com.openandroidintelligence.control.ScreenEffectNotStartedException
 import com.openandroidintelligence.control.remote.*
 import java.util.concurrent.CountDownLatch
@@ -85,6 +86,40 @@ class ScreenGrantDispatchTest {
         assertEquals(CapabilityAuthorization.AwaitingConfirmation, kernel.evaluate(request, binding, operation).decision)
     }
 
+    @Test fun 切档提交与系统动作同步提交按同一把锁排序(): Unit = runBlocking {
+        setMode(CapabilityAuthorizationMode.AUTOMATIC)
+        val systemEntered = CompletableDeferred<Unit>()
+        val systemMayReturn = CountDownLatch(1)
+        val writerEntered = CompletableDeferred<Thread>()
+        NativePhoneScreenRegistry.current = screenPort {
+            systemEntered.complete(Unit)
+            check(systemMayReturn.await(10, TimeUnit.SECONDS))
+        }
+        val kernel = kernel { id, snapshot -> snapshot.capabilityPolicy(id) }
+        val revision = kernel.evaluate(request, binding, operation).revision
+        val control = async(Dispatchers.Default) { kernel.execute(request, binding, operation, revision) { binding } }
+        try {
+            withTimeout(10_000) { systemEntered.await() }
+            val writer = async(Dispatchers.Default) {
+                writerEntered.complete(Thread.currentThread())
+                setMode(CapabilityAuthorizationMode.MANUAL)
+            }
+            withTimeout(10_000) {
+                val thread = writerEntered.await()
+                while (thread.state != Thread.State.BLOCKED && !writer.isCompleted) kotlinx.coroutines.yield()
+                assertFalse(writer.isCompleted)
+            }
+            assertEquals(revision, holder.state.value?.revision)
+            systemMayReturn.countDown()
+            writer.await()
+            assertEquals(ControlValue.Boolean(true), control.await().result.values["performed"])
+            assertEquals(1, effects)
+            assertEquals(CapabilityAuthorization.AwaitingConfirmation, kernel.evaluate(request, binding, operation).decision)
+        } finally {
+            systemMayReturn.countDown()
+        }
+    }
+
     private fun setMode(mode: CapabilityAuthorizationMode) {
         holder.updateCapabilityPolicy(primitive, CapabilityPolicy(mode = mode))
     }
@@ -92,15 +127,16 @@ class ScreenGrantDispatchTest {
     private fun kernel(policy: (String, PairingGrantState) -> CapabilityPolicy) =
         NativePhoneControlKernel(holder, holder.authorization, { setOf(primitive) }, { setOf(primitive) }, policy, { false })
 
-    private fun screenPort() = object : NativePhoneScreenPort {
+    private fun screenPort(submit: () -> Unit = {}) = object : NativePhoneScreenPort {
         override fun availability(): String? = null
 
         override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation, revalidate: () -> Unit,
-            mayRead: () -> Boolean): PhoneControlResult = ScreenControlLeaseManager().withLease(
+            effectAuthority: ScreenEffectAuthority, mayRead: () -> Boolean): PhoneControlResult = ScreenControlLeaseManager().withLease(
                 "test-dispatch", System.currentTimeMillis() + 60_000, revalidate, context.beforeDispatch,
+                effectConfirmation = context.screenEffectConfirmation, effectAuthority = effectAuthority,
             ) { lease ->
-                lease.beforeSystemEffect()
-                effects++
+                lease.dispatchSystemEffect { submit(); effects++; true }
+                lease.confirmSystemEffect()
                 PhoneControlResult(ControlValue.Object(mapOf("performed" to ControlValue.Boolean(true))))
             }
 

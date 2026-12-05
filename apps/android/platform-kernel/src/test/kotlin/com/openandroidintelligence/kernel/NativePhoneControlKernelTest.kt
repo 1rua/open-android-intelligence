@@ -1,6 +1,7 @@
 package com.openandroidintelligence.kernel
 
 import com.openandroidintelligence.control.ScreenAction
+import com.openandroidintelligence.control.ScreenEffectAuthority
 import com.openandroidintelligence.control.ScreenReadQuery
 import com.openandroidintelligence.control.remote.*
 import kotlinx.coroutines.runBlocking
@@ -60,7 +61,7 @@ class NativePhoneControlKernelTest {
         NativePhoneScreenRegistry.current = object : NativePhoneScreenPort {
             override fun availability(): String? = null
             override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation,
-                revalidate: () -> Unit, mayRead: () -> Boolean): PhoneControlResult {
+                revalidate: () -> Unit, effectAuthority: ScreenEffectAuthority, mayRead: () -> Boolean): PhoneControlResult {
                 assertTrue(operation is ControlOperation.DumpTree)
                 revalidate()
                 return PhoneControlResult(tree)
@@ -141,7 +142,7 @@ class NativePhoneControlKernelTest {
     private fun observationPort(isLocked: () -> Boolean) = object : NativePhoneScreenPort {
         override fun availability() = "SCREEN_DEVICE_LOCKED".takeIf { isLocked() }
         override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation, revalidate: () -> Unit,
-            mayRead: () -> Boolean): PhoneControlResult {
+            effectAuthority: ScreenEffectAuthority, mayRead: () -> Boolean): PhoneControlResult {
             revalidate()
             val ui = if (operation is ControlOperation.Screen && mayRead())
                 ControlValue.Object(mapOf("snapshotId" to ControlValue.Text("observed"))) else null
@@ -166,7 +167,7 @@ class NativePhoneControlKernelTest {
         NativePhoneScreenRegistry.current = object : NativePhoneScreenPort {
             override fun availability(): String? = null
             override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation, revalidate: () -> Unit,
-                mayRead: () -> Boolean): PhoneControlResult {
+                effectAuthority: ScreenEffectAuthority, mayRead: () -> Boolean): PhoneControlResult {
                 revalidate()
                 context.beforeDispatch()
                 effects++

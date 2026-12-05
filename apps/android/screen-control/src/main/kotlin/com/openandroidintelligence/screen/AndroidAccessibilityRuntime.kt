@@ -162,71 +162,100 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
 
     override fun nodeAction(expected: ScreenNode, action: NativeNodeAction, text: String?, generation: Long,
         dispatch: ScreenDispatch, applicationWindow: ScreenWindowState?): Boolean {
-        val capture = windows()
-        val windows = capture.windows
-        val parts = expected.nodeId.substringAfter(':', "").split('.')
-        if (parts.firstOrNull() != "0" || parts.size > ScreenTreeReader.MAX_DEPTH + 1) {
-            windows.forEach { it.root.close() }
-            throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+        return withActionNode(expected, applicationWindow) { node ->
+            requireCurrentNode(node, expected, applicationWindow)
+            checkGeneration(generation)
+            val arguments = textArguments(action, text)
+            val refresh = applicationWindow?.let { refreshActionNode(it, node, expected, dispatch.rechecksApplication) }
+            dispatch.perform(refresh, { if (!dispatch.rechecksApplication) checkGeneration(generation) }) {
+                node.raw.performAction(androidNodeAction(action), arguments)
+            }.also { if (it) dispatch.confirm() }
         }
+    }
+
+    private fun withActionNode(expected: ScreenNode, applicationWindow: ScreenWindowState?,
+        perform: (AndroidTreeNode) -> Boolean): Boolean {
+        val indices = nodeIndices(expected.nodeId)
+        val capture = windows()
         val children = ArrayList<ScreenTreeNode>()
         try {
-            if (applicationWindow != null && (expected.windowId != applicationWindow.id ||
-                    capture.activeApplicationWindow() != applicationWindow)) {
-                throw ScreenOperationException("SCREEN_STALE_REFERENCE")
-            }
-            var target = windows.singleOrNull { it.window.id == expected.windowId }?.root
+            requireCapturedApplication(applicationWindow, expected, capture)
+            val root = capture.windows.singleOrNull { it.window.id == expected.windowId }?.root
                 ?: throw ScreenOperationException("SCREEN_STALE_REFERENCE")
-            for (part in parts.drop(1)) {
-                val index = part.toIntOrNull() ?: throw ScreenOperationException("SCREEN_STALE_REFERENCE")
-                if (index !in 0 until target.childCount) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
-                target = target.child(index) ?: throw ScreenOperationException("SCREEN_STALE_REFERENCE")
-                children += target
-            }
-            val node = target as AndroidTreeNode
-            fun requireCurrentNode() {
-                if (!node.raw.refresh() || !node.visible || ScreenTreeReader().describe(node, expected.nodeId,
-                        expected.windowId, expected.parentId, expected.depth) != expected) {
-                    throw ScreenOperationException("SCREEN_STALE_REFERENCE")
-                }
-                if (applicationWindow != null &&
-                    (node.raw.windowId != applicationWindow.id || node.raw.packageName?.toString() != applicationWindow.packageName)) {
-                    throw ScreenOperationException("SCREEN_STALE_REFERENCE")
-                }
-            }
-            requireCurrentNode()
-            checkGeneration(generation)
-            val nativeAction = when (action) {
-                NativeNodeAction.CLICK -> AccessibilityNodeInfo.ACTION_CLICK
-                NativeNodeAction.LONG_CLICK -> AccessibilityNodeInfo.ACTION_LONG_CLICK
-                NativeNodeAction.SET_TEXT -> AccessibilityNodeInfo.ACTION_SET_TEXT
-                NativeNodeAction.SCROLL_FORWARD -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-                NativeNodeAction.SCROLL_BACKWARD -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-                NativeNodeAction.SCROLL_UP -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id
-                NativeNodeAction.SCROLL_DOWN -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id
-                NativeNodeAction.SCROLL_LEFT -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id
-                NativeNodeAction.SCROLL_RIGHT -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id
-            }
-            val arguments = if (action == NativeNodeAction.SET_TEXT) Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-            } else null
-            val refreshApplicationTarget: (() -> Unit)? = applicationWindow?.let { window ->
-                {
-                    // 持久派发记录写入后，重新向系统核对焦点和节点。
-                    if (!dispatch.rechecksApplication) requireCurrentApplicationWindow(window)
-                    requireCurrentNode()
-                }
-            }
-            dispatch.before(refreshApplicationTarget) { if (!dispatch.rechecksApplication) checkGeneration(generation) }
-            return node.raw.performAction(nativeAction, arguments).also { if (it) dispatch.confirm() }
+            return perform(locateNode(root, indices, children))
         } catch (failure: ScreenOperationException) { throw failure }
         catch (failure: ScreenAuthorizationException) { throw failure }
-        catch (_: SecurityException) { throw ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE") }
-        catch (_: IllegalStateException) { throw ScreenOperationException("SCREEN_STALE_REFERENCE") }
+        catch (failure: SecurityException) {
+            throw ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE").apply { initCause(failure) }
+        }
+        catch (failure: IllegalStateException) {
+            throw ScreenOperationException("SCREEN_STALE_REFERENCE").apply { initCause(failure) }
+        }
         finally {
             children.asReversed().forEach { it.close() }
-            windows.forEach { it.root.close() }
+            capture.windows.forEach { it.root.close() }
         }
+    }
+
+    private fun nodeIndices(nodeId: String): List<String> {
+        val parts = nodeId.substringAfter(':', "").split('.')
+        if (parts.firstOrNull() != "0" || parts.size > ScreenTreeReader.MAX_DEPTH + 1) {
+            throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+        }
+        return parts.drop(1)
+    }
+
+    private fun refreshActionNode(window: ScreenWindowState, node: AndroidTreeNode, expected: ScreenNode,
+        rechecksApplication: Boolean): () -> Unit = {
+        // 持久派发记录写入后，再核对焦点和节点。
+        if (!rechecksApplication) requireCurrentApplicationWindow(window)
+        requireCurrentNode(node, expected, window)
+    }
+
+    private fun textArguments(action: NativeNodeAction, text: String?): Bundle? =
+        if (action == NativeNodeAction.SET_TEXT) Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        } else null
+
+    private fun requireCapturedApplication(application: ScreenWindowState?, expected: ScreenNode, capture: ScreenWindowCapture) {
+        if (application == null) return
+        if (expected.windowId != application.id || capture.activeApplicationWindow() != application) {
+            throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+        }
+    }
+
+    private fun locateNode(root: ScreenTreeNode, indices: List<String>, children: MutableList<ScreenTreeNode>): AndroidTreeNode {
+        var target = root
+        for (part in indices) {
+            val index = part.toIntOrNull() ?: throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+            if (index !in 0 until target.childCount) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+            target = target.child(index) ?: throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+            children += target
+        }
+        return target as AndroidTreeNode
+    }
+
+    private fun requireCurrentNode(node: AndroidTreeNode, expected: ScreenNode, application: ScreenWindowState?) {
+        if (!node.raw.refresh() || !node.visible || ScreenTreeReader().describe(node, expected.nodeId,
+                expected.windowId, expected.parentId, expected.depth) != expected) {
+            throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+        }
+        if (application != null &&
+            (node.raw.windowId != application.id || node.raw.packageName?.toString() != application.packageName)) {
+            throw ScreenOperationException("SCREEN_STALE_REFERENCE")
+        }
+    }
+
+    private fun androidNodeAction(action: NativeNodeAction): Int = when (action) {
+        NativeNodeAction.CLICK -> AccessibilityNodeInfo.ACTION_CLICK
+        NativeNodeAction.LONG_CLICK -> AccessibilityNodeInfo.ACTION_LONG_CLICK
+        NativeNodeAction.SET_TEXT -> AccessibilityNodeInfo.ACTION_SET_TEXT
+        NativeNodeAction.SCROLL_FORWARD -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+        NativeNodeAction.SCROLL_BACKWARD -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        NativeNodeAction.SCROLL_UP -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id
+        NativeNodeAction.SCROLL_DOWN -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id
+        NativeNodeAction.SCROLL_LEFT -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id
+        NativeNodeAction.SCROLL_RIGHT -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id
     }
 
     override fun requireCurrentApplicationWindow(expected: ScreenWindowState) {
@@ -295,9 +324,10 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
                             if (continuation.isActive) continuation.resumeWithException(ScreenOperationException("SCREEN_ACTION_OUTCOME_UNKNOWN"))
                         }
                     }
-                    dispatch.before { if (!dispatch.rechecksApplication) checkGeneration(generation) }
                     val accepted = try {
-                        accessibility.dispatchGesture(gesture, callback, handler)
+                        dispatch.perform(checkTarget = { if (!dispatch.rechecksApplication) checkGeneration(generation) }) {
+                            accessibility.dispatchGesture(gesture, callback, handler)
+                        }
                     } catch (_: SecurityException) { throw ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE") }
                     dispatched = accepted
                     if (!accepted && continuation.isActive) continuation.resume(false)
@@ -321,8 +351,11 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
         checkGeneration(generation)
         val nativeAction = SYSTEM_NAVIGATION_ACTION_IDS[action] ?: throw ScreenOperationException("SCHEMA_INVALID")
         val accessibility = service()
-        dispatch.before { if (!dispatch.rechecksApplication) checkGeneration(generation) }
-        return try { accessibility.performGlobalAction(nativeAction).also { if (it) dispatch.confirm() } }
+        return try {
+            dispatch.perform(checkTarget = { if (!dispatch.rechecksApplication) checkGeneration(generation) }) {
+                accessibility.performGlobalAction(nativeAction)
+            }.also { if (it) dispatch.confirm() }
+        }
         catch (_: SecurityException) { throw ScreenOperationException("ACCESSIBILITY_SERVICE_UNAVAILABLE") }
     }
 
@@ -332,11 +365,11 @@ internal class AndroidAccessibilityRuntime(private val context: Context) : Scree
             ?: throw ScreenOperationException("SCREEN_APP_NOT_FOUND")
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val accessibility = service()
-        dispatch.before { checkGeneration(generation) }
         return try {
-            accessibility.startActivity(intent)
-            dispatch.confirm()
-            true
+            dispatch.perform(checkTarget = { checkGeneration(generation) }) {
+                accessibility.startActivity(intent)
+                true
+            }.also { if (it) dispatch.confirm() }
         } catch (_: SecurityException) { throw ScreenOperationException("SCREEN_APP_LAUNCH_DENIED") }
         catch (_: android.content.ActivityNotFoundException) { throw ScreenOperationException("SCREEN_APP_NOT_FOUND") }
     }

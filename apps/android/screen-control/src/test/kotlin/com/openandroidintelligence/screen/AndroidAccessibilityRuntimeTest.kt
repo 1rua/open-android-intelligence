@@ -55,10 +55,11 @@ class AndroidAccessibilityRuntimeTest {
     @After fun disconnect() { ScreenAccessibilityConnection.disconnect(service) }
 
     private fun dispatch(before: () -> Unit = {}, confirm: () -> Unit = {}) = ScreenDispatch(
-        prepare = { refreshTarget, checkSystemTarget ->
+        dispatch = { refreshTarget, checkSystemTarget, submit ->
             before()
             refreshTarget?.invoke()
             checkSystemTarget()
+            submit()
         },
         confirm = confirm,
     )
@@ -351,8 +352,8 @@ class AndroidAccessibilityRuntimeTest {
                 if (++fences == 2) Shadow.extract<ShadowKeyguardManager>(keyguard).setKeyguardLocked(true)
             }, effectConfirmation = confirmation) { lease ->
                 val dispatch = ScreenDispatch(
-                    prepare = { refreshTarget, checkTarget ->
-                        lease.beforeSystemEffect(refreshSystemTarget = refreshTarget, finalSystemCheck = checkTarget)
+                    dispatch = { refreshTarget, checkTarget, submit ->
+                        lease.dispatchSystemEffect(refreshSystemTarget = refreshTarget, finalSystemCheck = checkTarget, submit = submit)
                     },
                     confirm = lease::confirmSystemEffect,
                 )

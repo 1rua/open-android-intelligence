@@ -711,8 +711,8 @@ class RemoteScreenRuntimeTest {
             sawLease = currentCoroutineContext()[ScreenControlLease] != null
             actionBlock()
             onDispatch(); beforeDispatch()
-            currentCoroutineContext()[ScreenControlLease]?.beforeSystemEffect()
-            actions++
+            val lease = currentCoroutineContext()[ScreenControlLease]
+            if (lease == null) actions++ else lease.dispatchSystemEffect { actions++; true }
             val result = ScreenActionResult(true, if (observeAfterAction) read(ScreenReadQuery()) else null)
             onResult()
             return result

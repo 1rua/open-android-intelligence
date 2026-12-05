@@ -6,6 +6,7 @@ import kotlin.coroutines.CoroutineContext
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.coroutineScope
@@ -19,6 +20,11 @@ import kotlinx.coroutines.withTimeout
 
 /** 持久派发标记已写入，首个系统调用前已明确拒绝。 */
 class ScreenEffectNotStartedException(val code: String) : RuntimeException(code)
+
+/** 仅在有效授权内同步提交 Android 动作，系统结果回调在此边界之外。 */
+fun interface ScreenEffectAuthority {
+    fun submit(effect: () -> Boolean): Boolean
+}
 
 /** 仅保存本进程确认的完整动作事实。系统回调可直接写入，不获取总线锁或访问账本。 */
 class ScreenEffectConfirmation {
@@ -35,6 +41,8 @@ class ScreenControlLease internal constructor(
     private val renew: () -> Long,
     private val recordDispatch: (() -> Unit)?,
     private val effectConfirmation: ScreenEffectConfirmation?,
+    private val effectAuthority: ScreenEffectAuthority?,
+    private val checkOwnership: () -> Unit,
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<ScreenControlLease>
     @Volatile internal var systemEffectMayHaveStarted = false
@@ -42,34 +50,38 @@ class ScreenControlLease internal constructor(
     internal val systemEffectConfirmed get() = effectConfirmation?.isConfirmed == true
 
     /** 系统目标刷新后复核租约，紧邻系统入口检查锁屏和代次。 */
-    fun beforeSystemEffect(
+    fun dispatchSystemEffect(
         revalidateTarget: () -> Unit = {},
         refreshSystemTarget: (() -> Unit)? = null,
         finalSystemCheck: () -> Unit = {},
-    ) {
+        submit: () -> Boolean,
+    ): Boolean {
         ensureCurrent()
         recordDispatch?.invoke()
-        try {
+        return try {
             if (recordDispatch != null) revalidateTarget()
             refreshSystemTarget?.invoke()
             if (recordDispatch != null || refreshSystemTarget != null) ensureCurrent()
             finalSystemCheck()
-            if (recordDispatch != null) ensureCurrent()
-        } catch (failure: Exception) {
-            throw rejectionBeforeSystemEffect(failure)
+            if (recordDispatch != null || effectAuthority != null) ensureCurrent()
+            val dispatch = {
+                checkOwnership()
+                systemEffectMayHaveStarted = true
+                submit()
+            }
+            effectAuthority?.submit(dispatch) ?: dispatch()
+        } catch (failure: ControlRequestException) {
+            throw rejectionBeforeSystemEffect(failure.code, failure)
+        } catch (failure: ScreenAuthorizationException) {
+            throw rejectionBeforeSystemEffect(failure.code, failure)
+        } catch (failure: ScreenOperationException) {
+            throw rejectionBeforeSystemEffect(failure.code, failure)
         }
-        systemEffectMayHaveStarted = true
     }
 
-    private fun rejectionBeforeSystemEffect(failure: Exception): Exception {
+    private fun rejectionBeforeSystemEffect(code: String, failure: RuntimeException): RuntimeException {
         // 只有持久写入后的首次检查能证明请求还未进入任何系统调用。
         if (recordDispatch == null || systemEffectMayHaveStarted) return failure
-        val code = when (failure) {
-            is ControlRequestException -> failure.code
-            is ScreenAuthorizationException -> failure.code
-            is ScreenOperationException -> failure.code
-            else -> return failure
-        }
         return ScreenEffectNotStartedException(code)
     }
 
@@ -138,87 +150,105 @@ class ScreenControlLeaseManager(
         revalidate: () -> Unit,
         recordDispatch: (() -> Unit)? = null,
         effectConfirmation: ScreenEffectConfirmation? = null,
+        effectAuthority: ScreenEffectAuthority? = null,
         action: suspend (ScreenControlLease) -> T,
     ): T {
-        require(requestId.isNotBlank())
-        // Nesting would deadlock or accidentally grant a second owner to the same action.
-        if (currentCoroutineContext()[ScreenControlLease] != null) {
-            throw ScreenOperationException("SCREEN_CONTROL_LEASE_NESTED")
-        }
+        requireAdmission(requestId)
         var heldLease: ScreenControlLease? = null
         try {
             return coroutineScope {
-                currentCoroutineContext().ensureActive()
-                val admittedRevision = synchronized(state) { revocation }
-                revalidate()
-                val now = clock()
-                require(now >= 0L)
-                if (expiresAtEpochMs <= now) throw ScreenOperationException("SCREEN_REQUEST_EXPIRED")
-                val entry = Entry(requestId, expiresAtEpochMs, timeSource.markNow(),
-                    expiresAtEpochMs - now, checkNotNull(currentCoroutineContext()[Job]), revalidate)
-                synchronized(state) {
-                    if (admittedRevision != revocation) throwFailure(lastRevocationCode)
-                    if (requestId in entries) throw ScreenOperationException("SCREEN_REQUEST_IN_PROGRESS")
-                    if (entries.size >= MAX_REQUESTS) throw ScreenOperationException("SCREEN_CONTROL_QUEUE_FULL")
-                    entries[requestId] = entry
-                }
-                var locked = false
-                var expiryJob: Job? = null
-                try {
-                    try {
-                        withTimeout(minOf(MAX_QUEUE_WAIT_MS, requestRemaining(entry)).coerceAtLeast(1L)) {
-                            ownership.lock(entry)
-                            locked = true
-                        }
-                    } catch (_: TimeoutCancellationException) {
-                        currentCoroutineContext().ensureActive()
-                        throw ScreenOperationException(if (requestRemaining(entry) <= 0L)
-                            "SCREEN_REQUEST_EXPIRED" else "SCREEN_CONTROL_QUEUE_TIMEOUT")
-                    }
-                    synchronized(state) {
-                        checkPending(entry)
-                        entry.acquiredAt = timeSource.markNow()
-                        entry.acquiredAtEpochMs = clock()
-                        entry.renewedAt = timeSource.markNow()
-                        entry.renewedAtEpochMs = clock()
-                        active = entry
-                    }
-                    val lease = ScreenControlLease(requestId, { ensureCurrent(entry) }, { heartbeat(entry) }, recordDispatch, effectConfirmation)
+                val entry = enqueue(requestId, expiresAtEpochMs, revalidate)
+                withOwnership(entry) {
+                    val lease = ScreenControlLease(requestId, { ensureCurrent(entry) }, { heartbeat(entry) },
+                        recordDispatch, effectConfirmation, effectAuthority) { synchronized(state) { checkActive(entry) } }
                     heldLease = lease
-                    expiryJob = launch {
-                        while (true) {
-                            val remaining = synchronized(state) { remaining(entry) }
-                            if (remaining <= 0L) {
-                                stop(entry, expiryCode(entry))
-                                break
-                            }
-                            delay(remaining)
-                        }
-                    }
                     withContext(lease) {
                         lease.ensureCurrent()
                         action(lease).also { if (!lease.systemEffectConfirmed) lease.ensureCurrent() }
                     }
-                } finally {
-                    expiryJob?.cancel()
-                    synchronized(state) {
-                        if (active === entry) active = null
-                        entries.remove(requestId, entry)
-                    }
-                    if (locked) ownership.unlock(entry)
                 }
             }
         } catch (cancelled: LeaseCancelled) {
             if (heldLease?.systemEffectMayHaveStarted == true) throw ScreenOperationException("SCREEN_ACTION_OUTCOME_UNKNOWN")
             throwFailure(cancelled.code)
-        } catch (failure: Exception) {
-            if (heldLease?.systemEffectMayHaveStarted == true &&
-                (failure is ScreenAuthorizationException ||
-                    failure is ScreenOperationException && failure.code in setOf(
-                        "SCREEN_REQUEST_EXPIRED", "SCREEN_CONTROL_LEASE_EXPIRED", "SCREEN_CONTROL_LEASE_INACTIVE", "SCREEN_CONTROL_CANCELLED"))) {
+        } catch (failure: ScreenAuthorizationException) {
+            if (heldLease?.systemEffectMayHaveStarted == true) throw ScreenOperationException("SCREEN_ACTION_OUTCOME_UNKNOWN")
+            throw failure
+        } catch (failure: ScreenOperationException) {
+            if (heldLease?.systemEffectMayHaveStarted == true && failure.code in setOf(
+                    "SCREEN_REQUEST_EXPIRED", "SCREEN_CONTROL_LEASE_EXPIRED", "SCREEN_CONTROL_LEASE_INACTIVE", "SCREEN_CONTROL_CANCELLED")) {
                 throw ScreenOperationException("SCREEN_ACTION_OUTCOME_UNKNOWN")
             }
             throw failure
+        }
+    }
+
+    private suspend fun requireAdmission(requestId: String) {
+        require(requestId.isNotBlank())
+        // 内层不能重复获取屏幕唯一所有权。
+        if (currentCoroutineContext()[ScreenControlLease] != null) throw ScreenOperationException("SCREEN_CONTROL_LEASE_NESTED")
+    }
+
+    private suspend fun enqueue(requestId: String, expiresAtEpochMs: Long, revalidate: () -> Unit): Entry {
+        currentCoroutineContext().ensureActive()
+        val admittedRevision = synchronized(state) { revocation }
+        revalidate()
+        val now = clock()
+        require(now >= 0L)
+        if (expiresAtEpochMs <= now) throw ScreenOperationException("SCREEN_REQUEST_EXPIRED")
+        val entry = Entry(requestId, expiresAtEpochMs, timeSource.markNow(),
+            expiresAtEpochMs - now, checkNotNull(currentCoroutineContext()[Job]), revalidate)
+        synchronized(state) {
+            if (admittedRevision != revocation) throwFailure(lastRevocationCode)
+            if (requestId in entries) throw ScreenOperationException("SCREEN_REQUEST_IN_PROGRESS")
+            if (entries.size >= MAX_REQUESTS) throw ScreenOperationException("SCREEN_CONTROL_QUEUE_FULL")
+            entries[requestId] = entry
+        }
+        return entry
+    }
+
+    private suspend fun <T> CoroutineScope.withOwnership(entry: Entry, execute: suspend () -> T): T {
+        var locked = false
+        var expiryJob: Job? = null
+        try {
+            try {
+                withTimeout(minOf(MAX_QUEUE_WAIT_MS, requestRemaining(entry)).coerceAtLeast(1L)) {
+                    ownership.lock(entry)
+                    locked = true
+                }
+            } catch (timeout: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                val code = if (requestRemaining(entry) <= 0L) "SCREEN_REQUEST_EXPIRED" else "SCREEN_CONTROL_QUEUE_TIMEOUT"
+                throw ScreenOperationException(code).apply { initCause(timeout) }
+            }
+            synchronized(state) {
+                checkPending(entry)
+                entry.acquiredAt = timeSource.markNow()
+                entry.acquiredAtEpochMs = clock()
+                entry.renewedAt = timeSource.markNow()
+                entry.renewedAtEpochMs = clock()
+                active = entry
+            }
+            expiryJob = launch { expire(entry) }
+            return execute()
+        } finally {
+            expiryJob?.cancel()
+            synchronized(state) {
+                if (active === entry) active = null
+                entries.remove(entry.requestId, entry)
+            }
+            if (locked) ownership.unlock(entry)
+        }
+    }
+
+    private suspend fun expire(entry: Entry) {
+        while (true) {
+            val remaining = synchronized(state) { remaining(entry) }
+            if (remaining <= 0L) {
+                stop(entry, expiryCode(entry))
+                return
+            }
+            delay(remaining)
         }
     }
 

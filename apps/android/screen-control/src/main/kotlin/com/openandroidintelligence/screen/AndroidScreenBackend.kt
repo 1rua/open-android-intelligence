@@ -35,11 +35,12 @@ internal data class ScreenWindowCapture(
 
 /** 系统动作入口提供最后一次目标复核，并在完整动作成功时确认。 */
 internal class ScreenDispatch(
-    private val prepare: (refreshTarget: (() -> Unit)?, checkTarget: () -> Unit) -> Unit,
+    private val dispatch: (refreshTarget: (() -> Unit)?, checkTarget: () -> Unit, submit: () -> Boolean) -> Boolean,
     val confirm: () -> Unit,
     val rechecksApplication: Boolean = false,
 ) {
-    fun before(refreshTarget: (() -> Unit)? = null, checkTarget: () -> Unit) = prepare(refreshTarget, checkTarget)
+    fun perform(refreshTarget: (() -> Unit)? = null, checkTarget: () -> Unit, submit: () -> Boolean): Boolean =
+        dispatch(refreshTarget, checkTarget, submit)
 }
 
 internal interface ScreenRuntime {
@@ -167,7 +168,7 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
                     beforeDispatch()
                     lease.ensureCurrent()
                 }
-                val dispatch = ScreenDispatch(prepare = { refreshSystemTarget, checkSystemTarget ->
+                val dispatch = ScreenDispatch(dispatch = { refreshSystemTarget, checkSystemTarget, submit ->
                     val check = if (scopedApplication == null) ::checkTarget else ::checkDisplay
                     guard(check)
                     val refresh: (() -> Unit)? = if (scopedApplication == null) refreshSystemTarget else {
@@ -182,7 +183,7 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
                             refreshSystemTarget?.invoke()
                         }
                     }
-                    lease.beforeSystemEffect(check, refresh) {
+                    lease.dispatchSystemEffect(check, refresh, finalSystemCheck = {
                         checkSystemTarget()
                         if (scopedApplication != null) {
                             // 坐标和系统导航由 Android 按当前窗口派发。最后一次授权复核后再读取窗口和焦点。
@@ -205,7 +206,7 @@ class AndroidScreenBackend internal constructor(private val runtime: ScreenRunti
                             lease.ensureCurrent()
                             if (runtime.generation() != verified.generation) throw ScreenOperationException("SCREEN_STALE_REFERENCE")
                         }
-                    }
+                    }, submit = submit)
                 }, confirm = lease::confirmSystemEffect, rechecksApplication = scopedApplication != null)
                 fun node(id: String): ScreenNode = snapshot.nodes.singleOrNull { it.nodeId == id }
                     ?.also {
