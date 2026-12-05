@@ -18,6 +18,7 @@ import com.openandroidintelligence.conversation.model.AttachmentDraft
 import com.openandroidintelligence.conversation.model.AttachmentDraftId
 import com.openandroidintelligence.conversation.model.AttachmentState
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.state.WorkbenchUiState
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -224,15 +225,15 @@ class ComposerBarSendStopTest {
         render(
             generation = GenerationState.RUNNING,
             canSend = false,
-            attachments = listOf(attachment),
-            inFlightAttachmentIds = setOf(attachment.id.value),
+            attachments = WorkbenchUiState(attachments = listOf(attachment),
+                inFlightAttachmentIds = setOf(attachment.id.value)).composerAttachments,
             onSend = { sends++ },
             onStop = { stops++ },
             onRemoveAttachment = { removals++ },
         )
 
         compose.onNodeWithContentDescription("停止生成").assertIsEnabled().performClick()
-        compose.onNodeWithContentDescription("移除附件").assertIsNotEnabled()
+        compose.onNodeWithContentDescription("移除附件").assertDoesNotExist()
 
         assertEquals(0, sends)
         assertEquals(1, stops)
@@ -344,7 +345,6 @@ class ComposerBarSendStopTest {
         generation: GenerationState,
         canSend: Boolean = false,
         attachments: List<AttachmentDraft> = emptyList(),
-        inFlightAttachmentIds: Set<String> = emptySet(),
         onRemoveAttachment: (String) -> Unit = {},
         onSend: () -> Unit = {},
         onStop: () -> Unit = {},
@@ -363,7 +363,6 @@ class ComposerBarSendStopTest {
                     onPickDocument = {},
                     onVoiceInput = {},
                     attachments = attachments,
-                    inFlightAttachmentIds = inFlightAttachmentIds,
                     onRemoveAttachment = onRemoveAttachment,
                     voiceInputEnabled = false,
                 )

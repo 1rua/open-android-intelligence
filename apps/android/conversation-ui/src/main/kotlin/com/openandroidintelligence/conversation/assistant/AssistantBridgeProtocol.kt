@@ -330,11 +330,9 @@ data class AssistantStateDto(
     val canRetryTimeline: Boolean = false,
     /** 仅供发送端分配正文，不写入助手帧。 */
     val recentLiveTurnFileChangeGenerationIds: List<String> = emptyList(),
+    /** 当前共享会话是否还有附件名额，旧帧缺省为 null。 */
+    val attachmentSlotAvailable: Boolean? = null,
 )
-
-// ---------------------------------------------------------------------------
-// 序列化
-// ---------------------------------------------------------------------------
 
 /** 把状态编码为有整帧预算的 JSON。重试使用更小的预算并省略补丁正文。 */
 fun encodeState(state: AssistantStateDto, protectedMessageId: String? = null, retry: Boolean = false): String =
@@ -357,6 +355,7 @@ internal fun stateToJson(state: AssistantStateDto): JSONObject = JSONObject().ap
     put("timeline", state.timeline.toJsonArray { entry -> entry.toJson() })
     put("timelineTruncated", state.timelineTruncated)
     put("attachments", state.attachments.toJsonArray { attachment -> attachment.toJson() })
+    state.attachmentSlotAvailable?.let { put("attachmentSlotAvailable", it) }
     writeStateDetails(state)
 }
 
@@ -412,6 +411,7 @@ private fun parseState(root: JSONObject): AssistantStateDto = AssistantStateDto(
     timeline = root.optJSONArray("timeline").objects().map { it.toTimelineEntryDto() },
     timelineTruncated = root.optBoolean("timelineTruncated", false),
     attachments = root.optJSONArray("attachments").objects().map { it.toAttachmentDto() },
+    attachmentSlotAvailable = root.opt("attachmentSlotAvailable") as? Boolean,
     notice = root.optJSONObject("notice")?.toNoticeDto(),
     appearance = root.optJSONObject("appearance")?.toAppearanceDto() ?: AssistantAppearanceDto(),
     handoff = root.optJSONObject("handoff")?.toHandoffDto(),

@@ -1,25 +1,43 @@
 package com.openandroidintelligence.conversation.workbench
 
+import android.view.View
+import android.webkit.WebSettings
+import android.webkit.WebView
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
-import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.unit.sp
+import androidx.compose.ui.unit.dp
+import androidx.core.view.allViews
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowWebView
 
 /**
  * KaTeX HTML 构建、尺寸估算与缓存的纯 JVM 单测。
@@ -35,7 +53,7 @@ class MarkdownMathTest {
         assertEquals(200f, requireNotNull(scrolled.contentBounds).right)
         assertNull(requireNotNull(parseMathMeasurement("\"320,32,320,32,0\"" )).contentBounds)
         assertNull(requireNotNull(parseMathMeasurement("\"320,32,320,32,0,NaN,0,20,25\"" )).contentBounds)
-        val html = buildKaTeXHtml("x", true, 16f, 0xFF000000.toInt(), 0xFFFF0000.toInt())
+        val html = buildKaTeXHtml("x", true, 16f, 0xFF000000.toInt())
         assertTrue(html.contains("querySelector('.katex-html')"))
         assertTrue("正文排版块从满宽外壳的直属子节点中选取", html.contains("glyph.children"))
         assertTrue("仅正文 base 参与末端测量，换行和编号不属于正文", html.contains("child.classList.contains('base')"))
@@ -55,7 +73,6 @@ class MarkdownMathTest {
             displayMode = false,
             fontSizePx = 16f,
             textColorArgb = 0xFF112233.toInt(),
-            errorColorArgb = 0xFFCC0000.toInt(),
         )
 
         assertTrue("必须引用相对路径的本地 CSS", html.contains("href=\"katex.min.css\""))
@@ -73,14 +90,12 @@ class MarkdownMathTest {
             displayMode = false,
             fontSizePx = 16f,
             textColorArgb = 0xFF000000.toInt(),
-            errorColorArgb = 0xFFCC0000.toInt(),
         )
         val blockHtml = buildKaTeXHtml(
             latex = "x",
             displayMode = true,
             fontSizePx = 18.5f,
             textColorArgb = 0xFF000000.toInt(),
-            errorColorArgb = 0xFFCC0000.toInt(),
         )
 
         assertTrue(inlineHtml.contains("displayMode:false"))
@@ -95,19 +110,21 @@ class MarkdownMathTest {
     }
 
     @Test
-    fun buildKaTeXHtmlAppliesTextAndErrorColors() {
+    fun 公式错误由原生文字接管() {
         val html = buildKaTeXHtml(
             latex = "\\frac{1}{2}",
             displayMode = true,
             fontSizePx = 16f,
             textColorArgb = 0xFF112233.toInt(),
-            errorColorArgb = 0x80FF0000.toInt(),
         )
 
         assertTrue("前景色必须来自调用方参数", html.contains("#112233"))
-        assertTrue("错误色必须来自调用方参数且保留透明度", html.contains("#FF000080"))
-        assertTrue("KaTeX 必须收到 errorColor 选项", html.contains("errorColor:\"#FF000080\""))
-        assertTrue("KaTeX 必须关闭 throwOnError", html.contains("throwOnError:false"))
+        assertTrue(html.contains("throwOnError:true"))
+        assertTrue(html.contains("catch(e){fail();}"))
+        assertTrue(html.contains("trust:function(){rejected=true;return false;}"))
+        assertTrue(html.contains("if(rejected)fail();"))
+        assertFalse(html.contains("errorColor:"))
+        assertFalse(html.contains("id=\"fallback\""))
     }
 
     @Test
@@ -118,7 +135,6 @@ class MarkdownMathTest {
             displayMode = false,
             fontSizePx = 16f,
             textColorArgb = 0xFF000000.toInt(),
-            errorColorArgb = 0xFFCC0000.toInt(),
         )
 
         // 页面自身有两个 script 标签（KaTeX + 引导脚本），LaTeX 里的注入不能新增任何标签。
@@ -137,7 +153,6 @@ class MarkdownMathTest {
             displayMode = false,
             fontSizePx = 16f,
             textColorArgb = 0xFF000000.toInt(),
-            errorColorArgb = 0xFFCC0000.toInt(),
         )
 
         assertTrue("反斜杠必须成对转义", html.contains("\\\\text{"))
@@ -282,13 +297,7 @@ class MarkdownMathTest {
 
 }
 
-/**
- * Robolectric Compose 冒烟测试：只证明公式组件在真实 Compose 组合/布局下不崩溃，
- * 且失败兜底与容器语义可被测试树检索到。
- *
- * 注意：Robolectric 的 ShadowWebView 不执行 JavaScript，也不会回调 onPageFinished，
- * 所以这里无法验证真实排版尺寸；尺寸/颜色由上面的纯 JVM HTML 测试与设备验证覆盖。
- */
+/** Robolectric 不执行 WebView 的 JavaScript，此处验证不可用和测量超时的 Compose 兜底。 */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class MarkdownMathComposeTest {
@@ -297,41 +306,133 @@ class MarkdownMathComposeTest {
     val compose = createComposeRule()
 
     @Test
-    fun mathComponentsRenderContainerOrHonestFallbackWithoutCrash() {
-        MarkdownMathSizeCache.clear()
+    fun 行间公式超时后只显示源码() {
+        val latex = "\\int_0^1 x^2\\,\\mathrm{d}x"
+        compose.mainClock.autoAdvance = false
+        compose.setContent { MaterialTheme { MarkdownMathBlock(latex) } }
+        等待公式测量超时()
 
+        compose.onNodeWithText(latex, useUnmergedTree = true).assertExists()
+        compose.onNodeWithText("公式渲染不可用", useUnmergedTree = true).assertDoesNotExist()
+        assertTrue(compose.onAllNodesWithContentDescription("公式渲染不可用").fetchSemanticsNodes().isEmpty())
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun 行内公式超时后完整源码随窄窗口正文换行() {
+        val latex = "E = mc^2 + \\frac{123456789}{987654321} + x^{2} + y^{2} + z^{2}"
+        val paragraph = "质能关系是 $latex。"
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            MaterialTheme {
+                MarkdownInlineText("质能关系是 \$${latex}\$。", defaultMarkdownColors(), modifier = Modifier.width(150.dp))
+            }
+        }
+        等待公式测量超时()
+
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText(paragraph, useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        val layout = layouts.single()
+        assertTrue("失败后公式范围应由正文绘制", layout.placeholderRects.isEmpty())
+        assertTrue("公式源码进入正文排版后应完整换行", layout.lineCount > 1)
+        assertEquals(paragraph.length, layout.getLineEnd(layout.lineCount - 1, visibleEnd = true))
+        assertFalse(layout.hasVisualOverflow)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun 同段首个行内公式失败后第二个公式仍使用原有WebView() {
+        val markdown = "正文 \$x^2\$ 和 \$y^2\$ 结尾"
+        val paragraph = "正文 x^2 和 y^2 结尾"
+        lateinit var root: View
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            root = LocalView.current
+            MaterialTheme { MarkdownInlineText(markdown, defaultMarkdownColors()) }
+        }
+        val formulas = compose.onAllNodesWithTag(MARKDOWN_MATH_INLINE_TAG, useUnmergedTree = true)
+        formulas.assertCountEquals(2)
+        val (first, second) = compose.runOnIdle {
+            val views = root.allViews.filterIsInstance<WebView>().toList()
+            val first = views.single { "x^2" in shadowOf(it).lastLoadDataWithBaseURL.data }
+            val second = views.single { "y^2" in shadowOf(it).lastLoadDataWithBaseURL.data }
+            first to second
+        }
+        val before = formulaParagraphLayout(paragraph).placeholderRects[1]
+        compose.runOnIdle {
+            requireNotNull(shadowOf(second).lastEvaluatedJavascriptCallback).onReceiveValue("\"12,18,12,18,0\"")
+            Snapshot.sendApplyNotifications()
+        }
+        compose.mainClock.advanceTimeBy(128L)
+        compose.waitForIdle()
+        val measured = formulaParagraphLayout(paragraph)
+        assertEquals(2, measured.layoutInput.placeholders.size)
+        val initialWidth = requireNotNull(before).width
+        val measuredWidth = requireNotNull(measured.placeholderRects[1]).width
+        assertTrue("第二个公式的测量宽度应小于占位估算 $initialWidth，实际 $measuredWidth", measuredWidth < initialWidth)
+
+        compose.runOnIdle {
+            requireNotNull(shadowOf(first).lastEvaluatedJavascriptCallback).onReceiveValue("\"0,0,0,0,1\"")
+            Snapshot.sendApplyNotifications()
+        }
+        compose.mainClock.advanceTimeBy(128L)
+        compose.waitForIdle()
+
+        val layout = formulaParagraphLayout(paragraph)
+        assertEquals(1, layout.layoutInput.placeholders.size)
+        assertEquals(paragraph.indexOf("y^2"), layout.layoutInput.placeholders.single().start)
+        assertTrue(requireNotNull(layout.placeholderRects.single()).width > 0f)
+        compose.runOnIdle {
+            assertSame(second, root.allViews.filterIsInstance<WebView>().single())
+            assertTrue(shadowOf(first).wasDestroyCalled())
+            assertFalse(shadowOf(second).wasDestroyCalled())
+        }
+    }
+
+    private fun formulaParagraphLayout(paragraph: String): TextLayoutResult {
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText(paragraph, useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        return layouts.single()
+    }
+
+    private fun 等待公式测量超时() {
+        compose.mainClock.advanceTimeByFrame()
+        compose.mainClock.advanceTimeBy(4_100L)
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+    }
+
+    @Test
+    @Config(shadows = [UnavailableMathWebViewShadow::class])
+    fun WebView创建失败时直接显示块与行内公式源码() {
+        val latex = "\\sqrt{2}"
+        compose.mainClock.autoAdvance = false
         compose.setContent {
             MaterialTheme {
                 Column {
-                    MarkdownMathBlock(latex = "\\frac{a}{b}", fontSize = 16.sp)
-                    MarkdownMathInline(latex = "x^2", fontSize = 16.sp, onMeasured = {})
-                    MarkdownMathFallback(latex = "\\sqrt{2}", displayMode = true, fontSize = 16.sp)
+                    MarkdownMathBlock(latex)
+                    MarkdownInlineText("正文 \$x^2\$ 结尾", defaultMarkdownColors())
                 }
             }
         }
+        repeat(3) { compose.mainClock.advanceTimeByFrame() }
+        compose.waitForIdle()
 
-        // 容器一直都在：要么装着 WebView，要么装着兜底，不允许「什么都不渲染」。
-        compose.onNodeWithTag(MARKDOWN_MATH_BLOCK_TAG).assertExists()
-        compose.onNodeWithTag(MARKDOWN_MATH_INLINE_TAG).assertExists()
-
-        // 显式渲染的兜底：等宽原始 LaTeX + 无障碍描述都要在语义树里。
-        assertTrue(
-            "兜底必须带「公式渲染不可用」的描述",
-            compose.onAllNodesWithContentDescription(MARKDOWN_MATH_UNAVAILABLE_DESCRIPTION)
-                .fetchSemanticsNodes()
-                .isNotEmpty(),
-        )
-        assertTrue(
-            "兜底必须显示原始 LaTeX",
-            compose.onAllNodesWithText("\\sqrt{2}", useUnmergedTree = true)
-                .fetchSemanticsNodes()
-                .isNotEmpty(),
-        )
-        assertTrue(
-            "兜底容器必须可被测试树找到",
-            compose.onAllNodesWithTag(MARKDOWN_MATH_FALLBACK_TAG)
-                .fetchSemanticsNodes()
-                .isNotEmpty(),
-        )
+        compose.onNodeWithTag(MARKDOWN_MATH_FALLBACK_TAG).assertExists()
+        compose.onNodeWithText(latex, useUnmergedTree = true).assertExists()
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText("正文 x^2 结尾", useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        assertTrue(layouts.single().placeholderRects.isEmpty())
+        compose.onNodeWithText("公式渲染不可用", useUnmergedTree = true).assertDoesNotExist()
     }
+}
+
+// 替换 WebView 的平台边界，模拟设备无法创建公式渲染器。
+@Implements(WebView::class)
+class UnavailableMathWebViewShadow : ShadowWebView() {
+    @Implementation
+    override fun getSettings(): WebSettings = throw IllegalStateException("测试设备 WebView 不可用")
 }

@@ -14,17 +14,14 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import com.openandroidintelligence.conversation.assistant.AssistantAttachmentDto
-import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
 import com.openandroidintelligence.conversation.workbench.AgentQuestionActionHandler
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.conversation.voice.ActiveVoiceRecording
@@ -126,7 +123,7 @@ internal fun AssistantSessionContentWithState(
     ObserveAcceptedAssistantSend(state.acceptedSendRequestId, controller, client, onExitFrozen)
     val recorder = rememberAssistantVoiceRecorder(client, context, controller, state.sessionId)
     val voiceState by recorder.state.collectAsState()
-    val attachments = rememberSyncedCompactAttachments(client, state.attachments, previews)
+    val attachments = rememberSyncedCompactAttachments(client, state.sessionId, state.attachments, previews)
     val frozenSource = frozenScreenshot?.value?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
 
     AssistantAppearanceScope(state = state, onResolvedAppearance = onResolvedAppearance) {
@@ -211,6 +208,7 @@ private fun rememberAssistantVoiceRecorder(
 @Composable
 private fun rememberSyncedCompactAttachments(
     client: AssistantBridgeClient,
+    sessionId: String?,
     wireAttachments: List<AssistantAttachmentDto>,
     previews: AssistantLocalPreviews,
 ): List<AssistantCompactAttachment> {
@@ -218,14 +216,12 @@ private fun rememberSyncedCompactAttachments(
         listOf(it.draftId, it.filename, it.mediaType, it.isImage, it.localKey)
     }
     val previewsRevision = previews.revision
-    var knownAttachmentIds by remember(client) {
-        mutableStateOf(wireAttachments.map { it.draftId }.toSet())
-    }
-    LaunchedEffect(wireAttachments) {
-        wireAttachments
-            .filter { it.isImage && it.draftId !in knownAttachmentIds }
-            .forEach { previews.adoptPendingImage(it.draftId) }
-        knownAttachmentIds = wireAttachments.map { it.draftId }.toSet()
+    val knownAttachmentIds = remember(client, sessionId, previews) { wireAttachments.mapTo(mutableSetOf()) { it.draftId } }
+    LaunchedEffect(client, sessionId, previews, wireAttachments) {
+        // 发送后隐藏的附件可能因失败回填，同会话的旧 ID 不能认领新截图。
+        wireAttachments.forEach { attachment ->
+            if (knownAttachmentIds.add(attachment.draftId) && attachment.isImage) previews.adoptPendingImage(attachment.draftId)
+        }
     }
     return remember(attachmentKeys, previews, previewsRevision) {
         wireAttachments.map { it.toCompactAttachment(previews) }
@@ -411,7 +407,7 @@ private fun AssistantFrozenSceneMount(
             client.showAdvisory(context.getString(UiR.string.assistant_selection_attachment_limit_reached))
         },
         onExitFrozen = onExitFrozen,
-        acceptsNewSelection = state.attachments.size < MAX_COMPOSER_ATTACHMENTS,
+        acceptsNewSelection = state.canAddAttachment,
     )
 }
 

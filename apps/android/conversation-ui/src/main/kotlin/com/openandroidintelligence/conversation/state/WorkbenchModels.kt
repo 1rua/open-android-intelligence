@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.state
 
 import com.openandroidintelligence.conversation.model.AgentQuestionCard
+import com.openandroidintelligence.conversation.model.AttachmentDraft
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.ComposerState
 import com.openandroidintelligence.conversation.model.ConversationFailure
@@ -140,6 +141,10 @@ data class WorkbenchUiState(
     val busyThreadIds: Set<String> = emptySet(),
     /** 正在随网关发送请求上传中的附件 ID，不再作为新输入草稿的一部分。 */
     val inFlightAttachmentIds: Set<String> = emptySet(),
+    /** 已随消息冻结或等待正式受理的本地附件，和时间线占位一起发布。 */
+    val submittedAttachmentIds: Set<String> = emptySet(),
+    /** 校验失败后沿用输入栏的重试入口，仍归属原提交。 */
+    val waitingAttachmentErrorIds: Set<String> = emptySet(),
     /** 最近一次已应用的同会话生成快照。 */
     val generationSnapshot: GenerationSnapshot? = null,
     /** 历史尚未就绪时，仍可呈现本次打开后主动发起的本地发送。 */
@@ -161,9 +166,19 @@ data class WorkbenchUiState(
         if (pendingFolderAssignments.isEmpty()) organization
         else organization.copy(assignments=organization.assignments +
             pendingFolderAssignments.filter { (id, folderId) -> id !in organization.assignments && organization.folders.any { it.folderId == folderId } })
+    private fun isEditableAttachment(draft: AttachmentDraft): Boolean =
+        draft.id.value !in submittedAttachmentIds && draft.id.value !in inFlightAttachmentIds
+
+    val editableAttachments: List<AttachmentDraft> get() = attachments.filter(::isEditableAttachment)
+    val composerAttachments: List<AttachmentDraft> get() = if (waitingAttachmentErrorIds.isEmpty()) editableAttachments
+        else attachments.filter { isEditableAttachment(it) || it.id.value in waitingAttachmentErrorIds }
+
     val canSend: Boolean get() = isOnline && sendSupported && historyHydrated &&
-        (draft.isNotBlank() || attachments.any { it.id.value !in inFlightAttachmentIds }) &&
+        (draft.isNotBlank() || attachments.any(::isEditableAttachment)) &&
         !managingThreads && !activeThreadArchived &&
         composer != ComposerState.SUBMITTING && composer != ComposerState.WAITING_ATTACHMENTS
     val activeThreadArchived: Boolean get() = (threads as? Loadable.Ready)?.value?.any { it.id.value == activeThreadId && it.archived } == true
 }
+
+internal fun WorkbenchUiState.threadTitle(threadId: String): String =
+    (threads as? Loadable.Ready)?.value?.firstOrNull { it.id.value == threadId }?.title.orEmpty()

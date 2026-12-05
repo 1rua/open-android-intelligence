@@ -14,6 +14,7 @@ import com.openandroidintelligence.conversation.assistant.AssistantSendReceiptDt
 import com.openandroidintelligence.conversation.assistant.AssistantStateDto
 import com.openandroidintelligence.conversation.assistant.AssistantWireBudget
 import com.openandroidintelligence.conversation.assistant.decodeState
+import com.openandroidintelligence.conversation.assistant.decodeTimeline
 import com.openandroidintelligence.conversation.assistant.toAssistantDto
 import com.openandroidintelligence.conversation.assistant.toDto
 import com.openandroidintelligence.conversation.model.AgentQuestionAction
@@ -144,6 +145,26 @@ class AssistantBridgeServiceTest {
         assertEquals(AttachmentLocalState.FAILED.name, dto.localState)
     }
 
+    @Test fun stateFrameSendsOnlyEditableAttachmentWhileKeepingTheSubmittedImageInTimeline() {
+        val drafts = List(MAX_COMPOSER_ATTACHMENTS) { imageDraft("draft-$it") }
+        val submitted = drafts.dropLast(1)
+        val sentImage = submitted.first()
+        val row = TimelineEntry("local_message", "user", "", true, 1L, true, null,
+            attachments = listOf(TimelineAttachment(sentImage.id.value, sentImage.filename, sentImage.mediaType)))
+        val state = WorkbenchUiState(attachments = drafts, submittedAttachmentIds = submitted.map { it.id.value }.toSet())
+
+        val (first, retry) = sendStateWithFallback(
+            AssistantStateDto(sessionReady = true), listOf(row), null,
+            workbenchState = state, attachmentSlotAvailable = false,
+        ).map { it.decodeStateFrame() }
+
+        listOf(first, retry).forEach { frame ->
+            assertEquals(listOf(drafts.last().id.value), frame.attachments.map { it.draftId })
+            assertEquals(false, frame.attachmentSlotAvailable)
+        }
+        assertEquals(listOf(sentImage.id.value), decodeTimeline(first).single().attachments.map { it.draftId })
+    }
+
     @Test fun timelineAttachmentIsNotAnImageForAudioMediaTypes() {
         val audio = TimelineAttachment(draftId = "voice-1", filename = "voice.m4a", mediaType = "audio/mp4")
         assertFalse(audio.isImage)
@@ -268,7 +289,7 @@ class AssistantBridgeServiceTest {
         }
     }
 
-    @Test fun 在线但未共享时首帧和补发帧均省略时间线问卷及补丁() {
+    @Test fun 在线但未共享时首帧和补发帧均省略会话内容与附件名额() {
         val state = AssistantStateDto(
             connected = true, sessionReady = false, sessionId = "assistant-session", canRetryTimeline = true,
             questionNavigationEpoch = 4L, agentQuestions = listOf(question("conversation")),
@@ -276,7 +297,11 @@ class AssistantBridgeServiceTest {
         )
         val entries = listOf(replyEntry())
 
-        val frames = sendStateWithFallback(state, entries, entries.single().key)
+        val frames = sendStateWithFallback(
+            state, entries, entries.single().key,
+            workbenchState = WorkbenchUiState(attachments = listOf(imageDraft("private-draft"))),
+            attachmentSlotAvailable = false,
+        )
 
         frames.map { it.decodeStateFrame() }.forEach { frame ->
             assertTrue(frame.connected)
@@ -289,6 +314,8 @@ class AssistantBridgeServiceTest {
             assertFalse(frame.agentQuestionsTruncated)
             assertNull(frame.questionNavigationEpoch)
             assertTrue(frame.turnFileChangesByGeneration.isEmpty())
+            assertTrue(frame.attachments.isEmpty())
+            assertNull(frame.attachmentSlotAvailable)
         }
     }
 
@@ -353,12 +380,27 @@ class AssistantBridgeServiceTest {
         AgentQuestionForm(questions = listOf(AgentQuestionItem("item", "Confirm conversation"))), requestedAt = 1L, canSubmit = true,
     )
 
-    private fun sendStateWithFallback(state: AssistantStateDto, entries: List<TimelineEntry>, protectedReplyId: String?): List<Message> {
+    private fun imageDraft(id: String) = AttachmentDraft(
+        AttachmentDraftId(id), "assist-screen.png", "image/png", 1, "0".repeat(64), AttachmentState.VERIFIED,
+    )
+
+    private fun sendStateWithFallback(
+        state: AssistantStateDto,
+        entries: List<TimelineEntry>,
+        protectedReplyId: String?,
+        workbenchState: WorkbenchUiState? = null,
+        attachmentSlotAvailable: Boolean? = null,
+    ): List<Message> {
         val frames = mutableListOf<Message>()
-        sendAssistantStateFrame(TOKEN, state, entries, protectedReplyId, send = {
-            frames += it
-            if (frames.size == 1) throw TransactionTooLargeException()
-        }) { error("容量受限不能移除客户端") }
+        sendAssistantStateFrame(
+            TOKEN, state, entries, protectedReplyId,
+            send = {
+                frames += it
+                if (frames.size == 1) throw TransactionTooLargeException()
+            },
+            workbenchState = workbenchState,
+            attachmentSlotAvailable = attachmentSlotAvailable,
+        ) { error("容量受限不能移除客户端") }
 
         assertEquals(2, frames.size)
         frames.forEach { frame ->

@@ -118,7 +118,6 @@ fun ComposerBar(
     recording: ActiveVoiceRecording? = null,
     onCancelRecording: () -> Unit = {},
     onFinishRecording: () -> Unit = {},
-    inFlightAttachmentIds: Set<String> = emptySet(),
     onPasteImages: ((PastedImageContent) -> Unit)? = null,
     /** Controller and conversation identity; a change discards selection, IME composition and undo. */
     editorKey: Any? = null,
@@ -133,7 +132,7 @@ fun ComposerBar(
     modelSelector: ComposerModelSelectorState? = null,
 ) {
     val running = generation == GenerationState.RUNNING || generation == GenerationState.QUEUED
-    val hasPendingAttachments = attachments.any { it.id.value !in inFlightAttachmentIds }
+    val hasPendingAttachments = attachments.isNotEmpty()
     val showBusyDeliveryChoice = running && (draft.isNotBlank() || hasPendingAttachments)
     var deliveryMode by remember(editorKey, running) { mutableStateOf(MessageDeliveryMode.STEER) }
     var showAttachmentsSheet by remember { mutableStateOf(false) }
@@ -165,7 +164,7 @@ fun ComposerBar(
         modifier = modifier,
         topSlot = {
             ComposerBarTopSlot(
-                pendingDeliveries, onRetryPendingDelivery, attachments, inFlightAttachmentIds,
+                pendingDeliveries, onRetryPendingDelivery, attachments,
                 onRemoveAttachment, onRetryAttachment, showBusyDeliveryChoice, deliveryMode,
                 onSelectDeliveryMode = { deliveryMode = it },
             )
@@ -260,7 +259,6 @@ private fun ComposerBarTopSlot(
     pendingDeliveries: List<PendingDelivery>,
     onRetryPendingDelivery: () -> Unit,
     attachments: List<AttachmentDraft>,
-    inFlightAttachmentIds: Set<String>,
     onRemoveAttachment: (String) -> Unit,
     onRetryAttachment: (String) -> Unit,
     showBusyDeliveryChoice: Boolean,
@@ -276,7 +274,6 @@ private fun ComposerBarTopSlot(
     ) {
         AttachmentDraftStrip(
             attachments = attachments,
-            inFlightAttachmentIds = inFlightAttachmentIds,
             onRemove = onRemoveAttachment,
             onRetry = onRetryAttachment,
             modifier = Modifier.padding(bottom = Dimensions.SpaceSmall),
@@ -333,7 +330,6 @@ private fun ComposerGenerationStatus(
 @Composable
 private fun AttachmentDraftStrip(
     attachments: List<AttachmentDraft>,
-    inFlightAttachmentIds: Set<String>,
     onRemove: (String) -> Unit,
     onRetry: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -347,7 +343,6 @@ private fun AttachmentDraftStrip(
                 draft,
                 onRemove = { onRemove(draft.id.value) },
                 onRetry = { onRetry(draft.id.value) },
-                removeEnabled = draft.id.value !in inFlightAttachmentIds,
             )
         }
     }

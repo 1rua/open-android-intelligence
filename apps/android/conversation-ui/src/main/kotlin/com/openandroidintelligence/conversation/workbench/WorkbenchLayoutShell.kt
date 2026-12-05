@@ -237,7 +237,7 @@ internal fun WorkbenchModalOverlays(
             containerColor = MaterialTheme.colorScheme.surface,
         ) {
             AttachmentLibraryScreen(
-                attachments = state.attachments,
+                attachments = state.composerAttachments,
                 onPickGallery = onPickGallery,
                 onPickDocument = onPickDocument,
                 onPickCamera = onPickCamera,
