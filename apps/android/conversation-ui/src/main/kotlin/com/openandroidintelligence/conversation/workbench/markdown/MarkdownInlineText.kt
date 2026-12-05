@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.workbench
 
 import android.widget.Toast
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.MaterialTheme
@@ -136,7 +137,11 @@ private fun inlineMathContent(math: InlineMathRender, density: Density, source: 
     val placeholder = with(density) {
         Placeholder(math.size.width.toSp(), math.size.height.toSp(), PlaceholderVerticalAlign.TextCenter)
     }
-    return InlineTextContent(placeholder) { math.content(streamingAtomicModifier(source, Modifier)) }
+    val width = with(density) { math.size.width.toDp() }
+    val height = with(density) { math.size.height.toDp() }
+    return InlineTextContent(placeholder) {
+        math.content(streamingAtomicModifier(source, Modifier).size(width, height))
+    }
 }
 
 private fun inlineMathSource(

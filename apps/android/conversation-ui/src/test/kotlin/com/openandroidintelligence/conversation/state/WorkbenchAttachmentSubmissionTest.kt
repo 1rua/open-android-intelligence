@@ -22,10 +22,13 @@ import com.openandroidintelligence.conversation.ports.ConversationPage
 import com.openandroidintelligence.conversation.ports.ConversationRepository
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.LocalAttachmentSelection
+import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.ports.MessageAcceptance
 import com.openandroidintelligence.conversation.ports.MessageBatch
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.PageRequest
+import com.openandroidintelligence.conversation.ports.PendingDelivery
+import com.openandroidintelligence.conversation.ports.PendingDeliveryState
 import com.openandroidintelligence.conversation.ports.PendingSubmissionIntent
 import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
@@ -149,6 +152,42 @@ class WorkbenchAttachmentSubmissionTest {
         assertEquals(0, fixture.workbench.availableAttachmentSlots)
     }
 
+    @Test fun remoteRejectionAfterProvisionalReceiptRestoresTheOriginalAttachment() = runTest {
+        val fixture = openWorkbench()
+        fixture.host.reply = { MessageAcceptance("temporary", it.clientMessageId.value, authoritative = false) }
+        val previous = fixture.stage("a", verified = true)
+        fixture.workbench.editDraft("original draft")
+        val clientId = requireNotNull(fixture.workbench.enqueueDraft())
+        runCurrent()
+        assertTrue(fixture.visibleIds.isEmpty())
+
+        fixture.workbench.editDraft("next draft")
+        val next = fixture.stage("b", verified = true)
+        fixture.host.reject(clientId)
+        runCurrent()
+
+        assertEquals(setOf(previous, next), fixture.visibleIds.toSet())
+        assertEquals("next draft", fixture.state.draft)
+        assertEquals(clientId, fixture.host.requests.single().clientMessageId.value)
+        assertTrue(fixture.uploads.released.isEmpty())
+    }
+
+    @Test fun remoteDeliveryStatusReleasesProvisionalAttachmentWithoutASeparateMessageAck() = runTest {
+        val fixture = openWorkbench()
+        fixture.host.reply = { MessageAcceptance("temporary", it.clientMessageId.value, authoritative = false) }
+        val previous = fixture.stage("a", verified = true)
+        val clientId = requireNotNull(fixture.workbench.enqueueDraft())
+        runCurrent()
+        val next = fixture.stage("b", verified = true)
+
+        fixture.host.delivered(clientId)
+        runCurrent()
+
+        assertEquals(listOf(previous), fixture.uploads.released)
+        assertEquals(listOf(next), fixture.visibleIds)
+        assertEquals(9, fixture.workbench.availableAttachmentSlots)
+    }
+
     @Test fun uploadFailureKeepsTheRetryActionAndOriginalSubmission() = runTest {
         val fixture = openWorkbench()
         val first = fixture.stage("a")
@@ -196,6 +235,26 @@ class WorkbenchAttachmentSubmissionTest {
         fixture.workbench.openThread(THREAD_ID)
         runCurrent()
         assertEquals(setOf(previous, next), fixture.visibleIds.toSet())
+    }
+
+    @Test fun failureWhileAnotherConversationIsOpenRestoresUntouchedTextWithTheAttachment() = runTest {
+        val fixture = openWorkbench()
+        val previous = fixture.stage("a", verified = true)
+        val reply = CompletableDeferred<MessageAcceptance>()
+        fixture.host.reply = { reply.await() }
+        fixture.workbench.editDraft("original draft")
+        val clientId = requireNotNull(fixture.workbench.enqueueDraft())
+        runCurrent()
+        fixture.workbench.openThread("other")
+        runCurrent()
+        reply.completeExceptionally(IllegalStateException("SEND_REJECTED"))
+        runCurrent()
+
+        fixture.workbench.openThread(THREAD_ID)
+        runCurrent()
+        assertEquals("original draft", fixture.state.draft)
+        assertEquals(listOf(previous), fixture.visibleIds)
+        assertEquals(clientId, fixture.workbench.enqueueDraft())
     }
 
     private fun TestScope.openWorkbench(): Fixture {
@@ -246,6 +305,17 @@ class WorkbenchAttachmentSubmissionTest {
 
         suspend fun accept(clientId: String) {
             events.emit(VerifiedConversationEvent.MessageAccepted("acceptance", 1L, "accepted", clientId, ConversationId(THREAD_ID)))
+        }
+
+        suspend fun reject(clientId: String) {
+            val delivery = PendingDelivery(ClientMessageId(clientId), ConversationId(THREAD_ID), "original draft", 1,
+                PendingDeliveryState.FAILED, "REMOTE_SUBMISSION_REJECTED", generationId = "generation")
+            events.emit(VerifiedConversationEvent.PendingDeliveryUpdated("rejection", 2L, delivery))
+        }
+
+        suspend fun delivered(clientId: String) {
+            events.emit(VerifiedConversationEvent.MessageStatus("delivered", 2L, ConversationId(THREAD_ID), "accepted",
+                ClientMessageId(clientId), AgentMessageStatus.DELIVERED, 1L, null, "generation"))
         }
     }
 

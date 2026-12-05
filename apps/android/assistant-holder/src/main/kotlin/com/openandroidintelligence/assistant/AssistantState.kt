@@ -12,6 +12,7 @@ import com.openandroidintelligence.conversation.assistant.decodeTimeline
 import com.openandroidintelligence.conversation.assistant.decodeTurnFileChanges
 import com.openandroidintelligence.conversation.model.AgentQuestionCard
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.state.TimelineEntry
 
@@ -73,7 +74,11 @@ internal data class AssistantState(
     /** 主进程下发的已保存外观；首帧到达前为 null，由调用方回落到本地偏好。 */
     val appearance: AssistantAppearance? = null,
     val turnFileChangesByGeneration: Map<String, TurnFileChangeSummary> = emptyMap(),
+    val attachmentSlotAvailable: Boolean? = null,
 ) {
+    /** 优先使用主进程的剩余名额，旧帧沿用可见附件数判断。 */
+    val canAddAttachment: Boolean get() = attachmentSlotAvailable ?: (attachments.size < MAX_COMPOSER_ATTACHMENTS)
+
     /**
      * 当前生成状态的强类型投影。
      *
@@ -156,6 +161,7 @@ internal fun parseAssistantState(payload: String): AssistantState? {
         timelineTruncated = dto.timelineTruncated,
         turnFileChangesByGeneration = decodeTurnFileChanges(dto),
         attachments = dto.attachments,
+        attachmentSlotAvailable = dto.attachmentSlotAvailable,
         notice = dto.notice?.message.orEmpty(),
         handoff = dto.handoff,
         // v2 服务端每帧都带 appearance；协议缺省值只在异常生产方下出现。

@@ -3,12 +3,57 @@ package com.openandroidintelligence.conversation.state
 import com.openandroidintelligence.conversation.model.AttachmentDraft
 import com.openandroidintelligence.conversation.model.AttachmentDraftId
 import com.openandroidintelligence.conversation.model.AttachmentState
+import com.openandroidintelligence.conversation.model.ClientMessageId
+import com.openandroidintelligence.conversation.model.ComposerState
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.LocalSendAtom
 import com.openandroidintelligence.conversation.model.LocalSubmissionState
 import com.openandroidintelligence.conversation.model.MessagePart
+import com.openandroidintelligence.conversation.model.TimelineAttachment
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
+import java.util.UUID
+
+internal class VoiceAttempt(var conversationId: String? = null, var requestStarted: Boolean = false)
+internal data class DraftSubmission(
+    val text: String,
+    val attachmentIds: List<String>,
+    val revision: Long,
+    val conversationId: String?,
+    val clientMessageId: String = "cm_" + UUID.randomUUID().toString(),
+    val isolatedThreadEpoch: Long? = null,
+    val voiceAttempt: VoiceAttempt? = null,
+    val delivery: MessageDeliveryMode =
+        MessageDeliveryMode.NORMAL,
+    val optimisticEntry: TimelineEntry? = null,
+    val generationBeforeSubmit: GenerationState? = null,
+    val expectedGenerationId: String? = null,
+)
+internal data class FrozenAttachmentSubmission(val submission: DraftSubmission, val attachments: Map<String, AttachmentDraft>)
+
+internal data class NativePendingSubmission(
+    val threadId: String,
+    val attachmentIds: List<String>,
+    val frozen: FrozenAttachmentSubmission? = null,
+)
+
+internal fun DraftSubmission.provisionalAttachments(threadId: String, drafts: Map<String, AttachmentDraft>): NativePendingSubmission =
+    NativePendingSubmission(threadId, attachmentIds, FrozenAttachmentSubmission(this, drafts))
+
+internal fun DraftSubmission.restorableAttachments(
+    drafts: Map<String, AttachmentDraft>, deleted: Boolean, atom: LocalSendAtom?,
+): List<AttachmentDraft> {
+    if (voiceAttempt != null || deleted || atom?.isDeleted == true) return emptyList()
+    if (atom?.submissionState == LocalSubmissionState.ACCEPTED) return emptyList()
+    return attachmentIds.mapNotNull(drafts::get)
+}
+
+internal fun WorkbenchUiState.restoreRejectedAttachmentDraft(
+    submission: DraftSubmission, restored: List<AttachmentDraft>, draftRevision: Long,
+): WorkbenchUiState = copy(
+    attachments = attachments.withRestoredAttachments(restored),
+    draft = if (draft.isEmpty() && draftRevision == submission.revision) submission.text else draft,
+)
 
 internal fun submissionAttachmentIds(waiting: List<List<String>>, provisional: List<List<String>>): Set<String> =
     (waiting.asSequence() + provisional.asSequence()).flatten().toSet()
@@ -34,10 +79,12 @@ internal fun List<AttachmentDraft>.withRestoredAttachments(drafts: Collection<At
 internal fun restoreComposerAttachments(
     saved: SavedComposerDraft?,
     threadId: String?,
+    submission: DraftSubmission,
     attachments: Collection<AttachmentDraft>,
 ): SavedComposerDraft {
-    val previous = saved ?: SavedComposerDraft(threadId, "", 0L, emptyList())
-    return previous.copy(attachments = previous.attachments.withRestoredAttachments(attachments))
+    val previous = saved ?: SavedComposerDraft(threadId, "", submission.revision, emptyList())
+    val text = if (previous.text.isEmpty() && previous.revision == submission.revision) submission.text else previous.text
+    return previous.copy(text = text, attachments = previous.attachments.withRestoredAttachments(attachments))
 }
 
 internal fun appendLocal(
@@ -61,7 +108,11 @@ internal fun MessageDeliveryMode.forGeneration(generation: GenerationState): Mes
 
 private val queueableGenerations = setOf(GenerationState.QUEUED, GenerationState.RUNNING, GenerationState.CANCEL_REQUESTED)
 
-internal fun LocalSendAtom.matchesDraftContent(text: String, remoteAttachmentIds: List<String?>): Boolean =
+internal fun LocalSendAtom.matchesFailedDraft(mode: MessageDeliveryMode, text: String, remoteAttachmentIds: List<String?>): Boolean =
+    submissionState == LocalSubmissionState.FAILED && delivery == mode && !steeringWasNotForwarded(this) &&
+        matchesDraftContent(text, remoteAttachmentIds)
+
+private fun LocalSendAtom.matchesDraftContent(text: String, remoteAttachmentIds: List<String?>): Boolean =
     parts.filterIsInstance<MessagePart.Text>().joinToString("") { it.value } == text &&
         parts.filterIsInstance<MessagePart.Attachment>().map { it.draftId.value } == remoteAttachmentIds
 
@@ -96,3 +147,19 @@ internal fun generationAfterAcceptedSubmit(current: GenerationState, statuses: L
     statuses.any { it == AgentMessageStatus.DELIVERED } || current == GenerationState.RUNNING -> GenerationState.RUNNING
     else -> GenerationState.QUEUED
 }
+
+internal fun DraftSubmission.timelineEntry(
+    timestamp: Long,
+    drafts: List<AttachmentDraft>,
+    previews: Map<String, ByteArray>,
+): TimelineEntry = TimelineEntry(
+    key = "local_$clientMessageId", sender = "user", text = text, isUser = true, timestamp = timestamp,
+    pendingAcceptance = true, batchGroupId = null, clientMessageId = ClientMessageId(clientMessageId), localPlaceholder = true,
+    attachments = drafts.map { TimelineAttachment(it.id.value, it.filename, it.mediaType, previewBytes = previews[it.id.value]) },
+)
+
+internal fun WorkbenchUiState.withFrozenDraft(entry: TimelineEntry): WorkbenchUiState = copy(
+    draft = "", draftEpoch = draftEpoch + 1, composer = ComposerState.WAITING_ATTACHMENTS, notice = null,
+    timeline = appendLocal(timeline, entry), pendingBatch = pendingBatch.filterNot { it.key == entry.key } + entry,
+    generation = if (generation == GenerationState.RUNNING) generation else GenerationState.QUEUED,
+)

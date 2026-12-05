@@ -22,7 +22,6 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import com.openandroidintelligence.conversation.assistant.AssistantAttachmentDto
-import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
 import com.openandroidintelligence.conversation.workbench.AgentQuestionActionHandler
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.conversation.voice.ActiveVoiceRecording
@@ -408,7 +407,7 @@ private fun AssistantFrozenSceneMount(
             client.showAdvisory(context.getString(UiR.string.assistant_selection_attachment_limit_reached))
         },
         onExitFrozen = onExitFrozen,
-        acceptsNewSelection = state.attachments.size < MAX_COMPOSER_ATTACHMENTS,
+        acceptsNewSelection = state.canAddAttachment,
     )
 }
 

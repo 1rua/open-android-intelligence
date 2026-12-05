@@ -28,9 +28,11 @@ internal fun sendAssistantStateFrame(
     entries: List<TimelineEntry>,
     protectedMessageId: String?,
     send: (Message) -> Unit,
+    workbenchState: WorkbenchUiState? = null,
+    attachmentSlotAvailable: Boolean? = null,
     onClientDied: () -> Unit,
 ) {
-    val state = dto.isolateConversationContent()
+    val state = dto.isolateConversationContent(workbenchState, attachmentSlotAvailable)
     val visibleEntries = if (state.sessionReady) entries else emptyList()
     try {
         val frame = AssistantStateFrames.build(token, state, visibleEntries, protectedMessageId) ?: return
@@ -52,11 +54,20 @@ internal fun sendAssistantStateFrame(
 }
 
 /** 首帧与补发帧共用同一份会话投影，未共享时丢弃残留的会话内容。 */
-private fun AssistantStateDto.isolateConversationContent(): AssistantStateDto {
+private fun AssistantStateDto.isolateConversationContent(
+    workbenchState: WorkbenchUiState?,
+    attachmentSlotAvailable: Boolean?,
+): AssistantStateDto {
     if (sessionReady) {
-        return copy(agentQuestions = agentQuestions.filter { it.conversationId == activeThread })
+        return copy(
+            attachments = workbenchState.assistantComposerAttachments(),
+            attachmentSlotAvailable = attachmentSlotAvailable,
+            agentQuestions = agentQuestions.filter { it.conversationId == activeThread },
+        )
     }
     return copy(
+        attachments = emptyList(),
+        attachmentSlotAvailable = null,
         timeline = emptyList(),
         timelineTruncated = false,
         canRetryTimeline = false,

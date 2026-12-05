@@ -1,30 +1,38 @@
 package com.openandroidintelligence.conversation.workbench
 
+import android.view.View
 import android.webkit.WebSettings
 import android.webkit.WebView
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.core.view.allViews
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.Implementation
@@ -330,6 +338,63 @@ class MarkdownMathComposeTest {
         assertTrue("公式源码进入正文排版后应完整换行", layout.lineCount > 1)
         assertEquals(paragraph.length, layout.getLineEnd(layout.lineCount - 1, visibleEnd = true))
         assertFalse(layout.hasVisualOverflow)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun 同段首个行内公式失败后第二个公式仍使用原有WebView() {
+        val markdown = "正文 \$x^2\$ 和 \$y^2\$ 结尾"
+        val paragraph = "正文 x^2 和 y^2 结尾"
+        lateinit var root: View
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            root = LocalView.current
+            MaterialTheme { MarkdownInlineText(markdown, defaultMarkdownColors()) }
+        }
+        val formulas = compose.onAllNodesWithTag(MARKDOWN_MATH_INLINE_TAG, useUnmergedTree = true)
+        formulas.assertCountEquals(2)
+        val (first, second) = compose.runOnIdle {
+            val views = root.allViews.filterIsInstance<WebView>().toList()
+            val first = views.single { "x^2" in shadowOf(it).lastLoadDataWithBaseURL.data }
+            val second = views.single { "y^2" in shadowOf(it).lastLoadDataWithBaseURL.data }
+            first to second
+        }
+        val before = formulaParagraphLayout(paragraph).placeholderRects[1]
+        compose.runOnIdle {
+            requireNotNull(shadowOf(second).lastEvaluatedJavascriptCallback).onReceiveValue("\"12,18,12,18,0\"")
+            Snapshot.sendApplyNotifications()
+        }
+        compose.mainClock.advanceTimeBy(128L)
+        compose.waitForIdle()
+        val measured = formulaParagraphLayout(paragraph)
+        assertEquals(2, measured.layoutInput.placeholders.size)
+        val initialWidth = requireNotNull(before).width
+        val measuredWidth = requireNotNull(measured.placeholderRects[1]).width
+        assertTrue("第二个公式的测量宽度应小于占位估算 $initialWidth，实际 $measuredWidth", measuredWidth < initialWidth)
+
+        compose.runOnIdle {
+            requireNotNull(shadowOf(first).lastEvaluatedJavascriptCallback).onReceiveValue("\"0,0,0,0,1\"")
+            Snapshot.sendApplyNotifications()
+        }
+        compose.mainClock.advanceTimeBy(128L)
+        compose.waitForIdle()
+
+        val layout = formulaParagraphLayout(paragraph)
+        assertEquals(1, layout.layoutInput.placeholders.size)
+        assertEquals(paragraph.indexOf("y^2"), layout.layoutInput.placeholders.single().start)
+        assertTrue(requireNotNull(layout.placeholderRects.single()).width > 0f)
+        compose.runOnIdle {
+            assertSame(second, root.allViews.filterIsInstance<WebView>().single())
+            assertTrue(shadowOf(first).wasDestroyCalled())
+            assertFalse(shadowOf(second).wasDestroyCalled())
+        }
+    }
+
+    private fun formulaParagraphLayout(paragraph: String): TextLayoutResult {
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText(paragraph, useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        return layouts.single()
     }
 
     private fun 等待公式测量超时() {

@@ -574,13 +574,14 @@ class AssistantBridgeService : Service() {
     private fun publish(client: Client, error: String? = null) {
         val access = runtime.assistantAccess()
         val controller = controllerFor(client, access)
-        val shared = controller != null
         val state = controller?.state?.value
         val retired = client.identity?.let { it != access.identity } == true
-        val connected = access.connected && !retired
         val entries = visibleTimeline(client, state)
-        val dto = buildAssistantState(client, state, shared, retired, connected, error)
-        sendAssistantStateFrame(client.token, dto, entries, client.protectedReplyId, client.reply::send) {
+        val dto = buildAssistantState(client, state, controller != null, retired, access.connected && !retired, error)
+        sendAssistantStateFrame(
+            client.token, dto, entries, client.protectedReplyId, client.reply::send,
+            workbenchState = state, attachmentSlotAvailable = controller?.let { it.availableAttachmentSlots > 0 },
+        ) {
             if (clients.remove(client.reply.binder, client)) releaseClient(client)
         }
     }
@@ -625,7 +626,6 @@ class AssistantBridgeService : Service() {
             turnFileChangesByGeneration = state?.turnFileChangesByGeneration.orEmpty()
                 .mapValues { (_, summary) -> summary.toAssistantDto() },
             recentLiveTurnFileChangeGenerationIds = state?.recentLiveTurnFileChangeGenerationIds.orEmpty(),
-            attachments = state?.takeIf { shared }.assistantComposerAttachments(),
             notice = notice,
             appearance = appearance.toAssistantDto(),
             // 交接结果随状态帧下发：浮层据此决定打开主 App 还是保留自己。
