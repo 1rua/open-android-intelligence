@@ -133,6 +133,20 @@ class WorkbenchNativeHistoryUiTest {
         compose.onNodeWithText(NO_HISTORY).assertDoesNotExist()
     }
 
+    @Config(qualifiers = "en-rUS-w411dp-h891dp-420dpi")
+    @Test
+    fun `英文历史失败页显示英文标题且能重试`() {
+        repository.replies[HISTORY] = historyNotReturned()
+        showWorkbench()
+        open(HISTORY)
+
+        compose.onNodeWithText("Unable to load").assertIsDisplayed()
+        compose.onNodeWithText("The host did not return history for this conversation.").assertDoesNotExist()
+        compose.runOnIdle { repository.replies[HISTORY] = Result.success(historyPage()) }
+        compose.onNodeWithText("Retry").assertIsDisplayed().performClick()
+        assertHistoryVisible()
+    }
+
     @Test
     fun `冷开宿主未返回历史时显示磁盘正文并可重试`() = assertColdCacheRetry(historyNotReturned(), NO_HISTORY)
 

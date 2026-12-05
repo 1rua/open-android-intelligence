@@ -65,10 +65,16 @@ class BubbleTimelineRetryTest {
         }
     }
 
-    @Test fun `气泡历史失败只显示失败标题且重试可恢复正文`() {
+    @Config(qualifiers = "zh-rCN")
+    @Test fun `气泡历史失败只显示中文失败标题且重试可恢复正文`() =
+        assertHistoryRetry("暂时无法加载", "重试")
+
+    @Config(qualifiers = "en-rUS")
+    @Test fun `气泡历史失败使用英文标题和重试按钮`() =
+        assertHistoryRetry("Unable to load", "Retry")
+
+    private fun assertHistoryRetry(title: String, retry: String) {
         val host = Host().apply { timelineFailure = IllegalStateException("REMOTE_HISTORY_NOT_RETURNED") }
-        val title = context.getString(UiR.string.common_status_load_failed)
-        val retry = context.getString(UiR.string.common_action_retry)
         withOpenBubble(host) {
             compose.onNodeWithText(title).assertIsDisplayed()
             compose.onNodeWithText("暂时无法取得内容", substring = true).assertDoesNotExist()

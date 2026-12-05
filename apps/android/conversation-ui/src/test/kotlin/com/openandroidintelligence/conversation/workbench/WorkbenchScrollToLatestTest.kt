@@ -55,9 +55,15 @@ class WorkbenchScrollToLatestTest {
         }
     }
 
-    @Test fun `历史加载失败时已受理消息和重试按钮同时可见`() {
+    @Test fun `历史加载失败时已受理消息和重试按钮同时可见`() =
+        assertSubmissionWithHistoryFailure("暂时无法加载", "重试")
+
+    @Config(qualifiers = "en-rUS-w411dp-h891dp-420dpi")
+    @Test fun `英文行内历史失败使用英文提示且保留发送回显`() =
+        assertSubmissionWithHistoryFailure("Unable to load", "Retry")
+
+    private fun assertSubmissionWithHistoryFailure(title: String, retry: String) {
         val controller = openConversation(historyFailure = "HISTORY_INCOMPLETE")
-        compose.onNodeWithText("重试").assertIsDisplayed()
         compose.runOnIdle {
             controller.editDraft("新发送的正文")
             controller.sendDraft()
@@ -65,8 +71,8 @@ class WorkbenchScrollToLatestTest {
         compose.onNodeWithTag("message-bubble:message").assertIsDisplayed()
         compose.onNodeWithText("新发送的正文").assertIsDisplayed()
         // 本次发送进入时间线后，历史失败改为行内提示。
-        compose.onNodeWithText("暂时无法加载").assertIsDisplayed()
-        compose.onNodeWithText("重试").assertIsDisplayed()
+        compose.onNodeWithText(title).assertIsDisplayed()
+        compose.onNodeWithText(retry).assertIsDisplayed()
     }
 
     @Test fun scrollingWithinALongLatestReplyKeepsTheButtonHidden() {

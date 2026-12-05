@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="conv_history_load_failed">Unable to load</string>
+    <string name="conv_history_retry">Retry</string>
     <string name="conv_history_not_returned">The host did not return history for this conversation.</string>
     <string name="conv_history_pi_bad_format">Pi history could not be displayed because its format is invalid.</string>
     <string name="conv_history_host_rejected">The host refused this history request.</string>

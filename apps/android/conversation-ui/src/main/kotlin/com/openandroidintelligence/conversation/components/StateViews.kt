@@ -53,10 +53,11 @@ fun <T> LoadableRegion(state: Loadable<T>, emptyHint: String, onRetry: () -> Uni
             )
             is Loadable.Failed -> StatusColumn(
                 icon = Icons.Default.ErrorOutline,
-                title = stringResource(UiR.string.common_status_load_failed),
+                title = stringResource(if (state.isHistoryReadFailure) UiR.string.conv_history_load_failed
+                    else UiR.string.common_status_load_failed),
                 body = if (state.isHistoryReadFailure) null else localizedLoadFailure(state.code),
                 failed = true,
-                action = if (state.retryable) stringResource(UiR.string.common_action_retry) to onRetry else null,
+                action = if (state.retryable) stringResource(state.retryLabelRes) to onRetry else null,
             )
             is Loadable.Ready -> ready(state.value)
         }
@@ -69,7 +70,7 @@ fun OpeningHistoryStatus(state: Loadable<*>, onRetry: () -> Unit, modifier: Modi
     when (state) {
         Loadable.Loading -> LinearProgressIndicator(modifier.fillMaxWidth())
         is Loadable.Failed -> Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            val title = if (state.isHistoryReadFailure) stringResource(UiR.string.common_status_load_failed)
+            val title = if (state.isHistoryReadFailure) stringResource(UiR.string.conv_history_load_failed)
                 else localizedLoadFailure(state.code)
             Text(
                 title,
@@ -78,12 +79,15 @@ fun OpeningHistoryStatus(state: Loadable<*>, onRetry: () -> Unit, modifier: Modi
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             if (state.retryable) TextButton(onClick = onRetry) {
-                Text(stringResource(UiR.string.common_action_retry))
+                Text(stringResource(state.retryLabelRes))
             }
         }
         else -> Unit
     }
 }
+
+private val Loadable.Failed.retryLabelRes: Int
+    get() = if (isHistoryReadFailure) UiR.string.conv_history_retry else UiR.string.common_action_retry
 
 @Composable
 internal fun workbenchHistoryFailureText(failure: WorkbenchHistoryFailure): String = stringResource(when (failure) {
