@@ -58,7 +58,7 @@ class CapabilityEntryNavigationTest {
         // 概览入口和插件管理按钮沿用当前生产文案。
         compose.onNodeWithText("设备能力与授权").performScrollTo().performClick()
         compose.onNodeWithTag("capability-entry:plugins").performScrollTo().performClick()
-        openCapability(KNOWN_READ, knownTitle)
+        openCapability(KNOWN_READ, "$knownTitle · 1")
         compose.onNodeWithText(manualMode).performScrollTo().assertIsDisplayed()
         compose.onNodeWithText(settingsButton).performScrollTo().assertIsDisplayed()
 
