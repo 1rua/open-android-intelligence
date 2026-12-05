@@ -12,12 +12,17 @@ import com.openandroidintelligence.conversation.remote.BackendId
 import com.openandroidintelligence.conversation.remote.EndpointKey
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.conversation.remote.RemoteServiceOrigin
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
+import com.openandroidintelligence.gateway.schema.JsonValue
 import java.io.IOException
+import kotlin.test.assertFailsWith
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -32,6 +37,8 @@ class RemoteConversationRepositoryQueueTest {
         ),
         "workspace",
     )
+
+    private val attachmentMessage = OutgoingMessage(ClientMessageId("attachment-message"), "attachment", listOf("draft-a"))
 
     @Test fun queuedAttachmentReadFailurePublishesNotSentWithoutPrompt() = runTest {
         val carrier = RepositoryTestCarrier(workspace).apply {
@@ -69,6 +76,75 @@ class RemoteConversationRepositoryQueueTest {
             assertEquals(listOf(conversationId to "draft-a"), attachmentReads)
             assertEquals("附件读取失败后未发出排队消息的 prompt", 1, carrier.prompts.size)
             assertNotSent(events, queued.clientMessageId)
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test fun subscriptionFailureWhileDrainingRetainsQueueOrderAndOriginalRequest() = runTest {
+        val wire = RepositoryTestCarrier(workspace).apply {
+            promptResult = { obj("turn" to obj("id" to "turn-${prompts.size}")) }
+        }
+        var failFollow = false
+        val requests = mutableListOf<String>()
+        val carrier = object : RemoteSessionCarrier by wire {
+            override fun sessionFollows(scope: CoroutineScope) = RemoteSessionFollows(
+                open = { wire.followWithApprovalSource(it) },
+                restoreSharedSubscriptions = { if (failFollow) throw IOException("REMOTE_STREAM_CLOSED") },
+            )
+
+            override suspend fun prompt(
+                sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?,
+            ): JsonValue {
+                requests += requestId
+                return wire.prompt(sessionId, requestId, content, model)
+            }
+        }
+        val uploadReads = mutableListOf<String>()
+        val repo = RemoteConversationRepository(carrier, workspace, backgroundScope, { conversationId }, attachmentContent = { _, draft ->
+            uploadReads += draft
+            listOf(obj("type" to "resource_link", "uri" to "file:attachment"))
+        })
+        try {
+            repo.submitMessage(conversationId, OutgoingMessage(ClientMessageId("previous"), "previous"))
+            runCurrent()
+            val queued = listOf(attachmentMessage, OutgoingMessage(ClientMessageId("later"), "later"))
+            for (message in queued) {
+                val result = repo.submitMessage(conversationId, message.copy(delivery = MessageDeliveryMode.QUEUE))
+                assertEquals(MessageDeliveryMode.QUEUE, result.delivery)
+            }
+            failFollow = true
+            wire.frames.emit(obj("method" to "turn/completed", "params" to obj(
+                "threadId" to nativeSessionId, "turn" to obj("id" to "turn-1", "status" to "completed"),
+            )))
+            runCurrent()
+            assertEquals(listOf("previous"), requests)
+            assertTrue(uploadReads.isEmpty())
+            assertEquals(queued.map { it.clientMessageId }, repo.pendingDeliveries(conversationId).map { it.clientMessageId })
+
+            failFollow = false
+            repo.retryPendingDeliveries(conversationId)
+            runCurrent()
+            assertEquals(listOf("previous", "attachment-message"), requests)
+            assertEquals(listOf("draft-a"), uploadReads)
+            assertEquals(listOf(ClientMessageId("later")), repo.pendingDeliveries(conversationId).map { it.clientMessageId })
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test fun uploadPreparationErrorIsDefiniteMessageNonDelivery() = runTest {
+        val uploadError = RemoteSessionException("REMOTE_UPLOAD_INVALID", deliveryOutcome = RemoteDeliveryOutcome.UNKNOWN)
+        val wire = RepositoryTestCarrier(workspace)
+        val repo = RemoteConversationRepository(wire, workspace, backgroundScope, { conversationId },
+            attachmentContent = { _, _ -> throw uploadError })
+        try {
+            val failure = assertFailsWith<RemoteSessionException> { repo.submitMessage(conversationId, attachmentMessage) }
+            assertSame(uploadError, failure.cause)
+            assertEquals("REMOTE_ATTACHMENT_MESSAGE_NOT_SENT:REMOTE_UPLOAD_INVALID", failure.code)
+            assertEquals(RemoteDeliveryOutcome.NOT_SENT, failure.deliveryOutcome)
+            assertEquals("REMOTE_UPLOAD_INVALID", failure.failure?.code)
+            assertTrue(wire.prompts.isEmpty())
         } finally {
             repo.close()
         }

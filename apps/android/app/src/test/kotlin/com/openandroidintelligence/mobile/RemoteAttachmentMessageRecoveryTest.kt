@@ -13,7 +13,6 @@ import com.openandroidintelligence.gateway.schema.*
 import com.openandroidintelligence.mobile.conversations.*
 import java.io.ByteArrayInputStream
 import java.io.File
-import java.io.IOException
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -57,6 +56,18 @@ class RemoteAttachmentMessageRecoveryTest {
             }
         }
         override suspend fun close() = Unit
+    }
+
+    private suspend fun assertUnsentUpload(repository: RemoteConversationRepository, thread: String, message: OutgoingMessage): String {
+        val failure = try {
+            repository.submitMessage(thread, message)
+            error("附件上传回执应丢失")
+        } catch (notSent: RemoteSessionException) {
+            notSent
+        }
+        assertEquals(RemoteDeliveryOutcome.NOT_SENT, failure.deliveryOutcome)
+        assertTrue(failure.code.startsWith("REMOTE_ATTACHMENT_MESSAGE_NOT_SENT:"))
+        return failure.code
     }
 
     @Test fun `连续两次附件回执丢失仍保留消息未发送事实且第三次原commit恢复后只发一次prompt`() = runTest {
@@ -109,15 +120,14 @@ class RemoteAttachmentMessageRecoveryTest {
         val coordinator = RemoteAttachmentCoordinator(carrier, backgroundScope, staging, recovery)
         val repository = RemoteConversationRepository(carrier, workspace, backgroundScope, { local }, coordinator::promptContent)
         val message = OutgoingMessage(ClientMessageId("original-message"), "附件只传一次", listOf("draft"))
-        val firstError = try { repository.submitMessage(local, message); error("必须响应丢失") } catch (failure: IOException) { failure.message!! }
-        assertTrue(firstError.startsWith("REMOTE_ATTACHMENT_MESSAGE_NOT_SENT:"))
+        val firstError = assertUnsentUpload(repository, local, message)
         assertEquals(0, prompts)
         fun openMirror() = EncryptedConversationMirror(context, localScope, key, UnconfinedTestDispatcher(testScheduler))
         var mirror = openMirror()
         mirror.saveSendAtoms(local, listOf(LocalSendAtom(ConversationId(local), message.clientMessageId,
             listOf(MessagePart.Text(message.text), MessagePart.Attachment(draft.id, draft.filename, draft.mediaType,
                 sizeBytes = draft.sizeBytes, sha256 = draft.sha256)), 1,
-            submissionState = LocalSubmissionState.OUTCOME_UNKNOWN, submissionErrorCode = firstError)))
+            submissionState = LocalSubmissionState.FAILED, submissionErrorCode = firstError)))
         var media = EncryptedHistoryMediaCache(context, localScope, keyProvider = key)
         coordinator.archiveSubmitted(local, "draft", media)
         fun controller(source: ConversationRepository = repository) = WorkbenchController(this, source, object : AgentCommandCatalogRepository {

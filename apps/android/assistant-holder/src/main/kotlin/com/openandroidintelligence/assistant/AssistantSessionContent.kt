@@ -123,7 +123,7 @@ internal fun AssistantSessionContentWithState(
     ObserveAcceptedAssistantSend(state.acceptedSendRequestId, controller, client, onExitFrozen)
     val recorder = rememberAssistantVoiceRecorder(client, context, controller, state.sessionId)
     val voiceState by recorder.state.collectAsState()
-    val attachments = rememberSyncedCompactAttachments(client, state.sessionId, state.attachments, previews)
+    val attachments = rememberCompactAttachments(state.attachments, previews)
     val frozenSource = frozenScreenshot?.value?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
 
     AssistantAppearanceScope(state = state, onResolvedAppearance = onResolvedAppearance) {
@@ -206,9 +206,7 @@ private fun rememberAssistantVoiceRecorder(
 }
 
 @Composable
-private fun rememberSyncedCompactAttachments(
-    client: AssistantBridgeClient,
-    sessionId: String?,
+private fun rememberCompactAttachments(
     wireAttachments: List<AssistantAttachmentDto>,
     previews: AssistantLocalPreviews,
 ): List<AssistantCompactAttachment> {
@@ -216,13 +214,6 @@ private fun rememberSyncedCompactAttachments(
         listOf(it.draftId, it.filename, it.mediaType, it.isImage, it.localKey)
     }
     val previewsRevision = previews.revision
-    val knownAttachmentIds = remember(client, sessionId, previews) { wireAttachments.mapTo(mutableSetOf()) { it.draftId } }
-    LaunchedEffect(client, sessionId, previews, wireAttachments) {
-        // 发送后隐藏的附件可能因失败回填，同会话的旧 ID 不能认领新截图。
-        wireAttachments.forEach { attachment ->
-            if (knownAttachmentIds.add(attachment.draftId) && attachment.isImage) previews.adoptPendingImage(attachment.draftId)
-        }
-    }
     return remember(attachmentKeys, previews, previewsRevision) {
         wireAttachments.map { it.toCompactAttachment(previews) }
     }
@@ -262,7 +253,6 @@ private fun BoxScope.AssistantSessionStageRouter(
             previews = previews,
             localKey = SCREEN_SELECTION_LOCAL_KEY,
             onSelectionReady = { result ->
-                previews.markPendingImage(result.localKey)
                 onSelectionReady(result)
                 onFinishSelection()
             },
@@ -399,7 +389,6 @@ private fun AssistantFrozenSceneMount(
         onRequestHandoff = onRequestHandoff,
         handoffEnabled = state.canHandoff,
         onSelectionReady = { result ->
-            previews.markPendingImage(result.localKey)
             onSelectionReady(result)
             controller.dispatch(AssistantUiEvent.ScreenSelectionCommitted)
         },

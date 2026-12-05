@@ -1,44 +1,14 @@
 package com.openandroidintelligence.conversation.state
 
-import com.openandroidintelligence.conversation.model.AttachmentDraft
-import com.openandroidintelligence.conversation.model.AttachmentDraftId
 import com.openandroidintelligence.conversation.model.AttachmentState
-import com.openandroidintelligence.conversation.model.CatalogVersion
-import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.ComposerState
-import com.openandroidintelligence.conversation.model.ConversationId
-import com.openandroidintelligence.conversation.model.SubmitIntentId
-import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
-import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
-import com.openandroidintelligence.conversation.ports.AttachmentContentSource
-import com.openandroidintelligence.conversation.ports.AttachmentDraftCoordinator
-import com.openandroidintelligence.conversation.ports.AttachmentDraftState
-import com.openandroidintelligence.conversation.ports.BatchAcceptance
-import com.openandroidintelligence.conversation.ports.CancelGenerationOutcome
-import com.openandroidintelligence.conversation.ports.CancelGenerationResult
-import com.openandroidintelligence.conversation.ports.CancelSubmissionResult
-import com.openandroidintelligence.conversation.ports.Conversation
-import com.openandroidintelligence.conversation.ports.ConversationPage
-import com.openandroidintelligence.conversation.ports.ConversationRepository
-import com.openandroidintelligence.conversation.ports.ConversationScope
-import com.openandroidintelligence.conversation.ports.LocalAttachmentSelection
-import com.openandroidintelligence.conversation.ports.AgentMessageStatus
+import com.openandroidintelligence.conversation.model.LocalSubmissionState
 import com.openandroidintelligence.conversation.ports.MessageAcceptance
-import com.openandroidintelligence.conversation.ports.MessageBatch
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
-import com.openandroidintelligence.conversation.ports.OutgoingMessage
-import com.openandroidintelligence.conversation.ports.PageRequest
-import com.openandroidintelligence.conversation.ports.PendingDelivery
 import com.openandroidintelligence.conversation.ports.PendingDeliveryState
-import com.openandroidintelligence.conversation.ports.PendingSubmissionIntent
-import com.openandroidintelligence.conversation.ports.TimelinePage
-import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -51,7 +21,7 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class WorkbenchAttachmentSubmissionTest {
     @Test fun editingNextAttachmentsDoesNotWithdrawWaitingMessage() = runTest {
-        val fixture = openWorkbench()
+        val fixture = openAttachmentWorkbench()
         val previous = fixture.stage("a")
         val clientId = fixture.workbench.enqueueDraft()
 
@@ -78,7 +48,7 @@ class WorkbenchAttachmentSubmissionTest {
     }
 
     @Test fun acceptedAttachmentsNeverReenterTheComposerDuringRelease() = runTest {
-        val fixture = openWorkbench()
+        val fixture = openAttachmentWorkbench()
         val first = fixture.stage("a", verified = true)
         val second = fixture.stage("b", verified = true)
         val deferReply = CompletableDeferred<MessageAcceptance>()
@@ -114,7 +84,7 @@ class WorkbenchAttachmentSubmissionTest {
     }
 
     @Test fun theNextSendAfterAProvisionalReceiptOnlyContainsNewAttachments() = runTest {
-        val fixture = openWorkbench()
+        val fixture = openAttachmentWorkbench()
         fixture.host.reply = { MessageAcceptance("temporary", it.clientMessageId.value, authoritative = false) }
         fixture.stage("a", verified = true)
         val previous = fixture.workbench.enqueueDraft()
@@ -130,7 +100,7 @@ class WorkbenchAttachmentSubmissionTest {
     }
 
     @Test fun failedSendRestoresOriginalAttachmentAndPreservesNextDraftAndLimit() = runTest {
-        val fixture = openWorkbench()
+        val fixture = openAttachmentWorkbench()
         val previous = fixture.stage("a", verified = true)
         val reply = CompletableDeferred<MessageAcceptance>()
         fixture.host.reply = { reply.await() }
@@ -154,7 +124,7 @@ class WorkbenchAttachmentSubmissionTest {
     }
 
     @Test fun remoteRejectionAfterProvisionalReceiptRestoresTheOriginalAttachment() = runTest {
-        val fixture = openWorkbench()
+        val fixture = openAttachmentWorkbench()
         fixture.host.reply = { MessageAcceptance("temporary", it.clientMessageId.value, authoritative = false) }
         val previous = fixture.stage("a", verified = true)
         fixture.workbench.editDraft("original draft")
@@ -174,7 +144,7 @@ class WorkbenchAttachmentSubmissionTest {
     }
 
     @Test fun remoteDeliveryStatusReleasesProvisionalAttachmentWithoutASeparateMessageAck() = runTest {
-        val fixture = openWorkbench()
+        val fixture = openAttachmentWorkbench()
         fixture.host.reply = { MessageAcceptance("temporary", it.clientMessageId.value, authoritative = false) }
         val previous = fixture.stage("a", verified = true)
         val clientId = requireNotNull(fixture.workbench.enqueueDraft())
@@ -190,7 +160,7 @@ class WorkbenchAttachmentSubmissionTest {
     }
 
     @Test fun queueReceiptKeepsAttachmentsUntilTheAgentAcceptsOrRejects() = runTest {
-        val fixture = openWorkbench()
+        val fixture = openAttachmentWorkbench()
         fixture.workbench.editDraft("current turn")
         fixture.workbench.enqueueDraft()
         runCurrent()
@@ -220,8 +190,154 @@ class WorkbenchAttachmentSubmissionTest {
         assertEquals(secondClient, fixture.workbench.enqueueDraft(MessageDeliveryMode.NORMAL))
     }
 
+    @Test fun lateQueueReceiptDoesNotHideTheAlreadyAcceptedMessage() = runTest {
+        val fixture = openAttachmentWorkbench()
+        val reply = fixture.deferQueueReceipt()
+        val attachment = fixture.stage("queued", verified = true)
+        val client = requireNotNull(fixture.workbench.enqueueDraft(MessageDeliveryMode.QUEUE))
+        runCurrent()
+        fixture.host.accept(client, messageId = "accepted-queued")
+        runCurrent()
+        assertEquals("accepted-queued", fixture.userRows.single { it.clientMessageId?.value == client }.key)
+
+        reply.complete(queueReceipt(client))
+        runCurrent()
+        val row = fixture.userRows.single { it.clientMessageId?.value == client }
+        assertEquals("accepted-queued", row.key)
+        assertFalse(row.localPlaceholder)
+        assertTrue(fixture.state.pendingDeliveries.none { it.clientMessageId.value == client })
+        assertEquals(LocalSubmissionState.ACCEPTED, fixture.persistedSubmission(client))
+        assertEquals(listOf(attachment), fixture.uploads.released)
+        assertEquals(ComposerState.EDITING, fixture.state.composer)
+    }
+
+    @Test fun lateQueueReceiptDoesNotReinsertTheAlreadyUnsentMessage() = runTest {
+        val fixture = openAttachmentWorkbench()
+        val reply = fixture.deferQueueReceipt()
+        val attachment = fixture.stage("queued", verified = true)
+        val client = requireNotNull(fixture.workbench.enqueueDraft(MessageDeliveryMode.QUEUE))
+        runCurrent()
+        fixture.host.reject(client, beforeDispatch = true)
+        runCurrent()
+        assertEquals(LocalSubmissionState.FAILED, fixture.persistedSubmission(client))
+
+        reply.complete(queueReceipt(client))
+        runCurrent()
+        assertEquals(listOf(attachment), fixture.visibleIds)
+        assertTrue(fixture.state.pendingDeliveries.none { it.clientMessageId.value == client })
+        assertEquals(LocalSubmissionState.FAILED, fixture.persistedSubmission(client))
+        assertTrue(fixture.uploads.released.isEmpty())
+        assertEquals(ComposerState.EDITING, fixture.state.composer)
+    }
+
+    @Test fun dispatchResultDoesNotRegressWhenQueueReceiptArrivesLate() = runTest {
+        for (unknown in listOf(true, false)) {
+            val fixture = openAttachmentWorkbench()
+            val reply = fixture.deferQueueReceipt()
+            val attachment = fixture.stage("queued", verified = true)
+            val client = requireNotNull(fixture.workbench.enqueueDraft(MessageDeliveryMode.QUEUE))
+            runCurrent()
+            fixture.host.deliveryState(client, PendingDeliveryState.QUEUED)
+            runCurrent()
+            if (unknown) fixture.host.deliveryState(client, PendingDeliveryState.OUTCOME_UNKNOWN, "REMOTE_SUBMISSION_OUTCOME_UNKNOWN")
+            else fixture.host.cancelBeforeDispatch(client)
+            runCurrent()
+            reply.complete(queueReceipt(client))
+            runCurrent()
+            val pending = fixture.state.pendingDeliveries.singleOrNull { it.clientMessageId.value == client }
+            assertEquals(if (unknown) PendingDeliveryState.OUTCOME_UNKNOWN else null, pending?.state)
+            assertEquals(if (unknown) LocalSubmissionState.OUTCOME_UNKNOWN else LocalSubmissionState.FAILED, fixture.persistedSubmission(client))
+            assertEquals(if (unknown) emptyList() else listOf(attachment), fixture.visibleIds)
+        }
+    }
+
+    @Test fun queuedCommitUnknownRecoversTheOriginalUploadAndMessageAfterSwitchingBack() = runTest {
+        val fixture = openAttachmentWorkbench(withMedia = true)
+        val reply = fixture.deferQueueReceipt()
+        val attachment = fixture.stage("queued", verified = true)
+        fixture.workbench.editDraft("A 的原始文件消息")
+        val client = requireNotNull(fixture.workbench.enqueueDraft(MessageDeliveryMode.QUEUE))
+        reply.complete(queueReceipt(client))
+        runCurrent()
+        fixture.workbench.openThread("other")
+        runCurrent()
+        val other = fixture.stage("other", verified = true)
+        fixture.workbench.editDraft("B 的草稿")
+        fixture.uploads.transition(attachment, AttachmentState.OUTCOME_UNKNOWN)
+        fixture.host.reject(client, beforeDispatch = true)
+        runCurrent()
+        assertEquals(listOf(other), fixture.visibleIds)
+        assertEquals("B 的草稿", fixture.state.draft)
+
+        fixture.workbench.openThread(ATTACHMENT_THREAD)
+        runCurrent()
+        assertEquals("A 的原始文件消息", fixture.state.draft)
+        assertEquals(AttachmentState.OUTCOME_UNKNOWN, fixture.state.composerAttachments.single { it.id.value == attachment }.state)
+        fixture.workbench.retryAttachment(attachment)
+        runCurrent()
+        assertEquals(listOf(ATTACHMENT_THREAD to attachment), fixture.uploads.retriedSources)
+        assertTrue(fixture.uploads.retried.isEmpty())
+        assertEquals(2, fixture.host.requests.size)
+        fixture.host.reply = { MessageAcceptance("accepted-retry", it.clientMessageId.value) }
+        assertEquals(client, fixture.workbench.enqueueDraft())
+        runCurrent()
+        assertEquals(ATTACHMENT_THREAD, fixture.host.targets.last())
+        assertEquals(client, fixture.host.requests.last().clientMessageId.value)
+        assertEquals(listOf("remote_$attachment"), fixture.host.requests.last().attachmentIds)
+    }
+
+    @Test fun historicalUnsentCodeStillRecoversTheOriginalUploadOnResend() = runTest {
+        val fixture = openAttachmentWorkbench(withMedia = true)
+        val attachment = fixture.stage("file", verified = true)
+        fixture.workbench.editDraft("原始文件")
+        fixture.host.reply = {
+            fixture.uploads.transition(attachment, AttachmentState.OUTCOME_UNKNOWN)
+            error("REMOTE_ATTACHMENT_MESSAGE_NOT_SENT:REMOTE_ATTACHMENT_OUTCOME_UNKNOWN")
+        }
+        val client = requireNotNull(fixture.workbench.enqueueDraft())
+        runCurrent()
+        assertEquals(LocalSubmissionState.FAILED, fixture.persistedSubmission(client))
+        fixture.workbench.openThread("other")
+        runCurrent()
+        fixture.workbench.openThread(ATTACHMENT_THREAD)
+        runCurrent()
+
+        fixture.workbench.retryAttachment(attachment)
+        runCurrent()
+        assertEquals(listOf(ATTACHMENT_THREAD to attachment), fixture.uploads.retriedSources)
+        fixture.host.reply = { MessageAcceptance("accepted-retry", it.clientMessageId.value) }
+        assertEquals(client, fixture.workbench.enqueueDraft())
+        runCurrent()
+        assertEquals(client, fixture.host.requests.last().clientMessageId.value)
+    }
+
+    @Test fun repeatedUnsentMessagesCanRecoverTheSameUploadAfterSwitching() = runTest {
+        val fixture = openAttachmentWorkbench(withMedia = true)
+        val attachment = fixture.stage("file", verified = true)
+        fixture.host.reply = { error("REMOTE_ATTACHMENT_MESSAGE_NOT_SENT:RPC_TIMEOUT") }
+        fixture.workbench.editDraft("first attempt")
+        val first = fixture.workbench.enqueueDraft()
+        runCurrent()
+        assertEquals(listOf(attachment), fixture.visibleIds)
+        assertTrue(fixture.userRows.flatMap { it.attachments }.isEmpty())
+        fixture.workbench.editDraft("second attempt")
+        val second = requireNotNull(fixture.workbench.enqueueDraft())
+        runCurrent()
+        assertTrue(first != second)
+        fixture.workbench.openThread("other")
+        fixture.uploads.transition(attachment, AttachmentState.OUTCOME_UNKNOWN)
+        runCurrent()
+        fixture.workbench.openThread(ATTACHMENT_THREAD)
+        runCurrent()
+        fixture.workbench.retryAttachment(attachment)
+        runCurrent()
+        assertEquals(listOf(ATTACHMENT_THREAD to attachment), fixture.uploads.retriedSources)
+        assertTrue(fixture.uploads.retried.isEmpty())
+        assertEquals(second, fixture.workbench.enqueueDraft())
+    }
+
     @Test fun undeliveredAttachmentCanRecoverItsUploadWithoutLookingUpAnUnsentMessage() = runTest {
-        val fixture = openWorkbench()
+        val fixture = openAttachmentWorkbench()
         fixture.host.reply = { MessageAcceptance("temporary", it.clientMessageId.value, authoritative = false) }
         val previous = fixture.stage("a", verified = true)
         val clientId = requireNotNull(fixture.workbench.enqueueDraft())
@@ -239,7 +355,7 @@ class WorkbenchAttachmentSubmissionTest {
     }
 
     @Test fun cancellationBeforeDispatchRestoresOnlyItsOwnAttachment() = runTest {
-        val fixture = openWorkbench()
+        val fixture = openAttachmentWorkbench()
         fixture.host.reply = { MessageAcceptance("temporary", it.clientMessageId.value, "unstarted", authoritative = false) }
         val sent = fixture.stage("a", verified = true)
         fixture.workbench.editDraft("待发送的图文")
@@ -257,30 +373,62 @@ class WorkbenchAttachmentSubmissionTest {
     }
 
     @Test fun uploadFailureKeepsTheRetryActionAndOriginalSubmission() = runTest {
-        val fixture = openWorkbench()
+        val fixture = openAttachmentWorkbench()
         val first = fixture.stage("a")
         val second = fixture.stage("b", verified = true)
         val clientId = fixture.workbench.enqueueDraft()
+        val next = fixture.stage("next", verified = true)
+        fixture.workbench.editDraft("下一条草稿")
+        val frames = mutableListOf<WorkbenchUiState>()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            fixture.workbench.state.collect { frames += it }
+        }
         fixture.uploads.transition(first, AttachmentState.RETRYABLE_FAILURE)
         runCurrent()
-        assertEquals(listOf(first), fixture.visibleIds)
-        assertEquals(AttachmentState.RETRYABLE_FAILURE, fixture.state.composerAttachments.single().state)
-        assertTrue(fixture.state.editableAttachments.isEmpty())
+        assertEquals(setOf(first, next), fixture.visibleIds.toSet())
+        assertEquals(AttachmentState.RETRYABLE_FAILURE, fixture.state.composerAttachments.single { it.id.value == first }.state)
+        assertTrue(fixture.userRows.none { it.clientMessageId?.value == clientId })
+        assertEquals(listOf(next), fixture.state.editableAttachments.map { it.id.value })
         assertTrue(fixture.host.requests.isEmpty())
         assertNull(fixture.workbench.enqueueDraft())
 
         fixture.workbench.retryAttachment(first)
         runCurrent()
         assertEquals(listOf(first), fixture.uploads.retried)
-        assertTrue(fixture.visibleIds.isEmpty())
+        assertEquals(listOf(next), fixture.visibleIds)
+        assertEquals(clientId, fixture.userRows.single().clientMessageId?.value)
         fixture.uploads.transition(first, AttachmentState.VERIFIED)
         runCurrent()
         assertEquals(clientId, fixture.host.requests.single().clientMessageId.value)
         assertEquals(listOf("remote_$first", "remote_$second"), fixture.host.requests.single().attachmentIds)
+        assertEquals("下一条草稿", fixture.state.draft)
+        assertTrue(frames.none { it.showsAttachmentInBothPlaces(first) })
+    }
+
+    @Test fun removingFailedValidationCancelsOnlyTheOriginalFrozenSubmission() = runTest {
+        val fixture = openAttachmentWorkbench()
+        val first = fixture.stage("first")
+        fixture.workbench.editDraft("原消息")
+        val clientId = fixture.workbench.enqueueDraft()
+        val next = fixture.stage("next", verified = true)
+        fixture.workbench.editDraft("")
+        fixture.uploads.transition(first, AttachmentState.RETRYABLE_FAILURE)
+        runCurrent()
+        assertEquals(setOf(first, next), fixture.visibleIds.toSet())
+        assertTrue(fixture.userRows.none { it.clientMessageId?.value == clientId })
+
+        fixture.workbench.removeAttachment(first)
+        runCurrent()
+        assertEquals(listOf(first), fixture.uploads.discarded)
+        assertEquals(listOf(next), fixture.visibleIds)
+        assertEquals("", fixture.state.draft)
+        assertEquals(ComposerState.EDITING, fixture.state.composer)
+        assertTrue(fixture.userRows.none { it.clientMessageId?.value == clientId })
+        assertTrue(fixture.host.requests.isEmpty())
     }
 
     @Test fun attachmentFailureRestoresOnlyItsOriginalConversation() = runTest {
-        val fixture = openWorkbench()
+        val fixture = openAttachmentWorkbench()
         val previous = fixture.stage("a", verified = true)
         val reply = CompletableDeferred<MessageAcceptance>()
         fixture.host.reply = { reply.await() }
@@ -290,7 +438,7 @@ class WorkbenchAttachmentSubmissionTest {
         fixture.workbench.openThread("other")
         runCurrent()
         val otherDraft = fixture.stage("c", verified = true)
-        fixture.workbench.openThread(THREAD_ID)
+        fixture.workbench.openThread(ATTACHMENT_THREAD)
         runCurrent()
         assertEquals(listOf(next), fixture.visibleIds)
         assertEquals(8, fixture.workbench.availableAttachmentSlots)
@@ -300,13 +448,13 @@ class WorkbenchAttachmentSubmissionTest {
         runCurrent()
         assertEquals(listOf(otherDraft), fixture.visibleIds)
 
-        fixture.workbench.openThread(THREAD_ID)
+        fixture.workbench.openThread(ATTACHMENT_THREAD)
         runCurrent()
         assertEquals(setOf(previous, next), fixture.visibleIds.toSet())
     }
 
     @Test fun failureWhileAnotherConversationIsOpenRestoresUntouchedTextWithTheAttachment() = runTest {
-        val fixture = openWorkbench()
+        val fixture = openAttachmentWorkbench()
         val previous = fixture.stage("a", verified = true)
         val reply = CompletableDeferred<MessageAcceptance>()
         fixture.host.reply = { reply.await() }
@@ -318,119 +466,27 @@ class WorkbenchAttachmentSubmissionTest {
         reply.completeExceptionally(IllegalStateException("SEND_REJECTED"))
         runCurrent()
 
-        fixture.workbench.openThread(THREAD_ID)
+        fixture.workbench.openThread(ATTACHMENT_THREAD)
         runCurrent()
         assertEquals("original draft", fixture.state.draft)
         assertEquals(listOf(previous), fixture.visibleIds)
         assertEquals(clientId, fixture.workbench.enqueueDraft())
     }
 
-    private fun TestScope.openWorkbench(): Fixture {
-        val host = Host()
-        val uploads = Uploads()
-        val catalog = object : AgentCommandCatalogRepository {
-            override suspend fun get(gatewayId: String, languageCode: String) =
-                AgentCommandCatalog(CatalogVersion("v1"), emptyList())
-        }
-        val workbench = WorkbenchController(workbenchTestScope(), host, catalog,
-            { ConversationScope("profile", "gateway", "account", "install") }, attachmentCoordinator = uploads,
-            replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false))
-        runCurrent()
-        workbench.openThread(THREAD_ID)
-        runCurrent()
-        return Fixture(this, workbench, host, uploads)
+    private fun WorkbenchUiState.showsAttachmentInBothPlaces(draftId: String): Boolean =
+        composerAttachments.any { it.id.value == draftId } &&
+            (displayedTimeline as? Loadable.Ready)?.value.orEmpty().any { row -> row.attachments.any { it.draftId == draftId } }
+
+    private fun AttachmentSubmissionFixture.deferQueueReceipt(): CompletableDeferred<MessageAcceptance> {
+        workbench.editDraft("当前轮次")
+        requireNotNull(workbench.enqueueDraft())
+        scope.runCurrent()
+        return CompletableDeferred<MessageAcceptance>().also { deferred -> host.reply = { deferred.await() } }
     }
 
-    private class Fixture(val scope: TestScope, val workbench: WorkbenchController, val host: Host, val uploads: Uploads) {
-        val state: WorkbenchUiState get() = workbench.state.value
-        val visibleIds: List<String> get() = state.composerAttachments.map { it.id.value }
-        val userRows: List<TimelineEntry> get() = (state.displayedTimeline as Loadable.Ready).value.filter { it.isUser }
+    private fun queueReceipt(client: String) =
+        MessageAcceptance("queued", client, delivery = MessageDeliveryMode.QUEUE, authoritative = false)
 
-        fun stage(id: String, verified: Boolean = false): String {
-            uploads.transition(id, if (verified) AttachmentState.VERIFIED else AttachmentState.UPLOADING)
-            workbench.addAttachment(LocalAttachmentSelection("$id.png", "image/png",
-                AttachmentContentSource { byteArrayOf(1).inputStream() }))
-            scope.runCurrent()
-            return id
-        }
-    }
-
-    private class Host : ConversationRepository {
-        val requests = mutableListOf<OutgoingMessage>()
-        private val events = MutableSharedFlow<VerifiedConversationEvent>(extraBufferCapacity = 1)
-        var reply: suspend (OutgoingMessage) -> MessageAcceptance = { MessageAcceptance("accepted", it.clientMessageId.value) }
-        override suspend fun listConversations(scope: ConversationScope, page: PageRequest) = ConversationPage(emptyList(), null)
-        override suspend fun createConversation(scope: ConversationScope, clientConversationId: String) =
-            Conversation(ConversationId(THREAD_ID), "", 0)
-        override suspend fun timeline(conversationId: String, page: PageRequest) = TimelinePage(emptyList(), null)
-        override suspend fun submitBatch(batch: MessageBatch): BatchAcceptance = error("UNEXPECTED_BATCH")
-        override suspend fun submitMessage(message: OutgoingMessage): MessageAcceptance {
-            requests += message
-            return reply(message)
-        }
-        override fun observeEvents(scope: ConversationScope) = events
-        override suspend fun cancelGeneration(generationId: String, requestId: String) = CancelGenerationResult(CancelGenerationOutcome.CANCELLED)
-
-        suspend fun accept(clientId: String) {
-            events.emit(VerifiedConversationEvent.MessageAccepted("acceptance", 1L, "accepted", clientId, ConversationId(THREAD_ID)))
-        }
-
-        suspend fun reject(clientId: String, beforeDispatch: Boolean = false) {
-            val code = if (beforeDispatch) "REMOTE_SUBMISSION_NOT_SENT" else "REMOTE_SUBMISSION_REJECTED"
-            val delivery = PendingDelivery(ClientMessageId(clientId), ConversationId(THREAD_ID), "original draft", 1,
-                PendingDeliveryState.FAILED, code, generationId = "generation".takeUnless { beforeDispatch })
-            events.emit(VerifiedConversationEvent.PendingDeliveryUpdated("rejection", 2L, delivery))
-        }
-
-        suspend fun cancelBeforeDispatch(clientId: String) {
-            events.emit(VerifiedConversationEvent.GenerationCancelled("cancel-before-dispatch", 2L, "unstarted",
-                ConversationId(THREAD_ID), undispatchedAttachmentClientId = ClientMessageId(clientId)))
-        }
-
-        suspend fun delivered(clientId: String) {
-            events.emit(VerifiedConversationEvent.MessageStatus("delivered", 2L, ConversationId(THREAD_ID), "accepted",
-                ClientMessageId(clientId), AgentMessageStatus.DELIVERED, 1L, null, "generation"))
-        }
-    }
-
-    private class Uploads : AttachmentDraftCoordinator {
-        private val states = mutableMapOf<String, MutableStateFlow<AttachmentDraftState>>()
-        val discarded = mutableListOf<String>()
-        val retried = mutableListOf<String>()
-        val released = mutableListOf<String>()
-        val releaseGates = mutableMapOf<String, CompletableDeferred<Unit>>()
-
-        fun transition(id: String, state: AttachmentState) {
-            val draft = AttachmentDraftState(AttachmentDraftId(id), state)
-            states.getOrPut(id) { MutableStateFlow(draft) }.value = draft
-        }
-
-        override suspend fun prepare(selection: LocalAttachmentSelection): AttachmentDraft {
-            val id = selection.filename.removeSuffix(".png")
-            val bytes = selection.contentSource.openStream().use { it.readBytes() }
-            return AttachmentDraft(AttachmentDraftId(id), selection.filename, selection.mediaType, bytes.size.toLong(),
-                "sha256:" + "0".repeat(64), states.getValue(id).value.state)
-        }
-
-        override fun observe(draftId: String) = states.getValue(draftId)
-        override fun remoteAttachmentId(draftId: String): String? = "remote_$draftId"
-        override suspend fun armSubmission(draftId: String, revision: Long) =
-            PendingSubmissionIntent(SubmitIntentId("intent-$draftId"), ClientMessageId("client-$draftId"), revision, "")
-        override suspend fun cancelSubmission(intentId: String) = CancelSubmissionResult(true)
-        override fun retry(draftId: String) {
-            retried += draftId
-            transition(draftId, AttachmentState.UPLOADING)
-        }
-        override suspend fun discard(draftId: String) {
-            discarded += draftId
-        }
-        override suspend fun releaseAfterSubmit(draftId: String) {
-            released += draftId
-            releaseGates[draftId]?.await()
-        }
-    }
-
-    private companion object {
-        const val THREAD_ID = "thread"
-    }
+    private fun AttachmentSubmissionFixture.persistedSubmission(client: String): LocalSubmissionState =
+        persistence.loadSendAtoms(ATTACHMENT_THREAD).single { it.clientMessageId.value == client }.submissionState
 }

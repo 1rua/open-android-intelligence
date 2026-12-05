@@ -155,13 +155,14 @@ class AssistantLocalPreviewsTest {
     }
 
     @Test
-    fun aPendingScreenshotMovesToTheAuthoritativeAttachmentId() {
+    fun aPendingScreenshotMovesToTheAuthoritativeIdOnlyForItsRequest() {
         val store = AssistantLocalPreviews()
-        // 圈选产物先落在本进程临时键上；权威草稿 ID 只有主进程知道。
         assertTrue(store.put("assistant-screen-selection", byteArrayOf(7, 8, 9)))
-        store.markPendingImage("assistant-screen-selection")
+        store.beginScreenImport("request-new", "assistant-screen-selection")
 
-        assertTrue("新出现的图片附件应认领这段字节", store.adoptPendingImage("draft_authoritative"))
+        store.finishScreenImport("request-other", "draft_old")
+        assertNull("其他请求不能取走本次截图", store.thumbnail("draft_old"))
+        store.finishScreenImport("request-new", "draft_authoritative")
 
         assertNull("临时键上的字节应已迁走", store.thumbnail("assistant-screen-selection"))
         assertArrayEquals(byteArrayOf(7, 8, 9), store.thumbnail("draft_authoritative"))
@@ -169,22 +170,29 @@ class AssistantLocalPreviewsTest {
     }
 
     @Test
-    fun adoptingWithoutAPendingImageChangesNothing() {
+    fun replayingACompletedRequestChangesNothing() {
         val store = AssistantLocalPreviews()
-        store.put("draft_1", byteArrayOf(1))
+        store.put("selection", byteArrayOf(1))
+        store.beginScreenImport("request-1", "selection")
+        store.finishScreenImport("request-1", "draft_1")
+        store.put("selection", byteArrayOf(2))
+        store.beginScreenImport("request-2", "selection")
 
-        assertFalse("没有待认领项时不得抢走已有缩略图", store.adoptPendingImage("draft_1"))
+        store.finishScreenImport("request-1", "draft_2")
+
         assertArrayEquals(byteArrayOf(1), store.thumbnail("draft_1"))
+        assertNull("重复回执不能拿走第二张截图", store.thumbnail("draft_2"))
     }
 
     @Test
-    fun aClosedStoreDoesNotAdoptLateScreenshots() {
+    fun aClosedStoreDoesNotAttachAScreenshotFromALateReceipt() {
         val store = AssistantLocalPreviews()
-        store.put("assistant-screen-selection", byteArrayOf(1))
-        store.markPendingImage("assistant-screen-selection")
+        store.put("selection", byteArrayOf(1))
+        store.beginScreenImport("request-1", "selection")
         store.close()
 
-        assertFalse(store.adoptPendingImage("draft_authoritative"))
+        store.finishScreenImport("request-1", "draft_authoritative")
+
         assertNull(store.thumbnail("draft_authoritative"))
     }
 }

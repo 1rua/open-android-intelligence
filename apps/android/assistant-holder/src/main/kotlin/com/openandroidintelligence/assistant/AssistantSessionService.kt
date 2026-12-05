@@ -80,8 +80,7 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
      * 会话级本地预览存储。
      *
      * 由会话持有而不是只在组合里 `remember`：拍照回调在组合之外触发，必须在位图被
-     * 编码回收**之前**把缩略图写进去。界面复用同一个实例，`adoptPendingImage` 才能把
-     * 本进程的预览改挂到主进程回传的权威附件 ID 上。
+     * 编码回收**之前**把缩略图写进去。桥接客户端收到导入结果后按请求绑定草稿 ID。
      */
     private val previews = AssistantLocalPreviews()
 
@@ -156,7 +155,7 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
     private var presented = false
 
     override fun onCreateContentView(): View {
-        val bridge = AssistantBridgeClient(context).also {
+        val bridge = AssistantBridgeClient(context, screenPreviews = previews).also {
             it.onDraftDispatched = { text -> if (text.isNotEmpty()) userHasStartedTyping = true }
             client = it
         }
@@ -655,19 +654,25 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
     /**
      * 圈选产物 → 附件。
      *
-     * 舞台已经把 PNG 写进本进程的 [AssistantLocalPreviews]（时间线据此显示缩略图）；
-     * 主进程需要的是位图本身，因此在这里解码后交给桥接层。解码失败要如实提示，
-     * 不能把"没解出来"当成已提交。
+     * 舞台已保留本地预览，解码后的位图交给桥接客户端。
      */
     private fun submitSelection(result: AssistantSelectionResult) {
-        val bitmap = runCatching {
-            android.graphics.BitmapFactory.decodeByteArray(result.pngBytes(), 0, result.byteSize)
-        }.getOrNull()
+        val bridge = client ?: return
+        val png = result.pngBytes()
+        val bitmap = try {
+            android.graphics.BitmapFactory.decodeByteArray(png, 0, png.size)
+        } catch (failure: IllegalArgumentException) {
+            AssistantDiagnostics.screenshot("selection-decode-failed", failure.javaClass.simpleName)
+            null
+        } finally {
+            png.fill(0)
+        }
         if (bitmap == null) {
-            client?.showAdvisory(context.getString(UiR.string.assistant_selection_image_decode_failed))
+            if (result.previewStored) previews.remove(result.localKey)
+            bridge.showAdvisory(context.getString(UiR.string.assistant_selection_image_decode_failed))
             return
         }
-        client?.attachScreen(bitmap)
+        bridge.attachScreen(bitmap, previewKey = result.localKey.takeIf { result.previewStored })
     }
 
     private fun closeOverlayIfAny() {
@@ -775,19 +780,14 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
     /**
      * 拍照结果 → 附件草稿。
      *
-     * 与原圈选路径保持一致：**先把缩略图写进本进程的 [AssistantLocalPreviews] 并登记为
-     * 待认领**，再把位图交给桥接编码上传。桥接在编码后会回收位图，而主进程只回传附件
-     * 元数据、不传字节——不在回收前留下预览，输入栏与发送后的时间线就只能显示
-     * 「预览不可用」。等状态帧带回权威附件 ID 时，`adoptPendingImage` 会把预览改挂过去。
+     * 位图编码后会被回收。先保存本地预览，再通过主进程的导入结果绑定草稿 ID。
      */
     private fun attachCapturedPhoto(bridge: AssistantBridgeClient, bitmap: android.graphics.Bitmap) {
         if (bitmap.isRecycled) return
-        val localKey = CAPTURE_PREVIEW_KEY
-        if (encodeCapturePreview(bitmap)?.let { previews.put(localKey, it) } == true) {
-            // 只登记**真的存下了预览**的键：没有预览却登记，会让后一张图被误认领。
-            previews.markPendingImage(localKey)
-        }
-        bridge.attachScreen(bitmap, filename = captureFilename())
+        val png = encodeCapturePreview(bitmap)
+        val previewKey = CAPTURE_PREVIEW_KEY.takeIf { previews.put(it, png) }
+        png?.fill(0)
+        bridge.attachScreen(bitmap, filename = captureFilename(), previewKey = previewKey)
     }
 
     /** 拍照附件的展示文件名：带时间戳，避免同一次会话里多张照片互相覆盖。 */

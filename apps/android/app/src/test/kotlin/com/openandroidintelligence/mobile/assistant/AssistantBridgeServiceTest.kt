@@ -1,6 +1,7 @@
 package com.openandroidintelligence.mobile.assistant
 
 import android.app.Application
+import android.graphics.Color
 import android.os.DeadObjectException
 import android.os.Message
 import android.os.Parcel
@@ -38,19 +39,58 @@ import com.openandroidintelligence.conversation.model.TimelineAttachment
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import com.openandroidintelligence.conversation.state.WorkbenchUiState
+import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 /** 验证助理状态帧投影与发送失败时的处理。 */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class AssistantBridgeServiceTest {
+
+    @Test
+    @Config(sdk = [34], application = OpenAndroidIntelligenceApplication::class)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun sameNameScreenImportsReturnTheirOwnDraftIds() = withAssistantScreenImportBridge {
+        val first = importPng("request-first", png("first", Color.RED), expectedCount = 1)
+        val second = importPng("request-second", png("second", Color.BLUE), expectedCount = 2)
+
+        assertNotEquals(first, second)
+        assertEquals(listOf(first, second), state.attachments.map { it.draftId })
+        assertEquals(listOf("assist-screen.png", "assist-screen.png"), state.attachments.map { it.filename })
+    }
+
+    @Test
+    @Config(sdk = [34], application = OpenAndroidIntelligenceApplication::class)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun invalidScreenImportReturnsFailureForItsRequestAndAddsNoDraft() = withAssistantScreenImportBridge {
+        sendScreen("invalid-image", invalidPng())
+        await { "invalid-image" in results }
+
+        assertNull(results.getValue("invalid-image").draftId)
+        assertTrue(state.attachments.isEmpty())
+        importPng("valid-image", png("valid", Color.BLUE), expectedCount = 1)
+    }
+
+    @Test
+    @Config(sdk = [34], application = OpenAndroidIntelligenceApplication::class)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun screenImportRejectedWhenAnotherImportTakesTheLastSlotReceivesFailure() = withAssistantScreenImportBridge {
+        val draftsAtCapacity = fillLastSlotWhileReadingScreen()
+        // 同时验证槽位拒绝提示，确保本次成功读到了图片字节。
+        val limitNotice = "每条消息最多添加 $MAX_COMPOSER_ATTACHMENTS 个附件"
+        await { "screen-waiting" in results && state.notice?.message?.startsWith(limitNotice) == true }
+        assertNull(results.getValue("screen-waiting").draftId)
+        assertEquals(draftsAtCapacity, state.attachments.map { it.draftId })
+    }
 
     @Test fun `只为当前会话投影可重试的事件订阅失败`() {
         val failure = ConversationStreamFailure("thread-a", ConversationFailure(ConversationFailureOrigin.LOCAL_TRANSPORT),

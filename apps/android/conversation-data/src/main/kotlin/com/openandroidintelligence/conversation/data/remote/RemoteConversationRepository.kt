@@ -649,7 +649,7 @@ class RemoteConversationRepository(
         submitMessage(activeConversationId() ?: throw RemoteSessionException("CONVERSATION_REQUIRED"), message)
     override suspend fun submitMessage(conversationId: String, message: OutgoingMessage): MessageAcceptance {
         current()
-        ensureFollow(conversationId)
+        message.ensureSubmissionFollow { ensureFollow(conversationId) }
         if (message.delivery == MessageDeliveryMode.STEER) return steerMessage(conversationId, message)
         if (message.delivery == MessageDeliveryMode.QUEUE) {
             val queuedResult = withSessionLock(conversationId) {
@@ -667,13 +667,13 @@ class RemoteConversationRepository(
             message.attachmentIds.forEach { draftId ->
                 try { addAll(attachmentContent(conversationId, draftId)) }
                 catch (failure: RemoteSessionException) {
-                    throw RemoteAttachmentNotSent(failure.code, failure)
+                    throw failure.asUnsentAttachmentMessage()
                 }
                 catch (failure: RemoteRpcException) {
-                    throw RemoteAttachmentNotSent(failure.code, failure)
+                    throw failure.asUnsentAttachmentMessage()
                 }
                 catch (failure: IOException) {
-                    throw RemoteAttachmentNotSent(failure.message, failure)
+                    throw failure.asUnsentAttachmentMessage()
                 }
             }
         }

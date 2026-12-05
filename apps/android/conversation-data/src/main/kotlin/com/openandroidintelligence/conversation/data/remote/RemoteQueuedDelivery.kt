@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.model.ConversationFailureException
 import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.ports.MessageAcceptance
@@ -8,16 +9,44 @@ import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.PendingDelivery
 import com.openandroidintelligence.conversation.ports.PendingDeliveryState
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
+import com.openandroidintelligence.gateway.remote.protocol.RemoteProtocolException
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import java.io.IOException
 import java.util.UUID
 
-/** 附件读取或上传异常发生在消息请求前，始终可以确认消息尚未发出。 */
-internal class RemoteAttachmentNotSent(code: String?, cause: Exception) :
-    IOException("REMOTE_ATTACHMENT_MESSAGE_NOT_SENT:$code", cause)
+private const val ATTACHMENT_MESSAGE_NOT_SENT = "REMOTE_ATTACHMENT_MESSAGE_NOT_SENT:"
+private const val SUBMISSION_NOT_SENT = "REMOTE_SUBMISSION_NOT_SENT"
+
+/** 订阅恢复失败时，尚未开始读取附件或派发消息。 */
+internal suspend fun OutgoingMessage.ensureSubmissionFollow(ensureFollow: suspend () -> Unit) {
+    if (attachmentIds.isEmpty()) return ensureFollow()
+    try {
+        ensureFollow()
+    } catch (failure: ConversationFailureException) {
+        throw failure.asUnsentSubmission(SUBMISSION_NOT_SENT)
+    } catch (failure: RemoteSessionException) {
+        throw failure.asUnsentSubmission(SUBMISSION_NOT_SENT)
+    } catch (failure: RemoteProtocolException) {
+        throw failure.asUnsentSubmission(SUBMISSION_NOT_SENT)
+    } catch (failure: RemoteRpcException) {
+        throw failure.asUnsentSubmission(SUBMISSION_NOT_SENT)
+    } catch (failure: IOException) {
+        throw failure.asUnsentSubmission(SUBMISSION_NOT_SENT)
+    }
+}
+
+/** 上传结果可能未知，但消息尚未派发，保留旧错误码供原上传重试。 */
+internal fun Exception.asUnsentAttachmentMessage(): RemoteSessionException =
+    asUnsentSubmission("$ATTACHMENT_MESSAGE_NOT_SENT$message")
+
+private fun Exception.asUnsentSubmission(code: String) = RemoteSessionException(
+    code, (this as? ConversationFailureException)?.failure ?: conversationFailure(), RemoteDeliveryOutcome.NOT_SENT,
+).apply { initCause(this@asUnsentSubmission) }
 
 private val generationsHoldingQueue = setOf(GenerationState.RUNNING, GenerationState.QUEUED, GenerationState.OUTCOME_UNKNOWN)
 
-/** 调用方按会话持有队列锁；队首准备失败时先结算该消息，再继续处理余项。 */
+/** 调用方按会话持有队列锁，订阅失败时保留队首，附件准备失败时只结算该条。 */
 internal suspend fun drainRemoteDeliveryQueue(
     conversationId: String,
     queue: LinkedHashMap<String, OutgoingMessage>,
@@ -30,21 +59,35 @@ internal suspend fun drainRemoteDeliveryQueue(
         try {
             submit(conversationId, next)
             return
-        } catch (failure: RemoteAttachmentNotSent) {
+        } catch (failure: RemoteSessionException) {
+            if (failure.deliveryOutcome != RemoteDeliveryOutcome.NOT_SENT) throw failure
+            if (failure.code == SUBMISSION_NOT_SENT) {
+                queue.restoreHead(next)
+                throw failure
+            }
+            if (!failure.code.startsWith(ATTACHMENT_MESSAGE_NOT_SENT)) throw failure
             reject(UnsentQueuedAttachment(conversationId, next, failure))
         }
     }
 }
 
+/** 订阅异常只暂停队列，恢复时仍从原队首开始。 */
+private fun LinkedHashMap<String, OutgoingMessage>.restoreHead(message: OutgoingMessage) = synchronized(this) {
+    val remaining = entries.filter { it.key != message.clientMessageId.value }.map { it.key to it.value }
+    clear()
+    put(message.clientMessageId.value, message)
+    putAll(remaining)
+}
+
 internal class UnsentQueuedAttachment(
     private val conversationId: String,
     private val message: OutgoingMessage,
-    private val failure: RemoteAttachmentNotSent,
+    private val failure: RemoteSessionException,
 ) {
     fun toEvent(occurredAt: Long) = VerifiedConversationEvent.PendingDeliveryUpdated(
         "queue-attachment-not-sent:${message.clientMessageId.value}:${UUID.randomUUID()}", occurredAt,
         PendingDelivery(message.clientMessageId, ConversationId(conversationId), message.text, message.attachmentIds.size,
-            PendingDeliveryState.FAILED, "REMOTE_SUBMISSION_NOT_SENT", failure = failure.cause?.conversationFailure()),
+            PendingDeliveryState.FAILED, SUBMISSION_NOT_SENT, failure = failure.failure),
     )
 }
 

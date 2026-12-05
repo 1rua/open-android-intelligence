@@ -13,10 +13,12 @@ import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.TimelineAttachment
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.ports.AttachmentDraftCoordinator
+import com.openandroidintelligence.conversation.ports.AttachmentDraftState
 import com.openandroidintelligence.conversation.ports.HistoricalMediaPort
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.ports.PendingDelivery
 import com.openandroidintelligence.conversation.ports.PendingDeliveryState
+import com.openandroidintelligence.conversation.ports.TimelineMessage
 import java.util.UUID
 
 internal class VoiceAttempt(var conversationId: String? = null, var requestStarted: Boolean = false)
@@ -34,7 +36,11 @@ internal data class DraftSubmission(
     val generationBeforeSubmit: GenerationState? = null,
     val expectedGenerationId: String? = null,
 )
-internal data class FrozenAttachmentSubmission(val submission: DraftSubmission, val attachments: Map<String, AttachmentDraft>)
+internal data class FrozenAttachmentSubmission(val submission: DraftSubmission, val attachments: Map<String, AttachmentDraft>) {
+    /** 附件回到输入栏供重试或移除时，撤下整条本地占位。 */
+    val visibleEntry: TimelineEntry?
+        get() = submission.optimisticEntry.takeUnless { attachments.values.any { it.state in ATTACHMENT_UPLOAD_ERRORS } }
+}
 
 internal data class NativePendingSubmission(
     val threadId: String,
@@ -42,15 +48,52 @@ internal data class NativePendingSubmission(
     val frozen: FrozenAttachmentSubmission? = null,
 )
 
-/** 入队回执只记录等待投递，不能覆盖先到的确定结果。 */
+/** 无错误码的未知状态是派发前的持久围栏，仍可接收入队结果。 */
+internal fun LocalSendAtom?.canApplyQueueAdmission(): Boolean {
+    if (this == null || isDeleted) return false
+    return when (submissionState) {
+        LocalSubmissionState.PREPARED, LocalSubmissionState.QUEUED -> true
+        LocalSubmissionState.OUTCOME_UNKNOWN -> submissionErrorCode == null
+        LocalSubmissionState.ACCEPTED, LocalSubmissionState.FAILED -> false
+    }
+}
+
 internal fun LocalSendAtom?.withQueueAdmission(): LocalSendAtom? = this
-    ?.takeUnless { it.submissionState == LocalSubmissionState.ACCEPTED || it.isDeleted || isConfirmedNotDelivered(it) }
+    ?.takeIf { it.canApplyQueueAdmission() }
     ?.copy(submissionState = LocalSubmissionState.QUEUED, submissionErrorCode = null)
 
 internal fun DraftSubmission.queuedDelivery(threadId: String, attachmentCount: Int) = PendingDelivery(
     clientMessageId = ClientMessageId(clientMessageId), conversationId = ConversationId(threadId),
     text = text, attachmentCount = attachmentCount, state = PendingDeliveryState.QUEUED,
 )
+
+internal inline fun WorkbenchUiState.withQueueReceipt(
+    queued: PendingDelivery, admitted: Boolean, atom: LocalSendAtom?, ownsComposer: Boolean,
+    render: (List<TimelineEntry>, List<PendingDelivery>) -> List<TimelineEntry>,
+): WorkbenchUiState {
+    val withoutClient = pendingDeliveries.withoutClient(queued.clientMessageId)
+    val deliveries = when {
+        admitted -> withoutClient + queued
+        atom?.submissionState == LocalSubmissionState.ACCEPTED || atom?.isDeleted == true || isConfirmedNotDelivered(atom) -> withoutClient
+        else -> pendingDeliveries
+    }
+    val pending = pendingBatch.filterNot { it.clientMessageId == queued.clientMessageId }
+    return copy(
+        composer = if (composer == ComposerState.SUBMITTING && ownsComposer) ComposerState.EDITING else composer,
+        timeline = if (timeline.isTimelinePublished()) Loadable.Ready(render(pending, deliveries)) else timeline,
+        pendingBatch = pending,
+        pendingDeliveries = deliveries,
+        notice = if (admitted) null else notice,
+    )
+}
+
+internal fun List<PendingDelivery>.withoutClient(clientId: ClientMessageId?): List<PendingDelivery> =
+    if (clientId == null) this else filterNot { it.clientMessageId == clientId }
+
+/** 确定未送达的原件归可恢复草稿，保留时间线上的失败事实和持久附件记录。 */
+internal fun TimelineMessage.withoutReturnedAttachments(atom: LocalSendAtom?): TimelineMessage =
+    if (localPlaceholder && isConfirmedNotDelivered(atom)) copy(parts = parts.filterNot { it is MessagePart.Attachment })
+    else this
 
 /** 附件准备已结束时，用时间线和草稿承载失败，无需保留待出队按钮。 */
 internal fun PendingDelivery.isTerminalAttachmentDelivery(): Boolean = state == PendingDeliveryState.FAILED &&
@@ -70,6 +113,25 @@ internal suspend fun AttachmentDraftCoordinator.retryAttachmentSource(
         ensureSubmittedSource(threadId, draftId, media)
     }
     retry(draftId)
+}
+
+internal class LocalArchiveFailure(cause: Throwable) : Exception("LOCAL_SAVE_FAILED:${errorCodeOf(cause)}", cause)
+
+/** 沿用原消息的附件顺序，并在新引用写回前核对原件完整性。 */
+internal suspend fun AttachmentDraftCoordinator.recoverSubmittedParts(
+    threadId: String, oldParts: List<MessagePart.Attachment>, frozenIds: List<String>, media: HistoricalMediaPort,
+): List<Pair<String, MessagePart.Attachment>> = oldParts.mapIndexed { index, part ->
+    val localId = frozenIds.getOrNull(index) ?: restoredDrafts().firstOrNull {
+        remoteAttachmentId(it.id.value) == part.draftId.value
+    }?.id?.value ?: media.submittedDraftIds(threadId, part.draftId.value).firstOrNull()
+        ?: throw LocalArchiveFailure(IllegalStateException("ATTACHMENT_RECOVERY_UNAVAILABLE"))
+    val draft = retrySubmittedSource(threadId, localId, media)
+    val hash = draft.sha256.removePrefix("sha256:")
+    check(part.sizeBytes?.let { it == draft.sizeBytes } != false && part.sha256?.removePrefix("sha256:")?.let { it == hash } != false) {
+        "ATTACHMENT_SNAPSHOT_CHANGED"
+    }
+    val remoteId = remoteAttachmentId(localId) ?: error("ATTACHMENT_NOT_VERIFIED")
+    localId to verifiedAttachmentPart(remoteId, part.filename, part.mediaType, draft)
 }
 
 internal fun DraftSubmission.provisionalAttachments(threadId: String, drafts: Map<String, AttachmentDraft>): NativePendingSubmission =
@@ -104,6 +166,21 @@ internal val ATTACHMENT_UPLOAD_ERRORS = setOf(
     AttachmentState.RETRYABLE_FAILURE, AttachmentState.TERMINAL_FAILURE,
     AttachmentState.CANCELLED, AttachmentState.OUTCOME_UNKNOWN,
 )
+
+internal fun AttachmentDraft.withUploadState(update: AttachmentDraftState): AttachmentDraft = copy(
+    state = update.state, progress = update.progress,
+    transferredBytes = update.transferredBytes, totalBytes = update.totalBytes, errorMessage = update.errorMessage,
+)
+
+/** 同一次状态发布切换失败附件的输入栏与时间线位置。 */
+internal inline fun WorkbenchUiState.withWaitingAttachmentRow(
+    frozen: FrozenAttachmentSubmission, render: (List<TimelineEntry>, List<PendingDelivery>) -> List<TimelineEntry>,
+): WorkbenchUiState {
+    val key = frozen.submission.optimisticEntry?.key ?: return this
+    val pending = pendingBatch.filterNot { it.key == key } + listOfNotNull(frozen.visibleEntry)
+    return copy(pendingBatch = pending, timeline = if (timeline.isTimelinePublished())
+        Loadable.Ready(render(pending, pendingDeliveries)) else timeline)
+}
 
 internal fun List<AttachmentDraft>.withoutAttachmentIds(ids: Collection<String>): List<AttachmentDraft> =
     if (ids.isEmpty()) this else filterNot { it.id.value in ids }
@@ -150,8 +227,15 @@ internal fun List<LocalSendAtom>.matchFailedAttachmentDraft(
     return singleOrNull { it.matchesFailedDraft(mode, text, remoteIds) }
 }
 
+/** 多条未发送消息可引用同一上传，这里只恢复原上传，重发时仍按正文和附件认领原消息。 */
+internal fun List<LocalSendAtom>.matchUnsentAttachment(reference: String): LocalSendAtom? = asSequence()
+    .filter { isConfirmedNotDelivered(it) }
+    .filter { atom -> atom.parts.any { it is MessagePart.Attachment && it.draftId.value == reference } }
+    .maxByOrNull { it.timestamp }
+
 private fun LocalSendAtom.matchesFailedDraft(mode: MessageDeliveryMode, text: String, remoteAttachmentIds: List<String?>): Boolean =
-    submissionState == LocalSubmissionState.FAILED && matchesRetryMode(mode) && !steeringWasNotForwarded(this) &&
+    (submissionState == LocalSubmissionState.FAILED || isConfirmedNotDelivered(this)) &&
+        matchesRetryMode(mode) && !steeringWasNotForwarded(this) &&
         matchesDraftContent(text, remoteAttachmentIds)
 
 private fun LocalSendAtom.matchesRetryMode(mode: MessageDeliveryMode): Boolean =
@@ -163,7 +247,7 @@ private fun canRetryAttachmentMode(original: MessageDeliveryMode, mode: MessageD
 /** 仅在原消息确定未派发时允许调整投递方式并保留客户端消息身份。 */
 internal fun DraftSubmission.canRetryWith(mode: MessageDeliveryMode, revision: Long, atom: LocalSendAtom?): Boolean {
     if (atom?.isDeleted == true || steeringWasNotForwarded(atom) || !canRetryAttachmentMode(delivery, mode, atom)) return false
-    if (atom?.submissionState != LocalSubmissionState.OUTCOME_UNKNOWN) return true
+    if (atom?.submissionState != LocalSubmissionState.OUTCOME_UNKNOWN || isConfirmedNotDelivered(atom)) return true
     return delivery == MessageDeliveryMode.NORMAL && this.revision == revision
 }
 
@@ -193,11 +277,17 @@ internal fun steeringWasNotForwarded(atom: LocalSendAtom?): Boolean =
 
 internal fun isConfirmedNotDelivered(atom: LocalSendAtom?): Boolean {
     val code = atom?.submissionErrorCode ?: return false
-    return code.startsWith("REMOTE_ATTACHMENT_MESSAGE_NOT_SENT:") ||
-        (atom.submissionState == LocalSubmissionState.FAILED &&
-            (code == "REMOTE_SUBMISSION_NOT_SENT" || code == "REMOTE_SUBMISSION_REJECTED"))
+    if (code.isUploadNotSentCode()) return true
+    return atom.submissionState == LocalSubmissionState.FAILED && isConfirmedDeliveryFailureCode(code)
 }
 
+private fun String.isUploadNotSentCode(): Boolean = startsWith("REMOTE_ATTACHMENT_MESSAGE_NOT_SENT:")
+
+internal fun isConfirmedUnsentCode(code: String): Boolean =
+    code == "REMOTE_SUBMISSION_NOT_SENT" || code.isUploadNotSentCode()
+
+internal fun isConfirmedDeliveryFailureCode(code: String): Boolean =
+    isConfirmedUnsentCode(code) || code == "REMOTE_SUBMISSION_REJECTED"
 
 internal fun generationAfterAcceptedSubmit(current: GenerationState, statuses: List<AgentMessageStatus?>): GenerationState = when {
     current in terminalGenerations -> current
@@ -217,8 +307,9 @@ internal fun DraftSubmission.timelineEntry(
     attachments = drafts.map { TimelineAttachment(it.id.value, it.filename, it.mediaType, previewBytes = previews[it.id.value]) },
 )
 
-internal fun WorkbenchUiState.withFrozenDraft(entry: TimelineEntry): WorkbenchUiState = copy(
+internal fun WorkbenchUiState.withFrozenDraft(entry: TimelineEntry?): WorkbenchUiState = copy(
     draft = "", draftEpoch = draftEpoch + 1, composer = ComposerState.WAITING_ATTACHMENTS, notice = null,
-    timeline = appendLocal(timeline, entry), pendingBatch = pendingBatch.filterNot { it.key == entry.key } + entry,
+    timeline = entry?.let { appendLocal(timeline, it) } ?: timeline,
+    pendingBatch = entry?.let { row -> pendingBatch.filterNot { it.key == row.key } + row } ?: pendingBatch,
     generation = if (generation == GenerationState.RUNNING) generation else GenerationState.QUEUED,
 )

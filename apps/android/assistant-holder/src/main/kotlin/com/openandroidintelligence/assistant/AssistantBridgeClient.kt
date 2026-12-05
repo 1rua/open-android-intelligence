@@ -14,7 +14,6 @@ import android.os.Messenger
 import android.os.ParcelFileDescriptor
 import android.os.TransactionTooLargeException
 import com.openandroidintelligence.ui.resources.R as UiR
-import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_ALLOWED_KEYS
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSION
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_QUESTION_COMMAND
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_QUESTION_PAYLOAD_KEY
@@ -25,6 +24,7 @@ import com.openandroidintelligence.conversation.model.AgentQuestionAction
 import com.openandroidintelligence.conversation.model.AgentQuestionId
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
+import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -40,12 +40,17 @@ import kotlinx.coroutines.flow.asStateFlow
  * - 屏幕附件编码继续交给 [encodeAssistantScreen]，管道写入与超时看门狗原样保留；
  * - 不初始化 Gateway、不持有凭据：助理进程只是呈现客户端。
  *
- * [state] 是唯一对外状态；Compose 直接收集它，测试也只需要这一个出口。
+ * Compose 收集 [state]，截图导入结果直接写入会话的本地预览。
  */
 internal class AssistantBridgeClient(
     internal val context: Context,
     private val mainHandler: Handler = Handler(Looper.getMainLooper()),
 ) {
+    constructor(context: Context, screenPreviews: AssistantLocalPreviews) : this(context) {
+        this.screenPreviews = screenPreviews
+    }
+
+    private var screenPreviews: AssistantLocalPreviews? = null
     private val current = MutableStateFlow(AssistantState())
 
     val state: StateFlow<AssistantState> = current.asStateFlow()
@@ -94,22 +99,35 @@ internal class AssistantBridgeClient(
             if (disposed || generation != receiverGeneration) return@Handler true
             // 协议版本不符的消息整条丢弃：宁可停在上一帧，也不误解一次未知格式。
             if (message.data.getInt("version") != ASSISTANT_BRIDGE_VERSION) return@Handler true
+            if (receiveScreenImport(message.data)) return@Handler true
             val published = message.data.getString("state") ?: return@Handler true
             val parsed = parseAssistantState(published) ?: return@Handler true
             // 状态帧按 revision 单调递增；旧帧晚到不能把界面倒退回去。
             // 首帧无条件接受：服务端首个 revision 是 1，本地从 0 起算。
             if (lastRevision != 0L && parsed.revision <= lastRevision) return@Handler true
-            // token 只随**合法帧**更新：坏帧不能把后续命令的凭据换成一个未知值。
-            val previousToken = token
-            message.data.getString("token")?.let { token = it }
             lastRevision = parsed.revision
-            applySessionState(parsed, bridgeTokenChanged = token != previousToken)
+            applySessionState(parsed, bridgeTokenChanged = updateFrameToken(message.data))
             // 首帧带回 token 后，把绑定前声明的可见性补发一次：主进程要等确认
             // 客户端仍在展示该会话后才抑制原生气泡。已经发过就不用重复。
             replayPresenceIfNeeded()
             true
         },
     )
+
+    private fun receiveScreenImport(body: Bundle): Boolean {
+        val result = AssistantScreenImportIpc.readResult(body, token, lastKnownSessionId) ?: return false
+        screenPreviews?.finishScreenImport(result.request.requestId, result.draftId)
+        return true
+    }
+
+    /** 只从合法的新状态帧更新凭据。 */
+    private fun updateFrameToken(body: Bundle): Boolean {
+        val newToken = body.getString("token") ?: return false
+        if (newToken == token) return false
+        token = newToken
+        screenPreviews?.clearPendingScreenImports()
+        return true
+    }
 
     private fun applySessionState(parsed: AssistantState, bridgeTokenChanged: Boolean) {
         val previous = current.value
@@ -203,6 +221,7 @@ internal class AssistantBridgeClient(
     }
 
     private fun clearSessionEdits() {
+        screenPreviews?.clearPendingScreenImports()
         pendingSend = null
         localDraft = null
         lastEchoedDraft = null
@@ -221,6 +240,7 @@ internal class AssistantBridgeClient(
             // 新连接在主进程侧是从 `visible=false` 开始的，可见性也要重发。
             lastRevision = 0L
             token = null
+            screenPreviews?.clearPendingScreenImports()
             receiver = createReceiver(++receiverGeneration)
             sentPresence = null
             command(COMMAND_CONNECT)
@@ -470,68 +490,32 @@ internal class AssistantBridgeClient(
         current.value = current.value.copy(advisory = restored)
     }
 
-    /**
-     * 接管所选位图；编码线程完成后会回收它。
-     *
-     * 没有当前绑定、已关闭或未连接时立即回收并丢弃：绝不把附件塞进别人的会话。
-     */
-    fun attachScreen(bitmap: Bitmap, filename: String = SCREEN_ATTACHMENT_FILENAME) {
+    /** 接管所选位图，并在编码前把已有本地预览交给本次导入请求。 */
+    fun attachScreen(bitmap: Bitmap, filename: String = AssistantScreenImportIpc.DEFAULT_FILENAME, previewKey: String? = null) {
         val expectedBridge = bridge
         val expectedToken = token
-        if (!canSendAttachment(expectedBridge, expectedToken)) {
+        val sessionId = current.value.sessionId?.takeIf(String::isNotBlank)
+        if (sessionId == null || !canSendAttachment(expectedBridge, expectedToken)) {
             bitmap.recycle()
+            previewKey?.let { screenPreviews?.remove(it) }
             return
         }
-        encodeAssistantScreen(bitmap) { bytes ->
-            if (!mainHandler.post {
-                    if (!canSendAttachment(expectedBridge, expectedToken)) {
-                        bytes?.fill(0)
-                        return@post
-                    }
-                    if (bytes == null) {
-                        showAdvisory(context.getString(UiR.string.assistant_screen_attachment_encode_failed))
-                        return@post
-                    }
-                    if (bytes.size > MAX_SCREEN_ATTACHMENT_BYTES) {
-                        bytes.fill(0)
-                        showAdvisory(context.getString(UiR.string.assistant_screen_selection_image_too_large))
-                        return@post
-                    }
-                    val pipe = runCatching { ParcelFileDescriptor.createPipe() }.getOrElse {
-                        bytes.fill(0)
-                        showAdvisory(context.getString(UiR.string.assistant_screen_attachment_read_failed))
-                        return@post
-                    }
-                    val delivered = command(COMMAND_SCREEN) {
-                        putParcelable("content", pipe[0])
-                        putInt("size", bytes.size)
-                        // 拍照来源要与圈选区分：主进程据此命名，两张附件才不会同名。
-                        putString("filename", filename)
-                    }
-                    if (!delivered) {
-                        pipe.forEach { runCatching { it.close() } }
-                        bytes.fill(0)
-                        return@post
-                    }
-                    // 主进程若 10 秒内没有读完，就关闭写端让那边失败关闭，而不是无限等待。
-                    val timeout = Runnable { runCatching { pipe[1].close() } }
-                    mainHandler.postDelayed(timeout, SCREEN_DELIVERY_TIMEOUT_MILLIS)
-                    Thread({
-                        try {
-                            ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]).use { it.write(bytes) }
-                        } catch (_: Exception) {
-                            // 读端提前关闭是允许的：主进程自己会给出失败提示。
-                        } finally {
-                            mainHandler.removeCallbacks(timeout)
-                            bytes.fill(0)
-                            runCatching { pipe[0].close() }
-                        }
-                    }, "assistant-screen-delivery").start()
+        val request = AssistantScreenImportIpc.Request(UUID.randomUUID().toString(), sessionId)
+        previewKey?.let { screenPreviews?.beginScreenImport(request.requestId, it) }
+        encodeAndDeliverAssistantScreen(
+            bitmap, mainHandler,
+            canDeliver = { canSendAttachment(expectedBridge, expectedToken) && current.value.sessionId == sessionId },
+            deliver = { content, size ->
+                command(AssistantScreenImportIpc.COMMAND) {
+                    AssistantScreenImportIpc.writeRequest(this, request)
+                    putParcelable("content", content)
+                    putInt("size", size)
+                    putString("filename", filename)
                 }
-            ) {
-                bytes?.fill(0)
-            }
-        }
+            },
+            onAdvisory = { showAdvisory(context.getString(it)) },
+            onFailed = { screenPreviews?.finishScreenImport(request.requestId, draftId = null) },
+        )
     }
 
     /**
@@ -571,6 +555,7 @@ internal class AssistantBridgeClient(
 
     private fun markDisconnected(message: String) {
         receiverGeneration++
+        screenPreviews?.clearPendingScreenImports()
         pendingSend = null
         bridge = null
         token = null
@@ -613,7 +598,7 @@ internal class AssistantBridgeClient(
         }
         // 协议字段封闭：白名单之外的键一律不发，避免把本地新字段误当成对端语义。
         // 主进程同样会整条丢弃带未知键的消息，两端保持同一份字段集合。
-        if (!ALLOWED_KEYS.containsAll(body.keySet())) return false
+        if (!AssistantScreenImportIpc.allowsRequestKeys(name, body)) return false
         return runCatching {
             val target = bridge ?: error("BRIDGE_UNAVAILABLE")
             val message = Message.obtain().apply { data = body; replyTo = receiver }
@@ -625,13 +610,20 @@ internal class AssistantBridgeClient(
             target.send(message)
             true
         }.getOrElse { failure ->
-            if (failure is TransactionTooLargeException) {
-                if (!disposed) showAdvisory(context.getString(if (name == ASSISTANT_QUESTION_COMMAND) {
-                    UiR.string.agent_question_bridge_payload_too_large
-                } else UiR.string.assistant_bridge_command_too_large))
-            } else if (!disposed) markDisconnected(context.getString(UiR.string.assistant_connection_interrupted_reopen))
+            reportCommandFailure(name, failure)
             false
         }
+    }
+
+    private fun reportCommandFailure(name: String, failure: Throwable) {
+        if (disposed) return
+        if (failure !is TransactionTooLargeException) {
+            markDisconnected(context.getString(UiR.string.assistant_connection_interrupted_reopen))
+            return
+        }
+        val message = if (name == ASSISTANT_QUESTION_COMMAND) UiR.string.agent_question_bridge_payload_too_large
+        else UiR.string.assistant_bridge_command_too_large
+        showAdvisory(context.getString(message))
     }
 
     private companion object {
@@ -645,7 +637,6 @@ internal class AssistantBridgeClient(
         const val COMMAND_SEND = "send"
         const val COMMAND_CANCEL = "cancel"
         const val COMMAND_DRAFT = "draft"
-        const val COMMAND_SCREEN = "screen"
         const val COMMAND_VOICE = "voice"
         const val COMMAND_ATTACHMENT_REMOVE = "attachment.remove"
         const val COMMAND_APPROVAL = "approval"
@@ -653,15 +644,6 @@ internal class AssistantBridgeClient(
         const val COMMAND_ATTACHMENT = "attachment"
         const val COMMAND_HANDOFF = "handoff"
         const val COMMAND_DISCONNECT = "disconnect"
-
-        /** 与主进程共用同一份字段集合（`ASSISTANT_BRIDGE_ALLOWED_KEYS`），不可能各自漂移。 */
-        val ALLOWED_KEYS = ASSISTANT_BRIDGE_ALLOWED_KEYS
-
-        const val MAX_SCREEN_ATTACHMENT_BYTES = 8 * 1024 * 1024
-        const val SCREEN_DELIVERY_TIMEOUT_MILLIS = 10_000L
-
-        /** 圈选截图的默认展示文件名；拍照来源会传入自己的名字。 */
-        const val SCREEN_ATTACHMENT_FILENAME = "assist-screen.png"
     }
 }
 
