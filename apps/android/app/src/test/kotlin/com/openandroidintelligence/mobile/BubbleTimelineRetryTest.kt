@@ -36,15 +36,57 @@ import com.openandroidintelligence.ui.resources.R as UiR
 @Config(sdk = [34], application = Application::class)
 class BubbleTimelineRetryTest {
     @get:Rule val compose = createComposeRule()
+    private val context get() = ApplicationProvider.getApplicationContext<Application>()
 
     @Test fun `正文可读时只重试当前会话的可恢复事件订阅故障`() {
-        val retryLabel = ApplicationProvider.getApplicationContext<Application>().getString(UiR.string.common_action_retry)
-        val job = SupervisorJob()
+        val retryLabel = context.getString(UiR.string.common_action_retry)
         val host = Host()
         val failure = ConversationStreamFailure(
             "thread-a", ConversationFailure(ConversationFailureOrigin.LOCAL_TRANSPORT, message = "会话事件订阅已断开"),
             sessionNotice = true, canRetry = true,
         )
+        withOpenBubble(host) {
+            compose.runOnIdle { host.streamFailureDetail.value = failure.copy(conversationId = "thread-b") }
+            compose.onNodeWithText(retryLabel).assertDoesNotExist()
+            compose.runOnIdle { host.streamFailureDetail.value = failure.copy(canRetry = false) }
+            compose.onNodeWithText(retryLabel).assertDoesNotExist()
+
+            compose.runOnIdle { host.streamFailureDetail.value = failure }
+            compose.onNodeWithText("已收到的正文", substring = true).assertIsDisplayed()
+            compose.onNodeWithText("会话事件订阅已断开").assertIsDisplayed()
+            val before = compose.runOnIdle { host.timelineReads.toList() }
+            compose.onNodeWithText(retryLabel).assertIsDisplayed().performClick()
+            compose.runOnIdle {
+                assertEquals(before + "thread-a", host.timelineReads)
+                host.streamFailureDetail.value = null
+            }
+            compose.onNodeWithText(retryLabel).assertDoesNotExist()
+            compose.onNodeWithText("已收到的正文", substring = true).assertIsDisplayed()
+        }
+    }
+
+    @Config(qualifiers = "zh-rCN")
+    @Test fun `气泡历史失败只显示中文失败标题且重试可恢复正文`() =
+        assertHistoryRetry("暂时无法加载", "重试")
+
+    @Config(qualifiers = "en-rUS")
+    @Test fun `气泡历史失败使用英文标题和重试按钮`() =
+        assertHistoryRetry("Unable to load", "Retry")
+
+    private fun assertHistoryRetry(title: String, retry: String) {
+        val host = Host().apply { timelineFailure = IllegalStateException("REMOTE_HISTORY_NOT_RETURNED") }
+        withOpenBubble(host) {
+            compose.onNodeWithText(title).assertIsDisplayed()
+            compose.onNodeWithText("暂时无法取得内容", substring = true).assertDoesNotExist()
+            compose.runOnIdle { host.timelineFailure = null }
+            compose.onNodeWithText(retry).assertIsDisplayed().performClick()
+            compose.onNodeWithText("已收到的正文", substring = true).assertIsDisplayed()
+            compose.onNodeWithText(title).assertDoesNotExist()
+        }
+    }
+
+    private fun withOpenBubble(host: Host, verify: () -> Unit) {
+        val job = SupervisorJob()
         val controller = WorkbenchController(
             CoroutineScope(job + Dispatchers.Unconfined), host,
             object : AgentCommandCatalogRepository {
@@ -64,22 +106,7 @@ class BubbleTimelineRetryTest {
                 }
             }
 
-            compose.runOnIdle { host.streamFailureDetail.value = failure.copy(conversationId = "thread-b") }
-            compose.onNodeWithText(retryLabel).assertDoesNotExist()
-            compose.runOnIdle { host.streamFailureDetail.value = failure.copy(canRetry = false) }
-            compose.onNodeWithText(retryLabel).assertDoesNotExist()
-
-            compose.runOnIdle { host.streamFailureDetail.value = failure }
-            compose.onNodeWithText("已收到的正文", substring = true).assertIsDisplayed()
-            compose.onNodeWithText("会话事件订阅已断开").assertIsDisplayed()
-            val before = compose.runOnIdle { host.timelineReads.toList() }
-            compose.onNodeWithText(retryLabel).assertIsDisplayed().performClick()
-            compose.runOnIdle {
-                assertEquals(before + "thread-a", host.timelineReads)
-                host.streamFailureDetail.value = null
-            }
-            compose.onNodeWithText(retryLabel).assertDoesNotExist()
-            compose.onNodeWithText("已收到的正文", substring = true).assertIsDisplayed()
+            verify()
         } finally {
             controller.close()
             job.cancel()
@@ -90,10 +117,12 @@ class BubbleTimelineRetryTest {
         override val streamHealth = flowOf(StreamHealth.LIVE)
         override val streamFailureDetail = MutableStateFlow<ConversationStreamFailure?>(null)
         val timelineReads = mutableListOf<String>()
+        var timelineFailure: IllegalStateException? = null
 
         override suspend fun listConversations(scope: ConversationScope, page: PageRequest) = ConversationPage(emptyList(), null)
         override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage {
             timelineReads += conversationId
+            timelineFailure?.let { throw it }
             val message = TimelineMessage("reply", "assistant", listOf(MessagePart.Text("已收到的正文")), 1L)
             return TimelinePage(listOf(message), null)
         }

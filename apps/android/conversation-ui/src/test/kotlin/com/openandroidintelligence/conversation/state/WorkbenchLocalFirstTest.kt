@@ -103,7 +103,7 @@ class WorkbenchLocalFirstTest {
             replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false))
         try {
             runCurrent(); controller.openThread("cached"); runCurrent()
-            assertEquals(Loadable.Failed("HISTORY_INCOMPLETE"), controller.state.value.timeline)
+            assertEquals(Loadable.Failed("HISTORY_INCOMPLETE", isHistoryReadFailure = true), controller.state.value.timeline)
             controller.editDraft("本次发送"); controller.sendDraft()
             val optimistic = (controller.state.value.displayedTimeline as Loadable.Ready).value.single()
             assertTrue(optimistic.pendingAcceptance)
@@ -112,7 +112,7 @@ class WorkbenchLocalFirstTest {
             val acceptedState = controller.state.value
             assertEquals(listOf("本次发送"), host.sent.map { it.text })
             assertEquals("", acceptedState.draft)
-            assertEquals(Loadable.Failed("HISTORY_INCOMPLETE"), acceptedState.timeline)
+            assertEquals(Loadable.Failed("HISTORY_INCOMPLETE", isHistoryReadFailure = true), acceptedState.timeline)
             val accepted = (acceptedState.displayedTimeline as Loadable.Ready).value.single()
             assertEquals("本次发送", accepted.text)
             assertEquals(optimistic.clientMessageId, accepted.clientMessageId)
@@ -146,7 +146,7 @@ class WorkbenchLocalFirstTest {
             assertEquals(Loadable.Loading, controller.state.value.timeline)
             assertEquals(GenerationState.IDLE, controller.state.value.generation)
             remoteReadGate.complete(Unit); runCurrent()
-            assertEquals(Loadable.Failed("HISTORY_INCOMPLETE"), controller.state.value.timeline)
+            assertEquals(Loadable.Failed("HISTORY_INCOMPLETE", isHistoryReadFailure = true), controller.state.value.timeline)
             assertEquals(GenerationState.IDLE, controller.state.value.generation)
 
             controller.setRemoteConversationOnline(false); runCurrent()
@@ -231,7 +231,7 @@ class WorkbenchLocalFirstTest {
             assertOnlyLiveFailures()
             remoteReadGate.complete(Unit); runCurrent()
             controller.retryTimeline(); runCurrent()
-            assertEquals(Loadable.Failed("HISTORY_INCOMPLETE"), controller.state.value.timeline)
+            assertEquals(Loadable.Failed("HISTORY_INCOMPLETE", isHistoryReadFailure = true), controller.state.value.timeline)
             assertEquals(2, host.fullHistoryReads)
             assertOnlyLiveFailures()
 
@@ -288,7 +288,7 @@ class WorkbenchLocalFirstTest {
             restoreLastThread = false, persistenceDispatcher = StandardTestDispatcher(testScheduler))
         try {
             runCurrent(); controller.openThread("cached"); runCurrent()
-            assertEquals(Loadable.Failed("HISTORY_INCOMPLETE"), controller.state.value.timeline)
+            assertEquals(Loadable.Failed("HISTORY_INCOMPLETE", isHistoryReadFailure = true), controller.state.value.timeline)
             controller.setRemoteConversationOnline(false); runCurrent()
             assertEquals(listOf("本地记录"), (controller.state.value.timeline as Loadable.Ready).value.map { it.text })
             assertEquals(1, host.fullHistoryReads)
@@ -331,7 +331,7 @@ class WorkbenchLocalFirstTest {
             runCurrent(); controller.openThread("cached"); runCurrent()
             assertEquals(Loadable.Loading, controller.state.value.timeline)
             controller.setRemoteConversationOnline(false); runCurrent()
-            assertEquals(Loadable.Failed("LOCAL_HISTORY_UNAVAILABLE"), controller.state.value.timeline)
+            assertEquals(Loadable.Failed("LOCAL_HISTORY_UNAVAILABLE", isHistoryReadFailure = true), controller.state.value.timeline)
             assertEquals(1, host.fullHistoryReads)
             controller.updateRemoteCapabilities(online = true, send = true, delete = false, archive = false,
                 rename = false, approvals = false)

@@ -3,7 +3,9 @@ package com.openandroidintelligence.conversation.state
 import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
 import com.openandroidintelligence.conversation.model.ConversationHistoryFailureException
 import com.openandroidintelligence.conversation.model.GenerationState
-import com.openandroidintelligence.conversation.model.LocalTimelineCorruptionException
+import com.openandroidintelligence.conversation.model.LocalTimelineFailure
+
+private const val LOCAL_HISTORY_FAILURE_NOTICE_PREFIX = "LOCAL_HISTORY_FAILED:"
 
 internal enum class WorkbenchHistoryFailure {
     REMOTE_HISTORY_NOT_RETURNED,
@@ -23,7 +25,7 @@ internal enum class WorkbenchHistoryFailure {
 
         fun fromCause(cause: Throwable): WorkbenchHistoryFailure? {
             if (cause.message == REMOTE_HISTORY_NOT_RETURNED.name) return REMOTE_HISTORY_NOT_RETURNED
-            if (cause is LocalTimelineCorruptionException) return LOCAL_HISTORY_UNAVAILABLE
+            if (cause is LocalTimelineFailure) return LOCAL_HISTORY_UNAVAILABLE
             // Pi 历史使用专用异常，连接提示取决于已确认的错误来源。
             val failure = (cause as? ConversationHistoryFailureException)?.failure ?: return null
             return when (failure.origin) {
@@ -48,11 +50,28 @@ internal fun WorkbenchUiState.withHistoryReadFailure(
         if (localRows.isNotEmpty()) {
             return copy(timeline = Loadable.Ready(localRows), notice = failure.noticeCode, timelineDataSource = "local")
         }
-        return copy(timeline = Loadable.Failed(failure.name), notice = notice.withoutHistoryReadNotice())
+        return copy(timeline = historyReadFailure(failure.name), notice = notice.withoutHistoryReadNotice())
     }
     val code = errorCodeOf(cause)
     return if (timeline.isTimelinePublished()) copy(notice = "HISTORY_SYNC_FAILED:$code")
-    else copy(timeline = Loadable.Failed(code))
+    else copy(timeline = historyReadFailure(code))
+}
+
+private fun historyReadFailure(code: String) = Loadable.Failed(code, isHistoryReadFailure = true)
+
+internal fun WorkbenchUiState.withLocalHistoryRestoreFailure(cause: Throwable): WorkbenchUiState {
+    val code = WorkbenchHistoryFailure.fromCause(cause)?.name ?: errorCodeOf(cause)
+    val failureNotice = "$LOCAL_HISTORY_FAILURE_NOTICE_PREFIX$code"
+    if (timeline.isTimelinePublished()) return copy(notice = failureNotice)
+    // 本地恢复同时读取发送记录和时间线，由专用异常识别已确认的时间线损坏。
+    if (cause is LocalTimelineFailure) {
+        return copy(
+            historyHydrated = false,
+            timeline = historyReadFailure(code),
+            notice = notice.withoutHistoryReadNotice()?.takeUnless { it.startsWith(LOCAL_HISTORY_FAILURE_NOTICE_PREFIX) },
+        )
+    }
+    return copy(historyHydrated = false, timeline = Loadable.Failed(code), notice = failureNotice)
 }
 
 internal fun canShowLocalHistory(cacheIsComplete: Boolean, offline: Boolean, rows: List<TimelineEntry>): Boolean =
@@ -67,7 +86,7 @@ internal fun WorkbenchUiState.withRestoredLocalHistory(
 ): WorkbenchUiState {
     val restoredTimeline = when {
         publishHistory -> if (rows.isEmpty()) Loadable.Empty else Loadable.Ready(rows)
-        offlineWithoutHistory -> Loadable.Failed("LOCAL_HISTORY_UNAVAILABLE")
+        offlineWithoutHistory -> historyReadFailure(WorkbenchHistoryFailure.LOCAL_HISTORY_UNAVAILABLE.name)
         else -> timeline
     }
     val restoreStreaming = publishHistory && !showingFallback && rows.any(TimelineEntry::isStreaming)

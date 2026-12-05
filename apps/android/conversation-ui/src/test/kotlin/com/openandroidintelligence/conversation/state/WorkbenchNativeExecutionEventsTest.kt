@@ -121,9 +121,9 @@ class WorkbenchNativeExecutionEventsTest {
         val controller = controller(host, MemoryPersistence(partial))
         try {
             runCurrent(); controller.openThread("a"); runCurrent()
-            assertEquals(Loadable.Failed("HISTORY_INCOMPLETE"), controller.state.value.timeline)
+            assertEquals(Loadable.Failed("HISTORY_INCOMPLETE", isHistoryReadFailure = true), controller.state.value.timeline)
             controller.retryTimeline(); runCurrent()
-            assertEquals(Loadable.Failed("HISTORY_INCOMPLETE"), controller.state.value.timeline)
+            assertEquals(Loadable.Failed("HISTORY_INCOMPLETE", isHistoryReadFailure = true), controller.state.value.timeline)
             controller.retryTimeline(); runCurrent()
             assertEquals(listOf("partial", "complete"), rows(controller).map { it.key })
         } finally { controller.close() }
@@ -145,7 +145,7 @@ class WorkbenchNativeExecutionEventsTest {
         try {
             runCurrent(); controller.openThread("a"); runCurrent()
             controller.onForegrounded(); runCurrent()
-            assertEquals(Loadable.Failed("HISTORY_UNAVAILABLE"), controller.state.value.timeline)
+            assertEquals(Loadable.Failed("HISTORY_UNAVAILABLE", isHistoryReadFailure = true), controller.state.value.timeline)
             controller.retryTimeline(); runCurrent()
             assertEquals(listOf("complete"), rows(controller).map { it.key })
         } finally { controller.close() }

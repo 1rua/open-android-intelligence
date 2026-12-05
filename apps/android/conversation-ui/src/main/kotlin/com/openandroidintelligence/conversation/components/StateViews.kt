@@ -23,7 +23,7 @@ import com.openandroidintelligence.ui.resources.R as UiR
  * 无论处于哪一状态都保留调用方的尺寸约束，避免列表把编辑器挤出窗口。
  *
  * 加载 / 空 / 失败三态用同一套排版：[StatusColumn]（图标 + 标题 + 说明 + 动作），
- * 失败态的说明来自 [localizedLoadFailure]，不把原始错误码或异常原文直接丢给用户；
+ * 历史失败省略说明，其他失败由 [localizedLoadFailure] 提供可读的说明；
  * 空态与失败态仍然严格可分：前者是「Gateway 答了但没有内容」，后者是「没问成」。
  */
 @Composable
@@ -53,10 +53,11 @@ fun <T> LoadableRegion(state: Loadable<T>, emptyHint: String, onRetry: () -> Uni
             )
             is Loadable.Failed -> StatusColumn(
                 icon = Icons.Default.ErrorOutline,
-                title = stringResource(UiR.string.common_status_load_failed),
-                body = localizedLoadFailure(state.code),
+                title = stringResource(if (state.isHistoryReadFailure) UiR.string.conv_history_load_failed
+                    else UiR.string.common_status_load_failed),
+                body = if (state.isHistoryReadFailure) null else localizedLoadFailure(state.code),
                 failed = true,
-                action = if (state.retryable) stringResource(UiR.string.common_action_retry) to onRetry else null,
+                action = if (state.retryable) stringResource(state.retryLabelRes) to onRetry else null,
             )
             is Loadable.Ready -> ready(state.value)
         }
@@ -69,19 +70,24 @@ fun OpeningHistoryStatus(state: Loadable<*>, onRetry: () -> Unit, modifier: Modi
     when (state) {
         Loadable.Loading -> LinearProgressIndicator(modifier.fillMaxWidth())
         is Loadable.Failed -> Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            val title = if (state.isHistoryReadFailure) stringResource(UiR.string.conv_history_load_failed)
+                else localizedLoadFailure(state.code)
             Text(
-                localizedLoadFailure(state.code),
+                title,
                 Modifier.weight(1f),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             if (state.retryable) TextButton(onClick = onRetry) {
-                Text(stringResource(UiR.string.common_action_retry))
+                Text(stringResource(state.retryLabelRes))
             }
         }
         else -> Unit
     }
 }
+
+private val Loadable.Failed.retryLabelRes: Int
+    get() = if (isHistoryReadFailure) UiR.string.conv_history_retry else UiR.string.common_action_retry
 
 @Composable
 internal fun workbenchHistoryFailureText(failure: WorkbenchHistoryFailure): String = stringResource(when (failure) {
@@ -300,7 +306,7 @@ fun noticeText(notice: String): String {
 }
 
 /**
- * 统一的空 / 加载 / 失败排版：图标（加载时换成进度圈）+ 标题 + 说明 + 可选动作。
+ * 统一的空 / 加载 / 失败排版：图标（加载时换成进度圈）+ 标题 + 可选说明与动作。
  *
  * 图标只做装饰（`contentDescription = null`），信息由标题与说明文字承担 ——
  * 状态不允许只靠图形或颜色传达。
@@ -309,7 +315,7 @@ fun noticeText(notice: String): String {
 private fun StatusColumn(
     icon: ImageVector?,
     title: String,
-    body: String,
+    body: String?,
     failed: Boolean,
     action: Pair<String, () -> Unit>?,
 ) {
@@ -335,12 +341,14 @@ private fun StatusColumn(
             )
         }
         Text(title, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
-        Text(
-            body,
-            style = MaterialTheme.typography.bodyMedium,
-            textAlign = TextAlign.Center,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        if (body != null) {
+            Text(
+                body,
+                style = MaterialTheme.typography.bodyMedium,
+                textAlign = TextAlign.Center,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         action?.let { (label, click) ->
             FilledTonalButton(onClick = click) { Text(label) }
         }

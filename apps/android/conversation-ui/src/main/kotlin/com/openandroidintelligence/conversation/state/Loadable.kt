@@ -17,7 +17,12 @@ sealed interface Loadable<out T> {
 
     data class Ready<out T>(val value: T) : Loadable<T>
 
-    data class Failed(val code: String, val retryable: Boolean = true) : Loadable<Nothing>
+    data class Failed(
+        val code: String,
+        val retryable: Boolean = true,
+        // 由历史读取的调用点标记，供失败面板决定是否显示说明。
+        val isHistoryReadFailure: Boolean = false,
+    ) : Loadable<Nothing>
 }
 
 /** Maps a result onto a [Loadable], using [isEmpty] to distinguish empty from ready. */

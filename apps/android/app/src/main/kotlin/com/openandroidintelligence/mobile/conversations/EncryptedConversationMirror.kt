@@ -1309,16 +1309,13 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
     }
     fun timeline(id: String): TimelinePage? = readStoredTimeline(id)
 
-    @Synchronized private fun readStoredTimeline(id: String, reportLocalFailure: Boolean = false): TimelinePage? {
-        if (isConversationDeleted(id)) return null
-        val page = try {
-            read("timeline:$id")?.let(::decodeTimeline)
-        } catch (failure: MirrorRecordCorruptionException) {
-            if (reportLocalFailure) throw LocalTimelineCorruptionException(failure)
-            throw failure
-        } ?: return null
-        return page.copy(messages = page.messages.map { settleFailedStreamingRow(id, it) })
-    }
+    @Synchronized private fun readStoredTimeline(id: String, reportLocalFailure: Boolean = false): TimelinePage? =
+        readLocalTimelineIo(reportLocalFailure) {
+            if (isConversationDeleted(id)) return@readLocalTimelineIo null
+            val page = readLocalTimelineRecord(reportLocalFailure) { read("timeline:$id")?.let(::decodeTimeline) }
+                ?: return@readLocalTimelineIo null
+            page.copy(messages = page.messages.map { settleFailedStreamingRow(id, it) })
+        }
     @Synchronized fun apply(event: VerifiedConversationEvent): Unit = documents.transaction {
         if (eventConversationId(event)?.let(::isConversationDeleted) == true && event !is VerifiedConversationEvent.ConversationsChanged) {
             return@transaction

@@ -19,6 +19,7 @@ import com.openandroidintelligence.conversation.model.AttachmentDraftId
 import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
 import com.openandroidintelligence.conversation.model.LocalSendAtom
 import com.openandroidintelligence.conversation.model.LocalSubmissionState
+import com.openandroidintelligence.conversation.model.LocalTimelineFailure
 import com.openandroidintelligence.conversation.model.mergeLocalSendAtoms
 import com.openandroidintelligence.conversation.model.reconcileSnapshotDeletions
 import com.openandroidintelligence.conversation.model.OriginalImageState
@@ -6074,12 +6075,10 @@ class WorkbenchController(
 
     private fun reportLocalHistoryFailure(threadId: String, epoch: Long, failure: Throwable) {
         if (closed || activeThreadId != threadId || threadEpoch != epoch) return
-        val code = WorkbenchHistoryFailure.fromCause(failure)?.name ?: errorCodeOf(failure)
-        val notice = "LOCAL_HISTORY_FAILED:$code"
-        update { state ->
-            if (state.timeline.isTimelinePublished()) state.copy(notice = notice)
-            else state.copy(historyHydrated = false, timeline = Loadable.Failed(code), notice = notice)
+        if (failure is LocalTimelineFailure) {
+            GatewayLog.w("OaiWorkbench", "stage=timeline.local_read code=${failure.code}")
         }
+        update { it.withLocalHistoryRestoreFailure(failure) }
     }
 
     private suspend fun readLocalTimeline(threadId: String, expectedEpoch: Long): TimelinePage? {

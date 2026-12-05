@@ -4,19 +4,23 @@ import com.openandroidintelligence.gateway.schema.JsonValue
 
 /** Pi 的 Host 回放只在消息外层标注来源，按当前会话确认后补到正文块。 */
 internal fun List<JsonValue>.withPiHistorySources(sessionId: String): List<JsonValue> {
-    val messagePrefix = "pi-history:${sessionId.removePrefix("pi:")}:"
-    return map { record -> record.objectValue().withPiHistorySource(messagePrefix) }
+    val order = AcpFoldedHistoryOrder("pi", sessionId)
+    return order.restore(map { record -> record.objectValue().withPiHistorySource(order) })
 }
 
-private fun JsonValue.JObject.withPiHistorySource(messagePrefix: String): JsonValue.JObject {
+private fun JsonValue.JObject.withPiHistorySource(order: AcpFoldedHistoryOrder): JsonValue.JObject {
     if (!isPiDurableRecord()) return this
     val event = requiredPiHistoryObject("event")
     val role = event.piHistoryRole()
     val sequence = event.piHistorySequence(hasMessage = role != null)
-    if (role == null) return this
+    if (role == null) {
+        event.piFoldedToolResultCounter(order)?.let { order.observe(it, sequence) }
+        return this
+    }
     val data = event.requiredPiHistoryObject("data")
     val message = if (role == "user") data else data.requiredPiHistoryObject("message")
-    validatePiHistoryId(message.requiredText("id"), messagePrefix, sequence)
+    val counter = order.messageCounter(message.requiredText("id")) ?: throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
+    order.observe(counter, sequence)
     if (message.text("role") != role || listOf(this, event, data, message).any { RemoteBodyVisibility.isHidden(it) }) return this
     val updatedMessage = message.withPiArchiveBody(role)
     if (updatedMessage === message) return this
@@ -37,11 +41,8 @@ private fun JsonValue.piHistoryRole(): String? = when (requiredText("type")) {
     else -> null
 }
 
-private fun validatePiHistoryId(id: String, messagePrefix: String, sequence: Long?) {
-    if (sequence == null || sequence < 0 || id != "$messagePrefix$sequence") {
-        throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
-    }
-}
+private fun JsonValue.piFoldedToolResultCounter(order: AcpFoldedHistoryOrder): Long? =
+    if (text("type") == "tool/result") at("data")?.at("message")?.text("id")?.let(order::messageCounter) else null
 
 /** 正文和工具回放共用这些数值字段，扩展事件仍可省略字段。 */
 private fun JsonValue.piHistorySequence(hasMessage: Boolean): Long? {

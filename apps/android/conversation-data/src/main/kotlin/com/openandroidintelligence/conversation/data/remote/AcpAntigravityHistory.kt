@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
@@ -73,6 +74,9 @@ internal class AcpAntigravityHistory {
         // 空包返回时核对在途提示词和回执，防止迟到响应覆盖更新的状态。
         val available = records.isNotEmpty() ||
             (receipt != null && receipt.promptsInFlight.get() == 0 && creationReceipt(sessionId) === receipt)
+        if (!available) {
+            GatewayLog.w("RemoteAcpHistory", "backend=antigravity stage=history.read eventCount=0 code=REMOTE_HISTORY_NOT_RETURNED")
+        }
         return RemoteHistoryPage(
             records.withAntigravityHistorySources(sessionId),
             activityKnown = false,
@@ -97,41 +101,60 @@ private fun RemoteRpcException.isPromptRejectedBeforeAcceptance(): Boolean =
 private val userHistorySource = obj("kind" to "user")
 private val assistantHistorySource = obj("kind" to "model", "provider" to "antigravity")
 
-/** Antigravity 的历史转录用步骤号标识消息，和排定事件顺序的 seq 独立。 */
-private fun List<JsonValue>.withAntigravityHistorySources(sessionId: String): List<JsonValue> =
-    map { it.withAntigravityHistorySources(sessionId) }
+/** 旧转录用步骤号，原生 ACP 用归档消息计数，两者均与事件序号独立。 */
+private fun List<JsonValue>.withAntigravityHistorySources(sessionId: String): List<JsonValue> {
+    val order = AcpFoldedHistoryOrder("antigravity", sessionId)
+    return order.restore(map { it.withAntigravityHistorySources(sessionId, order) })
+}
 
-private fun JsonValue.withAntigravityHistorySources(sessionId: String): JsonValue {
+private fun JsonValue.withAntigravityHistorySources(sessionId: String, order: AcpFoldedHistoryOrder): JsonValue {
     val envelope = this as? JsonValue.JObject ?: return this
     val event = envelope.at("event") as? JsonValue.JObject ?: return this
-    if (!isAcpArchivedTimelineEvent(envelope, event, event, event.number("seq"), historical = true,
+    val sequence = event.number("seq") ?: return this
+    if (!isAcpArchivedTimelineEvent(envelope, event, event, sequence, historical = true,
             historyOrigin = RemoteHistoryOrigin.ACP_SESSION_HISTORY)) return this
     val data = event.at("data") as? JsonValue.JObject ?: return this
     val context = listOf(envelope, event, data)
     val updated = when (event.text("type")) {
-        "user/message" -> data.withAntigravityUserHistorySource(context)
-        "assistant/message" -> data.withAntigravityAssistantHistorySource(sessionId, context)
+        "user/message" -> data.withAntigravityUserHistorySource(order, sequence, context)
+        "assistant/message" -> data.withAntigravityAssistantHistorySource(sessionId, order, sequence, context)
         else -> return this
     }
     return if (updated === data) this else envelope.replacingArchiveField("event", event.replacingArchiveField("data", updated))
 }
 
-private fun JsonValue.JObject.withAntigravityUserHistorySource(context: List<JsonValue>): JsonValue.JObject {
-    if (at("message") != null || text("role") != "user" || !hasAntigravityStepId("user:") ||
+private fun JsonValue.JObject.withAntigravityUserHistorySource(
+    order: AcpFoldedHistoryOrder,
+    sequence: Long,
+    context: List<JsonValue>,
+): JsonValue.JObject {
+    val counter = text("id")?.let(order::messageCounter)
+    if (at("message") != null || text("role") != "user" || (counter == null && !hasAntigravityStepId("user:")) ||
         RemoteBodyVisibility.sourceKind(this) != "user" || !context.all(::allowsHistoryUserBody)) return this
+    if (counter != null) order.observe(counter, sequence)
     return withPlainArchivedBodies(userHistorySource)
 }
 
 private fun JsonValue.JObject.withAntigravityAssistantHistorySource(
     sessionId: String,
+    order: AcpFoldedHistoryOrder,
+    sequence: Long,
     context: List<JsonValue>,
 ): JsonValue.JObject {
     val message = at("message") as? JsonValue.JObject ?: return this
-    // Host 把请求中的会话 ID 原样写进助手消息，包含客户端传入的 acp: 前缀。
-    if (message.text("role") != "assistant" || !message.hasAntigravityStepId("$sessionId:") ||
-        !(context + message).all(::allowsHistoryAssistantBody)) return this
+    if (message.text("role") != "assistant" || !(context + message).all(::allowsHistoryAssistantBody)) return this
+    // 原生归档确认模型来源和原生 ID，旧转录则使用请求 ID 与步骤号。
+    val counter = message.text("id")?.let(order::messageCounter)
+    if (counter != null && message.hasAntigravityModelSource()) {
+        order.observe(counter, sequence)
+    } else if (!message.hasAntigravityStepId("$sessionId:")) return this
     val updated = message.withPlainArchivedBodies(assistantHistorySource, allowReasoning = true)
     return if (updated === message) this else replacingArchiveField("message", updated)
+}
+
+private fun JsonValue.hasAntigravityModelSource(): Boolean {
+    val source = at("source") ?: return false
+    return source.text("kind") == "model" && source.text("provider") == "antigravity"
 }
 
 private fun allowsHistoryUserBody(value: JsonValue): Boolean =
