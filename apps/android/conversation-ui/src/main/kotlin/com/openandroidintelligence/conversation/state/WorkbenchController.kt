@@ -810,6 +810,7 @@ class WorkbenchController(
             is VerifiedConversationEvent.TimelineUpsert -> applySendBody(event)
             is VerifiedConversationEvent.TimelineTombstoned -> applySendTombstone(event)
             is VerifiedConversationEvent.PendingDeliveryUpdated -> applyPendingSendDelivery(event.delivery)
+            is VerifiedConversationEvent.GenerationCancelled -> restoreUndispatchedAttachments(event)
             else -> Unit
         }
     }
@@ -886,6 +887,13 @@ class WorkbenchController(
             }
             else -> Unit
         }
+    }
+
+    private suspend fun restoreUndispatchedAttachments(event: VerifiedConversationEvent.GenerationCancelled) {
+        val thread = event.conversationId?.value ?: return
+        val client = event.undispatchedAttachmentClientId?.value ?: return
+        changeSendAtom(thread, client) { it?.markAttachmentNotSent() }
+        settleNativePendingAttachments(thread, client)
     }
 
     private fun restoreRejectedNativeDraft(threadId: String, frozen: FrozenAttachmentSubmission?) {
@@ -3867,7 +3875,8 @@ class WorkbenchController(
             it.delivery == delivery && it.text == text && it.attachmentIds == ids && it.conversationId == activeThreadId
         }
         if (previous != null && canReuseFailedDraft(previous)) return previous.copy(revision = draftRevision)
-        val recovered = findFailedDraftAtom(text, ids, delivery)
+        val recovered = activeThreadId?.let(::recoverableOrdinaryAtoms).orEmpty()
+            .matchFailedAttachmentDraft(delivery, text, ids, attachmentCoordinator)
         return if (recovered != null) {
             DraftSubmission(text, ids, draftRevision, activeThreadId, recovered.clientMessageId.value, delivery = delivery)
         } else DraftSubmission(text, ids, draftRevision, activeThreadId, delivery = delivery)
@@ -3880,12 +3889,6 @@ class WorkbenchController(
         if (atom.submissionState != LocalSubmissionState.OUTCOME_UNKNOWN) return true
         // 未改动的普通失败回填保留原发送身份，重试先查原消息是否受理。
         return submission.delivery == MessageDeliveryMode.NORMAL && draftRevision == submission.revision
-    }
-
-    private fun findFailedDraftAtom(text: String, ids: List<String>, delivery: MessageDeliveryMode): LocalSendAtom? {
-        val remoteIds = ids.map { attachmentCoordinator?.remoteAttachmentId(it) }
-        return activeThreadId?.let(::recoverableOrdinaryAtoms).orEmpty()
-            .singleOrNull { it.matchesFailedDraft(delivery, text, remoteIds) }
     }
 
     private fun publishFrozenDraft(frozen: DraftSubmission, generation: GenerationState, draftAttachments: List<AttachmentDraft>) {
@@ -3911,14 +3914,11 @@ class WorkbenchController(
         threadId: String,
         message: OutgoingMessage,
     ): com.openandroidintelligence.conversation.ports.MessageAcceptance {
-        if (message.delivery == com.openandroidintelligence.conversation.ports.MessageDeliveryMode.NORMAL) {
+        if (message.delivery == MessageDeliveryMode.STEER) return repository.steerMessage(threadId, message)
+        if (message.delivery == MessageDeliveryMode.NORMAL) {
             localTurnClientsByThread[threadId] = setOf(message.clientMessageId.value)
         }
-        return if (message.delivery == com.openandroidintelligence.conversation.ports.MessageDeliveryMode.STEER) {
-            repository.steerMessage(threadId, message)
-        } else {
-            repository.submitMessage(threadId, message)
-        }
+        return repository.submitMessage(threadId, message)
     }
 
     /** A click freezes the draft; upload progress can release that same submission only once. */

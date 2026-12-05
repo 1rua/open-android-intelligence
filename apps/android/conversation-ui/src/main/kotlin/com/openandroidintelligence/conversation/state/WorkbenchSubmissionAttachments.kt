@@ -12,6 +12,7 @@ import com.openandroidintelligence.conversation.model.LocalSubmissionState
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.TimelineAttachment
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
+import com.openandroidintelligence.conversation.ports.AttachmentDraftCoordinator
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.ports.PendingDelivery
 import com.openandroidintelligence.conversation.ports.PendingDeliveryState
@@ -121,9 +122,23 @@ internal fun MessageDeliveryMode.forGeneration(generation: GenerationState): Mes
 
 private val queueableGenerations = setOf(GenerationState.QUEUED, GenerationState.RUNNING, GenerationState.CANCEL_REQUESTED)
 
-internal fun LocalSendAtom.matchesFailedDraft(mode: MessageDeliveryMode, text: String, remoteAttachmentIds: List<String?>): Boolean =
-    submissionState == LocalSubmissionState.FAILED && delivery == mode && !steeringWasNotForwarded(this) &&
+internal fun List<LocalSendAtom>.matchFailedAttachmentDraft(
+    mode: MessageDeliveryMode, text: String, ids: List<String>, coordinator: AttachmentDraftCoordinator?,
+): LocalSendAtom? {
+    val remoteIds = ids.map { coordinator?.remoteAttachmentId(it) }
+    return singleOrNull { it.matchesFailedDraft(mode, text, remoteIds) }
+}
+
+private fun LocalSendAtom.matchesFailedDraft(mode: MessageDeliveryMode, text: String, remoteAttachmentIds: List<String?>): Boolean =
+    submissionState == LocalSubmissionState.FAILED && matchesRetryMode(mode) && !steeringWasNotForwarded(this) &&
         matchesDraftContent(text, remoteAttachmentIds)
+
+private fun LocalSendAtom.matchesRetryMode(mode: MessageDeliveryMode): Boolean = delivery == mode ||
+    (delivery == MessageDeliveryMode.QUEUE && mode == MessageDeliveryMode.NORMAL && isConfirmedNotDelivered(this))
+
+internal fun LocalSendAtom.markAttachmentNotSent(): LocalSendAtom? = takeUnless {
+    submissionState == LocalSubmissionState.ACCEPTED || isDeleted
+}?.copy(submissionState = LocalSubmissionState.FAILED, submissionErrorCode = "REMOTE_SUBMISSION_NOT_SENT")
 
 private fun LocalSendAtom.matchesDraftContent(text: String, remoteAttachmentIds: List<String?>): Boolean =
     parts.filterIsInstance<MessagePart.Text>().joinToString("") { it.value } == text &&

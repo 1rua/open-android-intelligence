@@ -219,6 +219,24 @@ class WorkbenchAttachmentSubmissionTest {
         assertEquals(listOf(second), fixture.visibleIds)
     }
 
+    @Test fun cancellationBeforeDispatchRestoresOnlyItsOwnAttachment() = runTest {
+        val fixture = openWorkbench()
+        fixture.host.reply = { MessageAcceptance("temporary", it.clientMessageId.value, "unstarted", authoritative = false) }
+        val sent = fixture.stage("a", verified = true)
+        fixture.workbench.editDraft("待发送的图文")
+        val clientId = requireNotNull(fixture.workbench.enqueueDraft())
+        runCurrent()
+        val next = fixture.stage("b", verified = true)
+        fixture.workbench.editDraft("新的草稿")
+
+        fixture.host.cancelBeforeDispatch(clientId)
+        runCurrent()
+
+        assertEquals(setOf(sent, next), fixture.visibleIds.toSet())
+        assertEquals("新的草稿", fixture.state.draft)
+        assertTrue(fixture.uploads.released.isEmpty())
+    }
+
     @Test fun uploadFailureKeepsTheRetryActionAndOriginalSubmission() = runTest {
         val fixture = openWorkbench()
         val first = fixture.stage("a")
@@ -342,6 +360,11 @@ class WorkbenchAttachmentSubmissionTest {
             val delivery = PendingDelivery(ClientMessageId(clientId), ConversationId(THREAD_ID), "original draft", 1,
                 PendingDeliveryState.FAILED, "REMOTE_SUBMISSION_REJECTED", generationId = "generation")
             events.emit(VerifiedConversationEvent.PendingDeliveryUpdated("rejection", 2L, delivery))
+        }
+
+        suspend fun cancelBeforeDispatch(clientId: String) {
+            events.emit(VerifiedConversationEvent.GenerationCancelled("cancel-before-dispatch", 2L, "unstarted",
+                ConversationId(THREAD_ID), undispatchedAttachmentClientId = ClientMessageId(clientId)))
         }
 
         suspend fun delivered(clientId: String) {
