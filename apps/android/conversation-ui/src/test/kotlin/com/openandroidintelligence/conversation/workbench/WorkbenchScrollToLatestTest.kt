@@ -55,6 +55,7 @@ class WorkbenchScrollToLatestTest {
         }
     }
 
+    @Config(qualifiers = "zh-rCN-w411dp-h891dp-420dpi")
     @Test fun `历史加载失败时已受理消息和重试按钮同时可见`() =
         assertSubmissionWithHistoryFailure("暂时无法加载", "重试")
 
@@ -64,6 +65,7 @@ class WorkbenchScrollToLatestTest {
 
     private fun assertSubmissionWithHistoryFailure(title: String, retry: String) {
         val controller = openConversation(historyFailure = "HISTORY_INCOMPLETE")
+        compose.onNodeWithText(retry).assertIsDisplayed()
         compose.runOnIdle {
             controller.editDraft("新发送的正文")
             controller.sendDraft()
