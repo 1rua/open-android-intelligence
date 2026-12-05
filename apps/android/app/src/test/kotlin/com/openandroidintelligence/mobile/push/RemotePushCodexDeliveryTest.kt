@@ -12,12 +12,20 @@ import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
 import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class RemotePushCodexDeliveryTest {
     private val target = RemotePushTarget("https://remote.example", "owner", 3, "push-client", "sha256:" + "1".repeat(64),
         "desktop", "sha256:" + "2".repeat(64), "phone", "sha256:" + "3".repeat(64), "codex", "project", "thread")
@@ -62,6 +70,106 @@ class RemotePushCodexDeliveryTest {
         assertEquals(original, store.load().remoteReceipts.getValue(original.deliveryId))
     }
 
+    @Test fun 恢复线程等待中耗尽整次投递时限并沿用原编号重试() = runTest {
+        val first = FrameWire(target, holdResponseOn = "thread/resume")
+        val runtime = enqueue()
+        val cancellations = mutableListOf<CancellationException>()
+        val attempt = async { runtime.deliver(transport(runtime, first, backgroundScope) { cancellations += it }) }
+        first.responseHeld.await()
+        val original = store.load().remoteReceipts.values.single()
+        assertEquals(RemotePushDispatchState.DISPATCHED, original.dispatchState)
+        assertEquals(listOf("project/list", "thread/list", "thread/resume"), first.methods)
+
+        assertEquals(1, attempt.await().failures)
+        assertEquals(30_000L, testScheduler.currentTime)
+        assertTrue(cancellations.single() is TimeoutCancellationException)
+        assertEquals(original.copy(dispatchState = RemotePushDispatchState.NOT_SENT), store.load().remoteReceipts.values.single())
+        first.replyToHeldRequest()
+        runCurrent()
+        assertTrue(first.references.isEmpty())
+
+        val second = FrameWire(target, generation = 2)
+        val restored = openRuntime()
+        assertEquals(1, restored.deliver(transport(restored, second, backgroundScope)).accepted)
+        assertEquals(original.deliveryId, JsonFields.string(second.references.single(), "deliveryId"))
+        assertEquals(original.copy(dispatchState = RemotePushDispatchState.ACCEPTED), store.load().remoteReceipts.values.single())
+    }
+
+    @Test fun 提交引用后等待中耗尽同一投递时限并只查原回执() = runTest {
+        val first = FrameWire(target, holdResponseOn = "turn/start")
+        val runtime = enqueue()
+        val cancellations = mutableListOf<CancellationException>()
+        val attempt = async { runtime.deliver(transport(runtime, first, backgroundScope) { cancellations += it }) }
+        first.responseHeld.await()
+        val original = store.load().remoteReceipts.values.single()
+        assertEquals(RemotePushDispatchState.DISPATCHED, original.dispatchState)
+        assertEquals(listOf("project/list", "thread/list", "thread/resume", "turn/start"), first.methods)
+        assertEquals(original.deliveryId, JsonFields.string(first.references.single(), "deliveryId"))
+
+        assertEquals(1, attempt.await().failures)
+        assertEquals(30_000L, testScheduler.currentTime)
+        assertTrue(cancellations.single() is TimeoutCancellationException)
+        first.replyToHeldRequest()
+        runCurrent()
+
+        val second = FrameWire(target, generation = 2)
+        val restored = openRuntime()
+        assertEquals(1, restored.deliver(transport(restored, second, backgroundScope)).pending)
+        assertTrue(second.methods.isEmpty())
+        assertEquals(original.copy(dispatchState = RemotePushDispatchState.OUTCOME_UNKNOWN), store.load().remoteReceipts.values.single())
+    }
+
+    @Test fun 退出账号取消恢复请求并且重新授权后沿用原编号() = runTest {
+        val first = FrameWire(target, holdResponseOn = "thread/resume")
+        val runtime = enqueue()
+        val cancellations = mutableListOf<CancellationException>()
+        val attempt = async { runtime.deliver(transport(runtime, first, backgroundScope) { cancellations += it }) }
+        first.responseHeld.await()
+        val original = store.load().remoteReceipts.values.single()
+
+        runtime.onRemoteAccountChanged(null, null, null)
+        assertTrue(attempt.await().paused)
+        assertTrue(cancellations.single() !is RemotePushNotDispatched)
+        assertEquals(original.copy(dispatchState = RemotePushDispatchState.NOT_SENT), store.load().remoteReceipts.values.single())
+        first.replyToHeldRequest()
+        runCurrent()
+        assertTrue(first.references.isEmpty())
+
+        val second = FrameWire(target, generation = 2)
+        val next = transport(runtime, second, backgroundScope)
+        assertEquals(0, runtime.deliver(next).attempted)
+        assertTrue(second.methods.isEmpty())
+        runtime.onRemoteAccountChanged(target.origin, target.accountId, target.accountEpoch)
+        assertEquals(1, runtime.deliver(next).accepted)
+        assertEquals(original.deliveryId, JsonFields.string(second.references.single(), "deliveryId"))
+    }
+
+    @Test fun 提交引用后撤销推送会传播取消且不会恢复已撤销队列() = runTest {
+        val first = FrameWire(target, holdResponseOn = "turn/start")
+        val runtime = enqueue()
+        val settings = runtime.snapshot().configuration
+        val cancellations = mutableListOf<CancellationException>()
+        val current = transport(runtime, first, backgroundScope) { cancellations += it }
+        val attempt = async { runtime.deliver(current) }
+        first.responseHeld.await()
+        val original = store.load().remoteReceipts.values.single()
+
+        runtime.configure(PushConfiguration())
+        assertEquals(0, attempt.await().pending)
+        assertTrue(cancellations.single() !is RemotePushNotDispatched)
+        assertEquals(original.copy(dispatchState = RemotePushDispatchState.OUTCOME_UNKNOWN), store.load().remoteReceipts.values.single())
+        assertEquals(original.deliveryId, JsonFields.string(first.references.single(), "deliveryId"))
+        current.revoke(runtime.pendingRevocations().single())
+        first.replyToHeldRequest()
+        runCurrent()
+
+        runtime.configure(settings)
+        val second = FrameWire(target, generation = 2)
+        assertEquals(0, runtime.deliver(transport(runtime, second, backgroundScope)).attempted)
+        assertTrue(second.methods.isEmpty())
+        assertTrue(store.load().remoteReceipts.isEmpty())
+    }
+
     private fun openRuntime() = DevicePushRuntime(store, PushSystemAccess { true }, clock).also {
         it.onRemoteAccountChanged(target.origin, target.accountId, target.accountEpoch)
     }
@@ -72,26 +180,39 @@ class RemotePushCodexDeliveryTest {
         it.onNotification(PushNotification("key", "test.app", clock.epoch, "标题", "正文"))
     }
 
-    private fun transport(runtime: DevicePushRuntime, wire: FrameWire, parent: CoroutineScope): RemotePushTransport {
+    private fun transport(
+        runtime: DevicePushRuntime,
+        wire: FrameWire,
+        parent: CoroutineScope,
+        onCancellation: (CancellationException) -> Unit = {},
+    ): RemotePushTransport {
         val rpc = wire.channel(parent)
         val peer = AuthenticatedRemotePeer(rpc.scope, target.clientKeyFingerprint, target.hostKeyFingerprint, RemoteRole.CLIENT)
         val channel = RemotePushChannel(rpc, peer) { wire.connected }
         return RemotePushTransport(runtime, { selected, action ->
             val carrier = CodexSessionCarrier(channel.guarded())
             if (carrier.hasTargetSession(selected, owner)) {
-                action(channel.bindSession(selected, { true }) { listOf(CodexSessionCarrier(it)) })
+                try {
+                    action(channel.bindSession(selected, { true }) { listOf(CodexSessionCarrier(it)) })
+                } catch (cancelled: CancellationException) {
+                    onCancellation(cancelled)
+                    throw cancelled
+                }
             } else null
         }) { true }
     }
 
-    /** 在生产 RPC 会话发送到字节边界后，按内层方法同步断开，两个场景使用同一个断线码。 */
+    /** 在生产 RPC 会话发送到字节边界后，按内层方法断开连接或扣住响应。 */
     private class FrameWire(
         private val target: RemotePushTarget,
         private val disconnectOn: String? = null,
         private val generation: Long = 1,
+        private val holdResponseOn: String? = null,
     ) : RemoteMessageTransport {
         private var receiver: ((ByteArray) -> Unit)? = null
         private var closed: ((String) -> Unit)? = null
+        private var heldResponse: ByteArray? = null
+        val responseHeld = CompletableDeferred<Unit>()
         var connected = true
             private set
         val methods = mutableListOf<String>()
@@ -112,6 +233,8 @@ class RemotePushCodexDeliveryTest {
             val method = checkNotNull(JsonFields.string(call, "method"))
             val params = checkNotNull(JsonFields.obj(JsonFields.field(call, "params")))
             methods += method
+            // 目录先消耗一段整体时限，目标 RPC 的 30 秒计时晚于投递计时到期。
+            if (method == "project/list" && holdResponseOn != null) delay(1_000)
             val result = handle(method, params)
             if (method == disconnectOn) {
                 connected = false
@@ -120,7 +243,17 @@ class RemotePushCodexDeliveryTest {
             }
             val response = Json.of(mapOf("v" to 1, "type" to "rpc.response", "timestamp" to 1,
                 "payload" to mapOf("requestId" to id, "result" to result)))
-            checkNotNull(receiver)(Json.canonical(response).encodeToByteArray())
+            val encoded = Json.canonical(response).encodeToByteArray()
+            if (method == holdResponseOn) {
+                heldResponse = encoded
+                responseHeld.complete(Unit)
+            } else checkNotNull(receiver)(encoded)
+        }
+
+        fun replyToHeldRequest() {
+            val response = checkNotNull(heldResponse)
+            heldResponse = null
+            checkNotNull(receiver)(response)
         }
 
         private fun handle(method: String, params: JsonValue.JObject): Any = when (method) {

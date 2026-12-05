@@ -297,9 +297,9 @@ class PairingGrantStateHolder(
             verifiedBindings.entries.any { it.value.pairingId == pairingId && connectionChecks[it.key]?.let(::current) == true }
         }
 
-    /** 旧快照不能读取或签发新版授权的临时批准。 */
+    /** 安装授权变更与当前快照内的同步操作按同一把锁排序。操作不得等待异步回执。 */
     @Synchronized
-    internal fun <T : Any> withCurrentGrantSnapshot(snapshot: PairingGrantState, evaluate: () -> T): T? =
+    fun <T : Any> withCurrentGrantSnapshot(snapshot: PairingGrantState, evaluate: () -> T): T? =
         if (_state.value === snapshot) evaluate() else null
 
     /** 复用安装级用户决策，仅为已认证 Remote 连接提供内核投影。 */

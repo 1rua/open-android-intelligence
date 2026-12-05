@@ -9,8 +9,8 @@ data class LocalGrantContext(
     val accountId: String,
     val pairingId: String,
     val correlationId: String,
-    /** 由宿主持久消费派发许可，再复核原语的系统目标和本机授权。 */
-    val beforeSystemEffect: ((ByteArray, recheckSystemTarget: () -> Unit) -> Unit)? = null,
+    /** 宿主持久消费短信派发许可，在复核系统目标和本机授权后同步提交。 */
+    val submitSmsEffect: ((ByteArray, recheckSystemTarget: () -> Unit, submit: () -> Unit) -> Unit)? = null,
 )
 
 /**

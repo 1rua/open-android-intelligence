@@ -8,7 +8,7 @@ import com.openandroidintelligence.kernel.CapabilityDenied
 import com.openandroidintelligence.kernel.LocalGrantContext
 import com.openandroidintelligence.sms.AndroidSmsSendProvider
 import com.openandroidintelligence.sms.SmsSegmentCallback
-import com.openandroidintelligence.sms.SmsSendBeforeSystemEffect
+import com.openandroidintelligence.sms.SmsSendEffectAuthority
 import com.openandroidintelligence.sms.SmsSendPort
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
@@ -197,10 +197,11 @@ class SmsSendPrimitiveTest {
         fun send(input: ByteArray, binding: String = primitive.confirmationBinding(input)) = runBlocking { call(input, binding) }
 
         suspend fun call(input: ByteArray, binding: String = primitive.confirmationBinding(input)): ByteArray {
-            val context = LocalGrantContext("sms", "account", "pairing", "request", beforeSystemEffect = { bytes, recheck ->
+            val context = LocalGrantContext("sms", "account", "pairing", "request", submitSmsEffect = { bytes, recheck, submit ->
                 fenceInputs += bytes.copyOf()
                 afterFence()
                 recheck()
+                submit()
             })
             return withContext(SmsSendSubscriptionBinding(binding)) { primitive.invoke(context, input) }
         }
@@ -213,12 +214,11 @@ class SmsSendPrimitiveTest {
                 override fun sendMultipartTextMessage(
                     recipient: String,
                     parts: List<String>,
-                    beforeSystemEffect: SmsSendBeforeSystemEffect,
+                    effectAuthority: SmsSendEffectAuthority,
                     callback: SmsSegmentCallback,
                 ): AutoCloseable {
                     beforeDispatch()
-                    beforeSystemEffect.check()
-                    sentVia += id
+                    effectAuthority.submit { sentVia += id }
                     if (holdReceipt) pendingReceipt.complete(callback) else callback.onResult(0, Activity.RESULT_OK)
                     return AutoCloseable { closedPorts++ }
                 }

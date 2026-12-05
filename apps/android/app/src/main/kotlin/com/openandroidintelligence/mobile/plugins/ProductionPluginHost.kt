@@ -1027,13 +1027,6 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
         check(CapabilitySchemaValidator.accepts(entry.schema,JsonFields.field(args,"query") ?: error("SCHEMA_INVALID"))) { "SCHEMA_INVALID" }
         return entry
     }
-    private data class BoundSmsInvocation(
-        val requestId: String,
-        val entry: VerifiedCapability,
-        val parameters: JsonValue,
-        val binding: SmsSendSubscriptionBinding,
-    )
-
     private fun boundSmsInvocation(invocation: ActiveAuthorization, input: ByteArray): BoundSmsInvocation {
         val parameters = Json.parse(input.decodeToString())
         if (Json.sha256(parameters) != (invocation.inputSha256 ?: invocation.scope.parametersSha256)) {
@@ -1065,20 +1058,9 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
         val sms = if (primitive == "kernel.sms.send") boundSmsInvocation(invocation, input) else null
         val expectedRevision = sms?.let { call.grantRevision } ?: grants.state.value?.revision ?: throw CapabilityDenied("LOCAL_POLICY_UNAVAILABLE")
         val guard = { requirePrimitiveAuthorization(call, invocation, expectedRevision) }
+        val submitSmsEffect = sms?.let { smsEffect(it, invocation, input, expectedRevision, guard) }
         val context = LocalGrantContext(call.identity.pluginId, call.accountId, call.pairingId, call.session.correlationId,
-            beforeSystemEffect = { dispatchedInput, recheckSystemTarget ->
-                if (!dispatchedInput.contentEquals(input)) throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
-                guard()
-                sms?.let {
-                    invocation.requireRemoteRunMode?.invoke()
-                    val dispatch = invocation.smsDispatch ?: throw CapabilityDenied("SMS_EXECUTION_FENCE_REQUIRED")
-                    smsConfirmations.consume(it.requestId, it.entry, it.parameters, dispatch.persistFence)
-                    dispatch.recheck(recheckSystemTarget) {
-                        invocation.requireRemoteRunMode?.invoke()
-                        guard()
-                    }
-                }
-            })
+            submitSmsEffect = submitSmsEffect)
         val result = runBlocking(sms?.binding ?: EmptyCoroutineContext) {
             withTimeout(call.budget.maxInvocationMillis) {
                 guard()
@@ -1088,6 +1070,19 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
         }
         guard()
         return result
+    }
+
+    private fun smsEffect(sms: BoundSmsInvocation, invocation: ActiveAuthorization, input: ByteArray, revision: Long, guard: () -> Unit)
+        : (ByteArray, () -> Unit, () -> Unit) -> Unit = { dispatchedInput, recheckSystemTarget, submit ->
+        if (!dispatchedInput.contentEquals(input)) throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
+        guard()
+        invocation.requireRemoteRunMode?.invoke()
+        val dispatch = invocation.smsDispatch ?: throw CapabilityDenied("SMS_EXECUTION_FENCE_REQUIRED")
+        smsConfirmations.consume(sms.requestId, sms.entry, sms.parameters, dispatch.persistFence)
+        dispatch.submit(grants, revision, recheckSystemTarget, localAuthorization = {
+            invocation.requireRemoteRunMode?.invoke()
+            guard()
+        }, submitToSystem = submit)
     }
 
     private fun requirePrimitiveAuthorization(call: KernelCallContext, invocation: ActiveAuthorization, revision: Long) {

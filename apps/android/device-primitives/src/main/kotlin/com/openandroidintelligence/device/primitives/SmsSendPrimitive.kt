@@ -45,11 +45,11 @@ internal class SmsSendPrimitive(
             ?: throw CapabilityDenied("SMS_CONFIRMATION_REQUIRED")
         val selected = requireCurrentSubscription(requestedId, expected)
         val sms = sendRequest(request, selected.id)
-        val fence = context.beforeSystemEffect ?: throw CapabilityDenied("SYSTEM_EFFECT_FENCE_UNAVAILABLE")
-        val result = sender.send(sms) {
+        val dispatch = context.submitSmsEffect ?: throw CapabilityDenied("SYSTEM_EFFECT_FENCE_UNAVAILABLE")
+        val result = sender.send(sms) { submit ->
             requireCurrentSubscription(requestedId, expected)
             // 保留原请求字节，待派发栅栏落盘后重新读取权限和订阅。
-            fence(input) { requireCurrentSubscription(requestedId, expected) }
+            dispatch(input, { requireCurrentSubscription(requestedId, expected) }, submit)
         }
         return encodeResult(result)
     }

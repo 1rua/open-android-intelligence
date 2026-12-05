@@ -62,11 +62,11 @@ class SmsSendPluginHostTest {
             override fun confirmationBinding(input: ByteArray) = "2:card-for-repeat-test"
             override suspend fun invoke(context: LocalGrantContext, input: ByteArray): ByteArray {
                 primitiveCalls++
-                try { requireNotNull(context.beforeSystemEffect).invoke(input) {} }
+                try { requireNotNull(context.submitSmsEffect).invoke(input, {}) { systemSends++ } }
                 catch (failure: CapabilityDenied) { secondDenial = failure.primitive; throw failure }
                 val sent = CompletableDeferred<Int>()
                 // 替身系统立即同步返回发送成功；第二次调用也能立即成功，故只能由授权边界阻止。
-                systemSends++; sent.complete(android.app.Activity.RESULT_OK)
+                sent.complete(android.app.Activity.RESULT_OK)
                 assertEquals(android.app.Activity.RESULT_OK, sent.await())
                 return """{"status":"sent","segmentCount":1,"sentSegments":1,"failedSegments":0}""".encodeToByteArray()
             }
@@ -155,8 +155,7 @@ class SmsSendPluginHostTest {
                 assertArrayEquals(request.encodeToByteArray(), input)
                 assertEquals("2:card-a", currentCoroutineContext()[SmsSendSubscriptionBinding]?.binding)
                 beforeFinal()
-                requireNotNull(context.beforeSystemEffect).invoke(input) {}
-                sends++
+                requireNotNull(context.submitSmsEffect).invoke(input, {}) { sends++ }
                 return """{"status":"sent","segmentCount":1,"sentSegments":1,"failedSegments":0}""".encodeToByteArray()
             }
         }

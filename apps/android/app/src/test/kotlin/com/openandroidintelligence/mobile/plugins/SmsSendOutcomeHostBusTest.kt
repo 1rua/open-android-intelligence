@@ -391,9 +391,10 @@ class SmsSendOutcomeHostBusTest {
             invocations.incrementAndGet()
             assertArrayEquals(expectedInput, input)
             assertEquals(SUBSCRIPTION_BINDING, currentCoroutineContext()[SmsSendSubscriptionBinding]?.binding)
-            requireNotNull(context.beforeSystemEffect).invoke(input) {}
-            systemSends.incrementAndGet()
-            dispatched.complete(Unit)
+            requireNotNull(context.submitSmsEffect).invoke(input, {}) {
+                systemSends.incrementAndGet()
+                dispatched.complete(Unit)
+            }
             return when (scenario) {
                 SendCase.BUDGET_AFTER_DISPATCH, SendCase.CANCEL_AFTER_DISPATCH -> awaitCancellation()
                 SendCase.UNTRUSTED_PROOF_AFTER_SEND -> throw SmsSendDeniedBeforeSystemEffect("LOCAL_AUTHORIZATION_CHANGED")

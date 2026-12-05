@@ -1,11 +1,21 @@
 package com.openandroidintelligence.mobile.plugins
 
+import com.openandroidintelligence.capability.SmsSendSubscriptionBinding
 import com.openandroidintelligence.control.remote.ControlRequestException
 import com.openandroidintelligence.control.remote.SmsSendDeniedBeforeSystemEffect
+import com.openandroidintelligence.gateway.schema.JsonValue
 import com.openandroidintelligence.kernel.CapabilityDenied
+import com.openandroidintelligence.kernel.PairingGrantStateHolder
 
 internal val VerifiedCapability.isSmsSend: Boolean get() =
     identity.pluginId == SMS_PLUGIN_ID && key == "$SMS_PLUGIN_ID.send@1.0.0" && primitives == setOf("kernel.sms.send")
+
+internal data class BoundSmsInvocation(
+    val requestId: String,
+    val entry: VerifiedCapability,
+    val parameters: JsonValue,
+    val binding: SmsSendSubscriptionBinding,
+)
 
 /** 将未派发证明绑定到本次短信的落盘后检查。 */
 internal class SmsSendDispatchAuthorization(
@@ -14,18 +24,27 @@ internal class SmsSendDispatchAuthorization(
 ) {
     private var preDispatchDenial: CapabilityDenied? = null
 
-    fun recheck(systemTarget: () -> Unit, localAuthorization: () -> Unit) {
+    fun submit(grants: PairingGrantStateHolder, revision: Long, systemTarget: () -> Unit,
+        localAuthorization: () -> Unit, submitToSystem: () -> Unit) {
+        var started = false
         try {
-            systemTarget()
-            requireRequestCurrent()
-            localAuthorization()
+            val snapshot = grants.state.value?.takeIf { it.revision == revision }
+                ?: throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
+            grants.withCurrentGrantSnapshot(snapshot) {
+                systemTarget()
+                requireRequestCurrent()
+                localAuthorization()
+                // 只保护同步提交。发送回执可能随后在另一个线程到达。
+                started = true
+                submitToSystem()
+            } ?: throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
         } catch (denied: CapabilityDenied) {
-            preDispatchDenial = denied
+            if (!started) preDispatchDenial = denied
             throw denied
         } catch (denied: ControlRequestException) {
             throw CapabilityDenied(denied.code).apply {
                 initCause(denied)
-                preDispatchDenial = this
+                if (!started) preDispatchDenial = this
             }
         }
     }

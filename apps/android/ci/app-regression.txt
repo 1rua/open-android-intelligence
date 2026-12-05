@@ -144,6 +144,7 @@ NativeNotificationBridgeTest
 [plugins]
 RemoteBackgroundAuthorityTest
 RemoteEmptyNotificationReceiptTest
+SmsSendDispatchAuthorizationTest
 SmsSendOutcomeHostBusTest
 SmsSendPluginHostTest
 BuiltInCapabilitiesTest

@@ -9,9 +9,9 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.isActive
 
 /** 每次调用仍属于同一条推送通道，迟到的目录响应与写入不能跨代使用。 */
 internal class RemotePushChannel(
@@ -24,8 +24,8 @@ internal class RemotePushChannel(
     private fun guarded(beforeRequest: () -> Unit, dispatch: ReferenceDispatch?): RemoteRpcChannel =
         object : RemoteRpcChannel by channel {
             override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
+                requireCurrentBeforeRequest(beforeRequest, dispatch?.stage)
                 val stage = dispatch?.nextRequestStage()
-                requireCurrentBeforeRequest(beforeRequest, stage)
                 val result = try {
                     channel.invoke(method, params, requestId, timeoutMs)
                 } catch (failure: RemoteRpcException) {
@@ -40,12 +40,14 @@ internal class RemotePushChannel(
         }
 
     private suspend fun requireCurrentBeforeRequest(beforeRequest: () -> Unit, stage: ReferenceStage?) {
+        val context = currentCoroutineContext()
         try {
             beforeRequest()
-            if (!currentCoroutineContext().isActive || !isCurrent()) throw RemotePushNotDispatched("PUSH_SESSION_CHANGED")
+            context.ensureActive()
+            if (!isCurrent()) throw RemotePushNotDispatched("PUSH_SESSION_CHANGED")
         } catch (failure: RemotePushNotDispatched) {
+            context.ensureActive()
             if (stage != ReferenceStage.AFTER_SUBMISSION) throw failure
-            currentCoroutineContext().ensureActive()
             throw IllegalStateException(failure.message, failure)
         }
     }
@@ -64,8 +66,16 @@ internal class RemotePushChannel(
                 ?: error("PUSH_BACKEND_UNAVAILABLE")
             dispatch.isAcp = carrier is AcpSessionCarrier
             val content = Json.of(mapOf("type" to "text", "text" to Json.canonical(reference.encode())))
-            carrier.dispatchPrompt(target.sessionId, requestId, listOf(content), model = null) {
-                dispatch.beforeSubmission()
+            try {
+                carrier.dispatchPrompt(target.sessionId, requestId, listOf(content), model = null) {
+                    dispatch.beforeSubmission()
+                }
+            } catch (cancelled: CancellationException) {
+                // 以本次提交 RPC 的调用边界为证据，传输层落盘后继续抛出原取消。
+                if (cancelled !is RemotePushNotDispatched && !dispatch.submissionInvoked) {
+                    throw RemotePushNotDispatched("PUSH_REFERENCE_NOT_SUBMITTED", cancelled)
+                }
+                throw cancelled
             }
         }
     }
@@ -76,7 +86,9 @@ private enum class ReferenceStage { PREPARING, SUBMITTING, AFTER_SUBMISSION }
 /** 准备 RPC 不会把引用提交给会话。回调后的第一条 RPC 才提交引用。 */
 private class ReferenceDispatch {
     var isAcp = false
-    private var stage = ReferenceStage.PREPARING
+    var stage = ReferenceStage.PREPARING
+        private set
+    val submissionInvoked: Boolean get() = stage == ReferenceStage.AFTER_SUBMISSION
 
     fun beforeSubmission() {
         check(stage == ReferenceStage.PREPARING)
