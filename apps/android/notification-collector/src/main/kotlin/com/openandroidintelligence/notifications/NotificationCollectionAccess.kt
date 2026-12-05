@@ -1,18 +1,14 @@
 package com.openandroidintelligence.notifications
 
-/**
- * Installation lifecycle gate supplied by Application: a real logged-in account, an enabled
- * notification capability, and no emergency stop. This is NOT the passive-read data policy.
- * Uninstalled or failing predicates deny access before OS snapshots or bodies are read.
- */
+/** 共享被动读取的生命周期门槛，默认在读取系统快照或正文之前拒绝。 */
 object NotificationCollectionAccess {
     @Volatile private var access: () -> Boolean = { false }
 
-    fun install(isLoggedIn: () -> Boolean) { access = isLoggedIn }
+    fun install(allowed: () -> Boolean) { access = allowed }
 
     fun isAllowed(): Boolean = allows(access)
 
-    /** Lazy extraction and final handoff share the same installed lifecycle gate. */
+    /** 延迟提取前和交付前均使用同一条已安装的读取门槛。 */
     internal fun <T> capture(read: () -> T): T? {
         val current = access
         if (!allows(current)) return null

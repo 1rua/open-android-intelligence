@@ -63,23 +63,31 @@ class DevicePushInstallationPolicyTest {
         }
     }
 
-    @Test fun 会话发送前关闭再开启仍阻止旧尝试通知并允许新事件() = runBlocking {
+    @Test fun 开关切换拦截旧尝试且下一轮用原编号重投未派发事件() = runBlocking {
         for (kind in PushKind.entries) {
             val fixture = Fixture()
             assertEquals(PushCaptureStatus.ENQUEUED, fixture.capture(kind).status)
-            var sends = 0
-            fixture.runtime.deliver(fixture.transport { _, beforeSend ->
+            val prepared = mutableListOf<RemotePushReference>()
+            val sent = mutableListOf<RemotePushReference>()
+            fixture.runtime.deliver(fixture.transport { reference, beforeSend ->
+                prepared += reference
                 fixture.setEnabled(kind, false)
                 fixture.setEnabled(kind, true)
                 beforeSend()
-                sends++
+                sent += reference
             })
-            assertEquals(0, sends)
+            assertTrue(sent.isEmpty())
             assertEquals(fixture.configuration, fixture.runtime.snapshot().configuration)
             assertTrue(fixture.runtime.isCollectionAllowed(kind))
-            assertEquals(PushCaptureStatus.ENQUEUED, fixture.capture(kind, 2).status)
-            fixture.runtime.deliver(fixture.transport { _, beforeSend -> beforeSend(); sends++ })
-            assertEquals(1, sends)
+            val newEvent = fixture.capture(kind, 2)
+            assertEquals(PushCaptureStatus.ENQUEUED, newEvent.status)
+            fixture.runtime.deliver(fixture.transport { reference, beforeSend ->
+                beforeSend()
+                sent += reference
+            })
+            val original = prepared.single()
+            assertEquals(setOf(original.eventId, newEvent.eventId), sent.map { it.eventId }.toSet())
+            assertEquals(original, sent.single { it.eventId == original.eventId })
         }
     }
 

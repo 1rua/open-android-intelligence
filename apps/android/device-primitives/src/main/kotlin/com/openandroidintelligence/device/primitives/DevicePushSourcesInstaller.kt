@@ -16,6 +16,8 @@ internal object DevicePushSourcesInstaller {
             private val observers = java.util.concurrent.ConcurrentHashMap<DevicePushNotificationObserver, NotificationPushObserver>()
             override fun installNotificationObserver(observer: DevicePushNotificationObserver) {
                 val adapter = object : NotificationPushObserver {
+                    override fun canCaptureActiveNotifications(): Boolean = observer.canCaptureActiveNotifications()
+
                     override fun capture(packageName: String, read: () -> RawNotification?) = observer.capture(packageName) {
                         read()?.let { notification ->
                             DevicePushNotification(notification.notificationKey, notification.packageName, notification.postedAtEpochMs,

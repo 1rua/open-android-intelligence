@@ -97,6 +97,27 @@ class SmsSendOutcomeHostBusTest {
 
     @Test fun 手动短信缺省订阅时显示绑定卡且执行使用未改写的请求() = verify(SendCase.SENT, bundled = true, input = DEFAULT_REQUEST)
 
+    @Test fun 确认窗口打开后关开短信能力时旧确认不能派发() = runBlocking {
+        val provider = SmsProbe(DEFAULT_REQUEST)
+        withSmsPhone(provider, CapabilityAuthorizationMode.MANUAL, bundled = true, duringConfirmation = { host ->
+            host.setDeviceCapabilityPolicy(BuiltInDeviceCapability.SMS, CapabilityPolicy(enabled = false))
+            host.setDeviceCapabilityPolicy(BuiltInDeviceCapability.SMS, CapabilityPolicy(enabled = true))
+        }) { phone ->
+            val task = phone.bus.create(phone.access)
+            val request = phone.request(DEFAULT_REQUEST)
+            phone.bus.submit(phone.access, task, request)
+            awaitCurrentWork()
+
+            val receipt = phone.receipt(task, request)
+            assertEquals("denied", JsonFields.string(receipt, "state"))
+            assertEquals("not_started", JsonFields.string(JsonFields.obj(JsonFields.field(receipt, "execution")), "status"))
+            assertEquals("LOCAL_AUTHORIZATION_CHANGED", JsonFields.string(JsonFields.obj(JsonFields.field(receipt, "error")), "code"))
+            assertEquals(1, phone.confirmations.get())
+            assertEquals(0, provider.invocations.get())
+            assertEquals(0, provider.systemSends.get())
+        }
+    }
+
     @Test fun 短信派发落盘后锁屏时不发送且回执保持未开始() = verify(SendCase.LOCK_AFTER_FENCE)
 
     @Test fun 短信派发落盘期间关闭本机能力时不发送且保留未开始回执() =
@@ -220,6 +241,7 @@ class SmsSendOutcomeHostBusTest {
         provider: SmsProbe,
         mode: CapabilityAuthorizationMode,
         bundled: Boolean = false,
+        duringConfirmation: (ProductionPluginHost) -> Unit = {},
         verify: suspend (SmsPhone) -> Unit,
     ) {
         assumeTrue(BuildConfig.ALLOW_RUNTIME_PLUGINS)
@@ -241,6 +263,7 @@ class SmsSendOutcomeHostBusTest {
                     assertEquals("$SMS_PLUGIN_ID.send", capability)
                     assertEquals(LOCAL_CONFIRMATION, localParameters)
                     confirmations.incrementAndGet()
+                    duringConfirmation(host)
                     true
                 })
             try {

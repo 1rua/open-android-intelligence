@@ -14,8 +14,10 @@ class RemotePushTransportTest {
         "sha256:"+"2".repeat(64),"phone","sha256:"+"3".repeat(64),"harness","workspace","session")
     private val persistence=InMemoryOutboxPersistence()
     private val clock=TestPushClock()
-    private fun runtime()=DevicePushRuntime(EncryptedPushStateStore("remote-test",persistence,SecretKeySpec(ByteArray(32){17},"AES")),PushSystemAccess { true },clock,2000)
-    private fun ready(vararg targets: RemotePushTarget = arrayOf(target))=runtime().also {
+    private fun runtime(access: PushSystemAccess = PushSystemAccess { true }) = DevicePushRuntime(
+        EncryptedPushStateStore("remote-test", persistence, SecretKeySpec(ByteArray(32) { 17 }, "AES")), access, clock, 2000,
+    )
+    private fun ready(vararg targets: RemotePushTarget = arrayOf(target), access: PushSystemAccess = PushSystemAccess { true }) = runtime(access).also {
         val endpoints = targets.map { selected -> selected.endpoint() }.toSet()
         it.configure(PushConfiguration(notifications=NotificationPushSettings(true,NotificationPushScope(setOf("test.app")),endpoints)))
         it.onRemoteAccountChanged(target.origin,target.accountId,target.accountEpoch)
@@ -23,9 +25,11 @@ class RemotePushTransportTest {
     }
     private class Session(override val target: RemotePushTarget): RemotePushSession {
         var current=true;var sends=0;var notification: JsonValue.JObject?=null
+        var beforeNotify: (RemotePushReference) -> Unit = {}
         var onNotify: () -> Unit = {}
         override fun isCurrent()=current
         override suspend fun notifyReference(requestId: String,reference: RemotePushReference,beforeSend: () -> Unit) {
+            beforeNotify(reference)
             beforeSend();sends++;notification=reference.encode() as JsonValue.JObject;onNotify()
         }
     }
@@ -73,6 +77,27 @@ class RemotePushTransportTest {
         assertEquals(0,session.sends);assertEquals(1,restored.snapshot().pendingDeliveries)
         assertNotNull(delivery)
     }
+    @Test fun 出网前本机授权变化恢复后仍使用原投递编号() = runBlocking {
+        var allowed = true
+        val access = PushSystemAccess { allowed }
+        val runtime = ready(access = access)
+        val session = Session(target)
+        val references = mutableListOf<RemotePushReference>()
+        session.beforeNotify = { reference ->
+            references += reference
+            allowed = false
+        }
+        assertEquals(1, runtime.deliver(transport(runtime) { session }).failures)
+        assertEquals(0, session.sends)
+
+        allowed = true
+        session.beforeNotify = { references += it }
+        val restored = runtime(access).also { it.onRemoteAccountChanged(target.origin, target.accountId, target.accountEpoch) }
+        assertEquals(1, restored.deliver(transport(restored) { session }).accepted)
+        assertEquals(1, session.sends)
+        assertEquals(listOf(references.first(), references.first()), references)
+    }
+
     @Test fun 通知结果未知不重新投递且公开引用不携带授权凭证()=runBlocking {
         val runtime=ready();val session=Session(target)
         session.onNotify={ throw IllegalStateException("连接中断") }

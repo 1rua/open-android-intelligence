@@ -4,6 +4,8 @@ import com.openandroidintelligence.control.remote.ControlOrigin
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
+import java.util.UUID
+import kotlinx.coroutines.CancellationException
 
 /** 四级展示名称随队列和选择保存，名称不参与投递身份。 */
 data class RemotePushTargetNames(
@@ -82,9 +84,13 @@ data class RemotePushTarget(
 interface RemotePushSession {
     val target: RemotePushTarget
     fun isCurrent(): Boolean
-    /** 只传非秘密引用；接口没有token或正文入口。 */
+    /** 只传非秘密引用。beforeSend 仅在提交引用之前调用。 */
     suspend fun notifyReference(requestId: String, reference: RemotePushReference, beforeSend: () -> Unit)
 }
+
+// 只有可证明未派发的收据能再次尝试，历史准备和发送中的收据继续防重。
+internal const val REMOTE_PUSH_NOT_SENT = "not_sent"
+internal class RemotePushNotDispatched(code: String) : CancellationException(code)
 
 /** 收件回执保存精确投递状态和取件主体。 */
 internal data class RemotePushReceiptRecord(
@@ -101,7 +107,16 @@ internal data class RemotePushReceiptRecord(
 internal fun RemotePushReceiptRecord.isConsumedFor(delivery: PushDelivery): Boolean =
     consumed && endpoint == delivery.endpoint && eventId == delivery.event.eventId && kind == delivery.event.kind
 
-internal class RemotePushDispatch(val receipt: RemotePushReceiptRecord,val shouldNotify: Boolean)
+internal class RemotePushDispatch(val receipt: RemotePushReceiptRecord, val shouldNotify: Boolean)
+
+internal fun PushDelivery.newRemotePushReceipt(): RemotePushReceiptRecord = RemotePushReceiptRecord(
+    deliveryId = "delivery_" + UUID.randomUUID().toString().replace("-", ""),
+    endpoint = endpoint,
+    eventId = event.eventId,
+    payloadDigest = Json.sha256(Json.parse(event.payloadJson)),
+    expiresAt = event.expiresAtEpochMs,
+    kind = event.kind,
+)
 
 /** 普通会话允许持久化的非秘密通知；读取权仅由手机当前可信主体与本机授权授予。 */
 data class RemotePushReference(val phoneHostId: String,val deliveryId: String,val eventId: String,val payloadDigest: String,val expiresAtEpochMs: Long) {

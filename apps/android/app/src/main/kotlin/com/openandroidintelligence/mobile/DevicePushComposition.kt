@@ -147,6 +147,11 @@ class DevicePushComposition(private val app: OpenAndroidIntelligenceApplication,
     }
 
     private val notificationObserver = object : DevicePushNotificationObserver {
+        override fun canCaptureActiveNotifications(): Boolean {
+            val local = runtime ?: return false
+            return synchronizeLogin() && local.isCollectionAllowed(PushKind.NOTIFICATION)
+        }
+
         override fun capture(packageName: String, read: () -> DevicePushNotification?) {
             val local = runtime ?: return
             val result = capturePushNotification(local, packageName, ::synchronizeLogin, read) ?: return
@@ -164,9 +169,6 @@ class DevicePushComposition(private val app: OpenAndroidIntelligenceApplication,
                 runCatching { runCycle() }.onFailure { issue.value = "PUSH_REVOCATION_DELIVERY_PENDING" }
             }
             kick()
-        }
-        DevicePushSourcesRegistry.current?.setNotificationCollectionAccess {
-            readAccess.isGranted(PushKind.NOTIFICATION) && synchronizeLogin()
         }
         DevicePushSourcesRegistry.current?.installNotificationObserver(notificationObserver)
         observeInstallationPolicy()

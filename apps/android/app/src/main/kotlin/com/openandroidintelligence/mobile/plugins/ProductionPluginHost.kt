@@ -559,10 +559,10 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
         }
     }
 
-    private fun hasEnabledNotificationCapability(): Boolean {
-        val state = grants.state.value ?: return false
-        if (state.localError != null) return false
-        return verifiedCapabilities().any { entry ->
+    /** 监听会话持锁读取此决定，直接遍历并发映射，避免与宿主就绪检查形成反向锁序。 */
+    internal fun hasEnabledNotificationCapability(): Boolean {
+        if (grants.state.value?.let { it.localError == null } != true) return false
+        return capabilities.values.asSequence().flatten().any { entry ->
             "kernel.notifications.read" in entry.primitives &&
                 isEnabled(entry.identity.pluginId) &&
                 capabilityPolicy(entry.identity.pluginId, entry.key).enabled
@@ -600,19 +600,21 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
     fun requestAuthorization(requestId: String, entry: VerifiedCapability, parameters: JsonValue,
         binding: PairingGrantBinding? = null): CapabilityAuthorization {
         val owner = requireBinding(binding)
+        val revision = currentLocalPolicyRevision()
         val policy = capabilityPolicy(entry.identity.pluginId, entry.key)
         val decision = grants.authorization.evaluate(authorizationRequestKey(requestId, owner),
-            authorizationScope(entry, parameters), policy, grants.state.value?.revision ?: error("LOCAL_POLICY_UNAVAILABLE"))
-        if (decision !is CapabilityAuthorization.Denied) smsConfirmations.capture(requestId, entry, parameters)
+            authorizationScope(entry, parameters), policy, revision)
+        if (decision !is CapabilityAuthorization.Denied) smsConfirmations.capture(requestId, entry, parameters, revision)
         return decision
     }
 
     fun approveRequest(requestId: String, entry: VerifiedCapability, parameters: JsonValue, durationMinutes: Int,
         remainingRequestMillis: Long, binding: PairingGrantBinding? = null): LocalCapabilityApproval {
-        smsConfirmations.requireCurrent(requestId, entry, parameters)
+        val revision = currentLocalPolicyRevision()
+        smsConfirmations.requireCurrent(requestId, entry, parameters, revision)
         return grants.authorization.approve(authorizationRequestKey(requestId, requireBinding(binding)),
             authorizationScope(entry, parameters), if (entry.id == "org.openandroidintelligence.sms.send") 0 else durationMinutes,
-            grants.state.value?.revision ?: error("LOCAL_POLICY_UNAVAILABLE"), remainingRequestMillis,
+            revision, remainingRequestMillis,
             displaySummary = if (entry.id == "org.openandroidintelligence.sms.send") emptyList()
                 else com.openandroidintelligence.mobile.screen.temporaryApprovalParameterSummary(parameters))
     }
@@ -673,32 +675,31 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
     /** 与旧配对共享真实安装策略，但请求拥有者和连接代际来自 Noise 通道。 */
     fun requestRemoteAuthorization(requestId: String, entry: VerifiedCapability, parameters: JsonValue,
         binding: RemoteCapabilityBinding, controlDigest: String? = null): CapabilityAuthorization {
-        if (!binding.isCurrent() || grants.currentKernelGrant(binding.id) == null) return CapabilityAuthorization.Denied("REMOTE_AUTHORIZATION_CHANGED")
+        val revision = remoteAuthorizationRevision(binding) ?: return CapabilityAuthorization.Denied("REMOTE_AUTHORIZATION_CHANGED")
         val scope = authorizationScope(entry, parameters).let { if (controlDigest == null) it else it.copy(parametersSha256 = controlDigest) }
-        val decision = evaluateRemoteAuthorization(requestId, entry, scope, binding)
-        if (decision !is CapabilityAuthorization.Denied) smsConfirmations.capture(binding.requestKey(requestId), entry, parameters)
+        val decision = evaluateRemoteAuthorization(requestId, entry, scope, binding, revision)
+        if (decision !is CapabilityAuthorization.Denied) smsConfirmations.capture(binding.requestKey(requestId), entry, parameters, revision)
         return decision
     }
 
     private fun evaluateRemoteAuthorization(requestId: String, entry: VerifiedCapability, scope: CapabilityRequestScope,
-        binding: RemoteCapabilityBinding): CapabilityAuthorization {
-        val grant = grants.currentKernelGrant(binding.id)
-        if (!binding.isCurrent() || grant == null) return CapabilityAuthorization.Denied("REMOTE_AUTHORIZATION_CHANGED")
+        binding: RemoteCapabilityBinding, policyRevision: Long): CapabilityAuthorization {
         val policy = capabilityPolicy(entry.identity.pluginId, entry.key)
         // 仅已验证的官方短信写操作使用本机模式，其他插件写操作继续确认。
         val allowsConfiguredWrite = deviceOperation(entry)?.first == BuiltInDeviceCapability.SMS &&
             entry.primitives == setOf("kernel.sms.send")
         val requiresManual = scope.operation != DeviceOperation.READ && !allowsConfiguredWrite
         val remotePolicy = if (requiresManual) policy.copy(mode = CapabilityAuthorizationMode.MANUAL) else policy
-        return grants.authorization.evaluate(binding.requestKey(requestId), scope, remotePolicy, grant.revision)
+        return grants.authorization.evaluate(binding.requestKey(requestId), scope, remotePolicy, policyRevision)
     }
 
     fun approveRemoteRequest(requestId: String, entry: VerifiedCapability, parameters: JsonValue,
         binding: RemoteCapabilityBinding, controlDigest: String? = null): LocalCapabilityApproval {
-        check(binding.isCurrent()) { "REMOTE_AUTHORIZATION_CHANGED" }
-        smsConfirmations.requireCurrent(binding.requestKey(requestId), entry, parameters)
+        val revision = remoteAuthorizationRevision(binding) ?: throw CapabilityDenied("REMOTE_AUTHORIZATION_CHANGED")
+        // 确认只能批准窗口打开时的本机授权版本，关开同一能力也会使旧窗口失效。
+        smsConfirmations.requireCurrent(binding.requestKey(requestId), entry, parameters, revision)
         return grants.authorization.approve(binding.requestKey(requestId), authorizationScope(entry, parameters).let { if (controlDigest == null) it else it.copy(parametersSha256 = controlDigest) }, 0,
-            grants.state.value?.revision ?: error("LOCAL_POLICY_UNAVAILABLE"), 5 * 60_000,
+            revision, 5 * 60_000,
             if (entry.id == "org.openandroidintelligence.sms.send") emptyList()
             else com.openandroidintelligence.mobile.screen.temporaryApprovalParameterSummary(parameters))
     }
@@ -717,13 +718,20 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
             throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
     }
 
+    private fun currentLocalPolicyRevision(): Long = grants.state.value?.revision ?: error("LOCAL_POLICY_UNAVAILABLE")
+
+    private fun remoteAuthorizationRevision(binding: RemoteCapabilityBinding): Long? =
+        if (binding.isCurrent()) grants.currentKernelGrant(binding.id)?.revision else null
+
     private fun invocationAuthorizationCurrent(invocation: ActiveAuthorization, requestId: String): Boolean =
         if (invocation.background != null) {
             val entry = capabilityForAuthorizationScope(invocation.scope)
             entry != null && backgroundAuthorizationCurrent(entry, invocation.background)
         } else if (invocation.remote != null) {
             val entry = capabilityForAuthorizationScope(invocation.scope)
-            entry != null && evaluateRemoteAuthorization(requestId, entry, invocation.scope, invocation.remote) is CapabilityAuthorization.Allowed
+            val revision = remoteAuthorizationRevision(invocation.remote)
+            entry != null && revision != null &&
+                evaluateRemoteAuthorization(requestId, entry, invocation.scope, invocation.remote, revision) is CapabilityAuthorization.Allowed
         } else authorizationScopeIsCurrent(requestId, invocation.scope, null, invocation.binding)
 
     fun invokeRemote(entry: VerifiedCapability, parameters: JsonValue, correlationId: String, binding: RemoteCapabilityBinding,
@@ -1073,7 +1081,8 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
         }
         val entry = capabilityForAuthorizationScope(invocation.scope) ?: throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
         val requestId = invocation.remote?.requestKey(invocation.requestId) ?: invocation.requestId
-        val binding = smsConfirmations.requireCurrent(requestId, entry, parameters) ?: throw CapabilityDenied("SMS_CONFIRMATION_REQUIRED")
+        val binding = smsConfirmations.requireCurrent(requestId, entry, parameters, currentLocalPolicyRevision())
+            ?: throw CapabilityDenied("SMS_CONFIRMATION_REQUIRED")
         return BoundSmsInvocation(requestId, entry, parameters, SmsSendSubscriptionBinding(binding))
     }
 

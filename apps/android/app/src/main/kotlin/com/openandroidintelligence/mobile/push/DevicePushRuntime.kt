@@ -260,20 +260,18 @@ class DevicePushRuntime(
         snapshotLocked()
     }
 
-    /** 在主动通知前原子保存防重栅栏；崩溃后只等待原事件的ACK，不能重发prompt。 */
+    /** 在主动通知前保存防重收据。仅确认未派发时允许沿用该编号。 */
     internal fun prepareRemoteDelivery(delivery: PushDelivery): RemotePushDispatch = synchronized(lock) {
         checkHealthy()
         check(delivery.endpoint.remoteTarget != null && authorized(delivery,loginEpoch)) { "PUSH_AUTHORIZATION_CHANGED" }
         state.remoteReceipts.values.firstOrNull { it.endpoint == delivery.endpoint && it.eventId == delivery.event.eventId }?.let {
-            return@synchronized RemotePushDispatch(it,false)
+            return@synchronized RemotePushDispatch(it, !it.consumed && it.dispatchState == REMOTE_PUSH_NOT_SENT)
         }
-        val id="delivery_"+java.util.UUID.randomUUID().toString().replace("-","")
-        val record=RemotePushReceiptRecord(id,delivery.endpoint,delivery.event.eventId,Json.sha256(Json.parse(delivery.event.payloadJson)),
-            delivery.event.expiresAtEpochMs,kind=delivery.event.kind)
+        val record = delivery.newRemotePushReceipt()
         val events=state.events.map { queued -> if (queued.event.eventId != record.eventId) queued
-            else queued.copy(targets=queued.targets+(delivery.endpoint to id)) }
-        commit(state.copy(events=events,remoteReceipts=state.remoteReceipts+(id to record)))
-        RemotePushDispatch(record,true)
+            else queued.copy(targets=queued.targets+(delivery.endpoint to record.deliveryId)) }
+        commit(state.copy(events = events, remoteReceipts = state.remoteReceipts + (record.deliveryId to record)))
+        RemotePushDispatch(record, true)
     }
 
     internal fun remoteReceipt(deliveryId: String): RemotePushReceiptRecord? = synchronized(lock) {
@@ -286,11 +284,12 @@ class DevicePushRuntime(
             state.remoteReceipts[deliveryId]?.isConsumedFor(delivery) == true
     }
 
-    internal fun remoteDispatchState(deliveryId: String,next: String) = synchronized(lock) {
+    internal fun remoteDispatchState(deliveryId: String, expected: String, next: String): Boolean = synchronized(lock) {
         checkHealthy()
-        require(next in setOf("dispatched","accepted","outcome_unknown"))
-        val receipt=state.remoteReceipts[deliveryId] ?: error("PUSH_DELIVERY_NOT_FOUND")
-        if (!receipt.consumed) commit(state.copy(remoteReceipts=state.remoteReceipts+(deliveryId to receipt.copy(dispatchState=next))))
+        val receipt = state.remoteReceipts[deliveryId] ?: return@synchronized false
+        if (receipt.consumed || receipt.dispatchState != expected) return@synchronized false
+        commit(state.copy(remoteReceipts = state.remoteReceipts + (deliveryId to receipt.copy(dispatchState = next))))
+        true
     }
 
     internal fun revokeRemoteReceipts(revocation: PushRevocation) = synchronized(lock) {
@@ -534,8 +533,9 @@ class DevicePushRuntime(
         val stillAuthorized = { synchronized(lock) { authorized(delivery, epoch, revision) } }
         if (!stillAuthorized()) return AttemptOutcome.SKIPPED
         val pendingId = synchronized(lock) { queuedFor(delivery)?.targets?.get(delivery.endpoint) }
-        val receipt = if (pendingId == null) transport.send(delivery, stillAuthorized)
-            else transport.poll(delivery, pendingId, stillAuthorized)
+        val receipt = if (pendingId != null && remoteReceipt(pendingId)?.dispatchState != REMOTE_PUSH_NOT_SENT) {
+            transport.poll(delivery, pendingId, stillAuthorized)
+        } else transport.send(delivery, stillAuthorized)
         if (!receipt.matches(delivery, pendingId)) return AttemptOutcome.RETRY
         return synchronized(lock) { applyReceipt(delivery, receipt, epoch, revision) }
     }

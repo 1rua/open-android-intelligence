@@ -39,6 +39,16 @@ class RemotePushChannelAccessTest {
         assertEquals(0, channel.invocations)
     }
 
+    @Test fun 出网前的授权检查不会在请求返回后再次作为出网前检查执行() = runTest {
+        var requestStarted = false
+        val channel = TestChannel { requestStarted = true }
+        val guarded = channel.bound { true }.guarded { check(!requestStarted) }
+
+        guarded.invoke("catalog.list", JsonValue.JObject(emptyList()))
+
+        assertEquals(1, channel.invocations)
+    }
+
     private class TestChannel(private val onRequest: () -> Unit = {}) : RemoteRpcChannel {
         override val scope = RemoteRpcConnectionScope("https://remote.example", "owner", "host", "push", "connection", 1)
         override val capabilities = emptySet<String>()

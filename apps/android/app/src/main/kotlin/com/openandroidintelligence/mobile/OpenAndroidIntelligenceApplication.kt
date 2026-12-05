@@ -6,10 +6,12 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import com.openandroidintelligence.capability.DevicePushSourcesRegistry
 import com.openandroidintelligence.control.remote.PhoneControlOverlayColors
 import com.openandroidintelligence.control.remote.PhoneControlOverlayTheme
 import com.openandroidintelligence.conversation.theme.resolveAppColorScheme
 import com.openandroidintelligence.gateway.diagnostics.GatewayLog
+import com.openandroidintelligence.gateway.remote.authproduction.RemoteCredentialVault
 import com.openandroidintelligence.mobile.diagnostics.AppCrashLogHandler
 import com.openandroidintelligence.mobile.diagnostics.RuntimeDiagnostics
 import com.openandroidintelligence.mobile.diagnostics.RuntimeLogProcess
@@ -23,7 +25,9 @@ import com.openandroidintelligence.kernel.NativePluginLoader
 import com.openandroidintelligence.kernel.PhoneLimits
 import com.openandroidintelligence.kernel.PersistentAuditSink
 import com.openandroidintelligence.kernel.PluginKernel
+import com.openandroidintelligence.notification.control.NotificationControlRegistry
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -208,6 +212,7 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
             }
         }
 
+        installNotificationReadPolicy()
         devicePush = DevicePushComposition(this,installId).also { it.start() }
         val visibility = ProcessLifecycleOwner.get().lifecycle.currentStateFlow
         remoteScope.launch {
@@ -218,9 +223,6 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
             }
         }
 
-        remoteScope.launch(Dispatchers.IO) {
-            runCatching { pluginHost.reconcileNotificationPolicyGrant() }
-        }
         remoteScope.launch {
             com.openandroidintelligence.control.ScreenHostRegistry.accessibilityConnected.drop(1).collect {
                 pluginHost.notifyCapabilityStateChanged()
@@ -231,18 +233,6 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
                 pluginHost.notifyCapabilityStateChanged()
             }
         }
-        remoteScope.launch(Dispatchers.IO) {
-            com.openandroidintelligence.notification.control.NotificationControlRegistry
-                .bindingPort()
-                .observeListenerConnected()
-                .drop(1)
-                .collect {
-                    val reconciled = runCatching { pluginHost.reconcileNotificationPolicyGrant() }.getOrDefault(false)
-                    if (!reconciled) pluginHost.notifyCapabilityStateChanged()
-                }
-        }
-
-
         // Visibility is a process fact, not an Activity one: a background gap
         // can leave the event stream nominally alive while the Gateway dropped
         // frames into a queue nobody was draining, so the app re-synchronizes
@@ -254,7 +244,7 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
                     gatewayNetworkMonitor.start()
                     devicePush?.onVisibilityChanged(true)
                     remoteScope.launch(Dispatchers.IO) {
-                        runCatching { pluginHost.reconcileNotificationPolicyGrant() }
+                        reconcileNotificationReadPolicy()
                     }
                 }
                 override fun onResume(owner: LifecycleOwner) {
@@ -268,6 +258,30 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
             },
         )
     }
+    private fun installNotificationReadPolicy() {
+        val credentials = RemoteCredentialVault(this)
+        DevicePushSourcesRegistry.current?.setNotificationCollectionAccess {
+            !kernel.isEmergencyStopped() && pluginHost.hasEnabledNotificationCapability() &&
+                NotificationControlRegistry.policyPort().snapshot().granted &&
+                NotificationControlRegistry.bindingPort().isListenerBound() && credentials.activeAccount() != null
+        }
+        remoteScope.launch(Dispatchers.IO) { reconcileNotificationReadPolicy() }
+        remoteScope.launch(Dispatchers.IO) {
+            NotificationControlRegistry.bindingPort().observeListenerConnected().drop(1).collect {
+                if (!reconcileNotificationReadPolicy()) pluginHost.notifyCapabilityStateChanged()
+            }
+        }
+    }
+
+    private fun reconcileNotificationReadPolicy(): Boolean = try {
+        pluginHost.reconcileNotificationPolicyGrant()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: IllegalStateException) {
+        android.util.Log.w("OaiNotifications", "NOTIFICATION_POLICY_RECONCILE_FAILED:${failure.javaClass.simpleName}")
+        false
+    }
+
     private fun installRuntimeLogs(): RuntimeLogProcess? {
         val process = when (Application.getProcessName()) {
             packageName -> RuntimeLogProcess.MAIN

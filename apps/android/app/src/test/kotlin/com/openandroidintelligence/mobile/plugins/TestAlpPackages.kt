@@ -162,6 +162,23 @@ internal object TestAlpPackages {
         return assemble(parts)
     }
 
+    /** 为测试用 WASM 和自定义清单生成真实签名。 */
+    fun signedWasmFixture(
+        manifest: JsonValue.JObject,
+        content: List<Pair<String, ByteArray>>,
+        author: java.security.KeyPair,
+    ): ByteArray {
+        val manifestBytes = Json.canonical(manifest).encodeToByteArray()
+        val index = filesJson(content)
+        val signature = Signature.getInstance("Ed25519").run {
+            initSign(author.private)
+            update("OPEN-ANDROID-INTELLIGENCE-PLUGIN-PACKAGE-V1\n".encodeToByteArray() + manifestBytes + byteArrayOf(10) + index)
+            sign()
+        }
+        return zipOf(content + listOf("manifest.json" to manifestBytes, "files.json" to index,
+            "signature.ed25519" to Base64.getUrlEncoder().withoutPadding().encode(signature)))
+    }
+
     /** 签名用 manifest_A，装入 manifest_B：必然被拒绝为 SIGNATURE_INVALID。 */
     fun tamperedManifestPackage(
         id: String = "org.example.notifications",

@@ -11,6 +11,7 @@ COLLECTOR = ROOT / "notification-collector/src/main/kotlin/com/openandroidintell
 RUNTIME = COLLECTOR / "NotificationRuntime.kt"
 SERVICE = COLLECTOR / "AndroidNotificationCollector.kt"
 APPLICATION = ROOT / "app/src/main/kotlin/com/openandroidintelligence/mobile/OpenAndroidIntelligenceApplication.kt"
+PUSH_COMPOSITION = APPLICATION.with_name("DevicePushComposition.kt")
 MANIFEST = ROOT / "app/src/main/AndroidManifest.xml"
 KEY_PROVIDER = ROOT / "encrypted-store/src/main/kotlin/com/openandroidintelligence/encrypted/store/AndroidKeystoreOutboxKeyProvider.kt"
 HOST = ROOT / "notification-host/src/main/kotlin/com/openandroidintelligence/notification/host/NotificationHostInstaller.kt"
@@ -61,6 +62,12 @@ class NotificationRuntimeStaticTest(unittest.TestCase):
         retired_symbols = ("attachBridge", "NotificationBridgeDispatcher", "NotificationOutbox", "enqueueAccepted")
         for name in retired_symbols:
             self.assertNotIn(name, host + self.read(RUNTIME))
+
+    def test_shared_read_gate_uses_enabled_notification_providers_independently_of_push(self):
+        application = self.read(APPLICATION)
+        self.assertIn("setNotificationCollectionAccess", application)
+        self.assertIn("pluginHost.hasEnabledNotificationCapability()", application)
+        self.assertNotIn("setNotificationCollectionAccess", self.read(PUSH_COMPOSITION))
 
     def test_application_composition_has_no_public_or_generic_network_fallback(self):
         source = self.read(APPLICATION) + "\n" + self.read(KEY_PROVIDER) + "\n" + self.read(HOST)

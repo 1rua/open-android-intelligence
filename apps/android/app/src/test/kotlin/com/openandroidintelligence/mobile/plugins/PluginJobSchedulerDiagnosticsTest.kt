@@ -26,16 +26,18 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
+private const val PRIVATE_RECORD = "private-scheduled-record"
+
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
 class PluginJobSchedulerDiagnosticsTest {
     @get:Rule val directory = TemporaryFolder()
 
-    @Test fun completedReadRecordsOneDispatchAndOneResultAcrossRepeatedDelivery() = withSmsDiagnosticsHost { host ->
+    @Test fun completedReadRecordsOneDispatchAndOneResultAcrossRepeatedDelivery() = withSchedulerDiagnosticsHost { host ->
         val job = job(host)
         assertFalse(job.run())
         assertEquals("succeeded", job.state())
-        assertTrue(Json.canonical(job.field("result")!!).contains(PRIVATE_BODY))
+        assertTrue(Json.canonical(job.field("result")!!).contains(PRIVATE_RECORD))
         assertFalse(job.run())
         assertEquals(1, host.reads())
         assertEquals(listOf(
@@ -45,7 +47,7 @@ class PluginJobSchedulerDiagnosticsTest {
         job.assertSafeBytes()
     }
 
-    @Test fun authorizationWaitIsSilentAndRevocationRecordsOnlyDenial() = withSmsDiagnosticsHost { host ->
+    @Test fun authorizationWaitIsSilentAndRevocationRecordsOnlyDenial() = withSchedulerDiagnosticsHost { host ->
         val job = job(host)
         val waiting = RemoteBackgroundAuthority { RemoteBackgroundAdmission.Waiting(PRIVATE_CODE) }
         assertTrue(job.run(waiting))
@@ -60,7 +62,7 @@ class PluginJobSchedulerDiagnosticsTest {
         job.assertSafeBytes()
     }
 
-    @Test fun expiryMissingTargetAndRecoveryKeepDistinctResultsWithoutDispatch() = withSmsDiagnosticsHost { host ->
+    @Test fun expiryMissingTargetAndRecoveryKeepDistinctResultsWithoutDispatch() = withSchedulerDiagnosticsHost { host ->
         val job = job(host, expiresAt = 1_000L)
         assertFalse(job.run())
         assertEquals("expired", job.state())
@@ -80,7 +82,7 @@ class PluginJobSchedulerDiagnosticsTest {
         job.assertSafeBytes()
     }
 
-    @Test fun maintenanceCancelsAndDeletesExpiredPendingJobsAndRecordsEachTimeoutOnce() = withSmsDiagnosticsHost { host ->
+    @Test fun maintenanceCancelsAndDeletesExpiredPendingJobsAndRecordsEachTimeoutOnce() = withSchedulerDiagnosticsHost { host ->
         val job = job(host, expiresAt = 1_000L)
         val timeout = result(RuntimeLogLevel.WARN, RuntimeLogCode.TIMEOUT)
         listOf("scheduled", "authorization_unavailable").forEachIndexed { index, state ->
@@ -100,7 +102,7 @@ class PluginJobSchedulerDiagnosticsTest {
         job.assertSafeBytes()
     }
 
-    @Test fun maintenanceDoesNotRelogExpiryAlreadySettledByExecution() = withSmsDiagnosticsHost { host ->
+    @Test fun maintenanceDoesNotRelogExpiryAlreadySettledByExecution() = withSchedulerDiagnosticsHost { host ->
         val job = job(host, expiresAt = 1_000L)
         job.scheduleOsJob()
         assertFalse(job.run())
@@ -121,7 +123,7 @@ class PluginJobSchedulerDiagnosticsTest {
         assertEquals(0, host.reads())
     }
 
-    @Test fun interruptionAfterCheckpointButBeforeStartRestoresRetryWithoutPhantomDispatch() = withSmsDiagnosticsHost { host ->
+    @Test fun interruptionAfterCheckpointButBeforeStartRestoresRetryWithoutPhantomDispatch() = withSchedulerDiagnosticsHost { host ->
         val job = job(host)
         val original = job.bytes()
         val authority = RemoteBackgroundAuthority {
@@ -150,7 +152,7 @@ class PluginJobSchedulerDiagnosticsTest {
             assertEquals(listOf(dispatch()), job.logs())
             throw IllegalStateException(PRIVATE_FAILURE)
         }
-        withSmsDiagnosticsHost(beforeRead = beforeRead) { host ->
+        withSchedulerDiagnosticsHost(beforeRead = beforeRead) { host ->
             job = job(host)
             assertFalse(job.run())
             assertEquals("outcome_unknown", job.state())
@@ -161,12 +163,12 @@ class PluginJobSchedulerDiagnosticsTest {
         }
     }
 
-    @Test fun cancellationAfterReadPropagatesAndPersistsUnknownWithoutReplay() = withSmsDiagnosticsHost { host ->
+    @Test fun cancellationAfterReadPropagatesAndPersistsUnknownWithoutReplay() = withSchedulerDiagnosticsHost { host ->
         val cancelled = CancellationException(PRIVATE_FAILURE)
         val cancelledOnce = AtomicBoolean()
         val keys = object : AesGcmKeyProvider by TestDocumentKeys {
             override fun getOrCreate() = TestDocumentKeys.getOrCreate().also {
-                // 短信查询已返回时，取消第一次任务结果的落盘。
+                // 插件查询已返回时，取消第一次任务结果的落盘。
                 if (host.reads() > 0 && cancelledOnce.compareAndSet(false, true)) throw cancelled
             }
         }
@@ -184,14 +186,14 @@ class PluginJobSchedulerDiagnosticsTest {
 
     private fun result(level: RuntimeLogLevel, code: RuntimeLogCode) = Triple(level, RuntimeLogEvent.CAPABILITY_RESULT, code)
 
-    private fun job(host: SmsDiagnosticsHost, expiresAt: Long = 2_000L, keys: AesGcmKeyProvider = TestDocumentKeys): StoredTestJob {
-        host.host.setBackgroundEnabled(SMS_PLUGIN_ID, true)
+    private fun job(host: PluginDiagnosticsHost, expiresAt: Long = 2_000L, keys: AesGcmKeyProvider = TestDocumentKeys): StoredTestJob {
+        host.host.setBackgroundEnabled(BackgroundCapabilityTestPackage.ID, true)
         val subject = testBackgroundSubject(host.grants.state.value!!.revision, PRIVATE_ACCOUNT)
         host.grants.unbind()
         return StoredTestJob(host, subject, directory.root, keys).also { it.persist(expiresAt = expiresAt) }
     }
 
-    private class StoredTestJob(private val fixture: SmsDiagnosticsHost, private val subject: RemoteBackgroundSubject,
+    private class StoredTestJob(private val fixture: PluginDiagnosticsHost, private val subject: RemoteBackgroundSubject,
         private val directory: File, keys: AesGcmKeyProvider) {
         private val docs = EncryptedDocuments(fixture.app, "diagnostics-scheduled-query", keys)
         private val store = RuntimeLogStore(directory, RuntimeLogProcess.MAIN)
@@ -232,7 +234,7 @@ class PluginJobSchedulerDiagnosticsTest {
 
         fun assertSafeBytes() {
             val rawLog = directory.resolve("runtime-log-v1.jsonl").readText()
-            listOf(PRIVATE_ACCOUNT, PRIVATE_JOB, PRIVATE_QUERY, PRIVATE_BODY, PRIVATE_CODE, PRIVATE_FAILURE,
+            listOf(PRIVATE_ACCOUNT, PRIVATE_JOB, PRIVATE_QUERY, PRIVATE_RECORD, PRIVATE_CODE, PRIVATE_FAILURE,
                 fixture.entry.id, fixture.entry.identity.authorKeyFingerprint,
             ).forEach { assertFalse(rawLog.contains(it)) }
         }
@@ -249,45 +251,57 @@ class PluginJobSchedulerDiagnosticsTest {
         const val PRIVATE_ACCOUNT = "private-scheduled-account"
         const val PRIVATE_JOB = "private-scheduled-request"
         const val PRIVATE_QUERY = "private-scheduled-query"
-        const val PRIVATE_BODY = "private-scheduled-sms-body"
         const val PRIVATE_CODE = "THIRD_PARTY_DIAGNOSTIC_PRIVATE"
         const val PRIVATE_FAILURE = "private-scheduled-cancellation-message"
     }
 }
 
-internal data class SmsDiagnosticsHost(val app: Application, val host: ProductionPluginHost, val grants: PairingGrantStateHolder,
+internal data class PluginDiagnosticsHost(val app: Application, val host: ProductionPluginHost, val grants: PairingGrantStateHolder,
     val entry: VerifiedCapability, val reads: () -> Int)
 
-/** 用真实宿主、内核及签名插件测试执行边界，只替换系统短信提供者。 */
-internal fun withSmsDiagnosticsHost(beforeRead: () -> Unit = {}, action: (SmsDiagnosticsHost) -> Unit) {
+/** 前台短信拒绝覆盖继续使用该入口。 */
+internal fun withSmsDiagnosticsHost(beforeRead: () -> Unit = {}, action: (PluginDiagnosticsHost) -> Unit) =
+    withDiagnosticsHost(ClientCapabilityFixture.SMS, "sms-diagnostics-test", "private-scheduled-sms-body", beforeRead, action)
+
+private fun withSchedulerDiagnosticsHost(beforeRead: () -> Unit = {}, action: (PluginDiagnosticsHost) -> Unit) =
+    withDiagnosticsHost(ClientCapabilityFixture.RECORDS, "scheduler-diagnostics-test", PRIVATE_RECORD, beforeRead, action)
+
+/** 使用真实宿主、内核及签名插件验证执行边界，原语提供合成记录。 */
+private fun withDiagnosticsHost(
+    fixture: ClientCapabilityFixture,
+    installationId: String,
+    record: String,
+    beforeRead: () -> Unit,
+    action: (PluginDiagnosticsHost) -> Unit,
+) {
     assumeTrue(BuildConfig.ALLOW_RUNTIME_PLUGINS)
     val app = ApplicationProvider.getApplicationContext<Application>()
     val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
     val calls = AtomicInteger()
     val provider = object : KernelPrimitiveProvider {
-        override val primitiveId = "kernel.sms.read"
+        override val primitiveId = fixture.primitive
         override suspend fun invoke(context: LocalGrantContext, input: ByteArray): ByteArray {
             calls.incrementAndGet()
             beforeRead()
-            return """{"records":["private-scheduled-sms-body"]}""".encodeToByteArray()
+            return Json.canonical(Json.of(mapOf("records" to listOf(record)))).encodeToByteArray()
         }
     }
     val previousProvider = KernelPrimitiveRegistry.provider(provider.primitiveId)
     KernelPrimitiveRegistry.register(provider)
     try {
-        val binding = PairingGrantBinding("https://client.example", "private-scheduled-account", "sms-diagnostics-test")
+        val binding = PairingGrantBinding("https://client.example", "private-scheduled-account", installationId)
         val audit = AndroidAuditStore()
         val grants = PairingGrantStateHolder(InMemoryPairingGrantStore(), audit).apply { bind(binding) }
         val trust = DeveloperTrustMode()
         val host = thirdPartyOnlyHost(app, grants, trust, NativePluginLoader(trust), binding.installationId)
-        host.installStore.install(TestAlpPackages.compiledSmsPackage())
+        host.installStore.install(fixture.packageBytes())
         host.attach(PluginKernel(HostEnvelope(host.hostCapabilities), PhoneLimits(host.phoneCapabilities), host.runtimes,
             audit, trust, host.nativeLoader, host.selector, grants::currentKernelGrant,
             mediate = host::mediate, authorizeInvocation = host::authorizeKernelInvocation))
-        host.enable(SMS_PLUGIN_ID, true)
-        val entry = host.entries(SMS_PLUGIN_ID).single { it.id.endsWith(".query") }
-        host.setCapabilityPolicy(SMS_PLUGIN_ID, entry.key, CapabilityPolicy(mode = CapabilityAuthorizationMode.READ_ONLY))
-        action(SmsDiagnosticsHost(app, host, grants, entry, calls::get))
+        host.enable(fixture.pluginId, true)
+        val entry = host.entries(fixture.pluginId).single { it.id.endsWith(".query") }
+        host.setCapabilityPolicy(fixture.pluginId, entry.key, CapabilityPolicy(mode = CapabilityAuthorizationMode.READ_ONLY))
+        action(PluginDiagnosticsHost(app, host, grants, entry, calls::get))
     } finally {
         KernelPrimitiveRegistry.unregister(provider)
         if (previousProvider != null) KernelPrimitiveRegistry.register(previousProvider)

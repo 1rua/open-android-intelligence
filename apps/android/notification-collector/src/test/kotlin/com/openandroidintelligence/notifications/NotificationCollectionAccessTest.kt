@@ -5,6 +5,9 @@ import com.openandroidintelligence.core.model.NotificationCollectionPolicyV1
 import com.openandroidintelligence.core.model.NotificationFieldAccess
 import com.openandroidintelligence.core.model.NotificationRuleMode
 import com.openandroidintelligence.core.model.OnDemandNotificationRead
+import com.openandroidintelligence.policy.InMemoryNotificationPolicyPersistence
+import com.openandroidintelligence.policy.PersistentNotificationPolicyAuthority
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -16,10 +19,10 @@ class NotificationCollectionAccessTest {
 
     @Test fun uninstalledOrLoggedOutGateDoesNotCallTheRawOrSnapshotFactory() {
         var reads = 0
-        val session = NotificationListenerSession(allowedCollector()) { reads++; listOf(raw()) }
+        val session = NotificationListenerSession(allowedCollector()) { reads++; listOf(candidate(raw())) }
         session.connect()
         assertNull(session.refresh())
-        assertFalse(session.posted { reads++; raw() })
+        assertFalse(session.posted(PassiveNotification("test.app") { reads++; raw() }))
         assertEquals(0, reads)
         assertTrue(session.isConnected()) // OS listener availability and application login are distinct.
     }
@@ -29,12 +32,12 @@ class NotificationCollectionAccessTest {
         var reads = 0
         NotificationCollectionAccess.install { loggedIn }
         val collector = allowedCollector()
-        val session = NotificationListenerSession(collector) { reads++; listOf(raw("restored")) }
+        val session = NotificationListenerSession(collector) { reads++; listOf(candidate(raw("restored"))) }
         session.connect()
-        assertTrue(session.posted { reads++; raw("before-logout") })
+        assertTrue(session.posted(PassiveNotification("test.app") { reads++; raw("before-logout") }))
         assertEquals(1, reads)
         loggedIn = false
-        assertFalse(session.posted { reads++; raw("must-not-read") })
+        assertFalse(session.posted(PassiveNotification("test.app") { reads++; raw("must-not-read") }))
         assertNull(session.refresh())
         assertEquals(1, reads)
         assertTrue(collector.captureOnDemandBlocking(OnDemandNotificationRead("logged-out", 1u, 10)).records.isEmpty())
@@ -50,7 +53,7 @@ class NotificationCollectionAccessTest {
         val collector = allowedCollector()
         val session = NotificationListenerSession(collector) { emptyList() }
         session.connect()
-        assertFalse(session.posted { loggedIn = false; raw() })
+        assertFalse(session.posted(PassiveNotification("test.app") { loggedIn = false; raw() }))
         assertTrue(collector.captureOnDemandBlocking(OnDemandNotificationRead("raced-post", 1u, 10)).records.isEmpty())
     }
 
@@ -58,7 +61,7 @@ class NotificationCollectionAccessTest {
         var loggedIn = true
         NotificationCollectionAccess.install { loggedIn }
         val collector = allowedCollector()
-        val session = NotificationListenerSession(collector) { loggedIn = false; listOf(raw()) }
+        val session = NotificationListenerSession(collector) { loggedIn = false; listOf(candidate(raw())) }
         session.connect()
         assertNull(session.refresh())
         assertTrue(collector.captureOnDemandBlocking(OnDemandNotificationRead("raced-snapshot", 1u, 10)).records.isEmpty())
@@ -83,9 +86,11 @@ class NotificationCollectionAccessTest {
         val passive = AndroidNotificationCollector()
         val session = NotificationListenerSession(passive) { emptyList() }
         session.connect()
-        assertFalse(session.posted { raw() })
+        assertFalse(session.posted(candidate(raw())))
         var pushed = 0
         val observer = object : NotificationPushObserver {
+            override fun canCaptureActiveNotifications() = false
+
             override fun capture(packageName: String, read: () -> RawNotification?) {
                 if (packageName == "test.app" && read() != null) pushed++
             }
@@ -96,6 +101,67 @@ class NotificationCollectionAccessTest {
             assertEquals(1, pushed)
         } finally { NotificationPushSource.clear(observer) }
     }
+
+    @Test fun 推送关闭时共享查询仍读取系统正文且推送白名单不改变读取范围() = runBlocking {
+        val authority = PersistentNotificationPolicyAuthority(InMemoryNotificationPolicyPersistence())
+        val policy = NotificationCollectionPolicyV1(NotificationRuleMode.ALLOWLIST, listOf("test.app"), NotificationFieldAccess.CONTENT, 1u)
+        authority.localController().apply(policy, 1u, true)
+        NotificationCollectionAccess.install { authority.snapshot().granted }
+        val passive = raw("passive-key")
+        val pushOnly = raw("push-key").copy(packageName = "push.app", body = "推送范围内的正文")
+        val collector = AndroidNotificationCollector(authority).also { it.applyPolicyBlocking(policy) }
+        val session = NotificationListenerSession(collector) { listOf(candidate(passive), candidate(pushOnly)) }
+        val owner = Any()
+        var pushEnabled = false
+        val pushed = mutableListOf<RawNotification>()
+        val observer = object : NotificationPushObserver {
+            override fun canCaptureActiveNotifications() = pushEnabled
+            override fun capture(packageName: String, read: () -> RawNotification?) {
+                if (pushEnabled && packageName == pushOnly.packageName) read()?.let(pushed::add)
+            }
+        }
+        session.connect()
+        NotificationRuntimeFactoryRegistry.activeSession = session
+        NotificationPushSource.install(observer)
+        NotificationPushSource.connected(owner) { post -> post(pushOnly.packageName) { pushOnly } }
+        try {
+            verifyPushAndReadScopes(authority, pushed, pushOnly) { pushEnabled = true }
+        } finally {
+            NotificationPushSource.disconnected(owner)
+            NotificationPushSource.clear(observer)
+            session.disconnect()
+            NotificationRuntimeFactoryRegistry.activeSession = null
+        }
+    }
+
+    private suspend fun verifyPushAndReadScopes(
+        authority: PersistentNotificationPolicyAuthority,
+        pushed: List<RawNotification>,
+        pushOnly: RawNotification,
+        enablePush: () -> Unit,
+    ) {
+        NotificationPushSource.captureActive()
+        assertTrue(pushed.isEmpty())
+        assertEquals("body", sharedQuery(authority, "push-disabled").records.single().content?.body)
+
+        enablePush()
+        NotificationPushSource.captureActive()
+        assertEquals(listOf(pushOnly), pushed)
+        assertEquals("test.app", sharedQuery(authority, "push-enabled").records.single().metadata?.packageName)
+        assertEquals("PACKAGE_NOT_ALLOWED", sharedQuery(authority, "push-only", listOf(pushOnly.packageName)).failureReason)
+
+        authority.localController().apply(authority.snapshot().policy, 2u, false)
+        assertNull(NotificationRuntimeFactoryRegistry.connectedCollector())
+    }
+
+    private suspend fun sharedQuery(
+        authority: PersistentNotificationPolicyAuthority,
+        operationId: String,
+        packageIds: List<String> = emptyList(),
+    ) = NotificationAgentQueryGateway(checkNotNull(NotificationRuntimeFactoryRegistry.connectedCollector()), authority).query(
+        NotificationAgentQueryRequest(operationId, authority.snapshot().policy.policyRevision, 10,
+            NotificationQueryFilter(packageIds = packageIds, fieldAccess = NotificationFieldAccess.CONTENT)),
+    )
 
     private fun allowedCollector() = AndroidNotificationCollector(
         authorization = { _, _, _ -> AuthorizationDecision.allow() },

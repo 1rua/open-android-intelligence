@@ -33,28 +33,29 @@ class RemotePushTransport(
     ): PushReceipt {
         fun beforeSend() {
             if (!stillAuthorized() || !session.isCurrent() || !identityCurrent(target)) {
-                throw CancellationException("PUSH_AUTHORIZATION_CHANGED")
+                throw RemotePushNotDispatched("PUSH_AUTHORIZATION_CHANGED")
             }
         }
         beforeSend()
-        val dispatch=runtime.prepareRemoteDelivery(delivery)
-        if (dispatch.shouldNotify) {
-            // 会话历史只能得到非秘密引用；它本身不授予读取或ACK权限。
-            val notification=RemotePushReference(target.phoneHostDeviceId,dispatch.receipt.deliveryId,dispatch.receipt.eventId,
-                dispatch.receipt.payloadDigest,dispatch.receipt.expiresAt)
-            dispatchReference(session, notification, ::beforeSend)
-        } else if (dispatch.receipt.dispatchState in setOf("prepared","dispatched")) {
-            runtime.remoteDispatchState(dispatch.receipt.deliveryId,"outcome_unknown")
+        val dispatch = runtime.prepareRemoteDelivery(delivery)
+        val receipt = dispatch.receipt
+        if (dispatch.shouldNotify && runtime.remoteDispatchState(receipt.deliveryId, receipt.dispatchState, "dispatched")) {
+            // 会话历史只接收非秘密引用，取件和确认仍需独立授权。
+            val reference = RemotePushReference(target.phoneHostDeviceId, receipt.deliveryId, receipt.eventId,
+                receipt.payloadDigest, receipt.expiresAt)
+            dispatchReference(session, reference, ::beforeSend)
         }
-        return poll(delivery,dispatch.receipt.deliveryId,stillAuthorized)
+        return poll(delivery, receipt.deliveryId, stillAuthorized)
     }
 
     private suspend fun dispatchReference(session: RemotePushSession, reference: RemotePushReference, beforeSend: () -> Unit) {
-        var accepted = false
-        runtime.remoteDispatchState(reference.deliveryId, "dispatched")
+        var nextState = "outcome_unknown"
         try {
             session.notifyReference(reference.deliveryId, reference, beforeSend)
-            accepted = true
+            nextState = "accepted"
+        } catch (notDispatched: RemotePushNotDispatched) {
+            nextState = REMOTE_PUSH_NOT_SENT
+            throw notDispatched
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: IllegalStateException) {
@@ -64,7 +65,7 @@ class RemotePushTransport(
         } catch (failure: IOException) {
             logDispatchFailure(failure)
         } finally {
-            runtime.remoteDispatchState(reference.deliveryId, if (accepted) "accepted" else "outcome_unknown")
+            runtime.remoteDispatchState(reference.deliveryId, "dispatched", nextState)
         }
     }
 
@@ -83,9 +84,15 @@ class RemotePushTransport(
         val record=runtime.remoteReceipt(deliveryId) ?: return PushReceipt(delivery.endpoint,delivery.event.eventId,deliveryId,PushReceiptState.RETRY)
         check(record.endpoint == delivery.endpoint && record.eventId == delivery.event.eventId) { "PUSH_RECEIPT_SCOPE_MISMATCH" }
         requireCurrent()
-        return PushReceipt(record.endpoint,record.eventId,record.deliveryId,
-            if (record.consumed) PushReceiptState.CONSUMED else PushReceiptState.ACCEPTED)
+        return PushReceipt(record.endpoint, record.eventId, record.deliveryId, record.receiptState())
     }
+
+    private fun RemotePushReceiptRecord.receiptState(): PushReceiptState = when {
+        consumed -> PushReceiptState.CONSUMED
+        dispatchState == REMOTE_PUSH_NOT_SENT -> PushReceiptState.RETRY
+        else -> PushReceiptState.ACCEPTED
+    }
+
     /** 本机撤销已经原子移除正文，未发给远端正文，无远端缓冲需要再清理。 */
     suspend fun revoke(revocation: PushRevocation) {
         check(revocation.endpoint.remoteTarget != null) { "PUSH_REMOTE_TARGET_REQUIRED" }

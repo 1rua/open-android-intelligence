@@ -10,6 +10,9 @@ data class DevicePushSmsQuery(val fromEpochMs: Long, val afterId: Long?, val aft
     val keywords: Set<String> = emptySet())
 
 interface DevicePushNotificationObserver {
+    /** 打开系统活动通知快照前核验本轮主动采集资格。 */
+    fun canCaptureActiveNotifications(): Boolean
+
     /** 在授权有效时调用系统读取，直到入队前都使用同一次授权。 */
     fun capture(packageName: String, read: () -> DevicePushNotification?)
 }
@@ -18,6 +21,7 @@ interface DevicePushNotificationObserver {
 interface DevicePushSources {
     fun installNotificationObserver(observer: DevicePushNotificationObserver)
     fun clearNotificationObserver(observer: DevicePushNotificationObserver)
+    /** 仅装配共享通知读取的生命周期门槛。 */
     fun setNotificationCollectionAccess(allowed: () -> Boolean)
     fun captureActiveNotifications()
     /** Returns true when another bounded page may remain. Cursor persistence belongs to the App queue. */

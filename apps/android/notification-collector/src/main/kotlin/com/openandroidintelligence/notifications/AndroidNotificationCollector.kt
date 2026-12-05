@@ -8,6 +8,7 @@ import com.openandroidintelligence.core.model.NotificationContent
 import com.openandroidintelligence.core.model.NotificationFieldAccess
 import com.openandroidintelligence.core.model.NotificationMetadata
 import com.openandroidintelligence.core.model.NotificationRecordV1
+import com.openandroidintelligence.core.model.NotificationRuleMode
 import com.openandroidintelligence.core.model.NotificationLoss
 import com.openandroidintelligence.core.model.NotificationCollector
 import com.openandroidintelligence.core.model.OnDemandNotificationRead
@@ -128,6 +129,12 @@ class AndroidNotificationCollector(
 
     /** Disconnect/revocation must not leave an accessible stale snapshot. */
     fun clearActive() = synchronized(lock) { active.clear() }
+
+    internal fun collectsAnyPackage(): Boolean = evaluator.policy.let { policy ->
+        policy.mode == NotificationRuleMode.DENYLIST || policy.packageIds.isNotEmpty()
+    }
+
+    internal fun acceptedFieldAccess(packageName: String): NotificationFieldAccess? = evaluator.evaluate(packageName).fieldAccess
 
     /** Feed a NotificationListenerService callback through the policy gate. */
     fun onPosted(notification: RawNotification): Boolean = synchronized(lock) {
@@ -261,11 +268,8 @@ class OpenAndroidIntelligenceNotificationListenerService : android.service.notif
     private fun installSession() {
         session?.disconnect()
         session = collector?.let { value ->
-            NotificationListenerSession(value) snapshot@{
-                val notifications = NotificationCollectionAccess.capture { activeNotifications } ?: return@snapshot null
-                notifications.map { notification ->
-                    NotificationCollectionAccess.capture { notification.toRawNotification() } ?: return@snapshot null
-                }
+            NotificationListenerSession(value) {
+                activeNotifications?.map { it.toPassiveNotification() }
             }
         }
         if (listenerConnected) {
@@ -280,12 +284,11 @@ class OpenAndroidIntelligenceNotificationListenerService : android.service.notif
         session?.connect()
         NotificationRuntimeFactoryRegistry.activeSession = session
         session?.refresh()
-        NotificationPushSource.connected(this) snapshot@{
+        NotificationPushSource.connected(this) snapshot@{ post ->
             if (!listenerConnected) return@snapshot
-            val notifications = NotificationCollectionAccess.capture { activeNotifications } ?: return@snapshot
+            val notifications = activeNotifications ?: return@snapshot
             notifications.forEach { notification ->
-                if (!NotificationCollectionAccess.isAllowed()) return@snapshot
-                NotificationPushSource.posted(notification.packageName) { notification.toRawNotification() }
+                post(notification.packageName) { notification.toRawNotification() }
             }
         }
         NotificationPushSource.captureActive()
@@ -314,8 +317,11 @@ class OpenAndroidIntelligenceNotificationListenerService : android.service.notif
 
     override fun onNotificationPosted(sbn: android.service.notification.StatusBarNotification) {
         NotificationPushSource.posted(sbn.packageName) { sbn.toRawNotification() }
-        session?.posted { sbn.toRawNotification() }
+        session?.posted(sbn.toPassiveNotification())
     }
+
+    private fun android.service.notification.StatusBarNotification.toPassiveNotification(): PassiveNotification =
+        PassiveNotification(packageName) { includeContent -> toRawNotification(includeContent) }
 
     private fun android.service.notification.StatusBarNotification.toRawNotification(includeContent: Boolean = true): RawNotification {
         val extras = if (includeContent) notification.extras else null

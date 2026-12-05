@@ -163,6 +163,7 @@ ScreenCaptureGrantRoutingTest
 
 [push-notifications]
 PushTargetTreeTest
+RemotePushAcpDeliveryTest
 RemotePushChannelAccessTest
 RemotePushTransportTest
 RemotePushRecipientAuthorizationTest

@@ -1,5 +1,6 @@
 package com.openandroidintelligence.mobile.push
 
+import com.openandroidintelligence.conversation.data.remote.AcpSessionCarrier
 import com.openandroidintelligence.conversation.data.remote.RemoteSessionCarrier
 import com.openandroidintelligence.conversation.data.remote.RemoteSessionRow
 import com.openandroidintelligence.conversation.data.remote.RemoteWorkspace
@@ -7,7 +8,6 @@ import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.runtime.RemotePushPeerChannel
-import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.mobile.RemoteAccountConnection
 import java.io.IOException
 import java.security.GeneralSecurityException
@@ -44,7 +44,8 @@ internal class RemotePushDirectory(
         val agent = workspace.agent
         check(workspace.workspace.matches(agent.host, agent.backend)) { "PUSH_WORKSPACE_MISMATCH" }
         val carrier = agentCarrier(agent, channel)
-        carrier.existingSessions(workspace.workspace).distinctBy { it.id }.map { row ->
+        val rows = if (carrier is AcpSessionCarrier) carrier.pushSessions(workspace.workspace) else carrier.existingSessions(workspace.workspace)
+        rows.distinctBy { it.id }.map { row ->
             val names = RemotePushTargetNames(agent.host.name, agent.name, workspace.name, pushTargetName(row.title, row.id))
             identity.target(channel.peer, agent.backend, workspace.id, row.id, names)
         }
@@ -59,21 +60,8 @@ internal class RemotePushDirectory(
             if (!identity.matches(target, channel.peer)) return@withPushHost null
             val carrier = carriers(channel.guarded()).firstOrNull { it.backend == target.backend } ?: return@withPushHost null
             if (!carrier.hasTargetSession(target, owner)) return@withPushHost null
-            val session = boundSession(target, channel)
+            val session = channel.bindSession(target, { identity.matches(target, channel.peer) }, carriers)
             if (session.isCurrent()) action(session) else null
-        }
-    }
-
-    private fun boundSession(target: RemotePushTarget, channel: RemotePushChannel): RemotePushSession = object : RemotePushSession {
-        override val target = target
-        override fun isCurrent(): Boolean = channel.isCurrent() && identity.matches(target, channel.peer)
-        override suspend fun notifyReference(requestId: String, reference: RemotePushReference, beforeSend: () -> Unit) {
-            val carrier = carriers(channel.guarded(beforeSend)).firstOrNull { it.backend == target.backend }
-                ?: error("PUSH_BACKEND_UNAVAILABLE")
-            beforeSend()
-            val content = Json.of(mapOf("type" to "text", "text" to Json.canonical(reference.encode())))
-            carrier.prompt(target.sessionId, requestId, listOf(content))
-            beforeSend()
         }
     }
 
@@ -125,11 +113,12 @@ private fun RemoteWorkspace.matches(host: PushTargetHost, backend: String): Bool
     origin.value == host.account.origin && accountId == host.account.accountId && hostId == host.deviceId && backendId.value == backend
 }
 
-private suspend fun RemoteSessionCarrier.hasTargetSession(target: RemotePushTarget, owner: RemoteActiveAccount): Boolean {
+internal suspend fun RemoteSessionCarrier.hasTargetSession(target: RemotePushTarget, owner: RemoteActiveAccount): Boolean {
     val host = PushTargetHost(owner, target.hostDeviceId, null, true)
     val workspace = workspaces().firstOrNull { it.endpoint.key.workspaceId == target.workspaceId && it.matches(host, backend) }
         ?: return false
-    return existingSessions(workspace, stopAt = target.sessionId).any { it.id == target.sessionId }
+    return if (this is AcpSessionCarrier) containsSession(workspace, target.sessionId)
+    else existingSessions(workspace, stopAt = target.sessionId).any { it.id == target.sessionId }
 }
 
 private suspend fun RemoteSessionCarrier.existingSessions(workspace: RemoteWorkspace, stopAt: String? = null): List<RemoteSessionRow> {

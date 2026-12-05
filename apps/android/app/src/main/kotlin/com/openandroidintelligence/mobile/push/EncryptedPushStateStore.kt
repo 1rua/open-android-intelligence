@@ -214,7 +214,7 @@ internal object PushStateCodec {
             val receipt = RemotePushReceiptRecord(id, target, text(128), text(128), nonnegative(), readBoolean(),
                 optional(), text(32), kind = PushKind.entries[readInt()])
             check(target.remoteTarget != null)
-            check(receipt.dispatchState in setOf("prepared", "dispatched", "accepted", "outcome_unknown"))
+            check(receipt.dispatchState in setOf("prepared", "dispatched", "accepted", "outcome_unknown", REMOTE_PUSH_NOT_SENT))
             check(put(id, receipt) == null)
         }
     }
