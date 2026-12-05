@@ -1,5 +1,6 @@
 package com.openandroidintelligence.mobile.settings.capabilities
 
+import android.app.Application
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
 import com.openandroidintelligence.mobile.plugins.SMS_PLUGIN_ID
@@ -11,7 +12,12 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = Application::class)
 class CapabilityCatalogTest {
     @Test fun `四个页面只关联各自的官方操作`() {
         assertEquals(listOf("screen", "sms", "notification", "call"), BuiltInDeviceCapability.entries.map { it.routeKey })
@@ -78,13 +84,36 @@ class CapabilityCatalogTest {
     }
 
     @Test fun `完整 UUID 紧邻文字时仍不能作为能力标题`() {
-        val entry = capability("org.example.tools.save", title = "\u200B\nSave05366f5a-915c-4f7d-ac95-19a3c8f690bfnotes",
+        val entry = capability("org.example.tools.save", title = "\u200B Save05366f5a-915c-4f7d-ac95-19a3c8f690bfnotes",
             description = "Save notes",
         )
 
         val titles = genericCapabilityTitles(listOf(entry), ::resourceLabel, ::numberedLabel)
 
         assertEquals("Save notes", titles[entry.key])
+    }
+
+    @Test fun `忽略补充平面标记并保留可读表情中的连接符`() {
+        val tag = String(Character.toChars(0xE0061))
+        val blank = capability("org.example.tools.inspect", title = tag)
+        val inspect = capability("org.example.tools.review", title = "org.example.${tag}tools.review", description = "Review notes")
+        val export = capability("org.example.tools.export", title = "👩‍💻 Export notes")
+
+        val titles = genericCapabilityTitles(listOf(blank, inspect, export), ::resourceLabel, ::numberedLabel)
+
+        assertEquals("Permissions and capabilities", titles[blank.key])
+        assertEquals("Review notes", titles[inspect.key])
+        assertEquals("👩‍💻 Export notes", titles[export.key])
+    }
+
+    @Test fun `其他插件标识紧贴中文也会回退到说明`() {
+        val entry = capability("org.example.tools.export", title = "导出org.openandroidintelligence.sms.query结果",
+            description = "导出短信笔记",
+        )
+
+        val titles = genericCapabilityTitles(listOf(entry), ::resourceLabel, ::numberedLabel)
+
+        assertEquals("导出短信笔记", titles[entry.key])
     }
 
     private fun numberedLabel(label: String, index: Int): String = "$label · $index"
