@@ -426,7 +426,7 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
             .takeIf { grants.state.value === state }
     }
 
-    private fun deviceOperation(entry: VerifiedCapability): Pair<BuiltInDeviceCapability, BuiltInDeviceOperation>? {
+    internal fun deviceOperation(entry: VerifiedCapability): Pair<BuiltInDeviceCapability, BuiltInDeviceOperation>? {
         if (builtInSurfaces[entry.identity.pluginId]?.identity != entry.identity) return null
         return BuiltInDeviceCapability.entries.firstNotNullOfOrNull { group ->
             group.operations.find { it.matches(entry) }?.let { group to it }
@@ -444,10 +444,14 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
 
     fun capabilityPolicy(pluginId: String, capability: String): CapabilityPolicy {
         val entry = capabilityEntry(pluginId, capability)
+        val state = grants.state.value ?: return CapabilityPolicy(enabled = false)
+        return capabilityPolicy(entry, state)
+    }
+
+    internal fun capabilityPolicy(entry: VerifiedCapability, state: PairingGrantState): CapabilityPolicy {
         val policy = deviceOperation(entry)?.let { (group, operation) ->
-            group.project(operation, deviceCapabilityPolicy(group))
-        } ?: grants.capabilityPolicy(policyKey(entry))
-        val state = grants.state.value ?: return policy.copy(enabled = false)
+            group.project(operation, group.normalize(state.capabilityPolicy(group.policyKey)))
+        } ?: state.capabilityPolicy(policyKey(entry))
         val permitted = state.localError == null &&
             (entry.primitives.filterNot { it == "kernel.background.run" } + entry.key).all {
                 state.permits(it) && state.permits(identityGrantKey(entry.identity, it))
@@ -829,15 +833,6 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
         }
     }
 
-    /** 原生目录复用用户可见的对应屏幕开关；缺失真实安装策略时默认拒绝。 */
-    fun nativePhonePolicy(primitive: String): CapabilityPolicy {
-        val operation = BuiltInDeviceCapability.SCREEN.operations.firstOrNull { it.primitive == primitive }
-            ?: return CapabilityPolicy(enabled = false)
-        val entry = entries(operation.pluginId).singleOrNull { operation.matches(it) && deviceOperation(it) != null }
-            ?: return CapabilityPolicy(enabled = false)
-        if (!isEnabled(entry.identity.pluginId)) return CapabilityPolicy(enabled = false)
-        return capabilityPolicy(entry.identity.pluginId, entry.key)
-    }
     fun remoteEmergencyStopped(): Boolean = kernel.isEmergencyStopped()
 
     /** 定时任务只能继承当前真实 Remote 调用的稳定主体，业务 JSON 不能自报拥有者。 */

@@ -1,5 +1,7 @@
 package com.openandroidintelligence.mobile.push
 
+import com.openandroidintelligence.encrypted.store.AesGcmEncryptedBlobStore
+import com.openandroidintelligence.encrypted.store.EncryptedOutboxPersistence
 import com.openandroidintelligence.encrypted.store.InMemoryOutboxPersistence
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
@@ -12,10 +14,12 @@ import org.junit.Test
 class RemotePushTransportTest {
     private val target=RemotePushTarget("https://remote.example","owner",3,"client","sha256:"+"1".repeat(64),"desktop",
         "sha256:"+"2".repeat(64),"phone","sha256:"+"3".repeat(64),"harness","workspace","session")
-    private val persistence=InMemoryOutboxPersistence()
+    private val key = SecretKeySpec(ByteArray(32) { 17 }, "AES")
+    private val persistence = DispatchCutPersistence(key)
+    private fun store() = EncryptedPushStateStore("remote-test", persistence, key)
     private val clock=TestPushClock()
     private fun runtime(access: PushSystemAccess = PushSystemAccess { true }) = DevicePushRuntime(
-        EncryptedPushStateStore("remote-test", persistence, SecretKeySpec(ByteArray(32) { 17 }, "AES")), access, clock, 2000,
+        store(), access, clock, 2000,
     )
     private fun ready(vararg targets: RemotePushTarget = arrayOf(target), access: PushSystemAccess = PushSystemAccess { true }) = runtime(access).also {
         val endpoints = targets.map { selected -> selected.endpoint() }.toSet()
@@ -37,7 +41,7 @@ class RemotePushTransportTest {
         RemotePushTransport(runtime, { selected, action -> lookup(selected)?.let { action(it) } }) { true }
 
     private fun text(row: JsonValue.JObject,key: String)=JsonFields.string(row,key)!!
-    @Test fun 主动通知只受理而不消费且重启不重发未知通知()=runBlocking {
+    @Test fun 主动通知只受理而不消费且重启后只查回执()=runBlocking {
         val runtime=ready();val session=Session(target)
         val transport=transport(runtime) { session }
         val first=runtime.deliver(transport)
@@ -55,28 +59,54 @@ class RemotePushTransportTest {
         session=Session(target);runtime.deliver(transport)
         assertEquals(1,session.sends);assertEquals(1,runtime.snapshot().queuedEvents)
     }
-    @Test fun prepared持久栅栏后崩溃不会重新发送且完整目标往返不串号()=runBlocking {
-        val runtime=ready()
-        var delivery: PushDelivery?=null
-        runtime.deliver(object: PushTransport {
-            override suspend fun verifyEndpoint(endpoint: PushEndpoint)=EndpointVerification.VALID
-            override suspend fun send(value: PushDelivery,stillAuthorized: () -> Boolean): PushReceipt {
-                delivery=value
-                val prepared=runtime.prepareRemoteDelivery(value)
-                return PushReceipt(value.endpoint,value.event.eventId,prepared.receipt.deliveryId,PushReceiptState.ACCEPTED)
-            }
-            override suspend fun poll(delivery: PushDelivery,deliveryId: String,stillAuthorized: () -> Boolean)=error("不应轮询")
-        })
-        val restored=runtime();restored.onRemoteAccountChanged(target.origin,target.accountId,target.accountEpoch)
-        val saved=restored.snapshot().configuration.notifications.endpoints.single()
-        assertEquals(target,saved.remoteTarget)
-        assertEquals(target,RemotePushTarget.decode(Json.parse(Json.canonical(target.encodeStored()))))
-        assertNotEquals(saved,target.copy(hostKeyFingerprint="sha256:"+"4".repeat(64)).endpoint())
-        val session=Session(target)
-        restored.deliver(transport(restored) { session })
-        assertEquals(0,session.sends);assertEquals(1,restored.snapshot().pendingDeliveries)
-        assertNotNull(delivery)
+    @Test fun 持久派发前中断恢复原投递编号且发送前复核权限() = runBlocking {
+        val original = cutDuringDispatch(DispatchCut.BEFORE)
+        assertEquals(RemotePushDispatchState.PREPARED, original.dispatchState)
+        var permission = false
+        val restored = runtime(PushSystemAccess { permission })
+        restored.signInForPush(target.endpoint())
+        val session = Session(target)
+        val transport = transport(restored) { session }
+        assertEquals(0, restored.deliver(transport).attempted)
+        assertEquals(0, session.sends)
+
+        permission = true
+        assertEquals(1, restored.deliver(transport).accepted)
+        assertEquals(1, session.sends)
+        val reference = checkNotNull(session.notification)
+        assertEquals(original.deliveryId, text(reference, "deliveryId"))
+        assertEquals(original.eventId, text(reference, "eventId"))
+        assertEquals(original.payloadDigest, text(reference, "payloadDigest"))
+        assertEquals(original.expiresAt, JsonFields.long(reference, "expiresAtEpochMs"))
+        assertEquals(setOf(original.deliveryId), store().load().remoteReceipts.keys)
+        assertEquals(target, restored.snapshot().configuration.notifications.endpoints.single().remoteTarget)
     }
+
+    @Test fun 持久派发后立即中断恢复只查原回执() = runBlocking {
+        val original = cutDuringDispatch(DispatchCut.AFTER)
+        assertEquals(RemotePushDispatchState.DISPATCHED, original.dispatchState)
+        val restored = runtime().apply { signInForPush(target.endpoint()) }
+        val transport = transport(restored) { error("恢复已派发的投递时不应再获取发送会话") }
+        val result = restored.deliver(transport)
+        assertEquals(0, result.accepted)
+        assertEquals(1, result.failures)
+        assertEquals(1, result.pending)
+        assertEquals(original, store().load().remoteReceipts.getValue(original.deliveryId))
+    }
+
+    private suspend fun cutDuringDispatch(cut: DispatchCut): RemotePushReceiptRecord {
+        val local = ready()
+        val session = Session(target)
+        persistence.cut = cut
+        val interruption = runCatching { local.deliver(transport(local) { session }) }.exceptionOrNull()
+        assertTrue(interruption is SimulatedProcessExit)
+        assertEquals(0, session.sends)
+        val durable = store().load()
+        val receipt = durable.remoteReceipts.values.single()
+        assertEquals(receipt.deliveryId, durable.events.single().targets.getValue(receipt.endpoint))
+        return receipt
+    }
+
     @Test fun 出网前本机授权变化恢复后仍使用原投递编号() = runBlocking {
         var allowed = true
         val access = PushSystemAccess { allowed }
@@ -104,7 +134,7 @@ class RemotePushTransportTest {
         val transport=transport(runtime) { session }
         runtime.deliver(transport)
         val n=session.notification!!
-        assertEquals("outcome_unknown",runtime.remoteReceipt(text(n,"deliveryId"))!!.dispatchState)
+        assertEquals(RemotePushDispatchState.OUTCOME_UNKNOWN, runtime.remoteLedger.receipt(text(n, "deliveryId"))!!.dispatchState)
         val publicText=Json.canonical(n)
         assertFalse(publicText.contains("token"));assertFalse(publicText.contains("secret body"))
         runtime.deliver(transport)
@@ -143,4 +173,36 @@ class RemotePushTransportTest {
         assertNotEquals(first.encodeStored(), renamed.encodeStored())
         assertEquals(renamed.names, RemotePushTarget.decode(renamed.encodeStored()).names)
     }
+
+    private enum class DispatchCut { BEFORE, AFTER }
+
+    private class SimulatedProcessExit : Error()
+
+    /** 在实际加密持久化的两侧同步中断，重新创建运行时读取保留下来的字节。 */
+    private class DispatchCutPersistence(
+        private val key: SecretKeySpec,
+        private val disk: InMemoryOutboxPersistence = InMemoryOutboxPersistence(),
+    ) : EncryptedOutboxPersistence by disk {
+        var cut: DispatchCut? = null
+
+        override fun write(ciphertext: ByteArray) {
+            val boundary = cut
+            if (boundary == null || !containsDispatch(ciphertext)) {
+                disk.write(ciphertext)
+                return
+            }
+            cut = null
+            if (boundary == DispatchCut.AFTER) disk.write(ciphertext)
+            throw SimulatedProcessExit()
+        }
+
+        private fun containsDispatch(ciphertext: ByteArray): Boolean {
+            val candidate = InMemoryOutboxPersistence().apply { write(ciphertext) }
+            val plaintext = checkNotNull(AesGcmEncryptedBlobStore(candidate, key).readPlaintext())
+            return try {
+                PushStateCodec.decode(plaintext).remoteReceipts.values.singleOrNull()?.dispatchState == RemotePushDispatchState.DISPATCHED
+            } finally { plaintext.fill(0) }
+        }
+    }
+
 }

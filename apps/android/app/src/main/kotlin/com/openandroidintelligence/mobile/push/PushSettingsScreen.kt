@@ -1,6 +1,10 @@
 package com.openandroidintelligence.mobile.push
 
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
+import android.widget.Toast
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -12,6 +16,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
@@ -21,6 +26,7 @@ import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.notifications.ImmediateNotificationAppPickerEntry
 import com.openandroidintelligence.mobile.sms.SmsScopeSelector
 import com.openandroidintelligence.ui.resources.R as UiR
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -36,6 +42,7 @@ internal data class PushSettingsState(
 internal fun rememberPushSettings(runtime: DevicePushRuntime): PushSettingsState {
     var configuration by remember(runtime) { mutableStateOf<PushConfiguration?>(null) }
     var saving by remember(runtime) { mutableStateOf(false) }
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     LaunchedEffect(runtime) { configuration = readPushConfiguration(runtime) }
     val save: (PushConfiguration) -> Unit = save@{ next ->
@@ -47,9 +54,11 @@ internal fun rememberPushSettings(runtime: DevicePushRuntime): PushSettingsState
                 configuration = withContext(Dispatchers.IO) { runtime.configure(next, current).configuration }
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (failure: IOException) {
+                reportPushWriteFailure(context, failure)
             } catch (failure: IllegalStateException) {
-                Log.w("PushSettings", "主动推送设置写入失败", failure)
-                configuration = readPushConfiguration(runtime)
+                reportPushWriteFailure(context, failure)
+                configuration = readPushConfiguration(runtime) ?: current
             } catch (failure: IllegalArgumentException) {
                 Log.w("PushSettings", "主动推送设置超出存储容量", failure)
             } finally {
@@ -58,6 +67,13 @@ internal fun rememberPushSettings(runtime: DevicePushRuntime): PushSettingsState
         }
     }
     return PushSettingsState(configuration, saving, save)
+}
+
+private fun reportPushWriteFailure(context: Context, failure: Exception) {
+    Log.w("PushSettings", "主动推送设置写入失败", failure)
+    Handler(Looper.getMainLooper()).post {
+        Toast.makeText(context.applicationContext, UiR.string.settings_audit_failed, Toast.LENGTH_SHORT).show()
+    }
 }
 
 private suspend fun readPushConfiguration(runtime: DevicePushRuntime): PushConfiguration? = try {

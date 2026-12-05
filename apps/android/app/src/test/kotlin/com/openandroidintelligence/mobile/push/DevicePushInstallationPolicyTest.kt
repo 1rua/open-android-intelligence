@@ -32,7 +32,7 @@ class DevicePushInstallationPolicyTest {
             fixture.disk.beforeNextWrite = { fixture.setEnabled(kind, false) }
             val denied = assertThrows(IllegalStateException::class.java) { fixture.read(reference) }
             assertEquals("PUSH_AUTHORIZATION_CHANGED", denied.message)
-            assertFalse(fixture.runtime.remoteDeliveryEnabled(reference.operation(), fixture.reader))
+            assertFalse(fixture.runtime.remoteLedger.remoteDeliveryEnabled(reference.operation(), fixture.reader))
             assertEquals(fixture.configuration, fixture.runtime.snapshot().configuration)
         }
     }
@@ -97,19 +97,19 @@ class DevicePushInstallationPolicyTest {
             val reference = fixture.prepare(kind)
             fixture.authorize(reference)
             assertTrue(fixture.read(reference).contains("测试正文"))
-            val policy = fixture.runtime.remoteDeliveryPolicy(reference.operation(), fixture.reader)
-            fixture.runtime.requireRemoteDeliveryContent(reference.operation(), fixture.reader, policy)
+            val policy = fixture.runtime.remoteLedger.remoteDeliveryPolicy(reference.operation(), fixture.reader)
+            fixture.runtime.remoteLedger.requireRemoteDeliveryContent(reference.operation(), fixture.reader, policy)
             fixture.setEnabled(kind, false)
             assertThrows(IllegalStateException::class.java) {
-                fixture.runtime.requireRemoteDeliveryContent(reference.operation(), fixture.reader, policy)
+                fixture.runtime.remoteLedger.requireRemoteDeliveryContent(reference.operation(), fixture.reader, policy)
             }
             assertThrows(IllegalStateException::class.java) {
-                fixture.runtime.acknowledgeRemoteDelivery(reference.deliveryId, reference.eventId, reference.payloadDigest, fixture.reader)
+                fixture.runtime.remoteLedger.acknowledgeRemoteDelivery(reference.deliveryId, reference.eventId, reference.payloadDigest, fixture.reader)
             }
             assertEquals(1, fixture.runtime.snapshot().queuedEvents)
             fixture.setEnabled(kind, true)
             assertThrows(IllegalStateException::class.java) {
-                fixture.runtime.requireRemoteDeliveryContent(reference.operation(), fixture.reader, policy)
+                fixture.runtime.remoteLedger.requireRemoteDeliveryContent(reference.operation(), fixture.reader, policy)
             }
             assertTrue(fixture.read(reference).contains("测试正文"))
         }
@@ -202,10 +202,10 @@ class DevicePushInstallationPolicyTest {
         }
 
         fun authorize(reference: RemotePushReference) =
-            runtime.approveRemoteRecipient(runtime.recipientApproval(reference.operation(), reader)!!) {}
+            runtime.remoteLedger.approveRemoteRecipient(runtime.remoteLedger.recipientApproval(reference.operation(), reader)!!) {}
 
         fun read(reference: RemotePushReference): String =
-            runtime.readRemoteDelivery(reference.deliveryId, reference.eventId, reference.payloadDigest, reader)
+            runtime.remoteLedger.readRemoteDelivery(reference.deliveryId, reference.eventId, reference.payloadDigest, reader)
 
         fun notification() = DevicePushNotification("notification-key", "test.app", clock.epoch, "标题", "测试正文", null, null)
 

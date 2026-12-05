@@ -1,6 +1,7 @@
 package com.openandroidintelligence.notifications
 
 import com.openandroidintelligence.core.model.AuthorizationDecision
+import com.openandroidintelligence.core.model.NotificationCaptureStatus
 import com.openandroidintelligence.core.model.NotificationCollectionPolicyV1
 import com.openandroidintelligence.core.model.NotificationFieldAccess
 import com.openandroidintelligence.core.model.NotificationRuleMode
@@ -148,7 +149,9 @@ class NotificationCollectionAccessTest {
         NotificationPushSource.captureActive()
         assertEquals(listOf(pushOnly), pushed)
         assertEquals("test.app", sharedQuery(authority, "push-enabled").records.single().metadata?.packageName)
-        assertEquals("PACKAGE_NOT_ALLOWED", sharedQuery(authority, "push-only", listOf(pushOnly.packageName)).failureReason)
+        val excluded = sharedQuery(authority, "push-only", listOf(pushOnly.packageName))
+        assertEquals(NotificationCaptureStatus.COMPLETE, excluded.status)
+        assertTrue(excluded.records.isEmpty())
 
         authority.localController().apply(authority.snapshot().policy, 2u, false)
         assertNull(NotificationRuntimeFactoryRegistry.connectedCollector())
@@ -158,7 +161,7 @@ class NotificationCollectionAccessTest {
         authority: PersistentNotificationPolicyAuthority,
         operationId: String,
         packageIds: List<String> = emptyList(),
-    ) = NotificationAgentQueryGateway(checkNotNull(NotificationRuntimeFactoryRegistry.connectedCollector()), authority).query(
+    ) = NotificationAgentQueryGateway(NotificationRuntimeFactoryRegistry::connectedCollector, authority).query(
         NotificationAgentQueryRequest(operationId, authority.snapshot().policy.policyRevision, 10,
             NotificationQueryFilter(packageIds = packageIds, fieldAccess = NotificationFieldAccess.CONTENT)),
     )

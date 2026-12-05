@@ -15,14 +15,16 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode
 import com.openandroidintelligence.kernel.CapabilityPolicy
+import com.openandroidintelligence.ui.resources.R as UiR
 
-/** 只展示并提交当前能力的本机策略，连接状态和插件启停不参与控件门控。 */
+/** 通用授权详情的策略控件，能力标识只用于绑定交互。 */
 @Composable
 internal fun CapabilityAuthorizationControls(
     pluginId: String,
@@ -30,6 +32,7 @@ internal fun CapabilityAuthorizationControls(
     readOnly: Boolean,
     policy: CapabilityPolicy,
     onPolicyChange: (CapabilityPolicy) -> Unit,
+    title: String,
     modifier: Modifier = Modifier,
 ) {
     val identity = "$pluginId:$capability"
@@ -37,82 +40,67 @@ internal fun CapabilityAuthorizationControls(
         modifier = modifier.fillMaxWidth().testTag("capability-policy:$identity"),
         verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
     ) {
-        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(capabilityAuthorizationTitle(capability), style = MaterialTheme.typography.titleSmall)
-                Text(
-                    if (policy.enabled) "能力已开启，按下方模式处理请求" else "能力已关闭，授权模式仍会保留",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Switch(
-                checked = policy.enabled,
-                onCheckedChange = { onPolicyChange(policy.copy(enabled = it)) },
-                modifier = Modifier.testTag("capability-enabled:$identity")
-                    .semantics { contentDescription = "${capabilityAuthorizationTitle(capability)}总开关" },
-            )
-        }
-        Text(capability, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        CapabilityPolicySwitch(title, identity, policy.enabled) { onPolicyChange(policy.copy(enabled = it)) }
         Column(Modifier.selectableGroup()) {
             CapabilityAuthorizationMode.entries.forEach { mode ->
-                Row(
-                    modifier = Modifier.fillMaxWidth()
-                        .selectable(
-                            selected = policy.mode == mode,
-                            role = Role.RadioButton,
-                            onClick = { onPolicyChange(policy.copy(mode = mode)) },
-                        )
-                        .testTag("capability-mode:$identity:${mode.name}")
-                        .padding(vertical = Dimensions.SpaceSmall),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    RadioButton(selected = policy.mode == mode, onClick = null)
-                    Column(Modifier.weight(1f)) {
-                        Text(mode.authorizationLabel(), style = MaterialTheme.typography.bodyMedium)
-                        Text(
-                            mode.authorizationDescription(),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                CapabilityPolicyMode(mode, policy.mode == mode, identity) {
+                    onPolicyChange(policy.copy(mode = mode))
                 }
             }
         }
         if (readOnly) {
             Text(
-                "此能力仅提供读取；「允许只读」和「自动允许」不会产生额外权限差异。",
+                stringResource(UiR.string.capability_detail_read_only_note),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.testTag("capability-read-only:$identity"),
             )
         }
         Text(
-            "设置保存在本地。系统权限与确认提示仍需单独允许。",
+            stringResource(UiR.string.capability_detail_local_policy_note),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
 }
 
-private fun CapabilityAuthorizationMode.authorizationLabel(): String = when (this) {
-    CapabilityAuthorizationMode.MANUAL -> "每次手动"
-    CapabilityAuthorizationMode.READ_ONLY -> "允许只读"
-    CapabilityAuthorizationMode.AUTOMATIC -> "自动允许"
+@Composable
+private fun CapabilityPolicySwitch(title: String, identity: String, enabled: Boolean, onChange: (Boolean) -> Unit) {
+    val description = stringResource(UiR.string.capability_detail_switch_description, title)
+    val status = if (enabled) UiR.string.capability_detail_policy_on else UiR.string.capability_detail_policy_off
+    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Text(stringResource(status), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(
+            checked = enabled,
+            onCheckedChange = onChange,
+            modifier = Modifier.testTag("capability-enabled:$identity").semantics { contentDescription = description },
+        )
+    }
 }
 
-private fun CapabilityAuthorizationMode.authorizationDescription(): String = when (this) {
-    CapabilityAuthorizationMode.MANUAL -> "每次请求需手动确认，可选择临时允许。"
-    CapabilityAuthorizationMode.READ_ONLY -> "已授权范围内的读取自动执行；发送、修改和控制仍需确认。"
-    CapabilityAuthorizationMode.AUTOMATIC -> "在本机允许范围内自动执行，仍须满足系统权限和必要的安全确认。"
+@Composable
+private fun CapabilityPolicyMode(mode: CapabilityAuthorizationMode, selected: Boolean, identity: String, onSelect: () -> Unit) {
+    val (label, description) = mode.copyResources()
+    Row(
+        modifier = Modifier.fillMaxWidth()
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onSelect)
+            .testTag("capability-mode:$identity:${mode.name}")
+            .padding(vertical = Dimensions.SpaceSmall),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RadioButton(selected = selected, onClick = null)
+        Column(Modifier.weight(1f)) {
+            Text(stringResource(label), style = MaterialTheme.typography.bodyMedium)
+            Text(stringResource(description), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
 }
 
-internal fun capabilityAuthorizationTitle(capability: String): String = when {
-    capability.startsWith("org.openandroidintelligence.screen-reader.") -> "屏幕内容读取"
-    capability.startsWith("org.openandroidintelligence.screen-capture.") -> "屏幕截图"
-    capability.startsWith("org.openandroidintelligence.screen-control.") -> "屏幕控制"
-    capability.startsWith("org.openandroidintelligence.sms.query@") -> "短信读取"
-    capability.startsWith("org.openandroidintelligence.notifications.query") -> "通知读取"
-    capability.startsWith("org.openandroidintelligence.call-log.query") -> "通话记录读取"
-    else -> "设备能力授权"
+private fun CapabilityAuthorizationMode.copyResources(): Pair<Int, Int> = when (this) {
+    CapabilityAuthorizationMode.MANUAL -> UiR.string.capability_detail_mode_manual to UiR.string.capability_detail_mode_manual_desc
+    CapabilityAuthorizationMode.READ_ONLY -> UiR.string.capability_detail_mode_read_only to UiR.string.capability_detail_mode_read_only_desc
+    CapabilityAuthorizationMode.AUTOMATIC -> UiR.string.capability_detail_mode_automatic to UiR.string.capability_detail_mode_automatic_desc
 }

@@ -32,6 +32,7 @@ import com.openandroidintelligence.notification.control.NotificationPolicyUpdate
 import com.openandroidintelligence.notification.control.NotificationPolicyUpdateOutcome
 import com.openandroidintelligence.mobile.settings.capabilities.NotificationReadConfiguration
 import com.openandroidintelligence.ui.resources.R as UiR
+import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -86,6 +87,47 @@ class NotificationReadConfigurationTest {
         assertEquals(NotificationPolicyUpdate(6uL, packageIds = emptyList()), policy.updates.last())
         closePicker()
         assertSummary(0)
+    }
+
+    @Test fun uncheckingOneAppKeepsConcurrentAllowlistAndSystemAccessChanges() {
+        installApp(MAIL, "示例邮件")
+        render(MAIL, CHAT)
+        openPicker()
+        policy.beforeNextWrite = { current ->
+            current.copy(granted = false, packageIds = listOf(OTHER_MAIL, MAIL), revision = current.revision + 1uL)
+        }
+
+        findApp(MAIL).assertIsOn().performClick()
+
+        awaitSelection(OTHER_MAIL)
+        findApp(MAIL).assertIsOff()
+        assertEquals(false, policy.snapshot().granted)
+        assertEquals(NotificationPolicyUpdate(6uL, packageIds = listOf(OTHER_MAIL)), policy.updates.single())
+        closePicker()
+        assertSummary(1)
+    }
+
+    @Test
+    @Config(qualifiers = "en")
+    fun writeFailureShowsFeedbackAndKeepsThePersistedSelectionUntilRetry() {
+        installApp(MAIL, "示例邮件")
+        render(CHAT)
+        openPicker()
+        val status = context.getString(UiR.string.settings_audit_failed)
+        assertEquals("Failed", status)
+        policy.failNextWrite = true
+
+        findApp(MAIL).assertIsOff().performClick()
+
+        compose.waitUntil(5_000) { compose.onAllNodes(hasText(status)).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText(status).assertIsDisplayed()
+        findApp(MAIL).assertIsOff()
+        assertEquals(listOf(CHAT), policy.snapshot().packageIds)
+
+        findApp(MAIL).performClick()
+        awaitSelection(CHAT, MAIL)
+        findApp(MAIL).assertIsOn()
+        compose.onNodeWithText(status).assertDoesNotExist()
     }
 
     @Test fun bulkActionsAffectOnlyMatchingAppsAndKeepSameNamePackagesDistinct() {
@@ -271,11 +313,21 @@ class NotificationReadConfigurationTest {
             fieldAccess = NotificationFieldAccess.CONTENT, revision = 5uL,
         ))
         val updates = CopyOnWriteArrayList<NotificationPolicyUpdate>()
+        @Volatile var beforeNextWrite: ((NotificationPolicySnapshot) -> NotificationPolicySnapshot)? = null
+        @Volatile var failNextWrite = false
 
         override fun snapshot() = state.value
         override fun observe() = state
 
         override fun update(request: NotificationPolicyUpdate): NotificationPolicyUpdateOutcome {
+            beforeNextWrite?.let { change ->
+                beforeNextWrite = null
+                state.value = change(state.value)
+            }
+            if (failNextWrite) {
+                failNextWrite = false
+                throw IOException("测试模拟白名单写盘失败")
+            }
             val current = state.value
             if (current.revision != request.expectedRevision) return NotificationPolicyUpdateOutcome.Rejected("REVISION_STALE")
             updates += request

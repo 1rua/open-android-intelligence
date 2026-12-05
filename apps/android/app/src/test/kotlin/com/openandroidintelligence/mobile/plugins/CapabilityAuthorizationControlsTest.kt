@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
@@ -17,6 +18,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode
 import com.openandroidintelligence.kernel.CapabilityPolicy
+import com.openandroidintelligence.ui.resources.R as UiR
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -38,7 +40,7 @@ class CapabilityAuthorizationControlsTest {
         compose.setContent {
             var policy by remember { mutableStateOf(saved) }
             MaterialTheme {
-                CapabilityAuthorizationControls(plugin, read, true, policy, { saved = it; policy = it })
+                CapabilityAuthorizationControls(plugin, read, true, policy, { saved = it; policy = it }, title())
             }
         }
         compose.onNodeWithTag("capability-mode:$plugin:$read:READ_ONLY").assertIsEnabled().performClick()
@@ -58,8 +60,8 @@ class CapabilityAuthorizationControlsTest {
             var second by remember { mutableStateOf(controlPolicy) }
             MaterialTheme {
                 Column {
-                    CapabilityAuthorizationControls(plugin, read, true, first, { readPolicy = it; first = it })
-                    CapabilityAuthorizationControls(plugin, control, false, second, { controlPolicy = it; second = it })
+                    CapabilityAuthorizationControls(plugin, read, true, first, { readPolicy = it; first = it }, title())
+                    CapabilityAuthorizationControls(plugin, control, false, second, { controlPolicy = it; second = it }, title())
                 }
             }
         }
@@ -74,8 +76,8 @@ class CapabilityAuthorizationControlsTest {
         compose.setContent {
             MaterialTheme {
                 Column {
-                    CapabilityAuthorizationControls(plugin, read, true, CapabilityPolicy(), {})
-                    CapabilityAuthorizationControls(plugin, control, false, CapabilityPolicy(), {})
+                    CapabilityAuthorizationControls(plugin, read, true, CapabilityPolicy(), {}, title())
+                    CapabilityAuthorizationControls(plugin, control, false, CapabilityPolicy(), {}, title())
                 }
             }
         }
@@ -83,4 +85,7 @@ class CapabilityAuthorizationControlsTest {
         compose.onNodeWithTag("capability-read-only:$plugin:$control").assertDoesNotExist()
         compose.onNodeWithText("此能力仅提供读取；「允许只读」和「自动允许」不会产生额外权限差异。").assertExists()
     }
+
+    @androidx.compose.runtime.Composable
+    private fun title(): String = stringResource(UiR.string.settings_plugin_grant_dialog_title)
 }

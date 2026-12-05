@@ -8,25 +8,31 @@ import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.runtime.RemotePushPeerChannel
+import com.openandroidintelligence.mobile.AgentConnectionState
 import com.openandroidintelligence.mobile.RemoteAccountConnection
 import java.io.IOException
 import java.security.GeneralSecurityException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** 只通过已认证的 Host 读取目录及向已存在的精确会话投递。 */
 internal class RemotePushDirectory(
-    override val hosts: Flow<PushTargetHosts>,
-    private val account: () -> RemoteActiveAccount?,
-    private val hostOnline: (RemoteActiveAccount, String) -> Boolean?,
+    private val workbench: StateFlow<AgentConnectionState>,
+    private val network: StateFlow<PushDirectoryNetwork>,
     private val connection: RemoteAccountConnection,
     private val identity: RemotePushIdentity,
     private val carriers: (RemoteRpcChannel) -> List<RemoteSessionCarrier>,
     private val backendName: (String) -> String,
 ) : PushTargetDirectory {
+    override val hosts = combine(connection.account, workbench, network, ::pushHosts).distinctUntilChanged()
+
+    override fun currentHosts() = pushHosts(connection.account.value, workbench.value, network.value)
+
     override suspend fun agents(host: PushTargetHost): List<PushTargetAgent> = readDirectory(host) { channel ->
         carriers(channel.guarded()).map { carrier ->
             PushTargetAgent(host, carrier.backend, pushTargetName(backendName(carrier.backend)), channel.peer.peerFingerprint)
@@ -52,9 +58,11 @@ internal class RemotePushDirectory(
     }
 
     suspend fun withSession(target: RemotePushTarget, action: suspend (RemotePushSession) -> PushReceipt): PushReceipt? {
-        val owner = account()?.takeIf { it.origin == target.origin && it.accountId == target.accountId && it.epoch == target.accountEpoch }
-            ?: return null
-        if (!identity.isCurrent(target) || hostOnline(owner, target.hostDeviceId) == false) return null
+        val owner = connection.peekRestorableAccount()?.takeIf {
+            it.origin == target.origin && it.accountId == target.accountId && it.epoch == target.accountEpoch
+        } ?: return null
+        val known = workbench.value.knownPushHosts(owner).firstOrNull { it.deviceId == target.hostDeviceId }
+        if (!identity.isCurrent(target) || known?.online == false) return null
         return connection.withPushHost(owner, target.hostDeviceId) { lease ->
             val channel = lease.bound()
             if (!identity.matches(target, channel.peer)) return@withPushHost null
@@ -73,16 +81,30 @@ internal class RemotePushDirectory(
     private suspend fun <T> readDirectory(
         host: PushTargetHost,
         read: suspend (RemotePushChannel) -> List<T>,
-    ): List<T> {
-        if (!host.online || hostOnline(host.account, host.deviceId) != true) throw PushDirectoryUnavailable()
-        return tryReadDirectory {
-            withTimeoutOrNull(DIRECTORY_DEADLINE_MS) {
-                connection.withPushHost(host.account, host.deviceId) { lease ->
-                    read(lease.bound()).also { check(lease.isCurrent()) { "PUSH_AUTHORIZATION_CHANGED" } }
-                }
-            } ?: throw PushDirectoryUnavailable()
-        }
+    ): List<T> = tryReadDirectory {
+        requireCurrentHost(host)
+        withTimeoutOrNull(DIRECTORY_DEADLINE_MS) {
+            connection.withPushHost(host.account, host.deviceId) { lease ->
+                requireCurrentHost(host)
+                read(lease.bound()).also { check(lease.isCurrent()) { "PUSH_AUTHORIZATION_CHANGED" } }
+            }.also { requireCurrentHost(host) }
+        } ?: throw PushDirectoryUnavailable()
     }
+
+    private fun requireCurrentHost(host: PushTargetHost) {
+        if (!currentHosts().isCurrentOnline(host)) throw PushDirectoryUnavailable()
+    }
+}
+
+internal data class PushDirectoryNetwork(val online: Boolean = true, val generation: Long = 0L)
+
+private fun AgentConnectionState.knownPushHosts(account: RemoteActiveAccount) = hosts.takeIf { this.account == account }.orEmpty()
+
+private fun pushHosts(account: RemoteActiveAccount?, state: AgentConnectionState, network: PushDirectoryNetwork): PushTargetHosts {
+    if (account == null) return PushTargetHosts(null)
+    return PushTargetHosts(account, state.knownPushHosts(account).map { host ->
+        PushTargetHost(account, host.deviceId, pushTargetName(host.name, host.deviceId), network.online && host.online, network.generation)
+    })
 }
 
 private fun RemotePushPeerChannel.bound() = RemotePushChannel(channel, peer, isCurrent)

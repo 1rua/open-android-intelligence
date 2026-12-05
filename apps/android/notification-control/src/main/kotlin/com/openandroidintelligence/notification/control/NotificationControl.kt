@@ -44,6 +44,7 @@ data class NotificationPolicyUpdate(
 
 /** 更新的显式结果：拒绝必须携带机器可读原因，不允许静默假成功。 */
 sealed interface NotificationPolicyUpdateOutcome {
+    /** 本次更新实际提交的快照，可用其版本有条件地回滚此次变更。 */
     data class Accepted(val snapshot: NotificationPolicySnapshot) : NotificationPolicyUpdateOutcome
     data class Rejected(val reason: String) : NotificationPolicyUpdateOutcome
 }

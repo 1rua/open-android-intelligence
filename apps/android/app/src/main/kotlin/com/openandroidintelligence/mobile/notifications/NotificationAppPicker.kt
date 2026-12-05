@@ -54,6 +54,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.window.Dialog
@@ -71,6 +74,7 @@ internal fun NotificationAppPicker(
     loadFailed: Boolean,
     selectedPackages: Set<String>,
     enabled: Boolean,
+    saveFailed: Boolean,
     presentation: SettingsPresentation,
     onSelectionChanged: (Set<String>) -> Unit,
     onRetry: () -> Unit,
@@ -83,7 +87,7 @@ internal fun NotificationAppPicker(
             .map { InstalledNotificationApp(packageId = it, label = it) }
     }
     val filtered = remember(candidates, query) { candidates.filter { it.matches(query.trim()) } }
-    val view = PickerView(apps != null, loadFailed, filtered, installed, selectedPackages, enabled)
+    val view = PickerView(apps != null, loadFailed, filtered, installed, selectedPackages, enabled, saveFailed)
     val actions = PickerActions(onSelectionChanged, onRetry, onClose)
     val sidebar = presentation == SettingsPresentation.SIDEBAR
     Dialog(
@@ -107,6 +111,7 @@ private data class PickerView(
     val installed: Set<String>,
     val selected: Set<String>,
     val enabled: Boolean,
+    val saveFailed: Boolean,
 )
 
 private data class PickerActions(
@@ -158,6 +163,15 @@ private fun PickerTopBar(view: PickerView, actions: PickerActions, sidebar: Bool
         navigationIcon = {
             IconButton(onClick = actions.close, enabled = view.enabled) {
                 Icon(Icons.Default.Close, contentDescription = stringResource(UiR.string.capability_apps_close))
+            }
+        },
+        actions = {
+            if (view.saveFailed) {
+                Text(
+                    stringResource(UiR.string.settings_audit_failed),
+                    style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier.padding(end = Dimensions.SpaceSmall).semantics { liveRegion = LiveRegionMode.Polite },
+                )
             }
         },
     )

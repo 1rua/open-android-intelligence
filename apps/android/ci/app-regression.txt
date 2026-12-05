@@ -108,6 +108,8 @@ AppearanceSettingsScreenTest
 AssistantRoleTest
 ButtonRevealGeometryTest
 CapabilityCatalogTest
+CapabilityEntryNavigationTest
+BuiltInCapabilityNavigationTest
 BuiltInCapabilityPagesTest
 CapabilityGrantStatusChainTest
 CapabilityTemporaryApprovalsTest
@@ -118,6 +120,7 @@ OnboardingSystemAccessTest
 PermissionCatalogTest
 PushConfigurationSerializationTest
 SettingsBackupCodecTest
+SettingsBackupAuthorizationRollbackTest
 SettingsBackupCoordinatorTest
 SettingsBackupScreenTest
 SettingsLogDocumentTest
@@ -163,6 +166,7 @@ ScreenCaptureGrantRoutingTest
 
 [push-notifications]
 PushTargetTreeTest
+RemotePushTargetDirectoryTest
 RemotePushAcpDeliveryTest
 RemotePushChannelAccessTest
 RemotePushTransportTest

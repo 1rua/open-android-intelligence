@@ -12,6 +12,7 @@ data class PushTargetHost(
     val deviceId: String,
     val name: String?,
     val online: Boolean,
+    val networkGeneration: Long = 0L,
 )
 
 data class PushTargetAgent(
@@ -31,10 +32,18 @@ data class PushTargetWorkspace(val agent: PushTargetAgent, val workspace: Remote
 /** 目录只公开当前账号已知的 Host，每个子层由调用方展开后单独读取。 */
 interface PushTargetDirectory {
     val hosts: Flow<PushTargetHosts>
+    fun currentHosts(): PushTargetHosts
     suspend fun agents(host: PushTargetHost): List<PushTargetAgent>
     suspend fun workspaces(agent: PushTargetAgent): List<PushTargetWorkspace>
     suspend fun sessions(workspace: PushTargetWorkspace): List<RemotePushTarget>
 }
+
+/** 断网前取得的分支不能在网络恢复后直接继续使用。 */
+internal fun PushTargetHosts.isCurrentOnline(host: PushTargetHost): Boolean =
+    host.online && account == host.account && hosts.any {
+        it.account == host.account && it.deviceId == host.deviceId && it.online &&
+            it.networkGeneration == host.networkGeneration
+    }
 
 /** 目录读取失败与 Host 成功返回空目录是两个不同结果。 */
 internal class PushDirectoryUnavailable(cause: Throwable? = null) : IllegalStateException("PUSH_TARGET_DIRECTORY_UNAVAILABLE", cause)

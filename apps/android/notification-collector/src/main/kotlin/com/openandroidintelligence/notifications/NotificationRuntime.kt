@@ -21,8 +21,9 @@ class NotificationRuntime(
     fun start() = synchronized(lock) {
         if (policyRegistration != null) return@synchronized
         val authority = policyAuthority ?: return@synchronized
-        policyRegistration = authority.addListener { state ->
-            synchronized(lock) { collector.applyPolicyBlocking(state.policy) }
+        policyRegistration = authority.addListener {
+            // 回调可能晚于其他提交，取锁后再选择要交给采集器的策略版本。
+            synchronized(lock) { collector.applyPolicyBlocking(authority.snapshot().policy) }
         }
         reconcileStartupPolicy(authority)
     }

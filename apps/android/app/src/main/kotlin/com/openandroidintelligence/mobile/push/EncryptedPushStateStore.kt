@@ -203,18 +203,23 @@ internal object PushStateCodec {
         writeLong(receipt.expiresAt)
         writeBoolean(receipt.consumed)
         optional(receipt.readerKey)
-        text(receipt.dispatchState)
-        writeInt(checkNotNull(receipt.kind).ordinal)
+        text(receipt.dispatchState.storedValue)
+        writeInt(receipt.kind.ordinal)
     }
 
     private fun DataInputStream.readReceipts(): Map<String, RemotePushReceiptRecord> = buildMap {
         repeat(count(MAX_PUSH_REVOCATION_IDS)) {
             val id = text(128)
             val target = endpoint()
-            val receipt = RemotePushReceiptRecord(id, target, text(128), text(128), nonnegative(), readBoolean(),
-                optional(), text(32), kind = PushKind.entries[readInt()])
-            check(target.remoteTarget != null)
-            check(receipt.dispatchState in setOf("prepared", "dispatched", "accepted", "outcome_unknown", REMOTE_PUSH_NOT_SENT))
+            val eventId = text(128)
+            val digest = text(128)
+            val expiresAt = nonnegative()
+            val consumed = readBoolean()
+            val reader = optional()
+            val storedState = text(32)
+            val dispatchState = RemotePushDispatchState.entries.single { it.storedValue == storedState }
+            val receipt = RemotePushReceiptRecord(id, target, eventId, digest, expiresAt, consumed,
+                reader, dispatchState, kind = PushKind.entries[readInt()])
             check(put(id, receipt) == null)
         }
     }
@@ -235,7 +240,7 @@ internal object PushStateCodec {
             val target = endpoint()
             val principal = text(128)
             val digest = text(128)
-            check(target.remoteTarget != null && Regex("[0-9a-f]{64}").matches(principal))
+            check(Regex("[0-9a-f]{64}").matches(principal))
             check(Regex("sha256:[0-9a-f]{64}").matches(digest))
             check(put(target, RemotePushRecipientBinding(principal, digest, readBoolean())) == null)
         }
@@ -267,22 +272,24 @@ internal object PushStateCodec {
     }
 
     private fun DataOutputStream.endpoint(value: PushEndpoint, encodeTarget: (RemotePushTarget) -> JsonValue = RemotePushTarget::encodeStored) {
-        text(value.coreInstanceId)
-        text(value.accountScope)
-        text(value.endpointId)
-        writeLong(value.generation ?: 0)
-        writeBoolean(value.remoteTarget != null)
-        value.remoteTarget?.let { text(Json.canonical(encodeTarget(it))) }
+        val target = value.remoteTarget
+        // 沿用 v7 的 Remote 字节布局，已入队事件、回执和批准摘要可原样恢复。
+        text(target.origin)
+        text(target.accountId)
+        text(target.identity)
+        writeLong(0)
+        writeBoolean(true)
+        text(Json.canonical(encodeTarget(target)))
     }
 
     private fun DataInputStream.endpoint(): PushEndpoint {
-        val core = text(1_024)
+        val origin = text(1_024)
         val account = text(1_024)
         val id = text(1_024)
-        val generation = readLong()
-        val remote = if (readBoolean()) RemotePushTarget.decode(Json.parse(text(16_384))) else null
-        if (remote != null) check(generation == 0L)
-        return PushEndpoint(core, account, id, if (remote != null) null else generation, remote)
+        check(readLong() == 0L && readBoolean()) { "PUSH_REMOTE_TARGET_REQUIRED" }
+        val target = RemotePushTarget.decode(Json.parse(text(16_384)))
+        check(target.origin == origin && target.accountId == account && target.identity == id) { "PUSH_REMOTE_ENDPOINT_MISMATCH" }
+        return target.endpoint()
     }
 
     private fun DataOutputStream.endpoints(value: Set<PushEndpoint>, encodeTarget: (RemotePushTarget) -> JsonValue) {

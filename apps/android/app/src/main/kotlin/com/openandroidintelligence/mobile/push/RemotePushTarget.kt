@@ -58,7 +58,7 @@ data class RemotePushTarget(
         "host" to names.host, "agent" to names.agent, "workspace" to names.workspace, "session" to names.session,
     ))))
 
-    fun endpoint(): PushEndpoint = PushEndpoint(origin, accountId, identity, null, this)
+    fun endpoint(): PushEndpoint = PushEndpoint(this)
     fun sameIdentity(other: RemotePushTarget): Boolean = this === other || encode() == other.encode()
     override fun equals(other: Any?): Boolean = other is RemotePushTarget && sameIdentity(other)
     override fun hashCode(): Int = identity.hashCode()
@@ -88,9 +88,20 @@ interface RemotePushSession {
     suspend fun notifyReference(requestId: String, reference: RemotePushReference, beforeSend: () -> Unit)
 }
 
-// 只有可证明未派发的收据能再次尝试，历史准备和发送中的收据继续防重。
-internal const val REMOTE_PUSH_NOT_SENT = "not_sent"
-internal class RemotePushNotDispatched(code: String) : CancellationException(code)
+internal class RemotePushNotDispatched(code: String, cause: Throwable? = null) : CancellationException(code) {
+    init { if (cause != null) initCause(cause) }
+}
+
+internal enum class RemotePushDispatchState(val storedValue: String) {
+    PREPARED("prepared"),
+    DISPATCHED("dispatched"),
+    ACCEPTED("accepted"),
+    OUTCOME_UNKNOWN("outcome_unknown"),
+    NOT_SENT("not_sent");
+
+    // 尚未跨过持久栅栏，或有可信的未发送证据时，可以沿用原投递编号。
+    val canDispatch: Boolean get() = this == PREPARED || this == NOT_SENT
+}
 
 /** 收件回执保存精确投递状态和取件主体。 */
 internal data class RemotePushReceiptRecord(
@@ -101,13 +112,13 @@ internal data class RemotePushReceiptRecord(
     val expiresAt: Long,
     val consumed: Boolean = false,
     val readerKey: String? = null,
-    val dispatchState: String = "prepared",
-    val kind: PushKind? = null,
-)
+    val dispatchState: RemotePushDispatchState = RemotePushDispatchState.PREPARED,
+    val kind: PushKind,
+) {
+    val canDispatch: Boolean get() = !consumed && dispatchState.canDispatch
+}
 internal fun RemotePushReceiptRecord.isConsumedFor(delivery: PushDelivery): Boolean =
     consumed && endpoint == delivery.endpoint && eventId == delivery.event.eventId && kind == delivery.event.kind
-
-internal class RemotePushDispatch(val receipt: RemotePushReceiptRecord, val shouldNotify: Boolean)
 
 internal fun PushDelivery.newRemotePushReceipt(): RemotePushReceiptRecord = RemotePushReceiptRecord(
     deliveryId = "delivery_" + UUID.randomUUID().toString().replace("-", ""),
@@ -143,7 +154,7 @@ internal data class RemotePushRecipientApproval(
     val readAuthorizationRevision: Long,
 ) {
     fun localParameters(): String {
-        val target = checkNotNull(endpoint.remoteTarget)
+        val target = endpoint.remoteTarget
         return Json.canonical(Json.of(mapOf(
             "readerKeyFingerprint" to reader.controllerKeyFingerprint,
             "targetHostKeyFingerprint" to target.hostKeyFingerprint,

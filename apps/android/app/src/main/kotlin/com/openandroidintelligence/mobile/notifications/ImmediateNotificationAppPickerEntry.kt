@@ -24,22 +24,26 @@ internal fun ImmediateNotificationAppPickerEntry(
     packageIds: Set<String>,
     enabled: Boolean,
     presentation: SettingsPresentation,
+    saveFailed: Boolean = false,
     onChange: (Set<String>) -> Unit,
 ) {
     var open by rememberSaveable { mutableStateOf(false) }
+    val count = stringResource(UiR.string.capability_notification_select_apps, packageIds.size)
+    val supporting = if (saveFailed) "$count\n${stringResource(UiR.string.settings_audit_failed)}" else count
     SettingsNavigationItem(
         headline = stringResource(UiR.string.capability_action_select_apps),
-        supporting = stringResource(UiR.string.capability_notification_select_apps, packageIds.size),
+        supporting = supporting,
         enabled = enabled,
         onClick = { open = true },
         modifier = Modifier.testTag("notification-select-apps"),
     )
-    if (open) ImmediateNotificationAppPicker(packageIds, enabled, presentation, onChange) { open = false }
+    if (open) ImmediateNotificationAppPicker(packageIds, enabled, presentation, saveFailed, onChange) { open = false }
 }
 
 @Composable
 private fun ImmediateNotificationAppPicker(
     packageIds: Set<String>, enabled: Boolean, presentation: SettingsPresentation,
+    saveFailed: Boolean,
     onChange: (Set<String>) -> Unit, onClose: () -> Unit,
 ) {
     val manager = LocalContext.current.applicationContext.packageManager
@@ -60,6 +64,7 @@ private fun ImmediateNotificationAppPicker(
         loadFailed = failed,
         selectedPackages = packageIds,
         enabled = enabled,
+        saveFailed = saveFailed,
         presentation = presentation,
         onSelectionChanged = onChange,
         onRetry = { reload++ },

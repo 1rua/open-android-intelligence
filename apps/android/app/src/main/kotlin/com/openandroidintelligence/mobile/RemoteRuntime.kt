@@ -40,11 +40,9 @@ import com.openandroidintelligence.mobile.conversations.*
 import com.openandroidintelligence.mobile.plugins.DeviceCapabilitySyncState
 import com.openandroidintelligence.mobile.plugins.ProductionPluginHost
 import com.openandroidintelligence.mobile.plugins.RemotePhoneControlComposition
-import com.openandroidintelligence.mobile.push.PushTargetHost
-import com.openandroidintelligence.mobile.push.PushTargetHosts
+import com.openandroidintelligence.mobile.push.PushDirectoryNetwork
 import com.openandroidintelligence.mobile.push.RemotePushDirectory
 import com.openandroidintelligence.mobile.push.RemotePushIdentity
-import com.openandroidintelligence.mobile.push.pushTargetName
 import java.io.File
 import java.io.IOException
 import java.security.GeneralSecurityException
@@ -280,6 +278,7 @@ class RemoteRuntime(
     private val backgroundOwnership = Any()
     private var ownerActive = false
     @Volatile private var networkConnected = true
+    private val pushDirectoryNetwork = MutableStateFlow(PushDirectoryNetwork())
     private val networkLossEpoch = AtomicLong(0L)
     private val handledNetworkLossEpoch = AtomicLong(0L)
     private var workObserver: Job? = null
@@ -804,16 +803,8 @@ class RemoteRuntime(
 
     internal val pushDirectory: RemotePushDirectory by lazy {
         RemotePushDirectory(
-            hosts = combine(accountRuntime.account, agentConnection) { account, state ->
-                val hosts = state.hosts.takeIf { account != null && state.account == account }.orEmpty()
-                PushTargetHosts(account, hosts.map { host ->
-                    PushTargetHost(checkNotNull(account), host.deviceId, pushTargetName(host.name, host.deviceId), host.online)
-                })
-            }.distinctUntilChanged(),
-            account = accountRuntime::peekRestorableAccount,
-            hostOnline = { account, hostId ->
-                agentConnection.value.takeIf { it.account == account }?.hosts?.firstOrNull { it.deviceId == hostId }?.online
-            },
+            workbench = agentConnection,
+            network = pushDirectoryNetwork,
             connection = accountRuntime,
             identity = RemotePushIdentity(context),
             carriers = ::carriers,
@@ -3402,6 +3393,7 @@ class RemoteRuntime(
     }
 
     fun onNetworkAvailable(@Suppress("UNUSED_PARAMETER") routeChanged: Boolean = false) {
+        pushDirectoryNetwork.update { it.copy(online = true) }
         networkConnected = true
         accountRuntime.refreshControlConnection()
         val generation = switchGeneration.get()
@@ -3429,6 +3421,11 @@ class RemoteRuntime(
     }
 
     fun onNetworkLost() {
+        pushDirectoryNetwork.update { PushDirectoryNetwork(online = false, generation = it.generation + 1) }
+        disconnectWorkbenchForNetworkLoss()
+    }
+
+    private fun disconnectWorkbenchForNetworkLoss() {
         networkConnected = false
         val lossEpoch = networkLossEpoch.incrementAndGet()
         clearChannelTransport()
@@ -3494,7 +3491,7 @@ class RemoteRuntime(
     }
 
     fun onBackgroundSessionStopped() {
-        onNetworkLost()
+        disconnectWorkbenchForNetworkLoss()
     }
 
     private companion object {

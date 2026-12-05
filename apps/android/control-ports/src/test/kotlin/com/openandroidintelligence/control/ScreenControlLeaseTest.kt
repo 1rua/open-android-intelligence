@@ -426,6 +426,24 @@ class ScreenControlLeaseTest {
         assertEquals("SCREEN_CONTROL_REVOKED", (failure as? ScreenEffectNotStartedException)?.code)
     }
 
+    @Test fun 系统目标最终检查期间撤权时确认未派发() = runTest {
+        var allowed = true
+        var recorded = false
+        var dispatched = false
+        val failure = runCatching {
+            manager().withLease("remote-final-check", epoch + 60_000,
+                revalidate = { if (!allowed) throw ScreenAuthorizationException("SCREEN_CONTROL_REVOKED") },
+                recordDispatch = { recorded = true },
+            ) { lease ->
+                lease.beforeSystemEffect(finalSystemCheck = { allowed = false })
+                dispatched = true
+            }
+        }.exceptionOrNull()
+        assertTrue(recorded)
+        assertFalse(dispatched)
+        assertEquals("SCREEN_CONTROL_REVOKED", (failure as? ScreenEffectNotStartedException)?.code)
+    }
+
     @Test fun 已派发拖拽首段时后续撤权仍是结果未知() = runTest {
         val manager = manager()
         var records = 0

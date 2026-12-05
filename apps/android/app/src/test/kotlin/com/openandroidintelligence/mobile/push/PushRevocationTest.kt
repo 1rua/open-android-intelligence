@@ -8,8 +8,8 @@ import org.junit.Test
 import javax.crypto.spec.SecretKeySpec
 
 class PushRevocationTest {
-    private val endpoint = PushEndpoint("core", "account", "receiver", 1)
-    private val other = endpoint.copy(endpointId = "other-receiver")
+    private val endpoint = testPushEndpoint("host")
+    private val other = testPushEndpoint("other-host")
     private val key = SecretKeySpec(ByteArray(32) { (it + 10).toByte() }, "AES")
     private val clock = TestPushClock()
     private fun configuration(endpoints: Set<PushEndpoint> = setOf(endpoint)) = PushConfiguration(
@@ -19,7 +19,7 @@ class PushRevocationTest {
     private fun runtime(persistence: InMemoryOutboxPersistence = InMemoryOutboxPersistence()) =
         DevicePushRuntime(EncryptedPushStateStore("revocation-installation", persistence, key), PushSystemAccess { true }, clock)
     private fun ready(persistence: InMemoryOutboxPersistence = InMemoryOutboxPersistence()) = runtime(persistence).also {
-        it.configure(configuration()); it.onLoginStateChanged(true)
+        it.configure(configuration()); it.signInForPush(endpoint)
     }
     private fun sms(id: Long = 1) = PushSms(id, clock.epoch, "sender", "sms-sensitive-body-$id")
     private fun notification() = PushNotification("key", "test.app", clock.epoch, "title", "notification-sensitive-body")
@@ -77,7 +77,7 @@ class PushRevocationTest {
         val second = runtime.onSms(sms(2)).eventId!!
         runtime.configure(configuration().copy(sms = configuration().sms.copy(enabled = false)))
         assertEquals(setOf(first, second), runtime.pendingRevocations().single().eventIds)
-        assertFalse(runtime.acknowledgeRevocation(PushRevocation(endpoint.copy(generation = 2), setOf(first, second))))
+        assertFalse(runtime.acknowledgeRevocation(PushRevocation(endpoint.remoteTarget.copy(accountEpoch = 2).endpoint(), setOf(first, second))))
         assertTrue(runtime.acknowledgeRevocation(oldBatch))
         assertEquals(listOf(PushRevocation(endpoint, setOf(second))), runtime.pendingRevocations())
     }
@@ -120,7 +120,7 @@ class PushRevocationTest {
     @Test fun expiredContentStillLeavesDurableCleanupMetadataUntilAuthenticatedAck() {
         val runtime = ready()
         val id = runtime.onSms(sms()).eventId!!
-        runtime.onLoginStateChanged(false)
+        runtime.onRemoteAccountChanged(null, null, null)
         clock.epoch += 73 * PUSH_HOUR_MS
         clock.elapsed += 73 * PUSH_HOUR_MS
         assertEquals(0, runtime.maintain().queuedEvents)

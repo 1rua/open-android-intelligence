@@ -35,7 +35,7 @@ class PushSettingsScreenTest {
     private val directory = TestDirectory()
 
     @Test fun disabledPushUnmountsBothConfigurationSubtreesAndKeepsSavedChoices() {
-        val endpoint = PushEndpoint("core", "account", "endpoint", 1)
+        val endpoint = testPushEndpoint("first-host")
         configuration.value = PushConfiguration(
             notifications = NotificationPushSettings(scope = NotificationPushScope(setOf("com.example.mail"), setOf("提醒")), endpoints = setOf(endpoint)),
             sms = SmsPushSettings(scope = SmsPushScope(mode = SmsScopeMode.KEYWORDS, keywords = setOf("验证码")), endpoints = setOf(endpoint)),
@@ -120,9 +120,10 @@ class PushSettingsScreenTest {
 
     private class TestDirectory : PushTargetDirectory {
         val subscriptions = AtomicInteger()
+        override fun currentHosts() = PushTargetHosts(null)
         override val hosts = flow {
             subscriptions.incrementAndGet()
-            emit(PushTargetHosts(null))
+            emit(currentHosts())
         }
         override suspend fun agents(host: PushTargetHost): List<PushTargetAgent> = error("未展开主机")
         override suspend fun workspaces(agent: PushTargetAgent): List<PushTargetWorkspace> = error("未展开 Agent")

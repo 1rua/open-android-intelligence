@@ -107,9 +107,13 @@ class PersistentNotificationPolicyAuthority(
         policy: NotificationCollectionPolicyV1,
         authorizationRevision: ULong,
         granted: Boolean,
-    ) {
+        expectedRevision: ULong? = null,
+    ): NotificationAuthoritySnapshot {
         val next = synchronized(lock) {
             val previous = current
+            if (expectedRevision != null && expectedRevision != previous.authorizationRevision) {
+                throw PolicyRevisionRace("notification authorization revision changed before commit")
+            }
             if (previous.corrupted) throw PolicyStateCorrupted("notification policy evidence is corrupted")
             require(policy.fieldAccess == fieldAccess) { "notification field access is fixed for this authority" }
             validateRevision(previous, policy, authorizationRevision, granted)
@@ -124,6 +128,7 @@ class PersistentNotificationPolicyAuthority(
             }
         }
         listeners.forEach { it(next) }
+        return next
     }
 
     private fun validateRevision(
@@ -245,7 +250,16 @@ class LocalNotificationPolicyController internal constructor(
         policy: NotificationCollectionPolicyV1,
         authorizationRevision: ULong,
         granted: Boolean,
-    ) = authority.applyLocal(policy, authorizationRevision, granted)
+    ) {
+        authority.applyLocal(policy, authorizationRevision, granted)
+    }
+
+    /** 比较与写盘共用权威的锁，返回这次提交持有的快照。 */
+    fun compareAndApply(
+        expectedRevision: ULong,
+        policy: NotificationCollectionPolicyV1,
+        granted: Boolean,
+    ): NotificationAuthoritySnapshot = authority.applyLocal(policy, expectedRevision + 1uL, granted, expectedRevision)
 
     fun revoke(authorizationRevision: ULong) {
         val snapshot = authority.snapshot()

@@ -8,6 +8,7 @@ import android.provider.Settings
 import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -46,7 +47,6 @@ import com.openandroidintelligence.mobile.LocalSettingsRuntime
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import com.openandroidintelligence.mobile.PlatformSettingsEnvironment
 import com.openandroidintelligence.mobile.SettingsPresentation
-import com.openandroidintelligence.mobile.deviceCapabilityReasonLabel
 import com.openandroidintelligence.kernel.CapabilityPolicy
 import com.openandroidintelligence.mobile.plugins.AndroidPermissionRequirement
 import com.openandroidintelligence.mobile.plugins.CapabilityAuthorizationControls
@@ -59,7 +59,6 @@ import com.openandroidintelligence.mobile.plugins.DeviceCapabilitySyncState
 import com.openandroidintelligence.mobile.plugins.ProductionPluginHost
 import com.openandroidintelligence.mobile.plugins.VerifiedCapability
 import com.openandroidintelligence.mobile.plugins.androidPermissionRequirements
-import com.openandroidintelligence.mobile.plugins.capabilityStatusLabel
 import com.openandroidintelligence.mobile.plugins.isNotificationListenerReady
 import com.openandroidintelligence.mobile.plugins.manualGrantGuidance
 import com.openandroidintelligence.mobile.plugins.needsFallbackConsent
@@ -88,7 +87,8 @@ internal fun CapabilitySettingsScreen(
     onRequestScreenCaptureAuthorization: () -> Unit,
     onOpenPlugins: () -> Unit = {},
 ) {
-    SettingsPageScaffold(title = capability.substringBefore('@'), presentation = presentation, onBack = onBack) { padding ->
+    val title = stringResource(genericCapabilityTitleRes(capability))
+    SettingsPageScaffold(title = title, presentation = presentation, onBack = onBack) { padding ->
         SettingsPageColumn(contentPadding = padding) {
             CapabilityDetailContent(pluginId, capability, environment, runtime, presentation, onOpenPlugins, onRequestScreenCaptureAuthorization)
         }
@@ -175,13 +175,13 @@ private fun CapabilityDetailContent(
 
     if (host == null) {
         // 本机策略的读取依赖插件宿主本身；这一步与 Core 是否在线无关。
-        SettingsSectionCard { Text("插件运行环境未连接，暂时无法读取或修改本机设置。") }
+        SettingsSectionCard { Text(stringResource(UiR.string.capability_detail_host_unavailable)) }
         return
     }
     if (entries.isEmpty()) {
         SettingsSectionCard {
-            Text("看不到这项能力的提供者。请确认对应插件仍然安装并启用。", color = MaterialTheme.colorScheme.error)
-            TextButton(onClick = onOpenPlugins) { Text("打开插件管理") }
+            Text(stringResource(UiR.string.capability_detail_capability_missing), color = MaterialTheme.colorScheme.error)
+            TextButton(onClick = onOpenPlugins) { Text(stringResource(UiR.string.capability_manage_plugins)) }
         }
         return
     }
@@ -241,13 +241,14 @@ private data class PluginPermissionRequests(val denied: Set<String>, val request
 
 @Composable
 private fun rememberPluginPermissionRequests(onResult: (String) -> Unit): PluginPermissionRequests {
+    val context = LocalContext.current
     var requested by remember { mutableStateOf<String?>(null) }
     var denied by remember { mutableStateOf(emptySet<String>()) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         requested?.let { denied = if (granted) denied - it else denied + it }
         requested = null
-        onResult(if (granted) "系统权限已授予；本机能力设置保持原样。"
-            else "系统权限未授予；本机能力设置保持原样，可在应用权限设置中检查。")
+        val message = if (granted) UiR.string.capability_detail_grant_result_yes else UiR.string.capability_detail_grant_result_no
+        onResult(context.getString(message))
     }
     return PluginPermissionRequests(denied) { permission -> requested = permission; launcher.launch(permission) }
 }
@@ -278,7 +279,8 @@ private fun PluginPolicyRows(
     rows: List<CapabilityEntryUi>, snapshot: CapabilitySnapshot?, host: ProductionPluginHost,
     onSaved: (String?) -> Unit, onProviderSelected: (String?) -> Unit,
 ) {
-    SectionLabel("能力")
+    val context = LocalContext.current
+    SectionLabel(stringResource(UiR.string.capability_detail_policy_section))
     rows.forEach { row ->
         val entry = row.entry
         val pluginId = entry.identity.pluginId
@@ -289,15 +291,16 @@ private fun PluginPolicyRows(
                     CapabilityAuthorizationControls(pluginId, entry.key, entry.risk == "read" && "kernel.screen.control" !in entry.primitives,
                         row.policy, onPolicyChange = { next ->
                             onSaved(runCatching { host.setCapabilityPolicy(pluginId, entry.key, next) }.exceptionOrNull()
-                                ?.let { "本机授权设置未能保存，请检查存储后重试。" })
+                                ?.let { context.getString(UiR.string.capability_detail_policy_save_failed) })
                         },
+                        title = stringResource(genericCapabilityTitleRes(entry.id)),
                     )
                 }
                 if (status == "PROVIDER_NOT_SELECTED" && row.policy.enabled) {
                     TextButton(onClick = {
                         onProviderSelected(runCatching { host.setCapabilityPolicy(pluginId, entry.key, row.policy) }.exceptionOrNull()
-                            ?.let { "未能选择此提供者，请检查插件状态后重试。" })
-                    }) { Text("使用此插件提供这项能力") }
+                            ?.let { context.getString(UiR.string.capability_detail_provider_select_failed) })
+                    }) { Text(stringResource(UiR.string.capability_detail_select_provider)) }
                 }
             }
         }
@@ -314,13 +317,13 @@ private fun PluginRuntimeStatus(entries: List<VerifiedCapability>, snapshot: Cap
         val local = snapshot?.findInventory(entry)
         val status = local?.get("status") as? String
         val reason = (local?.get("reason") as? String)?.takeIf(String::isNotBlank)
-        SectionLabel("运行状态")
+        SectionLabel(stringResource(UiR.string.capability_detail_runtime_status))
         SettingsSectionCard {
             Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
                 Text(localAvailabilityLabel(status, reason), Modifier.testTag("capability-inventory:${entry.key}"))
                 if (showSync) {
                     val diagnostic = sync.diagnostic(DeviceCapabilityIdentity(entry.identity.pluginId, entry.id, entry.version))
-                    Text("Core 同步：${capabilityStatusLabel(diagnostic.status, diagnostic.reason)}",
+                    Text(capabilityDetailSyncLabel(diagnostic),
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
@@ -335,17 +338,20 @@ private fun PluginBackgroundPolicy(
 ) {
     val supports = remember(host, hostRevision, pluginId) { host.supportsBackground(pluginId) }
     if (!supports) return
+    val context = LocalContext.current
+    val switchDescription = stringResource(UiR.string.capability_detail_background_switch)
     val enabled = remember(host, hostRevision, localRevision, refreshTick, pluginId) { host.isBackgroundEnabled(pluginId) }
-    SectionLabel("后台任务")
+    SectionLabel(stringResource(UiR.string.conv_quick_control_jobs_sheet_title))
     SettingsSectionCard {
         Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("允许后台任务", style = MaterialTheme.typography.bodyLarge)
+                Text(stringResource(UiR.string.capability_detail_background_allowed), style = MaterialTheme.typography.bodyLarge)
                 Switch(checked = enabled, onCheckedChange = { next ->
-                    onSaved(runCatching { host.setBackgroundEnabled(pluginId, next) }.exceptionOrNull()?.let { "后台任务许可未能保存，请稍后重试。" })
-                }, modifier = Modifier.testTag("capability-background-toggle:$pluginId").semantics { contentDescription = "允许后台任务开关" })
+                    onSaved(runCatching { host.setBackgroundEnabled(pluginId, next) }.exceptionOrNull()
+                        ?.let { context.getString(UiR.string.capability_detail_background_save_failed) })
+                }, modifier = Modifier.testTag("capability-background-toggle:$pluginId").semantics { contentDescription = switchDescription })
             }
-            Text("定时与后台操作需要这项单独许可；普通查询不需要。它与上方能力开关、系统权限分别生效。",
+            Text(stringResource(UiR.string.capability_detail_background_note),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
@@ -367,11 +373,11 @@ private fun PluginPermissionSection(
         accessibilityServiceDisconnected(context)
     val listenerBound = states.any { (row, state) -> row.grantKind == DeviceCapabilityGrantKind.NOTIFICATION_ACCESS && state != DeviceCapabilityGrantState.GRANTED } &&
         isPluginNotificationListenerBound()
-    SectionLabel("Android 系统权限")
+    SectionLabel(stringResource(UiR.string.capability_detail_system_permissions))
     SettingsSectionCard {
         Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
             states.filterKeys { showFallback || !it.isFallback }.forEach { (requirement, state) ->
-                val openApp = { if (!openLegacyAppSettings(context)) onNotice(manualGrantGuidance(requirement)) }
+                val openApp = { if (!openLegacyAppSettings(context)) onNotice(manualGrantGuidance(requirement, context)) }
                 GrantRequirementRow(requirement, state, disconnected, listenerBound,
                     onAction = { applyPluginPermissionAction(context, requirement, state, onRequest, onCaptureConsent, onNotice) },
                     onOpenAppSettings = openApp,
@@ -408,20 +414,7 @@ private fun applyPluginPermissionAction(
         DeviceCapabilityGrantKind.NOTIFICATION_ACCESS -> openNotificationAccessSettings(context)
         DeviceCapabilityGrantKind.MEDIA_PROJECTION -> { onCaptureConsent(); true }
     }
-    if (!opened) onNotice(manualGrantGuidance(requirement))
-}
-
-internal fun localAvailabilityLabel(status: String?, reason: String?): String {
-    val label = when (status) {
-        "READY" -> "已就绪"
-        "PLUGIN_DISABLED" -> "插件未启用"
-        "LOCAL_GRANT_REQUIRED" -> "未获手机授权"
-        "ANDROID_PERMISSION_REQUIRED" -> "系统权限或服务未就绪"
-        "PROVIDER_NOT_SELECTED" -> "尚未选择提供者"
-        "PROVIDER_UNAVAILABLE" -> "手机服务未就绪"
-        else -> "暂不可用"
-    }
-    return if (reason.isNullOrBlank()) label else "$label；${deviceCapabilityReasonLabel(reason)}"
+    if (!opened) onNotice(manualGrantGuidance(requirement, context))
 }
 
 @Composable
@@ -433,42 +426,51 @@ private fun GrantRequirementRow(
     onAction: () -> Unit,
     onOpenAppSettings: () -> Unit,
 ) {
-    Text(requirement.label, style = MaterialTheme.typography.titleSmall)
+    val kind = requirement.grantKind
+    val granted = state == DeviceCapabilityGrantState.GRANTED
+    Text(stringResource(requirement.labelRes), style = MaterialTheme.typography.titleSmall)
     Text(
-        when {
-            // 无障碍已开启但服务断连时，说明真实处境，而不是笼统的“需开启”。
-            requirement.grantKind == DeviceCapabilityGrantKind.ACCESSIBILITY_SERVICE &&
-                state != DeviceCapabilityGrantState.GRANTED && accessibilityDisconnected ->
-                "服务已开启但当前未连接，请回到无障碍设置确认服务显示「已连接」"
-            requirement.grantKind == DeviceCapabilityGrantKind.NOTIFICATION_ACCESS &&
-                state != DeviceCapabilityGrantState.GRANTED && notificationListenerBound ->
-                stringResource(UiR.string.perm_notification_listener_disconnected)
-            state == DeviceCapabilityGrantState.GRANTED -> "系统权限或服务已就绪"
-            state == DeviceCapabilityGrantState.NOT_REQUESTED -> "权限尚未授予"
-            state == DeviceCapabilityGrantState.DENIED -> "权限被拒绝"
-            state == DeviceCapabilityGrantState.REQUIRES_SETTINGS -> "需在系统设置中开启"
-            else -> "需要屏幕共享授权"
-        },
+        stringResource(grantStatusRes(kind, state, accessibilityDisconnected, notificationListenerBound)),
         modifier = Modifier.testTag("capability-grant-status:${requirement.key}"),
-        color = if (state == DeviceCapabilityGrantState.GRANTED) MaterialTheme.colorScheme.onSurface
-        else MaterialTheme.colorScheme.onSurfaceVariant,
+        color = if (granted) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
     )
-    Text(requirement.purpose, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    if (state != DeviceCapabilityGrantState.GRANTED ||
-        requirement.grantKind == DeviceCapabilityGrantKind.ACCESSIBILITY_SERVICE ||
-        requirement.grantKind == DeviceCapabilityGrantKind.NOTIFICATION_ACCESS) {
+    Text(stringResource(requirement.purposeRes), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    if (!granted || kind == DeviceCapabilityGrantKind.ACCESSIBILITY_SERVICE || kind == DeviceCapabilityGrantKind.NOTIFICATION_ACCESS) {
         TextButton(onClick = onAction, modifier = Modifier.testTag("grant-action:${requirement.key}")) {
-            Text(when (requirement.grantKind) {
-                DeviceCapabilityGrantKind.RUNTIME_PERMISSION -> if (state == DeviceCapabilityGrantState.DENIED) "前往系统设置" else "申请系统权限"
-                DeviceCapabilityGrantKind.ACCESSIBILITY_SERVICE -> "打开无障碍设置"
-                DeviceCapabilityGrantKind.NOTIFICATION_ACCESS -> "打开通知使用权设置"
-                DeviceCapabilityGrantKind.MEDIA_PROJECTION -> "发起屏幕共享授权"
-            })
+            Text(stringResource(grantActionRes(kind, state)))
         }
     }
-    if (requirement.grantKind == DeviceCapabilityGrantKind.RUNTIME_PERMISSION) {
-        TextButton(onClick = onOpenAppSettings) { Text("打开应用权限设置") }
+    if (kind == DeviceCapabilityGrantKind.RUNTIME_PERMISSION) {
+        TextButton(onClick = onOpenAppSettings) { Text(stringResource(UiR.string.capability_detail_open_app_permissions)) }
     }
+}
+
+@StringRes
+private fun grantStatusRes(
+    kind: DeviceCapabilityGrantKind, state: DeviceCapabilityGrantState,
+    accessibilityDisconnected: Boolean, notificationListenerBound: Boolean,
+): Int {
+    if (state == DeviceCapabilityGrantState.GRANTED) return UiR.string.capability_detail_grant_ready
+    // 服务已授权但断连时，保留对应的恢复提示。
+    return when {
+        kind == DeviceCapabilityGrantKind.ACCESSIBILITY_SERVICE && accessibilityDisconnected ->
+            UiR.string.capability_detail_grant_accessibility_disconnected
+        kind == DeviceCapabilityGrantKind.NOTIFICATION_ACCESS && notificationListenerBound ->
+            UiR.string.perm_notification_listener_disconnected
+        state == DeviceCapabilityGrantState.NOT_REQUESTED -> UiR.string.capability_detail_grant_not_requested
+        state == DeviceCapabilityGrantState.DENIED -> UiR.string.capability_detail_grant_denied
+        state == DeviceCapabilityGrantState.REQUIRES_SETTINGS -> UiR.string.capability_detail_grant_settings_required
+        else -> UiR.string.capability_detail_grant_projection_required
+    }
+}
+
+@StringRes
+private fun grantActionRes(kind: DeviceCapabilityGrantKind, state: DeviceCapabilityGrantState): Int = when (kind) {
+    DeviceCapabilityGrantKind.RUNTIME_PERMISSION ->
+        if (state == DeviceCapabilityGrantState.DENIED) UiR.string.capability_action_open_settings else UiR.string.capability_detail_request_permission
+    DeviceCapabilityGrantKind.ACCESSIBILITY_SERVICE, DeviceCapabilityGrantKind.NOTIFICATION_ACCESS ->
+        UiR.string.capability_action_open_settings
+    DeviceCapabilityGrantKind.MEDIA_PROJECTION -> UiR.string.capability_detail_projection_action
 }
 
 private fun openSystemSettings(context: Context, intent: Intent): Boolean = runCatching {

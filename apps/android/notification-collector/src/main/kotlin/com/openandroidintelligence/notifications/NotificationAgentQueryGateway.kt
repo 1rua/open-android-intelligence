@@ -51,51 +51,35 @@ data class NotificationAgentQueryRequest(
 class NotificationQueryRejected(val code: String) : IllegalArgumentException(code)
 
 class NotificationAgentQueryGateway(
-    private val collector: NotificationCollector,
+    private val collector: () -> NotificationCollector?,
     private val authority: PersistentNotificationPolicyAuthority,
 ) {
+    constructor(collector: NotificationCollector, authority: PersistentNotificationPolicyAuthority) :
+        this({ collector }, authority)
+
     private val operationLock = Mutex()
     private val completedOperations = mutableMapOf<String, CachedOperation>()
 
     suspend fun query(request: NotificationAgentQueryRequest): NotificationCaptureResult = operationLock.withLock {
-        // Fixed order: snapshot, operation identity, revision/corruption/grant/content/package
-        // pre-gates, cache compatibility, capture, then the same gates after capture.
         val snapshot = authority.snapshot()
         val cached = completedOperations[request.operationId]
         if (cached != null && cached.request != request) {
             throw NotificationQueryRejected("OPERATION_IDENTITY_MISMATCH")
         }
 
+        // 本机授权先于应用筛选和采集，采集后仍需复核授权版本。
         authorizationFailure(request, snapshot)?.let { reason ->
-            return@withLock failed(reason, snapshot.policy.policyRevision).also { result ->
-                completedOperations[request.operationId] = CachedOperation(
-                    request,
-                    result,
-                    snapshot.authorizationRevision,
-                )
-            }
+            return@withLock remember(request, snapshot, failed(reason, snapshot.policy.policyRevision))
         }
 
-        cached?.let {
+        if (cached != null) {
             if (cached.authorizationRevision != snapshot.authorizationRevision) {
-                return@withLock failed(
-                    "AUTHORIZATION_REVISION_STALE",
-                    snapshot.policy.policyRevision,
-                ).also { result ->
-                    completedOperations[request.operationId] = CachedOperation(
-                        request,
-                        result,
-                        snapshot.authorizationRevision,
-                    )
-                }
+                return@withLock remember(request, snapshot, failed("AUTHORIZATION_REVISION_STALE", snapshot.policy.policyRevision))
             }
             return@withLock cached.result
         }
 
-        val captured = collector.captureOnDemand(
-            OnDemandNotificationRead(request.operationId, request.policyRevision, request.limit,
-                request.filter.packageIds, request.filter.receivedAfterEpochMs, request.filter.textQuery),
-        )
+        val captured = captureWithinScope(request, snapshot)
         val current = authority.snapshot()
         val currentFailure = authorizationFailure(request, current)
         val result = when {
@@ -104,15 +88,39 @@ class NotificationAgentQueryGateway(
                 "AUTHORIZATION_REVISION_STALE",
                 current.policy.policyRevision,
             )
-            else -> filterCaptured(request, captured)
+            else -> filterCaptured(request, current, captured)
         }
+        remember(request, current, result)
+    }
 
-        completedOperations[request.operationId] = CachedOperation(
-            request,
-            result,
-            current.authorizationRevision,
+    private suspend fun captureWithinScope(
+        request: NotificationAgentQueryRequest,
+        snapshot: NotificationAuthoritySnapshot,
+    ): NotificationCaptureResult {
+        val filter = request.filter
+        val hasAllowlist = snapshot.policy.mode == NotificationRuleMode.ALLOWLIST
+        val packages = if (filter.packageIds.isEmpty() && hasAllowlist) snapshot.policy.packageIds
+        else filter.packageIds.filter { matches(snapshot, it) }
+        // 采集器会把空包列表视作无请求级筛选。空交集必须直接完成。
+        if (packages.isEmpty() && (hasAllowlist || filter.packageIds.isNotEmpty())) {
+            return NotificationCaptureResult(emptyList(), policyRevision = request.policyRevision)
+        }
+        val source = collector() ?: return failed("NOTIFICATION_LISTENER_UNAVAILABLE", request.policyRevision)
+        return source.captureOnDemand(
+            OnDemandNotificationRead(
+                request.operationId, request.policyRevision, request.limit,
+                packages, filter.receivedAfterEpochMs, filter.textQuery,
+            ),
         )
-        result
+    }
+
+    private fun remember(
+        request: NotificationAgentQueryRequest,
+        snapshot: NotificationAuthoritySnapshot,
+        result: NotificationCaptureResult,
+    ): NotificationCaptureResult {
+        completedOperations[request.operationId] = CachedOperation(request, result, snapshot.authorizationRevision)
+        return result
     }
 
     private fun authorizationFailure(
@@ -125,9 +133,6 @@ class NotificationAgentQueryGateway(
             !snapshot.granted -> "LOCAL_GRANT_REQUIRED"
             request.filter.fieldAccess == NotificationFieldAccess.CONTENT &&
                 snapshot.policy.fieldAccess != NotificationFieldAccess.CONTENT -> "FIELD_ACCESS_NOT_GRANTED"
-            request.filter.packageIds.isNotEmpty() &&
-                request.filter.packageIds.any { !matches(snapshot, it) } ->
-                "PACKAGE_NOT_ALLOWED"
             else -> null
         }
     }
@@ -141,33 +146,31 @@ class NotificationAgentQueryGateway(
 
     private fun filterCaptured(
         request: NotificationAgentQueryRequest,
+        snapshot: NotificationAuthoritySnapshot,
         captured: NotificationCaptureResult,
     ): NotificationCaptureResult {
-        return captured.copy(records = captured.records.mapNotNull { record ->
-            when (record) {
-                is NotificationRecordV1.Upsert -> {
-                    if (request.filter.packageIds.isNotEmpty() && record.metadata.packageName !in request.filter.packageIds) {
-                        null
-                    } else if (request.filter.fieldAccess == NotificationFieldAccess.METADATA) {
-                        record.copy(content = null)
-                    } else {
-                        record
-                    }
-                }
-                is NotificationRecordV1.DeleteTombstone -> {
-                    if (request.filter.packageIds.isEmpty() || record.metadata.packageName in request.filter.packageIds) record else null
-                }
-                is NotificationRecordV1.LossMarker -> {
-                    if (request.filter.packageIds.isEmpty()) record else null
-                }
+        val filter = request.filter
+        return captured.copy(records = captured.records.asSequence()
+            .filter { record ->
+                val id = record.metadata?.packageName
+                if (id == null) filter.packageIds.isEmpty()
+                else matches(snapshot, id) && (filter.packageIds.isEmpty() || id in filter.packageIds)
             }
-        }.filter { record ->
-            val after = request.filter.receivedAfterEpochMs
-            val query = request.filter.textQuery
-            (after == null || (record.metadata?.postedAtEpochMs ?: Long.MIN_VALUE) >= after) &&
-                (query.isEmpty() || record.content?.title.orEmpty().contains(query, true) ||
-                    record.content?.body.orEmpty().contains(query, true))
-        }.take(request.limit))
+            .map { record ->
+                if (record is NotificationRecordV1.Upsert && filter.fieldAccess == NotificationFieldAccess.METADATA) {
+                    record.copy(content = null)
+                } else record
+            }
+            .filter { record -> matchesRequestContent(record, filter) }
+            .take(request.limit).toList())
+    }
+
+    private fun matchesRequestContent(record: NotificationRecordV1, filter: NotificationQueryFilter): Boolean {
+        val after = filter.receivedAfterEpochMs
+        val query = filter.textQuery
+        return (after == null || (record.metadata?.postedAtEpochMs ?: Long.MIN_VALUE) >= after) &&
+            (query.isEmpty() || record.content?.title.orEmpty().contains(query, true) ||
+                record.content?.body.orEmpty().contains(query, true))
     }
 
     private fun failed(reason: String, revision: ULong): NotificationCaptureResult = NotificationCaptureResult(

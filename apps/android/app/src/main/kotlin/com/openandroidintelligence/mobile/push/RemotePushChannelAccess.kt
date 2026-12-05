@@ -18,15 +18,25 @@ internal class RemotePushChannel(
     val peer: AuthenticatedRemotePeer,
     val isCurrent: () -> Boolean,
 ) {
-    fun guarded(beforeRequest: () -> Unit = {}): RemoteRpcChannel = object : RemoteRpcChannel by channel {
-        override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
-            beforeRequest()
-            if (!currentCoroutineContext().isActive || !isCurrent()) throw RemotePushNotDispatched("PUSH_SESSION_CHANGED")
-            val result = channel.invoke(method, params, requestId, timeoutMs)
-            check(isCurrent()) { "PUSH_SESSION_CHANGED" }
-            return result
+    fun guarded(beforeRequest: () -> Unit = {}): RemoteRpcChannel = guarded(beforeRequest, push = false)
+
+    private fun guarded(beforeRequest: () -> Unit, push: Boolean): RemoteRpcChannel =
+        object : RemoteRpcChannel by channel {
+            override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
+                beforeRequest()
+                if (!currentCoroutineContext().isActive || !isCurrent()) throw RemotePushNotDispatched("PUSH_SESSION_CHANGED")
+                val result = try {
+                    channel.invoke(method, params, requestId, timeoutMs)
+                } catch (failure: RemoteRpcException) {
+                    // 文本引用走单个提交 RPC。此前的会话准备 RPC 不会提交该引用。
+                    // 只接受底层本机的未发帧分级，包括通道关闭、超时未写与并发背压。
+                    if (push && failure.isLocalNotSent()) throw RemotePushNotDispatched(failure.code, failure)
+                    throw failure
+                }
+                check(isCurrent()) { "PUSH_SESSION_CHANGED" }
+                return result
+            }
         }
-    }
 
     fun bindSession(
         target: RemotePushTarget,
@@ -37,20 +47,23 @@ internal class RemotePushChannel(
         override fun isCurrent(): Boolean = this@RemotePushChannel.isCurrent() && identityCurrent()
 
         override suspend fun notifyReference(requestId: String, reference: RemotePushReference, beforeSend: () -> Unit) {
-            val carrier = carriers(guarded(beforeSend)).firstOrNull { it.backend == target.backend }
+            val carrier = carriers(guarded(beforeSend, push = true)).firstOrNull { it.backend == target.backend }
                 ?: error("PUSH_BACKEND_UNAVAILABLE")
             val content = Json.of(mapOf("type" to "text", "text" to Json.canonical(reference.encode())))
             try {
                 carrier.prompt(target.sessionId, requestId, listOf(content))
             } catch (failure: RemoteRpcException) {
                 if (carrier is AcpSessionCarrier && failure.isAcpOwnershipRejection()) {
-                    throw RemotePushNotDispatched(ACP_SESSION_OWNED)
+                    throw RemotePushNotDispatched(ACP_SESSION_OWNED, failure)
                 }
                 throw failure
             }
         }
     }
 }
+
+private fun RemoteRpcException.isLocalNotSent(): Boolean =
+    origin != RemoteRpcFailureOrigin.REMOTE && deliveryOutcome == RemoteDeliveryOutcome.NOT_SENT
 
 // 固定 ACP Host 在把 prompt 交给后端之前检查所有权。仅信任认证 RPC 的明确拒绝。
 private fun RemoteRpcException.isAcpOwnershipRejection(): Boolean =

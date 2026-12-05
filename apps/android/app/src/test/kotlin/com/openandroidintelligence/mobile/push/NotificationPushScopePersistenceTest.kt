@@ -10,8 +10,8 @@ import org.junit.rules.TemporaryFolder
 
 class NotificationPushScopePersistenceTest {
     @get:Rule val temporary = TemporaryFolder()
-    private val a = PushEndpoint("core-a", "account-a", "endpoint-a", 1)
-    private val b = PushEndpoint("core-b", "account-b", "endpoint-b", 2)
+    private val a = testPushEndpoint("host-a")
+    private val b = testPushEndpoint("host-b")
     private val key = SecretKeySpec(ByteArray(32) { 17 }, "AES")
 
     @Test fun largeScopesKeepEncryptedQueueReceiptsCursorExpiryAndRevocationsAcrossFileRestarts() = runBlocking {
@@ -26,7 +26,7 @@ class NotificationPushScopePersistenceTest {
                 sms = SmsPushSettings(true, SmsPushScope(setOf("sender")), setOf(a, b)),
             )
             original.configure(configuration)
-            original.onLoginStateChanged(true)
+            original.signInForPush(a)
             val cursor = PushSmsCursor(73, clock.epoch - 100)
             assertTrue(original.advanceSmsCursor(cursor, configuration.sms.scope))
 
@@ -82,7 +82,7 @@ class NotificationPushScopePersistenceTest {
             assertEquals(1, restarted.snapshot().queuedEvents)
             assertEquals(2, restarted.snapshot().pendingDeliveries)
             assertEquals(cursor, restarted.smsCursor())
-            restarted.onLoginStateChanged(true)
+            restarted.signInForPush(a)
             assertEquals(PushCaptureStatus.DUPLICATE, restarted.onNotification(notification).status)
             assertEquals(PushCaptureStatus.OUT_OF_SCOPE, restarted.onNotification(
                 notification.copy(notificationKey = "unselected", packageName = "com.example.unselected"),
@@ -122,7 +122,7 @@ class NotificationPushScopePersistenceTest {
         DevicePushRuntime(store(), PushSystemAccess { true }, clock).configure(configuration)
         val restarted = DevicePushRuntime(store(), PushSystemAccess { true }, clock)
         assertEquals(configuration, restarted.snapshot().configuration)
-        restarted.onLoginStateChanged(true)
+        restarted.signInForPush(a)
         val selected = PushNotification("selected", packages.last(), clock.epoch, body = "last selected app")
         val result = restarted.onNotification(selected)
         assertEquals(PushCaptureStatus.ENQUEUED, result.status)

@@ -91,6 +91,7 @@ abstract class RemoteRuntimeRedesignTestSupport {
         private set
     protected lateinit var runtime: RemoteRuntime
         private set
+    protected open fun accountBoundary(): RemoteAccountConnection = connection
     @Volatile protected var keyCreationHook: () -> Unit = {}
     protected val key: AesGcmKeyProvider = object : AesGcmKeyProvider {
         override fun getOrCreate(): SecretKeySpec {
@@ -133,7 +134,7 @@ abstract class RemoteRuntimeRedesignTestSupport {
             pluginHost = pluginHost,
             grants = grants,
             confirmLocally = { _, _, _ -> false },
-            accountFactory = { connection },
+            accountFactory = { accountBoundary() },
             localDocumentKeyProvider = key,
             recoveryPolicy = ConnectionRecoveryPolicy(offlineGracePeriodMillis = 0L, graceRetryAttempts = 0),
             delayFn = { millis -> if (millis > 0) awaitCancellation() },

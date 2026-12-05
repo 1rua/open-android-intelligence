@@ -85,6 +85,10 @@ data class PairingGrantState(
 
     fun permits(capability: String): Boolean = asKernelGrant().permits(capability)
 
+    fun capabilityPolicy(key: String): CapabilityPolicy =
+        if (localError != null || migrationRequired) CapabilityPolicy(enabled = false)
+        else capabilityPolicies[key] ?: CapabilityPolicy()
+
     fun withStablePluginCapabilityDenials(): PairingGrantState {
         val disabled = stablePluginCapabilityDenials(explicitDisabled)
         return if (disabled == explicitDisabled) this else copy(explicitDisabled = disabled)
@@ -179,8 +183,7 @@ class PairingGrantStateHolder(
     }
 
     fun capabilityPolicy(key: String): CapabilityPolicy =
-        if (_state.value?.localError != null) CapabilityPolicy(enabled = false)
-        else _state.value?.capabilityPolicies?.get(key) ?: CapabilityPolicy()
+        _state.value?.capabilityPolicy(key) ?: CapabilityPolicy(enabled = false)
 
     @Synchronized
     fun updateCapabilityPolicy(key: String, policy: CapabilityPolicy): PairingGrantState {
@@ -192,16 +195,21 @@ class PairingGrantStateHolder(
     fun updateCapabilityPolicies(policies: Map<String, CapabilityPolicy>): PairingGrantState =
         update { it.copy(capabilityPolicies = it.capabilityPolicies + policies.toMap()) }
 
-    /**
-     * 用给定映射**整体替换**能力策略表。
-     *
-     * 只有恢复语义需要它：设置导入失败回滚时，导入期间新建的策略条目必须一并消失，
-     * 否则「恢复原状」会留下一条本机从未存在过的（哪怕当前是关闭的）策略。
-     * 与其它写入一样走 [update]：先落盘拒绝屏障、再审计、最后提交，失败即拒绝。
-     */
+    /** 只修改给定键，null 移除条目。版本已变化时返回 null，保留现有决策。 */
     @Synchronized
-    fun replaceCapabilityPolicies(policies: Map<String, CapabilityPolicy>): PairingGrantState =
-        update { it.copy(capabilityPolicies = policies.toMap()) }
+    fun compareAndSetCapabilityPolicies(
+        expectedRevision: Long,
+        changes: Map<String, CapabilityPolicy?>,
+    ): PairingGrantState? {
+        if (_state.value?.revision != expectedRevision) return null
+        return update { current ->
+            val policies = current.capabilityPolicies.toMutableMap()
+            for ((key, policy) in changes) {
+                if (policy == null) policies.remove(key) else policies[key] = policy
+            }
+            current.copy(capabilityPolicies = policies.toMap())
+        }
+    }
 
     fun recordRequestDecision(requestId: String, accountId: String, pairingId: String, action: String, allowed: Boolean) {
         audit.record("platform", accountId, pairingId, action,
@@ -279,11 +287,20 @@ class PairingGrantStateHolder(
             verifiedBindings.entries.any { it.value == binding && connectionChecks[it.key]?.let(::current) == true }
 
     fun currentKernelGrant(pairingId: String): PairingGrant? =
-        _state.value?.takeIf { remoteBackgroundCalls.values.any { it.id == pairingId && it.isCurrent() && it.localGrantRevision == _state.value?.revision } ||
+        currentGrantSnapshot(pairingId)?.copy(pairingId = pairingId)?.asKernelGrant()
+
+    internal fun currentGrantSnapshot(pairingId: String): PairingGrantState? =
+        _state.value?.takeIf { snapshot ->
+            remoteBackgroundCalls.values.any { it.id == pairingId && it.isCurrent() && it.localGrantRevision == snapshot.revision } ||
             remoteConnections.values.any { it.id == pairingId && it.isCurrent() } ||
             boundGrant?.let { it.binding.pairingId == pairingId && current(it.current) } == true ||
-            verifiedBindings.entries.any { it.value.pairingId == pairingId && connectionChecks[it.key]?.let(::current) == true } }
-            ?.copy(pairingId = pairingId)?.asKernelGrant()
+            verifiedBindings.entries.any { it.value.pairingId == pairingId && connectionChecks[it.key]?.let(::current) == true }
+        }
+
+    /** 旧快照不能读取或签发新版授权的临时批准。 */
+    @Synchronized
+    internal fun <T : Any> withCurrentGrantSnapshot(snapshot: PairingGrantState, evaluate: () -> T): T? =
+        if (_state.value === snapshot) evaluate() else null
 
     /** 复用安装级用户决策，仅为已认证 Remote 连接提供内核投影。 */
     fun attachRemoteConnection(binding: RemoteCapabilityBinding): AutoCloseable {

@@ -6,12 +6,16 @@ import com.openandroidintelligence.gateway.schema.Json
 private fun receiptReserve(value: PushStoredState): Int = value.events.sumOf { queued ->
     queued.targets.entries.sumOf { (endpoint,id) ->
         (if (id == null) 516 else 512-id.toByteArray().size) +
-            (if (id == null) endpoint.remoteTarget?.let { Json.canonical(it.encodeStored()).toByteArray().size + 768 } ?: 0 else 0)
+            (if (id == null) Json.canonical(endpoint.remoteTarget.encodeStored()).toByteArray().size + 768 else 0)
     }
 }
 
 // 撤销元数据单独预留空间；正文队列达到上限后仍能撤销所有目标。
 internal fun queueBudgetSize(value: PushStoredState): Int = encodedSize(value.copy(revocations = emptyMap())) + receiptReserve(value)
+
+internal fun hasQueueCapacity(value: PushStoredState): Boolean =
+    value.events.size <= value.configuration.maxEvents && value.seen.size <= MAX_PUSH_SEEN_EVENTS &&
+        queueBudgetSize(value) <= value.configuration.maxQueueBytes && hasRevocationCapacity(value)
 
 internal fun hasRevocationCapacity(value: PushStoredState): Boolean {
     val all = mergeRevocations(value.revocations, value.events.flatMap { queued ->

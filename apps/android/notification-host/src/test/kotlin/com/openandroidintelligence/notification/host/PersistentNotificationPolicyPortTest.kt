@@ -134,6 +134,29 @@ class PersistentNotificationPolicyPortTest {
     }
 
     @Test
+    fun accepted_snapshot_belongs_to_the_write_even_when_a_listener_advances_the_policy() {
+        val authority = authorityOn()
+        val port = PersistentNotificationPolicyPort(authority)
+        val initial = port.snapshot().revision
+        val first = NotificationPolicyUpdate(initial, packageIds = listOf("com.example.mail"))
+
+        val outcome = authority.addListener { committed ->
+            if (committed.authorizationRevision == initial + 1uL) {
+                val removal = port.update(NotificationPolicyUpdate(committed.authorizationRevision, packageIds = emptyList()))
+                assertTrue(removal is NotificationPolicyUpdateOutcome.Accepted)
+            }
+        }.use { port.update(first) } as NotificationPolicyUpdateOutcome.Accepted
+
+        assertEquals(initial + 1uL, outcome.snapshot.revision)
+        assertEquals(listOf("com.example.mail"), outcome.snapshot.packageIds)
+        assertEquals(initial + 2uL, port.snapshot().revision)
+        assertTrue(port.snapshot().packageIds.isEmpty())
+        val restore = port.update(NotificationPolicyUpdate(outcome.snapshot.revision, packageIds = listOf("com.example.old")))
+        assertEquals(NotificationPolicyUpdateOutcome.Rejected("REVISION_STALE"), restore)
+        assertTrue(port.snapshot().packageIds.isEmpty())
+    }
+
+    @Test
     fun update_rejects_package_ids_that_cannot_form_a_valid_policy() {
         val port = PersistentNotificationPolicyPort(authorityOn())
 

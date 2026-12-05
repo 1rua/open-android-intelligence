@@ -68,6 +68,10 @@ _Avoid_: 源码仓库、裸运行载荷、已授予权限
 由 Android 用户控制、限定本机能力是否可用以及可访问范围的策略；它独立于 Remote 登录身份和 Agent 会话。
 _Avoid_: Remote 账号授权、设备发现、Agent 请求同意
 
+**安装授权快照（Installation Grant Snapshot）**:
+同一安装版本的允许范围和授权模式。原生屏幕请求使用该快照作出决定，手动确认和系统动作派发都按原版本复核。
+_Avoid_: 远程连接代次、界面开关状态
+
 **临时能力许可（Temporary Capability Grant）**:
 用户在手机批准、限定操作与数据范围且可撤销的短期许可；账号登录或 Agent 自报理由不能创建这项许可。
 _Avoid_: 登录 token、远程审批、永久设备开放

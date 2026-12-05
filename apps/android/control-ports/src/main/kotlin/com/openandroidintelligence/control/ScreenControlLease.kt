@@ -54,18 +54,23 @@ class ScreenControlLease internal constructor(
             refreshSystemTarget?.invoke()
             if (recordDispatch != null || refreshSystemTarget != null) ensureCurrent()
             finalSystemCheck()
+            if (recordDispatch != null) ensureCurrent()
         } catch (failure: Exception) {
-            // 只有持久写入后的首次检查能证明请求还未进入任何系统调用。
-            if (recordDispatch == null || systemEffectMayHaveStarted) throw failure
-            val code = when (failure) {
-                is ControlRequestException -> failure.code
-                is ScreenAuthorizationException -> failure.code
-                is ScreenOperationException -> failure.code
-                else -> throw failure
-            }
-            throw ScreenEffectNotStartedException(code)
+            throw rejectionBeforeSystemEffect(failure)
         }
         systemEffectMayHaveStarted = true
+    }
+
+    private fun rejectionBeforeSystemEffect(failure: Exception): Exception {
+        // 只有持久写入后的首次检查能证明请求还未进入任何系统调用。
+        if (recordDispatch == null || systemEffectMayHaveStarted) return failure
+        val code = when (failure) {
+            is ControlRequestException -> failure.code
+            is ScreenAuthorizationException -> failure.code
+            is ScreenOperationException -> failure.code
+            else -> return failure
+        }
+        return ScreenEffectNotStartedException(code)
     }
 
     /** 系统确认完整动作时立即记录事实。 */

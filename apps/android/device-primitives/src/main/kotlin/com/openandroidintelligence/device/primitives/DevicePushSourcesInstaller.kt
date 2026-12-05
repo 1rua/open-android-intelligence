@@ -39,7 +39,7 @@ internal object DevicePushSourcesInstaller {
                 val afterTime = query.afterEpochMs
                 val result = SmsPushSource(context.contentResolver).capture(SmsPushCaptureRequest(query.fromEpochMs,
                     if (afterId != null && afterTime != null) SmsCursor(afterId, afterTime) else null,
-                    query.senders, query.allSenders, query.includeContent, query.maxRecords, query.keywords),
+                    query.senders, query.allSenders, query.maxRecords, query.keywords),
                     isCurrent, { cursor -> advanceSkippedCursor(cursor.providerId, cursor.messageAtEpochMs) }) { row ->
                     enqueueDurably(DevicePushSms(row.providerId, row.messageAtEpochMs, row.address,
                         row.body, row.threadId, row.subscriptionId, row.matchedKeywords))

@@ -1,17 +1,21 @@
 package com.openandroidintelligence.mobile.settings.capabilities
 
+import android.content.Context
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
+import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.encrypted.store.EncryptedOutboxPersistence
 import com.openandroidintelligence.encrypted.store.InMemoryOutboxPersistence
 import com.openandroidintelligence.kernel.SmsScopeMode
 import com.openandroidintelligence.mobile.push.DevicePushRuntime
@@ -23,7 +27,11 @@ import com.openandroidintelligence.mobile.push.NotificationPushScope
 import com.openandroidintelligence.mobile.push.NotificationPushSettings
 import com.openandroidintelligence.mobile.push.SmsPushScope
 import com.openandroidintelligence.mobile.push.SmsPushSettings
+import com.openandroidintelligence.ui.resources.R as UiR
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.spec.SecretKeySpec
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -31,6 +39,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowToast
 
 /**
  * 推送设置必须串行保存、并以权威快照为准。
@@ -45,8 +54,8 @@ class PushConfigurationSerializationTest {
 
     @get:Rule val compose = createComposeRule()
 
-    private fun runtime(): DevicePushRuntime = DevicePushRuntime(
-        EncryptedPushStateStore("serialization-test", InMemoryOutboxPersistence(), SecretKeySpec(ByteArray(32) { 1 }, "AES")),
+    private fun runtime(persistence: EncryptedOutboxPersistence = InMemoryOutboxPersistence()): DevicePushRuntime = DevicePushRuntime(
+        EncryptedPushStateStore("serialization-test", persistence, SecretKeySpec(ByteArray(32) { 1 }, "AES")),
         PushSystemAccess { true },
     )
 
@@ -107,6 +116,28 @@ class PushConfigurationSerializationTest {
     }
 
     @Test
+    fun 推送写盘失败后保留控件的已保存值并给出短反馈() {
+        val persistence = FailingWritePersistence()
+        val writer = runtime(persistence)
+        val initial = PushConfiguration(sms = SmsPushSettings(scope = SmsPushScope(keywords = setOf("验证码"))))
+        writer.configure(initial)
+        val saved = requireNotNull(persistence.read())
+        compose.setContent { MaterialTheme { PushSectionsTestContent(writer, directory = null) } }
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("push-sms-enabled").fetchSemanticsNodes().isNotEmpty() }
+        val toggle = compose.onNodeWithTag("push-sms-enabled")
+        val message = ApplicationProvider.getApplicationContext<Context>().getString(UiR.string.settings_audit_failed)
+
+        persistence.failing.set(true)
+        toggle.performScrollTo().assertIsOff().performClick()
+        compose.waitUntil(5_000) { ShadowToast.getTextOfLatestToast() == message }
+
+        toggle.assertIsOff()
+        assertArrayEquals(saved, persistence.read())
+        persistence.failing.set(false)
+        assertEquals(initial, runtime(persistence).snapshot().configuration)
+    }
+
+    @Test
     fun theSectionDisablesFurtherEditsWhileASaveIsInFlight() {
         // 保存进行中必须禁用控件：这正是“第二次编辑”能被挡在 UI 层的原因之一。
         val runtime = runtime()
@@ -149,5 +180,16 @@ class PushConfigurationSerializationTest {
         compose.onNodeWithTag("push-sms-enabled").assertIsNotEnabled()
         assertEquals(SmsScopeMode.ALL, snapshot.configuration.sms.scope.mode)
         assertEquals(0, commits)
+    }
+
+    private class FailingWritePersistence(
+        private val backing: InMemoryOutboxPersistence = InMemoryOutboxPersistence(),
+    ) : EncryptedOutboxPersistence by backing {
+        val failing = AtomicBoolean(false)
+
+        override fun write(ciphertext: ByteArray) {
+            if (failing.get()) throw IOException("测试写盘失败")
+            backing.write(ciphertext)
+        }
     }
 }

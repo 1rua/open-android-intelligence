@@ -61,9 +61,8 @@ internal class NotificationsReadPrimitive(
     }
     override suspend fun read(request: JsonValue.JObject, context: LocalGrantContext): List<Map<String, Any?>> {
         checkPermission()
-        val source = collector() ?: throw CapabilityDenied("NOTIFICATION_LISTENER_UNAVAILABLE")
         val policy = authority.snapshot().policy
-        val result = NotificationAgentQueryGateway(source, authority).query(NotificationAgentQueryRequest(
+        val result = NotificationAgentQueryGateway(collector, authority).query(NotificationAgentQueryRequest(
             operationId = context.correlationId, policyRevision = policy.policyRevision, limit = readLimit(request),
             filter = NotificationQueryFilter(
                 packageIds = JsonFields.strings(request, "packageIds").distinct().sorted(),
@@ -72,8 +71,8 @@ internal class NotificationsReadPrimitive(
                 textQuery = JsonFields.string(request, "query").orEmpty(),
             ),
         ))
-        if (result.failureReason != null) throw CapabilityDenied(result.failureReason!!)
         checkPermission()
+        result.failureReason?.let { throw CapabilityDenied(it) }
         return result.records.map { mapOf("id" to it.occurrenceId, "packageName" to it.metadata?.packageName,
             "title" to it.content?.title, "text" to it.content?.body, "timestamp" to it.metadata?.postedAtEpochMs) }
     }

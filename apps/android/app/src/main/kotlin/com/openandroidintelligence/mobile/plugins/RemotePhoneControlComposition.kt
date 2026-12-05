@@ -264,17 +264,20 @@ class RemotePhoneControlComposition(
         confirmation: LocalConfirmation): PhoneControlResult {
         nativeContexts[context.scope] = context
         try {
-            when (val decision = nativeKernel.evaluate(context, connection.binding, operation)) {
+            val assessment = nativeKernel.evaluate(context, connection.binding, operation)
+            when (val decision = assessment.decision) {
                 is CapabilityAuthorization.Denied -> fail(decision.code)
                 is CapabilityAuthorization.Allowed -> Unit
                 CapabilityAuthorization.AwaitingConfirmation -> {
                     context.awaitingConfirmation(true)
                     if (!confirmation.ask(operation.wireName, "")) fail("LOCAL_USER_REJECTED")
-                    nativeKernel.approve(context, connection.binding, operation)
+                    nativeKernel.approve(context, connection.binding, operation, assessment.revision)
                     context.awaitingConfirmation(false)
                 }
             }
-            return nativeKernel.execute(context, connection.binding, operation, confirmation.ui) { access -> connection(access).binding }
+            return nativeKernel.execute(context, connection.binding, operation, assessment.revision, confirmation.ui) {
+                access -> connection(access).binding
+            }
         } finally {
             nativeContexts.remove(context.scope)
             try { nativeKernel.finish(context, connection.binding) }

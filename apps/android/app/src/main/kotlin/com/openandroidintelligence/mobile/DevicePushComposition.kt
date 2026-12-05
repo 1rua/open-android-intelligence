@@ -90,12 +90,12 @@ class DevicePushComposition(private val app: OpenAndroidIntelligenceApplication,
         confirmLocally: suspend (String) -> Boolean) {
         check(synchronizeLogin()) { "PUSH_AUTHORIZATION_CHANGED" }
         val local=runtime ?: error("PUSH_RUNTIME_UNAVAILABLE")
-        val target=local.remoteReceipt(operation.deliveryId)?.endpoint?.remoteTarget ?: error("PUSH_DELIVERY_NOT_FOUND")
+        val target=local.remoteLedger.receipt(operation.deliveryId)?.endpoint?.remoteTarget ?: error("PUSH_DELIVERY_NOT_FOUND")
         fun current() {
             // 此检查会在runtime锁内调用，不能再取composition锁或同步登录状态。
             requireConnection()
             check(!app.kernel.isEmergencyStopped() && identity.accepts(access,target)) { "PUSH_AUTHORIZATION_CHANGED" }
-            check(local.remoteDeliveryEnabled(operation,access.principal)) { "PUSH_AUTHORIZATION_CHANGED" }
+            check(local.remoteLedger.remoteDeliveryEnabled(operation,access.principal)) { "PUSH_AUTHORIZATION_CHANGED" }
         }
         recipientAuthorizer?.authorize(access,operation,::current,awaitingConfirmation,confirmLocally)
             ?: error("PUSH_RUNTIME_UNAVAILABLE")
@@ -106,24 +106,24 @@ class DevicePushComposition(private val app: OpenAndroidIntelligenceApplication,
         operation: com.openandroidintelligence.control.remote.ControlOperation.Delivery): DevicePushDeliveryResult {
         check(!app.kernel.isEmergencyStopped() && synchronizeLogin()) { "PUSH_AUTHORIZATION_CHANGED" }
         val local=runtime ?: error("PUSH_RUNTIME_UNAVAILABLE")
-        val receipt=local.remoteReceipt(operation.deliveryId) ?: error("PUSH_DELIVERY_NOT_FOUND")
-        val target=receipt.endpoint.remoteTarget ?: error("PUSH_REMOTE_TARGET_REQUIRED")
+        val receipt=local.remoteLedger.receipt(operation.deliveryId) ?: error("PUSH_DELIVERY_NOT_FOUND")
+        val target = receipt.endpoint.remoteTarget
         check(identity.accepts(access,target)) { "PUSH_ACCOUNT_BINDING_MISMATCH" }
         fun current() { check(!app.kernel.isEmergencyStopped() && identity.accepts(access,target)) { "PUSH_AUTHORIZATION_CHANGED" } }
-        val policy = local.remoteDeliveryPolicy(operation, access.principal)
+        val policy = local.remoteLedger.remoteDeliveryPolicy(operation, access.principal)
         check(policy.enabled) { "PUSH_AUTHORIZATION_CHANGED" }
         val result=if (operation.acknowledge) {
-            local.acknowledgeRemoteDelivery(operation.deliveryId,operation.eventId,operation.payloadDigest,access.principal,::current)
+            local.remoteLedger.acknowledgeRemoteDelivery(operation.deliveryId,operation.eventId,operation.payloadDigest,access.principal,::current)
             Json.of(mapOf("deliveryId" to operation.deliveryId,"eventId" to operation.eventId,
                 "payloadDigest" to operation.payloadDigest,"state" to "consumed"))
         } else {
-            val payload=local.readRemoteDelivery(operation.deliveryId,operation.eventId,operation.payloadDigest,access.principal,::current)
+            val payload=local.remoteLedger.readRemoteDelivery(operation.deliveryId,operation.eventId,operation.payloadDigest,access.principal,::current)
             Json.of(mapOf("deliveryId" to operation.deliveryId,"eventId" to operation.eventId,
                 "payloadDigest" to operation.payloadDigest,"state" to "accepted","payload" to Json.parse(payload)))
         }
         kick()
         current()
-        local.requireRemoteDeliveryContent(operation,access.principal,policy)
+        local.remoteLedger.requireRemoteDeliveryContent(operation,access.principal,policy)
         return DevicePushDeliveryResult(result, policy)
     }
 
@@ -131,19 +131,19 @@ class DevicePushComposition(private val app: OpenAndroidIntelligenceApplication,
         operation: com.openandroidintelligence.control.remote.ControlOperation.Delivery, policy: NativePushDeliveryPolicy) {
         check(!app.kernel.isEmergencyStopped() && synchronizeLogin()) { "PUSH_AUTHORIZATION_CHANGED" }
         val local=runtime ?: error("PUSH_RUNTIME_UNAVAILABLE")
-        val target=local.remoteReceipt(operation.deliveryId)?.endpoint?.remoteTarget ?: error("PUSH_DELIVERY_NOT_FOUND")
+        val target=local.remoteLedger.receipt(operation.deliveryId)?.endpoint?.remoteTarget ?: error("PUSH_DELIVERY_NOT_FOUND")
         check(identity.accepts(access,target)) { "PUSH_ACCOUNT_BINDING_MISMATCH" }
-        local.requireRemoteDeliveryContent(operation,access.principal,policy)
+        local.remoteLedger.requireRemoteDeliveryContent(operation,access.principal,policy)
     }
 
     fun deliveryPolicy(access: com.openandroidintelligence.control.remote.ControlAccessBinding,
         operation: com.openandroidintelligence.control.remote.ControlOperation.Delivery): NativePushDeliveryPolicy {
         val local=runtime ?: return NativePushDeliveryPolicy("unavailable", false)
-        val target=local.remoteReceipt(operation.deliveryId)?.endpoint?.remoteTarget
+        val target=local.remoteLedger.receipt(operation.deliveryId)?.endpoint?.remoteTarget
         if (target == null || !synchronizeLogin() || !identity.accepts(access,target)) {
             return NativePushDeliveryPolicy("unavailable", false)
         }
-        return local.remoteDeliveryPolicy(operation,access.principal)
+        return local.remoteLedger.remoteDeliveryPolicy(operation,access.principal)
     }
 
     private val notificationObserver = object : DevicePushNotificationObserver {
@@ -231,20 +231,23 @@ class DevicePushComposition(private val app: OpenAndroidIntelligenceApplication,
     }
 
     suspend fun runCycle(): Boolean = cycle.withLock {
-        val local=runtime ?: return@withLock true
-        val loggedIn=synchronizeLogin()
+        val local = runtime ?: return@withLock true
+        val loggedIn = synchronizeLogin()
         local.maintain()
         if (!loggedIn) return@withLock true
-        var moreSmsPages=false
-        if (local.isCollectionAllowed(PushKind.NOTIFICATION)) DevicePushSourcesRegistry.current?.captureActiveNotifications()
-        if (local.isCollectionAllowed(PushKind.SMS)) {
-            moreSmsPages=DevicePushSourcesRegistry.current?.let { captureSmsPage(local,it,::synchronizeLogin) } ?: false
-        }
-        val remote=transport ?: return@withLock true
-        // 本机撤销清除收件许可与记录；没有上传正文的远端缓冲，不再调用旧Core清理接口。
-        runDevicePushCycle(local,remote,remote::revoke,{}, { false },
-            onRevocationFailure={ issue.value="PUSH_REVOCATION_DELIVERY_PENDING" })
-        pushCycleComplete(local.maintain(),moreSmsPages)
+        val sources = DevicePushSourcesRegistry.current
+        if (local.isCollectionAllowed(PushKind.NOTIFICATION)) sources?.captureActiveNotifications()
+        val moreSmsPages = if (sources != null && local.isCollectionAllowed(PushKind.SMS)) {
+            captureSmsPage(local, sources, ::synchronizeLogin)
+        } else false
+        val remote = transport ?: return@withLock true
+        runDevicePushCycle(local, remote, remote::revoke,
+            captureActiveNotifications = {}, captureSmsPage = { false },
+            onRevocationFailure = { failure ->
+                android.util.Log.w("DevicePushComposition", "PUSH_REVOCATION_DELIVERY_PENDING:${failure.javaClass.simpleName}")
+                issue.value = "PUSH_REVOCATION_DELIVERY_PENDING"
+            })
+        pushCycleComplete(local.maintain(), moreSmsPages)
     }
 
     companion object {
@@ -281,7 +284,6 @@ internal fun captureSmsPage(local: DevicePushRuntime, sources: DevicePushSources
         afterId = cursor?.providerId, afterEpochMs = cursor?.receivedAtEpochMs,
         senders = scope.senderAddresses.takeIf { scope.mode == SmsScopeMode.PHONE_NUMBERS }.orEmpty(),
         allSenders = scope.mode == SmsScopeMode.ALL,
-        includeContent = true,
         keywords = scope.keywords.takeIf { scope.mode == SmsScopeMode.KEYWORDS }.orEmpty(),
     ), isCurrent = { loginCurrent() && local.collectionRevision(PushKind.SMS) == revision &&
         local.snapshot().configuration.sms.scope == scope }, advanceSkippedCursor = { id, receivedAt ->

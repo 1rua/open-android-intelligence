@@ -23,7 +23,7 @@ import com.openandroidintelligence.mobile.push.EncryptedPushStateStore
 import com.openandroidintelligence.mobile.push.NotificationPushScope
 import com.openandroidintelligence.mobile.push.NotificationPushSettings
 import com.openandroidintelligence.mobile.push.PushConfiguration
-import com.openandroidintelligence.mobile.push.PushEndpoint
+import com.openandroidintelligence.mobile.push.testPushEndpoint
 import com.openandroidintelligence.mobile.push.PushSystemAccess
 import com.openandroidintelligence.mobile.push.SmsPushScope
 import com.openandroidintelligence.mobile.push.SmsPushSettings
@@ -160,7 +160,7 @@ class SettingsBackupCoordinatorTest {
             EncryptedPushStateStore(INSTALL_ID, InMemoryOutboxPersistence(), key.getOrCreate()),
             PushSystemAccess { true },
         )
-        val endpoint = PushEndpoint("core", "account", "local-push-target", 1)
+        val endpoint = testPushEndpoint("local-push-target")
         val scopes = PushConfiguration(
             notifications = NotificationPushSettings(scope = NotificationPushScope(setOf("com.example.mail"), setOf("提醒"))),
             sms = SmsPushSettings(scope = SmsPushScope(senderAddresses = setOf("+15550123456"), keywords = setOf("验证码"))),
@@ -326,9 +326,7 @@ class SettingsBackupCoordinatorTest {
     }
 
     @Test
-    fun aRollbackThatCannotBeCompletedIsReportedAsPartialInsteadOfSuccess() {
-        // 通知策略在导入与回滚时都拒绝：导入失败后，界面必须说「部分未恢复」，
-        // 而不是照抄一句「已恢复原状」。
+    fun rejectedNotificationWriteDoesNotNeedRollback() {
         val rejecting = object : com.openandroidintelligence.notification.control.NotificationPolicyPort {
             override fun snapshot() = com.openandroidintelligence.notification.control.NotificationPolicySnapshot(
                 installed = true,
@@ -352,8 +350,8 @@ class SettingsBackupCoordinatorTest {
         val failure = coordinator(policy = rejecting).import(text).exceptionOrNull()
         assertTrue(failure != null)
         val message = failure!!.message.orEmpty()
-        assertTrue("应指出未恢复的项目：$message", message.contains("未能恢复"))
-        assertTrue("应列出具体项目：$message", message.contains("通知采集范围"))
+        assertFalse("未成功写入的项目无需回滚：$message", message.contains("未能恢复"))
+        assertTrue("应指出保存失败的项目：$message", message.contains("通知采集范围"))
         assertFalse(appearance.settings.value.streamingHapticFeedback)
     }
 

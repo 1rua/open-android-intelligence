@@ -224,7 +224,7 @@ class NotificationAgentQueryGatewayTest {
     }
 
     @Test
-    fun non_empty_package_filters_are_pre_gated_for_allowlist_and_denylist() = runSuspend {
+    fun explicit_filters_without_authorized_packages_return_empty_without_capturing() = runSuspend {
         val allowlistAuthority = authorityWithContentPolicy()
         val allowlistCollector = countingCollectorWithOneRecord(allowlistAuthority)
         val allowlistResult = NotificationAgentQueryGateway(allowlistCollector, allowlistAuthority).query(
@@ -235,7 +235,8 @@ class NotificationAgentQueryGatewayTest {
                 filter = NotificationQueryFilter(listOf("com.blocked")),
             ),
         )
-        assertFailed(allowlistResult, "PACKAGE_NOT_ALLOWED", 1u)
+        assertEquals(NotificationCaptureStatus.COMPLETE, allowlistResult.status)
+        assertEquals(emptyList<NotificationRecordV1>(), allowlistResult.records)
         assertEquals(0, allowlistCollector.captureCount)
 
         val denylistAuthority = authorityWithDenylistContentPolicy()
@@ -248,7 +249,8 @@ class NotificationAgentQueryGatewayTest {
                 filter = NotificationQueryFilter(listOf("com.chat")),
             ),
         )
-        assertFailed(denylistResult, "PACKAGE_NOT_ALLOWED", 1u)
+        assertEquals(NotificationCaptureStatus.COMPLETE, denylistResult.status)
+        assertEquals(emptyList<NotificationRecordV1>(), denylistResult.records)
         assertEquals(0, denylistCollector.captureCount)
     }
 

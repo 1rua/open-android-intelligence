@@ -104,6 +104,54 @@ class DeviceReadPrimitivesTest {
     }
 
     @Test
+    fun notification_read_intersects_requested_packages_before_capture() = runBlocking {
+        val (authority, collector) = notifications()
+        assertTrue(collector.onPosted(raw()))
+        assertFalse(collector.onPosted(raw().copy(packageName = "com.chat", notificationKey = "chat")))
+        val requested = mutableListOf<List<String>>()
+        val recordingCollector = object : NotificationCollector by collector {
+            override suspend fun captureOnDemand(request: OnDemandNotificationRead): NotificationCaptureResult {
+                requested += request.packageIds
+                return collector.captureOnDemand(request)
+            }
+        }
+        val primitive = NotificationsReadPrimitive({ recordingCollector }, authority) { true }
+
+        val record = invoke(primitive, """{"packageIds":["com.mail","com.chat"]}""").single()
+
+        assertEquals(listOf(listOf("com.mail")), requested)
+        assertEquals("com.mail", JsonFields.string(record, "packageName"))
+        assertEquals("subject", JsonFields.string(record, "title"))
+        assertEquals("secret", JsonFields.string(record, "text"))
+    }
+
+    @Test
+    fun notification_read_with_no_matching_packages_never_opens_the_source() = runBlocking {
+        val (authority, _) = notifications()
+        val primitive = NotificationsReadPrimitive({ error("空交集不得访问通知采集源") }, authority) { true }
+
+        assertTrue(invoke(primitive, """{"packageIds":["com.chat"]}""").isEmpty())
+        val emptyPolicy = authority.snapshot().policy.copy(packageIds = emptyList(), policyRevision = 2u)
+        authority.localController().apply(emptyPolicy, authorizationRevision = 2u, granted = true)
+        assertTrue(invoke(primitive, """{"packageIds":["com.mail"]}""").isEmpty())
+        assertTrue(invoke(primitive).isEmpty())
+    }
+
+    @Test
+    fun notification_read_checks_system_and_local_grants_even_when_the_intersection_is_empty() {
+        val (authority, _) = notifications(granted = false)
+        var permission = false
+        val primitive = NotificationsReadPrimitive({ error("拒绝时不得访问通知采集源") }, authority) { permission }
+        val input = """{"packageIds":["com.chat"]}"""
+
+        val osDenied = assertThrows(CapabilityDenied::class.java) { runBlocking { invoke(primitive, input) } }
+        assertEquals("NOTIFICATION_ACCESS_REQUIRED", osDenied.primitive)
+        permission = true
+        val localDenied = assertThrows(CapabilityDenied::class.java) { runBlocking { invoke(primitive, input) } }
+        assertEquals("LOCAL_GRANT_REQUIRED", localDenied.primitive)
+    }
+
+    @Test
     fun notification_metadata_policy_redacts_content_and_missing_listener_is_denied() = runBlocking {
         val (authority, collector) = notifications(fieldAccess = NotificationFieldAccess.METADATA)
         collector.onPosted(raw())

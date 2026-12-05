@@ -5,28 +5,11 @@ import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.kernel.SmsScopeMatcher
 import com.openandroidintelligence.kernel.SmsScopeMode
 
-/** 投递端点的相等性只取决于经过校验的路由身份。 */
-data class PushEndpoint(
-    val coreInstanceId: String,
-    val accountScope: String,
-    val endpointId: String,
-    val generation: Long?,
-    val remoteTarget: RemotePushTarget? = null,
-) {
-    init {
-        listOf(coreInstanceId, accountScope, endpointId).forEach {
-            require(it.isNotBlank() && it.length <= 256) { "PUSH_ENDPOINT_INVALID" }
-        }
-        require(if (remoteTarget == null) generation != null && generation > 0 else generation == null) { "PUSH_ENDPOINT_GENERATION_INVALID" }
-        if (remoteTarget != null) require(coreInstanceId == remoteTarget.origin && accountScope == remoteTarget.accountId &&
-            endpointId == remoteTarget.identity) {
-            "PUSH_REMOTE_ENDPOINT_MISMATCH"
-        }
-    }
-}
+/** 投递端点由完整的 Remote 会话身份确定。 */
+data class PushEndpoint(val remoteTarget: RemotePushTarget)
 
 private fun Set<PushEndpoint>.requireOneSessionPerAgent() {
-    val agents = mapNotNull { it.remoteTarget?.agentKey }
+    val agents = map { it.remoteTarget.agentKey }
     require(agents.size == agents.toSet().size) { "PUSH_MULTIPLE_SESSIONS_PER_AGENT" }
 }
 
@@ -91,7 +74,7 @@ data class SmsPushSettings(
     internal fun frozen() = copy(scope = scope.frozen(), endpoints = endpoints.toSet())
 }
 
-/** Installation-owned settings. No pairing, account, or Core selects a storage partition. */
+/** 配置由本机安装持有，存储位置与远端账号无关。 */
 data class PushConfiguration(
     val notifications: NotificationPushSettings = NotificationPushSettings(),
     val sms: SmsPushSettings = SmsPushSettings(),
@@ -193,7 +176,7 @@ data class PushRevocation(val endpoint: PushEndpoint, val eventIds: Set<String>)
     internal fun frozen() = copy(eventIds = eventIds.toSet())
 }
 
-enum class PushReceiptState { ACCEPTED, CONSUMED, MISSING, RETRY }
+enum class PushReceiptState { ACCEPTED, CONSUMED, RETRY }
 
 data class PushReceipt(
     val endpoint: PushEndpoint,
@@ -202,21 +185,10 @@ data class PushReceipt(
     val state: PushReceiptState,
 )
 
-/** Discovery never changes local consent. REVOKED needs positive, irreversible route evidence. */
-enum class EndpointVerification { VALID, UNAVAILABLE, REVOKED }
+/** 目标暂不可用时保留本机配置和队列。 */
+enum class EndpointVerification { VALID, UNAVAILABLE }
 
-internal fun PushEndpoint.replaces(previous: PushEndpoint): Boolean =
-    coreInstanceId == previous.coreInstanceId && accountScope == previous.accountScope &&
-        remoteTarget == null && previous.remoteTarget == null && endpointId == previous.endpointId &&
-        generation != null && previous.generation != null && generation > previous.generation
-
-/**
- * Authenticated Core adapter, implemented by the production composition root.
- * verifyEndpoint must validate the complete stable key against the CURRENT login/connection.
- * send/poll must call stillAuthorized immediately before EACH actual HTTP attempt, including
- * session refresh/replay. They must cooperate with coroutine cancellation.
- * CONSUMED means an authenticated receiver ACK, never HTTP 2xx acceptance.
- */
+/** 按当前授权通知原会话或核对原回执。只有收件方 ACK 表示已消费。 */
 interface PushTransport {
     suspend fun verifyEndpoint(endpoint: PushEndpoint): EndpointVerification
     suspend fun send(delivery: PushDelivery, stillAuthorized: () -> Boolean): PushReceipt
@@ -306,9 +278,6 @@ internal data class PushStoredState(
     val remoteRecipients: Map<PushEndpoint,RemotePushRecipientBinding> = emptyMap(),
     val authorizationGeneration: Long = 0,
 )
-
-internal fun PushEndpoint.inScope(scope: Pair<String, String>?): Boolean =
-    scope == null || (coreInstanceId == scope.first && accountScope == scope.second)
 
 internal fun PushReceipt.matches(delivery: PushDelivery, pendingId: String?): Boolean =
     endpoint == delivery.endpoint && eventId == delivery.event.eventId && deliveryId.isNotBlank() &&

@@ -31,8 +31,11 @@ class PersistentNotificationPolicyPort(
     override fun snapshot(): NotificationPolicySnapshot = authority.snapshot().toPortSnapshot()
 
     override fun observe(): Flow<NotificationPolicySnapshot> = callbackFlow {
-        trySend(snapshot())
-        val registration = authority.addListener { state -> trySend(state.toPortSnapshot()) }
+        val emissionLock = Any()
+        // 先注册再读。多个写入的回调可能交错，发送时统一读取权威的当前值。
+        fun emitCurrent() { synchronized(emissionLock) { trySend(snapshot()) } }
+        val registration = authority.addListener { emitCurrent() }
+        emitCurrent()
         awaitClose { registration.close() }
     }
 
@@ -42,12 +45,12 @@ class PersistentNotificationPolicyPort(
             return NotificationPolicyUpdateOutcome.Rejected(REVISION_STALE)
         }
         return try {
-            authority.localController().apply(
+            val committed = authority.localController().compareAndApply(
+                request.expectedRevision,
                 nextPolicy(current.policy, request),
-                authorizationRevision = request.expectedRevision + 1uL,
                 granted = request.granted ?: current.granted,
             )
-            NotificationPolicyUpdateOutcome.Accepted(authority.snapshot().toPortSnapshot())
+            NotificationPolicyUpdateOutcome.Accepted(committed.toPortSnapshot())
         } catch (failure: IllegalArgumentException) {
             reject(failure)
         } catch (race: PolicyRevisionRace) {

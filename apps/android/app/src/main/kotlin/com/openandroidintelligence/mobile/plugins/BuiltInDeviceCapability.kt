@@ -5,6 +5,7 @@ import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.AUTOMATIC
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.MANUAL
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.READ_ONLY
 import com.openandroidintelligence.kernel.CapabilityPolicy
+import com.openandroidintelligence.kernel.PairingGrantState
 
 internal enum class BuiltInDeviceCapability(
     val routeKey: String,
@@ -42,4 +43,14 @@ internal data class BuiltInDeviceOperation(val pluginId: String, val suffix: Str
     val id get() = "$pluginId.$suffix"
     fun matches(entry: VerifiedCapability): Boolean =
         entry.identity.pluginId == pluginId && entry.id == id && primitive in entry.primitives
+}
+
+/** 原生目录和安装授权使用同一份快照，缺少已验证且启用的屏幕能力时拒绝。 */
+internal fun ProductionPluginHost.nativePhonePolicy(primitive: String, snapshot: PairingGrantState): CapabilityPolicy {
+    val operation = BuiltInDeviceCapability.SCREEN.operations.firstOrNull { it.primitive == primitive }
+        ?: return CapabilityPolicy(enabled = false)
+    if (!isEnabled(operation.pluginId)) return CapabilityPolicy(enabled = false)
+    val entry = entries(operation.pluginId).singleOrNull { operation.matches(it) && deviceOperation(it) != null }
+        ?: return CapabilityPolicy(enabled = false)
+    return capabilityPolicy(entry, snapshot)
 }

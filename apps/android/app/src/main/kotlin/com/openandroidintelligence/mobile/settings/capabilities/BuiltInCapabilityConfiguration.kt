@@ -20,9 +20,11 @@ import com.openandroidintelligence.mobile.push.SmsPushSection
 import com.openandroidintelligence.mobile.push.rememberPushSettings
 import com.openandroidintelligence.mobile.settings.SectionLabel
 import com.openandroidintelligence.notification.control.NotificationControlRegistry
+import com.openandroidintelligence.notification.control.NotificationPolicyPort
 import com.openandroidintelligence.notification.control.NotificationPolicyUpdate
 import com.openandroidintelligence.notification.control.NotificationPolicyUpdateOutcome
 import com.openandroidintelligence.ui.resources.R as UiR
+import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -45,23 +47,49 @@ internal fun NotificationReadConfiguration(presentation: SettingsPresentation) {
     val policy = NotificationControlRegistry.policyPort()
     val current by remember(policy) { policy.observe() }.collectAsState(initial = policy.snapshot())
     val scope = rememberCoroutineScope()
-    var saving by remember { mutableStateOf(false) }
+    val selected = current.packageIds.toSet()
+    var saving by remember(policy) { mutableStateOf(false) }
+    var saveFailed by remember(policy) { mutableStateOf(false) }
     SectionLabel(stringResource(UiR.string.capability_notification_read_scope))
     SettingsSectionCard {
-        ImmediateNotificationAppPickerEntry(current.packageIds.toSet(), current.installed && !saving, presentation) { next ->
+        ImmediateNotificationAppPickerEntry(selected, current.installed && !saving, presentation, saveFailed) { next ->
             if (saving) return@ImmediateNotificationAppPickerEntry
+            val added = next - selected
+            val removed = selected - next
             saving = true
+            saveFailed = false
             scope.launch {
                 try {
-                    val update = NotificationPolicyUpdate(current.revision, packageIds = next.sorted())
-                    val outcome = withContext(Dispatchers.IO) { policy.update(update) }
-                    if (outcome is NotificationPolicyUpdateOutcome.Rejected) Log.w("DeviceCapabilitySettings", "通知范围写入失败 ${outcome.reason}")
+                    saveFailed = withContext(Dispatchers.IO) { !policy.savePackageChanges(added, removed) }
                 } finally {
                     saving = false
                 }
             }
         }
     }
+}
+
+private fun NotificationPolicyPort.savePackageChanges(added: Set<String>, removed: Set<String>): Boolean {
+    // 权限同步和其他白名单操作可推进版本。每次重试只重放本次选择产生的增删。
+    try {
+        repeat(3) {
+            val current = snapshot()
+            if (!current.installed) return false
+            val persisted = current.packageIds.toSet()
+            val next = (persisted - removed) + added
+            if (next == persisted) return true
+            val request = NotificationPolicyUpdate(current.revision, packageIds = next.sorted())
+            when (val result = update(request)) {
+                is NotificationPolicyUpdateOutcome.Accepted -> return true
+                is NotificationPolicyUpdateOutcome.Rejected -> if (result.reason != "REVISION_STALE") return false
+            }
+        }
+    } catch (failure: IOException) {
+        Log.w("DeviceCapabilitySettings", "通知范围写入失败（${failure.javaClass.simpleName}）")
+    } catch (failure: SecurityException) {
+        Log.w("DeviceCapabilitySettings", "通知范围写入失败（${failure.javaClass.simpleName}）")
+    }
+    return false
 }
 
 @Composable

@@ -12,14 +12,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SmsPushScopeTest {
-    private val endpoint = PushEndpoint("core", "account", "endpoint", 3)
+    private val endpoint = testPushEndpoint("host")
     private val key = SecretKeySpec(ByteArray(32) { 11 }, "AES")
     private val clock = TestPushClock()
     private fun store(memory: InMemoryOutboxPersistence) = EncryptedPushStateStore("sms-scopes", memory, key)
     private fun configuration(scope: SmsPushScope) = PushConfiguration(sms = SmsPushSettings(true, scope, setOf(endpoint)))
     private fun runtime(scope: SmsPushScope, memory: InMemoryOutboxPersistence = InMemoryOutboxPersistence()) =
         DevicePushRuntime(store(memory), PushSystemAccess { true }, clock).apply {
-            configure(configuration(scope)); onLoginStateChanged(true)
+            configure(configuration(scope)); signInForPush(endpoint)
         }
     private fun sms(id: Long, sender: String = "sender", body: String? = "code secret body") =
         PushSms(id, clock.epoch, sender, body)
@@ -58,7 +58,7 @@ class SmsPushScopeTest {
         assertFalse(saved.event.payloadJson.contains("matchedKeywords"))
         assertFalse(saved.event.payloadJson.contains("CODE"))
         val restarted = DevicePushRuntime(store(memory), PushSystemAccess { true }, clock)
-        restarted.onLoginStateChanged(true)
+        restarted.signInForPush(endpoint)
         val transport = TestPushTransport { PushReceiptState.ACCEPTED }
         assertEquals(1, restarted.deliver(transport).accepted)
         assertTrue(transport.deliveries.all { it.event.eventId == captured.eventId && it.event.payloadJson == saved.event.payloadJson })
@@ -111,7 +111,7 @@ class SmsPushScopeTest {
         runtime.onSms(sms(1))
         runtime.deliver(TestPushTransport { PushReceiptState.ACCEPTED })
         val restarted = DevicePushRuntime(store(memory), PushSystemAccess { true }, clock)
-        restarted.onLoginStateChanged(true)
+        restarted.signInForPush(endpoint)
         val transport = TestPushTransport()
         transport.beforeVerify = { restarted.configure(configuration(keywords(setOf("absent")))) }
         restarted.deliver(transport)
@@ -175,7 +175,7 @@ class SmsPushScopeTest {
         assertEquals(0, runtime.snapshot().queuedEvents)
         assertEquals(cursor, runtime.smsCursor())
         assertTrue(runtime.advanceSmsCursor(PushSmsCursor(129, clock.epoch), changed))
-        runtime.onLoginStateChanged(false)
+        runtime.onRemoteAccountChanged(null, null, null)
         assertFalse(runtime.advanceSmsCursor(PushSmsCursor(130, clock.epoch), changed))
     }
 }
