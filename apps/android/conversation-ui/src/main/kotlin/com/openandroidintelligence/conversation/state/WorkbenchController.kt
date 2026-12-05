@@ -317,13 +317,21 @@ class WorkbenchController(
     }
 
     /**
-     * 槽位只按「已入草稿 + 正在 prepare」计算，**不**扣导入登记。
+     * 槽位按本会话的草稿、仍可能回填的附件和暂存名额计算，不扣整批导入的登记。
      *
      * 导入登记是整批一次性登记的：若把它也算进剩余槽位，一批 3 个文件会因为自己
      * 的登记把槽位减到 0 而互相挤掉。导入方自己按批次裁剪数量即可。
      */
     val availableAttachmentSlots: Int get() =
-        (MAX_COMPOSER_ATTACHMENTS - _state.value.attachments.size - attachmentPreparations).coerceAtLeast(0)
+        (MAX_COMPOSER_ATTACHMENTS - occupiedAttachmentSlots() - attachmentPreparations).coerceAtLeast(0)
+
+    private fun occupiedAttachmentSlots(): Int = buildSet {
+        _state.value.attachments.forEach { add(it.id.value) }
+        waitingAttachmentSubmissions.values.filter { it.submission.conversationId == activeThreadId }
+            .forEach { addAll(it.submission.attachmentIds) }
+        (inFlightAttachmentSubmissions.values + nativePendingSubmissions.values)
+            .filter { it.first == activeThreadId }.forEach { addAll(it.second) }
+    }.size
 
     /** Server-mirrored messages for the active thread, by message id. */
     private val submittingBatches=mutableSetOf<String>()
@@ -843,9 +851,17 @@ class WorkbenchController(
         // 只允许回执结算关联到的本地发送，无效回执不能中断事件处理。
         if (event.correlationId.isBlank() || event.messageId.isBlank() || atomsFor(target)[event.correlationId] == null) return
         acceptSendAtom(target, event.correlationId, event.messageId, promoteDelivered = event.agentReceived)
-        val (threadId, attachments) = nativePendingSubmissions.remove(event.correlationId) ?: return
+        releaseNativePendingAttachments(target, event.correlationId)
+    }
+
+    private suspend fun releaseNativePendingAttachments(threadId: String, clientId: String) {
+        val (owner, attachments) = nativePendingSubmissions[clientId] ?: return
+        if (owner != threadId) return
+        nativePendingSubmissions.remove(clientId)
+        if (failedSubmission?.clientMessageId == clientId) failedSubmission = null
+        // 同一帧移除整批草稿引用，逐个归档期间其他已受理附件也不会重新出现。
+        if (attachments.isNotEmpty()) update { state -> state.copy(attachments = state.attachments.withoutAttachmentIds(attachments)) }
         attachments.forEach { releaseSubmittedAttachment(threadId, it) }
-        if (failedSubmission?.clientMessageId == event.correlationId) failedSubmission = null
     }
 
     private suspend fun applySendBody(event: VerifiedConversationEvent.TimelineUpsert) {
@@ -862,30 +878,12 @@ class WorkbenchController(
         changeSendAtom(threadId, atom.clientMessageId.value) { it?.applyTimelineTombstone(event.revision) }
     }
 
-    private fun generationAfterAcceptance(threadId: String, clientIds: List<String>, current: GenerationState): GenerationState {
-        val statuses = clientIds.map { atomsFor(threadId)[it]?.status }
-        return when {
-            current in setOf(GenerationState.COMPLETED, GenerationState.CANCELLED, GenerationState.FAILED) -> current
-            statuses.isNotEmpty() && statuses.all { it == com.openandroidintelligence.conversation.ports.AgentMessageStatus.COMPLETED } -> GenerationState.COMPLETED
-            statuses.any { it == com.openandroidintelligence.conversation.ports.AgentMessageStatus.FAILED } -> GenerationState.FAILED
-            statuses.any { it == com.openandroidintelligence.conversation.ports.AgentMessageStatus.DELIVERED } || current == GenerationState.RUNNING -> GenerationState.RUNNING
-            else -> GenerationState.QUEUED
-        }
-    }
+    private fun generationAfterAcceptance(threadId: String, clientIds: List<String>, current: GenerationState): GenerationState =
+        generationAfterAcceptedSubmit(current, clientIds.map { atomsFor(threadId)[it]?.status })
 
-    /** A failed follow-up only ends its own submission; an older run can remain active. */
-    private fun generationAfterSubmissionFailure(current: GenerationState, outcomeUnknown: Boolean): GenerationState {
-        val tracked = (repository as? com.openandroidintelligence.conversation.ports.GenerationTracker)
-            ?.generationState?.value
-        return when {
-            tracked != null && tracked in setOf(GenerationState.COMPLETED, GenerationState.CANCELLED, GenerationState.FAILED) -> tracked
-            current in setOf(GenerationState.COMPLETED, GenerationState.CANCELLED, GenerationState.FAILED) -> current
-            tracked == GenerationState.CANCEL_REQUESTED || current == GenerationState.CANCEL_REQUESTED -> GenerationState.CANCEL_REQUESTED
-            tracked == GenerationState.RUNNING || current == GenerationState.RUNNING -> GenerationState.RUNNING
-            outcomeUnknown -> GenerationState.OUTCOME_UNKNOWN
-            else -> GenerationState.IDLE
-        }
-    }
+    private fun generationAfterSubmissionFailure(current: GenerationState, outcomeUnknown: Boolean): GenerationState =
+        generationAfterFailedSubmit(current, (repository as? GenerationTracker)?.generationState?.value, outcomeUnknown)
+
     private val mirroredRevisions = LinkedHashMap<String, Long>()
     private val timelineEvents = WorkbenchTimelineEvents(mirrored, mirroredRevisions)
     private val timelineReplies = WorkbenchTimelineReplies(mirrored, timelineEvents, authoritativeMessageIds) { _state.value.pendingBatch }
@@ -1542,12 +1540,17 @@ class WorkbenchController(
     private val composerDrafts = linkedMapOf<String?, SavedComposerDraft>()
     private val recoveredAttachmentSubmissions = linkedMapOf<String?, DraftSubmission>()
 
+    private fun submittedAttachmentIds(): Set<String> = submissionAttachmentIds(
+        waitingAttachmentSubmissions.values.map { it.submission.attachmentIds }, nativePendingSubmissions.values.map { it.second },
+    )
+
     private fun rememberComposerDraft() {
-        val frozenIds = waitingAttachmentSubmissions.values.flatMap { it.submission.attachmentIds }.toSet()
-        composerDrafts[activeThreadId] = SavedComposerDraft(activeThreadId, _state.value.draft, draftRevision,
-            _state.value.attachments.filterNot { it.id.value in _state.value.inFlightAttachmentIds || it.id.value in frozenIds })
+        val state = _state.value
+        composerDrafts[activeThreadId] = SavedComposerDraft(activeThreadId, state.draft, draftRevision,
+            state.attachments.withoutAttachmentIds(state.inFlightAttachmentIds + submittedAttachmentIds()))
     }
     private var failedSubmission: DraftSubmission? = null
+    private val inFlightAttachmentSubmissions = mutableMapOf<String, Pair<String?, List<String>>>()
     private val nativePendingSubmissions = mutableMapOf<String, Pair<String, List<String>>>()
     private val userRenamedThreads = mutableSetOf<String>()
     private val approvalLock = Any()
@@ -2456,10 +2459,9 @@ class WorkbenchController(
         }
         timelineJob?.cancel()
         disarmReplyWatchdog()
-        val waitingForThread = waitingAttachmentSubmissions.values.filter { it.submission.conversationId == threadId }
-        pendingSubmission = waitingForThread.lastOrNull()?.submission
-        val waitingRows = waitingForThread.mapNotNull { it.submission.optimisticEntry }
-        publishThreadOpening(threadId, clickedAt, memory, restored, savedComposer, waitingRows)
+        val waiting = waitingAttachmentSubmissions.values.filter { it.submission.conversationId == threadId }
+        pendingSubmission = waiting.lastOrNull()?.submission
+        publishThreadOpening(threadId, clickedAt, memory, restored, savedComposer, waiting)
         loadCatalog()
         GatewayLog.protocolEvidence("timeline.opened", mapOf("conversationId" to threadId, "epoch" to threadEpoch,
             "source" to if (memory != null) "memory" else "pending", "clickedAtNs" to clickedAt))
@@ -2515,8 +2517,10 @@ class WorkbenchController(
 
     private fun publishThreadOpening(
         threadId: String, clickedAt: Long, memory: CachedTimeline?, restored: WorkbenchCheckpoint?,
-        savedComposer: SavedComposerDraft?, waitingRows: List<TimelineEntry>,
+        savedComposer: SavedComposerDraft?, waiting: List<FrozenAttachmentSubmission>,
     ) {
+        val waitingRows = waiting.mapNotNull { it.submission.optimisticEntry }
+        val attachments = restored?.attachments ?: savedComposer?.attachments.orEmpty()
         update {
             it.copy(
                 activeThreadId = threadId,
@@ -2526,7 +2530,7 @@ class WorkbenchController(
                 timelineDataSource = if (memory != null) "memory" else null,
                 activeThreadTitle = threadTitleOf(threadId),
                 draft = openingDraftText(threadId, restored, savedComposer),
-                attachments = restored?.attachments ?: savedComposer?.attachments.orEmpty(),
+                attachments = attachments.withRestoredAttachments(waiting.flatMap { it.attachments.values }),
                 historyHydrated = memory != null || sendAtomPersistence==null,
                 timeline = if (memory != null) renderTimeline(waitingRows).let { rows ->
                     if (rows.isEmpty()) Loadable.Empty else Loadable.Ready(rows)
@@ -2650,7 +2654,7 @@ class WorkbenchController(
                 refreshThreads()
                 // Navigation while HTTP is in flight belongs to the user.
                 if (threadEpoch == sourceEpoch && activeThreadId == sourceThreadId) {
-                    val transferredComposer = SavedComposerDraft(conversation.id.value,_state.value.draft,draftRevision,_state.value.attachments)
+                    val transferredComposer = SavedComposerDraft(conversation.id.value,_state.value.draft,draftRevision,_state.value.editableAttachments)
                     composerDrafts[conversation.id.value] = transferredComposer
                     openThread(conversation.id.value)
                     update { it.copy(activeThreadTitle=ContextInjectionFilter.sanitizeTitleText(conversation.title)) }
@@ -3237,9 +3241,7 @@ class WorkbenchController(
         val previous = _state.value
         val opensCommands = text.startsWith("/") && (!previous.draft.startsWith("/") ||
             previous.catalog is Loadable.Idle || (text != previous.draft && (previous.catalog as? Loadable.Failed)?.retryable == true))
-        // A frozen message belongs to its own pending send. Editing the next
-        // draft must not withdraw it while its attachments are still uploading.
-        if (pendingSubmission?.optimisticEntry == null) cancelPendingSubmission()
+        cancelUnfrozenSubmission()
         draftRevision++
         userDraftUpdate = true
         try { update { it.copy(draft = text) } } finally { userDraftUpdate = false }
@@ -3274,18 +3276,26 @@ class WorkbenchController(
         return _state.value.draftEpoch.takeIf { it != expectedEpoch }
     }
 
-    fun cancelPendingSubmission() {
-        val cancelled = pendingSubmission
+    /** 修改下一条草稿时，保留已进入时间线的上一条提交。 */
+    private fun cancelUnfrozenSubmission() {
+        if (pendingSubmission?.optimisticEntry == null && _state.value.composer != ComposerState.WAITING_ATTACHMENTS)
+            cancelPendingSubmission()
+    }
+
+    fun cancelPendingSubmission() = cancelPendingSubmission(pendingSubmission)
+
+    private fun cancelPendingSubmission(cancelled: DraftSubmission?) {
         cancelled?.let {
             activeWork.cancelPending(it.clientMessageId)
             waitingAttachmentSubmissions.remove(it.clientMessageId)
             recoveredAttachmentSubmissions.entries.removeAll { (_, saved) -> saved.clientMessageId == it.clientMessageId }
         }
-        pendingSubmission = null
+        if (pendingSubmission?.clientMessageId == cancelled?.clientMessageId) pendingSubmission = null
         if (_state.value.composer == ComposerState.WAITING_ATTACHMENTS) {
             update { state ->
                 val pending = state.pendingBatch.filterNot { it.key == cancelled?.optimisticEntry?.key }
-                state.copy(composer = ComposerState.EDITING, notice = null,
+                val composer = if (pendingSubmission != null) ComposerState.WAITING_ATTACHMENTS else ComposerState.EDITING
+                state.copy(composer = composer, notice = null,
                     draft = state.draft.ifEmpty { cancelled?.text.orEmpty() },
                     pendingBatch = pending,
                     timeline = if (cancelled?.optimisticEntry != null) Loadable.Ready(renderTimeline(pending)) else state.timeline,
@@ -3307,7 +3317,7 @@ class WorkbenchController(
             update { it.copy(notice = "ATTACHMENT_UNAVAILABLE:NO_COORDINATOR") }
             return
         }
-        cancelPendingSubmission()
+        cancelUnfrozenSubmission()
         draftRevision++
         val targetRevision=attachmentTargetRevision
         val targetThreadEpoch=threadEpoch
@@ -3354,16 +3364,14 @@ class WorkbenchController(
         return withTimeoutOrNull(timeoutMillis) {
             val settled = combine(_state, pendingAttachmentImports) { state, imports -> state to imports }
                 .first { (state, imports) ->
-                    val handoff = state.attachments.filterNot { it.id.value in state.inFlightAttachmentIds }
+                    val handoff = state.editableAttachments
                     // 导入未结束就不能下结论：列表此刻的空是「还没到」而不是「没有」。
                     imports == 0 && (
                         handoff.all { it.state == AttachmentState.VERIFIED } ||
-                            handoff.any { it.state in UNSETTLED_ATTACHMENT_STATES }
+                            handoff.any { it.state in ATTACHMENT_UPLOAD_ERRORS }
                         )
                 }
-            settled.second == 0 && settled.first.attachments
-                .filterNot { it.id.value in settled.first.inFlightAttachmentIds }
-                .all { it.state == AttachmentState.VERIFIED }
+            settled.second == 0 && settled.first.editableAttachments.all { it.state == AttachmentState.VERIFIED }
         } ?: false
     }
 
@@ -3422,7 +3430,7 @@ class WorkbenchController(
         if (closed || retiring || threadId in deletedThreads) return null
         if (threadId == activeThreadId) {
             val state = _state.value
-            return AssistantHandoffEditorSnapshot(draftRevision, state.draft, state.attachments.map { it.id.value })
+            return AssistantHandoffEditorSnapshot(draftRevision, state.draft, state.editableAttachments.map { it.id.value })
         }
         val saved = composerDrafts[threadId]
         val checkpoint = deferredThreadCheckpoint?.takeIf { it.threadId == threadId }
@@ -3439,13 +3447,13 @@ class WorkbenchController(
     /**
      * 交给主 App 的草稿快照：文字 + 尚未发送的附件。
      *
-     * 只读，不改任何状态；`inFlightAttachmentIds` 属于已在发送的提交，不在草稿里。
+     * 只读，不改任何状态；已随发送冻结的附件由原提交持有。
      */
     fun assistantDraftForHandoff(): AssistantDraftSnapshot {
         val state = _state.value
         return AssistantDraftSnapshot(
             text = state.draft,
-            attachments = state.attachments.filterNot { it.id.value in state.inFlightAttachmentIds },
+            attachments = state.editableAttachments,
         )
     }
 
@@ -3607,8 +3615,9 @@ class WorkbenchController(
      * Removes an attachment draft and cancels its upload job.
      */
     fun removeAttachment(draftId: String) {
-        if (draftId in _state.value.inFlightAttachmentIds) return
-        cancelPendingSubmission()
+        if (_state.value.composerAttachments.none { it.id.value == draftId }) return
+        val failedUpload = waitingAttachmentSubmissions.values.firstOrNull { draftId in it.submission.attachmentIds }
+        if (failedUpload != null) cancelPendingSubmission(failedUpload.submission) else cancelUnfrozenSubmission()
         draftRevision++
         attachmentJobs.remove(draftId)?.cancel()
         attachmentPreviews.remove(draftId)
@@ -3818,64 +3827,67 @@ class WorkbenchController(
             update { it.copy(notice = "CONVERSATION_CREATING:SEND_BLOCKED") }
             return null
         }
-        val busy = current.generation in setOf(
-            GenerationState.QUEUED,
-            GenerationState.RUNNING,
-            GenerationState.CANCEL_REQUESTED,
-        )
-        val effectiveDelivery = when {
-            delivery == com.openandroidintelligence.conversation.ports.MessageDeliveryMode.QUEUE && !busy ->
-                com.openandroidintelligence.conversation.ports.MessageDeliveryMode.NORMAL
-            else -> delivery
-        }
-        val attachmentIds = current.attachments.map { it.id.value }.filterNot { it in current.inFlightAttachmentIds }
-        val remoteAttachmentIds = attachmentIds.map { attachmentCoordinator?.remoteAttachmentId(it) }
-        val recoverable = activeThreadId?.let(::recoverableOrdinaryAtoms).orEmpty().filter { atom ->
-            atom.submissionState == LocalSubmissionState.FAILED &&
-                !steeringWasNotForwarded(atom) && atom.delivery == effectiveDelivery &&
-            atom.parts.filterIsInstance<com.openandroidintelligence.conversation.model.MessagePart.Text>().joinToString("") { it.value } == current.draft &&
-                atom.parts.filterIsInstance<com.openandroidintelligence.conversation.model.MessagePart.Attachment>().map { it.draftId.value } == remoteAttachmentIds
-        }
+        val draftAttachments = current.editableAttachments
+        val effectiveDelivery = delivery.forGeneration(current.generation)
+        val frozen = selectDraftSubmission(current.draft, draftAttachments, effectiveDelivery)
         attachmentTargetRevision++
-        pendingSubmission = failedSubmission?.takeIf {
-            it.delivery == effectiveDelivery && it.text == current.draft && it.attachmentIds == attachmentIds && it.conversationId == activeThreadId &&
-                it.conversationId?.let { id ->
-                    val atom = atomsFor(id)[it.clientMessageId]
-                    // 普通发送失败后自动回填、用户没再改动的草稿仍是同一条消息：再次点击必须沿用原身份先查询，
-                    // 否则远端其实已受理时会被当成第二条执行。用户改过草稿（修订号前移）才视为新发送。
-                    // 引导（STEER）不适用：每次点击都是一次独立的纠偏操作。
-                    val untouchedHandBack = effectiveDelivery == com.openandroidintelligence.conversation.ports.MessageDeliveryMode.NORMAL &&
-                        it.delivery == effectiveDelivery &&
-                        atom?.submissionState == LocalSubmissionState.OUTCOME_UNKNOWN &&
-                        draftRevision == it.revision
-                    !untouchedHandBack && (atom?.isDeleted == true ||
-                        atom?.submissionState == LocalSubmissionState.OUTCOME_UNKNOWN ||
-                        steeringWasNotForwarded(atom))
-                } != true
-        }?.copy(revision = draftRevision) ?: recoverable.singleOrNull()?.let { atom ->
-            DraftSubmission(current.draft, attachmentIds, draftRevision, activeThreadId, atom.clientMessageId.value,
-                delivery = effectiveDelivery)
-        } ?: DraftSubmission(current.draft, attachmentIds, draftRevision, activeThreadId,
-            delivery = effectiveDelivery)
-        val frozen = requireNotNull(pendingSubmission)
-        if (effectiveDelivery == com.openandroidintelligence.conversation.ports.MessageDeliveryMode.NORMAL &&
-            activeThreadId != null) localTurnClientsByThread[requireNotNull(activeThreadId)] = setOf(frozen.clientMessageId)
+        if (effectiveDelivery == MessageDeliveryMode.NORMAL) {
+            activeThreadId?.let { localTurnClientsByThread[it] = setOf(frozen.clientMessageId) }
+        }
         GatewayLog.protocolEvidence("send.clicked", mapOf("clientMessageId" to frozen.clientMessageId,
             "conversationId" to frozen.conversationId, "clickedAtNs" to clickedAt))
+        publishFrozenDraft(frozen, current.generation, draftAttachments)
+        submitWhenAttachmentsVerified()
+        return frozen.clientMessageId
+    }
+
+    private fun selectDraftSubmission(
+        text: String, attachments: List<AttachmentDraft>, delivery: MessageDeliveryMode,
+    ): DraftSubmission {
+        val ids = attachments.map { it.id.value }
+        val previous = failedSubmission?.takeIf {
+            it.delivery == delivery && it.text == text && it.attachmentIds == ids && it.conversationId == activeThreadId
+        }
+        if (previous != null && canReuseFailedDraft(previous)) return previous.copy(revision = draftRevision)
+        val recovered = findFailedDraftAtom(text, ids, delivery)
+        return if (recovered != null) {
+            DraftSubmission(text, ids, draftRevision, activeThreadId, recovered.clientMessageId.value, delivery = delivery)
+        } else DraftSubmission(text, ids, draftRevision, activeThreadId, delivery = delivery)
+    }
+
+    private fun canReuseFailedDraft(submission: DraftSubmission): Boolean {
+        val threadId = submission.conversationId ?: return true
+        val atom = atomsFor(threadId)[submission.clientMessageId] ?: return true
+        if (atom.isDeleted || steeringWasNotForwarded(atom)) return false
+        if (atom.submissionState != LocalSubmissionState.OUTCOME_UNKNOWN) return true
+        // 未改动的普通失败回填保留原发送身份，重试先查原消息是否受理。
+        return submission.delivery == MessageDeliveryMode.NORMAL && draftRevision == submission.revision
+    }
+
+    private fun findFailedDraftAtom(text: String, ids: List<String>, delivery: MessageDeliveryMode): LocalSendAtom? {
+        val remoteIds = ids.map { attachmentCoordinator?.remoteAttachmentId(it) }
+        return activeThreadId?.let(::recoverableOrdinaryAtoms).orEmpty().singleOrNull { atom ->
+            atom.submissionState == LocalSubmissionState.FAILED && !steeringWasNotForwarded(atom) &&
+                atom.delivery == delivery && atom.matchesDraftContent(text, remoteIds)
+        }
+    }
+
+    private fun publishFrozenDraft(frozen: DraftSubmission, generation: GenerationState, draftAttachments: List<AttachmentDraft>) {
         val localEntry = TimelineEntry(
             key = "local_${frozen.clientMessageId}", sender = "user", text = frozen.text,
             isUser = true, timestamp = activeThreadId?.let { atomsFor(it)[frozen.clientMessageId]?.timestamp }
                 ?: System.currentTimeMillis(), pendingAcceptance = true, batchGroupId = null,
-            attachments = current.attachments.filter { it.id.value in frozen.attachmentIds }.map {
+            attachments = draftAttachments.map {
                 com.openandroidintelligence.conversation.model.TimelineAttachment(it.id.value, it.filename,
                     it.mediaType, previewBytes = attachmentPreviews[it.id.value])
             }, clientMessageId = ClientMessageId(frozen.clientMessageId), localPlaceholder = true,
         )
-        pendingSubmission = frozen.copy(optimisticEntry = localEntry, generationBeforeSubmit = current.generation,
-            expectedGenerationId=(repository as? com.openandroidintelligence.conversation.ports.GenerationTracker)?.generationId?.value
-                .takeIf { frozen.delivery == com.openandroidintelligence.conversation.ports.MessageDeliveryMode.STEER })
-        if (frozen.attachmentIds.isNotEmpty()) waitingAttachmentSubmissions[frozen.clientMessageId] =
-            FrozenAttachmentSubmission(requireNotNull(pendingSubmission), current.attachments.associateBy { it.id.value })
+        val pending = frozen.copy(optimisticEntry = localEntry, generationBeforeSubmit = generation,
+            expectedGenerationId = (repository as? GenerationTracker)?.generationId?.value
+                .takeIf { frozen.delivery == MessageDeliveryMode.STEER })
+        pendingSubmission = pending
+        if (draftAttachments.isNotEmpty()) waitingAttachmentSubmissions[frozen.clientMessageId] =
+            FrozenAttachmentSubmission(pending, draftAttachments.associateBy { it.id.value })
         recoveredAttachmentSubmissions.remove(frozen.conversationId)
         beginLocalSubmission(frozen.clientMessageId, frozen.conversationId)
         beginLegacyTurn(activeThreadId)
@@ -3888,8 +3900,6 @@ class WorkbenchController(
             generation = if (state.generation == GenerationState.RUNNING) GenerationState.RUNNING else GenerationState.QUEUED) }
         GatewayLog.protocolEvidence("T0.local_bubble", mapOf("clientMessageId" to frozen.clientMessageId,
             "conversationId" to frozen.conversationId))
-        submitWhenAttachmentsVerified()
-        return frozen.clientMessageId
     }
 
     private suspend fun submitMessageToRepository(
@@ -3925,8 +3935,7 @@ class WorkbenchController(
         if (submission.attachmentIds.any { drafts[it]?.state != AttachmentState.VERIFIED }) return null
         var remoteIds = submission.attachmentIds.map { id ->
             attachmentCoordinator?.remoteAttachmentId(id) ?: run {
-                activeWork.cancelPending(submission.clientMessageId)
-                pendingSubmission = null
+                cancelPendingSubmission(submission)
                 update { it.copy(composer = ComposerState.FAILED, notice = "ATTACHMENT_NOT_VERIFIED:请重新选择附件") }
                 return null
             }
@@ -3936,7 +3945,7 @@ class WorkbenchController(
         waitingAttachmentSubmissions.remove(submission.clientMessageId)
         if (activeThreadId == submission.conversationId) failedSubmission = submission
         if (pendingSubmission?.clientMessageId == submission.clientMessageId) pendingSubmission = null
-        activeWork.started(submission.clientMessageId)
+        beginVerifiedSubmission(submission)
         update { it.copy(
             composer = if (activeThreadId == submission.conversationId) ComposerState.SUBMITTING else it.composer,
             inFlightAttachmentIds = it.inFlightAttachmentIds + submission.attachmentIds,
@@ -3958,7 +3967,7 @@ class WorkbenchController(
                     createGatewayConversation().id.value.also { refreshThreads() }
                 }
                 sendTarget = target
-                rememberOpeningSubmission(target, submission.clientMessageId)
+                bindVerifiedSubmission(target, submission)
                 if (recoveredAttachmentSubmissions.values.any { it.clientMessageId == submission.clientMessageId }) {
                     recoveredAttachmentSubmissions.entries.removeAll { it.value.clientMessageId == submission.clientMessageId }
                     recoveredAttachmentSubmissions[target] = submission.copy(conversationId=target)
@@ -4277,17 +4286,17 @@ class WorkbenchController(
                         submissionState = if (unknown) LocalSubmissionState.OUTCOME_UNKNOWN else LocalSubmissionState.FAILED,
                         submissionErrorCode = errorCodeOf(cause), failure = failure)
                 } }
-                if (activeThreadId != sendTarget) { persistCheckpoint(); return@launch }
+                if (activeThreadId != sendTarget) { restoreInactiveFailedDraft(sendTarget, submission, drafts); return@launch }
                 // 未知结果保留原消息；输入框和错误提示仅更新其所属会话。
                 update { state ->
-                    val failedKey = localEntryKey
-                    val remainingBatch = if (failedKey == null) {
+                    val remainingBatch = if (localEntryKey == null) {
                         state.pendingBatch
                     } else {
-                        state.pendingBatch.filterNot { it.key == failedKey }
+                        state.pendingBatch.filterNot { it.key == localEntryKey }
                     }
                     state.copy(
                         composer = ComposerState.FAILED,
+                        attachments = state.attachments.withRestoredAttachments(failedDraftAttachments(sendTarget, submission, drafts)),
                         notice = if (failure == null) "${if (unknown) "SEND_OUTCOME_UNKNOWN" else "SEND_FAILED"}:${errorCodeOf(cause)}" else null,
                         generation = generationAfterSubmissionFailure(state.generation, unknown),
                         // The timeline belongs to whichever thread is open now:
@@ -4312,11 +4321,45 @@ class WorkbenchController(
                 }
             } finally {
                 if (submission.attachmentIds.isNotEmpty()) {
-                    update { state -> state.copy(inFlightAttachmentIds = state.inFlightAttachmentIds - submission.attachmentIds.toSet()) }
+                    finishAttachmentSubmission(submission)
                 }
                 activeWork.finishSubmission(submission.clientMessageId, sendTarget?.let { atomsFor(it)[submission.clientMessageId] })
             }
         }
+    }
+
+    private fun beginVerifiedSubmission(submission: DraftSubmission) {
+        if (submission.attachmentIds.isNotEmpty()) {
+            inFlightAttachmentSubmissions[submission.clientMessageId] = submission.conversationId to submission.attachmentIds
+        }
+        activeWork.started(submission.clientMessageId)
+    }
+
+    private fun bindVerifiedSubmission(threadId: String, submission: DraftSubmission) {
+        if (submission.attachmentIds.isNotEmpty()) {
+            inFlightAttachmentSubmissions[submission.clientMessageId] = threadId to submission.attachmentIds
+        }
+        rememberOpeningSubmission(threadId, submission.clientMessageId)
+    }
+
+    private fun finishAttachmentSubmission(submission: DraftSubmission) {
+        inFlightAttachmentSubmissions.remove(submission.clientMessageId)
+        update { state -> state.copy(inFlightAttachmentIds = state.inFlightAttachmentIds - submission.attachmentIds.toSet()) }
+    }
+
+    private fun restoreInactiveFailedDraft(threadId: String?, submission: DraftSubmission, drafts: Map<String, AttachmentDraft>) {
+        val restored = failedDraftAttachments(threadId, submission, drafts)
+        if (restored.isNotEmpty()) {
+            composerDrafts[threadId] = restoreComposerAttachments(composerDrafts[threadId], threadId, restored)
+        }
+        persistCheckpoint()
+    }
+
+    private fun failedDraftAttachments(threadId: String?, submission: DraftSubmission, drafts: Map<String, AttachmentDraft>): List<AttachmentDraft> {
+        if (submission.voiceAttempt != null || threadId in deletedThreads) return emptyList()
+        val atom = threadId?.let { atomsFor(it)[submission.clientMessageId] }
+        if (atom?.isDeleted == true || atom?.submissionState == LocalSubmissionState.ACCEPTED) return emptyList()
+        return submission.attachmentIds.mapNotNull(drafts::get)
     }
 
     private suspend fun submitBatch(
@@ -4463,17 +4506,6 @@ class WorkbenchController(
         }
     }
 
-    private fun steeringWasNotForwarded(atom: LocalSendAtom?): Boolean =
-        atom != null && atom.delivery == com.openandroidintelligence.conversation.ports.MessageDeliveryMode.STEER &&
-            atom.submissionState == LocalSubmissionState.FAILED && atom.submissionErrorCode == "STEER_UNAVAILABLE"
-
-    private fun isConfirmedNotDelivered(atom: LocalSendAtom?): Boolean {
-        val code = atom?.submissionErrorCode ?: return false
-        return code.startsWith("REMOTE_ATTACHMENT_MESSAGE_NOT_SENT:") ||
-            (atom.submissionState == LocalSubmissionState.FAILED &&
-                (code == "REMOTE_SUBMISSION_NOT_SENT" || code == "REMOTE_SUBMISSION_REJECTED"))
-    }
-
     private fun recoverableOrdinaryAtoms(threadId: String): List<LocalSendAtom> {
         val batchMembers = collectingUnits.filterValues { it.first == threadId }.keys +
             frozenBatches.values.filter { it.conversationId == threadId }.flatMap { batch -> batch.messages.map { it.clientMessageId.value } }
@@ -4516,6 +4548,7 @@ class WorkbenchController(
             return
         }
         waitingAttachmentSubmissions[frozen.clientMessageId] = FrozenAttachmentSubmission(frozen,drafts)
+        if (activeThreadId == threadId) update { it.copy(attachments = it.attachments.withRestoredAttachments(drafts.values)) }
         frozen.attachmentIds.forEach { id -> attachmentCoordinator?.let { observeAttachment(it,id) } }
         beginLocalSubmission(frozen.clientMessageId, threadId)
         submitWhenAttachmentsVerified()
@@ -5097,15 +5130,6 @@ class WorkbenchController(
 
     private fun repaintMedia(threadId: String) {
         if (!closed && activeThreadId == threadId) update { it.copy(timeline=Loadable.Ready(renderTimeline(it.pendingBatch))) }
-    }
-
-    /** 完整性元数据只来自已经校验的原草稿，显示用的缩略图不充当文件原件。 */
-    private fun verifiedAttachmentPart(remoteId: String,filename: String,mediaType: String,
-        draft: com.openandroidintelligence.conversation.model.AttachmentDraft?): com.openandroidintelligence.conversation.model.MessagePart.Attachment {
-        val verified=draft?.takeIf { it.state == AttachmentState.VERIFIED }
-        val hash=verified?.sha256?.removePrefix("sha256:")?.takeIf { it.matches(Regex("[0-9a-f]{64}")) }?.let { "sha256:$it" }
-        return com.openandroidintelligence.conversation.model.MessagePart.Attachment(AttachmentDraftId(remoteId),filename,mediaType,
-            verified?.sizeBytes?.takeIf { hash != null },hash)
     }
 
     /**
@@ -6871,26 +6895,7 @@ class WorkbenchController(
         return result
     }
 
-    private fun appendLocal(
-        currentTimeline: Loadable<List<TimelineEntry>>,
-        entry: TimelineEntry,
-    ): Loadable<List<TimelineEntry>> {
-        val current = when (currentTimeline) {
-            is Loadable.Ready -> currentTimeline.value
-            is Loadable.Empty -> emptyList()
-            else -> emptyList()
-        }
-        // 同一个 key 只能出现一次：失败重试会复用 clientMessageId，而原子在受理前
-        // 也以 local_<id> 呈现，直接追加就会让 LazyColumn 撞上重复 key 崩溃。
-        return Loadable.Ready(current.filterNot { it.key == entry.key } + entry)
-    }
-
-    private fun threadTitleOf(threadId: String): String =
-        (_state.value.threads as? Loadable.Ready)
-            ?.value
-            ?.firstOrNull { it.id.value == threadId }
-            ?.title
-            ?: ""
+    private fun threadTitleOf(threadId: String): String = _state.value.threadTitle(threadId)
 
     /**
      * True when this event has not been applied yet.
@@ -7052,6 +7057,8 @@ class WorkbenchController(
             agentQuestions = questionCardsForPublication(current, transformed),
             draftEpoch = nextDraftEpoch,
             draftVersion = nextDraftVersion,
+            submittedAttachmentIds = reuseIfEqual(current.submittedAttachmentIds, submittedAttachmentIds()),
+            waitingAttachmentErrorIds = waitingAttachmentErrorIds(transformed.activeThreadId),
             catalog = catalog,
             openingSubmissionRows = reuseIfEqual(current.openingSubmissionRows, openingRows),
             turnFileChangesByGeneration = reuseIfEqual(
@@ -7078,6 +7085,10 @@ class WorkbenchController(
         return if (next.approvalCardsSupported == supportsApprovalCards) next
         else next.copy(approvalCardsSupported = supportsApprovalCards)
     }
+
+    private fun waitingAttachmentErrorIds(threadId: String?): Set<String> = waitingUploadErrors(
+        threadId, waitingAttachmentSubmissions.values.map { it.submission.conversationId to it.attachments.values },
+    )
 
     private fun questionCardsForPublication(current: WorkbenchUiState, next: WorkbenchUiState): List<AgentQuestionCard> {
         val sameTarget = next.activeThreadId == current.activeThreadId && next.timelineRequestEpoch == current.timelineRequestEpoch
@@ -7133,19 +7144,6 @@ class WorkbenchController(
         const val STREAM_FAILED_NOTICE = "EVENTS_FAILED:EVENT_STREAM_FAILED"
         const val MAX_ORGANIZATION_UPDATE_ATTEMPTS = 3
         val APPROVAL_ERROR_CODE = Regex("[A-Za-z0-9_./:-]{1,128}")
-
-        /**
-         * 已经不可能再变成 `VERIFIED` 的附件状态。
-         *
-         * 交接等待只在这几种状态出现时提前结束：继续等到上限没有意义，结果一定是拒绝。
-         * `OUTCOME_UNKNOWN` 也算：它表示上传结果不可确认，不能当作「还在路上」。
-         */
-        val UNSETTLED_ATTACHMENT_STATES = setOf(
-            AttachmentState.RETRYABLE_FAILURE,
-            AttachmentState.TERMINAL_FAILURE,
-            AttachmentState.CANCELLED,
-            AttachmentState.OUTCOME_UNKNOWN,
-        )
 
         /** 沿用最多 30 条媒体显示记录，每项至多 256 KiB 缩略图，总预览字节至多 7.5 MiB。 */
         const val MAX_HISTORY_ATTACHMENT_PREVIEWS = 30

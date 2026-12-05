@@ -1,7 +1,13 @@
 package com.openandroidintelligence.mobile.assistant
 
+import com.openandroidintelligence.conversation.assistant.AssistantAttachmentDto
 import com.openandroidintelligence.conversation.assistant.AssistantNoticeDto
+import com.openandroidintelligence.conversation.assistant.toAssistantDto
 import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
+import com.openandroidintelligence.conversation.state.WorkbenchUiState
+
+internal fun WorkbenchUiState?.assistantComposerAttachments(): List<AssistantAttachmentDto> =
+    this?.composerAttachments.orEmpty().map { it.toAssistantDto() }
 
 /**
  * 文件附件批次的校验与去重（纯函数，便于直接单测）。

@@ -625,7 +625,7 @@ class AssistantBridgeService : Service() {
             turnFileChangesByGeneration = state?.turnFileChangesByGeneration.orEmpty()
                 .mapValues { (_, summary) -> summary.toAssistantDto() },
             recentLiveTurnFileChangeGenerationIds = state?.recentLiveTurnFileChangeGenerationIds.orEmpty(),
-            attachments = if (shared) state?.attachments.orEmpty().map { it.toAssistantDto() } else emptyList(),
+            attachments = state?.takeIf { shared }.assistantComposerAttachments(),
             notice = notice,
             appearance = appearance.toAssistantDto(),
             // 交接结果随状态帧下发：浮层据此决定打开主 App 还是保留自己。

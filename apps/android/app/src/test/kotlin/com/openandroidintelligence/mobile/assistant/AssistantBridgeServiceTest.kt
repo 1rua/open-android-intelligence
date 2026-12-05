@@ -14,6 +14,7 @@ import com.openandroidintelligence.conversation.assistant.AssistantSendReceiptDt
 import com.openandroidintelligence.conversation.assistant.AssistantStateDto
 import com.openandroidintelligence.conversation.assistant.AssistantWireBudget
 import com.openandroidintelligence.conversation.assistant.decodeState
+import com.openandroidintelligence.conversation.assistant.decodeTimeline
 import com.openandroidintelligence.conversation.assistant.toAssistantDto
 import com.openandroidintelligence.conversation.assistant.toDto
 import com.openandroidintelligence.conversation.model.AgentQuestionAction
@@ -142,6 +143,24 @@ class AssistantBridgeServiceTest {
         assertTrue(dto.isImage)
         assertEquals("draft-1", dto.localKey)
         assertEquals(AttachmentLocalState.FAILED.name, dto.localState)
+    }
+
+    @Test fun stateFrameSendsOnlyEditableAttachmentWhileKeepingTheSubmittedImageInTimeline() {
+        val submitted = AttachmentDraft(AttachmentDraftId("draft-a"), "assist-screen.png", "image/png", 1,
+            "0".repeat(64), AttachmentState.VERIFIED)
+        val next = submitted.copy(id = AttachmentDraftId("draft-b"))
+        val row = TimelineEntry("local_message", "user", "", true, 1L, true, null,
+            attachments = listOf(TimelineAttachment(submitted.id.value, submitted.filename, submitted.mediaType)))
+        val state = WorkbenchUiState(attachments = listOf(submitted, next), submittedAttachmentIds = setOf(submitted.id.value))
+        val dto = AssistantStateDto(sessionReady = true, attachments = state.assistantComposerAttachments())
+        val frames = mutableListOf<Message>()
+        sendAssistantStateFrame(TOKEN, dto, listOf(row), null, send = { frames += it }) {
+            error("状态帧发送失败")
+        }
+
+        val decoded = frames.single().decodeStateFrame()
+        assertEquals(listOf("draft-b"), decoded.attachments.map { it.draftId })
+        assertEquals(listOf("draft-a"), decodeTimeline(decoded).single().attachments.map { it.draftId })
     }
 
     @Test fun timelineAttachmentIsNotAnImageForAudioMediaTypes() {

@@ -2,6 +2,7 @@ package com.openandroidintelligence.mobile
 
 import android.app.Application
 import android.content.Context
+import android.webkit.WebView
 import androidx.compose.ui.graphics.toArgb
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
@@ -45,6 +46,15 @@ import kotlinx.coroutines.launch
  * 3. 平台内核（PluginKernel）独立初始化并管理受保护插件与审计。
  */
 class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, PhoneControlOverlayTheme {
+
+    override fun attachBaseContext(base: Context) {
+        super.attachBaseContext(base)
+        val processName = requireNotNull(Application.getProcessName())
+        if (processName != base.packageName) {
+            // 各子进程使用独立目录，避免与主进程争用 WebView 数据锁。
+            WebView.setDataDirectorySuffix(processName)
+        }
+    }
 
     /** User controlled shell appearance, kept outside all Gateway secrets. */
     val appearancePreferences: AppearancePreferences by lazy {
