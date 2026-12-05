@@ -166,6 +166,9 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         val receipt = antigravityHistory?.creationReceipt(sessionId)
         val result = call("dsh/sessionHistory", obj("sessionId" to sessionId, "backend" to backend), transfer = true)
         val records = result.requiredArray("events")
+        if (antigravityHistory != null || backend == "pi") {
+            GatewayLog.protocolEvidence("acp.history.received", mapOf("backend" to backend, "eventCount" to records.size))
+        }
         val history = antigravityHistory?.page(sessionId, receipt, records) ?: RemoteHistoryPage(
             if (backend == "pi") records.withPiHistorySources(sessionId) else records,
             activityKnown = false,

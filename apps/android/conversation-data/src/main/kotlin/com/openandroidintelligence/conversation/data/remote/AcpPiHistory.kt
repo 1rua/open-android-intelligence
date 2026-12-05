@@ -4,7 +4,7 @@ import com.openandroidintelligence.gateway.schema.JsonValue
 
 /** Pi 的 Host 回放只在消息外层标注来源，按当前会话确认后补到正文块。 */
 internal fun List<JsonValue>.withPiHistorySources(sessionId: String): List<JsonValue> {
-    val messagePrefix = "pi-history:${sessionId.removePrefix("pi:")}:"
+    val messagePrefix = acpFoldedHistoryIdPrefix("pi", sessionId)
     return map { record -> record.objectValue().withPiHistorySource(messagePrefix) }
 }
 
@@ -38,7 +38,7 @@ private fun JsonValue.piHistoryRole(): String? = when (requiredText("type")) {
 }
 
 private fun validatePiHistoryId(id: String, messagePrefix: String, sequence: Long?) {
-    if (sequence == null || sequence < 0 || id != "$messagePrefix$sequence") {
+    if (sequence == null || sequence < 0 || !id.hasAcpFoldedHistoryId(messagePrefix)) {
         throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
     }
 }
