@@ -28,7 +28,7 @@ internal class AcpFoldedHistoryOrder(backend: String, sessionId: String) {
 
     /** 让归档和已经存在于本地的旧轮次以同一套序号排列。 */
     fun restore(records: List<JsonValue>): List<JsonValue> {
-        val removed = removedEvents?.takeIf { it > 0L } ?: return records
+        val removed = removedEvents ?: 0L
         return records.map { it.restoreFoldedHistoryOrder(removed) }
     }
 }
@@ -43,9 +43,10 @@ private fun JsonValue.restoreFoldedHistoryOrder(removedEvents: Long): JsonValue 
     val event = envelope.at("event") as? JsonValue.JObject ?: return this
     if (event.text("type") !in foldedHistoryEventTypes) return this
     val sequence = event.number("seq") ?: return this
-    if (sequence !in 0L..(MAX_FOLDED_HISTORY_SEQUENCE - removedEvents)) {
+    if (sequence > MAX_FOLDED_HISTORY_SEQUENCE - removedEvents || (removedEvents > 0L && sequence < 0L)) {
         throw RemoteSessionException("REMOTE_INVALID_RESPONSE")
     }
+    if (removedEvents == 0L) return this
     val stableSequence = JsonValue.JNumber((sequence + removedEvents).toString())
     return envelope.replacingArchiveField("event", event.replacingArchiveField("seq", stableSequence))
 }

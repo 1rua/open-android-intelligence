@@ -256,6 +256,16 @@ class AcpPiHistoryInteropTest {
         }
     }
 
+    @Test fun `Pi 未截断历史中的工具序号超出协议范围时报告格式错误`() = runTest {
+        val user = messageRecord(2, "user", listOf(obj("type" to "text", "text" to "正文")))
+        val tool = obj("type" to "event", "event" to obj(
+            "type" to "tool/call", "seq" to Long.MAX_VALUE, "time" to 0,
+            "data" to obj("turn" to 1, "step" to 1, "callId" to "read", "name" to "read", "arguments" to "{}"),
+        ))
+        assertHistoryFailure(AcpHistoryTestChannel(obj("events" to listOf(user, tool))),
+            ConversationFailureOrigin.LOCAL, "REMOTE_INVALID_RESPONSE")
+    }
+
     @Test fun `Pi 历史中的畸形事件报告格式错误`() = runTest {
         val malformed = listOf(
             JsonValue.JNumber("42"),
