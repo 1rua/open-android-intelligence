@@ -200,23 +200,7 @@ fun resolvePermissionStatus(context: Context, entry: PermissionEntry): Permissio
         return resolveSystemRoleStatus(context, entry.systemRole)
     }
 
-    // 特殊系统访问项（如通知使用权）不能走普通的 checkSelfPermission：
-    // 它们不是运行时权限，Manifest 权限列表为空；状态来自对应的系统服务。
-    if (entry.isSpecialSystemAccess) {
-        return when (entry.id) {
-            "screen_capture" -> if (accessibilityServiceEnabledInSettings(context)) {
-                PermissionStatus.GRANTED
-            } else {
-                PermissionStatus.DENIED
-            }
-            "notification_access" -> if (hasNotificationListenerAccess(context)) {
-                PermissionStatus.GRANTED
-            } else {
-                PermissionStatus.DENIED
-            }
-            else -> PermissionStatus.NOT_REQUIRED
-        }
-    }
+    if (entry.isSpecialSystemAccess) return resolveSpecialSystemAccess(context, entry.id)
 
     // 没有对应 manifest 权限的项直接无需处理（早期系统上的通知）。
     if (entry.manifestPermissions.isEmpty()) {
@@ -233,21 +217,23 @@ fun resolvePermissionStatus(context: Context, entry: PermissionEntry): Permissio
     }
     if (entry.id == "sms" || entry.id == "call_log") return resolveDevicePermissionStatus(context, entry, missingPermissions)
     if (missingPermissions.isEmpty()) return PermissionStatus.GRANTED
+    return resolveOtherRuntimePermission(context, entry.manifestPermissions)
+}
 
-    // 未授予时，区分「还能弹系统框（DENIED）」与「只能去系统设置（BLOCKED）」。
-    // 官方行为：首次询问前 shouldShowRationale 返回 false；被用户拒绝过一次后
-    // 返回 true；用户在弹窗里勾选了「不再询问」或系统隐式判定永久拒绝后又返回 false。
-    //
-    // 因此纯凭 shouldShowRationale 无法把「首次启动（从没问过）」与「永久拒绝」
-    // 分开（两者都是 false）。这里引入轻量会话记录：只有在本会话内已经向用户
-    // 发起过申请、且目前仍不是 GRANTED 时，才把 shouldShowRationale == false
-    // 升级为 BLOCKED（需要跳设置）；从没问过的权限必须保持 DENIED，确保用户第一
-    // 次点「开启」能弹框。
-    val requestedThisSession = entry.manifestPermissions.any { it in requestedInSession }
-    val anyPermanentlyDenied = entry.manifestPermissions.any { perm ->
-        requestedThisSession && !shouldShowRationale(context, perm)
+private fun resolveSpecialSystemAccess(context: Context, entryId: String): PermissionStatus {
+    val granted = when (entryId) {
+        "screen_capture" -> accessibilityServiceEnabledInSettings(context)
+        "notification_access" -> hasNotificationListenerAccess(context)
+        else -> return PermissionStatus.NOT_REQUIRED
     }
-    return if (anyPermanentlyDenied) PermissionStatus.BLOCKED else PermissionStatus.DENIED
+    return if (granted) PermissionStatus.GRANTED else PermissionStatus.DENIED
+}
+
+private fun resolveOtherRuntimePermission(context: Context, permissions: List<String>): PermissionStatus {
+    // 引导中的普通权限继续使用已有的会话记录，短信读取和通话记录用共享判定。
+    val askedThisSession = permissions.any { it in requestedInSession }
+    val blocked = askedThisSession && permissions.any { !shouldShowRationale(context, it) }
+    return if (blocked) PermissionStatus.BLOCKED else PermissionStatus.DENIED
 }
 
 private fun resolveDevicePermissionStatus(
