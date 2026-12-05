@@ -25,6 +25,7 @@ import com.openandroidintelligence.conversation.ports.LocalAttachmentSelection
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.ports.MessageAcceptance
 import com.openandroidintelligence.conversation.ports.MessageBatch
+import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.PendingDelivery
@@ -186,6 +187,36 @@ class WorkbenchAttachmentSubmissionTest {
         assertEquals(listOf(previous), fixture.uploads.released)
         assertEquals(listOf(next), fixture.visibleIds)
         assertEquals(9, fixture.workbench.availableAttachmentSlots)
+    }
+
+    @Test fun queueReceiptKeepsAttachmentsUntilTheAgentAcceptsOrRejects() = runTest {
+        val fixture = openWorkbench()
+        fixture.workbench.editDraft("current turn")
+        fixture.workbench.enqueueDraft()
+        runCurrent()
+        fixture.host.reply = {
+            MessageAcceptance("queued", it.clientMessageId.value, delivery = MessageDeliveryMode.QUEUE, authoritative = false)
+        }
+        val first = fixture.stage("a", verified = true)
+        val firstClient = requireNotNull(fixture.workbench.enqueueDraft(MessageDeliveryMode.QUEUE))
+        runCurrent()
+        assertEquals(MessageDeliveryMode.QUEUE, fixture.host.requests.last().delivery)
+        assertTrue("本地入队不能提前释放暂存", fixture.uploads.released.isEmpty())
+        assertTrue(fixture.visibleIds.isEmpty())
+
+        fixture.host.delivered(firstClient)
+        runCurrent()
+        assertEquals(listOf(first), fixture.uploads.released)
+        assertTrue(fixture.visibleIds.isEmpty())
+
+        val second = fixture.stage("b", verified = true)
+        val secondClient = requireNotNull(fixture.workbench.enqueueDraft(MessageDeliveryMode.QUEUE))
+        runCurrent()
+        assertTrue(fixture.visibleIds.isEmpty())
+        fixture.host.reject(secondClient)
+        runCurrent()
+        assertEquals(listOf(first), fixture.uploads.released)
+        assertEquals(listOf(second), fixture.visibleIds)
     }
 
     @Test fun uploadFailureKeepsTheRetryActionAndOriginalSubmission() = runTest {

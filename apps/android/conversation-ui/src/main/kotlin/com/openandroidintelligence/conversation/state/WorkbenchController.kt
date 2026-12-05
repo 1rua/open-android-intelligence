@@ -4147,20 +4147,9 @@ class WorkbenchController(
                         }
                     }
                     if (acceptance.delivery == com.openandroidintelligence.conversation.ports.MessageDeliveryMode.QUEUE) {
-                        changeSendAtom(target, message.clientMessageId.value) { old ->
-                            old?.copy(
-                                submissionState = LocalSubmissionState.QUEUED,
-                                submissionErrorCode = null,
-                            )
-                        }
+                        changeSendAtom(target, message.clientMessageId.value) { it.withQueueAdmission() }
                         if (activeThreadId == target) {
-                            val queued = com.openandroidintelligence.conversation.ports.PendingDelivery(
-                                clientMessageId = message.clientMessageId,
-                                conversationId = ConversationId(target),
-                                text = message.text,
-                                attachmentCount = remoteIds.size,
-                                state = com.openandroidintelligence.conversation.ports.PendingDeliveryState.QUEUED,
-                            )
+                            val queued = submission.queuedDelivery(target, remoteIds.size)
                             update { state ->
                                 val remainingBatch = state.pendingBatch.filterNot { it.key == entry.key }
                                 val rendered = renderTimeline(remainingBatch).filterNot {
@@ -4168,7 +4157,7 @@ class WorkbenchController(
                                 }
                                 state.copy(
                                     composer = ComposerState.EDITING,
-                                    timeline = if (state.timeline is Loadable.Ready || state.timeline is Loadable.Empty)
+                                    timeline = if (state.timeline.isTimelinePublished())
                                         Loadable.Ready(rendered) else state.timeline,
                                     pendingBatch = remainingBatch,
                                     pendingDeliveries = state.pendingDeliveries.filterNot {
@@ -4177,6 +4166,12 @@ class WorkbenchController(
                                     notice = null,
                                 )
                             }
+                        }
+                        if (!acceptance.authoritative) {
+                            nativePendingSubmissions[submission.clientMessageId] = submission.provisionalAttachments(target, drafts)
+                            settleNativePendingAttachments(target, submission.clientMessageId)
+                            persistCheckpoint()
+                            return@launch
                         }
                     } else if (acceptance.delivery ==
                         com.openandroidintelligence.conversation.ports.MessageDeliveryMode.STEER

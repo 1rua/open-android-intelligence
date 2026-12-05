@@ -5,6 +5,7 @@ import com.openandroidintelligence.conversation.model.AttachmentDraftId
 import com.openandroidintelligence.conversation.model.AttachmentState
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.ComposerState
+import com.openandroidintelligence.conversation.model.ConversationId
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.LocalSendAtom
 import com.openandroidintelligence.conversation.model.LocalSubmissionState
@@ -12,6 +13,8 @@ import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.TimelineAttachment
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
+import com.openandroidintelligence.conversation.ports.PendingDelivery
+import com.openandroidintelligence.conversation.ports.PendingDeliveryState
 import java.util.UUID
 
 internal class VoiceAttempt(var conversationId: String? = null, var requestStarted: Boolean = false)
@@ -35,6 +38,16 @@ internal data class NativePendingSubmission(
     val threadId: String,
     val attachmentIds: List<String>,
     val frozen: FrozenAttachmentSubmission? = null,
+)
+
+/** 入队回执只记录等待投递，不能覆盖先到的确定结果。 */
+internal fun LocalSendAtom?.withQueueAdmission(): LocalSendAtom? = this
+    ?.takeUnless { it.submissionState == LocalSubmissionState.ACCEPTED || it.isDeleted || isConfirmedNotDelivered(it) }
+    ?.copy(submissionState = LocalSubmissionState.QUEUED, submissionErrorCode = null)
+
+internal fun DraftSubmission.queuedDelivery(threadId: String, attachmentCount: Int) = PendingDelivery(
+    clientMessageId = ClientMessageId(clientMessageId), conversationId = ConversationId(threadId),
+    text = text, attachmentCount = attachmentCount, state = PendingDeliveryState.QUEUED,
 )
 
 internal fun DraftSubmission.provisionalAttachments(threadId: String, drafts: Map<String, AttachmentDraft>): NativePendingSubmission =
