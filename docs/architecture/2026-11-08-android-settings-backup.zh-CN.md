@@ -43,15 +43,22 @@
                       "smsScopeMode": "ALL", "smsKeywords": [] } } ] },
     "updates": { "channel": "PREVIEW" },
     "notificationCollection": { "packageIds": [], "fieldAccess": "METADATA", "mode": "ON_DEMAND" },
-    "devicePush": { "scope": { "packageIds": [], "senderAddresses": [], "smsScopeMode": "ALL",
-                    "smsKeywords": [], "notificationContent": true, "smsContent": true },
-                    "retentionHours": 72, "maxEvents": 1000, "maxQueueBytes": 4194304 }
+    "devicePushFilters": { "scope": { "packageIds": ["com.example.mail"], "notificationKeywords": ["提醒"],
+                           "senderAddresses": [], "smsScopeMode": "ALL", "smsKeywords": [] },
+                           "retentionHours": 72, "maxEvents": 1000, "maxQueueBytes": 4194304 }
   }
 }
 ```
 
 每个节都可缺失：缺失表示「这份文件不涉及该项」，导入时保持本机现值。旧版本导出的文件
 因此不会把新版本设置清空。
+
+新版将通知关键词和推送范围一并写入 `devicePushFilters`。只认识 `devicePush` 的旧版会按未知节规则
+跳过新版推送节，避免遗漏关键词而扩大通知范围。新版同样将旧 `devicePush` 按未知节处理。两版都使用
+`schemaVersion` 1，继续恢复各自认识的其他设置节。
+
+导出与导入共用整份 UTF-8 JSON 文件的 2 MiB 上限。导入分块读取，导出超限时在打开输出流前报错。
+推送配置中的关键词仍按原有规则保存。
 
 ### 为什么用摘要键
 
@@ -73,7 +80,7 @@
 | capabilities | `PairingGrantStateHolder` | 每项能力的授权模式与读取范围（不含总开关） |
 | updates | `AppUpdatePreferences` | 正式版/预览版渠道 |
 | notificationCollection | `NotificationPolicyPort` | 包名白名单、字段访问、投递模式（不含读取授权） |
-| devicePush | `DevicePushRuntime` | 范围、内容开关、保留与容量（不含推送总开关与登录态） |
+| devicePushFilters | `DevicePushRuntime` | 通知应用与关键词、短信筛选、保留与容量（不含推送总开关与登录态） |
 
 不在范围内：会话历史、消息、附件与媒体文件、Core 服务端配置、插件安装包。
 
@@ -95,8 +102,7 @@
 1. `SettingsBackupCodec.decode` 校验外层结构、版本与字段类型；
    `SettingsBackupSections.decode` 校验每个节的取值（枚举闭集、毫秒范围、地址合法性、
    ID 唯一性）。任何一处失败都整份拒绝，不做部分导入。
-   **不设条数上限**：导入侧的上限必须与导出侧一致，否则用户导出的文件会读不回来；
-   导出本身没有任何条数限制，因此导入也不限制。只校验每条自身的合法性。
+   文件大小校验与各节的条目校验独立。各节沿用对应设置的校验规则。
 2. 写入前对每类权威取快照（外观、通知开关、合并偏好全部键值、预填地址、Agent 选择、
    更新渠道、通知策略快照、推送配置、能力策略、会话组织）。
 3. 按固定顺序写入；每一步都先比较现值，相同即跳过，因此重复导入同一份文件是幂等的。

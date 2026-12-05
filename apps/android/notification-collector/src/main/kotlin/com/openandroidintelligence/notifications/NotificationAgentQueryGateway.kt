@@ -3,6 +3,7 @@ package com.openandroidintelligence.notifications
 import com.openandroidintelligence.core.model.NotificationCaptureResult
 import com.openandroidintelligence.core.model.NotificationCaptureStatus
 import com.openandroidintelligence.core.model.NotificationCollector
+import com.openandroidintelligence.core.model.NotificationCollectionPolicyV1
 import com.openandroidintelligence.core.model.NotificationFieldAccess
 import com.openandroidintelligence.core.model.NotificationRecordV1
 import com.openandroidintelligence.core.model.OnDemandNotificationRead
@@ -98,18 +99,16 @@ class NotificationAgentQueryGateway(
         snapshot: NotificationAuthoritySnapshot,
     ): NotificationCaptureResult {
         val filter = request.filter
-        val hasAllowlist = snapshot.policy.mode == NotificationRuleMode.ALLOWLIST
-        val packages = if (filter.packageIds.isEmpty() && hasAllowlist) snapshot.policy.packageIds
-        else filter.packageIds.filter { matches(snapshot, it) }
+        val packages = snapshot.policy.packagesInReadScope(filter.packageIds)
         // 采集器会把空包列表视作无请求级筛选。空交集必须直接完成。
-        if (packages.isEmpty() && (hasAllowlist || filter.packageIds.isNotEmpty())) {
+        if (packages?.isEmpty() == true) {
             return NotificationCaptureResult(emptyList(), policyRevision = request.policyRevision)
         }
         val source = collector() ?: return failed("NOTIFICATION_LISTENER_UNAVAILABLE", request.policyRevision)
         return source.captureOnDemand(
             OnDemandNotificationRead(
                 request.operationId, request.policyRevision, request.limit,
-                packages, filter.receivedAfterEpochMs, filter.textQuery,
+                packages.orEmpty(), filter.receivedAfterEpochMs, filter.textQuery,
             ),
         )
     }
@@ -137,13 +136,6 @@ class NotificationAgentQueryGateway(
         }
     }
 
-    private fun matches(snapshot: NotificationAuthoritySnapshot, packageName: String): Boolean = when (
-        snapshot.policy.mode
-    ) {
-        NotificationRuleMode.ALLOWLIST -> packageName in snapshot.policy.packageIds
-        NotificationRuleMode.DENYLIST -> packageName !in snapshot.policy.packageIds
-    }
-
     private fun filterCaptured(
         request: NotificationAgentQueryRequest,
         snapshot: NotificationAuthoritySnapshot,
@@ -154,7 +146,7 @@ class NotificationAgentQueryGateway(
             .filter { record ->
                 val id = record.metadata?.packageName
                 if (id == null) filter.packageIds.isEmpty()
-                else matches(snapshot, id) && (filter.packageIds.isEmpty() || id in filter.packageIds)
+                else snapshot.policy.permitsPackage(id) && (filter.packageIds.isEmpty() || id in filter.packageIds)
             }
             .map { record ->
                 if (record is NotificationRecordV1.Upsert && filter.fieldAccess == NotificationFieldAccess.METADATA) {
@@ -185,4 +177,16 @@ class NotificationAgentQueryGateway(
         val result: NotificationCaptureResult,
         val authorizationRevision: ULong,
     )
+}
+
+/** 空列表表示没有可读应用，null 表示沿用排除名单且无额外包名筛选。 */
+fun NotificationCollectionPolicyV1.packagesInReadScope(requested: List<String>): List<String>? = when {
+    requested.isNotEmpty() -> requested.filter(::permitsPackage)
+    mode == NotificationRuleMode.ALLOWLIST -> packageIds
+    else -> null
+}
+
+private fun NotificationCollectionPolicyV1.permitsPackage(packageName: String): Boolean = when (mode) {
+    NotificationRuleMode.ALLOWLIST -> packageName in packageIds
+    NotificationRuleMode.DENYLIST -> packageName !in packageIds
 }

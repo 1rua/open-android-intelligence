@@ -16,7 +16,7 @@ import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.notifications.ImmediateNotificationAppPickerEntry
 import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
 import com.openandroidintelligence.mobile.push.NotificationPushSection
-import com.openandroidintelligence.mobile.push.PushKind
+import com.openandroidintelligence.mobile.push.PushSettingsControl
 import com.openandroidintelligence.mobile.push.SmsPushSection
 import com.openandroidintelligence.mobile.push.rememberPushSettings
 import com.openandroidintelligence.mobile.settings.SectionLabel
@@ -102,10 +102,13 @@ private fun BuiltInPushConfiguration(group: BuiltInDeviceCapability, presentatio
     val current = settings.configuration ?: return
     when (group) {
         BuiltInDeviceCapability.NOTIFICATION -> NotificationPushSection(
-            current, push.targetDirectory, settings.saving, settings.save, presentation, saveFailed = settings.failedKind == PushKind.NOTIFICATION,
+            current, push.targetDirectory, settings.saving, settings.save, presentation,
+            saveFailed = settings.failedControl == PushSettingsControl.NOTIFICATION_SECTION,
+            appPickerSaveFailed = settings.failedControl == PushSettingsControl.NOTIFICATION_APPS,
         )
         BuiltInDeviceCapability.SMS -> SmsPushSection(
-            current, push.targetDirectory, settings.saving, settings.save, saveFailed = settings.failedKind == PushKind.SMS,
+            current, push.targetDirectory, settings.saving, settings.save,
+            saveFailed = settings.failedControl == PushSettingsControl.SMS_SECTION,
         )
         BuiltInDeviceCapability.SCREEN, BuiltInDeviceCapability.CALL -> Unit
     }

@@ -43,7 +43,7 @@
 
 总开关关闭时一次关闭页面对应的底层能力，并保留所选模式。重新开启时恢复该模式。屏幕读取和截图固定走只读策略，控制按页面模式单独裁决。短信查询固定走只读策略，发送按页面模式单独裁决。安装实例一次提交同页的策略映射。
 
-原生屏幕请求以同一份安装授权快照裁决模式、允许范围和版本。手动确认绑定发起确认时的版本。操控在写入派发记录和复核系统目标后再次检查授权，切档后旧请求在尚未调用系统时以未执行结束。
+原生屏幕请求以同一份安装授权快照裁决模式、允许范围和版本。手动确认绑定发起确认时的版本。操控在写入派发记录和复核系统目标后，将最后一次授权复核与 Android 动作提交放在同一安装授权锁内。切档先提交时，旧请求以未执行结束。系统结果回调与动作后观察在锁外完成。
 
 | 页面 | 顶部「已开启」条件 | 底部权限入口 |
 | --- | --- | --- |
@@ -79,6 +79,7 @@ Agent 可按需读取收件箱短信，使用请求级筛选。读取结果和�
 
 - 通知和短信各有独立的主动推送开关，默认关闭。关闭时隐藏筛选配置和目标区，保留已选配置。
 - 通知推送使用自身的应用白名单，页面只显示选择入口与数量。不选应用时不采集推送事件。应用命中且标题或正文命中任一关键词时推送，匹配忽略大小写。关键词列表为空时推送已选应用的全部通知。
+- 推送设置保存失败时，原设置区显示「失败」（Failed）。通知应用勾选失败时，提示显示在原应用选择器中，勾选和计数仍显示已保存的值。设置写入遇到 I/O 故障时，只有重新验证磁盘仍保存着完整原账本，当前运行时才允许查看原配置和再次保存。推送暂停到配置实际保存成功。提交结果不明、外部写入冲突或派发账本写入失败时，当前运行时继续封闭敏感操作。
 - 短信推送在「全部」「关键词」「电话号码」中单选。「全部」隐藏输入区，其他模式仅显示对应标签输入区。显式选择关键词或电话号码且列表为空时无匹配。
 - 关键词与电话号码共用单行输入框和「添加」操作。一次添加一条，去除首尾空白、忽略空白输入并去重。标签可单条删除。
 - 通知和短信事件始终包含正文。能力总开关关闭时暂停相应采集、投递和取件，已配置的筛选和目标仍保留。开启后仍按真实系统权限、配置授权代次及精确目标校验。
@@ -90,7 +91,7 @@ Agent 可按需读取收件箱短信，使用请求级筛选。读取结果和�
 - 手机断网时已展开分支标为离线，已选目标仍可移除。新增目标前核对当前账号、网络与 Host 状态。恢复网络后重新核对已展开分支。
 - 每类推送可以同时选择多个 Host 的多个 Agent。每个 Host 下的同一个 Agent 最多选一个会话，选择另一个会话即替换该 Agent 的选中项。配置层按稳定身份校验该约束。
 - 每次投递精确寻址已选会话。离线保留原配置及仍有资格的待确认投递，回到相同可信目标才恢复投递。已排队内容绑定原目标，配置变更、撤销或身份不符按现有授权规则处理。
-- `prepared` 持久化原投递标识，写入 `dispatched` 后才可提交会话引用。进程在派发记录生效前中断，或本机 RPC 明确报告未发帧时，恢复后以同一标识重新核验授权和目标并尝试。ACP Host 明确拒绝被占用的会话时，等释放后沿用原标识。已派发或结果未知时，只核对原回执，直到原确认或到期。ACP 固定上游提供最多 100 条的工作区会话目录，超出该窗口的已选会话保留原配置和待投递记录，在到期前继续等待可核验的目录结果。
+- `prepared` 持久化原投递标识，写入 `dispatched` 后才可提交会话引用。进程在派发记录生效前中断、本机 RPC 证实引用未发帧，或 Codex 在 `thread/resume` 准备阶段断线时，恢复后以同一标识重新核验授权和目标并尝试。ACP Host 明确拒绝被占用的会话时，等释放后沿用原标识。提交引用后结果未知时只核对原回执，直到原确认或到期。ACP 固定上游提供最多 100 条的工作区会话目录，超出该窗口的已选会话保留原配置和待投递记录，在到期前继续等待可核验的目录结果。
 - 固定版 Remote Server 为每个 Client 设备保留一条数据链路。手机首次展开在线 Host 时，在当前账号下以 Virtual Host 的有效设备票据通过 `register-owned-role` 登记推送专用 Client。已有有效 Virtual Host 的用户可沿用当前登录。专用 Client 顺序访问多个 Host，每次查目录或投递后释放连接。Host 须达到固定上游的多 Client 版本门槛 `0.2.15`。目录请求失败在对应分支显示「不可用」。
 - 发送连接请求前，专用 Client 在控制握手完成后再次核验 Host 在线版本和公钥。固定版服务端的连接请求只携带 Host 标识和传输方式。Host 在最后一次核验后降级重连时，要彻底防止替换其他 Client，仍需要服务端在受理连接时原子校验版本。
 - 推送 Client 使用普通 Remote Client 的账号权限，独立密钥、设备访问与续期票据、Host 公钥绑定以及账号代次受本机加密凭据仓保护。账号级登录票据只用于现有登录登记流程。退出或切换账号停止在途推送，并原子清除专用 Client 的本机票据和 Host 公钥绑定。安装密钥加密保留，供同账号下次登记同一个设备。账号设备列表仍可查看或撤销该设备；服务端撤销该设备后，使用同一设备 ID 的连接与续期失败，原目标和队列继续绑定原身份。
@@ -145,6 +146,7 @@ Agent 可按需读取收件箱短信，使用请求级筛选。读取结果和�
 | 通用详情权限用途 | 读取本机短信内容供助手查询。不授权时短信能力不可用，其他功能不受影响。<br>通过用户明确授权的 SIM 卡发送短信。不授权时短信发送不可用，其他功能不受影响。<br>核验本次短信明确选择的 SIM 卡在确认前后保持一致，避免使用默认卡或已更换的卡发送。<br>读取本机通话记录供助手查询。不授权时通话记录能力不可用。<br>读取新到通知的内容供助手处理。需要先在系统「通知使用权」里允许本应用。<br>读取屏幕内容、执行点按等操作，并在开启后按需截取屏幕画面。必须在系统无障碍设置里开启本应用的服务。<br>读取屏幕内容并执行点按等操作。必须在系统无障碍设置里开启本应用的服务。<br>仅当无障碍截图不可用、且你明确同意时才需要。每次屏幕共享会话都要单独确认。<br>当前系统不支持无障碍截图，只能通过系统屏幕共享授权截图。每次会话都要单独确认。 | Lets your assistant read SMS messages on this phone. Without this permission, SMS reading is unavailable and other features still work.<br>Sends SMS using a SIM card you authorize. Without this permission, SMS sending is unavailable and other features still work.<br>Checks that the selected SIM card is the same before and after confirmation, so the request does not use the default or a replaced card.<br>Lets your assistant read the call history on this phone. Without this permission, call history is unavailable.<br>Lets your assistant read new notifications. First grant this app notification access in system settings.<br>Reads screen content, performs actions such as taps and captures the screen when enabled. Turn on this app’s service in accessibility settings.<br>Reads screen content and performs actions such as taps. Turn on this app’s service in accessibility settings.<br>Only needed when accessibility screenshots are unavailable and you explicitly agree. Confirm each screen sharing session.<br>This system cannot take accessibility screenshots. Capture requires system screen sharing permission. Confirm each session. |
 | 通用详情权限恢复指引 | 通知使用权已开启但监听服务尚未连接，请回到通知使用权设置确认已开启<br>无法自动打开无障碍设置。请手动进入：系统设置 → 无障碍 → 已下载的服务 / 已安装的应用 → 找到本应用 → 开启，并确认服务显示「已连接」。<br>无法自动打开通知使用权设置。请手动进入：系统设置 → 通知 → 通知使用权（或「设备和应用通知」→ 特殊访问权限）→ 找到本应用 → 允许。<br>屏幕共享需要一次系统授权。请在应用内重新点击「屏幕共享」发起；若系统未提供录屏服务，无障碍截图仍是可用路径。<br>无法自动申请该权限。请手动进入：系统设置 → 应用 → 本应用 → 权限 → 允许%1$s。 | Notification access is on, but the listener is disconnected. Check that notification access is enabled in system settings.<br>Could not open accessibility settings. In system settings, go to Accessibility → Downloaded services or Installed apps → this app. Turn on the service and check that it shows as connected.<br>Could not open notification access settings. In system settings, go to Notifications → Notification access, or Device and app notifications → Special access. Allow notification access for this app.<br>Screen sharing needs system approval. Tap Screen sharing in the app to request it again. If the system has no screen recording service, accessibility screenshots can still be used.<br>Could not request this permission. In system settings, go to Apps → this app → Permissions and allow %1$s. |
 | 备份恢复预览中的通知项目 | 通知读取范围（N 个应用） | Notification reading scope (N apps) |
+| 设置备份导出超过文件上限 | 导出失败：备份文件超过 %1$s MiB。 | Export failed: The backup file exceeds %1$s MiB. |
 | 手动发送确认 | 确认发送短信／收件人／SIM 订阅号／正文 | Confirm SMS / Recipient / SIM subscription ID / Message |
 | 首次授权取件 | 授权此设备读取这个目标的推送／来访设备指纹／主机指纹／主机／Agent／工作区／会话／未命名 | Allow this device to read deliveries for this target / Recipient fingerprint / Host fingerprint / Host / Agent / Workspace / Session / Unnamed |
 

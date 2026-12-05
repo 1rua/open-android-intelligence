@@ -143,6 +143,7 @@ NativeNotificationBridgeTest
 
 [plugins]
 RemoteBackgroundAuthorityTest
+RemoteEmptyNotificationReceiptTest
 SmsSendOutcomeHostBusTest
 SmsSendPluginHostTest
 BuiltInCapabilitiesTest
@@ -168,6 +169,7 @@ ScreenCaptureGrantRoutingTest
 PushTargetTreeTest
 RemotePushTargetDirectoryTest
 RemotePushAcpDeliveryTest
+RemotePushCodexDeliveryTest
 RemotePushChannelAccessTest
 RemotePushTransportTest
 RemotePushRecipientAuthorizationTest

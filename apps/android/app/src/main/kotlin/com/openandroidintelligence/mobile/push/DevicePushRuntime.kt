@@ -53,7 +53,7 @@ class DevicePushRuntime(
     }
 
     fun snapshot(): PushSnapshot = synchronized(lock) {
-        checkHealthy()
+        journal.checkConfigurationAvailable()
         snapshotLocked()
     }
 
@@ -62,9 +62,10 @@ class DevicePushRuntime(
         val notifyCleanup: Boolean
         val snapshot: PushSnapshot
         synchronized(lock) {
-            checkHealthy()
+            journal.checkConfigurationAvailable()
             check(expectedConfiguration == null || expectedConfiguration == state.configuration) { "PUSH_CONFIGURATION_CHANGED" }
             val nextConfig = configuration.frozen()
+            val configurationChanged = nextConfig != state.configuration
             val now = now()
             val remoteRevocations = mutableListOf<Pair<PushEndpoint, String>>()
             var revoked = 0L
@@ -85,14 +86,14 @@ class DevicePushRuntime(
             var next = state.copy(configuration = nextConfig, events = events, revokedDeliveries = state.revokedDeliveries + revoked,
                 smsCursor = state.smsCursor,
                 revocations = mergeRevocations(state.revocations, remoteRevocations),
-                remoteRecipients = if (nextConfig == state.configuration) state.remoteRecipients else emptyMap(),
-                authorizationGeneration = if (nextConfig == state.configuration) state.authorizationGeneration else nextAuthorizationGeneration())
+                remoteRecipients = if (configurationChanged) emptyMap() else state.remoteRecipients,
+                authorizationGeneration = if (configurationChanged) nextAuthorizationGeneration() else state.authorizationGeneration)
             next = prune(next, now)
             // Never silently evict unacknowledged data to save a smaller capacity setting.
             require(next.events.size <= nextConfig.maxEvents && queueBudgetSize(next) <= nextConfig.maxQueueBytes) {
                 "PUSH_CAPACITY_BELOW_CURRENT_USAGE"
             }
-            if (next != state) commit(next)
+            if (next != state) commitConfiguration(next, configurationChanged)
             cancellations = active.filter { !authorized(it.delivery, it.loginEpoch, it.readAuthorizationRevision) }
             snapshot = snapshotLocked()
             notifyCleanup = state.revocations.isNotEmpty()
@@ -453,6 +454,15 @@ class DevicePushRuntime(
 
     private fun now() = journal.now()
     private fun commit(next: PushStoredState) = journal.commit(next)
+
+    private fun commitConfiguration(next: PushStoredState, configurationChanged: Boolean) {
+        if (configurationChanged) {
+            journal.commitConfiguration(next)
+        } else {
+            checkHealthy()
+            commit(next)
+        }
+    }
 
     private fun snapshotLocked() = PushSnapshot(
         state.configuration.frozen(), state.revision, loggedIn, state.events.size,

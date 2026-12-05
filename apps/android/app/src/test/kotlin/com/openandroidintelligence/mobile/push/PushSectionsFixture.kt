@@ -28,8 +28,11 @@ internal fun PushSectionsTestContent(
         verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
     ) {
         NotificationPushSection(configuration, directory, settings.saving, settings.save, presentation,
-            saveFailed = settings.failedKind == PushKind.NOTIFICATION,
+            saveFailed = settings.failedControl == PushSettingsControl.NOTIFICATION_SECTION,
+            appPickerSaveFailed = settings.failedControl == PushSettingsControl.NOTIFICATION_APPS,
         )
-        SmsPushSection(configuration, directory, settings.saving, settings.save, saveFailed = settings.failedKind == PushKind.SMS)
+        SmsPushSection(configuration, directory, settings.saving, settings.save,
+            saveFailed = settings.failedControl == PushSettingsControl.SMS_SECTION,
+        )
     }
 }

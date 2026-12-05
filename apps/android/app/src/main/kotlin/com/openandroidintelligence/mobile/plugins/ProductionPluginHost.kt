@@ -27,9 +27,6 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 
-private val recordReadPrimitives = setOf("kernel.notifications.read", "kernel.call-log.read", "kernel.sms.read")
-
-
 /** Installed code is reverified once before registration; invocations use immutable verified bytes. */
 class ProductionPluginHost(private val context: Context, private val grants: PairingGrantStateHolder,
     private val trustMode: DeveloperTrustMode, val nativeLoader: NativePluginLoader, private val installationId: String,
@@ -751,6 +748,7 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
             return background
         }
         val requireRunMode = { currentRunMode { throw CapabilityDenied("BACKGROUND_PERMISSION_REQUIRED") } }
+        val notificationDelivery = prepareNotificationDelivery(entry, binding, isBackground, recordStoredJobResultCheck)
         val smsDispatch = beforeSystemEffect?.takeIf { entry.isSmsSend }?.let { SmsSendDispatchAuthorization(it, requireSmsRequestCurrent) }
         val previous = activeAuthorization.get()
         val scope = authorizationScope(entry, parameters)
@@ -761,6 +759,7 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
         return try {
             val output = invokeRemoteKernel(entry, parameters, invocation, beforeInvocation, ::currentRunMode)
             requireRemoteAuthorization(correlationId, entry, parameters, binding, controlDigest)
+            notificationDelivery?.invoke(parameters, output)
             output
         } finally { if (previous == null) activeAuthorization.remove() else activeAuthorization.set(previous) }
     }
@@ -785,52 +784,18 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
         }
     }
 
-    /** 保留读取时的许可范围，交付时用已核实归属的当前连接复核。 */
+    /** 通知查询在取得输出后登记复核，其余读取在派发前直接登记。 */
     internal fun remoteReadContentCheck(entry: VerifiedCapability, initialBinding: RemoteCapabilityBinding,
         isBackground: () -> Boolean): ((RemoteCapabilityBinding) -> Unit)? {
-        val pluginId = entry.identity.pluginId
-        val primitives = entry.primitives.intersect(recordReadPrimitives)
-        if (primitives.isEmpty()) return null
-        val revision = grants.currentKernelGrant(initialBinding.id)?.revision ?: throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
-        val selection = selector.select(entry.key, initialBinding.id)
-        fun notificationScope() = if ("kernel.notifications.read" in primitives) {
-            NotificationControlRegistry.policyPort().snapshot().let { Triple(it.installed, it.granted, it.revision) }
-        } else null
-        val sourceScope = notificationScope()
-        val revoked = java.util.concurrent.atomic.AtomicBoolean(false)
-        return { deliveryBinding ->
-            if (revoked.get()) throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
-            // 连接状态与本机撤权分别核对。同主体后继连接仍可重新检查许可。
-            if (!deliveryBinding.isCurrent()) throw CapabilityDenied("REMOTE_AUTHORIZATION_CHANGED")
-            val grant = grants.currentKernelGrant(deliveryBinding.id) ?: throw CapabilityDenied("REMOTE_AUTHORIZATION_CHANGED")
-            try {
-                if (grant.revision != revision || kernel.isEmergencyStopped() ||
-                    !isEnabled(pluginId) || entry !in entries(pluginId) || !capabilityPolicy(pluginId, entry.key).enabled ||
-                    selection.identity != entry.identity || selector.select(entry.key, deliveryBinding.id) != selection) {
-                    throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
-                }
-                if (isBackground() && !allowsRemoteBackground(entry, grant)) {
-                    throw CapabilityDenied("BACKGROUND_PERMISSION_REQUIRED")
-                }
-                requireRecordProviders(primitives)
-                if (notificationScope() != sourceScope) throw CapabilityDenied("POLICY_REVISION_STALE")
-                if (grants.state.value?.revision != revision) {
-                    throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
-                }
-            } catch (failure: Exception) {
-                // 已拒绝的历史正文不能在系统权限恢复后重新出现。
-                revoked.set(true)
-                throw failure
-            }
-            if (!deliveryBinding.isCurrent()) throw CapabilityDenied("REMOTE_AUTHORIZATION_CHANGED")
-        }
+        if (entry.requiresNotificationResultCheck() || entry.recordReadPrimitives().isEmpty()) return null
+        return RemoteReadContentDelivery(this, grants, entry, initialBinding, isBackground).contentCheck()
     }
 
-    private fun requireRecordProviders(primitives: Set<String>) {
-        for (primitive in primitives) {
-            val provider = KernelPrimitiveRegistry.provider(primitive) ?: throw CapabilityDenied("PROVIDER_UNAVAILABLE")
-            provider.availability()?.let { throw CapabilityDenied(it) }
-        }
+    private fun prepareNotificationDelivery(entry: VerifiedCapability, binding: RemoteCapabilityBinding,
+        isBackground: () -> Boolean, register: (((RemoteCapabilityBinding) -> Unit) -> Unit)?): ((JsonValue, ByteArray) -> Unit)? {
+        if (register == null || !entry.requiresNotificationResultCheck()) return null
+        val delivery = RemoteReadContentDelivery(this, grants, entry, binding, isBackground)
+        return { parameters, output -> register(delivery.notificationResult(parameters, output)) }
     }
 
     fun remoteEmergencyStopped(): Boolean = kernel.isEmergencyStopped()
@@ -876,7 +841,7 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
     internal fun permitsStoredJobResult(call: KernelCallContext, entry: VerifiedCapability, subject: RemoteBackgroundSubject,
         readScope: StoredJobReadScope?): Boolean = runCatching {
         val selection = selector.select(entry.key, call.pairingId)
-        val primitives = entry.primitives.intersect(recordReadPrimitives)
+        val primitives = entry.recordReadPrimitives()
         fun requireCurrentSource(pairingId: String) {
             if (selection.identity != entry.identity || selector.select(entry.key, pairingId) != selection.copy(pairingId = pairingId) ||
                 entry !in entries(entry.identity.pluginId)) throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")

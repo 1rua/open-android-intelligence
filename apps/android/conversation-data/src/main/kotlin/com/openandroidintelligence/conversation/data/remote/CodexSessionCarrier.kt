@@ -23,8 +23,10 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
             SessionCapability.MODEL_SELECTION, SessionCapability.EFFORT_SELECTION, SessionCapability.RENAME,
             SessionCapability.ARCHIVE, SessionCapability.UNARCHIVE, SessionCapability.SESSION_TASKS,
             SessionCapability.AGENT_TEAMS, SessionCapability.PERMISSION_PRESETS) else emptySet()
-    private suspend fun call(method: String, params: JsonValue.JObject, transfer: Boolean = false): JsonValue =
-        wire.call(obj("method" to method, "params" to params), transfer)
+    private suspend fun call(
+        method: String, params: JsonValue.JObject, transfer: Boolean = false,
+        beforeDispatch: (suspend () -> Unit)? = null,
+    ): JsonValue = wire.call(obj("method" to method, "params" to params), transfer, beforeDispatch = beforeDispatch)
 
     private suspend fun all(method: String, extra: List<Pair<String, Any?>> = emptyList()): List<JsonValue> {
         val rows = mutableListOf<JsonValue>()
@@ -98,13 +100,25 @@ class CodexSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSessio
     override fun follow(sessionId: String): Flow<JsonValue> =
         wire.stream({ id -> obj("streamId" to id, "threadId" to sessionId) })
 
-    override suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?): JsonValue {
+    override suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?): JsonValue =
+        sendPrompt(sessionId, content, model)
+
+    override suspend fun dispatchPrompt(
+        sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?,
+        beforeDispatch: suspend () -> Unit,
+    ): JsonValue = sendPrompt(sessionId, content, model, beforeDispatch)
+
+    private suspend fun sendPrompt(
+        sessionId: String, content: List<JsonValue>, model: RemoteModelSelection?,
+        beforeDispatch: (suspend () -> Unit)? = null,
+    ): JsonValue {
         val readOrder = permissionPresets.beginRead()
         val resumed = call("thread/resume", obj("threadId" to sessionId))
         permissionPresets.recordRead(sessionId, codexPermissionPreset(resumed), readOrder)
         val params = listOf("threadId" to sessionId, "input" to content) + listOfNotNull(
             model?.key?.modelId?.let { "model" to it }, model?.effortId?.let { "effort" to it })
-        return call("turn/start", obj(*params.toTypedArray()), transfer = content.any { it.text("type") == "image" })
+        return call("turn/start", obj(*params.toTypedArray()), transfer = content.any { it.text("type") == "image" },
+            beforeDispatch = beforeDispatch)
     }
 
     override suspend fun readQuickControlSnapshot(sessionId: String): SessionQuickControlSnapshot =

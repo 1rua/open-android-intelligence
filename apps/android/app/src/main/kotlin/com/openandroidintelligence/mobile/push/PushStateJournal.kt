@@ -9,8 +9,9 @@ internal class PushStateJournal(
     val lock = Any()
     var state = store.load()
         private set
-    var healthy = true
-        private set
+    private var available = true
+    private var configurationRetryPending = false
+    val healthy get() = available && !configurationRetryPending
     private val startedElapsed = clock.elapsedMs()
     private val startedEpoch = maxOf(clock.epochMs(), state.observedAtEpochMs)
 
@@ -20,13 +21,29 @@ internal class PushStateJournal(
     )
 
     fun commit(next: PushStoredState) {
-        var committed = false
+        state = writeOrClose { store.save(state.revision, next) }
+    }
+
+    fun commitConfiguration(next: PushStoredState) {
+        val result = writeOrClose { store.saveConfiguration(state, next) }
+        if (result.isFailure) {
+            // 已验证的原账本可供设置页读取，推送仍暂停到实际保存成功。
+            configurationRetryPending = true
+            onWriteFailure()
+        }
+        state = result.getOrThrow()
+        configurationRetryPending = false
+    }
+
+    private inline fun <T> writeOrClose(write: () -> T): T {
+        var completed = false
         try {
-            state = store.save(state.revision, next)
-            committed = true
+            val result = write()
+            completed = true
+            return result
         } finally {
-            if (!committed) {
-                healthy = false
+            if (!completed) {
+                available = false
                 onWriteFailure()
             }
         }
@@ -34,5 +51,9 @@ internal class PushStateJournal(
 
     fun checkHealthy() {
         if (!healthy) throw PushStateUnavailable()
+    }
+
+    fun checkConfigurationAvailable() {
+        if (!available) throw PushStateUnavailable()
     }
 }

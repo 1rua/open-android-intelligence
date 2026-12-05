@@ -6,6 +6,7 @@ import com.openandroidintelligence.gateway.schema.JsonValue
 import com.openandroidintelligence.kernel.SmsScopeMode
 import com.openandroidintelligence.encrypted.store.AesGcmEncryptedBlobStore
 import com.openandroidintelligence.encrypted.store.AndroidKeystoreOutboxKeyProvider
+import com.openandroidintelligence.encrypted.store.EncryptedBlobCorrupted
 import com.openandroidintelligence.encrypted.store.EncryptedOutboxPersistence
 import com.openandroidintelligence.encrypted.store.FileEncryptedOutboxPersistence
 import java.io.ByteArrayInputStream
@@ -13,11 +14,13 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.io.IOException
 import java.security.KeyStore
 import java.security.MessageDigest
 import javax.crypto.SecretKey
+import kotlinx.coroutines.CancellationException
 
-class PushStateUnavailable : IllegalStateException("PUSH_STATE_UNAVAILABLE")
+class PushStateUnavailable(cause: Throwable? = null) : IllegalStateException("PUSH_STATE_UNAVAILABLE", cause)
 class PushStateWriterConflict : IllegalStateException("PUSH_STATE_WRITER_CONFLICT")
 
 /** Reuses the existing AES-256-GCM envelope and fsync/rename ciphertext persistence. */
@@ -42,14 +45,67 @@ class EncryptedPushStateStore(
 
     internal fun save(expectedRevision: Long, next: PushStoredState): PushStoredState = synchronized(lock) {
         if (load().revision != expectedRevision) throw PushStateWriterConflict()
+        write(expectedRevision, next).getOrThrow()
+    }
+
+    /** 仅当设置写入明确未提交时返回失败结果。无法验证的结果与写入冲突直接抛出。 */
+    internal fun saveConfiguration(previous: PushStoredState, next: PushStoredState): Result<PushStoredState> = synchronized(lock) {
+        val expected = PushStateCodec.encode(previous)
+        try {
+            val matches = persistedMatches(expected)
+            if (matches == false || (matches == null && previous != PushStoredState(installationId))) {
+                throw PushStateWriterConflict()
+            }
+            write(previous.revision, next, expected.takeIf { matches == true })
+        } finally { expected.fill(0) }
+    }
+
+    private fun persistedMatches(expected: ByteArray): Boolean? {
+        val bytes = readAuthenticatedBytes() ?: return null
+        // 比较完整的持久状态，包括依赖写盘顺序的派发进度和展示名称。
+        return try { bytes.contentEquals(expected) } finally { bytes.fill(0) }
+    }
+
+    private fun readAuthenticatedBytes(): ByteArray? = try {
+        blob.readPlaintext()
+    } catch (failure: IOException) {
+        throw PushStateUnavailable(failure)
+    } catch (failure: EncryptedBlobCorrupted) {
+        throw PushStateUnavailable(failure)
+    } catch (failure: SecurityException) {
+        throw PushStateUnavailable(failure)
+    }
+
+    private fun persist(bytes: ByteArray, verifiedPrevious: ByteArray?): Result<Unit> = try {
+        Result.success(blob.writePlaintext(bytes))
+    } catch (failure: IOException) {
+        failWrite(verifiedPrevious, failure)
+    } catch (failure: IllegalStateException) {
+        // 文件适配器用 IllegalStateException 报告原子替换失败，取消和加密错误仍封闭。
+        if (failure is CancellationException || failure is EncryptedBlobCorrupted) throw failure
+        failWrite(verifiedPrevious, failure)
+    }
+
+    private fun failWrite(verifiedPrevious: ByteArray?, failure: Exception): Result<Unit> {
+        if (verifiedPrevious == null) throw failure
+        val unchanged = try {
+            persistedMatches(verifiedPrevious) == true
+        } catch (unavailable: PushStateUnavailable) {
+            failure.addSuppressed(unavailable)
+            throw failure
+        }
+        if (!unchanged) throw failure
+        return Result.failure(failure)
+    }
+
+    private fun write(expectedRevision: Long, next: PushStoredState, verifiedPrevious: ByteArray? = null): Result<PushStoredState> {
         check(next.installationId == installationId && expectedRevision < Long.MAX_VALUE)
         val committed = next.copy(revision = expectedRevision + 1)
         val bytes = PushStateCodec.encode(committed)
         try {
             check(bytes.size <= MAX_PUSH_STATE_BYTES) { "PUSH_STATE_CAPACITY_EXCEEDED" }
-            blob.writePlaintext(bytes)
+            return persist(bytes, verifiedPrevious).map { committed }
         } finally { bytes.fill(0) }
-        committed
     }
 
     companion object {

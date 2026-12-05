@@ -27,7 +27,7 @@ enum class BackupSection(val wireName: String) {
     CAPABILITIES("capabilities"),
     UPDATES("updates"),
     NOTIFICATION_COLLECTION("notificationCollection"),
-    DEVICE_PUSH("devicePush"),
+    DEVICE_PUSH("devicePushFilters"),
     ;
 
     companion object {
@@ -470,14 +470,14 @@ data class PushScopeValue(
             notificationKeywords = scopeValues(section, "notificationKeywords"),
             senderAddresses = scopeValues(section, "senderAddresses"),
             smsScopeMode = requireOneOf(
-                BackupFields.string(section, "smsScopeMode") ?: throw formatError("devicePush.scope.smsScopeMode", "缺失。"),
-                SmsScopeMode.entries.map { it.name }, "devicePush.scope.smsScopeMode",
+                BackupFields.string(section, "smsScopeMode") ?: throw formatError("devicePushFilters.scope.smsScopeMode", "缺失。"),
+                SmsScopeMode.entries.map { it.name }, "devicePushFilters.scope.smsScopeMode",
             ),
             smsKeywords = scopeValues(section, "smsKeywords"),
         )
 
         private fun scopeValues(section: JsonValue.JObject, key: String): List<String> =
-            BackupFields.strings(section, key) ?: throw formatError("devicePush.scope.$key", "缺失。")
+            BackupFields.strings(section, key) ?: throw formatError("devicePushFilters.scope.$key", "缺失。")
     }
 }
 
@@ -509,18 +509,18 @@ data class DevicePushSection(
 
         fun decode(section: JsonValue.JObject): DevicePushSection {
             val scope = BackupFields.objectOrNull(section, "scope")?.let(PushScopeValue::decode)
-                ?: throw formatError("devicePush.scope", "缺失。")
+                ?: throw formatError("devicePushFilters.scope", "缺失。")
             val retention = BackupFields.int(section, "retentionHours") ?: 72
             if (retention !in MIN_RETENTION..MAX_RETENTION) {
-                throw formatError("devicePush.retentionHours", "超出 $MIN_RETENTION–$MAX_RETENTION 小时。")
+                throw formatError("devicePushFilters.retentionHours", "超出 $MIN_RETENTION–$MAX_RETENTION 小时。")
             }
             val events = BackupFields.int(section, "maxEvents") ?: 1_000
             if (events !in MIN_EVENTS..MAX_EVENTS) {
-                throw formatError("devicePush.maxEvents", "超出 $MIN_EVENTS–$MAX_EVENTS 条。")
+                throw formatError("devicePushFilters.maxEvents", "超出 $MIN_EVENTS–$MAX_EVENTS 条。")
             }
             val bytes = BackupFields.int(section, "maxQueueBytes") ?: 4 * 1_024 * 1_024
             if (bytes !in MIN_QUEUE_BYTES..MAX_QUEUE_BYTES) {
-                throw formatError("devicePush.maxQueueBytes", "超出允许的队列容量。")
+                throw formatError("devicePushFilters.maxQueueBytes", "超出允许的队列容量。")
             }
             return DevicePushSection(scope, retention, events, bytes)
         }

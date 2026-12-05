@@ -62,6 +62,11 @@ interface NotificationPolicyPort {
     fun update(request: NotificationPolicyUpdate): NotificationPolicyUpdateOutcome
 }
 
+/** 由通知读取原语检查系统许可、本机授权以及请求范围，期间不访问采集源。 */
+interface NotificationEmptyReadScope {
+    fun hasAuthorizedEmptyScope(packageIds: List<String>): Boolean
+}
+
 /**
  * 系统通知监听绑定端口。
  *

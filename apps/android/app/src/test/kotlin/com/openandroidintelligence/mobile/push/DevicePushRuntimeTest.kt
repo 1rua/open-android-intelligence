@@ -336,7 +336,7 @@ class DevicePushRuntimeTest {
         assertThrows(PushStateUnavailable::class.java) { DevicePushRuntime(EncryptedPushStateStore("another-installation", other, key), PushSystemAccess { true }, clock) }
     }
 
-    @Test fun storageFailureDoesNotExposeUnsavedConfigurationAndStopsFurtherEgress() = runBlocking {
+    @Test fun verifiedConfigurationFailurePausesEgressUntilAnEditIsSaved() {
         val bytes = InMemoryOutboxPersistence()
         var fail = false
         val persistence = object : EncryptedOutboxPersistence by bytes {
@@ -344,11 +344,21 @@ class DevicePushRuntimeTest {
         }
         val runtime = ready(persistence)
         runtime.onSms(sms)
+        val before = runtime.snapshot()
         fail = true
         assertThrows(IllegalStateException::class.java) { runtime.configure(PushConfiguration()) }
         assertFalse(runtime.isCollectionAllowed(PushKind.SMS))
-        assertThrows(PushStateUnavailable::class.java) { runtime.snapshot() }
+        assertEquals(before.configuration, runtime.snapshot().configuration)
+        assertEquals(before.revision, runtime.snapshot().revision)
+        assertThrows(PushStateUnavailable::class.java) { runtime.maintain() }
+
+        fail = false
+        runtime.configure(before.configuration)
+        assertFalse(runtime.isCollectionAllowed(PushKind.SMS))
         assertEquals(1, runtime(persistence).snapshot().queuedEvents)
+        val edited = before.configuration.copy(retentionHours = 24)
+        assertEquals(edited, runtime.configure(edited, before.configuration).configuration)
+        assertTrue(runtime.isCollectionAllowed(PushKind.SMS))
     }
 
     @Test fun invalidSettingsAndOversizePayloadAreRejectedWithoutInventingAnEvent() {

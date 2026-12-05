@@ -4,7 +4,9 @@ import com.openandroidintelligence.capability.SmsHistoryPolicy
 import com.openandroidintelligence.core.model.NotificationCollector
 import com.openandroidintelligence.gateway.schema.*
 import com.openandroidintelligence.kernel.*
+import com.openandroidintelligence.notification.control.NotificationEmptyReadScope
 import com.openandroidintelligence.notifications.*
+import com.openandroidintelligence.policy.NotificationAuthoritySnapshot
 import com.openandroidintelligence.policy.PersistentNotificationPolicyAuthority
 import com.openandroidintelligence.sms.*
 import java.time.Instant
@@ -50,19 +52,29 @@ internal class NotificationsReadPrimitive(
     private val authority: PersistentNotificationPolicyAuthority,
     private val listenerConnected: () -> Boolean = { true },
     private val permissionGranted: () -> Boolean,
-) : RecordReadPrimitive("kernel.notifications.read") {
+) : RecordReadPrimitive("kernel.notifications.read"), NotificationEmptyReadScope {
     override fun availability(): String? {
         if (!permissionGranted()) return "NOTIFICATION_ACCESS_REQUIRED"
-        val snapshot = authority.snapshot()
-        if (snapshot.corrupted) return "LOCAL_POLICY_CORRUPTED"
-        if (!snapshot.granted) return "LOCAL_GRANT_REQUIRED"
-        if (!listenerConnected()) return "NOTIFICATION_LISTENER_UNAVAILABLE"
-        return null
+        return localGrantFailure(authority.snapshot()) ?: if (listenerConnected()) null else "NOTIFICATION_LISTENER_UNAVAILABLE"
     }
+
+    override fun hasAuthorizedEmptyScope(packageIds: List<String>): Boolean {
+        if (!permissionGranted()) return false
+        val snapshot = authority.snapshot()
+        return localGrantFailure(snapshot) == null && snapshot.policy.packagesInReadScope(packageIds)?.isEmpty() == true
+    }
+
+    private fun localGrantFailure(snapshot: NotificationAuthoritySnapshot): String? = when {
+        snapshot.corrupted -> "LOCAL_POLICY_CORRUPTED"
+        !snapshot.granted -> "LOCAL_GRANT_REQUIRED"
+        else -> null
+    }
+
     override suspend fun read(request: JsonValue.JObject, context: LocalGrantContext): List<Map<String, Any?>> {
         checkPermission()
         val policy = authority.snapshot().policy
-        val result = NotificationAgentQueryGateway(collector, authority).query(NotificationAgentQueryRequest(
+        val source = { if (listenerConnected()) collector() else null }
+        val result = NotificationAgentQueryGateway(source, authority).query(NotificationAgentQueryRequest(
             operationId = context.correlationId, policyRevision = policy.policyRevision, limit = readLimit(request),
             filter = NotificationQueryFilter(
                 packageIds = JsonFields.strings(request, "packageIds").distinct().sorted(),

@@ -1,5 +1,6 @@
 package com.openandroidintelligence.notifications
 
+import java.io.IOException
 import java.util.concurrent.CancellationException
 import java.util.logging.Logger
 
@@ -69,6 +70,8 @@ object NotificationPushSource {
             capture()
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (failure: IOException) {
+            recordFailure(failure)
         } catch (failure: IllegalStateException) {
             recordFailure(failure)
         } catch (failure: IllegalArgumentException) {
@@ -78,7 +81,7 @@ object NotificationPushSource {
         }
     }
 
-    private fun recordFailure(failure: RuntimeException) {
+    private fun recordFailure(failure: Exception) {
         lastIssue = NotificationPushSourceIssue.CAPTURE_FAILED
         Logger.getLogger(NotificationPushSource::class.java.name).fine("PUSH_CAPTURE_FAILED:${failure.javaClass.simpleName}")
     }

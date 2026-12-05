@@ -20,6 +20,19 @@ class SettingsBackupCodecTest {
         streamingHapticFeedback = true,
     )
 
+    private val push = DevicePushSection(
+        scope = PushScopeValue(
+            packageIds = listOf("com.example.chat"),
+            notificationKeywords = listOf("提醒"),
+            senderAddresses = emptyList(),
+            smsScopeMode = "ALL",
+            smsKeywords = emptyList(),
+        ),
+        retentionHours = 24,
+        maxEvents = 500,
+        maxQueueBytes = 2 * 1_024 * 1_024,
+    )
+
     @Test
     fun roundTripKeepsEverySupportedSetting() {
         val sections = SettingsBackupSections(
@@ -47,18 +60,7 @@ class SettingsBackupCodecTest {
             ),
             updates = UpdatesSection("STABLE"),
             notificationCollection = NotificationCollectionSection(packageIds = listOf("com.example.mail")),
-            devicePush = DevicePushSection(
-                scope = PushScopeValue(
-                    packageIds = listOf("com.example.chat"),
-                    notificationKeywords = listOf("提醒"),
-                    senderAddresses = emptyList(),
-                    smsScopeMode = "ALL",
-                    smsKeywords = emptyList(),
-                ),
-                retentionHours = 24,
-                maxEvents = 500,
-                maxQueueBytes = 2 * 1_024 * 1_024,
-            ),
+            devicePush = push,
         )
         val text = SettingsBackupCodec.encode(
             sections = sections.encode(),
@@ -72,6 +74,8 @@ class SettingsBackupCodecTest {
         assertEquals("1.2.3", document.appVersionName)
         assertEquals(45L, document.appVersionCode)
         assertTrue(document.ignoredFields.isEmpty())
+        assertTrue("devicePushFilters" in document.sections)
+        assertFalse("devicePush" in document.sections)
         assertFalse(text.contains("\"notificationContent\""))
         assertFalse(text.contains("\"smsContent\""))
         assertFalse(text.contains("\"allowedSources\""))
@@ -81,6 +85,73 @@ class SettingsBackupCodecTest {
 
         val restored = SettingsBackupSections.decode(document, setOf("EMBER", "INDIGO"))
         assertEquals(sections, restored)
+    }
+
+    @Test
+    fun legacyPushSectionIsIgnoredWhileOtherSettingsRestore() {
+        val text = """
+            {"schemaVersion":1,"exportedAt":"2026-11-08T10:00:00Z","appVersionName":"1.0.0","appVersionCode":1,
+             "settings":{"updates":{"channel":"PREVIEW"},"devicePush":{
+               "scope":{"packageIds":["com.example.chat"],"senderAddresses":[],"smsScopeMode":"ALL",
+                        "smsKeywords":[],"notificationContent":true,"smsContent":true},
+               "retentionHours":24,"maxEvents":500,"maxQueueBytes":4194304}}}
+        """.trimIndent()
+
+        val document = decode(text)
+        assertEquals(listOf("settings.devicePush"), document.ignoredFields)
+        assertEquals(setOf("updates"), document.sections.keys)
+        assertEquals(SettingsBackupSections(updates = UpdatesSection("PREVIEW")), SettingsBackupSections.decode(document))
+    }
+
+    @Test
+    fun oldReaderCannotRestoreTheNewPushSectionWithoutItsKeywordFilter() {
+        val sections = SettingsBackupSections(updates = UpdatesSection("PREVIEW"), devicePush = push)
+        val text = SettingsBackupCodec.encode(sections.encode(), "1.2.3", 45, "2026-11-08T10:00:00Z")
+        // 用旧版已知节名单验证新版推送节会被整节忽略，其他节仍能读取。
+        val document = SettingsBackupCodec.decode(text, knownSections = setOf("devicePush", "updates"))
+
+        assertEquals(1, document.schemaVersion)
+        assertEquals(setOf("updates"), document.sections.keys)
+        assertEquals(listOf("settings.devicePushFilters"), document.ignoredFields)
+    }
+
+    @Test
+    fun exportRejectsPushKeywordsThatExceedTheImportByteBudget() {
+        // 字符数低于 2 MiB，UTF-8 编码后的字节数超限。
+        val keyword = "\u901a".repeat(700_000)
+        val failure = assertThrows(SettingsBackupFormatException::class.java) { encodePush(keyword) }
+
+        assertEquals(BackupFormatErrorCode.FILE_TOO_LARGE, failure.errorCode)
+        assertEquals(listOf("2"), failure.detailArgs)
+    }
+
+    @Test
+    fun pushBackupAtTheByteLimitCanBeReadAndTheNextByteIsRejected() {
+        val limit = 2 * 1_024 * 1_024
+        val seed = "\u901a"
+        val keyword = seed + "a".repeat(limit - encodePush(seed).toByteArray(Charsets.UTF_8).size)
+        val bytes = encodePush(keyword).toByteArray(Charsets.UTF_8)
+
+        assertEquals(limit, bytes.size)
+        val read = bytes.inputStream().use(SettingsBackupFile::readText)
+        val restored = requireNotNull(SettingsBackupSections.decode(decode(read)).devicePush)
+        assertEquals(listOf(keyword), restored.scope.notificationKeywords)
+
+        val exportFailure = assertThrows(SettingsBackupFormatException::class.java) { encodePush(keyword + "a") }
+        assertEquals(BackupFormatErrorCode.FILE_TOO_LARGE, exportFailure.errorCode)
+
+        // 合法 JSON 加一个空格会越过文件上限，由文件入口拒绝。
+        val importFailure = assertThrows(SettingsBackupFormatException::class.java) {
+            (bytes + ' '.code.toByte()).inputStream().use(SettingsBackupFile::readText)
+        }
+        assertEquals(BackupFormatErrorCode.FILE_TOO_LARGE, importFailure.errorCode)
+        assertEquals("文件过大，不是本 App 导出的设置文件。", importFailure.message)
+    }
+
+    private fun encodePush(keyword: String): String {
+        val section = push.copy(scope = push.scope.copy(notificationKeywords = listOf(keyword)))
+        val sections = SettingsBackupSections(devicePush = section)
+        return SettingsBackupCodec.encode(sections.encode(), "1.2.3", 45, "2026-11-08T10:00:00Z")
     }
 
     @Test

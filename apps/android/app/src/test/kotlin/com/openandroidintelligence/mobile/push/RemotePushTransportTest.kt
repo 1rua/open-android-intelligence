@@ -6,6 +6,7 @@ import com.openandroidintelligence.encrypted.store.InMemoryOutboxPersistence
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
+import java.io.IOException
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -92,6 +93,40 @@ class RemotePushTransportTest {
         assertEquals(1, result.failures)
         assertEquals(1, result.pending)
         assertEquals(original, store().load().remoteReceipts.getValue(original.deliveryId))
+    }
+
+    @Test fun 派发写入前失败时原账本仍在但不能用配置编辑解封() = runBlocking {
+        val receipt = assertDispatchWriteFailureClosesRuntime(DispatchCut.BEFORE)
+        assertEquals(RemotePushDispatchState.PREPARED, receipt.dispatchState)
+    }
+
+    @Test fun 派发落盘后报告失败时恢复进程只查原回执() = runBlocking {
+        val receipt = assertDispatchWriteFailureClosesRuntime(DispatchCut.AFTER)
+        assertEquals(RemotePushDispatchState.DISPATCHED, receipt.dispatchState)
+        val restored = runtime().apply { signInForPush(target.endpoint()) }
+        val result = restored.deliver(transport(restored) { error("已派发的投递只能查原回执") })
+        assertEquals(1, result.pending)
+        assertEquals(0, result.accepted)
+        assertEquals(receipt, store().load().remoteReceipts.getValue(receipt.deliveryId))
+    }
+
+    private suspend fun assertDispatchWriteFailureClosesRuntime(cut: DispatchCut): RemotePushReceiptRecord {
+        val writer = ready()
+        val before = writer.snapshot().configuration
+        val session = Session(target)
+        val transport = transport(writer) { session }
+        persistence.cut = cut
+        persistence.cutFailure = IOException("模拟派发账本写入故障")
+
+        val attempt = writer.deliver(transport)
+        assertTrue(attempt.paused)
+        assertEquals(0, session.sends)
+        assertFalse(writer.isCollectionAllowed(PushKind.NOTIFICATION))
+        assertThrows(PushStateUnavailable::class.java) { writer.configure(before.copy(sms = SmsPushSettings(enabled = true)), before) }
+        val retry = runCatching { writer.deliver(transport) }
+        assertTrue(retry.exceptionOrNull() is PushStateUnavailable)
+        assertEquals(0, session.sends)
+        return store().load().remoteReceipts.values.single()
     }
 
     private suspend fun cutDuringDispatch(cut: DispatchCut): RemotePushReceiptRecord {
@@ -184,6 +219,7 @@ class RemotePushTransportTest {
         private val disk: InMemoryOutboxPersistence = InMemoryOutboxPersistence(),
     ) : EncryptedOutboxPersistence by disk {
         var cut: DispatchCut? = null
+        var cutFailure: Throwable = SimulatedProcessExit()
 
         override fun write(ciphertext: ByteArray) {
             val boundary = cut
@@ -193,7 +229,7 @@ class RemotePushTransportTest {
             }
             cut = null
             if (boundary == DispatchCut.AFTER) disk.write(ciphertext)
-            throw SimulatedProcessExit()
+            throw cutFailure
         }
 
         private fun containsDispatch(ciphertext: ByteArray): Boolean {

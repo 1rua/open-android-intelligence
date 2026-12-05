@@ -31,21 +31,23 @@ internal data class PushSettingsState(
     val configuration: PushConfiguration?,
     val saving: Boolean,
     val save: (PushConfiguration) -> Unit,
-    val failedKind: PushKind?,
+    val failedControl: PushSettingsControl?,
 )
+
+internal enum class PushSettingsControl { NOTIFICATION_SECTION, NOTIFICATION_APPS, SMS_SECTION }
 
 @Composable
 internal fun rememberPushSettings(runtime: DevicePushRuntime): PushSettingsState {
     var configuration by remember(runtime) { mutableStateOf<PushConfiguration?>(null) }
     var saving by remember(runtime) { mutableStateOf(false) }
-    var failedKind by remember(runtime) { mutableStateOf<PushKind?>(null) }
+    var failedControl by remember(runtime) { mutableStateOf<PushSettingsControl?>(null) }
     val scope = rememberCoroutineScope()
     LaunchedEffect(runtime) { configuration = readPushConfiguration(runtime) }
     val save: (PushConfiguration) -> Unit = save@{ next ->
         val current = configuration ?: return@save
         if (saving || next == current) return@save
-        val kind = if (next.sms != current.sms) PushKind.SMS else PushKind.NOTIFICATION
-        failedKind = null
+        val control = editedControl(current, next)
+        failedControl = null
         saving = true
         scope.launch {
             try {
@@ -54,20 +56,26 @@ internal fun rememberPushSettings(runtime: DevicePushRuntime): PushSettingsState
                 throw cancelled
             } catch (failure: IOException) {
                 logPushWriteFailure(failure)
-                failedKind = kind
+                failedControl = control
             } catch (failure: IllegalStateException) {
                 logPushWriteFailure(failure)
-                failedKind = kind
+                failedControl = control
                 configuration = readPushConfiguration(runtime) ?: current
             } catch (failure: IllegalArgumentException) {
                 logPushWriteFailure(failure)
-                failedKind = kind
+                failedControl = control
             } finally {
                 saving = false
             }
         }
     }
-    return PushSettingsState(configuration, saving, save, failedKind)
+    return PushSettingsState(configuration, saving, save, failedControl)
+}
+
+private fun editedControl(current: PushConfiguration, next: PushConfiguration): PushSettingsControl = when {
+    next.sms != current.sms -> PushSettingsControl.SMS_SECTION
+    next.notifications.scope.packageIds != current.notifications.scope.packageIds -> PushSettingsControl.NOTIFICATION_APPS
+    else -> PushSettingsControl.NOTIFICATION_SECTION
 }
 
 private fun logPushWriteFailure(failure: Exception) {
@@ -92,6 +100,7 @@ internal fun NotificationPushSection(
     presentation: SettingsPresentation = SettingsPresentation.SCREEN,
     modifier: Modifier = Modifier,
     saveFailed: Boolean = false,
+    appPickerSaveFailed: Boolean = false,
 ) {
     val notification = config.notifications
     val editable = !saving
@@ -99,7 +108,7 @@ internal fun NotificationPushSection(
     PushSection(UiR.string.capability_notification_push, "push-notification", notification.enabled, editable, saveFailed, modifier,
         onEnabledChange = { update(notification.copy(enabled = it)) },
     ) {
-        ImmediateNotificationAppPickerEntry(notification.scope.packageIds, editable, presentation) {
+        ImmediateNotificationAppPickerEntry(notification.scope.packageIds, editable, presentation, saveFailed = appPickerSaveFailed) {
             update(notification.copy(scope = notification.scope.copy(packageIds = it)))
         }
         PushFilterEditor(UiR.string.capability_push_keywords, notification.scope.keywords, editable, "push-notification",

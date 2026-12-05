@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="settings_backup_notification_read_scope">Notification reading scope (%1$d apps)</string>
+    <string name="err_backup_export_too_large">Export failed: The backup file exceeds %1$s MiB.</string>
     <!-- ================================================================= -->
     <!-- Settings Plugin Dialogs (English)                                 -->
     <!-- ================================================================= -->

@@ -1,13 +1,19 @@
 package com.openandroidintelligence.mobile.settings.capabilities
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -15,11 +21,13 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.encrypted.store.EncryptedOutboxPersistence
 import com.openandroidintelligence.encrypted.store.InMemoryOutboxPersistence
 import com.openandroidintelligence.kernel.SmsScopeMode
+import com.openandroidintelligence.mobile.notifications.InstalledNotificationAppCache
 import com.openandroidintelligence.mobile.push.DevicePushRuntime
 import com.openandroidintelligence.mobile.push.EncryptedPushStateStore
 import com.openandroidintelligence.mobile.push.PushSystemAccess
@@ -36,10 +44,12 @@ import javax.crypto.spec.SecretKeySpec
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.After
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 /**
@@ -54,6 +64,8 @@ import org.robolectric.annotation.Config
 class PushConfigurationSerializationTest {
 
     @get:Rule val compose = createComposeRule()
+
+    @After fun clearAppDirectoryCache() = InstalledNotificationAppCache.clear()
 
     private fun runtime(persistence: EncryptedOutboxPersistence = InMemoryOutboxPersistence()): DevicePushRuntime = DevicePushRuntime(
         EncryptedPushStateStore("serialization-test", persistence, SecretKeySpec(ByteArray(32) { 1 }, "AES")),
@@ -136,8 +148,87 @@ class PushConfigurationSerializationTest {
 
         toggle.assertIsOff()
         assertArrayEquals(saved, persistence.read())
+        assertEquals(initial, writer.snapshot().configuration)
         persistence.failing.set(false)
         assertEquals(initial, runtime(persistence).snapshot().configuration)
+    }
+
+    @Test
+    @Config(qualifiers = "zh-rCN")
+    fun 通知推送选择器显示中文失败提示并可重新进入后保存() = verifyPickerRetry("失败")
+
+    @Test
+    @Config(qualifiers = "en")
+    fun 通知推送选择器显示英文失败提示并可重新进入后保存() = verifyPickerRetry("Failed")
+
+    private fun verifyPickerRetry(message: String) {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val mail = "com.example.push.mail"
+        installPickerApp(context, mail)
+        val persistence = FailingWritePersistence()
+        val writer = runtime(persistence)
+        val selected = setOf("com.example.push.chat")
+        val initial = PushConfiguration(notifications = NotificationPushSettings(true, NotificationPushScope(selected)))
+        writer.configure(initial)
+        val ciphertext = persistence.read()
+        val showing = mutableStateOf(true)
+        compose.setContent { MaterialTheme { if (showing.value) PushSectionsTestContent(writer, directory = null) } }
+        openPushPicker()
+        val option = compose.onNodeWithTag("notification-app-$mail")
+        val inPicker = hasAnyAncestor(hasTestTag("notification-app-picker"))
+        val failed = compose.onNode(hasText(message) and inPicker)
+
+        persistence.failing.set(true)
+        showPickerRow(hasTestTag("notification-app-$mail"))
+        option.assertIsOff().performClick()
+        compose.waitUntil(5_000) { compose.onAllNodes(hasText(message) and inPicker).fetchSemanticsNodes().isNotEmpty() }
+        failed.assertIsDisplayed()
+        option.assertIsOff()
+        assertArrayEquals(ciphertext, persistence.read())
+        assertEquals(initial, writer.snapshot().configuration)
+
+        compose.runOnIdle { showing.value = false }
+        compose.onNodeWithTag("notification-app-picker").assertDoesNotExist()
+        compose.runOnIdle { showing.value = true }
+        val count = context.getString(UiR.string.capability_notification_select_apps, 1)
+        val entry = hasTestTag("notification-select-apps")
+        awaitNode(entry and hasText(count))
+        openPushPicker()
+        showPickerRow(hasTestTag("notification-app-$mail"))
+        persistence.failing.set(false)
+        option.assertIsOff().performClick()
+        compose.waitUntil(5_000) { writer.snapshot().configuration.notifications.scope.packageIds == selected + mail }
+        option.assertIsOn()
+        failed.assertDoesNotExist()
+        assertEquals(selected + mail, runtime(persistence).snapshot().configuration.notifications.scope.packageIds)
+    }
+
+    private fun installPickerApp(context: Context, packageId: String) {
+        val manager = context.packageManager
+        shadowOf(manager).installPackage(PackageInfo().apply {
+            packageName = packageId
+            applicationInfo = ApplicationInfo().apply {
+                packageName = packageId
+                nonLocalizedLabel = "Example Mail"
+                flags = ApplicationInfo.FLAG_INSTALLED
+                enabled = true
+            }
+        })
+        shadowOf(manager).setApplicationIcon(packageId, manager.defaultActivityIcon)
+    }
+
+    private fun openPushPicker() {
+        awaitNode(hasTestTag("notification-select-apps"))
+        compose.onNodeWithTag("notification-select-apps").performScrollTo().performClick()
+        compose.onNodeWithTag("notification-app-picker").assertIsDisplayed()
+    }
+
+    private fun awaitNode(matcher: SemanticsMatcher) = compose.waitUntil(5_000) {
+        compose.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty()
+    }
+
+    private fun showPickerRow(matcher: SemanticsMatcher) = compose.waitUntil(5_000) {
+        runCatching { compose.onNodeWithTag("notification-app-list").performScrollToNode(matcher) }.isSuccess
     }
 
     @Test
