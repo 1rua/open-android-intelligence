@@ -100,7 +100,10 @@ integrations/hermes/build/
 /artifacts/
 /docs/test-evidence
 /docs/reviews/evidence
-docs/mvp/evidence/
+/docs/mvp/evidence/
+/docs/reports/
+/docs/reviews/
+/docs/plans/
 
 # ==============================================================================
 # IDE 与操作系统
@@ -149,8 +152,6 @@ oai-release.keystore
 /.worktree-ci/
 
 # 临时测试证据
-docs/reviews/2026-11-10-device-capability-e2e/
-docs/reviews/2026-11-11-pr134-evidence/
 gateway-contract/.artifacts/
 integrations/dsh-session-adapter/.test-cache/
 fronted-preview/
