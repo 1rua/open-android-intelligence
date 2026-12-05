@@ -13,6 +13,7 @@ import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.TimelineAttachment
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
 import com.openandroidintelligence.conversation.ports.AttachmentDraftCoordinator
+import com.openandroidintelligence.conversation.ports.HistoricalMediaPort
 import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
 import com.openandroidintelligence.conversation.ports.PendingDelivery
 import com.openandroidintelligence.conversation.ports.PendingDeliveryState
@@ -50,6 +51,26 @@ internal fun DraftSubmission.queuedDelivery(threadId: String, attachmentCount: I
     clientMessageId = ClientMessageId(clientMessageId), conversationId = ConversationId(threadId),
     text = text, attachmentCount = attachmentCount, state = PendingDeliveryState.QUEUED,
 )
+
+/** 附件准备已结束时，用时间线和草稿承载失败，无需保留待出队按钮。 */
+internal fun PendingDelivery.isTerminalAttachmentDelivery(): Boolean = state == PendingDeliveryState.FAILED &&
+    (generationId != null || (attachmentCount > 0 && errorCode == "REMOTE_SUBMISSION_NOT_SENT"))
+
+internal fun LocalSendAtom.canRecordAttachmentRecoveryError(): Boolean =
+    !isDeleted && submissionState != LocalSubmissionState.ACCEPTED && !isConfirmedNotDelivered(this)
+
+internal suspend fun AttachmentDraftCoordinator.retryAttachmentSource(
+    threadId: String?, draftId: String, media: HistoricalMediaPort?, atom: LocalSendAtom?,
+) {
+    if (threadId != null && media != null) {
+        if (isConfirmedNotDelivered(atom)) {
+            retrySubmittedSource(threadId, draftId, media)
+            return
+        }
+        ensureSubmittedSource(threadId, draftId, media)
+    }
+    retry(draftId)
+}
 
 internal fun DraftSubmission.provisionalAttachments(threadId: String, drafts: Map<String, AttachmentDraft>): NativePendingSubmission =
     NativePendingSubmission(threadId, attachmentIds, FrozenAttachmentSubmission(this, drafts))
@@ -133,8 +154,18 @@ private fun LocalSendAtom.matchesFailedDraft(mode: MessageDeliveryMode, text: St
     submissionState == LocalSubmissionState.FAILED && matchesRetryMode(mode) && !steeringWasNotForwarded(this) &&
         matchesDraftContent(text, remoteAttachmentIds)
 
-private fun LocalSendAtom.matchesRetryMode(mode: MessageDeliveryMode): Boolean = delivery == mode ||
-    (delivery == MessageDeliveryMode.QUEUE && mode == MessageDeliveryMode.NORMAL && isConfirmedNotDelivered(this))
+private fun LocalSendAtom.matchesRetryMode(mode: MessageDeliveryMode): Boolean =
+    canRetryAttachmentMode(delivery, mode, this)
+
+private fun canRetryAttachmentMode(original: MessageDeliveryMode, mode: MessageDeliveryMode, atom: LocalSendAtom?): Boolean =
+    original == mode || (original == MessageDeliveryMode.QUEUE && mode == MessageDeliveryMode.NORMAL && isConfirmedNotDelivered(atom))
+
+/** 仅在原消息确定未派发时允许调整投递方式并保留客户端消息身份。 */
+internal fun DraftSubmission.canRetryWith(mode: MessageDeliveryMode, revision: Long, atom: LocalSendAtom?): Boolean {
+    if (atom?.isDeleted == true || steeringWasNotForwarded(atom) || !canRetryAttachmentMode(delivery, mode, atom)) return false
+    if (atom?.submissionState != LocalSubmissionState.OUTCOME_UNKNOWN) return true
+    return delivery == MessageDeliveryMode.NORMAL && this.revision == revision
+}
 
 internal fun LocalSendAtom.markAttachmentNotSent(): LocalSendAtom? = takeUnless {
     submissionState == LocalSubmissionState.ACCEPTED || isDeleted

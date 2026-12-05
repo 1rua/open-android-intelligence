@@ -3784,37 +3784,43 @@ class WorkbenchController(
         workScope.launch {
             try {
                 target?.let { hydrateSendAtoms(it) }
-                if (original != null && target != null && atomsFor(target).containsKey(original.clientMessageId)) {
-                    val query=repository as? com.openandroidintelligence.conversation.ports.MessageOutcomeQuery
-                        ?: error("MESSAGE_QUERY_UNAVAILABLE")
-                    val known=query.queryMessage(target,ClientMessageId(original.clientMessageId))
-                    if (known != null) {
-                        if (!known.isDeleted) {
-                            acceptSendAtom(target,original.clientMessageId,known.id)
-                            releaseSubmittedAttachment(target,draftId)
-                        }
-                        if (activeThreadId==target) reloadTimeline(target)
-                        return@launch
-                    }
-                }
-                if (target != null && media != null) coordinator.ensureSubmittedSource(target,draftId,media)
-                coordinator.retry(draftId)
+                val atom = attachmentRetryAtom(target, original)
+                if (reconcileAttachmentRetry(atom, draftId)) return@launch
+                coordinator.retryAttachmentSource(target, draftId, media, atom)
             } catch (cancelled:CancellationException) { throw cancelled }
             catch (failure:Exception) {
-                val notice = "ATTACHMENT_RECOVERY_FAILED:${errorCodeOf(failure)}"
-                if (original != null && target != null && target !in deletedThreads) {
-                    // 查询失败仍属于原发送身份；保留原终态，不把未知结果改成失败。
-                    changeSendAtom(target, original.clientMessageId) { old ->
-                        old?.takeIf { !it.isDeleted && it.submissionState != LocalSubmissionState.ACCEPTED }
-                            ?.copy(submissionErrorCode = notice)
-                    }
-                }
-                if (activeThreadId == target) update { state -> state.copy(
-                    notice = notice,
-                    timeline = if (original != null && target != null) Loadable.Ready(renderTimeline(state.pendingBatch)) else state.timeline,
-                ) }
+                publishAttachmentRetryFailure(original, target, failure)
             }
         }
+    }
+
+    private fun attachmentRetryAtom(thread: String?, previous: DraftSubmission?): LocalSendAtom? =
+        if (thread == null || previous == null) null else atomsFor(thread)[previous.clientMessageId]
+
+    private suspend fun publishAttachmentRetryFailure(original: DraftSubmission?, thread: String?, failure: Exception) {
+        val notice = "ATTACHMENT_RECOVERY_FAILED:${errorCodeOf(failure)}"
+        if (original != null && thread != null && thread !in deletedThreads) {
+            changeSendAtom(thread, original.clientMessageId) { old ->
+                old?.takeIf { it.canRecordAttachmentRecoveryError() }?.copy(submissionErrorCode = notice)
+            }
+        }
+        if (activeThreadId != thread) return
+        update { state -> state.copy(notice = notice,
+            timeline = if (original != null && thread != null) Loadable.Ready(renderTimeline(state.pendingBatch)) else state.timeline) }
+    }
+
+    private suspend fun reconcileAttachmentRetry(atom: LocalSendAtom?, draftId: String): Boolean {
+        if (atom == null || isConfirmedNotDelivered(atom)) return false
+        val thread = atom.conversationId.value
+        val query = repository as? com.openandroidintelligence.conversation.ports.MessageOutcomeQuery
+            ?: error("MESSAGE_QUERY_UNAVAILABLE")
+        val known = query.queryMessage(thread, atom.clientMessageId) ?: return false
+        if (!known.isDeleted) {
+            acceptSendAtom(thread, atom.clientMessageId.value, known.id)
+            releaseSubmittedAttachment(thread, draftId)
+        }
+        if (activeThreadId == thread) reloadTimeline(thread)
+        return true
     }
 
     /**
@@ -3872,9 +3878,9 @@ class WorkbenchController(
     ): DraftSubmission {
         val ids = attachments.map { it.id.value }
         val previous = failedSubmission?.takeIf {
-            it.delivery == delivery && it.text == text && it.attachmentIds == ids && it.conversationId == activeThreadId
+            it.text == text && it.attachmentIds == ids && it.conversationId == activeThreadId
         }
-        if (previous != null && canReuseFailedDraft(previous)) return previous.copy(revision = draftRevision)
+        if (previous != null && canReuseFailedDraft(previous, delivery)) return previous.copy(revision = draftRevision, delivery = delivery)
         val recovered = activeThreadId?.let(::recoverableOrdinaryAtoms).orEmpty()
             .matchFailedAttachmentDraft(delivery, text, ids, attachmentCoordinator)
         return if (recovered != null) {
@@ -3882,14 +3888,8 @@ class WorkbenchController(
         } else DraftSubmission(text, ids, draftRevision, activeThreadId, delivery = delivery)
     }
 
-    private fun canReuseFailedDraft(submission: DraftSubmission): Boolean {
-        val threadId = submission.conversationId ?: return true
-        val atom = atomsFor(threadId)[submission.clientMessageId] ?: return true
-        if (atom.isDeleted || steeringWasNotForwarded(atom)) return false
-        if (atom.submissionState != LocalSubmissionState.OUTCOME_UNKNOWN) return true
-        // 未改动的普通失败回填保留原发送身份，重试先查原消息是否受理。
-        return submission.delivery == MessageDeliveryMode.NORMAL && draftRevision == submission.revision
-    }
+    private fun canReuseFailedDraft(submission: DraftSubmission, mode: MessageDeliveryMode): Boolean =
+        submission.canRetryWith(mode, draftRevision, submission.conversationId?.let { atomsFor(it)[submission.clientMessageId] })
 
     private fun publishFrozenDraft(frozen: DraftSubmission, generation: GenerationState, draftAttachments: List<AttachmentDraft>) {
         val timestamp = activeThreadId?.let { atomsFor(it)[frozen.clientMessageId]?.timestamp } ?: System.currentTimeMillis()
@@ -5829,9 +5829,9 @@ class WorkbenchController(
         if (delivery.conversationId.value != threadId) return
         val generationId = delivery.generationId
         val clientId = delivery.clientMessageId.value
-        val terminalFailure = delivery.state == PendingDeliveryState.FAILED && generationId != null
-        if (terminalFailure) {
-            rememberMessageGeneration(threadId, clientId, clientId, requireNotNull(generationId))
+        val terminalFailure = delivery.isTerminalAttachmentDelivery()
+        if (terminalFailure && generationId != null) {
+            rememberMessageGeneration(threadId, clientId, clientId, generationId)
             recordTurnFailure(threadId, generationId, clientId, delivery.failure, occurredAt = event.occurredAt, fromLiveEvent = true)
         }
         update { state ->

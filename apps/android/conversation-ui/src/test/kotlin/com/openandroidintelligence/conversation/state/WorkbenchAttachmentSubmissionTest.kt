@@ -217,6 +217,25 @@ class WorkbenchAttachmentSubmissionTest {
         runCurrent()
         assertEquals(listOf(first), fixture.uploads.released)
         assertEquals(listOf(second), fixture.visibleIds)
+        assertEquals(secondClient, fixture.workbench.enqueueDraft(MessageDeliveryMode.NORMAL))
+    }
+
+    @Test fun undeliveredAttachmentCanRecoverItsUploadWithoutLookingUpAnUnsentMessage() = runTest {
+        val fixture = openWorkbench()
+        fixture.host.reply = { MessageAcceptance("temporary", it.clientMessageId.value, authoritative = false) }
+        val previous = fixture.stage("a", verified = true)
+        val clientId = requireNotNull(fixture.workbench.enqueueDraft())
+        runCurrent()
+        fixture.uploads.transition(previous, AttachmentState.OUTCOME_UNKNOWN)
+        fixture.host.reject(clientId, beforeDispatch = true)
+        runCurrent()
+
+        assertEquals(listOf(previous), fixture.visibleIds)
+        assertTrue(fixture.state.pendingDeliveries.none { it.clientMessageId.value == clientId })
+        fixture.workbench.retryAttachment(previous)
+        runCurrent()
+        assertEquals(listOf(previous), fixture.uploads.retried)
+        assertEquals(1, fixture.host.requests.size)
     }
 
     @Test fun cancellationBeforeDispatchRestoresOnlyItsOwnAttachment() = runTest {
@@ -356,9 +375,10 @@ class WorkbenchAttachmentSubmissionTest {
             events.emit(VerifiedConversationEvent.MessageAccepted("acceptance", 1L, "accepted", clientId, ConversationId(THREAD_ID)))
         }
 
-        suspend fun reject(clientId: String) {
+        suspend fun reject(clientId: String, beforeDispatch: Boolean = false) {
+            val code = if (beforeDispatch) "REMOTE_SUBMISSION_NOT_SENT" else "REMOTE_SUBMISSION_REJECTED"
             val delivery = PendingDelivery(ClientMessageId(clientId), ConversationId(THREAD_ID), "original draft", 1,
-                PendingDeliveryState.FAILED, "REMOTE_SUBMISSION_REJECTED", generationId = "generation")
+                PendingDeliveryState.FAILED, code, generationId = "generation".takeUnless { beforeDispatch })
             events.emit(VerifiedConversationEvent.PendingDeliveryUpdated("rejection", 2L, delivery))
         }
 
