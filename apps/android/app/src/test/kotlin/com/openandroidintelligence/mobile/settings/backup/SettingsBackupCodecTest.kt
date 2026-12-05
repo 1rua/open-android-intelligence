@@ -116,17 +116,7 @@ class SettingsBackupCodecTest {
     }
 
     @Test
-    fun exportRejectsPushKeywordsThatExceedTheImportByteBudget() {
-        // 字符数低于 2 MiB，UTF-8 编码后的字节数超限。
-        val keyword = "\u901a".repeat(700_000)
-        val failure = assertThrows(SettingsBackupFormatException::class.java) { encodePush(keyword) }
-
-        assertEquals(BackupFormatErrorCode.FILE_TOO_LARGE, failure.errorCode)
-        assertEquals(listOf("2"), failure.detailArgs)
-    }
-
-    @Test
-    fun pushOnlyBackupAtTheByteLimitCanBeReadAndTheNextByteIsRejected() {
+    fun backupFileReaderAcceptsTheExistingByteLimitIncludingPushFilters() {
         val limit = 2 * 1_024 * 1_024
         val seed = "\u901a"
         val keyword = seed + "a".repeat(limit - encodePush(seed).toByteArray(Charsets.UTF_8).size)
@@ -137,15 +127,12 @@ class SettingsBackupCodecTest {
         val restored = requireNotNull(SettingsBackupSections.decode(decode(read)).devicePush)
         assertEquals(listOf(keyword), restored.scope.notificationKeywords)
 
-        val exportFailure = assertThrows(SettingsBackupFormatException::class.java) { encodePush(keyword + "a") }
-        assertEquals(BackupFormatErrorCode.FILE_TOO_LARGE, exportFailure.errorCode)
-
-        // 合法 JSON 加一个空格会越过文件上限，由文件入口拒绝。
+        // 真实导出继续使用原有编码规则，外部文件读入保留原有大小保护。
+        val oversize = encodePush(keyword + "a")
         val importFailure = assertThrows(SettingsBackupFormatException::class.java) {
-            (bytes + ' '.code.toByte()).inputStream().use(SettingsBackupFile::readText)
+            oversize.byteInputStream().use(SettingsBackupFile::readText)
         }
         assertEquals(BackupFormatErrorCode.FILE_TOO_LARGE, importFailure.errorCode)
-        assertEquals("文件过大，不是本 App 导出的设置文件。", importFailure.message)
     }
 
     @Test

@@ -50,11 +50,11 @@ internal fun genericCapabilityTitles(
     val options = entries.map { entry -> capabilityTitleOptions(entry, identifiers, resourceLabel) }
     val optionCounts = options.flatten().groupingBy(String::lowercase).eachCount()
     val titles = options.map { names -> names.firstOrNull { optionCounts[it.lowercase()] == 1 } ?: names.first() }
-    val titleCounts = titles.groupingBy(String::lowercase).eachCount()
+    // 同一插件仍有重名时统一用清单序号，避免生成的名称与声明标题再次冲突。
+    val requiresIndex = titles.distinctBy(String::lowercase).size != titles.size
     return entries.mapIndexed { index, entry ->
         val title = titles[index]
-        // 文案仍重复时，序号与插件清单的能力顺序一致。
-        entry.key to if (titleCounts[title.lowercase()] == 1) title else numberedLabel(title, index + 1)
+        entry.key to if (requiresIndex) numberedLabel(title, index + 1) else title
     }.toMap()
 }
 

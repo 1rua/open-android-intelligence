@@ -19,7 +19,7 @@ data class BackupNotice(
     val failureOperation: BackupFailureOperation? = null,
 )
 
-enum class BackupFailureOperation { EXPORT, INSPECT, IMPORT }
+enum class BackupFailureOperation { INSPECT, IMPORT }
 
 /** 通过校验、等待用户确认的导入。 */
 data class PendingImport(
@@ -96,12 +96,7 @@ class SettingsBackupViewModel(
                 busy = false,
                 notice = result.fold(
                     onSuccess = { name -> notice("设置已导出（$name）。") },
-                    onFailure = {
-                        notice(
-                            "导出失败：${it.message ?: "请重试。"}", isError = true,
-                            failure = it, operation = BackupFailureOperation.EXPORT,
-                        )
-                    },
+                    onFailure = { notice("导出失败：${it.message ?: "请重试。"}", isError = true) },
                 ),
             )
         }

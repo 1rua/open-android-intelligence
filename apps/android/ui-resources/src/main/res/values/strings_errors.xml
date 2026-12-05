@@ -47,5 +47,4 @@
     <string name="err_backup_field_value_invalid">%1$s：%2$s</string>
     <string name="err_backup_no_restorable_settings">备份文件中没有可恢复的设置。</string>
     <string name="err_backup_file_too_large">文件过大，不是本 App 导出的设置文件。</string>
-    <string name="err_backup_export_too_large">导出失败：备份文件超过 %1$s MiB。</string>
 </resources>

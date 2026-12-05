@@ -57,16 +57,11 @@ internal fun BackupFormatErrorCode.toStringRes(): Int? = when (this) {
 
 internal fun BackupNotice.displayMessage(context: Context): String {
     val failure = formatFailure ?: return message
-    val args = failure.detailArgs.toTypedArray()
+    val resource = failure.errorCode.toStringRes() ?: return message
     val prefix = when (failureOperation) {
-        BackupFailureOperation.EXPORT -> {
-            if (failure.errorCode != BackupFormatErrorCode.FILE_TOO_LARGE) return message
-            return context.getString(UiR.string.err_backup_export_too_large, *args)
-        }
         BackupFailureOperation.INSPECT -> UiR.string.settings_backup_inspect_failed
         BackupFailureOperation.IMPORT -> UiR.string.settings_backup_import_failed
         null -> return message
     }
-    val resource = failure.errorCode.toStringRes() ?: return message
-    return context.getString(prefix, context.getString(resource, *args))
+    return context.getString(prefix, context.getString(resource, *failure.detailArgs.toTypedArray()))
 }

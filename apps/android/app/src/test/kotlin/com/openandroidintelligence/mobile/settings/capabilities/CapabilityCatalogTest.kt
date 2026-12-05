@@ -40,7 +40,7 @@ class CapabilityCatalogTest {
 
         val titles = genericCapabilityTitles(listOf(share, search, delete), ::resourceLabel, ::numberedLabel)
 
-        assertEquals(mapOf(share.key to "Share notes", search.key to "Notes · 2", delete.key to "Notes · 3"), titles)
+        assertEquals(mapOf(share.key to "Share notes · 1", search.key to "Notes · 2", delete.key to "Notes · 3"), titles)
     }
 
     @Test fun `带能力标识和 UUID 的文案不能成为用户可见标题`() {
@@ -52,7 +52,19 @@ class CapabilityCatalogTest {
 
         assertEquals("Permissions and capabilities · 1", titles[preview.key])
         assertEquals("Permissions and capabilities · 2", titles[save.key])
-        assertEquals("Filter notes", titles[filter.key])
+        assertEquals("Filter notes · 3", titles[filter.key])
+    }
+
+    @Test fun `声明标题与自动序号形式相同时仍能区分能力`() {
+        val entries = listOf(
+            capability("org.example.tools.copy", title = "Notes"),
+            capability("org.example.tools.move", title = "Notes"),
+            capability("org.example.tools.duplicate", title = "Notes · 2"),
+        )
+
+        val titles = genericCapabilityTitles(entries, ::resourceLabel, ::numberedLabel)
+
+        assertEquals(listOf("Notes · 1", "Notes · 2", "Notes · 2 · 3"), entries.map { titles.getValue(it.key) })
     }
 
     private fun numberedLabel(label: String, index: Int): String = "$label · $index"
