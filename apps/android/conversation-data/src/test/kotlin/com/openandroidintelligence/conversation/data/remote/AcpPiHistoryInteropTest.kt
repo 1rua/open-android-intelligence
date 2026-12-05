@@ -215,6 +215,8 @@ class AcpPiHistoryInteropTest {
                 id = "pi-history:$SESSION:invalid"),
             messageRecord(2, "user", listOf(obj("type" to "text", "text" to "正文")),
                 id = "pi-history:$SESSION:-1"),
+            messageRecord(2, "user", listOf(obj("type" to "text", "text" to "正文")),
+                id = "pi-history:$SESSION:1"),
             messageRecord(JsonValue.JNumber("2.5"), "user", listOf(obj("type" to "text", "text" to "正文")),
                 id = "pi-history:$SESSION:2"),
             messageRecord(2, "user", listOf(obj("type" to "text", "text" to "正文")),

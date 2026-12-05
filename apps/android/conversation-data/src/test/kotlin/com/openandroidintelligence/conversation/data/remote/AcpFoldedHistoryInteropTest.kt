@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.model.ConversationHistoryFailureException
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.PageRequest
@@ -8,6 +9,7 @@ import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
+import kotlin.test.assertFailsWith
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -28,6 +30,26 @@ class AcpFoldedHistoryInteropTest {
     @Test fun `从目录打开 Pi 历史时接受 Host 截断重排后的事件序号`() = runTest {
         val page = openHistory("pi", fixture("pi-truncated-history.json"))
         assertTranscriptAndTool(page)
+    }
+
+    @Test fun `Pi 截断后的消息和工具仍排在本地缓存的旧轮次之后`() = runTest {
+        val fixture = fixture("pi-truncated-history.json")
+        val cached = openHistory("pi", fixture, responseKey = "previousHistory")
+        val current = openHistory("pi", fixture)
+        val messages = (cached.messages + current.messages).sortedBy { it.orderSequence }
+        assertEquals(listOf("此前的请求。", "此前的回复。", "检查样例文件。", "样例有一行。"),
+            messages.flatMap { it.parts.filterIsInstance<MessagePart.Text>() }.map { it.value })
+        val tool = current.messages.flatMap { it.executionSteps }.single { it.toolName == "read" }
+        assertEquals(10L, tool.orderSequence)
+    }
+
+    @Test fun `Pi 同页消息的截断幅度不一致时报告格式错误`() = runTest {
+        val wire = Json.canonical(fixture("pi-truncated-history.json"))
+            .replace("pi-history:$ACP_FIXTURE_SESSION:14", "pi-history:$ACP_FIXTURE_SESSION:15")
+        val failure = assertFailsWith<ConversationHistoryFailureException> {
+            openHistory("pi", RemoteWireJson.parse(wire))
+        }
+        assertEquals("REMOTE_INVALID_RESPONSE", failure.failure.code)
     }
 
     @Test fun `原生 Antigravity 只继承当前后端和当前会话的正文来源`() = runTest {
@@ -57,8 +79,9 @@ class AcpFoldedHistoryInteropTest {
         backend: String,
         fixture: JsonValue,
         storedSessionId: String? = null,
+        responseKey: String = "history",
     ): TimelinePage {
-        val channel = AcpHistoryTestChannel(fixture.requiredObject("history"), backend = backend,
+        val channel = AcpHistoryTestChannel(fixture.requiredObject(responseKey), backend = backend,
             requestedSession = storedSessionId ?: ACP_FIXTURE_SESSION, catalog = fixture.requiredObject("catalog"))
         val carrier = AcpSessionCarrier(channel, backend)
         val repository = RemoteConversationRepository(carrier, carrier.workspaces().single(), backgroundScope, { null })

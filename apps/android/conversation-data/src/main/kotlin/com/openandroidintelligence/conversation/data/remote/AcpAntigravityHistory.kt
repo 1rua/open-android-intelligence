@@ -103,55 +103,59 @@ private val assistantHistorySource = obj("kind" to "model", "provider" to "antig
 
 /** 旧转录用步骤号，原生 ACP 用归档消息计数，两者均与事件序号独立。 */
 private fun List<JsonValue>.withAntigravityHistorySources(sessionId: String): List<JsonValue> {
-    val foldedPrefix = acpFoldedHistoryIdPrefix("antigravity", sessionId)
-    return map { it.withAntigravityHistorySources(sessionId, foldedPrefix) }
+    val order = AcpFoldedHistoryOrder("antigravity", sessionId)
+    return order.restore(map { it.withAntigravityHistorySources(sessionId, order) })
 }
 
-private fun JsonValue.withAntigravityHistorySources(sessionId: String, foldedPrefix: String): JsonValue {
+private fun JsonValue.withAntigravityHistorySources(sessionId: String, order: AcpFoldedHistoryOrder): JsonValue {
     val envelope = this as? JsonValue.JObject ?: return this
     val event = envelope.at("event") as? JsonValue.JObject ?: return this
-    if (!isAcpArchivedTimelineEvent(envelope, event, event, event.number("seq"), historical = true,
+    val sequence = event.number("seq") ?: return this
+    if (!isAcpArchivedTimelineEvent(envelope, event, event, sequence, historical = true,
             historyOrigin = RemoteHistoryOrigin.ACP_SESSION_HISTORY)) return this
     val data = event.at("data") as? JsonValue.JObject ?: return this
     val context = listOf(envelope, event, data)
     val updated = when (event.text("type")) {
-        "user/message" -> data.withAntigravityUserHistorySource(foldedPrefix, context)
-        "assistant/message" -> data.withAntigravityAssistantHistorySource(sessionId, foldedPrefix, context)
+        "user/message" -> data.withAntigravityUserHistorySource(order, sequence, context)
+        "assistant/message" -> data.withAntigravityAssistantHistorySource(sessionId, order, sequence, context)
         else -> return this
     }
     return if (updated === data) this else envelope.replacingArchiveField("event", event.replacingArchiveField("data", updated))
 }
 
 private fun JsonValue.JObject.withAntigravityUserHistorySource(
-    foldedPrefix: String,
+    order: AcpFoldedHistoryOrder,
+    sequence: Long,
     context: List<JsonValue>,
 ): JsonValue.JObject {
-    val validId = hasAntigravityStepId("user:") || hasFoldedMessageId(foldedPrefix)
-    if (at("message") != null || text("role") != "user" || !validId ||
+    val counter = text("id")?.let(order::messageCounter)
+    if (at("message") != null || text("role") != "user" || (counter == null && !hasAntigravityStepId("user:")) ||
         RemoteBodyVisibility.sourceKind(this) != "user" || !context.all(::allowsHistoryUserBody)) return this
+    if (counter != null) order.observe(counter, sequence)
     return withPlainArchivedBodies(userHistorySource)
 }
 
 private fun JsonValue.JObject.withAntigravityAssistantHistorySource(
     sessionId: String,
-    foldedPrefix: String,
+    order: AcpFoldedHistoryOrder,
+    sequence: Long,
     context: List<JsonValue>,
 ): JsonValue.JObject {
     val message = at("message") as? JsonValue.JObject ?: return this
-    if (message.text("role") != "assistant" || !message.hasAntigravityAssistantArchiveId(sessionId, foldedPrefix) ||
-        !(context + message).all(::allowsHistoryAssistantBody)) return this
+    if (message.text("role") != "assistant" || !(context + message).all(::allowsHistoryAssistantBody)) return this
+    // 原生归档确认模型来源和原生 ID，旧转录则使用请求 ID 与步骤号。
+    val counter = message.text("id")?.let(order::messageCounter)
+    if (counter != null && message.hasAntigravityModelSource()) {
+        order.observe(counter, sequence)
+    } else if (!message.hasAntigravityStepId("$sessionId:")) return this
     val updated = message.withPlainArchivedBodies(assistantHistorySource, allowReasoning = true)
     return if (updated === message) this else replacingArchiveField("message", updated)
 }
 
-private fun JsonValue.hasAntigravityAssistantArchiveId(sessionId: String, foldedPrefix: String): Boolean {
-    // 旧转录原样保留请求的 ID。原生归档使用原生 ID，并明确声明模型来源。
-    if (hasAntigravityStepId("$sessionId:")) return true
+private fun JsonValue.hasAntigravityModelSource(): Boolean {
     val source = at("source") ?: return false
-    return hasFoldedMessageId(foldedPrefix) && source.text("kind") == "model" && source.text("provider") == "antigravity"
+    return source.text("kind") == "model" && source.text("provider") == "antigravity"
 }
-
-private fun JsonValue.hasFoldedMessageId(prefix: String): Boolean = text("id")?.hasAcpFoldedHistoryId(prefix) == true
 
 private fun allowsHistoryUserBody(value: JsonValue): Boolean =
     RemoteBodyVisibility.allowsUserBlock(value, inheritsHumanSource = true)
