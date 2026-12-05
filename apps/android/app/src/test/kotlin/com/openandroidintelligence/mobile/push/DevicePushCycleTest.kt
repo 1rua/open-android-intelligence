@@ -11,23 +11,23 @@ import org.junit.Test
 import javax.crypto.spec.SecretKeySpec
 
 class DevicePushCycleTest {
-    private val a = PushEndpoint("core-a", "account-a", "receiver-a", 1)
-    private val b = PushEndpoint("core-b", "account-b", "receiver-b", 1)
+    private val a = testPushEndpoint("host-a")
+    private val b = testPushEndpoint("host-b")
     private val key = SecretKeySpec(ByteArray(32) { (it + 20).toByte() }, "AES")
     private val clock = TestPushClock()
     private fun configuration(endpoints: Set<PushEndpoint>) = PushConfiguration(
         NotificationPushSettings(true, NotificationPushScope(setOf("test.app")), endpoints),
-        SmsPushSettings(true, SmsPushScope(allSenders = true), endpoints),
+        SmsPushSettings(true, SmsPushScope(), endpoints),
     )
     private fun runtime(persistence: InMemoryOutboxPersistence) = DevicePushRuntime(
         EncryptedPushStateStore("cycle-installation", persistence, key), PushSystemAccess { true }, clock,
     )
 
-    @Test fun failedCoreRevocationKeepsItsRecordAndDoesNotBlockOtherCoreCollectionOrDeliveryAfterRestart() = runBlocking {
+    @Test fun failedLocalRevocationKeepsItsRecordAndOtherTargetsProceedAfterRestart() = runBlocking {
         val persistence = InMemoryOutboxPersistence()
         var current = runtime(persistence).apply {
             configure(configuration(setOf(a, b)))
-            onLoginStateChanged(true)
+            signInForPush(a)
         }
         val original = current.onSms(PushSms(1, clock.epoch, "sender", "old body")).eventId!!
         current.deliver(TestPushTransport { PushReceiptState.ACCEPTED })
@@ -35,34 +35,20 @@ class DevicePushCycleTest {
         val cleanup = PushRevocation(a, setOf(original))
         assertEquals(listOf(cleanup), current.pendingRevocations())
         val transport = TestPushTransport()
-        val expected = mutableSetOf(original)
-        var notificationCaptures = 0
-        var smsCaptures = 0
+        val collection = RecordingCollection(original)
         var failures = 0
         val revocations = mutableListOf<PushRevocation>()
         repeat(2) { cycle ->
             assertFalse(runDevicePushCycle(current, transport,
-                revoke = { revocations += it; throw IllegalStateException("core-a offline") },
-                captureActiveNotifications = {
-                    notificationCaptures++
-                    val captured = current.onNotification(PushNotification("notification-$cycle", "test.app", clock.epoch, "title", "body"))
-                    assertEquals(PushCaptureStatus.ENQUEUED, captured.status)
-                    expected += captured.eventId!!
-                },
-                captureSmsPage = {
-                    smsCaptures++
-                    val captured = current.onSms(PushSms(cycle + 2L, clock.epoch, "sender", "new body"))
-                    assertEquals(PushCaptureStatus.ENQUEUED, captured.status)
-                    expected += captured.eventId!!
-                    false
-                },
-                onRevocationFailure = { failures++ },
+                revoke = { revocations += it; throw IllegalStateException("模拟本机清理失败") },
+                captureActiveNotifications = { collection.notification(current, cycle) },
+                captureSmsPage = { collection.sms(current, cycle) },
+                onRevocationFailure = { _ -> failures++ },
             ))
-            assertEquals("Notification capture must continue for Core B", cycle + 1, notificationCaptures)
-            assertEquals("SMS capture must continue for Core B", cycle + 1, smsCaptures)
+            assertEquals("每轮仍可采集两类事件", 1 + (cycle + 1) * 2, collection.expected.size)
             assertEquals(0, current.snapshot().pendingDeliveries)
             assertEquals(listOf(cleanup), current.pendingRevocations())
-            current = runtime(persistence).also { it.onLoginStateChanged(true) }
+            current = runtime(persistence).also { it.signInForPush(a) }
             assertEquals(setOf(b), current.snapshot().configuration.sms.endpoints)
             assertEquals(listOf(cleanup), current.pendingRevocations())
         }
@@ -70,27 +56,42 @@ class DevicePushCycleTest {
         assertEquals(listOf(cleanup, cleanup), revocations)
         assertEquals(setOf(b), transport.verified.toSet())
         assertEquals(setOf(b), transport.deliveries.map { it.endpoint }.toSet())
-        assertEquals(expected, transport.deliveries.map { it.event.eventId }.toSet())
-        assertEquals(expected.size, transport.deliveries.size)
+        assertEquals(collection.expected, transport.deliveries.map { it.event.eventId }.toSet())
+        assertEquals(collection.expected.size, transport.deliveries.size)
         assertEquals(1, transport.polls)
 
         assertTrue(runDevicePushCycle(current, transport,
             revoke = { assertEquals(cleanup, it) },
-            captureActiveNotifications = { notificationCaptures++ },
-            captureSmsPage = { smsCaptures++; false },
-            onRevocationFailure = { fail("Core A cleanup must recover") },
+            captureActiveNotifications = {},
+            captureSmsPage = { false },
+            onRevocationFailure = { _ -> fail("目标 A 的清理应已恢复") },
         ))
         assertTrue(runtime(persistence).pendingRevocations().isEmpty())
-        assertEquals(expected.size, transport.deliveries.size)
-        assertEquals(3, notificationCaptures)
-        assertEquals(3, smsCaptures)
+        assertEquals(collection.expected.size, transport.deliveries.size)
     }
 
-    @Test fun cancelledCoreRequestDoesNotCancelOtherCoreWhenTheCycleIsStillActive() = runBlocking {
+    private inner class RecordingCollection(original: String) {
+        val expected = mutableSetOf(original)
+
+        fun notification(runtime: DevicePushRuntime, cycle: Int) {
+            val captured = runtime.onNotification(PushNotification("notification-$cycle", "test.app", clock.epoch, "标题", "正文"))
+            assertEquals(PushCaptureStatus.ENQUEUED, captured.status)
+            expected += checkNotNull(captured.eventId)
+        }
+
+        fun sms(runtime: DevicePushRuntime, cycle: Int): Boolean {
+            val captured = runtime.onSms(PushSms(cycle + 2L, clock.epoch, "sender", "新正文"))
+            assertEquals(PushCaptureStatus.ENQUEUED, captured.status)
+            expected += checkNotNull(captured.eventId)
+            return false
+        }
+    }
+
+    @Test fun cancelledCleanupDoesNotStopOtherTargetsWhileCycleIsActive() = runBlocking {
         val persistence = InMemoryOutboxPersistence()
         val current = runtime(persistence).apply {
             configure(configuration(setOf(a, b)))
-            onLoginStateChanged(true)
+            signInForPush(a)
         }
         val eventId = current.onSms(PushSms(1, clock.epoch, "sender", "body")).eventId!!
         current.configure(configuration(setOf(b)))
@@ -101,7 +102,7 @@ class DevicePushCycleTest {
             revoke = { throw CancellationException("PUSH_CONNECTION_CHANGED") },
             captureActiveNotifications = { captures++ },
             captureSmsPage = { captures++; false },
-            onRevocationFailure = { failures++ },
+            onRevocationFailure = { _ -> failures++ },
         ))
         assertEquals(2, captures)
         assertEquals(1, failures)
@@ -113,7 +114,7 @@ class DevicePushCycleTest {
         val persistence = InMemoryOutboxPersistence()
         val current = runtime(persistence).apply {
             configure(configuration(setOf(a, b)))
-            onLoginStateChanged(true)
+            signInForPush(a)
         }
         val eventId = current.onSms(PushSms(1, clock.epoch, "sender", "body")).eventId!!
         current.configure(configuration(setOf(b)))
@@ -127,7 +128,7 @@ class DevicePushCycleTest {
                 revoke = { entered.complete(Unit); suspended.await() },
                 captureActiveNotifications = { captures++ },
                 captureSmsPage = { captures++; false },
-                onRevocationFailure = { failures++ },
+                onRevocationFailure = { _ -> failures++ },
             )
         }
         entered.await()

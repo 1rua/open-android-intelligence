@@ -2,6 +2,8 @@ package com.openandroidintelligence.mobile.settings
 
 import android.net.Uri
 import com.openandroidintelligence.mobile.SettingsRoutes
+import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
+import com.openandroidintelligence.mobile.settings.capabilities.builtInPage
 
 /** Display ownership and canonical destinations; none of these values are configuration storage. */
 internal enum class SettingsCategory(val label: String, val route: String, val summary: String) {
@@ -14,12 +16,17 @@ internal enum class SettingsCategory(val label: String, val route: String, val s
 }
 
 internal fun capabilitySettingsRoute(pluginId: String, capability: String): String =
-    "settings/capability/${Uri.encode(pluginId)}/${Uri.encode(capability)}"
+    builtInPage(pluginId, capability)?.let { builtInCapabilityRoute(it.routeKey) }
+        ?: "settings/capability/${Uri.encode(pluginId)}/${Uri.encode(capability)}"
 
-internal val notificationReadingRoute: String get() = capabilitySettingsRoute("org.openandroidintelligence.notifications", "org.openandroidintelligence.notifications.query")
+internal fun builtInCapabilityRoute(pageKey: String): String =
+    "settings/device-capability/${Uri.encode(pageKey)}"
+
+internal val notificationReadingRoute: String get() = builtInCapabilityRoute(BuiltInDeviceCapability.NOTIFICATION.routeKey)
 
 internal fun canonicalSettingsRoute(route: String): String = when (route) {
     SettingsRoutes.NOTIFICATIONS -> notificationReadingRoute
+    SettingsRoutes.SCREEN_CAPABILITY -> builtInCapabilityRoute(BuiltInDeviceCapability.SCREEN.routeKey)
     else -> route
 }
 
@@ -27,7 +34,7 @@ internal fun settingsOwner(route: String): String? = when {
     route == SettingsRoutes.OVERVIEW -> null
     route == SettingsRoutes.CONNECTION_DETAILS -> SettingsRoutes.GATEWAY
     route in setOf(SettingsRoutes.AUDIT_LOG) -> SettingsRoutes.SECURITY
-    route in setOf(SettingsRoutes.PLUGINS, SettingsRoutes.DEVICE_PUSH, SettingsRoutes.NOTIFICATIONS, SettingsRoutes.SCREEN_CAPABILITY) || route.startsWith("settings/capability/") -> SettingsRoutes.PAIRING
+    route in setOf(SettingsRoutes.PLUGINS, SettingsRoutes.NOTIFICATIONS, SettingsRoutes.SCREEN_CAPABILITY) || route.startsWith("settings/capability/") || route.startsWith("settings/device-capability/") -> SettingsRoutes.PAIRING
     route in setOf(SettingsRoutes.APP_UPDATES, SettingsRoutes.BUILD_DETAILS, SettingsRoutes.LICENSES, SettingsRoutes.BACKUP, SettingsRoutes.LOGS) ->
         SettingsRoutes.ADVANCED
     SettingsCategory.entries.any { it.route == route } -> SettingsRoutes.OVERVIEW

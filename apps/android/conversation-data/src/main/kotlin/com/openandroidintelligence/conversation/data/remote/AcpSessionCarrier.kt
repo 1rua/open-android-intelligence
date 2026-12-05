@@ -33,6 +33,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 private const val ACP_SELECT_PERMISSION = "dsh/selectPermission"
+private const val ACP_SESSION_LIST_MAX = 100
 private val unavailableAcpMethods = setOf("METHOD_NOT_ALLOWED", "METHOD_NOT_FOUND")
 private val unsupportedAcpPermission = SessionPermissionState(supported = false)
 
@@ -118,11 +119,30 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     override suspend fun sessions(workspace: RemoteWorkspace, page: PageRequest): RemoteSessionPage {
         if (page.cursor != null) throw RemoteSessionException("CURSOR_EXPIRED")
         val result = call("dsh/sessionList", obj("path" to workspace.path, "backend" to backend))
-        return RemoteSessionPage(result.requiredArray("items").map { row ->
-            RemoteSessionRow(row.requiredText("conversationId"), ContextInjectionFilter.sanitizeTitleText(row.text("title")),
-                millis(row, "createdAt"), millis(row, "updatedAt"), row.flag("archived") == true)
-        })
+        return RemoteSessionPage(result.requiredArray("items").map(::sessionRow))
     }
+
+    /** 推送选择和投递核对共用固定 Host 支持的最大会话目录。 */
+    suspend fun pushSessions(workspace: RemoteWorkspace): List<RemoteSessionRow> = pushSessionRows(workspace).map(::sessionRow)
+
+    suspend fun containsSession(workspace: RemoteWorkspace, sessionId: String): Boolean =
+        pushSessionRows(workspace).any { it.text("conversationId") == sessionId }
+
+    private suspend fun pushSessionRows(workspace: RemoteWorkspace): List<JsonValue> {
+        requireWorkspaceConnection(workspace)
+        check(workspace.path.isNotBlank() && workspace.endpoint.key.workspaceId == workspace.path) { "REMOTE_WORKSPACE_MISMATCH" }
+        val result = call("dsh/sessionList", obj("path" to workspace.path, "backend" to backend,
+            "limit" to ACP_SESSION_LIST_MAX, "prewarm" to false))
+        // 有些后端由 Host 按请求路径筛选，不返回 cwd。有该字段时应与工作区一致。
+        return result.requiredArray("items").filter { row ->
+            (row.at("cwd") ?: JsonValue.JString(workspace.path)) == JsonValue.JString(workspace.path)
+        }
+    }
+
+    private fun sessionRow(row: JsonValue): RemoteSessionRow = RemoteSessionRow(
+        row.requiredText("conversationId"), ContextInjectionFilter.sanitizeTitleText(row.text("title")),
+        millis(row, "createdAt"), millis(row, "updatedAt"), row.flag("archived") == true,
+    )
 
     override suspend fun create(workspace: RemoteWorkspace): RemoteSessionRow {
         requireWorkspaceConnection(workspace)

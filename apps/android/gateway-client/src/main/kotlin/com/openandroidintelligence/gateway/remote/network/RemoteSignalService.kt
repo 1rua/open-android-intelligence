@@ -23,10 +23,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-/** Noise 验证后的主体事实来自账号目录和握手，业务参数不能覆盖它。 */
-data class AuthenticatedRemotePeer(val scope: RemoteRpcConnectionScope, val localFingerprint: String,
-    val peerFingerprint: String, val role: RemoteRole)
-
 /**
  * 一个角色独立拥有 Control WS；主动连接拥有自己的实例，避免依赖电脑全局工作区投影。
  * 不声明恢复租约能力，断线关闭旧 Noise/请求，不把未知写入重放到新连接。
@@ -81,10 +77,12 @@ internal class RemoteSignalService(
     fun cancelPendingSelection() {
         if (target != null && !clientResult.isCompleted) close()
     }
-    suspend fun connect(peer: RemoteAuthorizedPeer): RemoteRpcChannel = clientSelection.withLock {
+    suspend fun connect(peer: RemoteAuthorizedPeer, beforeRequest: (suspend () -> Unit)? = null): RemoteRpcChannel = clientSelection.withLock {
         check(identityScope.role == RemoteRole.CLIENT && peer.role == RemoteRole.HOST)
         if (socket == null && !closed) start()
         withTimeout(15_000) { ready.await() }
+        beforeRequest?.invoke()
+        currentCoroutineContext().ensureActive()
         requireCurrent()
         tunnels.values.toList().forEach { it.fail("CONNECTION_REPLACED") }
         val result = synchronized(clientPublication) {
@@ -94,10 +92,9 @@ internal class RemoteSignalService(
         }
         sendControl("connect.request", obj("hostDeviceId" to peer.device.deviceId, "preferredTransports" to negotiatedTransports()))
         try { withTimeout(60_000) { result.await() } }
-        catch (failure: Exception) {
+        finally {
             // accepted 不含 Host 身份；取消未完成选择后必须换控制连接，拒绝迟到回包借用新目标。
             if (!result.isCompleted) close()
-            throw failure
         }
     }
     private fun start() {

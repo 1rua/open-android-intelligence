@@ -1,6 +1,7 @@
 package com.openandroidintelligence.kernel
 
 import com.openandroidintelligence.control.ScreenAction
+import com.openandroidintelligence.control.ScreenEffectAuthority
 import com.openandroidintelligence.control.ScreenReadQuery
 import com.openandroidintelligence.control.remote.*
 import kotlinx.coroutines.runBlocking
@@ -14,24 +15,22 @@ class NativePhoneControlKernelTest {
         ControlTaskScope(access.principal, "task", 1, "process"), "request-native-00001"), access, "sha256:" + "c".repeat(64), {}, {})
     @Test fun 三档本机策略分别裁决屏幕读图和操控() {
         val holder = PairingGrantStateHolder(InMemoryPairingGrantStore(), AndroidAuditStore())
-        val binding = RemoteCapabilityBinding(access()) { true }; holder.attachRemoteConnection(binding)
-        val primitives = setOf("kernel.screen.read", "kernel.screen.capture", "kernel.screen.control")
-        var mode = CapabilityAuthorizationMode.MANUAL
+        val binding = RemoteCapabilityBinding(access()) { true }
+        holder.attachRemoteConnection(binding)
+        val control = "kernel.screen.control"
+        val primitives = setOf("kernel.screen.read", "kernel.screen.capture", control)
+        var writePolicy = CapabilityPolicy(enabled = false, mode = CapabilityAuthorizationMode.READ_ONLY)
         val kernel = NativePhoneControlKernel(holder, holder.authorization, { primitives }, { primitives },
-            { CapabilityPolicy(mode = mode) }, { false })
-        val read = ControlOperation.DumpTree(ScreenReadQuery())
-        val control = ControlOperation.Screen("snapshot", ScreenAction.Global("back"))
+            { primitive, _ -> if (primitive == control) writePolicy else CapabilityPolicy(mode = CapabilityAuthorizationMode.READ_ONLY) }, { false })
+        val action = ControlOperation.Screen("snapshot", ScreenAction.Global("back"))
         val context = request(binding.access)
-        assertEquals(CapabilityAuthorization.AwaitingConfirmation, kernel.evaluate(context, binding, read))
-        assertEquals(CapabilityAuthorization.AwaitingConfirmation, kernel.evaluate(context, binding, ControlOperation.CaptureSom))
-        assertEquals(CapabilityAuthorization.AwaitingConfirmation, kernel.evaluate(context, binding, control))
-
-        for (readMode in listOf(CapabilityAuthorizationMode.READ_ONLY, CapabilityAuthorizationMode.AUTOMATIC)) {
-            mode = readMode
-            assertEquals(CapabilityAuthorization.Allowed(), kernel.evaluate(context, binding, read))
-            assertEquals(CapabilityAuthorization.Allowed(), kernel.evaluate(context, binding, ControlOperation.CaptureSom))
-            assertEquals(CapabilityAuthorization.AwaitingConfirmation, kernel.evaluate(context, binding, control))
-        }
+        assertEquals(CapabilityAuthorization.Allowed(), kernel.evaluate(context, binding, ControlOperation.DumpTree(ScreenReadQuery())).decision)
+        assertEquals(CapabilityAuthorization.Allowed(), kernel.evaluate(context, binding, ControlOperation.CaptureSom).decision)
+        assertEquals(CapabilityAuthorization.Denied("LOCAL_CAPABILITY_DISABLED"), kernel.evaluate(context, binding, action).decision)
+        writePolicy = CapabilityPolicy(mode = CapabilityAuthorizationMode.MANUAL)
+        assertEquals(CapabilityAuthorization.AwaitingConfirmation, kernel.evaluate(context, binding, action).decision)
+        writePolicy = CapabilityPolicy(mode = CapabilityAuthorizationMode.AUTOMATIC)
+        assertEquals(CapabilityAuthorization.Allowed(), kernel.evaluate(context, binding, action).decision)
     }
 
     @Test fun 读取自动允许不授予独立的截图权限() {
@@ -40,13 +39,13 @@ class NativePhoneControlKernelTest {
         val primitives = setOf("kernel.screen.read", "kernel.screen.capture")
         var capturePolicy = CapabilityPolicy()
         val kernel = NativePhoneControlKernel(holder, holder.authorization, { primitives }, { primitives },
-            { if (it == "kernel.screen.read") CapabilityPolicy(mode = CapabilityAuthorizationMode.AUTOMATIC) else capturePolicy },
+            { primitive, _ -> if (primitive == "kernel.screen.read") CapabilityPolicy(mode = CapabilityAuthorizationMode.AUTOMATIC) else capturePolicy },
             { false })
         val context = request(binding.access)
-        assertEquals(CapabilityAuthorization.Allowed(), kernel.evaluate(context, binding, ControlOperation.DumpTree(ScreenReadQuery())))
-        assertEquals(CapabilityAuthorization.AwaitingConfirmation, kernel.evaluate(context, binding, ControlOperation.CaptureSom))
+        assertEquals(CapabilityAuthorization.Allowed(), kernel.evaluate(context, binding, ControlOperation.DumpTree(ScreenReadQuery())).decision)
+        assertEquals(CapabilityAuthorization.AwaitingConfirmation, kernel.evaluate(context, binding, ControlOperation.CaptureSom).decision)
         capturePolicy = CapabilityPolicy(enabled = false, mode = CapabilityAuthorizationMode.AUTOMATIC)
-        assertEquals(CapabilityAuthorization.Denied("LOCAL_CAPABILITY_DISABLED"), kernel.evaluate(context, binding, ControlOperation.CaptureSom))
+        assertEquals(CapabilityAuthorization.Denied("LOCAL_CAPABILITY_DISABLED"), kernel.evaluate(context, binding, ControlOperation.CaptureSom).decision)
     }
 
     @Test fun 免确认读树无需窗口即可执行并交付正文(): Unit = runBlocking {
@@ -55,14 +54,14 @@ class NativePhoneControlKernelTest {
         val primitives = setOf("kernel.screen.read")
         var mode = CapabilityAuthorizationMode.READ_ONLY
         val kernel = NativePhoneControlKernel(holder, holder.authorization, { primitives }, { primitives },
-            { CapabilityPolicy(mode = mode) }, { false })
+            { _, _ -> CapabilityPolicy(mode = mode) }, { false })
         val oldScreen = NativePhoneScreenRegistry.current
         val oldUi = PhoneLocalControlUiRegistry.current
         val tree = ControlValue.Object(mapOf("snapshotId" to ControlValue.Text("native-tree")))
         NativePhoneScreenRegistry.current = object : NativePhoneScreenPort {
             override fun availability(): String? = null
             override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation,
-                revalidate: () -> Unit, mayRead: () -> Boolean): PhoneControlResult {
+                revalidate: () -> Unit, effectAuthority: ScreenEffectAuthority, mayRead: () -> Boolean): PhoneControlResult {
                 assertTrue(operation is ControlOperation.DumpTree)
                 revalidate()
                 return PhoneControlResult(tree)
@@ -74,7 +73,10 @@ class NativePhoneControlKernelTest {
             holder.attachRemoteConnection(binding).use {
                 for (readMode in listOf(CapabilityAuthorizationMode.READ_ONLY, CapabilityAuthorizationMode.AUTOMATIC)) {
                     mode = readMode
-                    val result = kernel.execute(request(binding.access), binding, ControlOperation.DumpTree(ScreenReadQuery())) { binding }
+                    val context = request(binding.access)
+                    val operation = ControlOperation.DumpTree(ScreenReadQuery())
+                    val revision = kernel.evaluate(context, binding, operation).revision
+                    val result = kernel.execute(context, binding, operation, revision) { binding }
                     assertEquals(tree, result.result)
                     requireNotNull(result.requireContentAccess).invoke(binding.access)
                 }
@@ -95,8 +97,8 @@ class NativePhoneControlKernelTest {
         val primitives = setOf("kernel.screen.read", "kernel.screen.capture", "kernel.screen.control")
         var captureEnabled = true
         var readMode = CapabilityAuthorizationMode.AUTOMATIC
-        val kernel = NativePhoneControlKernel(holder, holder.authorization, { primitives }, { primitives }, {
-            when (it) {
+        val kernel = NativePhoneControlKernel(holder, holder.authorization, { primitives }, { primitives }, { primitive, _ ->
+            when (primitive) {
                 "kernel.screen.capture" -> CapabilityPolicy(enabled = captureEnabled, mode = CapabilityAuthorizationMode.AUTOMATIC)
                 "kernel.screen.read" -> CapabilityPolicy(mode = readMode)
                 else -> CapabilityPolicy()
@@ -105,31 +107,17 @@ class NativePhoneControlKernelTest {
         var locked = false
         val oldScreen = NativePhoneScreenRegistry.current
         val oldUi = PhoneLocalControlUiRegistry.current
-        val screen = object : NativePhoneScreenPort {
-            override fun availability() = "SCREEN_DEVICE_LOCKED".takeIf { locked }
-            override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation, revalidate: () -> Unit,
-                mayRead: () -> Boolean): PhoneControlResult {
-                revalidate()
-                return PhoneControlResult(ControlValue.Object(emptyMap()),
-                    ui = if (operation is ControlOperation.Screen && mayRead())
-                        ControlValue.Object(mapOf("snapshotId" to ControlValue.Text("observed"))) else null)
-            }
-            override fun stop() = Unit
-        }
-        NativePhoneScreenRegistry.current = screen
-        PhoneLocalControlUiRegistry.current = object : PhoneLocalControlUi {
-            override suspend fun confirm(requestId: String, capability: String, localParameters: String?) = error("本用例独立签发操控批准")
-            override suspend fun executing(requestId: String) = Unit
-            override suspend fun finish(requestId: String) = Unit
-            override fun emergencyStop() = Unit
-            override val protectedBounds = null
-        }
+        NativePhoneScreenRegistry.current = observationPort { locked }
+        PhoneLocalControlUiRegistry.current = executionOnlyPhoneUi()
         try {
-            val screenshot = kernel.execute(request(access), original, ControlOperation.CaptureSom) { reconnect }
+            val capture = request(access)
+            val captureRevision = kernel.evaluate(capture, original, ControlOperation.CaptureSom).revision
+            val screenshot = kernel.execute(capture, original, ControlOperation.CaptureSom, captureRevision) { reconnect }
             val control = ControlOperation.Screen("snapshot", ScreenAction.Global("back"))
             val action = request(access)
-            kernel.approve(action, original, control)
-            val observation = kernel.execute(action, original, control) { reconnect }
+            val revision = kernel.evaluate(action, original, control).revision
+            kernel.approve(action, original, control, revision)
+            val observation = kernel.execute(action, original, control, revision) { reconnect }
             assertNotNull(observation.ui)
             kernel.finish(action, original)
             connected = false
@@ -151,6 +139,18 @@ class NativePhoneControlKernelTest {
         }
     }
 
+    private fun observationPort(isLocked: () -> Boolean) = object : NativePhoneScreenPort {
+        override fun availability() = "SCREEN_DEVICE_LOCKED".takeIf { isLocked() }
+        override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation, revalidate: () -> Unit,
+            effectAuthority: ScreenEffectAuthority, mayRead: () -> Boolean): PhoneControlResult {
+            revalidate()
+            val ui = if (operation is ControlOperation.Screen && mayRead())
+                ControlValue.Object(mapOf("snapshotId" to ControlValue.Text("observed"))) else null
+            return PhoneControlResult(ControlValue.Object(emptyMap()), ui = ui)
+        }
+        override fun stop() = Unit
+    }
+
     @Test fun 原生端口确认动作后撤销读屏许可仅拦截观察(): Unit = runBlocking {
         val holder = PairingGrantStateHolder(InMemoryPairingGrantStore(), AndroidAuditStore())
         val binding = RemoteCapabilityBinding(access()) { true }
@@ -160,14 +160,14 @@ class NativePhoneControlKernelTest {
         val automaticRead = CapabilityPolicy(mode = CapabilityAuthorizationMode.AUTOMATIC)
         holder.updateCapabilityPolicy(read, automaticRead)
         val kernel = NativePhoneControlKernel(holder, holder.authorization, { primitives }, { primitives },
-            holder::capabilityPolicy, { false })
+            { primitive, snapshot -> snapshot.capabilityPolicy(primitive) }, { false })
         val oldScreen = NativePhoneScreenRegistry.current
         val oldUi = PhoneLocalControlUiRegistry.current
         var effects = 0
         NativePhoneScreenRegistry.current = object : NativePhoneScreenPort {
             override fun availability(): String? = null
             override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation, revalidate: () -> Unit,
-                mayRead: () -> Boolean): PhoneControlResult {
+                effectAuthority: ScreenEffectAuthority, mayRead: () -> Boolean): PhoneControlResult {
                 revalidate()
                 context.beforeDispatch()
                 effects++
@@ -178,18 +178,13 @@ class NativePhoneControlKernelTest {
             }
             override fun stop() = Unit
         }
-        PhoneLocalControlUiRegistry.current = object : PhoneLocalControlUi {
-            override suspend fun confirm(requestId: String, capability: String, localParameters: String?) = error("本用例独立签发操控批准")
-            override suspend fun executing(requestId: String) = Unit
-            override suspend fun finish(requestId: String) = Unit
-            override fun emergencyStop() = Unit
-            override val protectedBounds = null
-        }
+        PhoneLocalControlUiRegistry.current = executionOnlyPhoneUi()
         try {
             val operation = ControlOperation.Screen("snapshot", ScreenAction.Global("home"))
             val context = request(binding.access)
-            kernel.approve(context, binding, operation)
-            val result = kernel.execute(context, binding, operation) { binding }
+            val revision = kernel.evaluate(context, binding, operation).revision
+            kernel.approve(context, binding, operation, revision)
+            val result = kernel.execute(context, binding, operation, revision) { binding }
             assertEquals(1, effects)
             assertEquals(ControlValue.Boolean(true), result.result.values["performed"])
             val checkObservation = requireNotNull(result.requireContentAccess)
@@ -206,9 +201,9 @@ class NativePhoneControlKernelTest {
         val holder = PairingGrantStateHolder(InMemoryPairingGrantStore(), AndroidAuditStore())
         var current = true; val access = access(); val binding = RemoteCapabilityBinding(access) { current }; holder.attachRemoteConnection(binding)
         val primitive = setOf("kernel.screen.read")
-        val kernel = NativePhoneControlKernel(holder, holder.authorization, { primitive }, { primitive }, { CapabilityPolicy(mode = CapabilityAuthorizationMode.READ_ONLY) }, { false })
+        val kernel = NativePhoneControlKernel(holder, holder.authorization, { primitive }, { primitive }, { _, _ -> CapabilityPolicy(mode = CapabilityAuthorizationMode.READ_ONLY) }, { false })
         val operation = ControlOperation.DumpTree(ScreenReadQuery())
-        assertTrue(kernel.evaluate(request(access), binding, operation) is CapabilityAuthorization.Allowed)
+        assertTrue(kernel.evaluate(request(access), binding, operation).decision is CapabilityAuthorization.Allowed)
         holder.updatePrimitive("kernel.screen.read", false)
         assertThrows(ControlRequestException::class.java) { kernel.evaluate(request(access), binding, operation) }
         current = false
@@ -219,12 +214,13 @@ class NativePhoneControlKernelTest {
         val binding = RemoteCapabilityBinding(access()) { true }; holder.attachRemoteConnection(binding)
         var stopped = false
         val primitives = setOf("kernel.screen.control")
-        val kernel = NativePhoneControlKernel(holder, holder.authorization, { primitives }, { primitives }, { CapabilityPolicy() }, { stopped })
+        val kernel = NativePhoneControlKernel(holder, holder.authorization, { primitives }, { primitives }, { _, _ -> CapabilityPolicy() }, { stopped })
         val context = request(access()); val operation = ControlOperation.Screen("snapshot", ScreenAction.Global("back"))
-        kernel.approve(context, binding, operation)
-        assertTrue(kernel.evaluate(context, binding, operation) is CapabilityAuthorization.Allowed)
+        val revision = kernel.evaluate(context, binding, operation).revision
+        kernel.approve(context, binding, operation, revision)
+        assertTrue(kernel.evaluate(context, binding, operation).decision is CapabilityAuthorization.Allowed)
         stopped = true
         assertThrows(ControlRequestException::class.java) { kernel.evaluate(context, binding, operation) }
-        assertThrows(ControlRequestException::class.java) { kernel.approve(context, binding, operation) }
+        assertThrows(ControlRequestException::class.java) { kernel.approve(context, binding, operation, revision) }
     }
 }

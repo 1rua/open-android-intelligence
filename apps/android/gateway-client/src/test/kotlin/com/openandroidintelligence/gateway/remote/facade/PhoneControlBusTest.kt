@@ -343,8 +343,7 @@ class PhoneControlBusTest {
             override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation): PhoneControlResult =
                 leases.withLease(context.scope.requestId, 1_060_000L, {}, recordDispatch = context.beforeDispatch,
                     effectConfirmation = context.screenEffectConfirmation) { lease ->
-                    lease.beforeSystemEffect()
-                    calls += context.scope.requestId
+                    lease.dispatchSystemEffect { calls += context.scope.requestId; true }
                     lease.confirmSystemEffect()
                     ready.complete(Unit)
                     awaitCancellation()

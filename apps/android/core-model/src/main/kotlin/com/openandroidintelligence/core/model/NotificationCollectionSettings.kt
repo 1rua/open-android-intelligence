@@ -1,7 +1,5 @@
 package com.openandroidintelligence.core.model
 
-enum class NotificationDeliveryMode { ON_DEMAND, AUTO_SEND }
-
 fun compareNotificationPackageIds(left: String, right: String): Int {
     val leftCodePoints = left.codePoints().toArray()
     val rightCodePoints = right.codePoints().toArray()

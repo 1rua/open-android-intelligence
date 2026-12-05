@@ -169,16 +169,15 @@ describe("reference plugin manifests conform to device-plugin-package-v1 §5", (
         expect(isRecord(background), "background 必须是对象").toBe(true);
         const bg = background as Record<string, unknown>;
         requireKeys(bg, ["minimumIntervalSeconds", "requested"], "security.background");
-        // SMS declares scheduled queries; the other read-only references do
-        // not request background execution.
+        // 内置插件的主动推送由 Android 宿主管理，不需要插件后台权限。
         expect(bg).toEqual({
-          requested: id === "sms",
-          minimumIntervalSeconds: id === "sms" ? 60 : null,
+          requested: false,
+          minimumIntervalSeconds: null,
         });
         const capabilities = manifest["capabilities"] as Record<string, unknown>;
         const primitives = capabilities["kernelPrimitives"] as Record<string, unknown>[];
         expect(primitives.some((primitive) => primitive["id"] === "kernel.background.run"))
-          .toBe(id === "sms");
+          .toBe(false);
 
         const resources = record["resources"];
         expect(isRecord(resources), "resources 必须是对象").toBe(true);

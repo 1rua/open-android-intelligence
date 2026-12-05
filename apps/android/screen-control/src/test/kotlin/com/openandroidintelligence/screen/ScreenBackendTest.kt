@@ -460,18 +460,18 @@ private class FakeRuntime : ScreenRuntime {
     override fun nodeAction(expected: ScreenNode, action: NativeNodeAction, text: String?, generation: Long,
         dispatch: ScreenDispatch, applicationWindow: ScreenWindowState?): Boolean {
         beforeNative()
-        dispatch.before {}
-        lastProtectedScrollWindow = applicationWindow
-        effects += "node:$action" + (text?.let { ":$it" } ?: "")
-        return true
+        return dispatch.perform(checkTarget = {}) {
+            lastProtectedScrollWindow = applicationWindow
+            effects += "node:$action" + (text?.let { ":$it" } ?: "")
+            true
+        }
     }
     override suspend fun gesture(points: List<Pair<Int, Int>>, durationMs: Long, generation: Long,
         dispatch: ScreenDispatch, drag: Boolean): Boolean {
         beforeNative()
-        dispatch.before {}
-        effects += "gesture:$drag:$durationMs"
+        dispatch.perform(checkTarget = {}) { effects += "gesture:$drag:$durationMs"; true }
         return gestureCompletion?.await() ?: true
     }
-    override fun global(action: String, generation: Long, dispatch: ScreenDispatch): Boolean { beforeNative(); dispatch.before {}; effects += "global:$action"; return true }
-    override fun launch(packageName: String, generation: Long, dispatch: ScreenDispatch): Boolean { beforeNative(); dispatch.before {}; effects += "launch:$packageName"; return true }
+    override fun global(action: String, generation: Long, dispatch: ScreenDispatch): Boolean { beforeNative(); return dispatch.perform(checkTarget = {}) { effects += "global:$action"; true } }
+    override fun launch(packageName: String, generation: Long, dispatch: ScreenDispatch): Boolean { beforeNative(); return dispatch.perform(checkTarget = {}) { effects += "launch:$packageName"; true } }
 }

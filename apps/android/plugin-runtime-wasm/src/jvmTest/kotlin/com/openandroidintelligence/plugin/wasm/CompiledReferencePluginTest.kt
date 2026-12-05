@@ -6,7 +6,7 @@ import java.io.File
 import org.junit.Assert.*
 import org.junit.Test
 
-/** JVM integration: compiled Cargo artifacts run through Chicory's real kernel ABI. */
+/** 在 JVM 中通过 Chicory 的实际内核 ABI 运行 Cargo 构建产物。 */
 class CompiledReferencePluginTest {
     private fun module(name:String):ByteArray {
         var directory=File(checkNotNull(System.getProperty("user.dir"))).absoluteFile
@@ -52,23 +52,25 @@ class CompiledReferencePluginTest {
         assertEquals(listOf("kernel.sms.read"), calls)
     }
 
-    @Test fun smsScheduleStatusAndCancellationReachTheirRespectiveKernelPorts() {
-        val identity=PluginIdentity("org.example.sms","author","1.0.0")
-        for((operation,primitive) in listOf("schedule" to "kernel.scheduler.set","job-status" to "kernel.scheduler.read","cancel" to "kernel.scheduler.cancel")) {
-            var observed:String?=null
-            val runtime=ChicoryPluginRuntime(InvocationBudget(5000,16L*1024*1024,65536),{module("sms")},mediatedCall={_,id,args ->
-                observed=id
-                if(operation=="schedule") {
-                    assertTrue(args.decodeToString().contains("\"capabilityId\":\"org.openandroidintelligence.sms.query\""))
-                    assertTrue(args.decodeToString().contains("\"capabilityVersion\":\"1.0.0\""))
-                }
-                "{\"jobId\":\"job-real\"}".toByteArray()
-            })
-            val input=if(operation=="schedule") """{"operation":"schedule","runAt":"2026-10-04T20:00:00Z","query":{"limit":1}}"""
-                else "{\"operation\":\"$operation\"}"
-            val result=runtime.invoke(identity,budget,input.toByteArray()).decodeToString()
-            assertEquals(primitive,observed);assertTrue(result.contains("job-real"))
-        }
+    @Test fun smsSendsThroughKernelWithExplicitOrOmittedSubscription() {
+        val identity = PluginIdentity("org.example.sms", "author", "1.0.0")
+        val requests = listOf(
+            """{"recipient":"+15550001","text":"example","subscriptionId":2}""",
+            """{"recipient":"+15550001","text":"example"}""",
+        ).map(String::encodeToByteArray)
+        val receipt = """{"status":"sent"}""".encodeToByteArray()
+        val observed = mutableListOf<String>()
+        val runtime = ChicoryPluginRuntime(
+            InvocationBudget(5000, 16L * 1024 * 1024, 65536), { module("sms") },
+            mediatedCall = { actual, id, args ->
+                assertEquals(identity, actual)
+                assertEquals("kernel.sms.send", id)
+                observed.add(args.decodeToString())
+                receipt
+            },
+        )
+        requests.forEach { input -> assertArrayEquals(receipt, runtime.invoke(identity, budget, input)) }
+        assertEquals(requests.map(ByteArray::decodeToString), observed)
     }
     @Test fun aKernelDenialNeverProducesTheRequestedRecords() {
         val runtime=ChicoryPluginRuntime(InvocationBudget(5000,16L*1024*1024,65536),{module("sms")},mediatedCall={_,_,_ -> error("LOCAL_GRANT_DENIED")})

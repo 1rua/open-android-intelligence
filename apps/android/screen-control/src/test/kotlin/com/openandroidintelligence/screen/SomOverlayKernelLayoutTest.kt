@@ -75,9 +75,13 @@ class SomOverlayKernelLayoutTest {
         }, readDisplaySom = { query, _ -> backend.read(query) })
         val primitives = setOf("kernel.screen.read", "kernel.screen.capture")
         val kernel = NativePhoneControlKernel(grants, grants.authorization, { primitives }, { primitives },
-            { CapabilityPolicy(mode = CapabilityAuthorizationMode.READ_ONLY) }, { false })
+            { _, _ -> CapabilityPolicy(mode = CapabilityAuthorizationMode.READ_ONLY) }, { false })
         init { PhoneLocalControlUiRegistry.current = overlay; NativePhoneScreenRegistry.current = provider }
-        suspend fun capture() = kernel.execute(request, binding, ControlOperation.CaptureSom) { binding }.also { returned = it }
+        suspend fun execute(operation: ControlOperation): PhoneControlResult {
+            val revision = kernel.evaluate(request, binding, operation).revision
+            return kernel.execute(request, binding, operation, revision) { binding }
+        }
+        suspend fun capture() = execute(ControlOperation.CaptureSom).also { returned = it }
         override fun close() { overlay.close(); connection.close() }
     }
     @Test fun freshExecutingWindowWaitsForActualLayoutBeforeCapturingOnlyOnLegacyApis() = runTest {
@@ -130,7 +134,7 @@ class SomOverlayKernelLayoutTest {
                 assertEquals(0, fixture.captures); assertNull(fixture.returned)
                 assertNull(fixture.overlay.protectedBounds)
             }
-            val read = fixture.kernel.execute(fixture.request, fixture.binding, ControlOperation.DumpTree(ScreenReadQuery())) { fixture.binding }
+            val read = fixture.execute(ControlOperation.DumpTree(ScreenReadQuery()))
             assertNotNull(read.result.values["snapshotId"])
         }
     }

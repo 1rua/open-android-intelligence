@@ -6,35 +6,52 @@ import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityStore
 import com.openandroidintelligence.gateway.remote.authproduction.AndroidRemoteIdentityProtector
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteCredentialVault
-import com.openandroidintelligence.gateway.remote.identity.*
+import com.openandroidintelligence.gateway.remote.identity.RemoteIdentityScope
+import com.openandroidintelligence.gateway.remote.identity.RemoteRole
+import com.openandroidintelligence.gateway.remote.identity.RemoteStaticIdentity
 import com.openandroidintelligence.gateway.remote.network.AuthenticatedRemotePeer
 import java.security.MessageDigest
 
-/** 只读本机持久身份，不创建第三个设备、不恢复或抢占 Client 网络连接。 */
+/** 目标绑定已登记的推送 Client、Virtual Host 和已认证的远程 Host。 */
 class RemotePushIdentity(context: Context) {
     private val vault=RemoteCredentialVault(context)
     private val store=RemoteIdentityStore(vault,AndroidRemoteIdentityProtector())
     fun active(): RemoteActiveAccount? = vault.activeAccount()
-    fun target(peer: AuthenticatedRemotePeer,backend: String,workspaceId: String,sessionId: String): RemotePushTarget {
+    fun target(
+        peer: AuthenticatedRemotePeer,
+        backend: String,
+        workspaceId: String,
+        sessionId: String,
+        names: RemotePushTargetNames = RemotePushTargetNames(),
+    ): RemotePushTarget {
         val active=active() ?: error("PUSH_ACCOUNT_REQUIRED")
         val scope=peer.scope
         check(peer.role == RemoteRole.CLIENT && scope.origin == active.origin && scope.accountId == active.accountId) { "PUSH_PEER_MISMATCH" }
         val host=store.load(RemoteIdentityScope(active.origin,active.accountId,RemoteRole.HOST)) ?: error("PUSH_PHONE_IDENTITY_REQUIRED")
         return RemotePushTarget(active.origin,active.accountId,active.epoch,scope.clientDeviceId,peer.localFingerprint,
-            scope.hostDeviceId,peer.peerFingerprint,host.identity.deviceId.value,fingerprint(host.identity.publicKey),backend,workspaceId,sessionId)
+            scope.hostDeviceId,peer.peerFingerprint,host.identity.deviceId.value,fingerprint(host.identity.publicKey),backend,workspaceId,sessionId,names)
             .also { check(isCurrent(it)) { "PUSH_AUTHORIZATION_CHANGED" } }
     }
+
+    /** 认证通道必须和持久目标的双端设备与公钥一致。 */
+    fun matches(target: RemotePushTarget, peer: AuthenticatedRemotePeer): Boolean =
+        peer.role == RemoteRole.CLIENT && target.origin == peer.scope.origin &&
+            target.accountId == peer.scope.accountId && target.clientDeviceId == peer.scope.clientDeviceId &&
+            target.hostDeviceId == peer.scope.hostDeviceId && target.clientKeyFingerprint == peer.localFingerprint &&
+            target.hostKeyFingerprint == peer.peerFingerprint && isCurrent(target)
     fun isCurrent(target: RemotePushTarget): Boolean = runCatching {
-        val active=active() ?: return false
-        if (active.origin != target.origin || active.accountId != target.accountId || active.epoch != target.accountEpoch) return false
-        val client=store.load(RemoteIdentityScope(active.origin,active.accountId,RemoteRole.CLIENT)) ?: return false
-        val host=store.load(RemoteIdentityScope(active.origin,active.accountId,RemoteRole.HOST)) ?: return false
-        if (client.identity.deviceId.value != target.clientDeviceId || fingerprint(client.identity.publicKey) != target.clientKeyFingerprint ||
-            host.identity.deviceId.value != target.phoneHostDeviceId || fingerprint(host.identity.publicKey) != target.phoneHostKeyFingerprint) return false
-        val pin=client.peers.firstOrNull { it.peerRole == RemoteRole.HOST && it.peerDeviceId.value == target.hostDeviceId } ?: return false
-        if (fingerprint(pin.publicKey) != target.hostKeyFingerprint) return false
-        vault.requireCurrent(active);true
+        val active = active()?.takeIf { it.matches(target) } ?: return false
+        val host = store.load(RemoteIdentityScope(active.origin, active.accountId, RemoteRole.HOST)) ?: return false
+        val correctClient = vault.matchesPushClientTrust(active, target.clientDeviceId, target.clientKeyFingerprint,
+            target.hostDeviceId, target.hostKeyFingerprint)
+        host.identity.matches(target.phoneHostDeviceId, target.phoneHostKeyFingerprint) && correctClient
     }.getOrDefault(false)
+
+    private fun RemoteActiveAccount.matches(target: RemotePushTarget): Boolean =
+        origin == target.origin && accountId == target.accountId && epoch == target.accountEpoch
+
+    private fun RemoteStaticIdentity.matches(device: String, key: String): Boolean =
+        deviceId.value == device && fingerprint(publicKey) == key
 
     /** 这里只核对手机账号与Virtual Host；桌面收件主体须另经本机明确批准绑定完整目标。 */
     fun accepts(access: ControlAccessBinding,target: RemotePushTarget): Boolean = isCurrent(target) &&

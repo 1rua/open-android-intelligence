@@ -116,6 +116,21 @@ class RemoteCredentialVault internal constructor(
         // 以原子替换提交清空，不删除文件；旧角色即使恢复进程也读不到旧密文。
         save(state.copy(records = state.records - scopeKey))
     }
+    internal fun readActiveRecord(account: RemoteActiveAccount, key: String): ByteArray? = locked {
+        val state = load()
+        check(authorizationCurrent(account) && state.active == account) { "REMOTE_AUTHORIZATION_SUPERSEDED" }
+        state.records[key]?.let(RemoteBase64Url::decode)
+    }
+
+    internal fun writeActiveRecord(account: RemoteActiveAccount, key: String, value: ByteArray) = locked {
+        val state = load()
+        check(authorizationCurrent(account) && state.active == account) { "REMOTE_AUTHORIZATION_SUPERSEDED" }
+        save(state.copy(records = state.records + (key to RemoteBase64Url.encode(value))))
+    }
+
+    /** 只向投递层公开绑定核验结果。设备票据和密钥留在账号层。 */
+    fun matchesPushClientTrust(account: RemoteActiveAccount, client: String, clientKey: String, host: String, hostKey: String): Boolean =
+        RemotePushClientCredentialStore(this).matches(account, client, clientKey, host, hostKey)
     fun beginLoginAttempt(): String { loginFence.block(); return loginFence.allowNewAttempt() }
     fun cancelLoginAttempt(id: String) = loginFence.cancelAttempt(id)
     fun requireLoginAttempt(id: String) = loginFence.requirePending(id)
@@ -202,7 +217,8 @@ class RemoteCredentialVault internal constructor(
     private fun revokeActiveLocked(): Long {
         saveRevocation(true)
         val state = load(); val next = Math.addExact(state.epoch, 1)
-        save(state.copy(epoch = next, active = null, failures = RoleFailures()))
+        val records = state.active?.let { state.records - RemotePushClientCredentialStore.credentialKey(it) } ?: state.records
+        save(state.copy(epoch = next, active = null, records = records, failures = RoleFailures()))
         saveRevocation(false)
         return next
     }
@@ -317,7 +333,8 @@ class RemoteCredentialVault internal constructor(
         try { saveRevocation(true); markerStaged = true } catch (_: Exception) { Unit }
         try {
             val state = current ?: return
-            save(state.copy(epoch = Math.addExact(state.epoch, 1), active = null, failures = RoleFailures()))
+            val records = state.records - RemotePushClientCredentialStore.credentialKey(account)
+            save(state.copy(epoch = Math.addExact(state.epoch, 1), active = null, records = records, failures = RoleFailures()))
             inactiveSaved = true
         } catch (_: Exception) { Unit }
         if (markerStaged && inactiveSaved) runCatching { saveRevocation(false) }

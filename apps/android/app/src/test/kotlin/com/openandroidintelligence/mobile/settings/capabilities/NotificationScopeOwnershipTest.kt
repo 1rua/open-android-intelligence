@@ -2,7 +2,9 @@ package com.openandroidintelligence.mobile.settings.capabilities
 
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
@@ -18,6 +20,8 @@ import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import com.openandroidintelligence.mobile.PlatformSettingsEnvironment
 import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.plugins.TestAlpPackages
+import com.openandroidintelligence.notification.control.NotificationControlRegistry
+import com.openandroidintelligence.ui.resources.R as UiR
 import org.junit.After
 import org.junit.Assume.assumeTrue
 import org.junit.Before
@@ -104,30 +108,30 @@ class NotificationScopeOwnershipTest {
     }
 
     @Test
-    fun aThirdPartyNotificationProviderKeepsItsCollectionScopeControls() {
-        val entry = app.pluginHost.entries(thirdParty).single()
-        compose.setContent {
-            MaterialTheme {
-                Surface {
-                    CapabilitySettingsScreen(
-                        pluginId = thirdParty,
-                        capability = entry.key,
-                        environment = environment(),
-                        runtime = null,
-                        presentation = SettingsPresentation.SCREEN,
-                        onBack = {},
-                        onRequestScreenCaptureAuthorization = {},
-                    )
-                }
-            }
-        }
+    fun aThirdPartyNotificationProviderSharesTheAppSelectionEntry() {
+        render()
+        val selected = NotificationControlRegistry.policyPort().snapshot().packageIds.size
 
         // 采集策略由 notifications 原语共享，任何提供者都必须能在这里编辑。
-        compose.onNodeWithText("通知采集范围").performScrollTo().assertExists()
+        compose.onNodeWithText(app.getString(UiR.string.capability_notification_read_scope)).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("notification-select-apps").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(app.getString(UiR.string.capability_notification_select_apps, selected), substring = true)
+            .assertIsDisplayed()
     }
 
     @Test
-    fun officialPushSettingsAreNotAttachedToAThirdPartyProvider() {
+    fun aThirdPartyNotificationProviderHasNoRetiredNotificationControls() {
+        render()
+
+        // 这些文案对应已退役的共享开关与旧投递状态。
+        compose.onNodeWithText("允许读取通知").assertDoesNotExist()
+        compose.onNodeWithText("读取通知的标题与正文").assertDoesNotExist()
+        compose.onNodeWithText("自动把通知发送给 Gateway").assertDoesNotExist()
+        compose.onNodeWithText("旧通知投递通道").assertDoesNotExist()
+        compose.onNodeWithText(app.getString(UiR.string.capability_notification_push)).assertDoesNotExist()
+    }
+
+    private fun render() {
         val entry = app.pluginHost.entries(thirdParty).single()
         compose.setContent {
             MaterialTheme {
@@ -144,8 +148,5 @@ class NotificationScopeOwnershipTest {
                 }
             }
         }
-
-        // 推送配置属于官方能力：第三方提供者不应看到这一节。
-        compose.onNodeWithText("主动推送").assertDoesNotExist()
     }
 }

@@ -1,9 +1,15 @@
 package com.openandroidintelligence.notifications
 
-/** Serializes OS snapshots and callbacks so reconnects and late local grants see current notifications. */
+import com.openandroidintelligence.core.model.NotificationFieldAccess
+import java.util.logging.Logger
+
+/** 系统回调先提供包名，正文在命中读取白名单后才提取。 */
+internal class PassiveNotification(val packageName: String, val read: (includeContent: Boolean) -> RawNotification)
+
+/** 串行处理系统快照与监听回调，重新连接和授予权限后都读取当前记录。 */
 internal class NotificationListenerSession(
     private val collector: AndroidNotificationCollector,
-    private val activeNotifications: () -> List<RawNotification>?,
+    private val activeNotifications: () -> List<PassiveNotification>?,
 ) {
     private val lock = Any()
     private var connected = false
@@ -19,29 +25,41 @@ internal class NotificationListenerSession(
 
     fun refresh(): AndroidNotificationCollector? = synchronized(lock) {
         if (!canCollect()) return@synchronized null
-        val snapshot = try { NotificationCollectionAccess.capture(activeNotifications) } catch (_: SecurityException) { null }
+        if (!collector.collectsAnyPackage()) {
+            collector.clearActive()
+            return@synchronized collector
+        }
+        val snapshot = readActiveSnapshot()
         if (snapshot == null || !canCollect()) {
             collector.clearActive()
             return@synchronized null
         }
-        collector.reconcileActive(snapshot)
+        val selected = snapshot.mapNotNull(::readAllowed)
+        if (!canCollect()) return@synchronized null
+        collector.reconcileActive(selected)
         if (!canCollect()) return@synchronized null
         collector
     }
 
-    /** The service passes a lazy factory so logout prevents even title/body extraction. */
-    fun posted(notification: () -> RawNotification): Boolean = synchronized(lock) {
+    private fun readActiveSnapshot(): List<PassiveNotification>? = try {
+        NotificationCollectionAccess.capture(activeNotifications)
+    } catch (failure: SecurityException) {
+        Logger.getLogger("NotificationListenerSession").warning("NOTIFICATION_ACCESS_REVOKED:${failure.javaClass.simpleName}")
+        null
+    }
+
+    fun posted(notification: PassiveNotification): Boolean = synchronized(lock) {
         if (!canCollect()) return@synchronized false
-        val raw = NotificationCollectionAccess.capture(notification) ?: run {
-            collector.clearActive()
-            return@synchronized false
-        }
-        if (!canCollect()) return@synchronized false
+        val raw = readAllowed(notification)
+        if (!canCollect() || raw == null) return@synchronized false
         collector.onPosted(raw)
     }
 
-    /** Already-normalized test/provider records still cross the same lifecycle gate. */
-    fun posted(notification: RawNotification): Boolean = posted { notification }
+    private fun readAllowed(notification: PassiveNotification): RawNotification? {
+        val access = collector.acceptedFieldAccess(notification.packageName) ?: return null
+        val raw = NotificationCollectionAccess.capture { notification.read(access == NotificationFieldAccess.CONTENT) }
+        return raw?.takeIf { it.packageName == notification.packageName }
+    }
 
     fun removed(key: String): Boolean = synchronized(lock) {
         if (!canCollect()) return@synchronized false

@@ -107,101 +107,158 @@ class RemotePhoneControlComposition(
     }
 
     override suspend fun execute(context: PhoneExecutionContext, operation: ControlOperation): PhoneControlResult {
-        val access = context.access
-        val connection = connection(access)
+        val connection = connection(context.access)
         val confirmation = LocalConfirmation(context)
-        if (operation is ControlOperation.Delivery) {
-            val app=this.context.applicationContext as? com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
-                ?: fail("PUSH_RUNTIME_UNAVAILABLE")
-            val push=app.devicePush ?: fail("PUSH_RUNTIME_UNAVAILABLE")
-            try {
-                push.authorizeDelivery(context.access,operation,{ connection(context.access) },context.awaitingConfirmation) { parameters ->
-                    confirmation.ask("push.bind_recipient", parameters)
-                }
-                val result=pushKernel.execute(connection.binding,{ push.deliveryPolicy(context.access,operation) },context.beforeDispatch) {
-                    push.delivery(context.access,operation)
-                }
-                connection(context.access)
-                return PhoneControlResult(value(result) as ControlValue.Object, requireContentAccess = { deliveryAccess ->
-                    deliveryBinding(access, deliveryAccess)
-                    push.requireDeliveryContent(deliveryAccess, operation)
-                })
-            } finally { confirmation.finish() }
+        return when (operation) {
+            is ControlOperation.Delivery -> executeDelivery(context, connection, operation, confirmation)
+            is ControlOperation.DumpTree, is ControlOperation.Screen, ControlOperation.CaptureSom ->
+                executeNative(context, connection, operation, confirmation)
+            else -> executePlugin(context, connection, operation, confirmation)
         }
+    }
 
-        if (operation is ControlOperation.DumpTree || operation is ControlOperation.Screen || operation == ControlOperation.CaptureSom)
-            return executeNative(context, connection, operation, confirmation)
+    private suspend fun executeDelivery(
+        context: PhoneExecutionContext, connection: Connection, operation: ControlOperation.Delivery,
+        confirmation: LocalConfirmation,
+    ): PhoneControlResult {
+        val access = context.access
+        val app = this.context.applicationContext as? com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
+            ?: fail("PUSH_RUNTIME_UNAVAILABLE")
+        val push = app.devicePush ?: fail("PUSH_RUNTIME_UNAVAILABLE")
+        try {
+            push.authorizeDelivery(access, operation, { connection(access) }, context.awaitingConfirmation) { parameters ->
+                confirmation.ask("push.bind_recipient", parameters)
+            }
+            val result = pushKernel.execute(connection.binding, { push.deliveryPolicy(access, operation) }, context.beforeDispatch) {
+                push.delivery(access, operation)
+            }
+            connection(access)
+            val policy = result.policy
+            return PhoneControlResult(value(result.value) as ControlValue.Object, requireContentAccess = { deliveryAccess ->
+                deliveryBinding(access, deliveryAccess)
+                push.requireDeliveryContent(deliveryAccess, operation, policy)
+            })
+        } finally { confirmation.finish() }
+    }
+
+    private inner class PluginInvocation(
+        val context: PhoneExecutionContext,
+        val binding: RemoteCapabilityBinding,
+        val id: String,
+        val entry: VerifiedCapability,
+        val parameters: JsonValue,
+    ) {
+        fun authorization() = pluginHost.requestRemoteAuthorization(id, entry, parameters, binding, context.parameterDigest)
+
+        fun revalidate() {
+            connection(context.access)
+            if (authorization() !is CapabilityAuthorization.Allowed) fail("LOCAL_AUTHORIZATION_CHANGED")
+            if (isBackground() && grants.currentKernelGrant(binding.id)?.backgroundSync != true) fail("BACKGROUND_PERMISSION_REQUIRED")
+        }
+    }
+
+    private suspend fun executePlugin(
+        context: PhoneExecutionContext, connection: Connection, operation: ControlOperation,
+        confirmation: LocalConfirmation,
+    ): PhoneControlResult {
+        val binding = connection.binding
         val id = "remote-${UUID.randomUUID()}"
         activeRequests[context.scope] = id to connection
         try {
             val (entry, parameters) = resolve(operation)
-            fun requireRunMode(background: Boolean) {
-                if (background && !pluginHost.allowsRemoteBackground(entry, grants.currentKernelGrant(connection.binding.id))) {
-                    fail("BACKGROUND_PERMISSION_REQUIRED")
-                }
-            }
-            when (val decision = pluginHost.requestRemoteAuthorization(id, entry, parameters, connection.binding, context.parameterDigest)) {
-                is CapabilityAuthorization.Denied -> fail(decision.code)
-                is CapabilityAuthorization.Allowed -> Unit
-                CapabilityAuthorization.AwaitingConfirmation -> {
-                    // 后台许可不足时无需展示本机确认。
-                    requireRunMode(isBackground())
-                    context.awaitingConfirmation(true)
-                    val accepted = confirmation.ask(entry.id, Json.canonical(parameters))
-                    if (!accepted) fail("LOCAL_USER_REJECTED")
-                    connection(context.access)
-                    pluginHost.approveRemoteRequest(id, entry, parameters, connection.binding, context.parameterDigest)
-                    context.awaitingConfirmation(false)
-                }
-            }
+            val invocation = PluginInvocation(context, binding, id, entry, parameters)
+            authorizePlugin(invocation, confirmation)
             currentCoroutineContext().ensureActive()
-            fun revalidate() {
-                connection(context.access)
-                if (pluginHost.requestRemoteAuthorization(id, entry, parameters, connection.binding, context.parameterDigest) !is CapabilityAuthorization.Allowed)
-                    fail("LOCAL_AUTHORIZATION_CHANGED")
-                if (isBackground() && grants.currentKernelGrant(connection.binding.id)?.backgroundSync != true) fail("BACKGROUND_PERMISSION_REQUIRED")
-            }
-            revalidate()
-            fun forDelivery(check: ((RemoteCapabilityBinding) -> Unit)?): ((ControlAccessBinding) -> Unit)? =
-                check?.let {
-                    { deliveryAccess ->
-                        val binding = deliveryBinding(access, deliveryAccess)
-                        try { it(binding) } catch (failure: CapabilityDenied) { fail(phonePermissionCode(failure)) }
-                    }
-                }
-            val directContentCheck = pluginHost.remoteReadContentCheck(entry, connection.binding, ::isBackground)
-            val jobMetadataCheck = pluginHost.remoteJobStatusMetadataCheck(entry, connection.binding, ::isBackground)
-            val requireContentUnavailableAccess = forDelivery(jobMetadataCheck)
-            val storedJobResultChecks = mutableListOf<(RemoteCapabilityBinding) -> Unit>()
-            val output = runInterruptible(Dispatchers.IO) {
-                pluginHost.invokeRemote(entry, parameters, id, connection.binding,
-                    context.parameterDigest, ::isBackground, beforeSystemEffect = context.consumeSmsSendEffect,
-                    beforeInvocation = context.beforeDispatch.takeUnless { entry.id == "org.openandroidintelligence.sms.send" },
-                    recordStoredJobResultCheck = { storedJobResultChecks += it })
-            }
-            val result = Json.parse(output.decodeToString())
-            revalidate()
-            val contentChecks = listOfNotNull(directContentCheck, jobMetadataCheck) + storedJobResultChecks
-            val requireContentAccess = if (contentChecks.isEmpty()) null else forDelivery { binding ->
-                contentChecks.forEach { it(binding) }
-            }
-            return phonePluginResult(entry, result).copy(
-                requireContentAccess = requireContentAccess,
-                contentUnavailableResult = pluginHost.remoteJobStatusContentFallback(entry, result),
-                requireContentUnavailableAccess = requireContentUnavailableAccess,
-            )
+            return invokeAuthorizedPlugin(invocation)
         } catch (failure: CapabilityDenied) {
             // 只公开可由本机处理的固定错误码，原语参数和插件异常正文不进入回执。
-            fail(phonePermissionCode(failure))
-        } catch (_: ProviderRejected) { fail("PROVIDER_UNAVAILABLE") }
-          catch (_: BudgetExceeded) { fail("PLUGIN_BUDGET_EXCEEDED") }
-          catch (_: com.openandroidintelligence.plugin.wasm.BudgetExceeded) { fail("PLUGIN_BUDGET_EXCEEDED") }
-          catch (_: com.openandroidintelligence.plugin.wasm.PluginRejected) { fail("PLUGIN_RUNTIME_REJECTED") }
+            fail(phonePermissionCode(failure), failure)
+        } catch (failure: ProviderRejected) { fail("PROVIDER_UNAVAILABLE", failure) }
+          catch (failure: BudgetExceeded) { fail("PLUGIN_BUDGET_EXCEEDED", failure) }
+          catch (failure: com.openandroidintelligence.plugin.wasm.BudgetExceeded) { fail("PLUGIN_BUDGET_EXCEEDED", failure) }
+          catch (failure: com.openandroidintelligence.plugin.wasm.PluginRejected) { fail("PLUGIN_RUNTIME_REJECTED", failure) }
         finally {
             activeRequests.remove(context.scope)
-            try { pluginHost.finishRemoteRequest(id, connection.binding) }
+            try { pluginHost.finishRemoteRequest(id, binding) }
             finally { confirmation.finish() }
         }
+    }
+
+    private suspend fun authorizePlugin(invocation: PluginInvocation, confirmation: LocalConfirmation) {
+        when (val decision = invocation.authorization()) {
+            is CapabilityAuthorization.Denied -> fail(decision.code)
+            is CapabilityAuthorization.Allowed -> return
+            CapabilityAuthorization.AwaitingConfirmation -> Unit
+        }
+        val entry = invocation.entry
+        val binding = invocation.binding
+        val context = invocation.context
+        // 后台许可不足时无需展示本机确认。
+        if (isBackground() && !pluginHost.allowsRemoteBackground(entry, grants.currentKernelGrant(binding.id))) {
+            fail("BACKGROUND_PERMISSION_REQUIRED")
+        }
+        context.awaitingConfirmation(true)
+        val parameters = localConfirmationParameters(invocation.id, entry, invocation.parameters, binding)
+        if (!confirmation.ask(entry.id, parameters)) fail("LOCAL_USER_REJECTED")
+        connection(context.access)
+        pluginHost.approveRemoteRequest(invocation.id, entry, invocation.parameters, binding, context.parameterDigest)
+        context.awaitingConfirmation(false)
+    }
+
+    private suspend fun invokeAuthorizedPlugin(invocation: PluginInvocation): PhoneControlResult {
+        val entry = invocation.entry
+        val context = invocation.context
+        invocation.revalidate()
+        val checks = listOfNotNull(pluginHost.remoteReadContentCheck(entry, invocation.binding, ::isBackground)).toMutableList()
+        val smsDispatch = if (entry.isSmsSend) SmsSendDispatchAuthorization(context.consumeSmsSendEffect, context.requirePresentationCurrent) else null
+        val result = try {
+            val output = invokePluginBytes(invocation, smsDispatch) { checks += it }
+            Json.parse(output.decodeToString()).also { invocation.revalidate() }
+        } catch (failure: CapabilityDenied) {
+            return completedSmsReceipt(invocation, smsDispatch) ?: throw failure
+        } catch (failure: ControlRequestException) {
+            return completedSmsReceipt(invocation, smsDispatch) ?: throw failure
+        }
+        return phonePluginResult(entry, result).copy(requireContentAccess = requirePluginContent(context.access, checks))
+    }
+
+    private suspend fun invokePluginBytes(invocation: PluginInvocation, smsDispatch: SmsSendDispatchAuthorization?,
+        recordResultCheck: ((RemoteCapabilityBinding) -> Unit) -> Unit): ByteArray = runInterruptible(Dispatchers.IO) {
+        val context = invocation.context
+        pluginHost.invokeRemote(invocation.entry, invocation.parameters, invocation.id, invocation.binding,
+            context.parameterDigest, ::isBackground, smsDispatch = smsDispatch,
+            beforeInvocation = context.beforeDispatch.takeUnless { invocation.entry.isSmsSend },
+            recordStoredJobResultCheck = recordResultCheck)
+    }
+
+    private fun completedSmsReceipt(invocation: PluginInvocation, dispatch: SmsSendDispatchAuthorization?): PhoneControlResult? {
+        val receipt = dispatch?.receiptAfterPolicyChange(grants.state.value?.revision) ?: return null
+        // 模式变更影响后续发送。已确认的分段统计仍交付给原请求的当前连接。
+        connection(invocation.context.access)
+        invocation.context.requirePresentationCurrent()
+        return phonePluginResult(invocation.entry, Json.of(receipt.receiptFields()))
+    }
+
+    private fun requirePluginContent(
+        access: ControlAccessBinding, checks: List<(RemoteCapabilityBinding) -> Unit>,
+    ): ((ControlAccessBinding) -> Unit)? {
+        if (checks.isEmpty()) return null
+        return { deliveryAccess ->
+            val binding = deliveryBinding(access, deliveryAccess)
+            try { checks.forEach { it(binding) } } catch (failure: CapabilityDenied) { fail(phonePermissionCode(failure)) }
+        }
+    }
+
+    private fun localConfirmationParameters(
+        requestId: String, entry: VerifiedCapability, parameters: JsonValue, binding: RemoteCapabilityBinding,
+    ): String {
+        if (!entry.isSmsSend) return Json.canonical(parameters)
+        val sms = JsonFields.obj(parameters)
+        return Json.canonical(Json.of(mapOf(
+            "recipient" to JsonFields.string(sms, "recipient"),
+            "text" to JsonFields.string(sms, "text"),
+            "boundSubscriptionId" to pluginHost.remoteSmsConfirmationSubscriptionId(requestId, entry, parameters, binding),
+        )))
     }
 
     private fun resolve(operation: ControlOperation): Pair<VerifiedCapability, JsonValue> {
@@ -225,17 +282,20 @@ class RemotePhoneControlComposition(
         confirmation: LocalConfirmation): PhoneControlResult {
         nativeContexts[context.scope] = context
         try {
-            when (val decision = nativeKernel.evaluate(context, connection.binding, operation)) {
+            val assessment = nativeKernel.evaluate(context, connection.binding, operation)
+            when (val decision = assessment.decision) {
                 is CapabilityAuthorization.Denied -> fail(decision.code)
                 is CapabilityAuthorization.Allowed -> Unit
                 CapabilityAuthorization.AwaitingConfirmation -> {
                     context.awaitingConfirmation(true)
                     if (!confirmation.ask(operation.wireName, "")) fail("LOCAL_USER_REJECTED")
-                    nativeKernel.approve(context, connection.binding, operation)
+                    nativeKernel.approve(context, connection.binding, operation, assessment.revision)
                     context.awaitingConfirmation(false)
                 }
             }
-            return nativeKernel.execute(context, connection.binding, operation, confirmation.ui) { access -> connection(access).binding }
+            return nativeKernel.execute(context, connection.binding, operation, assessment.revision, confirmation.ui) {
+                access -> connection(access).binding
+            }
         } finally {
             nativeContexts.remove(context.scope)
             try { nativeKernel.finish(context, connection.binding) }
@@ -255,13 +315,15 @@ class RemotePhoneControlComposition(
         { stopObserver.close() }, { kernelStopObserver.close() },
         *connections.map { (access, connection) -> { closeConnection(access, connection) } }.toTypedArray(),
     )
-    private fun fail(code: String): Nothing = throw ControlRequestException(code)
+    private fun fail(code: String, cause: Throwable? = null): Nothing =
+        throw ControlRequestException(code).apply { if (cause != null) initCause(cause) }
 }
 
 private val phonePermissionErrors = setOf(
     "NOTIFICATION_ACCESS_REQUIRED", "NOTIFICATION_LISTENER_UNAVAILABLE", "LOCAL_POLICY_CORRUPTED", "LOCAL_GRANT_REQUIRED",
     "FIELD_ACCESS_NOT_GRANTED", "PACKAGE_NOT_ALLOWED", "POLICY_REVISION_STALE", "AUTHORIZATION_REVISION_STALE",
     "BACKGROUND_PERMISSION_REQUIRED", "REMOTE_BACKGROUND_AUTHORIZATION_CHANGED", "READ_SMS_REQUIRED", "SEND_SMS_REQUIRED",
+    "READ_PHONE_STATE_REQUIRED",
     "READ_CALL_LOG_REQUIRED", "SMS_SUBSCRIPTION_REQUIRED", "SMS_SUBSCRIPTION_CHANGED", "SMS_SUBSCRIPTION_UNAVAILABLE",
 )
 

@@ -85,7 +85,7 @@ internal object TestAlpPackages {
             }
         })).toByteArray()
         val content = listOf("payload/sms.wasm" to (payloadOverride ?: File(root, "plugins/target/wasm32-unknown-unknown/release/sms.wasm").readBytes())) +
-            listOf("sms", "sms-schedule", "sms-job-status", "sms-cancel", "sms-send").map { name ->
+            listOf("sms", "sms-send").map { name ->
                 "schemas/$name.json" to File(root, "plugins/schemas/$name.json").readBytes()
             }
         val index = filesJson(content)
@@ -160,6 +160,23 @@ internal object TestAlpPackages {
     ): ByteArray {
         val parts = buildParts(id, version, name, author, capabilities, settingsContributionJson)
         return assemble(parts)
+    }
+
+    /** 为测试用 WASM 和自定义清单生成真实签名。 */
+    fun signedWasmFixture(
+        manifest: JsonValue.JObject,
+        content: List<Pair<String, ByteArray>>,
+        author: java.security.KeyPair,
+    ): ByteArray {
+        val manifestBytes = Json.canonical(manifest).encodeToByteArray()
+        val index = filesJson(content)
+        val signature = Signature.getInstance("Ed25519").run {
+            initSign(author.private)
+            update("OPEN-ANDROID-INTELLIGENCE-PLUGIN-PACKAGE-V1\n".encodeToByteArray() + manifestBytes + byteArrayOf(10) + index)
+            sign()
+        }
+        return zipOf(content + listOf("manifest.json" to manifestBytes, "files.json" to index,
+            "signature.ed25519" to Base64.getUrlEncoder().withoutPadding().encode(signature)))
     }
 
     /** 签名用 manifest_A，装入 manifest_B：必然被拒绝为 SIGNATURE_INVALID。 */

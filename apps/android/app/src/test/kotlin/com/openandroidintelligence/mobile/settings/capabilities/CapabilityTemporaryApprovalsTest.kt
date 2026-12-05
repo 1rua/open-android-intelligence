@@ -110,27 +110,26 @@ class CapabilityTemporaryApprovalsTest {
     }
 
     @Test
-    fun aSiblingCapabilityApprovalIsVisibleFromTheConsolidatedSmsDetail() {
-        // 短信详情统一管理四项能力，兄弟能力的批准也必须在这里能看到并撤销。
+    fun aListedSendApprovalIsVisibleInTheSharedTemporaryApprovalsComponent() {
+        // 共用组件仅显示调用方指定的能力范围。
         val grants = grantsWithBinding()
         val controller = grants.authorization
         val revision = grants.state.value!!.revision
         val queryKey = scopeKey("org.openandroidintelligence.sms", "org.openandroidintelligence.sms.query", "read", listOf("kernel.sms.read"))
-        val scheduleKey = scopeKey("org.openandroidintelligence.sms", "org.openandroidintelligence.sms.schedule", "write",
-            listOf("kernel.scheduler.set", "kernel.background.run"))
-        val scheduleApproval = controller.approve("request-3",
-            CapabilityRequestScope(scheduleKey, DeviceOperation.WRITE, "d".repeat(64)),
+        val sendKey = scopeKey("org.openandroidintelligence.sms", "org.openandroidintelligence.sms.send", "write", listOf("kernel.sms.send"))
+        val sendApproval = controller.approve("request-3",
+            CapabilityRequestScope(sendKey, DeviceOperation.WRITE, "d".repeat(64)),
             durationMinutes = 5, policyRevision = revision, remainingRequestMillis = 300_000L)
 
         compose.setContent {
             MaterialTheme {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
-                    CapabilityTemporaryApprovals(grants, setOf(queryKey, scheduleKey))
+                    CapabilityTemporaryApprovals(grants, setOf(queryKey, sendKey))
                 }
             }
         }
 
-        compose.onNodeWithTag("revoke-capability-approval:${scheduleApproval.id}").performScrollTo().assertExists()
+        compose.onNodeWithTag("revoke-capability-approval:${sendApproval.id}").performScrollTo().assertExists()
     }
 
     @Test

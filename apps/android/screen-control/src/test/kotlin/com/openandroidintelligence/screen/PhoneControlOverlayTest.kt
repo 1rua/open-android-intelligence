@@ -3,21 +3,15 @@ package com.openandroidintelligence.screen
 import android.app.Application
 import android.content.Context
 import android.content.res.Configuration
-import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
-import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
-import android.view.ViewGroup
-import android.view.WindowInsets
 import android.view.WindowManager
-import android.view.WindowMetrics
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import com.openandroidintelligence.control.ScreenBounds
 import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.gateway.remote.facade.ControlRequestParser
 import com.openandroidintelligence.gateway.remote.facade.PhoneControlBus
@@ -47,53 +41,11 @@ class PhoneControlOverlayTest {
         override fun phoneControlOverlayColors(context: Context): PhoneControlOverlayColors = colors
     }
 
-    private class RecordingWindow(private val manager: WindowManager, private val attach: Boolean = false) : WindowManager by manager {
-        val registered = mutableSetOf<View>()
-        var addCount = 0
-            private set
-        var removeCount = 0
-            private set
-        var nextError: RuntimeException? = null
-
-        override fun addView(view: View, params: ViewGroup.LayoutParams) {
-            addCount++
-            nextError?.let {
-                nextError = null
-                throw it
-            }
-            if (attach) manager.addView(view, params) else view.layoutParams = params
-            assertTrue(registered.add(view))
-        }
-
-        override fun removeViewImmediate(view: View) {
-            removeCount++
-            assertTrue(registered.remove(view))
-            if (attach) manager.removeViewImmediate(view)
-        }
-
-        @Suppress("DEPRECATION")
-        override fun getMaximumWindowMetrics(): WindowMetrics = WindowMetrics(Rect(0, 0, 400, 800), WindowInsets.Builder().build())
-
-        fun layout(height: Int) {
-            val window = registered.single()
-            window.measure(View.MeasureSpec.makeMeasureSpec(320, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
-            window.layout(0, 0, 320, height)
-        }
-    }
-
     @Before fun prepare() { Dispatchers.setMain(UnconfinedTestDispatcher()) }
     @After fun restore() { PhoneLocalControlUiRegistry.current = null; Dispatchers.resetMain() }
     private fun view(overlay: PhoneControlOverlay): LinearLayout = ReflectionHelpers.getField<View>(overlay, "view") as LinearLayout
     private fun assertConfirmationFailure(code: String, result: Result<Boolean>) {
         assertEquals(code, (result.exceptionOrNull() as? ControlRequestException)?.code)
-    }
-
-    private fun dispatchTouch(button: Button, action: Int) {
-        val event = MotionEvent.obtain(0, 1, action, 10f, 10f, 1f, 1f, 0, 1f, 1f, 1, 0)
-        event.source = InputDevice.SOURCE_TOUCHSCREEN
-        button.dispatchTouchEvent(event)
-        event.recycle()
     }
 
     private fun press(button: Button) {
@@ -344,64 +296,6 @@ class PhoneControlOverlayTest {
         }
     }
 
-    @Test fun smsConfirmationShowsLocalRecipientSubscriptionAndPreviewInSecureNonFocusableWindow() = runTest {
-        val service = Robolectric.buildService(ScreenAccessibilityService::class.java).create().get()
-        val manager = RecordingWindow(service.getSystemService(WindowManager::class.java), attach = true)
-        val overlay = PhoneControlOverlay(service, manager)
-        try {
-            val body = "仅本机显示的短信".repeat(40)
-            val parameters = com.openandroidintelligence.gateway.schema.Json.canonical(
-                com.openandroidintelligence.gateway.schema.Json.of(mapOf("subscriptionId" to 7,
-                    "recipient" to "+15550000777", "text" to body)))
-            val waiting = async { overlay.confirm("sms-local-owner", "org.openandroidintelligence.sms.send", parameters) }
-            runCurrent()
-            val confirmation = manager.registered.single() as LinearLayout
-            manager.layout(300)
-            val before = requireNotNull(overlay.captureProtection())
-            assertTrue(before.ready)
-            val detail = ((confirmation.getChildAt(1) as ScrollView).getChildAt(0) as TextView).text.toString()
-            assertTrue(detail.contains("+15550000777"))
-            assertTrue(detail.contains("7"))
-            assertTrue(detail.contains(body.length.toString()))
-            assertTrue(detail.contains(body.take(240)))
-            assertFalse(detail.contains(body))
-            assertNotNull(overlay.protectedBounds)
-            val params = confirmation.layoutParams as android.view.WindowManager.LayoutParams
-            assertTrue(params.flags and android.view.WindowManager.LayoutParams.FLAG_SECURE != 0)
-            assertTrue(params.flags and android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE != 0)
-            val allow = confirmation.getChildAt(2) as Button
-            val deny = confirmation.getChildAt(3) as Button
-            val stop = confirmation.getChildAt(4) as Button
-            allow.performClick(); runCurrent(); assertFalse(waiting.isCompleted)
-            allow.layout(0, 0, 300, 100)
-            dispatchTouch(allow, MotionEvent.ACTION_DOWN)
-            // 在这次模拟触摸与窗口下一次遍历之间核对保护范围。
-            allow.performClick()
-            runCurrent()
-            assertTrue(waiting.await())
-            val executing = manager.registered.single() as LinearLayout
-            assertSame(confirmation, executing)
-            assertSame(params, executing.layoutParams)
-            assertEquals(1, manager.addCount)
-            assertEquals(0, manager.removeCount)
-            assertEquals(service.getString(R.string.remote_phone_executing), (executing.getChildAt(0) as TextView).text)
-            assertEquals(2, executing.childCount)
-            assertSame(stop, executing.getChildAt(1))
-            assertFalse(allow.isEnabled)
-            assertFalse(deny.isEnabled)
-            assertEquals(ScreenBounds(0, 0, Int.MAX_VALUE, Int.MAX_VALUE), overlay.protectedBounds)
-            assertFalse(requireNotNull(overlay.captureProtection()).ready)
-            manager.layout(120)
-            val after = requireNotNull(overlay.captureProtection())
-            assertTrue(after.ready)
-            assertTrue(after.generation > before.generation)
-            assertEquals(before.maskedRegions, after.maskedRegions)
-            overlay.finish("sms-local-owner"); runCurrent()
-            assertNull(overlay.protectedBounds)
-            assertEquals(1, manager.removeCount)
-        } finally { overlay.close() }
-    }
-
     @Test
     @Config(sdk = [31, 34], application = ThemedApplication::class)
     fun 原生按钮和标题使用当前深浅色角色() = runTest {
@@ -448,17 +342,15 @@ class PhoneControlOverlayTest {
         val service=Robolectric.buildService(ScreenAccessibilityService::class.java).create().get()
         val overlay=PhoneControlOverlay(service)
         try {
-            val fields=mapOf("controllerDeviceId" to "desktop-client","controllerKeyFingerprint" to "sha256:client-pin",
-                "origin" to "https://remote.example","accountId" to "owner","hostDeviceId" to "target-host",
-                "hostKeyFingerprint" to "sha256:host-pin","backend" to "codex","workspaceId" to "workspace-42","sessionId" to "session-77")
+            val fields = mapOf("readerKeyFingerprint" to "sha256:client-pin", "targetHostKeyFingerprint" to "sha256:host-pin",
+                "targetHostName" to "电脑", "targetAgentName" to "Codex", "workspaceName" to "项目", "sessionName" to "维护")
             val parameters=com.openandroidintelligence.gateway.schema.Json.canonical(com.openandroidintelligence.gateway.schema.Json.of(fields))
             val waiting=async { overlay.confirm("push-recipient-owner","push.bind_recipient",parameters) };runCurrent()
             val confirmation=view(overlay)
             val title=(confirmation.getChildAt(0) as TextView).text.toString()
             val detail=((confirmation.getChildAt(1) as ScrollView).getChildAt(0) as TextView).text.toString()
-            assertTrue(title.contains("授权此设备读取这个目标的推送"))
+            assertEquals(service.getString(R.string.remote_phone_push_recipient_title), title)
             fields.values.forEach { assertTrue(detail.contains(it)) }
-            assertTrue(detail.contains("不代表已证明请求来自该会话"))
             val params=confirmation.layoutParams as android.view.WindowManager.LayoutParams
             assertEquals(android.view.WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,params.type)
             assertTrue(params.flags and android.view.WindowManager.LayoutParams.FLAG_SECURE != 0)

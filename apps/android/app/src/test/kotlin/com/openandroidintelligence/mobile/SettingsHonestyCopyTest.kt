@@ -1,12 +1,9 @@
 package com.openandroidintelligence.mobile
 
 import android.app.Application
-import android.view.View
 import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.DrawerState
@@ -17,26 +14,19 @@ import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
-import androidx.core.view.drawToBitmap
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.onAllNodesWithContentDescription
-import androidx.compose.ui.test.onAllNodesWithTag
-import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.material3.Surface
@@ -58,13 +48,8 @@ import com.openandroidintelligence.kernel.PhoneLimits
 import com.openandroidintelligence.kernel.PluginKernel
 import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.theme.Dimensions
-import com.openandroidintelligence.encrypted.store.InMemoryOutboxPersistence
-import com.openandroidintelligence.mobile.push.DevicePushRuntime
-import com.openandroidintelligence.mobile.push.EncryptedPushStateStore
-import com.openandroidintelligence.mobile.push.PushSystemAccess
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.MotionPolicy
-import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.launch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -124,7 +109,7 @@ class SettingsHonestyCopyTest {
      * 以及插件 ID / 技术说明这类用户无法据此行动的内容。
      */
     @Test
-    fun authorisationShowsOnlyTheThreeGroupsAndOnePluginEntry() {
+    fun authorisationShowsFourCapabilitiesAndPluginManagement() {
         compose.setContent {
             MaterialTheme {
                 Surface {
@@ -135,7 +120,7 @@ class SettingsHonestyCopyTest {
 
         compose.onNodeWithText("设备能力与授权").performScrollTo().performClick()
 
-        listOf("屏幕内容读取", "屏幕截图", "屏幕控制", "短信", "通知读取", "通话记录", "插件管理").forEach { label ->
+        listOf("屏幕", "短信", "通知", "通话", "插件管理").forEach { label ->
             compose.onNodeWithText(label).performScrollTo().assertExists()
         }
         // 主动推送已归入各自详情；临时授权只保留在真实的撤销动作里，不再单列一个区域。
@@ -158,18 +143,6 @@ class SettingsHonestyCopyTest {
 
         compose.onNodeWithText("org.openandroidintelligence", substring = true).assertDoesNotExist()
         compose.onNodeWithText("kernel.screen", substring = true).assertDoesNotExist()
-    }
-
-    @Test
-    @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun devicePushFullScreenCoversItsBackgroundAndKeepsProductionControls() {
-        assertDevicePushProductionPage(SettingsPresentation.SCREEN)
-    }
-
-    @Test
-    @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun devicePushSidebarUsesItsPresentationBackgroundAndOneBackAction() {
-        assertDevicePushProductionPage(SettingsPresentation.SIDEBAR)
     }
 
     @Test
@@ -331,55 +304,6 @@ class SettingsHonestyCopyTest {
         assertTextFits("减少动画")
     }
 
-    private fun assertDevicePushProductionPage(presentation: SettingsPresentation) {
-        val runtime = DevicePushRuntime(
-            EncryptedPushStateStore(
-                "settings-page-test",
-                InMemoryOutboxPersistence(),
-                SecretKeySpec(ByteArray(32) { 1 }, "AES"),
-            ),
-            PushSystemAccess { true },
-        )
-        val screenColor = Color(0xFFF4F1EB)
-        val sheetColor = Color(0xFFE4E1DB)
-        var backCalls = 0
-        var refreshCalls = 0
-        lateinit var contentView: View
-        compose.setContent {
-            contentView = LocalView.current
-            MaterialTheme(colorScheme = lightColorScheme(surface = screenColor, surfaceContainerLow = sheetColor)) {
-                Box(Modifier.fillMaxSize().background(Color.Magenta)) {
-                    DevicePushSubScreen(
-                        runtime = runtime,
-                        endpoints = emptyList(),
-                        onRefreshEndpoints = { refreshCalls++ },
-                        onBack = { backCalls++ },
-                        presentation = presentation,
-                    )
-                }
-            }
-        }
-        compose.waitUntil(5_000) {
-            compose.onAllNodesWithTag("push-notification-enabled").fetchSemanticsNodes().isNotEmpty()
-        }
-        // 主动推送不再是独立页面：两段内容分别挂在「通知读取」与「短信」详情里。
-        compose.onAllNodesWithText("主动推送").assertCountEquals(3)
-        compose.onAllNodesWithContentDescription("返回").assertCountEquals(1)
-        // Robolectric 不驱动 WindowCapture 等待的窗口重绘回调；直接绘制已布局的真实 View。
-        val pixels = compose.runOnIdle { contentView.drawToBitmap() }
-        val expectedColor = if (presentation == SettingsPresentation.SCREEN) screenColor else sheetColor
-        assertEquals(expectedColor, Color(pixels.getPixel(pixels.width - 2, pixels.height - 2)))
-
-        compose.onNodeWithTag("push-notification-enabled").performClick()
-        compose.waitUntil(5_000) { runtime.snapshot().configuration.notifications.enabled }
-        compose.onNodeWithTag("push-notification-enabled").assertIsOn()
-        compose.onNodeWithTag("push-refresh-endpoints").performScrollTo().performClick()
-        assertEquals(1, refreshCalls)
-        compose.onNodeWithContentDescription("返回").assertIsDisplayed().performClick()
-        assertEquals(1, backCalls)
-        assertTrue(runtime.snapshot().configuration.notifications.enabled)
-    }
-
     private fun assertDevicePushNavigation(presentation: SettingsPresentation, reducedMotion: Boolean) {
         var closeCalls = 0
         compose.setContent {
@@ -398,14 +322,14 @@ class SettingsHonestyCopyTest {
         // 主动推送不再是独立页面：主页面没有这个入口，配置在各自的能力详情里。
         compose.onNodeWithText("设备能力与授权").performScrollTo().performClick()
         compose.onNodeWithText("短信与通知主动推送").assertDoesNotExist()
-        val notificationEntry = compose.onNodeWithTag("capability-entry:org.openandroidintelligence.notifications:org.openandroidintelligence.notifications.query")
+        val notificationEntry = compose.onNodeWithTag("capability-entry:notification")
         notificationEntry.performScrollTo()
         compose.mainClock.autoAdvance = false
         notificationEntry.performClick()
         compose.mainClock.advanceTimeByFrame()
         compose.mainClock.advanceTimeBy(MotionSpecs.ReducedMotionCrossfadeDuration.toLong() / 4)
         // 测试应用未装配插件宿主，因此详情页如实显示这一事实；它是详情页里唯一的稳定标记。
-        val detail = compose.onNodeWithText("插件运行环境未连接，暂时无法读取或修改本机设置。")
+        val detail = compose.onNodeWithTag("capability-effective-status:notification")
         val entering = detail.fetchSemanticsNode().boundsInRoot.left
         compose.mainClock.autoAdvance = true
         compose.waitForIdle()

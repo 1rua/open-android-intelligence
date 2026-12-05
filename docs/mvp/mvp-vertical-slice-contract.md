@@ -1,5 +1,7 @@
 # open-android-intelligence MVP vertical-slice contract
 
+> **2026-12-04** 将本页标记为早期 Bridge 线协议记录。手机现行目标接口与相关退役范围见 [OAI 手机控制 RPC v1](../contracts/oai-control-rpc-v1.md)及[退役范围](../specs/2026-12-04-device-capability-authorization-ui-and-sms-send.md#退役范围)。
+
 Version: `v1` · protocol family: `1.0` · status: implementation baseline
 
 The MVP uses closed JSON Schema 2020-12 documents under

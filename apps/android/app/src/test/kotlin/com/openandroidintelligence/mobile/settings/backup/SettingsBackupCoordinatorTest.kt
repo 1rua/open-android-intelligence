@@ -4,11 +4,11 @@ import android.app.Application
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
+import com.openandroidintelligence.encrypted.store.InMemoryOutboxPersistence
 import com.openandroidintelligence.kernel.AndroidAuditStore
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode
 import com.openandroidintelligence.kernel.CapabilityPolicy
 import com.openandroidintelligence.kernel.PairingGrantStateHolder
-import com.openandroidintelligence.kernel.SmsScopeMode
 import com.openandroidintelligence.mobile.LocalProfileBinding
 import com.openandroidintelligence.mobile.LocalProfileStore
 import com.openandroidintelligence.mobile.AppearancePreferences
@@ -18,9 +18,19 @@ import com.openandroidintelligence.mobile.ThemePreference
 import com.openandroidintelligence.mobile.conversations.DebouncePreferences
 import com.openandroidintelligence.mobile.conversations.EncryptedNativeConversationOrganizationStore
 import com.openandroidintelligence.mobile.conversations.NativeLocalPartitions
+import com.openandroidintelligence.mobile.push.DevicePushRuntime
+import com.openandroidintelligence.mobile.push.EncryptedPushStateStore
+import com.openandroidintelligence.mobile.push.NotificationPushScope
+import com.openandroidintelligence.mobile.push.NotificationPushSettings
+import com.openandroidintelligence.mobile.push.PushConfiguration
+import com.openandroidintelligence.mobile.push.testPushEndpoint
+import com.openandroidintelligence.mobile.push.PushSystemAccess
+import com.openandroidintelligence.mobile.push.SmsPushScope
+import com.openandroidintelligence.mobile.push.SmsPushSettings
 import com.openandroidintelligence.mobile.updates.AppUpdateChannel
 import com.openandroidintelligence.mobile.updates.AppUpdatePreferences
 import com.openandroidintelligence.notification.control.NotificationControlRegistry
+import com.openandroidintelligence.ui.resources.R as UiR
 import javax.crypto.spec.SecretKeySpec
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -92,6 +102,7 @@ class SettingsBackupCoordinatorTest {
         policy: com.openandroidintelligence.notification.control.NotificationPolicyPort =
             NotificationControlRegistry.policyPort(),
         refreshes: SettingsRuntimeRefresh? = null,
+        push: DevicePushRuntime? = null,
     ) = SettingsBackupCoordinator(
         context = context,
         appearance = appearance,
@@ -100,7 +111,7 @@ class SettingsBackupCoordinatorTest {
         pluginHost = null,
         replyNotifications = notifications,
         runtime = null,
-        devicePush = null,
+        devicePush = push,
         appUpdates = updates,
         notificationPolicy = policy,
         keyProvider = key,
@@ -141,6 +152,34 @@ class SettingsBackupCoordinatorTest {
         assertEquals(AppUpdateChannel.STABLE, updates.readChannel())
         assertTrue(outcome.appliedSummaries.isNotEmpty())
         assertTrue(outcome.ignoredFields.isEmpty())
+    }
+
+    @Test
+    fun pushBackupRestoresFiltersAndKeepsDeviceSpecificSwitchesAndTargets() {
+        val push = DevicePushRuntime(
+            EncryptedPushStateStore(INSTALL_ID, InMemoryOutboxPersistence(), key.getOrCreate()),
+            PushSystemAccess { true },
+        )
+        val endpoint = testPushEndpoint("local-push-target")
+        val scopes = PushConfiguration(
+            notifications = NotificationPushSettings(scope = NotificationPushScope(setOf("com.example.mail"), setOf("提醒"))),
+            sms = SmsPushSettings(scope = SmsPushScope(senderAddresses = setOf("+15550123456"), keywords = setOf("验证码"))),
+        )
+        push.configure(scopes)
+        val backup = coordinator(push = push)
+        val exported = backup.export()
+        val local = PushConfiguration(
+            notifications = NotificationPushSettings(enabled = true, endpoints = setOf(endpoint)),
+            sms = SmsPushSettings(enabled = false, endpoints = setOf(endpoint)),
+        )
+        push.configure(local)
+        backup.import(exported.json).getOrThrow()
+        val restored = push.snapshot().configuration
+        assertEquals(local.copy(
+            notifications = local.notifications.copy(scope = scopes.notifications.scope),
+            sms = local.sms.copy(scope = scopes.sms.scope),
+        ), restored)
+        assertFalse(exported.json.contains("local-push-target"))
     }
 
     @Test
@@ -231,20 +270,8 @@ class SettingsBackupCoordinatorTest {
         grants.updateCapabilityPolicy(localKey, CapabilityPolicy(enabled = true, mode = CapabilityAuthorizationMode.MANUAL))
         val section = CapabilitiesSection(
             mapOf(
-                localKey to CapabilityPolicyValue(
-                    mode = CapabilityAuthorizationMode.AUTOMATIC,
-                    allowedSources = listOf("+8613800000000"),
-                    includeContent = false,
-                    smsScopeMode = SmsScopeMode.PHONE_NUMBERS,
-                    smsKeywords = emptyList(),
-                ),
-                otherKey to CapabilityPolicyValue(
-                    mode = CapabilityAuthorizationMode.AUTOMATIC,
-                    allowedSources = emptyList(),
-                    includeContent = true,
-                    smsScopeMode = SmsScopeMode.ALL,
-                    smsKeywords = emptyList(),
-                ),
+                localKey to CapabilityPolicyValue(CapabilityAuthorizationMode.AUTOMATIC),
+                otherKey to CapabilityPolicyValue(CapabilityAuthorizationMode.AUTOMATIC),
             ),
         )
         val text = SettingsBackupCodec.encode(
@@ -299,16 +326,13 @@ class SettingsBackupCoordinatorTest {
     }
 
     @Test
-    fun aRollbackThatCannotBeCompletedIsReportedAsPartialInsteadOfSuccess() {
-        // 通知策略在导入与回滚时都拒绝：导入失败后，界面必须说「部分未恢复」，
-        // 而不是照抄一句「已恢复原状」。
+    fun rejectedNotificationWriteDoesNotNeedRollback() {
         val rejecting = object : com.openandroidintelligence.notification.control.NotificationPolicyPort {
             override fun snapshot() = com.openandroidintelligence.notification.control.NotificationPolicySnapshot(
                 installed = true,
                 granted = true,
                 packageIds = listOf("com.example.mail"),
                 fieldAccess = com.openandroidintelligence.core.model.NotificationFieldAccess.METADATA,
-                mode = com.openandroidintelligence.core.model.NotificationDeliveryMode.ON_DEMAND,
                 revision = 7uL,
             )
             override fun observe() = kotlinx.coroutines.flow.flowOf(snapshot())
@@ -321,17 +345,13 @@ class SettingsBackupCoordinatorTest {
                 "palette" to "EMBER",
                 "streamingHapticFeedback" to true,
             ),
-            "notificationCollection" to mapOf(
-                "packageIds" to listOf("com.example.chat"),
-                "fieldAccess" to "CONTENT",
-                "mode" to "AUTO_SEND",
-            ),
+            "notificationCollection" to mapOf("packageIds" to listOf("com.example.chat")),
         )
         val failure = coordinator(policy = rejecting).import(text).exceptionOrNull()
         assertTrue(failure != null)
         val message = failure!!.message.orEmpty()
-        assertTrue("应指出未恢复的项目：$message", message.contains("未能恢复"))
-        assertTrue("应列出具体项目：$message", message.contains("通知采集范围"))
+        assertFalse("未成功写入的项目无需回滚：$message", message.contains("未能恢复"))
+        assertTrue("应指出保存失败的项目：$message", message.contains("通知采集范围"))
         assertFalse(appearance.settings.value.streamingHapticFeedback)
     }
 
@@ -346,10 +366,6 @@ class SettingsBackupCoordinatorTest {
                         "key" to "plugin:org.example:${"f".repeat(64)}:capability:read",
                         "policy" to mapOf(
                             "mode" to "AUTOMATIC",
-                            "allowedSources" to emptyList<String>(),
-                            "includeContent" to true,
-                            "smsScopeMode" to "ALL",
-                            "smsKeywords" to emptyList<String>(),
                         ),
                     ),
                 ),
@@ -376,55 +392,47 @@ class SettingsBackupCoordinatorTest {
     }
 
     @Test
-    fun notificationPolicyChangeIsDisclosedAsIrreversibleInsteadOfSilentlyRestored() {
-        var revision = 3uL
-        var packages = listOf("com.example.mail")
+    fun backupOnlyPreviewsAndRestoresTheNotificationReadAllowlist() {
+        var lastUpdate: com.openandroidintelligence.notification.control.NotificationPolicyUpdate? = null
         val port = object : com.openandroidintelligence.notification.control.NotificationPolicyPort {
             override fun snapshot() = com.openandroidintelligence.notification.control.NotificationPolicySnapshot(
-                installed = true, granted = true, packageIds = packages,
-                fieldAccess = com.openandroidintelligence.core.model.NotificationFieldAccess.METADATA,
-                mode = com.openandroidintelligence.core.model.NotificationDeliveryMode.ON_DEMAND,
-                revision = revision,
+                installed = true, granted = false, packageIds = listOf("com.example.mail"),
+                fieldAccess = com.openandroidintelligence.core.model.NotificationFieldAccess.CONTENT,
+                revision = 3uL,
             )
             override fun observe() = kotlinx.coroutines.flow.flowOf(snapshot())
-            override fun update(request: com.openandroidintelligence.notification.control.NotificationPolicyUpdate) =
-                com.openandroidintelligence.notification.control.NotificationPolicyUpdateOutcome.Accepted(
-                    run {
-                        revision += 1uL
-                        request.packageIds?.let { packages = it }
-                        snapshot()
-                    },
+            override fun update(request: com.openandroidintelligence.notification.control.NotificationPolicyUpdate):
+                com.openandroidintelligence.notification.control.NotificationPolicyUpdateOutcome {
+                lastUpdate = request
+                return com.openandroidintelligence.notification.control.NotificationPolicyUpdateOutcome.Accepted(
+                    snapshot().copy(packageIds = requireNotNull(request.packageIds), revision = 4uL),
                 )
+            }
         }
+        val owner = coordinator(policy = port)
         val text = backupWith(
             "notificationCollection" to mapOf(
-                "packageIds" to listOf("com.example.chat"),
-                "fieldAccess" to "METADATA",
-                "mode" to "ON_DEMAND",
+                "packageIds" to listOf("com.example.chat"), "fieldAccess" to "METADATA", "mode" to "AUTO_SEND",
             ),
         )
-        val outcome = coordinator(policy = port).import(text).getOrThrow()
-        assertTrue(
-            "必须说明已采集通知不会补发：${outcome.deferredNotices}",
-            outcome.deferredNotices.any { it.contains("不会补发") },
-        )
+        val preview = owner.preview(text)
+        val summary = context.getString(UiR.string.settings_backup_notification_read_scope, 1)
+        assertEquals(listOf(summary), preview.summaries)
+        assertEquals(setOf("settings.notificationCollection.fieldAccess", "settings.notificationCollection.mode"), preview.ignoredFields.toSet())
+        assertNull(lastUpdate)
+        val outcome = owner.import(text).getOrThrow()
+        assertEquals(com.openandroidintelligence.notification.control.NotificationPolicyUpdate(3uL, packageIds = listOf("com.example.chat")), lastUpdate)
+        assertEquals(listOf(summary), outcome.appliedSummaries)
+        assertTrue(outcome.deferredNotices.isEmpty())
     }
 
     @Test
     fun capabilitiesWithoutLocalPolicyEntryKeepTheirDefaultEnabledSwitch() {
         // 没有显式条目的能力在授权权威里是 CapabilityPolicy()（enabled = true），
-        // 能否执行由既有原语授权检查决定。导入只能改模式与范围，不能把它关掉。
+        // 能否执行由既有原语授权检查决定。导入只能改授权模式，不能把它关掉。
         val key = "plugin:org.example:${"a".repeat(64)}:capability:read"
         val merged = mergeCapabilityPolicies(
-            incoming = mapOf(
-                key to CapabilityPolicyValue(
-                    mode = CapabilityAuthorizationMode.READ_ONLY,
-                    allowedSources = emptyList(),
-                    includeContent = true,
-                    smsScopeMode = SmsScopeMode.ALL,
-                    smsKeywords = emptyList(),
-                ),
-            ),
+            incoming = mapOf(key to CapabilityPolicyValue(CapabilityAuthorizationMode.READ_ONLY)),
             installed = setOf(key),
             current = emptyMap(),
             baselineOf = { CapabilityPolicy() },
@@ -439,15 +447,7 @@ class SettingsBackupCoordinatorTest {
     fun capabilitiesWithAnExistingEntryKeepThatEntrysEnabledSwitch() {
         val key = "plugin:org.example:${"b".repeat(64)}:capability:write"
         val merged = mergeCapabilityPolicies(
-            incoming = mapOf(
-                key to CapabilityPolicyValue(
-                    mode = CapabilityAuthorizationMode.AUTOMATIC,
-                    allowedSources = listOf("+8613800000000"),
-                    includeContent = false,
-                    smsScopeMode = SmsScopeMode.PHONE_NUMBERS,
-                    smsKeywords = emptyList(),
-                ),
-            ),
+            incoming = mapOf(key to CapabilityPolicyValue(CapabilityAuthorizationMode.AUTOMATIC)),
             installed = setOf(key),
             current = mapOf(key to CapabilityPolicy(enabled = false)),
             baselineOf = { error("已有条目时不应回落到权威默认值") },
@@ -455,20 +455,13 @@ class SettingsBackupCoordinatorTest {
         val policy = merged.policies.getValue(key)
         assertFalse(policy.enabled)
         assertEquals(CapabilityAuthorizationMode.AUTOMATIC, policy.mode)
-        assertEquals(setOf("+8613800000000"), policy.allowedSources)
     }
 
     @Test
     fun unmatchedCapabilityKeysAreCountedRatherThanWritten() {
         val merged = mergeCapabilityPolicies(
             incoming = mapOf(
-                "plugin:org.example:${"c".repeat(64)}:capability:read" to CapabilityPolicyValue(
-                    mode = CapabilityAuthorizationMode.MANUAL,
-                    allowedSources = emptyList(),
-                    includeContent = true,
-                    smsScopeMode = SmsScopeMode.ALL,
-                    smsKeywords = emptyList(),
-                ),
+                "plugin:org.example:${"c".repeat(64)}:capability:read" to CapabilityPolicyValue(CapabilityAuthorizationMode.MANUAL),
             ),
             installed = emptySet(),
             current = emptyMap(),
@@ -569,7 +562,6 @@ class SettingsBackupCoordinatorTest {
                 granted = true,
                 packageIds = emptyList(),
                 fieldAccess = com.openandroidintelligence.core.model.NotificationFieldAccess.METADATA,
-                mode = com.openandroidintelligence.core.model.NotificationDeliveryMode.ON_DEMAND,
                 revision = 1uL,
             )
             override fun observe() = kotlinx.coroutines.flow.flowOf(snapshot())
@@ -579,11 +571,7 @@ class SettingsBackupCoordinatorTest {
         DebouncePreferences(context).write(30_000)
         val text = backupWith(
             "messageProcessing" to mapOf("delayMillis" to 0),
-            "notificationCollection" to mapOf(
-                "packageIds" to listOf("com.example.chat"),
-                "fieldAccess" to "METADATA",
-                "mode" to "ON_DEMAND",
-            ),
+            "notificationCollection" to mapOf("packageIds" to listOf("com.example.chat")),
         )
 
         assertTrue(coordinator(policy = rejecting, refreshes = refreshes).import(text).isFailure)

@@ -35,7 +35,12 @@ class AndroidSmsManagerPortTest {
         val events = mutableListOf<Pair<Int, Int>>()
         var fences = 0
         val registration = AndroidSmsManagerPort(app, 2).sendMultipartTextMessage("+15550001", listOf("a", "b"),
-            SmsSendBeforeSystemEffect { fences++ }, SmsSegmentCallback { segment, code -> events += segment to code })
+            SmsSendEffectAuthority { submit ->
+                assertNull(manager.lastSentMultipartTextMessageParams)
+                fences++
+                submit()
+                assertEquals(listOf("a", "b"), manager.lastSentMultipartTextMessageParams.parts)
+            }, SmsSegmentCallback { segment, code -> events += segment to code })
         try {
             assertEquals(1, fences)
             val receiver = receivers().single()
@@ -73,7 +78,7 @@ class AndroidSmsManagerPortTest {
         manager.clearLastSentMultipartTextMessageParams()
         assertThrows(IllegalStateException::class.java) {
             AndroidSmsManagerPort(app, 2).sendMultipartTextMessage("+15550002", listOf("secret"),
-                SmsSendBeforeSystemEffect { throw IllegalStateException("本机已拒绝") }, SmsSegmentCallback { _, _ -> fail("不应收到回执") })
+                SmsSendEffectAuthority { throw IllegalStateException("本机已拒绝") }, SmsSegmentCallback { _, _ -> fail("不应收到回执") })
         }
         assertNull(manager.lastSentMultipartTextMessageParams)
         assertTrue(receivers().isEmpty())
@@ -81,7 +86,7 @@ class AndroidSmsManagerPortTest {
 
     @Test fun missing_system_callback_timeout_and_cancel_both_close_native_receiver() = runBlocking {
         val provider = AndroidSmsSendProvider(timeoutMs = 20) { AndroidSmsManagerPort(app, it) }
-        val result = provider.send(SmsSendRequest(2, "+15550003", "secret")) { }
+        val result = provider.send(SmsSendRequest(2, "+15550003", "secret")) { it() }
         assertEquals(SmsSendStatus.OUTCOME_UNKNOWN, result.status)
         assertTrue(receivers().isEmpty())
         manager.lastSentMultipartTextMessageParams.sentIntents.forEach { assertTrue(shadowOf(it).isCanceled) }
@@ -90,13 +95,13 @@ class AndroidSmsManagerPortTest {
         val cancelingProvider = AndroidSmsSendProvider { id ->
             val native = AndroidSmsManagerPort(app, id)
             object : SmsSendPort by native {
-                override fun sendMultipartTextMessage(recipient: String, parts: List<String>, beforeSystemEffect: SmsSendBeforeSystemEffect,
-                    callback: SmsSegmentCallback): AutoCloseable = native.sendMultipartTextMessage(recipient, parts, beforeSystemEffect, callback)
+                override fun sendMultipartTextMessage(recipient: String, parts: List<String>, effectAuthority: SmsSendEffectAuthority,
+                    callback: SmsSegmentCallback): AutoCloseable = native.sendMultipartTextMessage(recipient, parts, effectAuthority, callback)
                     .also { dispatched.complete(Unit) }
             }
         }
         var canceledResult: com.openandroidintelligence.capability.SmsSendResult? = null
-        val sending = async { cancelingProvider.send(SmsSendRequest(2, "+15550004", "secret")) { }.also { canceledResult = it } }
+        val sending = async { cancelingProvider.send(SmsSendRequest(2, "+15550004", "secret")) { it() }.also { canceledResult = it } }
         dispatched.await(); assertEquals(1, receivers().size)
         sending.cancel(); runCatching { sending.await() }
         assertEquals(SmsSendStatus.OUTCOME_UNKNOWN, canceledResult?.status)

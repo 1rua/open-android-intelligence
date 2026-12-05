@@ -81,6 +81,15 @@ class RemoteServerApi(origin: String, internal val http: OkHttpClient = defaultH
         return RemoteRoleCredential(identity, RemoteAuthCodec.parseTokenPair(
             auth(RemoteAuthCodec.registerOwnedRole(identity, RemoteRole.HOST, clientAccessToken, deviceNameProvider()))))
     }
+
+    /** 同账号的 Virtual Host 以现有设备票据登记独立的推送 Client。 */
+    internal suspend fun registerOwnedPushClient(scope: RemoteIdentityScope, identity: RemoteStaticIdentity,
+        hostAccessToken: String): RemoteRoleCredential {
+        check(scope.origin == origin && scope.role == RemoteRole.CLIENT) { "REMOTE_PUSH_SCOPE_MISMATCH" }
+        val name = "${deviceNameProvider().take(65)} · Push"
+        val request = RemoteAuthCodec.registerOwnedRole(identity, RemoteRole.CLIENT, hostAccessToken, name)
+        return RemoteRoleCredential(identity, RemoteAuthCodec.parseTokenPair(auth(request)))
+    }
     override suspend fun refresh(scope: RemoteIdentityScope, deviceId: String, refreshToken: String): RemoteTokenPair {
         check(scope.origin == origin) { "REMOTE_ORIGIN_MISMATCH" }
         return RemoteAuthCodec.parseTokenPair(auth(RemoteAuthCodec.refresh(RemoteDeviceId(deviceId), refreshToken)))

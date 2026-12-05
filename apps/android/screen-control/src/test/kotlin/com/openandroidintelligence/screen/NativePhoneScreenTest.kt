@@ -53,7 +53,7 @@ class NativePhoneScreenTest {
             expectedRevision: String, action: ScreenAction, observeAfterAction: Boolean, beforeDispatch: () -> Unit,
         ): ScreenActionResult {
             beforeDispatch()
-            checkNotNull(currentCoroutineContext()[ScreenControlLease]).beforeSystemEffect()
+            checkNotNull(currentCoroutineContext()[ScreenControlLease]).dispatchSystemEffect { true }
             effects += (action as ScreenAction.Global).globalAction
             afterEffect()
             return ScreenActionResult(true, null)
@@ -288,3 +288,11 @@ class NativePhoneScreenTest {
         assertEquals(0, backend.reads)
     }
 }
+
+// 端口测试用直接提交，只在内核接线测试中使用真实安装授权。
+internal suspend fun NativePhoneScreen.execute(
+    context: PhoneExecutionContext,
+    operation: ControlOperation,
+    revalidate: () -> Unit,
+    mayRead: () -> Boolean,
+): PhoneControlResult = execute(context, operation, revalidate, ScreenEffectAuthority { it() }, mayRead)

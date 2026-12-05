@@ -418,7 +418,7 @@ class ExpressiveMotionNavigationTest {
         // 逐级返回至设置根页再关闭
         compose.onNodeWithContentDescription("返回").performClick()
         compose.waitForIdle()
-        compose.onNodeWithText("设备能力与授权").assertIsDisplayed()
+        compose.onNodeWithText(context.getString(UiR.string.capability_settings_title)).assertIsDisplayed()
         assertEquals(0, closes)
 
         compose.onNodeWithContentDescription("返回").performClick()

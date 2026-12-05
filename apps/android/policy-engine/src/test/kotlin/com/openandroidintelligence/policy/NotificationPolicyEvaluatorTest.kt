@@ -37,7 +37,7 @@ class NotificationPolicyEvaluatorTest {
 
     @Test
     fun local_authority_rejects_revision_rollback_and_same_revision_mutation() {
-        val authority = PersistentNotificationPolicyAuthority(InMemoryNotificationPolicyPersistence())
+        val authority = PersistentNotificationPolicyAuthority(InMemoryNotificationPolicyPersistence(), NotificationFieldAccess.METADATA)
         val controller = authority.localController()
         val policy = NotificationCollectionPolicyV1(
             NotificationRuleMode.ALLOWLIST,

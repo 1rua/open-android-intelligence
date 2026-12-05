@@ -1,5 +1,7 @@
 # 设置界面信息架构与文案优化
 
+> **2026-12-04** 调整「设备能力与授权」的入口、四个详情页及权限卡。旧被动短信范围、正文开关和通知应用选择草稿属于历史设置。见[一级页](2026-12-04-device-capability-authorization-ui-and-sms-send.md#一级页)、[详情页骨架](2026-12-04-device-capability-authorization-ui-and-sms-send.md#详情页骨架)、[通知读取](2026-12-04-device-capability-authorization-ui-and-sms-send.md#通知读取)与[主动推送](2026-12-04-device-capability-authorization-ui-and-sms-send.md#主动推送)。
+
 > **2026-11-05 设置导航更新**：六分类、能力优先与唯一编辑实现见[设置架构](../../architecture/2026-11-05-android-settings-system.zh-CN.md)；完整[旧新映射](../../reviews/2026-11-05-android-settings-mapping.zh-CN.md)取代下方历史菜单位置。通知提醒不包含其他 App 通知读取或主动推送，消息合并归高级设置。实际验证以[本次验收记录](../../reviews/2026-11-05-android-settings-verification.zh-CN.md)为准，下面的历史通过结论不代表本次通过。
 >
 > **2026-11-01 现行需求**：设备能力策略属于 Android 安装实例，独立于 Core、账号与 Agent；每项能力独立总开关及三级模式，新能力默认「每次手动」，主动推送默认关闭。旧配对 grant、迁移复核、账号能力开关和按配对后台许可已被取代。系统权限、合法设备访问关系和账号私有会话/附件隔离继续生效。以下冲突的历史描述不再生效；实现与验收尚在推进。详见 [全局授权规格](2026-11-01-global-device-authorization.md)。

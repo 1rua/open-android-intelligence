@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="perm_req_sms_title">Read SMS</string>
+    <string name="perm_req_sms_send_title">Send SMS</string>
+    <string name="perm_req_sms_subscription_title">Verify the SMS SIM card</string>
+    <string name="perm_req_call_log_title">Read call history</string>
+    <string name="perm_req_notification_access_title">Notification access</string>
+    <string name="perm_req_accessibility_title">Accessibility service</string>
+    <string name="perm_req_screen_projection_fallback_title">Screen sharing (fallback)</string>
+    <string name="perm_req_screen_projection_title">Screen sharing</string>
+    <string name="perm_req_sms_purpose">Lets your assistant read SMS messages on this phone. Without this permission, SMS reading is unavailable and other features still work.</string>
+    <string name="perm_req_sms_send_purpose">Sends SMS using a SIM card you authorize. Without this permission, SMS sending is unavailable and other features still work.</string>
+    <string name="perm_req_sms_subscription_purpose">Checks that the selected SIM card is the same before and after confirmation, so the request does not use the default or a replaced card.</string>
+    <string name="perm_req_call_log_purpose">Lets your assistant read the call history on this phone. Without this permission, call history is unavailable.</string>
+    <string name="perm_req_notification_access_purpose">Lets your assistant read new notifications. First grant this app notification access in system settings.</string>
+    <string name="perm_req_accessibility_capture_purpose">Reads screen content, performs actions such as taps and captures the screen when enabled. Turn on this app’s service in accessibility settings.</string>
+    <string name="perm_req_accessibility_control_purpose">Reads screen content and performs actions such as taps. Turn on this app’s service in accessibility settings.</string>
+    <string name="perm_req_screen_projection_fallback_purpose">Only needed when accessibility screenshots are unavailable and you explicitly agree. Confirm each screen sharing session.</string>
+    <string name="perm_req_screen_projection_purpose">This system cannot take accessibility screenshots. Capture requires system screen sharing permission. Confirm each session.</string>
+    <string name="perm_notification_listener_disconnected">Notification access is on, but the listener is disconnected. Check that notification access is enabled in system settings.</string>
+    <string name="perm_guidance_accessibility">Could not open accessibility settings. In system settings, go to Accessibility → Downloaded services or Installed apps → this app. Turn on the service and check that it shows as connected.</string>
+    <string name="perm_guidance_notification_access">Could not open notification access settings. In system settings, go to Notifications → Notification access, or Device and app notifications → Special access. Allow notification access for this app.</string>
+    <string name="perm_guidance_screen_projection">Screen sharing needs system approval. Tap Screen sharing in the app to request it again. If the system has no screen recording service, accessibility screenshots can still be used.</string>
+    <string name="perm_guidance_runtime_format">Could not request this permission. In system settings, go to Apps → this app → Permissions and allow %1$s.</string>
+</resources>

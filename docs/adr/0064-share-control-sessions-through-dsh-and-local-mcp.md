@@ -44,6 +44,6 @@ workspace Agent 委派工具；这类调度属于上游，公开 target lease �
 保存 owner/request/task/op/参数摘要/execution/state/取消关联与旧任务失效标记。
 当前 control-bus 的只读 request.status 可查询原最小回执，正文未保留时明确返回
 resultAvailable:false，不恢复旧任务或伪造正文。临时 artifact 同样不在重启后恢复。
-正常聊天镜像、主动推送队列和定时任务仍按各自功能加密持久。
+正常聊天镜像、主动推送队列和仍受支持的通用插件任务各自加密持久。短信专用任务的退役见[设备能力规格](../specs/2026-12-04-device-capability-authorization-ui-and-sms-send.md#退役范围)。
 手机控制任务需要最小持久防重回执、私有文件作用域和取消/未知结果语义；“薄壳”仅描述 Stdio 转接职责，
 不表示整个通道、身份、审批与执行状态都无状态。实现和验收要求见[总规格](../specs/2026-11-13-dsh-remote-architecture-refactor.md)。

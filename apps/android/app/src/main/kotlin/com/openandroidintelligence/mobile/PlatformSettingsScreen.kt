@@ -35,6 +35,7 @@ data class PlatformSettingsEnvironment(
      * 计数就会跟着面板归零，把一次真实发生过的熔断显示成从未发生。
      */
     val emergencyStoppedCount: MutableStateFlow<Int> = MutableStateFlow(0),
+    val devicePush: DevicePushComposition? = null,
 )
 
 /**

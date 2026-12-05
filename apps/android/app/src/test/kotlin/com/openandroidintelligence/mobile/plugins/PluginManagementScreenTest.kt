@@ -390,7 +390,7 @@ class PluginManagementScreenTest {
     fun explicitBackgroundSwitchDoesNotEnableNormalCapabilityOrAndroidPermission() {
         val app = ApplicationProvider.getApplicationContext<OpenAndroidIntelligenceApplication>()
         val context = ApplicationProvider.getApplicationContext<Application>()
-        org.robolectric.Shadows.shadowOf(context).denyPermissions(android.Manifest.permission.READ_SMS)
+        org.robolectric.Shadows.shadowOf(context).denyPermissions(android.Manifest.permission.READ_CALL_LOG)
         app.pairingGrants.bind(
             PairingGrantBinding(
                 "https://gateway.example",
@@ -398,33 +398,33 @@ class PluginManagementScreenTest {
                 "test_install",
             ),
         )
-        val thirdPartySms = "org.example.sms"
-        store.install(TestAlpPackages.compiledSmsPackage(pluginId = thirdPartySms))
+        val thirdParty = BackgroundCapabilityTestPackage.ID
+        store.install(BackgroundCapabilityTestPackage.query(requiresAndroidPermission = true))
         app.pluginHost.reload()
-        app.pluginHost.enable(thirdPartySms, true)
-        app.pluginHost.setCapabilityEnabled(thirdPartySms, false)
-        assertTrue(app.pluginHost.supportsBackground(thirdPartySms))
+        app.pluginHost.enable(thirdParty, true)
+        app.pluginHost.setCapabilityEnabled(thirdParty, false)
+        assertTrue(app.pluginHost.supportsBackground(thirdParty))
         assertEquals(
             android.content.pm.PackageManager.PERMISSION_DENIED,
-            context.checkSelfPermission(android.Manifest.permission.READ_SMS),
+            context.checkSelfPermission(android.Manifest.permission.READ_CALL_LOG),
         )
 
         compose.setContent {
             MaterialTheme { PluginManagementScreen(true, true, {}, store = store) }
         }
         compose.onNodeWithText("允许后台任务").performScrollTo().assertExists()
-
-        compose.onNodeWithTag("plugin-background-toggle:$thirdPartySms").performScrollTo().performClick()
+        compose.onNodeWithTag("plugin-background-toggle:$thirdParty").performScrollTo().performClick()
         compose.waitForIdle()
 
         val localState = requireNotNull(app.pairingGrants.state.value)
-        assertTrue(app.pluginHost.isBackgroundEnabled(thirdPartySms))
-        assertFalse(app.pluginHost.isCapabilityEnabled(thirdPartySms))
-        val smsReadIdentity = app.pluginHost.entries(thirdPartySms).first().identity
-        assertFalse(localState.permits(identityGrantKey(smsReadIdentity, "kernel.sms.read")))
+        assertTrue(app.pluginHost.isBackgroundEnabled(thirdParty))
+        assertFalse(app.pluginHost.isCapabilityEnabled(thirdParty))
+        val entry = app.pluginHost.entries(thirdParty).single()
+        assertTrue(entry.primitives.filterNot { it == BackgroundCapabilityTestPackage.BACKGROUND }
+            .none { localState.permits(identityGrantKey(entry.identity, it)) })
         assertEquals(
             android.content.pm.PackageManager.PERMISSION_DENIED,
-            context.checkSelfPermission(android.Manifest.permission.READ_SMS),
+            context.checkSelfPermission(android.Manifest.permission.READ_CALL_LOG),
         )
     }
 

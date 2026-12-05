@@ -7,6 +7,8 @@ import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import java.util.logging.Logger
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
@@ -21,6 +23,21 @@ interface RemoteMessageTransport {
     fun onMessage(handler: (ByteArray) -> Unit): AutoCloseable
     fun onClose(handler: (String) -> Unit): AutoCloseable
     suspend fun close()
+}
+
+/** 为单次 RPC 创建。请求原子撤销后记录本机证据，调用者仍收到原取消。 */
+class RemoteRpcCancellationEvidence(
+    private val connection: RemoteRpcConnectionScope,
+    private val requestId: String,
+) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<RemoteRpcCancellationEvidence>
+
+    var retiredBeforeSend = false
+        private set
+
+    internal fun recordRetirement(connection: RemoteRpcConnectionScope, requestId: String) {
+        if (this.connection == connection && this.requestId == requestId) retiredBeforeSend = true
+    }
 }
 
 /** RPC 等待先登记再发送；关闭同时终止待响应和所有观察者，绝不迁移到其他目标。 */
@@ -124,17 +141,32 @@ class RemoteRpcSession(
         }
         sending.invokeOnCompletion { synchronized(lock) { sendingIds -= requestId } }
         sending.start()
+        return awaitResponse(requestId, call, sending, timeoutMs)
+    }
 
-        fun retireWaiter(): Boolean {
-            val sent = synchronized(lock) { pending.remove(requestId, call); call.sent }
-            if (!sent) sending.cancel()
-            return sent
+    private suspend fun awaitResponse(requestId: String, call: Pending, sending: Job, timeoutMs: Long): JsonValue {
+        var wasCancelled = false
+        val outcome: RemoteDeliveryOutcome
+        val response = try {
+            withTimeoutOrNull(timeoutMs) { call.result.await() }
+        } catch (cancelled: CancellationException) {
+            wasCancelled = true
+            throw cancelled
+        } finally {
+            outcome = retireWaiter(requestId, call, sending)
+            if (wasCancelled && outcome == RemoteDeliveryOutcome.NOT_SENT) {
+                currentCoroutineContext()[RemoteRpcCancellationEvidence]?.recordRetirement(scope, requestId)
+            }
         }
-        return try {
-            withTimeoutOrNull(timeoutMs) { result.await() } ?: throw channelFailure(
-                "RPC_TIMEOUT", if (retireWaiter()) RemoteDeliveryOutcome.UNKNOWN else RemoteDeliveryOutcome.NOT_SENT,
-            )
-        } finally { retireWaiter() }
+        return response ?: throw channelFailure("RPC_TIMEOUT", outcome)
+    }
+
+    private fun retireWaiter(requestId: String, call: Pending, sending: Job): RemoteDeliveryOutcome {
+        // 先在发送锁内撤销。迟到的 worker 只有仍持有原登记项才能开始发送。
+        val sent = synchronized(lock) { pending.remove(requestId, call); call.sent }
+        if (sent) return RemoteDeliveryOutcome.UNKNOWN
+        sending.cancel()
+        return RemoteDeliveryOutcome.NOT_SENT
     }
     private suspend fun handle(bytes: ByteArray) {
         val message = RemoteWireJson.decode(bytes).objectValue()

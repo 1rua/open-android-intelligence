@@ -3,13 +3,9 @@ package com.openandroidintelligence.mobile.settings.capabilities
 import android.app.Application
 import android.content.ComponentName
 import android.content.Context
-import android.content.Intent
 import android.provider.Settings
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsOff
-import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -22,11 +18,7 @@ import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.test.core.app.ApplicationProvider
-import com.openandroidintelligence.capability.RemoteScreenCaptureRegistry
-import com.openandroidintelligence.capability.ScreenCapture
-import com.openandroidintelligence.capability.ScreenCaptureSource
 import com.openandroidintelligence.control.ScreenHostRegistry
-import com.openandroidintelligence.core.model.NotificationDeliveryMode
 import com.openandroidintelligence.core.model.NotificationFieldAccess
 import com.openandroidintelligence.kernel.AndroidAuditStore
 import com.openandroidintelligence.kernel.CapabilityPolicy
@@ -44,6 +36,7 @@ import com.openandroidintelligence.kernel.PluginKernel
 import com.openandroidintelligence.mobile.BuildConfig
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import com.openandroidintelligence.mobile.SettingsPresentation
+import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
 import com.openandroidintelligence.mobile.plugins.BuiltInPackageReader
 import com.openandroidintelligence.mobile.plugins.NOTIFICATION_PLUGIN_ID
 import com.openandroidintelligence.mobile.plugins.ProductionPluginHost
@@ -155,16 +148,7 @@ class CapabilityGrantStatusChainTest {
         val policyPort = InMemoryPolicyPort(granted = false)
         val bindingPort = FakeNotificationBindingPort(systemGranted = false, connected = false)
         NotificationControlRegistry.install(policyPort, bindingPort)
-        KernelPrimitiveRegistry.register(object : KernelPrimitiveProvider {
-            override val primitiveId = "kernel.notifications.read"
-            override fun availability(): String? {
-                if (!bindingPort.isListenerBound()) return "NOTIFICATION_ACCESS_REQUIRED"
-                if (!policyPort.snapshot().granted) return "LOCAL_GRANT_REQUIRED"
-                if (!bindingPort.isListenerConnected()) return "NOTIFICATION_LISTENER_UNAVAILABLE"
-                return null
-            }
-            override suspend fun invoke(context: LocalGrantContext, input: ByteArray): ByteArray = "{}".encodeToByteArray()
-        })
+        registerNotificationStatusProvider(policyPort, bindingPort)
 
         val audit = AndroidAuditStore(InMemoryAuditSink())
         val grants = PairingGrantStateHolder(InMemoryPairingGrantStore(), audit)
@@ -197,6 +181,7 @@ class CapabilityGrantStatusChainTest {
 
         // 1. 未授系统通知使用权时：绝不自动打开 policy-engine 授权，状态为 NOTIFICATION_ACCESS_REQUIRED。
         assertFalse(host.reconcileNotificationPolicyGrant())
+        assertEquals(NotificationFieldAccess.CONTENT, policyPort.snapshot().fieldAccess)
         assertFalse(policyPort.snapshot().granted)
         assertEquals("ANDROID_PERMISSION_REQUIRED", notificationInventory()["status"])
         assertEquals("NOTIFICATION_ACCESS_REQUIRED", notificationInventory()["reason"])
@@ -312,22 +297,13 @@ class CapabilityGrantStatusChainTest {
 
     @Test
     @Config(sdk = [34], application = OpenAndroidIntelligenceApplication::class)
-    fun capabilitySettingsRefreshesOnResumeAndSyncsBottomConsentSwitch() {
+    fun capabilitySettingsRefreshesOnResumeAndRespectsItsCapabilitySwitch() {
         assumeTrue(BuildConfig.ALLOW_RUNTIME_PLUGINS)
         val app = ApplicationProvider.getApplicationContext<OpenAndroidIntelligenceApplication>()
         val policyPort = InMemoryPolicyPort(granted = false)
         val bindingPort = FakeNotificationBindingPort(systemGranted = false, connected = false)
         NotificationControlRegistry.install(policyPort, bindingPort)
-        KernelPrimitiveRegistry.register(object : KernelPrimitiveProvider {
-            override val primitiveId = "kernel.notifications.read"
-            override fun availability(): String? {
-                if (!bindingPort.isListenerBound()) return "NOTIFICATION_ACCESS_REQUIRED"
-                if (!policyPort.snapshot().granted) return "LOCAL_GRANT_REQUIRED"
-                if (!bindingPort.isListenerConnected()) return "NOTIFICATION_LISTENER_UNAVAILABLE"
-                return null
-            }
-            override suspend fun invoke(context: LocalGrantContext, input: ByteArray): ByteArray = "{}".encodeToByteArray()
-        })
+        registerNotificationStatusProvider(policyPort, bindingPort)
 
         // 安装可验证的通知测试包，避免依赖发布构建暂存资产。
         app.pluginHost.installStore.installRoot.deleteRecursively()
@@ -336,30 +312,14 @@ class CapabilityGrantStatusChainTest {
             TestAlpPackages.compiledNotificationsPackage(pluginId = thirdParty),
         )
         app.pluginHost.reload()
+        app.pluginHost.setDeviceCapabilityPolicy(BuiltInDeviceCapability.NOTIFICATION, CapabilityPolicy(enabled = false))
         app.pluginHost.enable(thirdParty, true)
         val entry = app.pluginHost.entries(thirdParty).single()
         app.pluginHost.setCapabilityPolicy(thirdParty, entry.key, CapabilityPolicy(enabled = true))
 
         val owner = TestLifecycleOwner()
-        val env = app.platformSettingsEnvironment()
         try {
-            compose.setContent {
-                CompositionLocalProvider(LocalLifecycleOwner provides owner) {
-                    MaterialTheme {
-                        Surface {
-                            CapabilitySettingsScreen(
-                                pluginId = thirdParty,
-                                capability = entry.key,
-                                environment = env,
-                                runtime = null,
-                                presentation = SettingsPresentation.SCREEN,
-                                onBack = {},
-                                onRequestScreenCaptureAuthorization = {},
-                            )
-                        }
-                    }
-                }
-            }
+            renderNotificationDetails(app, owner, thirdParty, entry.key)
             compose.waitForIdle()
             assertFalse(policyPort.snapshot().granted)
 
@@ -369,10 +329,10 @@ class CapabilityGrantStatusChainTest {
             compose.runOnIdle { owner.resumeFromBackground() }
 
             compose.waitUntil(timeoutMillis = 5_000) { policyPort.snapshot().granted }
-            compose.onNodeWithText("已就绪").performScrollTo().assertIsDisplayed()
+            compose.waitForCapabilityStatus("capability-inventory:${entry.key}", "已就绪")
 
-            // 在底部「通知采集范围」显式关闭「允许读取通知」→ 顶部总开关同步关闭，后续 ON_RESUME 不自动重开。
-            compose.onNodeWithText("允许读取通知").performScrollTo().performClick()
+            // 关闭能力总开关后，后续回到前台仍保留本机决定。
+            compose.onNodeWithTag("capability-enabled:$thirdParty:${entry.key}").performScrollTo().performClick()
             compose.waitForIdle()
             assertFalse(policyPort.snapshot().granted)
             assertFalse(app.pluginHost.capabilityPolicy(thirdParty, entry.key).enabled)
@@ -384,6 +344,27 @@ class CapabilityGrantStatusChainTest {
         } finally {
             app.pluginHost.installStore.installRoot.deleteRecursively()
             runCatching { app.pluginHost.reload() }
+        }
+    }
+
+    private fun renderNotificationDetails(
+        app: OpenAndroidIntelligenceApplication, owner: LifecycleOwner, pluginId: String, capability: String,
+    ) {
+        val environment = app.platformSettingsEnvironment()
+        compose.setContent {
+            CompositionLocalProvider(LocalLifecycleOwner provides owner) {
+                MaterialTheme {
+                    CapabilitySettingsScreen(
+                        pluginId = pluginId,
+                        capability = capability,
+                        environment = environment,
+                        runtime = null,
+                        presentation = SettingsPresentation.SCREEN,
+                        onBack = {},
+                        onRequestScreenCaptureAuthorization = {},
+                    )
+                }
+            }
         }
     }
 
@@ -493,14 +474,26 @@ class CapabilityGrantStatusChainTest {
         }
     }
 
+    private fun registerNotificationStatusProvider(policyPort: NotificationPolicyPort, bindingPort: NotificationBindingPort) {
+            KernelPrimitiveRegistry.register(object : KernelPrimitiveProvider {
+                override val primitiveId = "kernel.notifications.read"
+                override fun availability(): String? {
+                    if (!bindingPort.isListenerBound()) return "NOTIFICATION_ACCESS_REQUIRED"
+                    if (!policyPort.snapshot().granted) return "LOCAL_GRANT_REQUIRED"
+                    if (!bindingPort.isListenerConnected()) return "NOTIFICATION_LISTENER_UNAVAILABLE"
+                    return null
+                }
+                override suspend fun invoke(context: LocalGrantContext, input: ByteArray): ByteArray = "{}".encodeToByteArray()
+            })
+    }
+
     private class InMemoryPolicyPort(granted: Boolean) : NotificationPolicyPort {
         private val state = MutableStateFlow(
             NotificationPolicySnapshot(
                 installed = true,
                 granted = granted,
                 packageIds = emptyList(),
-                fieldAccess = NotificationFieldAccess.METADATA,
-                mode = NotificationDeliveryMode.ON_DEMAND,
+                fieldAccess = NotificationFieldAccess.CONTENT,
                 revision = 1u,
             ),
         )
@@ -513,8 +506,6 @@ class CapabilityGrantStatusChainTest {
             val next = state.value.copy(
                 granted = request.granted ?: state.value.granted,
                 packageIds = request.packageIds ?: state.value.packageIds,
-                fieldAccess = request.fieldAccess ?: state.value.fieldAccess,
-                mode = request.mode ?: state.value.mode,
                 revision = state.value.revision + 1u,
             )
             state.value = next
@@ -576,7 +567,7 @@ class CapabilityGrantStatusChainTest {
 
     @Test
     @Config(sdk = [34], application = OpenAndroidIntelligenceApplication::class)
-    fun deviceCapabilitiesRefreshesColdNotificationListenerPortOnResume() {
+    fun emptyNotificationAllowlistKeepsReadinessAfterSystemAccessIsGranted() {
         assumeTrue(BuildConfig.ALLOW_RUNTIME_PLUGINS)
         val app = ApplicationProvider.getApplicationContext<OpenAndroidIntelligenceApplication>()
         val previousNotification = KernelPrimitiveRegistry.provider("kernel.notifications.read")
@@ -604,21 +595,20 @@ class CapabilityGrantStatusChainTest {
                     CompositionLocalProvider(LocalLifecycleOwner provides owner) {
                         MaterialTheme {
                             Surface {
-                                DeviceCapabilitiesScreen(
+                                BuiltInCapabilitySettingsScreen(
+                                    group = com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability.NOTIFICATION,
                                     environment = env,
                                     runtime = null,
                                     presentation = SettingsPresentation.SCREEN,
                                     onBack = {},
-                                    onOpenCapability = { _, _ -> },
-                                    onOpenPlugins = {},
                                 )
                             }
                         }
                     }
                 }
                 compose.waitForIdle()
-                val row = compose.onNodeWithTag("capability-entry:$NOTIFICATION_PLUGIN_ID:${entry.key}")
-                row.performScrollTo().assertTextContains("需授权", substring = true)
+                val row = compose.onNodeWithTag("capability-effective-status:notification")
+                row.assertTextContains("未开启")
 
                 // 系统授权并在回前台 ON_RESUME 时恢复服务连接，冷流端口不得冻结在首次初始值
                 bindingPort.systemGranted = true
@@ -627,7 +617,7 @@ class CapabilityGrantStatusChainTest {
                 compose.runOnIdle { owner.resumeFromBackground() }
                 compose.waitUntil(timeoutMillis = 5_000) {
                     runCatching {
-                        row.performScrollTo().assertTextContains("已开启", substring = true)
+                        row.assertTextContains("已开启")
                     }.isSuccess
                 }
             }
@@ -636,112 +626,4 @@ class CapabilityGrantStatusChainTest {
         }
     }
 
-    @Test
-    @Config(sdk = [34], application = OpenAndroidIntelligenceApplication::class)
-    fun deviceCapabilitiesReflectsScreenCaptureRevocationWhileStayingOnScreen() {
-        assumeTrue(BuildConfig.ALLOW_RUNTIME_PLUGINS)
-        val app = ApplicationProvider.getApplicationContext<OpenAndroidIntelligenceApplication>()
-        val sourceField = RemoteScreenCaptureRegistry::class.java.getDeclaredField("source").apply {
-            isAccessible = true
-        }
-        val previousSource = sourceField.get(RemoteScreenCaptureRegistry)
-        var captureAvailable = true
-        val fakeCaptureSource = object : ScreenCaptureSource {
-            override val isAvailable: Boolean get() = captureAvailable
-            override fun createAuthorizationIntent(): Intent? = null
-            override fun onAuthorizationResult(resultCode: Int, resultData: Intent?): Boolean = false
-            override suspend fun capture(): ScreenCapture? = null
-            override fun release() {
-                captureAvailable = false
-            }
-        }
-        sourceField.set(RemoteScreenCaptureRegistry, fakeCaptureSource)
-        RemoteScreenCaptureRegistry.notifyAvailabilityChanged()
-
-        val previousScreenCapture = KernelPrimitiveRegistry.provider("kernel.screen.capture")
-        KernelPrimitiveRegistry.register(object : KernelPrimitiveProvider {
-            override val primitiveId = "kernel.screen.capture"
-            override fun availability(): String? = if (captureAvailable) null else "NOT_AUTHORIZED"
-            override suspend fun invoke(context: LocalGrantContext, input: ByteArray): ByteArray = "{}".encodeToByteArray()
-        })
-
-        val capturePlugin = "org.openandroidintelligence.screen-capture"
-        val env = app.platformSettingsEnvironment()
-        try {
-            withTestBundledPlugins(app) {
-                val entry = app.pluginHost.entries(capturePlugin).first()
-                app.pluginHost.setCapabilityPolicy(capturePlugin, entry.key, CapabilityPolicy(enabled = true))
-                compose.setContent {
-                    MaterialTheme {
-                        Surface {
-                            DeviceCapabilitiesScreen(
-                                environment = env,
-                                runtime = null,
-                                presentation = SettingsPresentation.SCREEN,
-                                onBack = {},
-                                onOpenCapability = { _, _ -> },
-                                onOpenPlugins = {},
-                            )
-                        }
-                    }
-                }
-                compose.waitForIdle()
-                val row = compose.onNodeWithTag("capability-entry:$capturePlugin:${entry.key}")
-                row.performScrollTo().assertTextContains("已开启", substring = true)
-
-                // 停留在设备能力页面期间从通知栏停止投屏：通知可用态变更后应即时变为未授权
-                compose.runOnIdle {
-                    captureAvailable = false
-                    RemoteScreenCaptureRegistry.notifyAvailabilityChanged()
-                }
-                compose.waitForIdle()
-                row.performScrollTo().assertTextContains("需授权", substring = true)
-            }
-        } finally {
-            sourceField.set(RemoteScreenCaptureRegistry, previousSource)
-            RemoteScreenCaptureRegistry.notifyAvailabilityChanged()
-            previousScreenCapture?.let(KernelPrimitiveRegistry::register)
-        }
-    }
-
-    @Test
-    @Config(sdk = [34], application = OpenAndroidIntelligenceApplication::class)
-    fun capabilitySettingsUpdatesBackgroundToggleWhenExternalLocalStateChanges() {
-        assumeTrue(BuildConfig.ALLOW_RUNTIME_PLUGINS)
-        val app = ApplicationProvider.getApplicationContext<OpenAndroidIntelligenceApplication>()
-        val smsPlugin = "org.openandroidintelligence.sms"
-        val env = app.platformSettingsEnvironment()
-        withTestBundledPlugins(app) {
-            val registration = app.pluginHost.entries(smsPlugin).first { it.id == "org.openandroidintelligence.sms.query" }
-            try {
-                compose.setContent {
-                    MaterialTheme {
-                        Surface {
-                            CapabilitySettingsScreen(
-                                pluginId = smsPlugin,
-                                capability = registration.key,
-                                environment = env,
-                                runtime = null,
-                                presentation = SettingsPresentation.SCREEN,
-                                onBack = {},
-                                onRequestScreenCaptureAuthorization = {},
-                            )
-                        }
-                    }
-                }
-                compose.waitForIdle()
-                val toggle = compose.onNodeWithTag("capability-background-toggle:$smsPlugin")
-                toggle.performScrollTo().assertIsOff()
-
-                // 外部直接写入 PairingGrants（未走 host.setBackgroundEnabled / hostRevision 未自增）时开关应立即更新
-                compose.runOnIdle {
-                    app.pairingGrants.updatePluginBackground(registration.identity, true)
-                }
-                compose.waitForIdle()
-                toggle.performScrollTo().assertIsOn()
-            } finally {
-                app.pairingGrants.updatePluginBackground(registration.identity, false)
-            }
-        }
-    }
 }

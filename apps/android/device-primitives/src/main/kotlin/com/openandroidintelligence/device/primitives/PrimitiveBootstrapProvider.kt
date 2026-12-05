@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.database.Cursor
 import android.net.Uri
+import android.telephony.SubscriptionManager
+import android.util.Log
 import com.openandroidintelligence.kernel.*
 import com.openandroidintelligence.gateway.schema.*
 import com.openandroidintelligence.sms.*
@@ -23,33 +25,7 @@ class PrimitiveBootstrapProvider : ContentProvider() {
         KernelPrimitiveRegistry.register(SmsReadPrimitive(AndroidSmsInboxReader(app.contentResolver)) {
             app.checkSelfPermission(android.Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
         })
-        KernelPrimitiveRegistry.register(
-            SmsSendPrimitive(
-                sender = AndroidSmsSendProvider { subscriptionId -> AndroidSmsManagerPort(app, subscriptionId) },
-                beforeSystemEffect = { context, request ->
-                    (context.beforeSystemEffect ?: throw CapabilityDenied("SYSTEM_EFFECT_FENCE_UNAVAILABLE")).invoke(
-                        Json.canonical(Json.of(mapOf(
-                            "subscriptionId" to request.subscriptionId,
-                            "recipient" to request.recipient,
-                            "text" to request.text,
-                        ))).encodeToByteArray(),
-                    )
-                },
-                permissionGranted = {
-                    app.checkSelfPermission(android.Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
-                },
-                subscriptionBinding = { id ->
-                    try {
-                        app.getSystemService(android.telephony.SubscriptionManager::class.java)
-                            ?.getActiveSubscriptionInfo(id)?.let {
-                                "${it.subscriptionId}:${it.simSlotIndex}:${it.cardId}:${it.carrierId}"
-                            }
-                    } catch (_: SecurityException) {
-                        throw CapabilityDenied("READ_PHONE_STATE_REQUIRED")
-                    }
-                },
-            ),
-        )
+        KernelPrimitiveRegistry.register(smsSendPrimitive(app))
         register("kernel.call-log.read", availability = {
             if (app.checkSelfPermission(android.Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED) null else "READ_CALL_LOG_REQUIRED"
         }) { request, _ ->
@@ -73,6 +49,29 @@ class PrimitiveBootstrapProvider : ContentProvider() {
         ScreenPrimitiveInstaller.install(app)
         return true
     }
+
+    private fun smsSendPrimitive(app: Context) = SmsSendPrimitive(
+        sender = AndroidSmsSendProvider { subscriptionId -> AndroidSmsManagerPort(app, subscriptionId) },
+        sendPermissionGranted = { hasPermission(app, android.Manifest.permission.SEND_SMS) },
+        phoneStatePermissionGranted = { hasPermission(app, android.Manifest.permission.READ_PHONE_STATE) },
+        defaultSubscriptionId = SubscriptionManager::getDefaultSmsSubscriptionId,
+        subscriptionBinding = { activeSmsSubscriptionBinding(app, it) },
+    )
+
+    private fun activeSmsSubscriptionBinding(app: Context, id: Int): String? = try {
+        app.getSystemService(SubscriptionManager::class.java)?.getActiveSubscriptionInfo(id)
+            ?.takeIf { it.subscriptionId == id }
+            ?.let { "${it.simSlotIndex}:${it.cardId}:${it.carrierId}" }
+    } catch (failure: SecurityException) {
+        throw CapabilityDenied("READ_PHONE_STATE_REQUIRED").apply { initCause(failure) }
+    } catch (failure: UnsupportedOperationException) {
+        // 系统没有订阅服务时只记异常类型，避免记录请求或订阅信息。
+        Log.w("OaiSms", "SMS_SUBSCRIPTION_UNAVAILABLE ${failure.javaClass.simpleName}")
+        null
+    }
+
+    private fun hasPermission(context: Context, name: String): Boolean =
+        context.checkSelfPermission(name) == PackageManager.PERMISSION_GRANTED
 
     private fun register(id: String, availability: () -> String?, read: suspend (JsonValue.JObject, LocalGrantContext) -> List<Map<String,Any?>>) {
         KernelPrimitiveRegistry.register(object : KernelPrimitiveProvider {

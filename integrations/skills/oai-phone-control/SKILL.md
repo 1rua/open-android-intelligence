@@ -7,7 +7,7 @@ description: Read, observe, and control Android phones under the DSH Remote arch
 
 本 Skill 指导智能体在 **新版 `ds-harness-remote` 架构**下读取与操控 Android 手机。旧版独立 `oai-core`、`oai` CLI（`oai login` / `oai devices` / `oai invoke` / `oai mcp`）、Gateway Protocol v2 及 `hermes open-android-intelligence` 均已退役，禁止再调用。
 
-详细参数 Schema、能力插件入参与错误码见 [protocol-and-tools.md](references/protocol-and-tools.md)。
+详细参数、能力版本和错误码见[协议与工具参考](references/protocol-and-tools.md)。发送前以目标手机返回的能力目录和本机裁决为准。
 
 ---
 
@@ -109,16 +109,21 @@ description: Read, observe, and control Android phones under the DSH Remote arch
    - 只有语义节点不足或需要视觉定位时再调用 `android_capture_som_screenshot`，随后用 `android_read_artifact` 下载生成的 WebP 产物。
 4. 数据与能力调用：
    - 快捷工具：`android_query_sms`、`android_read_notifications`、`android_query_call_log`、`android_send_sms`（均须传 `taskSessionId`，单步可用 `"control-bus"` 或复用当前任务 ID，参数置于 `params`）。
-   - 通用已验证能力（如短信定时 `sms.schedule` / `sms.job-status` / `sms.cancel`）：使用 `android_invoke_capability`。
+   - 其他通用能力使用 `android_invoke_capability`，能力及版本取自该手机的已验证目录。短信工具使用查询和发送能力。
    - **严禁**把屏幕插件 `org.openandroidintelligence.screen-*` 传给 `plugin.invoke` / `android_invoke_capability`（内核会拒绝并报错 `SCREEN_NATIVE_OPERATION_REQUIRED`）。
 
-### 3.3 等待确认、状态恢复与主动推送取件
+### 3.3 发送短信、等待确认与恢复回执
 
+- 两个入口共用同一发送能力。按用户要求填写 `recipient`、`text`，需要指定已知订阅时填写 `subscriptionId`，缺省才由 Android 选系统默认短信卡。显式指定的卡不可用时停止该请求。见[发送参数与确认规则](references/protocol-and-tools.md#32-短信发送)。
+- 只读模式拒绝发送。手动模式由手机用户确认。自动模式由手机策略、`SEND_SMS`、`READ_PHONE_STATE` 和发送端口裁决。发送结果未知时使用原请求和任务标识查询。
 - **等待手机人工确认**：返回 `state: "awaiting_confirmation"`（或会话投影为 `needs_user_input`）时，提示用户在手机悬浮确认浮窗点击确认；随后用 `android_request_result` 继续读取当前进程结果，或用 `android_request_status` 查询持久回执，或用 `android_cancel_request` 精确取消原请求。
+
+### 3.4 主动推送取件
+
 - **主动推送取件（`android_read_delivery` → `android_ack_delivery`）**：
-  - 推送消息只含 `deliveryId`、`eventId`、`payloadDigest` 引用；调用 `android_read_delivery` 读取正文（首次读取需手机本机确认将该来访 Client 绑定到目标端点）。
+  - 推送到用户已选的固定 Agent 会话。使用消息中的 `deliveryId`、`eventId`、`payloadDigest` 调用 `android_read_delivery` 读取正文。首次读取由手机用户确认，将实际认证的来访 Client 绑定到该会话目标。
   - 若 `android_read_delivery` 超时或结果未知，优先调用 `android_request_result`；若桥已重启，可传入原 `taskSessionId`、原 `request_id` 与 `resume: true` 做**只读恢复查询**（禁止换新 `request_id` 且 `resume: false` 盲目重发）。
-  - 只有实际解析并消费事件后，才用**新 `request_id`** 调用 `android_ack_delivery` 原子清理手机正文。
+  - 事件被实际解析并消费后，由同一认证主体使用相同事件引用和**新 `request_id`** 调用 `android_ack_delivery`。ACK 与手机端该目标正文清理是同一次提交。
 
 ---
 

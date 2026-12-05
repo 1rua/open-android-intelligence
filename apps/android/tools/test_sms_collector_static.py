@@ -6,12 +6,12 @@ and TypeScript suites remain the behavioral evidence; device and AAR evidence
 must be collected separately.
 """
 
-from pathlib import Path
+import json
 import re
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = ROOT.parents[1]
@@ -19,12 +19,12 @@ SMS_ROOT = ROOT / "sms-collector"
 SMS_SOURCE_ROOT = SMS_ROOT / "src" / "main" / "kotlin" / "com" / "openandroidintelligence" / "sms"
 INBOX_READER_SOURCE = SMS_SOURCE_ROOT / "AndroidSmsInboxReader.kt"
 CAPABILITY_PROVIDER_SOURCE = SMS_SOURCE_ROOT / "AndroidSmsCapabilityProvider.kt"
-SETTINGS_SOURCE = SMS_SOURCE_ROOT / "SmsSettingsAuthority.kt"
+PRIMITIVE_ROOT = ROOT / "device-primitives" / "src" / "main"
+PLUGIN_ROOT = REPO_ROOT / "plugins"
 MANIFEST = ROOT / "app" / "src" / "main" / "AndroidManifest.xml"
 SETTINGS_GRADLE = ROOT / "settings.gradle.kts"
 APP_BUILD_GRADLE = ROOT / "app" / "build.gradle.kts"
-READINESS = REPO_ROOT / "docs" / "mvp" / "sms-read-readiness.md"
-VERTICAL_SLICE_CONTRACT = REPO_ROOT / "docs" / "mvp" / "mvp-vertical-slice-contract.md"
+CAPABILITY_SPEC = REPO_ROOT / "docs" / "specs" / "2026-12-04-device-capability-authorization-ui-and-sms-send.md"
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 
 
@@ -61,22 +61,38 @@ class SmsCollectorStaticTest(unittest.TestCase):
             self.assertNotIn(forbidden_uri, source)
 
     def test_manifest_declares_sms_read_and_send_without_exporting_a_receiver(self):
-        root = ET.parse(ROOT / "device-primitives" / "src" / "main" / "AndroidManifest.xml").getroot()
+        root = ET.parse(PRIMITIVE_ROOT / "AndroidManifest.xml").getroot()
         declared_permissions = [
             permission.get(f"{ANDROID_NS}name")
             for permission in root.findall("uses-permission")
         ]
         self.assertIn("android.permission.READ_SMS", declared_permissions)
         self.assertIn("android.permission.SEND_SMS", declared_permissions)
+        self.assertIn("android.permission.READ_PHONE_STATE", declared_permissions)
         application = root.find("application")
         self.assertIsNotNone(application)
         self.assertEqual([], application.findall("receiver"))
-        # 旧独立 SmsSyncJobService 已不在生产清单中；真实定时入口继续受系统绑定权限保护。
+        self.assertEqual([], application.findall("service"))
         app = ET.parse(MANIFEST).getroot().find("application")
-        for name in (".DevicePushJobService", ".plugins.PluginTimerService"):
-            service = next(service for service in app.findall("service") if service.get(f"{ANDROID_NS}name") == name)
-            self.assertEqual("false", service.get(f"{ANDROID_NS}exported"))
-            self.assertEqual("android.permission.BIND_JOB_SERVICE", service.get(f"{ANDROID_NS}permission"))
+        services = {service.get(f"{ANDROID_NS}name"): service for service in app.findall("service")}
+        self.assertFalse(any(name.endswith("SmsSyncJobService") for name in services))
+        self.assertEqual("false", services[".DevicePushJobService"].get(f"{ANDROID_NS}exported"))
+        self.assertEqual("android.permission.BIND_JOB_SERVICE", services[".DevicePushJobService"].get(f"{ANDROID_NS}permission"))
+
+    def test_sms_plugin_registers_only_query_and_send(self):
+        manifest = json.loads((PLUGIN_ROOT / "sms" / "manifest.json").read_text(encoding="utf-8"))
+        capabilities = manifest["capabilities"]
+        self.assertEqual(
+            {("org.openandroidintelligence.sms.query", "1.0.0"), ("org.openandroidintelligence.sms.send", "1.0.0")},
+            {(capability["id"], capability["version"]) for capability in capabilities["provides"]},
+        )
+        self.assertEqual({"kernel.sms.read", "kernel.sms.send"}, {item["id"] for item in capabilities["kernelPrimitives"]})
+        self.assertEqual({"requested": False, "minimumIntervalSeconds": None}, manifest["security"]["background"])
+        schemas = PLUGIN_ROOT / "schemas"
+        self.assertEqual({"sms.json", "sms-send.json"}, {path.name for path in schemas.glob("sms*.json")})
+        schema = json.loads((schemas / "sms-send.json").read_text(encoding="utf-8"))
+        self.assertEqual({"recipient", "text"}, set(schema["required"]))
+        self.assertEqual({"type": "integer", "minimum": 0, "maximum": 2_147_483_646}, schema["properties"]["subscriptionId"])
 
     def test_sms_source_has_no_forbidden_platform_or_network_escape_surface(self):
         forbidden = re.compile(
@@ -101,34 +117,11 @@ class SmsCollectorStaticTest(unittest.TestCase):
         source = CAPABILITY_PROVIDER_SOURCE.read_text(encoding="utf-8")
         self.assertEqual(2, source.count('content = normalizeContent(body ?: "", scope)'))
 
-    def test_readiness_packet_records_the_remaining_evidence_boundary(self):
-        self.assertTrue(READINESS.is_file(), READINESS)
-        self.assertTrue(VERTICAL_SLICE_CONTRACT.is_file(), VERTICAL_SLICE_CONTRACT)
-
-        readiness = " ".join(READINESS.read_text(encoding="utf-8").casefold().split())
-        for required_statement in (
-            "complete SMS body text",
-            "local user authorization",
-            "history start and maximum-record settings are local",
-            "best-effort",
-            "encrypted outbox",
-            "mobile.sms.query",
-            "hermes",
-            "openclaw",
-            "android sdk",
-            "aar",
-            "receive_boot_completed",
-        ):
-            self.assertIn(required_statement.casefold(), readiness)
-
-        for document in (readiness, " ".join(VERTICAL_SLICE_CONTRACT.read_text(encoding="utf-8").casefold().split())):
-            for required_statement in (
-                "agentmayrequest",
-                "remote agent may request sms reads or subscriptions",
-                "does not authorize local periodic auto-send",
-                "never mutate local grant, history, maximum records, interval, or modes",
-            ):
-                self.assertIn(required_statement, document)
+    def test_current_spec_records_subscription_and_device_evidence_boundaries(self):
+        spec = CAPABILITY_SPEC.read_text(encoding="utf-8")
+        for required_statement in ("默认短信", "`subscriptionId`", "`READ_PHONE_STATE`"):
+            self.assertIn(required_statement, spec)
+        self.assertRegex(spec, r"真实(?:双卡)?设备.*(?:短信|默认卡)")
 
 
 if __name__ == "__main__":

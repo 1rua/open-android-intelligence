@@ -198,7 +198,7 @@ class CapabilityPortsStaticTest(unittest.TestCase):
         self.assertIn("NormalizedContent.Released(rawContent)", source)
         self.assertIn("NormalizedContent.Withheld", source)
 
-    def test_sms_metadata_and_local_history_interval_contracts_are_closed(self):
+    def test_sms_metadata_history_and_send_contracts_are_closed(self):
         self.assertTrue(SMS_CONTRACT_SOURCE.is_file(), SMS_CONTRACT_SOURCE)
         source = SMS_CONTRACT_SOURCE.read_text(encoding="utf-8")
 
@@ -218,9 +218,10 @@ class CapabilityPortsStaticTest(unittest.TestCase):
         self.assertIn("val fromEpochMs: Long?", source)
         self.assertIn("val maxRecords: Int", source)
         self.assertIn("MAX_SMS_BATCH_RECORDS", source)
-        self.assertIn("enum class SmsSyncInterval", source)
-        for interval in ("MANUAL", "MINUTES_15", "MINUTES_30", "MINUTES_60"):
-            self.assertRegex(source, rf"\b{interval}\b")
+        self.assertIn("data class SmsSendRequest(", source)
+        self.assertIn("val subscriptionId: Int,", source)
+        self.assertIn("class SmsSendSubscriptionBinding", source)
+        self.assertNotIn("SmsSyncInterval", source)
 
     def test_call_log_contract_is_typed_redacted_and_platform_independent(self):
         self.assertTrue(CALL_LOG_CONTRACT_SOURCE.is_file(), CALL_LOG_CONTRACT_SOURCE)

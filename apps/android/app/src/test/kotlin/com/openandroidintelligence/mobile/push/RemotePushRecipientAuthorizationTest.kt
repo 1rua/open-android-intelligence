@@ -3,6 +3,9 @@ package com.openandroidintelligence.mobile.push
 import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.encrypted.store.EncryptedOutboxPersistence
 import com.openandroidintelligence.encrypted.store.InMemoryOutboxPersistence
+import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.gateway.schema.JsonFields
+import com.openandroidintelligence.gateway.schema.JsonValue
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -14,7 +17,8 @@ class RemotePushRecipientAuthorizationTest {
     private val clock=TestPushClock()
     private val disk=InMemoryOutboxPersistence()
     private val target=RemotePushTarget("https://remote.example","owner",3,"phone-client","sha256:"+"1".repeat(64),
-        "desktop-host","sha256:"+"2".repeat(64),"phone-host","sha256:"+"3".repeat(64),"harness","workspace","session")
+        "desktop-host","sha256:"+"2".repeat(64),"phone-host","sha256:"+"3".repeat(64),"harness","workspace","session",
+        RemotePushTargetNames("工作电脑", "DSH", "项目空间", "接收会话"))
     private fun reader(id: String="desktop-client")=RemoteControlPrincipal(ControlOrigin.fromCanonical(target.origin),target.accountId,id,
         target.phoneHostDeviceId,"sha256:"+"4".repeat(64),target.phoneHostKeyFingerprint)
     private fun access(id: String="desktop-client")=ControlAccessBinding(reader(id),3,"connection-$id",1)
@@ -26,19 +30,16 @@ class RemotePushRecipientAuthorizationTest {
     private suspend fun delivery(runtime: DevicePushRuntime,selected: RemotePushTarget=target): ControlOperation.Delivery {
         runtime.onNotification(PushNotification("key-${clock.epoch}","test.app",clock.epoch,"title","secret body"))
         var operation: ControlOperation.Delivery?=null
-        runtime.deliver(object: PushTransport {
-            override suspend fun verifyEndpoint(endpoint: PushEndpoint)=if (endpoint == selected.endpoint()) EndpointVerification.VALID else EndpointVerification.UNAVAILABLE
-            override suspend fun send(delivery: PushDelivery,stillAuthorized: () -> Boolean): PushReceipt {
-                val row=runtime.prepareRemoteDelivery(delivery).receipt
-                operation=ControlOperation.Delivery(row.deliveryId,row.eventId,row.payloadDigest,false)
-                return PushReceipt(delivery.endpoint,row.eventId,row.deliveryId,PushReceiptState.ACCEPTED)
+        val session = object : RemotePushSession {
+            override val target = selected
+            override fun isCurrent() = true
+            override suspend fun notifyReference(requestId: String, reference: RemotePushReference, beforeSend: () -> Unit) {
+                beforeSend()
+                operation = ControlOperation.Delivery(reference.deliveryId, reference.eventId, reference.payloadDigest, false)
             }
-            override suspend fun poll(delivery: PushDelivery,deliveryId: String,stillAuthorized: () -> Boolean): PushReceipt {
-                val row=runtime.remoteReceipt(deliveryId)!!
-                operation=ControlOperation.Delivery(row.deliveryId,row.eventId,row.payloadDigest,false)
-                return PushReceipt(delivery.endpoint,row.eventId,row.deliveryId,PushReceiptState.ACCEPTED)
-            }
-        })
+        }
+        val transport = RemotePushTransport(runtime, { _, action -> action(session) }) { it == selected }
+        runtime.deliver(transport)
         return checkNotNull(operation)
     }
     private suspend fun authorize(runtime: DevicePushRuntime,operation: ControlOperation.Delivery,access: ControlAccessBinding=access(),
@@ -46,9 +47,9 @@ class RemotePushRecipientAuthorizationTest {
         RemotePushRecipientAuthorizer(runtime).authorize(access,operation,current,{},confirm)
     }
     private fun read(runtime: DevicePushRuntime,op: ControlOperation.Delivery,principal: RemoteControlPrincipal=reader())=
-        runtime.readRemoteDelivery(op.deliveryId,op.eventId,op.payloadDigest,principal)
+        runtime.remoteLedger.readRemoteDelivery(op.deliveryId,op.eventId,op.payloadDigest,principal)
     private fun ack(runtime: DevicePushRuntime,op: ControlOperation.Delivery,principal: RemoteControlPrincipal=reader())=
-        runtime.acknowledgeRemoteDelivery(op.deliveryId,op.eventId,op.payloadDigest,principal)
+        runtime.remoteLedger.acknowledgeRemoteDelivery(op.deliveryId,op.eventId,op.payloadDigest,principal)
 
     @Test fun 公开引用和同账号不能授权而首次本机批准允许不同于手机的实际桌面Client()=runBlocking {
         val runtime=ready();val op=delivery(runtime)
@@ -56,8 +57,15 @@ class RemotePushRecipientAuthorizationTest {
         assertTrue(runCatching { read(runtime,op) }.isFailure)
         var detail=""
         authorize(runtime,op,confirm={detail=it;true})
-        assertTrue(detail.contains("desktop-client"));assertTrue(detail.contains(target.hostKeyFingerprint))
-        assertTrue(detail.contains(target.backend));assertTrue(detail.contains(target.workspaceId));assertTrue(detail.contains(target.sessionId))
+        val display = Json.parse(detail) as JsonValue.JObject
+        assertEquals(reader().controllerKeyFingerprint, JsonFields.string(display, "readerKeyFingerprint"))
+        assertEquals(target.hostKeyFingerprint, JsonFields.string(display, "targetHostKeyFingerprint"))
+        assertEquals(target.names.host, JsonFields.string(display, "targetHostName"))
+        assertEquals(target.names.agent, JsonFields.string(display, "targetAgentName"))
+        assertEquals(target.names.workspace, JsonFields.string(display, "workspaceName"))
+        assertEquals(target.names.session, JsonFields.string(display, "sessionName"))
+        assertFalse(detail.contains(reader().controllerDeviceId))
+        assertFalse(display.fields.any { it.first in setOf("workspaceId", "sessionId", "hostDeviceId") })
         assertFalse(detail.contains("secret body"));assertFalse(detail.contains("token"))
         assertTrue(read(runtime,op).contains("secret body"))
         assertTrue(ack(runtime,op).consumed);assertTrue(ack(runtime,op).consumed)
@@ -100,7 +108,7 @@ class RemotePushRecipientAuthorizationTest {
     }
 
     @Test fun 同主体另一个目标必须单独确认且手机手动切换不改变原队列()=runBlocking {
-        val other=target.copy(sessionId="another-session")
+        val other=target.copy(hostDeviceId="another-host", sessionId="another-session")
         val runtime=ready(setOf(target.endpoint(),other.endpoint()));val first=delivery(runtime)
         authorize(runtime,first);read(runtime,first)
         val second=delivery(runtime,other)
@@ -120,12 +128,13 @@ class RemotePushRecipientAuthorizationTest {
         assertTrue(runCatching { read(runtime,op) }.isFailure)
         // 改回相同配置也不能复活旧确认挑战。
         val changed=runtime.snapshot().configuration
-        val pending=runtime.recipientApproval(op,reader())!!
+        val pending=runtime.remoteLedger.recipientApproval(op,reader())!!
         runtime.configure(original);runtime.configure(changed)
-        assertTrue(runCatching { runtime.approveRemoteRecipient(pending,{}) }.isFailure)
+        assertTrue(runCatching { runtime.remoteLedger.approveRemoteRecipient(pending,{}) }.isFailure)
         authorize(runtime,op);assertTrue(read(runtime,op).contains("secret body"))
+        val policy = runtime.remoteLedger.remoteDeliveryPolicy(op, reader())
         runtime.revokeRemoteRecipients()
-        assertTrue(runCatching { runtime.requireRemoteDeliveryContent(op,reader()) }.isFailure)
+        assertTrue(runCatching { runtime.remoteLedger.requireRemoteDeliveryContent(op, reader(), policy) }.isFailure)
         assertEquals(1,runtime.snapshot().queuedEvents)
     }
 
@@ -159,12 +168,12 @@ class RemotePushRecipientAuthorizationTest {
         val runtime=runtime(persistence)
         runtime.configure(PushConfiguration(notifications=NotificationPushSettings(true,NotificationPushScope(setOf("test.app")),setOf(target.endpoint()))))
         runtime.onRemoteAccountChanged(target.origin,target.accountId,target.accountEpoch)
-        val op=delivery(runtime);val approval=runtime.recipientApproval(op,reader())!!
+        val op=delivery(runtime);val approval=runtime.remoteLedger.recipientApproval(op,reader())!!
         val current=java.util.concurrent.atomic.AtomicBoolean(true)
         val workers=java.util.concurrent.Executors.newFixedThreadPool(2)
         try {
             armed.set(true)
-            val approving=workers.submit<Boolean> { runCatching { runtime.approveRemoteRecipient(approval) { check(current.get()) } }.isSuccess }
+            val approving=workers.submit<Boolean> { runCatching { runtime.remoteLedger.approveRemoteRecipient(approval) { check(current.get()) } }.isSuccess }
             assertTrue(entered.await(5,java.util.concurrent.TimeUnit.SECONDS))
             val reading=workers.submit<Boolean> { runCatching { read(runtime,op) }.isSuccess }
             current.set(false);release.countDown()
@@ -197,9 +206,9 @@ class RemotePushRecipientAuthorizationTest {
             val runtime=runtime(persistence)
             runtime.configure(PushConfiguration(notifications=NotificationPushSettings(true,NotificationPushScope(setOf("test.app")),setOf(target.endpoint()))))
             runtime.onRemoteAccountChanged(target.origin,target.accountId,target.accountEpoch)
-            val op=delivery(runtime);val approval=runtime.recipientApproval(op,reader())!!
+            val op=delivery(runtime);val approval=runtime.remoteLedger.recipientApproval(op,reader())!!
             armed=true
-            assertTrue(fault,runCatching { runtime.approveRemoteRecipient(approval) { check(!rejectWrites) } }.isFailure)
+            assertTrue(fault,runCatching { runtime.remoteLedger.approveRemoteRecipient(approval) { check(!rejectWrites) } }.isFailure)
             assertEquals("失败批准只留下不授信候选，不应依赖再次写入回滚",1,writes)
             val persisted=EncryptedPushStateStore("recipient-test",backing,SecretKeySpec(ByteArray(32){19},"AES")).load()
             assertFalse(persisted.remoteRecipients.getValue(target.endpoint()).active)
@@ -214,9 +223,9 @@ class RemotePushRecipientAuthorizationTest {
     }
 
     @Test fun pending复核时本机撤销不能被随后active提交覆盖()=runBlocking {
-        val runtime=ready();val op=delivery(runtime);val approval=runtime.recipientApproval(op,reader())!!
+        val runtime=ready();val op=delivery(runtime);val approval=runtime.remoteLedger.recipientApproval(op,reader())!!
         var checks=0
-        assertTrue(runCatching { runtime.approveRemoteRecipient(approval) {
+        assertTrue(runCatching { runtime.remoteLedger.approveRemoteRecipient(approval) {
             if (++checks == 2) runtime.revokeRemoteRecipients()
         } }.isFailure)
         assertTrue(runCatching { read(runtime,op) }.isFailure)
@@ -227,8 +236,9 @@ class RemotePushRecipientAuthorizationTest {
 
     @Test fun 读取后撤销白名单不能ACK或从历史检查放行正文()=runBlocking {
         val runtime=ready();val op=delivery(runtime);authorize(runtime,op);read(runtime,op)
+        val policy = runtime.remoteLedger.remoteDeliveryPolicy(op, reader())
         runtime.configure(PushConfiguration())
         assertTrue(runCatching { ack(runtime,op) }.isFailure)
-        assertTrue(runCatching { runtime.requireRemoteDeliveryContent(op,reader()) }.isFailure)
+        assertTrue(runCatching { runtime.remoteLedger.requireRemoteDeliveryContent(op, reader(), policy) }.isFailure)
     }
 }

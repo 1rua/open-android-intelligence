@@ -65,25 +65,56 @@ test('真实 Stdio SDK tools/list 与 tools/call 严格保持 android 命名和�
       ...fixed, taskSessionId: 'task-explicit', request_id: 'request-queued-00001', args: {},
     } });
     assert.equal(queued.structuredContent.state, 'accepted');
+    await checkSmsArguments(client, { ...fixed, taskSessionId: 'task-explicit' }, calls);
     const missing = await client.callTool({ name: 'android_tap', arguments: { ...fixed, request_id: 'request-tap-0000001', args: { snapshotId: 's1', nodeId: 'n1' } } });
     assert.equal(missing.isError, true);
     await client.callTool({ name: 'android_cancel_request', arguments: { ...fixed, taskSessionId: 'task-explicit', request_id: 'cancel-request-00001', targetRequestId: 'request-tree-000001' } });
     const cancellation = calls.filter(call => call.operation === 'remote_send_message').at(-1);
     assert.equal(cancellation.args.sessionId, 'task-explicit'); assert.equal(JSON.parse(cancellation.args.message).op, 'request.cancel');
     assert.ok(!calls.some(call => call.operation === 'remote_interrupt_session'));
-    await client.callTool({ name: 'android_read_delivery', arguments: { ...fixed, request_id: 'delivery-read-000001',
-      deliveryId: `delivery_${'1'.repeat(32)}`, eventId: `push_${'2'.repeat(64)}`, payloadDigest: `sha256:${'3'.repeat(64)}` } });
-    const deliveryCall = calls.filter(call => call.operation === 'remote_send_message').at(-1);
-    assert.equal(JSON.parse(deliveryCall.args.message).op, 'push.read_delivery');
-    assert.equal(deliveryCall.args.sessionId, 'task-explicit');
-    await client.callTool({ name: 'android_ack_delivery', arguments: { ...fixed, taskSessionId: 'task-explicit',
-      request_id: 'delivery-ack-0000001', deliveryId: `delivery_${'1'.repeat(32)}`, eventId: `push_${'2'.repeat(64)}`, payloadDigest: `sha256:${'3'.repeat(64)}` } });
-    const ackCall = calls.filter(call => call.operation === 'remote_send_message').at(-1);
-    assert.equal(JSON.parse(ackCall.args.message).op, 'push.ack_delivery');
-    assert.equal(ackCall.args.sessionId, 'task-explicit');
+    await checkDeliveryArguments(client, fixed, calls);
     assert.ok(calls.every(call => (call.args.targets ?? [call.args]).every(target => target.backend === 'harness' && target.workspaceId === 'phone-capabilities')));
   } finally { await client.close(); await registration.close(); await new Promise(resolve => http.close(resolve)); }
 });
+
+async function checkDeliveryArguments(client, fixed, calls) {
+  const delivery = { deliveryId: `delivery_${'1'.repeat(32)}`, eventId: `push_${'2'.repeat(64)}`, payloadDigest: `sha256:${'3'.repeat(64)}` };
+  await client.callTool({ name: 'android_read_delivery', arguments: { ...fixed, ...delivery, request_id: 'delivery-read-000001' } });
+  const deliveryCall = calls.filter(call => call.operation === 'remote_send_message').at(-1);
+  assert.equal(JSON.parse(deliveryCall.args.message).op, 'push.read_delivery');
+  assert.equal(deliveryCall.args.sessionId, 'task-explicit');
+  await client.callTool({ name: 'android_ack_delivery', arguments: {
+    ...fixed, ...delivery, taskSessionId: 'task-explicit', request_id: 'delivery-ack-0000001',
+  } });
+  const ackCall = calls.filter(call => call.operation === 'remote_send_message').at(-1);
+  assert.equal(JSON.parse(ackCall.args.message).op, 'push.ack_delivery');
+  assert.equal(ackCall.args.sessionId, 'task-explicit');
+}
+
+async function checkSmsArguments(client, target, calls) {
+  const params = { recipient: '+15550001', text: '测试短信' };
+  for (const [index, subscription] of [{}, { subscriptionId: 2 }].entries()) {
+    const smsParams = { ...params, ...subscription };
+    const result = await client.callTool({ name: 'android_send_sms', arguments: {
+      ...target, request_id: `request-sms-send-000${index}`, params: smsParams,
+    } });
+    assert.equal(result.isError, undefined);
+    const sent = calls.filter(call => call.operation === 'remote_send_message').at(-1);
+    const { op, args } = JSON.parse(sent.args.message);
+    assert.equal(op, 'plugin.invoke');
+    assert.equal(args.capabilityId, 'org.openandroidintelligence.sms.send@1.0.0');
+    assert.deepEqual(args.params, smsParams);
+  }
+  const callCount = calls.length;
+  const invalid = [null, -1, 2.5, '2', 2147483647];
+  for (const [index, subscriptionId] of invalid.entries()) {
+    const result = await client.callTool({ name: 'android_send_sms', arguments: {
+      ...target, request_id: `request-sms-invalid-00${index}`, params: { ...params, subscriptionId },
+    } });
+    assert.equal(result.isError, true);
+  }
+  assert.equal(calls.length, callCount);
+}
 
 test('桥路由独立复核 bearer、回环、精确 Host/Origin 和账号代际', async () => {
   let epoch = 'one';

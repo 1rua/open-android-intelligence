@@ -16,11 +16,14 @@ internal object DevicePushSourcesInstaller {
             private val observers = java.util.concurrent.ConcurrentHashMap<DevicePushNotificationObserver, NotificationPushObserver>()
             override fun installNotificationObserver(observer: DevicePushNotificationObserver) {
                 val adapter = object : NotificationPushObserver {
-                    override fun accepts(packageName: String) = observer.accepts(packageName)
-                    override fun includesContent() = observer.includesContent()
-                    override fun onPosted(notification: RawNotification) = observer.onPosted(DevicePushNotification(
-                        notification.notificationKey, notification.packageName, notification.postedAtEpochMs,
-                        notification.title, notification.body, notification.appLabel, notification.channelId))
+                    override fun canCaptureActiveNotifications(): Boolean = observer.canCaptureActiveNotifications()
+
+                    override fun capture(packageName: String, read: () -> RawNotification?) = observer.capture(packageName) {
+                        read()?.let { notification ->
+                            DevicePushNotification(notification.notificationKey, notification.packageName, notification.postedAtEpochMs,
+                                notification.title, notification.body, notification.appLabel, notification.channelId)
+                        }
+                    }
                 }
                 observers[observer] = adapter
                 NotificationPushSource.install(adapter)
@@ -36,7 +39,7 @@ internal object DevicePushSourcesInstaller {
                 val afterTime = query.afterEpochMs
                 val result = SmsPushSource(context.contentResolver).capture(SmsPushCaptureRequest(query.fromEpochMs,
                     if (afterId != null && afterTime != null) SmsCursor(afterId, afterTime) else null,
-                    query.senders, query.allSenders, query.includeContent, query.maxRecords, query.keywords),
+                    query.senders, query.allSenders, query.maxRecords, query.keywords),
                     isCurrent, { cursor -> advanceSkippedCursor(cursor.providerId, cursor.messageAtEpochMs) }) { row ->
                     enqueueDurably(DevicePushSms(row.providerId, row.messageAtEpochMs, row.address,
                         row.body, row.threadId, row.subscriptionId, row.matchedKeywords))

@@ -40,6 +40,9 @@ import com.openandroidintelligence.mobile.conversations.*
 import com.openandroidintelligence.mobile.plugins.DeviceCapabilitySyncState
 import com.openandroidintelligence.mobile.plugins.ProductionPluginHost
 import com.openandroidintelligence.mobile.plugins.RemotePhoneControlComposition
+import com.openandroidintelligence.mobile.push.PushDirectoryNetwork
+import com.openandroidintelligence.mobile.push.RemotePushDirectory
+import com.openandroidintelligence.mobile.push.RemotePushIdentity
 import java.io.File
 import java.io.IOException
 import java.security.GeneralSecurityException
@@ -276,6 +279,7 @@ class RemoteRuntime(
     private val backgroundOwnership = Any()
     private var ownerActive = false
     @Volatile private var networkConnected = true
+    private val pushDirectoryNetwork = MutableStateFlow(PushDirectoryNetwork())
     private val networkLossEpoch = AtomicLong(0L)
     private val handledNetworkLossEpoch = AtomicLong(0L)
     private var workObserver: Job? = null
@@ -798,56 +802,15 @@ class RemoteRuntime(
                 ?: agentConnection.value.activeAgentName
         }
 
-    /** 只借当前已认证端点和明确会话，不创建连接、不选工作区，也不创建对话。 */
-    fun borrowPushSession(): com.openandroidintelligence.mobile.push.RemotePushSession? {
-        val borrowed = channel ?: return null
-        val ownedRepository = repository ?: return null
-        val selected = workspaceContext.value.activeWorkspace ?: return null
-        val thread = controller.value?.state?.value?.activeThreadId ?: return null
-        val sessionId = runCatching { RemoteLocalIds.decode(thread) }.getOrNull() ?: return null
-        val identity = com.openandroidintelligence.mobile.push.RemotePushIdentity(context)
-        val peer = runCatching { accountRuntime.authenticatedPeer(borrowed.scope.connectionId) }.getOrNull() ?: return null
-        val target = runCatching {
-            identity.target(peer, selected.backendId.value, selected.workspaceId, sessionId)
-        }.getOrNull() ?: return null
-        val label = connectedAgentName ?: return null
-        fun current(): Boolean = channel === borrowed && repository === ownedRepository &&
-            workspaceContext.value.activeWorkspace == selected &&
-            controller.value?.state?.value?.activeThreadId == thread &&
-            accountRuntime.account.value?.let {
-                it.origin == target.origin && it.accountId == target.accountId && it.epoch == target.accountEpoch
-            } == true &&
-            runCatching { accountRuntime.authenticatedPeer(borrowed.scope.connectionId) == peer }.getOrDefault(false) &&
-            identity.isCurrent(target)
-        if (!current()) return null
-        return object : com.openandroidintelligence.mobile.push.RemotePushSession {
-            override val target = target
-            override val label = "$label · $sessionId"
-            override fun isCurrent() = current()
-            override suspend fun notifyReference(
-                requestId: String,
-                reference: com.openandroidintelligence.mobile.push.RemotePushReference,
-                beforeSend: () -> Unit,
-            ) {
-                fun checkCurrent() {
-                    beforeSend()
-                    check(current()) { "PUSH_SESSION_CHANGED" }
-                }
-                val guarded = object : RemoteRpcChannel by borrowed {
-                    override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
-                        checkCurrent()
-                        val result = borrowed.invoke(method, params, requestId, timeoutMs)
-                        checkCurrent()
-                        return result
-                    }
-                }
-                val carrier = carriers(guarded).firstOrNull { it.backend == selected.backendId.value }
-                    ?: error("PUSH_BACKEND_UNAVAILABLE")
-                checkCurrent()
-                carrier.prompt(sessionId, requestId, listOf(Json.of(mapOf("type" to "text", "text" to Json.canonical(reference.encode())))))
-                checkCurrent()
-            }
-        }
+    internal val pushDirectory: RemotePushDirectory by lazy {
+        RemotePushDirectory(
+            workbench = agentConnection,
+            network = pushDirectoryNetwork,
+            connection = accountRuntime,
+            identity = RemotePushIdentity(context),
+            carriers = ::carriers,
+            backendName = ::backendDisplayName,
+        )
     }
 
     private fun access(connection: RemoteRpcConnectionScope): ControlAccessBinding {
@@ -3426,6 +3389,7 @@ class RemoteRuntime(
     }
 
     fun onNetworkAvailable(@Suppress("UNUSED_PARAMETER") routeChanged: Boolean = false) {
+        pushDirectoryNetwork.update { it.copy(online = true) }
         networkConnected = true
         accountRuntime.refreshControlConnection()
         val generation = switchGeneration.get()
@@ -3453,6 +3417,11 @@ class RemoteRuntime(
     }
 
     fun onNetworkLost() {
+        pushDirectoryNetwork.update { PushDirectoryNetwork(online = false, generation = it.generation + 1) }
+        disconnectWorkbenchForNetworkLoss()
+    }
+
+    private fun disconnectWorkbenchForNetworkLoss() {
         networkConnected = false
         val lossEpoch = networkLossEpoch.incrementAndGet()
         clearChannelTransport()
@@ -3518,7 +3487,7 @@ class RemoteRuntime(
     }
 
     fun onBackgroundSessionStopped() {
-        onNetworkLost()
+        disconnectWorkbenchForNetworkLoss()
     }
 
     private companion object {

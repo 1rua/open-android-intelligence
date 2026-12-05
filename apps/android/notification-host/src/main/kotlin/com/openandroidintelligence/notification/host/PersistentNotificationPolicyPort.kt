@@ -10,12 +10,11 @@ import com.openandroidintelligence.notification.control.NotificationPolicyUpdate
 import com.openandroidintelligence.policy.NotificationAuthoritySnapshot
 import com.openandroidintelligence.policy.PersistentNotificationPolicyAuthority
 import com.openandroidintelligence.policy.PolicyStateCorrupted
+import java.io.IOException
+import java.util.logging.Logger
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.callbackFlow
-import kotlinx.coroutines.flow.combine
 
 /**
  * `NotificationPolicyPort` 的权威实现：快照与更新全部落在同一个
@@ -23,26 +22,21 @@ import kotlinx.coroutines.flow.combine
  * snapshot().granted 就是 NotificationAgentQueryGateway 读的那个授权位，
  * 设置页写入的每一笔都进同一个持久化权威，授权不再有两套账本。
  *
- * revision 语义：与权威的 authorizationRevision 一致——每次被接受的更新
- * （无论改的是授权、白名单、字段访问还是投递模式）都会使其单调前进。
+ * 每次接受更新都会推进权威的 authorizationRevision。
  */
 class PersistentNotificationPolicyPort(
     private val authority: PersistentNotificationPolicyAuthority,
-    private val outboxAvailable: Boolean = false,
-    private val dispatcherWired: StateFlow<Boolean> = MutableStateFlow(false),
 ) : NotificationPolicyPort {
 
     override fun snapshot(): NotificationPolicySnapshot = authority.snapshot().toPortSnapshot()
 
-    override fun observe(): Flow<NotificationPolicySnapshot> {
-        val policies = callbackFlow {
-            trySend(authority.snapshot())
-            val registration = authority.addListener { state -> trySend(state) }
-            awaitClose { registration.close() }
-        }
-        return combine(policies, dispatcherWired) { policy, wired ->
-            policy.toPortSnapshot().copy(deliveryDispatcherWired = wired)
-        }
+    override fun observe(): Flow<NotificationPolicySnapshot> = callbackFlow {
+        val emissionLock = Any()
+        // 先注册再读。多个写入的回调可能交错，发送时统一读取权威的当前值。
+        fun emitCurrent() { synchronized(emissionLock) { trySend(snapshot()) } }
+        val registration = authority.addListener { emitCurrent() }
+        emitCurrent()
+        awaitClose { registration.close() }
     }
 
     override fun update(request: NotificationPolicyUpdate): NotificationPolicyUpdateOutcome {
@@ -50,47 +44,50 @@ class PersistentNotificationPolicyPort(
         if (request.expectedRevision != current.authorizationRevision) {
             return NotificationPolicyUpdateOutcome.Rejected(REVISION_STALE)
         }
-        val nextPolicy = try {
-            nextPolicy(current.policy, request)
-        } catch (failure: IllegalArgumentException) {
-            return NotificationPolicyUpdateOutcome.Rejected(INVALID_PACKAGE_IDS)
-        }
         return try {
-            authority.localController().apply(
-                nextPolicy,
-                authorizationRevision = request.expectedRevision + 1uL,
+            val committed = authority.localController().compareAndApply(
+                request.expectedRevision,
+                nextPolicy(current.policy, request),
                 granted = request.granted ?: current.granted,
-                deliveryMode = request.mode ?: current.deliveryMode,
             )
-            NotificationPolicyUpdateOutcome.Accepted(authority.snapshot().toPortSnapshot())
+            NotificationPolicyUpdateOutcome.Accepted(committed.toPortSnapshot())
+        } catch (failure: IllegalArgumentException) {
+            reject(failure)
         } catch (race: PolicyRevisionRace) {
-            // 并发更新赢了 revision 竞争：明确拒绝，不静默覆盖。
-            NotificationPolicyUpdateOutcome.Rejected(REVISION_STALE)
+            reject(race)
         } catch (corrupted: PolicyStateCorrupted) {
-            // 持久化证据损坏时权威保持 deny-first；更新同样被拒绝。
-            NotificationPolicyUpdateOutcome.Rejected(LOCAL_POLICY_CORRUPTED)
-        } catch (failure: Exception) {
-            if (failure is kotlinx.coroutines.CancellationException) throw failure
-            NotificationPolicyUpdateOutcome.Rejected("LOCAL_POLICY_SAVE_FAILED")
+            reject(corrupted)
+        } catch (failure: IOException) {
+            reject(failure)
+        } catch (failure: SecurityException) {
+            reject(failure)
         }
     }
 
+    private fun reject(failure: Exception): NotificationPolicyUpdateOutcome.Rejected {
+        val reason = when (failure) {
+            is PolicyRevisionRace -> REVISION_STALE
+            is PolicyStateCorrupted -> LOCAL_POLICY_CORRUPTED
+            is IllegalArgumentException -> INVALID_PACKAGE_IDS
+            is IOException, is SecurityException -> "LOCAL_POLICY_SAVE_FAILED"
+            else -> throw failure
+        }
+        // 日志仅记录固定状态码，避免输出包名、存储路径和异常消息。
+        logger.warning(reason)
+        return NotificationPolicyUpdateOutcome.Rejected(reason)
+    }
+
     /**
-     * 只有策略内容真的变化时才推进 policyRevision：保持采集器
-     * captureRevision 与权威策略的一致性；授权/投递模式的变化只推进
-     * authorizationRevision（权威的修订约束在 applyLocal 内校验）。
+     * 读取授权范围内包含正文。策略内容发生变化时推进采集器的 policyRevision。
      */
     private fun nextPolicy(
         current: NotificationCollectionPolicyV1,
         request: NotificationPolicyUpdate,
     ): NotificationCollectionPolicyV1 {
         val packageIds = request.packageIds?.let(::sortedPackageIds) ?: current.packageIds
-        val fieldAccess = request.fieldAccess ?: current.fieldAccess
-        val contentChanged = packageIds != current.packageIds || fieldAccess != current.fieldAccess
-        return if (contentChanged) {
+        return if (packageIds != current.packageIds) {
             current.copy(
                 packageIds = packageIds,
-                fieldAccess = fieldAccess,
                 policyRevision = current.policyRevision + 1uL,
             )
         } else {
@@ -107,13 +104,11 @@ class PersistentNotificationPolicyPort(
             granted = granted,
             packageIds = policy.packageIds.toList(),
             fieldAccess = policy.fieldAccess,
-            mode = deliveryMode,
             revision = authorizationRevision,
-            outboxAvailable = outboxAvailable,
-            deliveryDispatcherWired = dispatcherWired.value,
         )
 
     private companion object {
+        val logger: Logger = Logger.getLogger(PersistentNotificationPolicyPort::class.java.name)
         const val REVISION_STALE = "REVISION_STALE"
         const val INVALID_PACKAGE_IDS = "INVALID_PACKAGE_IDS"
         const val LOCAL_POLICY_CORRUPTED = "LOCAL_POLICY_CORRUPTED"

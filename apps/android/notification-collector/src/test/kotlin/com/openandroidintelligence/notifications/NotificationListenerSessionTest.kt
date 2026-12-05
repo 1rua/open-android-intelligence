@@ -17,7 +17,7 @@ class NotificationListenerSessionTest {
         val authority = PersistentNotificationPolicyAuthority(InMemoryNotificationPolicyPersistence())
         val collector = AndroidNotificationCollector(authority)
         val initial = raw("existing", 100)
-        var active = listOf(initial)
+        var active = listOf(candidate(initial))
         val session = NotificationListenerSession(collector) { active }
 
         assertNull(session.refresh())
@@ -30,12 +30,12 @@ class NotificationListenerSessionTest {
         val granted = session.refresh()!!.captureOnDemandBlocking(OnDemandNotificationRead("granted", 1u, 10))
         assertEquals("existing", granted.records.single().recordKey)
 
-        active = listOf(raw("replacement", 200))
+        active = listOf(candidate(raw("replacement", 200)))
         val updated = session.refresh()!!.captureOnDemandBlocking(OnDemandNotificationRead("updated", 1u, 10))
         assertEquals("replacement", updated.records.single().recordKey)
 
         session.disconnect()
-        session.posted(initial)
+        session.posted(candidate(initial))
         assertNull(session.refresh())
         assertTrue(collector.captureOnDemandBlocking(OnDemandNotificationRead("disconnected", 1u, 10)).records.isEmpty())
         session.connect()
@@ -49,7 +49,7 @@ class NotificationListenerSessionTest {
         var permitted = true
         val session = NotificationListenerSession(collector) {
             if (!permitted) throw SecurityException("revoked")
-            listOf(raw("secret", 100))
+            listOf(candidate(raw("secret", 100)))
         }
         session.connect()
         assertNotNull(session.refresh())
@@ -72,5 +72,35 @@ class NotificationListenerSessionTest {
         assertEquals("match", result.records.single().recordKey)
     }
 
+    @Test fun 白名单为空时不读系统快照且只展开已选应用正文() {
+        val authority = PersistentNotificationPolicyAuthority(InMemoryNotificationPolicyPersistence())
+        val collector = AndroidNotificationCollector(authority)
+        var snapshotReads = 0
+        var bodyReads = 0
+        val permitted = PassiveNotification("com.mail") { includeContent ->
+            assertTrue(includeContent)
+            bodyReads++
+            raw("selected", 100)
+        }
+        val denied = PassiveNotification("com.other") { error("未选应用的正文不应被读取") }
+        val session = NotificationListenerSession(collector) { snapshotReads++; listOf(permitted, denied) }
+        session.connect()
+        assertNotNull(session.refresh())
+        assertFalse(session.posted(permitted))
+        assertEquals(0, snapshotReads)
+        assertEquals(0, bodyReads)
+
+        val policy = NotificationCollectionPolicyV1(NotificationRuleMode.ALLOWLIST, listOf("com.mail"), NotificationFieldAccess.CONTENT, 1u)
+        authority.localController().apply(policy, 1u, true)
+        collector.applyPolicyBlocking(policy)
+        assertFalse(session.posted(denied))
+        assertNotNull(session.refresh())
+        assertEquals(1, snapshotReads)
+        assertEquals(1, bodyReads)
+        assertEquals("selected", collector.captureOnDemandBlocking(OnDemandNotificationRead("select", 1u, 10)).records.single().recordKey)
+    }
+
     private fun raw(key: String, time: Long) = RawNotification("com.mail", key, "Mail", "subject", "body", "channel", time)
 }
+
+internal fun candidate(raw: RawNotification): PassiveNotification = PassiveNotification(raw.packageName) { raw }

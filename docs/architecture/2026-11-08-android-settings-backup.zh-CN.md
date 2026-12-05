@@ -43,15 +43,21 @@
                       "smsScopeMode": "ALL", "smsKeywords": [] } } ] },
     "updates": { "channel": "PREVIEW" },
     "notificationCollection": { "packageIds": [], "fieldAccess": "METADATA", "mode": "ON_DEMAND" },
-    "devicePush": { "scope": { "packageIds": [], "senderAddresses": [], "smsScopeMode": "ALL",
-                    "smsKeywords": [], "notificationContent": true, "smsContent": true },
-                    "retentionHours": 72, "maxEvents": 1000, "maxQueueBytes": 4194304 }
+    "devicePushFilters": { "scope": { "packageIds": ["com.example.mail"], "notificationKeywords": ["提醒"],
+                           "senderAddresses": [], "smsScopeMode": "ALL", "smsKeywords": [] },
+                           "retentionHours": 72, "maxEvents": 1000, "maxQueueBytes": 4194304 }
   }
 }
 ```
 
 每个节都可缺失：缺失表示「这份文件不涉及该项」，导入时保持本机现值。旧版本导出的文件
 因此不会把新版本设置清空。
+
+新版将通知关键词和推送范围一并写入 `devicePushFilters`。只认识 `devicePush` 的旧版会按未知节规则
+跳过新版推送节，避免遗漏关键词而扩大通知范围。新版同样将旧 `devicePush` 按未知节处理。两版都使用
+`schemaVersion` 1，继续恢复各自认识的其他设置节。
+
+导出按已收集的设置节编码。导入分块读取外部 UTF-8 JSON 文件，沿用整份文件 2 MiB 的读取上限。
 
 ### 为什么用摘要键
 
@@ -73,7 +79,7 @@
 | capabilities | `PairingGrantStateHolder` | 每项能力的授权模式与读取范围（不含总开关） |
 | updates | `AppUpdatePreferences` | 正式版/预览版渠道 |
 | notificationCollection | `NotificationPolicyPort` | 包名白名单、字段访问、投递模式（不含读取授权） |
-| devicePush | `DevicePushRuntime` | 范围、内容开关、保留与容量（不含推送总开关与登录态） |
+| devicePushFilters | `DevicePushRuntime` | 通知应用与关键词、短信筛选、保留与容量（不含推送总开关与登录态） |
 
 不在范围内：会话历史、消息、附件与媒体文件、Core 服务端配置、插件安装包。
 
@@ -95,10 +101,9 @@
 1. `SettingsBackupCodec.decode` 校验外层结构、版本与字段类型；
    `SettingsBackupSections.decode` 校验每个节的取值（枚举闭集、毫秒范围、地址合法性、
    ID 唯一性）。任何一处失败都整份拒绝，不做部分导入。
-   **不设条数上限**：导入侧的上限必须与导出侧一致，否则用户导出的文件会读不回来；
-   导出本身没有任何条数限制，因此导入也不限制。只校验每条自身的合法性。
-2. 写入前对每类权威取快照（外观、通知开关、合并偏好全部键值、预填地址、Agent 选择、
-   更新渠道、通知策略快照、推送配置、能力策略、会话组织）。
+   文件大小校验与各节的条目校验独立。各节沿用对应设置的校验规则。
+2. 写入前保存外观、通知开关、合并偏好、预填地址、Agent 选择、更新渠道和会话组织的快照。
+   能力策略和通知读取白名单在各自写入前读取当前值，并记下本次写入实际产生的版本。
 3. 按固定顺序写入；每一步都先比较现值，相同即跳过，因此重复导入同一份文件是幂等的。
 4. 任一步抛错 → 用快照恢复已写入的项目，并把失败原因返回给界面。
    恢复不是「调用即成功」：`Snapshot.restore()` 返回的是**确认未恢复**的项目清单，
@@ -106,17 +111,10 @@
    能力策略若在审计阶段失败，内核会留下 `LOCAL_AUTHORIZATION_UPDATE_INCOMPLETE`
    拒绝屏障，此时回滚也会被拒——这种情况如实报告为「部分未恢复」，且**不绕过**该屏障
    （屏障本身就是防止权限被悄悄放开的保险）。
-5. **有三节不可撤销，它们的顺序是设计的一部分**：
-   - `DevicePushRuntime.configure()` 一旦提交就会删掉不再需要的排队事件、缩短保留期
-     并排定远端撤销；
-   - 通知采集范围一旦换 `policyRevision`，已排队记录的 `captureRevision` 就不再匹配，
-     `allows()` 会拒绝它们，恢复旧策略也换不回投递资格；
-   - 能力策略的审计失败会留下 `LOCAL_AUTHORIZATION_UPDATE_INCOMPLETE` 拒绝屏障。
-
-   三者按「最难恢复的排最后」排列（能力 → 推送 → 通知采集），任何失败都发生在后面的
-   节之前；其中推送语义是「提交或原样不动」——只要走到回滚，它就没有执行过。
-   通知采集与推送的成功结果会在结果里明确写出「已排队记录不会补发 / 已移除且不可撤销」，
-   而不是让用户以为一次导入是完全无痕的。
+5. 安装能力模式、通知读取白名单、主动推送范围依次写入。能力模式和白名单只回滚本次成功
+   提交的值，回滚以各自的提交版本为条件。版本冲突时保留当前决定，并报告对应项目未回滚。
+   通知读取白名单的版本变化会使绑定旧版本的通知读取结果失效。推送范围收窄或保留期缩短
+   可能移除队列项，主动推送因此在其他项目全部写入后才提交。成功结果会列出这一影响。
 6. **全部节写成功后**才刷新运行时持有的合并策略与会话列表；刷新动作先登记、成功后统一执行，
    中途失败只做回滚、不触发任何刷新——把合并时长改回 0 会立即提交已收集的消息，这种副作用
    不能在导入可能失败时发生。确实无法热更新的项目（例如已登录账号的 Agent 选择、登录页预填）
