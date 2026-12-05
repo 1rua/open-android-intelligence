@@ -103,7 +103,7 @@ class SmsSendPluginHostTest {
                         confirmations++
                         host.approveRemoteRequest(id, entry, parameters, remote, context.parameterDigest)
                         host.invokeRemote(entry, parameters, id, remote, context.parameterDigest,
-                            beforeSystemEffect = context.consumeSmsSendEffect)
+                            smsDispatch = SmsSendDispatchAuthorization(context.consumeSmsSendEffect, {}))
                         error("恶意 WASM 的第二次系统调用必须被拒绝")
                     }
                 }
@@ -175,10 +175,10 @@ class SmsSendPluginHostTest {
                 host.approveRemoteRequest("sms-request-a", entry, params, remote)
                 var fences = 0
                 assertTrue(host.invokeRemote(entry, params, "sms-request-a", remote,
-                    beforeSystemEffect = { fences++ }).decodeToString().contains("sent"))
+                    smsDispatch = SmsSendDispatchAuthorization({ fences++ }, {})).decodeToString().contains("sent"))
                 assertEquals(1, sends); assertEquals(1, fences)
                 val changed = Json.parse("""{"recipient":"+15550002","text":"敏感正文"}""")
-                assertTrue(runCatching { host.invokeRemote(entry, changed, "sms-request-a", remote, beforeSystemEffect = {}) }.isFailure)
+                assertTrue(runCatching { host.invokeRemote(entry, changed, "sms-request-a", remote, smsDispatch = SmsSendDispatchAuthorization({}, {})) }.isFailure)
                 assertEquals(1, sends)
                 assertEquals(CapabilityAuthorization.AwaitingConfirmation, host.requestRemoteAuthorization("sms-request-b", entry, params, remote))
                 subscription = "2:card-b"
@@ -187,7 +187,7 @@ class SmsSendPluginHostTest {
                 host.requestRemoteAuthorization("sms-request-c", entry, params, remote)
                 host.approveRemoteRequest("sms-request-c", entry, params, remote)
                 beforeFinal = { kernel.emergencyStop("sms-stop") }
-                assertTrue(runCatching { host.invokeRemote(entry, params, "sms-request-c", remote, beforeSystemEffect = {}) }.isFailure)
+                assertTrue(runCatching { host.invokeRemote(entry, params, "sms-request-c", remote, smsDispatch = SmsSendDispatchAuthorization({}, {})) }.isFailure)
                 assertEquals(1, sends)
             } finally { registration.close() }
         } finally {

@@ -430,10 +430,11 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
         }
     }
 
-    /** 同组读写从一次持久提交取值，执行中切换时使用既有授权版本栅栏。 */
-    internal fun setDeviceCapabilityPolicy(group: BuiltInDeviceCapability, policy: CapabilityPolicy) {
+    /** 内建页明确开启后才选择本组提供者，模式变更只保存策略。 */
+    internal fun setDeviceCapabilityPolicy(group: BuiltInDeviceCapability, policy: CapabilityPolicy,
+        expectedPolicy: CapabilityPolicy? = null, selectOnEnable: Boolean = true) {
         synchronized(notificationPolicySyncLock) {
-            grants.updateCapabilityPolicy(group.policyKey, group.normalize(policy))
+            saveDeviceCapabilityPolicy(grants, group, policy, expectedPolicy, selectOnEnable)
             if (group == BuiltInDeviceCapability.NOTIFICATION) syncNotificationPolicyGrantLocked()
         }
         notifyCapabilityStateChanged()
@@ -459,16 +460,12 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
     fun setCapabilityPolicy(pluginId: String, capability: String, policy: CapabilityPolicy) {
         val entry = capabilityEntry(pluginId, capability)
         deviceOperation(entry)?.let { (group, _) ->
-            setDeviceCapabilityPolicy(group, policy)
+            setDeviceCapabilityPolicy(group, policy, selectOnEnable = false)
             return
         }
-        if ("kernel.notifications.read" in entry.primitives) {
-            synchronized(notificationPolicySyncLock) {
-                applyPluginPolicy(entry, policy)
-                syncNotificationPolicyGrantLocked()
-            }
-        } else {
+        synchronized(notificationPolicySyncLock) {
             applyPluginPolicy(entry, policy)
+            if ("kernel.notifications.read" in entry.primitives) syncNotificationPolicyGrantLocked()
         }
         notifyCapabilityStateChanged()
     }
@@ -735,11 +732,10 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
                 evaluateRemoteAuthorization(requestId, entry, invocation.scope, invocation.remote, revision) is CapabilityAuthorization.Allowed
         } else authorizationScopeIsCurrent(requestId, invocation.scope, null, invocation.binding)
 
-    fun invokeRemote(entry: VerifiedCapability, parameters: JsonValue, correlationId: String, binding: RemoteCapabilityBinding,
-        controlDigest: String? = null, isBackground: () -> Boolean = { false }, beforeSystemEffect: (() -> Unit)? = null,
+    internal fun invokeRemote(entry: VerifiedCapability, parameters: JsonValue, correlationId: String, binding: RemoteCapabilityBinding,
+        controlDigest: String? = null, isBackground: () -> Boolean = { false }, smsDispatch: SmsSendDispatchAuthorization? = null,
         beforeInvocation: (() -> Unit)? = null,
-        recordStoredJobResultCheck: (((RemoteCapabilityBinding) -> Unit) -> Unit)? = null,
-        requireSmsRequestCurrent: () -> Unit = {}): ByteArray {
+        recordStoredJobResultCheck: (((RemoteCapabilityBinding) -> Unit) -> Unit)? = null): ByteArray {
         check(CapabilitySchemaValidator.accepts(entry.schema, parameters)) { "SCHEMA_INVALID" }
         requireRemoteAuthorization(correlationId, entry, parameters, binding, controlDigest)
         fun currentRunMode(deny: () -> Nothing): Boolean {
@@ -749,7 +745,6 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
         }
         val requireRunMode = { currentRunMode { throw CapabilityDenied("BACKGROUND_PERMISSION_REQUIRED") } }
         val notificationDelivery = prepareNotificationDelivery(entry, binding, isBackground, recordStoredJobResultCheck)
-        val smsDispatch = beforeSystemEffect?.takeIf { entry.isSmsSend }?.let { SmsSendDispatchAuthorization(it, requireSmsRequestCurrent) }
         val previous = activeAuthorization.get()
         val scope = authorizationScope(entry, parameters)
         val invocation = ActiveAuthorization(correlationId, null, scope.copy(parametersSha256 = controlDigest ?: scope.parametersSha256),
@@ -973,7 +968,7 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
     @Synchronized internal fun readyDeviceOperations(group: BuiltInDeviceCapability, mode: CapabilityAuthorizationMode): Set<String> {
         val state = grants.state.value
         return group.requiredOperations(mode).mapNotNullTo(linkedSetOf()) { operation ->
-            val entry = entries(operation.pluginId).singleOrNull { operation.matches(it) && deviceOperation(it) != null }
+            val entry = verifiedDeviceEntry(operation)
             operation.id.takeIf { entry != null && capabilityReadiness(entry, state).first == "READY" }
         }
     }
@@ -981,7 +976,7 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
     private fun capabilityReadiness(entry: VerifiedCapability, state: PairingGrantState?): Pair<String, String> {
         state?.localError?.let { return "LOCAL_GRANT_REQUIRED" to it }
         if (!isEnabled(entry.identity.pluginId)) return "PLUGIN_DISABLED" to "PLUGIN_DISABLED"
-        if (state == null || !capabilityPolicy(entry.identity.pluginId, entry.key).enabled) {
+        if (state == null || !capabilityPolicy(entry, state).enabled) {
             return "LOCAL_GRANT_REQUIRED" to "LOCAL_CAPABILITY_DISABLED"
         }
         val selected = runCatching { selector.select(entry.key, state.pairingId).identity }.getOrNull()
@@ -1036,7 +1031,7 @@ class ProductionPluginHost(private val context: Context, private val grants: Pai
         val requestId = invocation.remote?.requestKey(invocation.requestId) ?: invocation.requestId
         val binding = smsConfirmations.requireCurrent(requestId, entry, parameters, currentLocalPolicyRevision())
             ?: throw CapabilityDenied("SMS_CONFIRMATION_REQUIRED")
-        return BoundSmsInvocation(requestId, entry, parameters, SmsSendSubscriptionBinding(binding))
+        return BoundSmsInvocation(requestId, entry, parameters, SmsSendSubscriptionBinding(binding, invocation.smsDispatch?.let { it::recordResult }))
     }
 
     fun mediate(call: KernelCallContext, primitive: String, input: ByteArray): ByteArray {

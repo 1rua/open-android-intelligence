@@ -148,6 +148,7 @@ SmsSendDispatchAuthorizationTest
 SmsSendOutcomeHostBusTest
 SmsSendPluginHostTest
 BuiltInCapabilitiesTest
+BuiltInCapabilityProviderSelectionTest
 BundledPluginsTest
 CapabilityAuthorizationControlsTest
 ClientCapabilityAuthorizationTest

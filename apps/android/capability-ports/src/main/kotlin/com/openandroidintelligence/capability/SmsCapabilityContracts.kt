@@ -62,8 +62,13 @@ data class SmsSendRequest(
 }
 
 /** 宿主在确认或自动放行时保存的 SIM 快照，只随这次原语调用传递。 */
-class SmsSendSubscriptionBinding(val binding: String) : AbstractCoroutineContextElement(Key) {
+class SmsSendSubscriptionBinding(
+    val binding: String,
+    private val onResult: ((SmsSendResult) -> Unit)? = null,
+) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<SmsSendSubscriptionBinding>
+
+    fun recordResult(result: SmsSendResult) { onResult?.invoke(result) }
 }
 
 enum class SmsSendStatus {
@@ -90,4 +95,14 @@ data class SmsSendResult(
         require(status != SmsSendStatus.FAILED || failedSegments > 0)
         require(status != SmsSendStatus.OUTCOME_UNKNOWN || failureCode == "OUTCOME_UNKNOWN")
     }
+
+    fun receiptFields(): Map<String, Any?> = mapOf(
+        "status" to status.name.lowercase(),
+        "segmentCount" to segmentCount,
+        "sentSegments" to sentSegments,
+        "failedSegments" to failedSegments,
+        "failureCode" to failureCode,
+        "deliveryConfirmed" to false,
+        "automaticRetryAllowed" to false,
+    )
 }

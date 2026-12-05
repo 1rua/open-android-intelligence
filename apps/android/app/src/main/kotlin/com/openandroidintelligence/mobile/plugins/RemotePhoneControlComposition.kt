@@ -210,15 +210,33 @@ class RemotePhoneControlComposition(
         val context = invocation.context
         invocation.revalidate()
         val checks = listOfNotNull(pluginHost.remoteReadContentCheck(entry, invocation.binding, ::isBackground)).toMutableList()
-        val output = runInterruptible(Dispatchers.IO) {
-            pluginHost.invokeRemote(entry, invocation.parameters, invocation.id, invocation.binding,
-                context.parameterDigest, ::isBackground, beforeSystemEffect = context.consumeSmsSendEffect,
-                beforeInvocation = context.beforeDispatch.takeUnless { entry.isSmsSend },
-                recordStoredJobResultCheck = { checks += it }, requireSmsRequestCurrent = context.requirePresentationCurrent)
+        val smsDispatch = if (entry.isSmsSend) SmsSendDispatchAuthorization(context.consumeSmsSendEffect, context.requirePresentationCurrent) else null
+        val result = try {
+            val output = invokePluginBytes(invocation, smsDispatch) { checks += it }
+            Json.parse(output.decodeToString()).also { invocation.revalidate() }
+        } catch (failure: CapabilityDenied) {
+            return completedSmsReceipt(invocation, smsDispatch) ?: throw failure
+        } catch (failure: ControlRequestException) {
+            return completedSmsReceipt(invocation, smsDispatch) ?: throw failure
         }
-        val result = Json.parse(output.decodeToString())
-        invocation.revalidate()
         return phonePluginResult(entry, result).copy(requireContentAccess = requirePluginContent(context.access, checks))
+    }
+
+    private suspend fun invokePluginBytes(invocation: PluginInvocation, smsDispatch: SmsSendDispatchAuthorization?,
+        recordResultCheck: ((RemoteCapabilityBinding) -> Unit) -> Unit): ByteArray = runInterruptible(Dispatchers.IO) {
+        val context = invocation.context
+        pluginHost.invokeRemote(invocation.entry, invocation.parameters, invocation.id, invocation.binding,
+            context.parameterDigest, ::isBackground, smsDispatch = smsDispatch,
+            beforeInvocation = context.beforeDispatch.takeUnless { invocation.entry.isSmsSend },
+            recordStoredJobResultCheck = recordResultCheck)
+    }
+
+    private fun completedSmsReceipt(invocation: PluginInvocation, dispatch: SmsSendDispatchAuthorization?): PhoneControlResult? {
+        val receipt = dispatch?.receiptAfterPolicyChange(grants.state.value?.revision) ?: return null
+        // 模式变更影响后续发送。已确认的分段统计仍交付给原请求的当前连接。
+        connection(invocation.context.access)
+        invocation.context.requirePresentationCurrent()
+        return phonePluginResult(invocation.entry, Json.of(receipt.receiptFields()))
     }
 
     private fun requirePluginContent(

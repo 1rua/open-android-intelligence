@@ -54,7 +54,7 @@ class RemotePushTransport(
             session.notifyReference(reference.deliveryId, reference, beforeSend)
             RemotePushDispatchState.ACCEPTED
         } catch (cancelled: CancellationException) {
-            finishCancelledDispatch(reference.deliveryId, cancelled)
+            finishCancelledDispatch(reference, cancelled)
         } catch (failure: IllegalStateException) {
             unknownDispatch(failure)
         } catch (failure: IllegalArgumentException) {
@@ -65,18 +65,20 @@ class RemotePushTransport(
         ledger.finishDispatch(reference.deliveryId, state)
     }
 
-    private fun finishCancelledDispatch(deliveryId: String, cancelled: CancellationException): Nothing {
-        val proof = cancelled as? RemotePushNotDispatched
-        val original = proof?.cause as? CancellationException ?: cancelled
-        val state = if (proof == null) RemotePushDispatchState.OUTCOME_UNKNOWN else RemotePushDispatchState.NOT_SENT
-        try {
-            runtime.remoteLedger.finishDispatch(deliveryId, state)
-        } catch (failure: IOException) {
-            original.addSuppressed(failure)
-        } catch (failure: IllegalStateException) {
-            if (failure !== original) original.addSuppressed(failure)
+    private fun finishCancelledDispatch(reference: RemotePushReference, cancelled: CancellationException): Nothing {
+        val state = if (cancelled.provesReferenceNotSent(reference)) {
+            RemotePushDispatchState.NOT_SENT
+        } else {
+            RemotePushDispatchState.OUTCOME_UNKNOWN
         }
-        throw original
+        try {
+            runtime.remoteLedger.finishDispatch(reference.deliveryId, state)
+        } catch (failure: IOException) {
+            cancelled.addSuppressed(failure)
+        } catch (failure: IllegalStateException) {
+            if (failure !== cancelled) cancelled.addSuppressed(failure)
+        }
+        throw cancelled
     }
 
     private fun unknownDispatch(failure: Exception): RemotePushDispatchState {

@@ -12,13 +12,18 @@ import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
 import javax.crypto.spec.SecretKeySpec
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -119,6 +124,25 @@ class RemotePushCodexDeliveryTest {
         assertEquals(original.copy(dispatchState = RemotePushDispatchState.OUTCOME_UNKNOWN), store.load().remoteReceipts.values.single())
     }
 
+    @Test fun 提交请求已经登记但未启动发送时超时仍沿用原编号() = runTest {
+        val runtime = enqueue()
+        val original = withSubmissionWorkerPaused(runtime) { attempt, cancellations ->
+            val receipt = store.load().remoteReceipts.values.single()
+            assertEquals(RemotePushDispatchState.DISPATCHED, receipt.dispatchState)
+            assertEquals(1, attempt.await().failures)
+            assertEquals(30_000L, testScheduler.currentTime)
+            assertTrue(cancellations.single() is TimeoutCancellationException)
+            assertEquals(RemotePushDispatchState.NOT_SENT, store.load().remoteReceipts.getValue(receipt.deliveryId).dispatchState)
+            receipt
+        }
+
+        val restored = openRuntime()
+        val second = FrameWire(target, generation = 2)
+        assertEquals(1, restored.deliver(transport(restored, second, backgroundScope)).accepted)
+        assertEquals(original.deliveryId, JsonFields.string(second.references.single(), "deliveryId"))
+        assertEquals(original.copy(dispatchState = RemotePushDispatchState.ACCEPTED), store.load().remoteReceipts.values.single())
+    }
+
     @Test fun 退出账号取消恢复请求并且重新授权后沿用原编号() = runTest {
         val first = FrameWire(target, holdResponseOn = "thread/resume")
         val runtime = enqueue()
@@ -170,6 +194,70 @@ class RemotePushCodexDeliveryTest {
         assertTrue(store.load().remoteReceipts.isEmpty())
     }
 
+    @Test fun 提交请求已登记时主动撤销不会晚发或恢复队列() = runTest {
+        val runtime = enqueue()
+        val settings = runtime.snapshot().configuration
+        withSubmissionWorkerPaused(runtime) { attempt, cancellations ->
+            val original = store.load().remoteReceipts.values.single()
+            runtime.configure(PushConfiguration())
+            assertEquals(0, attempt.await().pending)
+            assertTrue(cancellations.single() !is RemotePushNotDispatched)
+            assertEquals(original.copy(dispatchState = RemotePushDispatchState.NOT_SENT), store.load().remoteReceipts.values.single())
+        }
+
+        runtime.configure(settings)
+        val second = FrameWire(target, generation = 2)
+        assertEquals(0, runtime.deliver(transport(runtime, second, backgroundScope)).attempted)
+        assertTrue(second.methods.isEmpty())
+    }
+
+    private suspend fun <T> TestScope.withSubmissionWorkerPaused(
+        runtime: DevicePushRuntime,
+        verify: suspend (Deferred<PushDeliveryResult>, List<CancellationException>) -> T,
+    ): T {
+        val wire = FrameWire(target, holdResponseOn = "thread/resume")
+        val dispatcher = PausableWorker(StandardTestDispatcher(testScheduler))
+        val worker = CoroutineScope(backgroundScope.coroutineContext + dispatcher)
+        val cancellations = mutableListOf<CancellationException>()
+        val attempt = async { runtime.deliver(transport(runtime, wire, worker) { cancellations += it }) }
+        wire.responseHeld.await()
+        // 已排队的恢复响应照常处理。随后的提交 worker 在 RPC 登记请求后被暂停。
+        wire.replyToHeldRequest()
+        dispatcher.pause()
+        val result = try {
+            runCurrent()
+            assertEquals(1, dispatcher.pausedTasks)
+            verify(attempt, cancellations)
+        } finally {
+            dispatcher.resume()
+            runCurrent()
+        }
+        assertEquals(listOf("project/list", "thread/list", "thread/resume"), wire.methods)
+        assertTrue(wire.references.isEmpty())
+        return result
+    }
+
+    private class PausableWorker(private val delegate: CoroutineDispatcher) : CoroutineDispatcher() {
+        private var held: MutableList<Pair<CoroutineContext, Runnable>>? = null
+        val pausedTasks get() = checkNotNull(held).size
+
+        fun pause() {
+            check(held == null)
+            held = mutableListOf()
+        }
+
+        fun resume() {
+            val tasks = checkNotNull(held)
+            held = null
+            tasks.forEach { (context, block) -> delegate.dispatch(context, block) }
+        }
+
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            val tasks = held
+            if (tasks == null) delegate.dispatch(context, block) else tasks += context to block
+        }
+    }
+
     private fun openRuntime() = DevicePushRuntime(store, PushSystemAccess { true }, clock).also {
         it.onRemoteAccountChanged(target.origin, target.accountId, target.accountEpoch)
     }
@@ -190,6 +278,8 @@ class RemotePushCodexDeliveryTest {
         val peer = AuthenticatedRemotePeer(rpc.scope, target.clientKeyFingerprint, target.hostKeyFingerprint, RemoteRole.CLIENT)
         val channel = RemotePushChannel(rpc, peer) { wire.connected }
         return RemotePushTransport(runtime, { selected, action ->
+            // 连接准备先消耗一段整体时限，使单条 RPC 的计时晚于投递计时到期。
+            if (wire.holdResponseOn != null) delay(1_000)
             val carrier = CodexSessionCarrier(channel.guarded())
             if (carrier.hasTargetSession(selected, owner)) {
                 try {
@@ -207,7 +297,7 @@ class RemotePushCodexDeliveryTest {
         private val target: RemotePushTarget,
         private val disconnectOn: String? = null,
         private val generation: Long = 1,
-        private val holdResponseOn: String? = null,
+        val holdResponseOn: String? = null,
     ) : RemoteMessageTransport {
         private var receiver: ((ByteArray) -> Unit)? = null
         private var closed: ((String) -> Unit)? = null
@@ -233,8 +323,6 @@ class RemotePushCodexDeliveryTest {
             val method = checkNotNull(JsonFields.string(call, "method"))
             val params = checkNotNull(JsonFields.obj(JsonFields.field(call, "params")))
             methods += method
-            // 目录先消耗一段整体时限，目标 RPC 的 30 秒计时晚于投递计时到期。
-            if (method == "project/list" && holdResponseOn != null) delay(1_000)
             val result = handle(method, params)
             if (method == disconnectOn) {
                 connected = false

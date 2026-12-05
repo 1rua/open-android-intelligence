@@ -4,6 +4,8 @@ import android.app.Application
 import android.app.KeyguardManager
 import androidx.activity.ComponentActivity
 import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.capability.SmsSendResult
+import com.openandroidintelligence.capability.SmsSendStatus
 import com.openandroidintelligence.capability.SmsSendSubscriptionBinding
 import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.encrypted.store.*
@@ -129,6 +131,8 @@ class SmsSendOutcomeHostBusTest {
 
     @Test fun 短信派发后取消时保留未知回执() = verify(SendCase.CANCEL_AFTER_DISPATCH)
 
+    @Test fun 短信派发后切换只读仍保留已确认的系统回执() = verify(SendCase.READ_ONLY_BEFORE_RECEIPT, bundled = true)
+
     // 内置短信自动档使用本机订阅快照，缺省字段在远程和原语请求中始终缺省。
     @Test fun bundledAutomaticSendsWithBoundDefaultAndWithoutConfirmation() = runBlocking {
         val provider = SmsProbe(DEFAULT_REQUEST)
@@ -200,6 +204,11 @@ class SmsSendOutcomeHostBusTest {
     ) {
         observed.bus.submit(access, task, request)
         try {
+            if (scenario == SendCase.READ_ONLY_BEFORE_RECEIPT) {
+                withTimeout(4_000) { provider.dispatched.await() }
+                observed.useReadOnly()
+                provider.allowReceipt.complete(Unit)
+            }
             if (scenario == SendCase.CANCEL_AFTER_DISPATCH) {
                 withTimeout(4_000) { provider.dispatched.await() }
                 observed.bus.submit(access, task, smsCancelRequest(request.requestId))
@@ -268,9 +277,9 @@ class SmsSendOutcomeHostBusTest {
                 })
             try {
                 phone.register(access) { true }.use {
-                    verify(SmsPhone(app, phone, access, entry, confirmations) {
-                        host.setDeviceCapabilityPolicy(BuiltInDeviceCapability.SMS, CapabilityPolicy(enabled = false))
-                    })
+                    verify(SmsPhone(app, phone, access, entry, confirmations,
+                        revokeBundledSms = { host.setDeviceCapabilityPolicy(BuiltInDeviceCapability.SMS, CapabilityPolicy(enabled = false)) },
+                        useReadOnly = { setSmsMode(host, entry, CapabilityAuthorizationMode.READ_ONLY, bundled) }))
                 }
             } finally { phone.close() }
         } finally {
@@ -323,6 +332,7 @@ class SmsSendOutcomeHostBusTest {
         val entry: VerifiedCapability,
         val confirmations: AtomicInteger,
         val revokeBundledSms: () -> Unit,
+        val useReadOnly: () -> Unit,
     ) {
         val bus get() = composition.bus
 
@@ -355,6 +365,7 @@ class SmsSendOutcomeHostBusTest {
             private set
 
         fun unlock() = keyguard.setKeyguardLocked(false)
+        fun useReadOnly() = phone.useReadOnly()
 
         fun reopenLedger() = ControlMetadataStore(AesGcmEncryptedBlobStore(observedPersistence, SecretKeySpec(ByteArray(32) { 23 }, "AES")))
 
@@ -380,6 +391,7 @@ class SmsSendOutcomeHostBusTest {
         val invocations = AtomicInteger()
         val systemSends = AtomicInteger()
         val dispatched = CompletableDeferred<Unit>()
+        val allowReceipt = CompletableDeferred<Unit>()
 
         override fun confirmationBinding(input: ByteArray): String {
             subscriptionProbes.incrementAndGet()
@@ -399,8 +411,16 @@ class SmsSendOutcomeHostBusTest {
                 SendCase.BUDGET_AFTER_DISPATCH, SendCase.CANCEL_AFTER_DISPATCH -> awaitCancellation()
                 SendCase.UNTRUSTED_PROOF_AFTER_SEND -> throw SmsSendDeniedBeforeSystemEffect("LOCAL_AUTHORIZATION_CHANGED")
                 SendCase.SYSTEM_UNKNOWN -> sendResult(unknown = true)
+                SendCase.READ_ONLY_BEFORE_RECEIPT -> receiveKnownResult()
                 else -> sendResult(unknown = false)
             }
+        }
+
+        private suspend fun receiveKnownResult(): ByteArray {
+            allowReceipt.await()
+            val confirmed = SmsSendResult(SmsSendStatus.SENT, 2, 2, 0)
+            requireNotNull(currentCoroutineContext()[SmsSendSubscriptionBinding]).recordResult(confirmed)
+            return Json.canonical(Json.of(confirmed.receiptFields())).encodeToByteArray()
         }
 
         private fun sendResult(unknown: Boolean) = Json.canonical(Json.of(mapOf(
@@ -412,7 +432,7 @@ class SmsSendOutcomeHostBusTest {
 
     private enum class SendCase {
         SENT, SYSTEM_UNKNOWN, LOCK_AFTER_FENCE, POLICY_REVOKED_DURING_FENCE, UNTRUSTED_PROOF_AFTER_SEND,
-        BUDGET_AFTER_DISPATCH, CANCEL_AFTER_DISPATCH,
+        BUDGET_AFTER_DISPATCH, CANCEL_AFTER_DISPATCH, READ_ONLY_BEFORE_RECEIPT,
     }
 
     private fun smsCancelRequest(targetId: String) = ControlRequestParser.parse(Json.canonical(Json.of(mapOf(
@@ -421,7 +441,7 @@ class SmsSendOutcomeHostBusTest {
 
     private fun assertFinalRow(scenario: SendCase, row: ControlRequestMetadata) {
         val (state, execution, errorCode) = when (scenario) {
-            SendCase.SENT -> Triple(ControlRequestState.COMPLETED, ControlExecutionStatus.SUCCEEDED, null)
+            SendCase.SENT, SendCase.READ_ONLY_BEFORE_RECEIPT -> Triple(ControlRequestState.COMPLETED, ControlExecutionStatus.SUCCEEDED, null)
             SendCase.LOCK_AFTER_FENCE -> Triple(ControlRequestState.DENIED, ControlExecutionStatus.NOT_STARTED, "BACKGROUND_PERMISSION_REQUIRED")
             SendCase.POLICY_REVOKED_DURING_FENCE -> Triple(ControlRequestState.DENIED, ControlExecutionStatus.NOT_STARTED, "LOCAL_AUTHORIZATION_CHANGED")
             SendCase.SYSTEM_UNKNOWN -> unknownReceipt("SMS_SEND_OUTCOME_UNKNOWN")

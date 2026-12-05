@@ -3,7 +3,6 @@ package com.openandroidintelligence.device.primitives
 import com.openandroidintelligence.capability.MAX_SMS_SUBSCRIPTION_ID
 import com.openandroidintelligence.capability.SMS_SEND_PRIMITIVE_ID
 import com.openandroidintelligence.capability.SmsSendRequest
-import com.openandroidintelligence.capability.SmsSendResult
 import com.openandroidintelligence.capability.SmsSendSubscriptionBinding
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonError
@@ -41,8 +40,9 @@ internal class SmsSendPrimitive(
         checkPermissions()
         val request = readRequest(input)
         val requestedId = requestedSubscriptionId(request)
-        val expected = currentCoroutineContext()[SmsSendSubscriptionBinding]?.binding
+        val authorization = currentCoroutineContext()[SmsSendSubscriptionBinding]
             ?: throw CapabilityDenied("SMS_CONFIRMATION_REQUIRED")
+        val expected = authorization.binding
         val selected = requireCurrentSubscription(requestedId, expected)
         val sms = sendRequest(request, selected.id)
         val dispatch = context.submitSmsEffect ?: throw CapabilityDenied("SYSTEM_EFFECT_FENCE_UNAVAILABLE")
@@ -51,7 +51,8 @@ internal class SmsSendPrimitive(
             // 保留原请求字节，待派发栅栏落盘后重新读取权限和订阅。
             dispatch(input, { requireCurrentSubscription(requestedId, expected) }, submit)
         }
-        return encodeResult(result)
+        authorization.recordResult(result)
+        return Json.canonical(Json.of(result.receiptFields())).encodeToByteArray()
     }
 
     private fun checkPermissions() {
@@ -91,16 +92,6 @@ internal class SmsSendPrimitive(
     // 保留失败位置和固定错误码，异常链不携带原始输入片段。
     private fun invalidSmsRequest(failure: IllegalArgumentException): CapabilityDenied =
         CapabilityDenied("SCHEMA_INVALID").apply { stackTrace = failure.stackTrace }
-
-    private fun encodeResult(result: SmsSendResult): ByteArray = Json.canonical(Json.of(mapOf(
-        "status" to result.status.name.lowercase(),
-        "segmentCount" to result.segmentCount,
-        "sentSegments" to result.sentSegments,
-        "failedSegments" to result.failedSegments,
-        "failureCode" to result.failureCode,
-        "deliveryConfirmed" to false,
-        "automaticRetryAllowed" to false,
-    ))).encodeToByteArray()
 
     private data class Subscription(val id: Int, val binding: String)
 }

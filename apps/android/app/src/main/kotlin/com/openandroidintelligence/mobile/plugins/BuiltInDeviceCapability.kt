@@ -6,6 +6,7 @@ import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.MANUAL
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.READ_ONLY
 import com.openandroidintelligence.kernel.CapabilityPolicy
 import com.openandroidintelligence.kernel.PairingGrantState
+import com.openandroidintelligence.kernel.PairingGrantStateHolder
 
 internal enum class BuiltInDeviceCapability(
     val routeKey: String,
@@ -45,12 +46,48 @@ internal data class BuiltInDeviceOperation(val pluginId: String, val suffix: Str
         entry.identity.pluginId == pluginId && entry.id == id && primitive in entry.primitives
 }
 
+internal fun ProductionPluginHost.verifiedDeviceEntry(operation: BuiltInDeviceOperation): VerifiedCapability? =
+    entries(operation.pluginId).singleOrNull { operation.matches(it) && deviceOperation(it) != null }
+
+/** 调用方串行化本机提供者选择。写盘成功后，才更新安装级选择。 */
+internal fun ProductionPluginHost.saveDeviceCapabilityPolicy(
+    grants: PairingGrantStateHolder,
+    group: BuiltInDeviceCapability,
+    policy: CapabilityPolicy,
+    expectedPolicy: CapabilityPolicy?,
+    selectOnEnable: Boolean,
+) {
+    val snapshot = grants.state.value ?: error("LOCAL_POLICY_UNAVAILABLE")
+    val current = group.normalize(snapshot.capabilityPolicy(group.policyKey))
+    check(expectedPolicy == null || expectedPolicy == current) { "LOCAL_CAPABILITY_POLICY_CHANGED" }
+    val next = group.normalize(policy)
+    val chooseProvider = selectOnEnable && next.enabled && !current.enabled
+    // 与派发一致，先取安装授权锁，再取宿主锁。宿主锁同时保护验签目录、选择和就绪快照。
+    grants.withCurrentGrantSnapshot(snapshot) {
+        synchronized(this) {
+            val saved = grants.updateCapabilityPolicy(group.policyKey, next)
+            if (chooseProvider) selectVerifiedDeviceProviders(group, next.mode, saved.pairingId)
+        }
+    } ?: error("LOCAL_CAPABILITY_POLICY_CHANGED")
+}
+
+private fun ProductionPluginHost.selectVerifiedDeviceProviders(
+    group: BuiltInDeviceCapability,
+    mode: CapabilityAuthorizationMode,
+    pairingId: String,
+) {
+    for (operation in group.requiredOperations(mode)) {
+        val entry = verifiedDeviceEntry(operation)?.takeIf { isEnabled(it.identity.pluginId) } ?: continue
+        selector.setOverride(entry.key, pairingId, entry.identity)
+    }
+}
+
 /** 原生目录和安装授权使用同一份快照，缺少已验证且启用的屏幕能力时拒绝。 */
 internal fun ProductionPluginHost.nativePhonePolicy(primitive: String, snapshot: PairingGrantState): CapabilityPolicy {
     val operation = BuiltInDeviceCapability.SCREEN.operations.firstOrNull { it.primitive == primitive }
         ?: return CapabilityPolicy(enabled = false)
     if (!isEnabled(operation.pluginId)) return CapabilityPolicy(enabled = false)
-    val entry = entries(operation.pluginId).singleOrNull { operation.matches(it) && deviceOperation(it) != null }
+    val entry = verifiedDeviceEntry(operation)
         ?: return CapabilityPolicy(enabled = false)
     return capabilityPolicy(entry, snapshot)
 }

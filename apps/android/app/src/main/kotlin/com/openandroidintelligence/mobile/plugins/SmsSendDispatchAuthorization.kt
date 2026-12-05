@@ -1,6 +1,8 @@
 package com.openandroidintelligence.mobile.plugins
 
 import com.openandroidintelligence.capability.SmsSendSubscriptionBinding
+import com.openandroidintelligence.capability.SmsSendResult
+import com.openandroidintelligence.capability.SmsSendStatus
 import com.openandroidintelligence.control.remote.ControlRequestException
 import com.openandroidintelligence.control.remote.SmsSendDeniedBeforeSystemEffect
 import com.openandroidintelligence.gateway.schema.JsonValue
@@ -23,6 +25,8 @@ internal class SmsSendDispatchAuthorization(
     private val requireRequestCurrent: () -> Unit,
 ) {
     private var preDispatchDenial: CapabilityDenied? = null
+    private var submittedRevision: Long? = null
+    private var completedReceipt: SmsSendResult? = null
 
     fun submit(grants: PairingGrantStateHolder, revision: Long, systemTarget: () -> Unit,
         localAuthorization: () -> Unit, submitToSystem: () -> Unit) {
@@ -36,6 +40,7 @@ internal class SmsSendDispatchAuthorization(
                 localAuthorization()
                 // 只保护同步提交。发送回执可能随后在另一个线程到达。
                 started = true
+                submittedRevision = revision
                 submitToSystem()
             } ?: throw CapabilityDenied("LOCAL_AUTHORIZATION_CHANGED")
         } catch (denied: CapabilityDenied) {
@@ -51,4 +56,12 @@ internal class SmsSendDispatchAuthorization(
 
     fun proofFor(denied: CapabilityDenied): SmsSendDeniedBeforeSystemEffect? =
         if (denied === preDispatchDenial) SmsSendDeniedBeforeSystemEffect(denied.primitive).apply { initCause(denied) } else null
+
+    fun recordResult(result: SmsSendResult) {
+        if (submittedRevision != null && result.status in setOf(SmsSendStatus.SENT, SmsSendStatus.FAILED)) {
+            completedReceipt = result
+        }
+    }
+
+    fun receiptAfterPolicyChange(revision: Long?): SmsSendResult? = completedReceipt?.takeIf { revision != submittedRevision }
 }

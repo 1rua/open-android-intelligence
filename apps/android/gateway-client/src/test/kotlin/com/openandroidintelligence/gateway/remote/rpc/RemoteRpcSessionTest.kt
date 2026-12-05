@@ -3,6 +3,7 @@ package com.openandroidintelligence.gateway.remote.rpc
 import com.openandroidintelligence.gateway.remote.runtime.*
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -217,6 +218,55 @@ class RemoteRpcSessionTest {
         runCurrent()
         wire.respond("rpc.response", obj("requestId" to "next", "result" to "ok"))
         assertEquals(JsonValue.JString("ok"), next.await())
+        session.close()
+    }
+
+    @Test fun 外层超时撤销未发送的登记并保留超时归属() = runTest {
+        val wire = Wire()
+        val tasks = ArrayDeque<Runnable>()
+        val dispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                tasks.addLast(block)
+            }
+        }
+        val worker = CoroutineScope(backgroundScope.coroutineContext + dispatcher)
+        val session = RemoteRpcSession(identity, emptySet(), wire, worker)
+        tasks.removeFirst().run()
+        try {
+            val evidence = RemoteRpcCancellationEvidence(identity, "pending")
+            val response = withTimeoutOrNull(10) {
+                withContext(evidence) { session.invoke("method", obj(), "pending", 1000) }
+            }
+            assertNull(response)
+            assertTrue(evidence.retiredBeforeSend)
+            assertEquals(1, tasks.size)
+            tasks.removeFirst().run()
+            assertTrue(wire.writes.isEmpty())
+        } finally {
+            session.close()
+            while (tasks.isNotEmpty()) tasks.removeFirst().run()
+        }
+    }
+
+    @Test fun 外层超时保留已交给传输的写入且不报告未发送() = runTest {
+        val wire = Wire()
+        val enteredTransport = CompletableDeferred<Unit>()
+        val allowWrite = CompletableDeferred<Unit>()
+        wire.beforeWrite = { enteredTransport.complete(Unit); allowWrite.await() }
+        val session = RemoteRpcSession(identity, emptySet(), wire, backgroundScope)
+        val evidence = RemoteRpcCancellationEvidence(identity, "in-transport")
+        val waiting = async {
+            withTimeoutOrNull(10) {
+                withContext(evidence) { session.invoke("method", obj(), "in-transport", 1000) }
+            }
+        }
+        enteredTransport.await()
+        assertNull(waiting.await())
+        assertFalse(evidence.retiredBeforeSend)
+        assertTrue(wire.writes.isEmpty())
+        allowWrite.complete(Unit)
+        runCurrent()
+        assertEquals(1, wire.writes.size)
         session.close()
     }
 

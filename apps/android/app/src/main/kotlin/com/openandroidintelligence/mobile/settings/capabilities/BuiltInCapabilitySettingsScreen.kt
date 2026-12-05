@@ -42,6 +42,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.error
 import androidx.compose.ui.semantics.semantics
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -71,6 +72,8 @@ import com.openandroidintelligence.mobile.screen.probeAccessibilityBinding
 import com.openandroidintelligence.mobile.settings.SettingsPageColumn
 import com.openandroidintelligence.mobile.settings.SettingsPageScaffold
 import com.openandroidintelligence.ui.resources.R as UiR
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -91,23 +94,30 @@ internal fun BuiltInCapabilitySettingsScreen(
     }
     val status = rememberDeviceCapabilityReadiness(group, host, policy)
     val scope = rememberCoroutineScope()
-    var saving by remember(group) { mutableStateOf(false) }
+    var saving by remember(host, group) { mutableStateOf(false) }
+    var saveFailed by remember(host, group) { mutableStateOf(false) }
     fun update(next: CapabilityPolicy) {
         if (host == null || saving || next == policy) return
         saving = true
+        saveFailed = false
         scope.launch {
             try {
-                withContext(Dispatchers.IO) { host.setDeviceCapabilityPolicy(group, next) }
+                withContext(Dispatchers.IO) { host.setDeviceCapabilityPolicy(group, next, expectedPolicy = policy) }
                 runtime?.refreshCapabilities?.invoke()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: IOException) {
+                saveFailed = true
+                Log.w("DeviceCapabilitySettings", "本机能力策略写入失败", failure)
             } catch (failure: IllegalStateException) {
-                if (failure is kotlinx.coroutines.CancellationException) throw failure
+                saveFailed = true
                 Log.w("DeviceCapabilitySettings", "本机能力策略写入失败", failure)
             } finally {
                 saving = false
             }
         }
     }
-    CapabilityDetailLayout(group, policy, status, host != null && !saving, presentation, onBack, ::update)
+    CapabilityDetailLayout(group, policy, status, host != null && !saving, presentation, onBack, ::update, saveFailed = saveFailed)
 }
 
 @Composable
@@ -119,9 +129,11 @@ internal fun CapabilityDetailLayout(
     presentation: SettingsPresentation,
     onBack: () -> Unit,
     onPolicyChange: (CapabilityPolicy) -> Unit,
+    saveFailed: Boolean = false,
     configuration: @Composable () -> Unit = { BuiltInCapabilityConfiguration(group, presentation) },
 ) {
     val title = stringResource(group.titleRes())
+    val saveError = if (saveFailed) stringResource(UiR.string.settings_audit_failed) else null
     SettingsPageScaffold(title, presentation, onBack, topTitle = {
         Column {
             Text(title, style = MaterialTheme.typography.titleLarge)
@@ -133,7 +145,10 @@ internal fun CapabilityDetailLayout(
             onCheckedChange = { onPolicyChange(policy.copy(enabled = it)) },
             enabled = editable,
             modifier = Modifier.padding(end = Dimensions.SpaceMedium).testTag("capability-page-enabled:${group.routeKey}")
-                .semantics { contentDescription = title },
+                .semantics {
+                    contentDescription = title
+                    if (saveError != null) error(saveError)
+                },
         )
     }) { padding ->
         SettingsPageColumn(padding) {
