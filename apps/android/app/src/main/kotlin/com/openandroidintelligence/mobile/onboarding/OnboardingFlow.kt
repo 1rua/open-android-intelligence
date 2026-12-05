@@ -373,7 +373,6 @@ private fun rememberOnboardingDevicePermissionLauncher(
     }
     return { needed ->
         retryable = needed.filterTo(arrayListOf(), requests::showsRationale)
-        notePermissionRequested(needed)
         launcher.launch(needed.toTypedArray())
     }
 }

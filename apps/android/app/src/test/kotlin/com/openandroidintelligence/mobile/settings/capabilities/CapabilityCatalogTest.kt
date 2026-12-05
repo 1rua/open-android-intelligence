@@ -1,7 +1,11 @@
 package com.openandroidintelligence.mobile.settings.capabilities
 
+import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
 import com.openandroidintelligence.mobile.plugins.SMS_PLUGIN_ID
+import com.openandroidintelligence.mobile.plugins.VerifiedCapability
+import com.openandroidintelligence.plugin.pkg.PluginIdentity
+import com.openandroidintelligence.ui.resources.R as UiR
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -18,4 +22,53 @@ class CapabilityCatalogTest {
         assertTrue(isBuiltInPlugin(SMS_PLUGIN_ID))
         assertFalse(isBuiltInPlugin("org.example.other"))
     }
+
+    @Test fun `已知能力沿用资源名称而未知能力优先取验签标题和描述`() {
+        val smsQuery = capability("$SMS_PLUGIN_ID.query", title = "Other")
+        val export = capability("org.example.tools.export", title = "Export notes", description = "Copy notes to a file")
+        val archive = capability("org.example.tools.archive", title = "  ", description = "Archive notes")
+
+        val titles = genericCapabilityTitles(listOf(smsQuery, export, archive), ::resourceLabel, ::numberedLabel)
+
+        assertEquals(mapOf(smsQuery.key to "Read SMS", export.key to "Export notes", archive.key to "Archive notes"), titles)
+    }
+
+    @Test fun `重名优先使用可辨识的描述再用清单顺序区分`() {
+        val share = capability("org.example.tools.share", title = "Notes", description = "Share notes")
+        val search = capability("org.example.tools.search", title = "Notes")
+        val delete = capability("org.example.tools.delete", title = "Notes")
+
+        val titles = genericCapabilityTitles(listOf(share, search, delete), ::resourceLabel, ::numberedLabel)
+
+        assertEquals(mapOf(share.key to "Share notes", search.key to "Notes · 2", delete.key to "Notes · 3"), titles)
+    }
+
+    @Test fun `带能力标识和 UUID 的文案不能成为用户可见标题`() {
+        val preview = capability("org.example.tools.preview", title = "Preview (org.example.tools.preview@1.0.0)")
+        val save = capability("org.example.tools.save", title = "Save 05366f5a-915c-4f7d-ac95-19a3c8f690bf")
+        val filter = capability("org.example.tools.filter", title = "Filter (com.example.other.operation)", description = "Filter notes")
+
+        val titles = genericCapabilityTitles(listOf(preview, save, filter), ::resourceLabel, ::numberedLabel)
+
+        assertEquals("Permissions and capabilities · 1", titles[preview.key])
+        assertEquals("Permissions and capabilities · 2", titles[save.key])
+        assertEquals("Filter notes", titles[filter.key])
+    }
+
+    private fun numberedLabel(label: String, index: Int): String = "$label · $index"
+
+    private fun resourceLabel(resource: Int): String = when (resource) {
+        UiR.string.capability_permission_sms_read -> "Read SMS"
+        UiR.string.settings_plugin_grant_dialog_title -> "Permissions and capabilities"
+        else -> error("未覆盖的能力标题资源 $resource")
+    }
+
+    private fun capability(id: String, title: String, description: String = "") = VerifiedCapability(
+        identity = PluginIdentity("org.example.tools", "test-author", "1.0.0"),
+        id = id,
+        version = "1.0.0",
+        schema = Json.of(mapOf("type" to "object", "title" to title, "description" to description)),
+        risk = "read",
+        primitives = emptySet(),
+    )
 }

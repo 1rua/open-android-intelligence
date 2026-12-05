@@ -29,6 +29,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
@@ -44,7 +45,6 @@ import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.control.ScreenHostRegistry
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.mobile.LocalSettingsRuntime
-import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import com.openandroidintelligence.mobile.PlatformSettingsEnvironment
 import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.kernel.CapabilityPolicy
@@ -87,30 +87,57 @@ internal fun CapabilitySettingsScreen(
     onRequestScreenCaptureAuthorization: () -> Unit,
     onOpenPlugins: () -> Unit = {},
 ) {
-    val title = stringResource(genericCapabilityTitleRes(capability))
+    val selected = rememberPluginCapabilitySelection(environment, pluginId, capability)
+    val title = selected.entries.firstOrNull()?.let { selected.titles.getValue(it.key) }
+        ?: stringResource(genericCapabilityTitleRes(capability))
     SettingsPageScaffold(title = title, presentation = presentation, onBack = onBack) { padding ->
         SettingsPageColumn(contentPadding = padding) {
-            CapabilityDetailContent(pluginId, capability, environment, runtime, presentation, onOpenPlugins, onRequestScreenCaptureAuthorization)
+            CapabilityDetailContent(pluginId, selected, environment, runtime, presentation, onOpenPlugins, onRequestScreenCaptureAuthorization)
         }
+    }
+}
+
+private data class PluginCapabilitySelection(
+    val host: ProductionPluginHost?,
+    val hostRevision: Long?,
+    val entries: List<VerifiedCapability>,
+    val titles: Map<String, String>,
+)
+
+@Composable
+private fun rememberPluginCapabilitySelection(
+    environment: PlatformSettingsEnvironment,
+    pluginId: String,
+    capability: String,
+): PluginCapabilitySelection {
+    val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val host = remember(context, environment) { capabilityHost(context, environment) }
+    val hostRevision = host?.revision?.collectAsState()?.value
+    return remember(host, hostRevision, pluginId, capability, context, configuration) {
+        val pluginEntries = host?.entries(pluginId).orEmpty()
+        val selectedEntries = pluginEntries.filter { it.matchesRouteCapability(capability) }
+        val titles = genericCapabilityTitles(pluginEntries, context::getString) { label, index ->
+            context.getString(UiR.string.capability_detail_title_with_index, label, index)
+        }
+        PluginCapabilitySelection(host, hostRevision, selectedEntries, titles)
     }
 }
 
 private data class CapabilityEntryUi(
     val entry: VerifiedCapability,
+    val title: String,
     val policy: CapabilityPolicy,
     val schemaSha256: String,
     val sortedPrimitives: List<String>,
     val draftIdentity: String,
 )
 
-/** 一项能力的完整详情：开关与授权模式 → 系统权限 → 运行状态 → Core 同步 → 专属设置。
- *
- * 四条事实各自独立呈现，任何一条缺失都指名缺的是什么；不出现能力 ID、提供者标识或参数摘要。
- */
+/** 通用详情依次显示授权、系统权限、运行状态、Core 同步与专属设置。 */
 @Composable
 private fun CapabilityDetailContent(
     pluginId: String,
-    capability: String,
+    selection: PluginCapabilitySelection,
     environment: PlatformSettingsEnvironment,
     runtime: LocalSettingsRuntime?,
     presentation: SettingsPresentation,
@@ -118,17 +145,10 @@ private fun CapabilityDetailContent(
     onRequestScreenCaptureAuthorization: () -> Unit,
 ) {
     val context = LocalContext.current
-    val host = remember(context, environment) { capabilityHost(context, environment) }
-    val observedHost = remember(context) {
-        (context.applicationContext as? OpenAndroidIntelligenceApplication)?.pluginHost
-    }
-    val hostRevision = observedHost?.revision?.collectAsState()?.value
+    val (host, hostRevision, entries, titles) = selection
     val localState by environment.pairingGrants.state.collectAsState()
     val syncState = runtime?.capabilitySync?.collectAsState()?.value ?: DeviceCapabilitySyncState()
     val effectiveSync = syncState.forLocalState(localState?.revision ?: -1L, hostRevision ?: -1L)
-    val entries = remember(host, hostRevision, pluginId, capability) {
-        host?.entries(pluginId).orEmpty().filter { it.matchesRouteCapability(capability) }
-    }
     var refreshTick by remember { mutableIntStateOf(0) }
     var pollTick by remember { mutableIntStateOf(0) }
     var notice by remember { mutableStateOf<String?>(null) }
@@ -189,10 +209,11 @@ private fun CapabilityDetailContent(
     val snapshot by rememberCapabilitySnapshot(host, hostRevision, localState?.revision, accessibilityConnected,
         captureAvailabilityRevision, notificationListenerConnected, refreshTick, pollTick)
     val accessibilityScreenshotSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
-    val capabilityRows = remember(host, hostRevision, localState, refreshTick, entries) {
+    val capabilityRows = remember(host, hostRevision, localState, refreshTick, entries, titles) {
         entries.map { entry ->
             CapabilityEntryUi(
                 entry = entry,
+                title = titles.getValue(entry.key),
                 policy = host.capabilityPolicy(entry.identity.pluginId, entry.key),
                 schemaSha256 = Json.sha256(entry.schema),
                 sortedPrimitives = entry.primitives.sorted(),
@@ -293,7 +314,7 @@ private fun PluginPolicyRows(
                             onSaved(runCatching { host.setCapabilityPolicy(pluginId, entry.key, next) }.exceptionOrNull()
                                 ?.let { context.getString(UiR.string.capability_detail_policy_save_failed) })
                         },
-                        title = stringResource(genericCapabilityTitleRes(entry.id)),
+                        title = row.title,
                     )
                 }
                 if (status == "PROVIDER_NOT_SELECTED" && row.policy.enabled) {

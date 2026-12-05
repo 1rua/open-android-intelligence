@@ -29,6 +29,7 @@ class DevicePushRuntime(
     private val journal = PushStateJournal(store, clock) { cancel(active.toList()) }
     private val lock = journal.lock
     private val state get() = journal.state
+    internal val configurationAvailable = journal.configurationAvailable
     private val drainLock = Mutex()
     private var loginEpoch = 0L
     private var remoteAccount: Triple<String, String, Long>? = null

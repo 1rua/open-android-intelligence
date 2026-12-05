@@ -14,9 +14,12 @@ internal class DeviceCapabilityPermissionRequests(private val context: Context) 
     fun canRequest(permission: String): Boolean {
         if (context.permissionActivity() == null) return false
         if (ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED) return false
-        if (context.packageManager.isPermissionRevokedByPolicy(permission, context.packageName)) return false
-        return showsRationale(permission) || !confirmedDenials.getBoolean(permission, false)
+        return !isBlocked(permission)
     }
+
+    fun isBlocked(permission: String): Boolean =
+        context.packageManager.isPermissionRevokedByPolicy(permission, context.packageName) ||
+            (confirmedDenials.getBoolean(permission, false) && !showsRationale(permission))
 
     fun showsRationale(permission: String): Boolean =
         context.permissionActivity()?.let { ActivityCompat.shouldShowRequestPermissionRationale(it, permission) } == true

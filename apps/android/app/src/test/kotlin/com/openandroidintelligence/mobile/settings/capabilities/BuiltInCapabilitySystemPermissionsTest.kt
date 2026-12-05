@@ -8,8 +8,10 @@ import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasTestTag
@@ -118,27 +120,20 @@ class BuiltInCapabilitySystemPermissionsTest {
         assertNotSame(initial, nativeRequest("sms", permission))
     }
 
-    @Test fun `引导已确认无法再申请时详情页首次点击进入应用设置`() {
+    @Test fun `引导首次取消后仍可申请短信读取权限`() {
+        val showOnboarding = showOnboardingAndCapability()
+        val initial = onboardingSmsRequest()
+        respond(initial, PackageManager.PERMISSION_DENIED)
+        val retry = onboardingSmsRequest()
+        assertNotSame(initial, retry)
+        respond(retry, decision = null)
+        compose.runOnIdle { showOnboarding.value = false }
+        nativeRequest("sms", Manifest.permission.READ_SMS)
+    }
+
+    @Test fun `引导和详情都识别已确认不能再申请的权限`() {
         val permission = Manifest.permission.READ_SMS
-        val showOnboarding = mutableStateOf(true)
-        val preferences = AppearancePreferences(compose.activity)
-        compose.setContent {
-            MaterialTheme {
-                if (showOnboarding.value) {
-                    OnboardingFlow(
-                        state = OnboardingState(stage = OnboardingStage.PERMISSIONS),
-                        appearanceSettings = AppearanceSettings(),
-                        appearancePreferences = preferences,
-                        onStageChange = {},
-                        onGatewaySelected = {},
-                        onFinished = {},
-                        onExit = {},
-                    )
-                } else {
-                    PermissionCard()
-                }
-            }
-        }
+        val showOnboarding = showOnboardingAndCapability()
         val first = onboardingSmsRequest()
         setRationale(permission, true)
         respond(first, PackageManager.PERMISSION_DENIED)
@@ -149,9 +144,16 @@ class BuiltInCapabilitySystemPermissionsTest {
         compose.runOnIdle { showOnboarding.value = false }
         assertSettingsAction("sms")
         action("sms").performClick()
+        assertNoNewRequest(second)
+        compose.runOnIdle { showOnboarding.value = true }
+        onboardingSmsAction(UiR.string.perm_action_settings).performScrollTo().performClick()
+        assertNoNewRequest(second)
+    }
+
+    private fun assertNoNewRequest(lastRequest: PermissionsRequest) {
         compose.runOnIdle {
             val shadow = shadowOf(compose.activity)
-            assertSame(second, shadow.lastRequestedPermission)
+            assertSame(lastRequest, shadow.lastRequestedPermission)
             assertEquals(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, shadow.nextStartedActivity?.action)
         }
     }
@@ -192,6 +194,29 @@ class BuiltInCapabilitySystemPermissionsTest {
         assertSpecialSettings(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
     }
 
+    private fun showOnboardingAndCapability(): MutableState<Boolean> {
+        val showOnboarding = mutableStateOf(true)
+        val preferences = AppearancePreferences(compose.activity)
+        compose.setContent {
+            MaterialTheme {
+                if (showOnboarding.value) {
+                    OnboardingFlow(
+                        state = OnboardingState(stage = OnboardingStage.PERMISSIONS),
+                        appearanceSettings = AppearanceSettings(),
+                        appearancePreferences = preferences,
+                        onStageChange = {},
+                        onGatewaySelected = {},
+                        onFinished = {},
+                        onExit = {},
+                    )
+                } else {
+                    PermissionCard()
+                }
+            }
+        }
+        return showOnboarding
+    }
+
     private fun showCard() {
         compose.setContent { MaterialTheme { PermissionCard() } }
     }
@@ -205,10 +230,13 @@ class BuiltInCapabilitySystemPermissionsTest {
     }
 
     private fun onboardingSmsRequest(): PermissionsRequest {
-        val button = hasText(compose.activity.getString(UiR.string.perm_action_enable)) and hasClickAction()
-        compose.onNode(button and hasAnyAncestor(hasTestTag("permission-card-sms")))
-            .performScrollTo().performClick()
+        onboardingSmsAction(UiR.string.perm_action_enable).performScrollTo().performClick()
         return inspectNativeRequest(Manifest.permission.READ_SMS)
+    }
+
+    private fun onboardingSmsAction(labelRes: Int): SemanticsNodeInteraction {
+        val button = hasText(compose.activity.getString(labelRes)) and hasClickAction()
+        return compose.onNode(button and hasAnyAncestor(hasTestTag("permission-card-sms")))
     }
 
     private fun readPermissions(): Set<String> {

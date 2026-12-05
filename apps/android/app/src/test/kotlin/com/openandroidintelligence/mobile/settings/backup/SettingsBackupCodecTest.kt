@@ -126,7 +126,7 @@ class SettingsBackupCodecTest {
     }
 
     @Test
-    fun pushBackupAtTheByteLimitCanBeReadAndTheNextByteIsRejected() {
+    fun pushOnlyBackupAtTheByteLimitCanBeReadAndTheNextByteIsRejected() {
         val limit = 2 * 1_024 * 1_024
         val seed = "\u901a"
         val keyword = seed + "a".repeat(limit - encodePush(seed).toByteArray(Charsets.UTF_8).size)
@@ -146,6 +146,24 @@ class SettingsBackupCodecTest {
         }
         assertEquals(BackupFormatErrorCode.FILE_TOO_LARGE, importFailure.errorCode)
         assertEquals("文件过大，不是本 App 导出的设置文件。", importFailure.message)
+    }
+
+    @Test
+    fun largeConversationBackupStillExportsWithOrWithoutPushFilters() {
+        val folder = ConversationFolderValue("folder", "a".repeat(2 * 1_024 * 1_024))
+        val conversation = ConversationSection(listOf(
+            ConversationOrganizationValue("profile", "agent", ConversationSection.SORT_CUSTOM, emptyList(), listOf(folder), emptyMap()),
+        ))
+        listOf(null, push).forEach { pushSection ->
+            val sections = SettingsBackupSections(conversation = conversation, devicePush = pushSection)
+            val text = SettingsBackupCodec.encode(sections.encode(), "1.2.3", 45, "2026-11-08T10:00:00Z")
+            assertEquals(sections, SettingsBackupSections.decode(decode(text)))
+
+            val importFailure = assertThrows(SettingsBackupFormatException::class.java) {
+                text.byteInputStream().use(SettingsBackupFile::readText)
+            }
+            assertEquals(BackupFormatErrorCode.FILE_TOO_LARGE, importFailure.errorCode)
+        }
     }
 
     private fun encodePush(keyword: String): String {

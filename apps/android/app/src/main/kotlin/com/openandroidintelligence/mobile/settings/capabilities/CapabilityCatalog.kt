@@ -1,6 +1,7 @@
 package com.openandroidintelligence.mobile.settings.capabilities
 
 import androidx.annotation.StringRes
+import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
 import com.openandroidintelligence.mobile.plugins.CALL_LOG_PLUGIN_ID
 import com.openandroidintelligence.mobile.plugins.NOTIFICATION_PLUGIN_ID
@@ -39,6 +40,45 @@ internal fun genericCapabilityTitleRes(capability: String): Int = when (capabili
     "$CALL_LOG_PLUGIN_ID.query" -> UiR.string.capability_permission_call_log
     else -> UiR.string.settings_plugin_grant_dialog_title
 }
+
+internal fun genericCapabilityTitles(
+    entries: List<VerifiedCapability>,
+    resourceLabel: (Int) -> String,
+    numberedLabel: (String, Int) -> String,
+): Map<String, String> {
+    val identifiers = entries.flatMap { listOf(it.id, it.identity.pluginId) }.filter(String::isNotBlank).toSet()
+    val options = entries.map { entry -> capabilityTitleOptions(entry, identifiers, resourceLabel) }
+    val optionCounts = options.flatten().groupingBy(String::lowercase).eachCount()
+    val titles = options.map { names -> names.firstOrNull { optionCounts[it.lowercase()] == 1 } ?: names.first() }
+    val titleCounts = titles.groupingBy(String::lowercase).eachCount()
+    return entries.mapIndexed { index, entry ->
+        val title = titles[index]
+        // 文案仍重复时，序号与插件清单的能力顺序一致。
+        entry.key to if (titleCounts[title.lowercase()] == 1) title else numberedLabel(title, index + 1)
+    }.toMap()
+}
+
+private fun capabilityTitleOptions(
+    entry: VerifiedCapability,
+    identifiers: Set<String>,
+    resourceLabel: (Int) -> String,
+): List<String> {
+    val titleRes = genericCapabilityTitleRes(entry.id)
+    if (titleRes != UiR.string.settings_plugin_grant_dialog_title) return listOf(resourceLabel(titleRes))
+    val schema = JsonFields.obj(entry.schema)
+    // 只取已验签 Schema 顶层的展示文案，不用参数声明推测能力动作。
+    return listOf("title", "description").mapNotNull { key ->
+        JsonFields.string(schema, key)?.trim()?.takeIf { isDisplayLabel(it, identifiers) }
+    }.distinctBy(String::lowercase).ifEmpty { listOf(resourceLabel(titleRes)) }
+}
+
+private fun isDisplayLabel(text: String, identifiers: Set<String>): Boolean =
+    text.isNotEmpty() && text.none(Char::isISOControl) && !identifierInTitle.containsMatchIn(text) &&
+        identifiers.none { text.contains(it, ignoreCase = true) }
+
+private val identifierInTitle = Regex(
+    """(?i)\b(?:(?:[a-z][a-z0-9-]*\.){2,}[a-z][a-z0-9_-]*|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b""",
+)
 
 internal fun isScreenCapability(entry: VerifiedCapability): Boolean =
     entry.primitives.any { it.startsWith("kernel.screen.") }

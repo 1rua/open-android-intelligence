@@ -27,6 +27,7 @@ import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceThe
 import com.openandroidintelligence.encrypted.store.AndroidKeystoreOutboxKeyProvider
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode
 import com.openandroidintelligence.kernel.CapabilityPolicy
+import com.openandroidintelligence.kernel.SmsScopeMode
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import com.openandroidintelligence.mobile.SettingsScreen
 import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
@@ -72,25 +73,25 @@ class BuiltInCapabilityNavigationTest {
     )
 
     @Test fun `从短信设置开启推送并保存关键词后关闭会收起筛选`() {
-        val app = openPage("sms")
+        val runtime = requireNotNull(openPage("sms").devicePush?.runtime)
         val toggle = awaitEnabledControl("push-sms-enabled")
         val keywords = compose.onNodeWithTag("push-sms-mode-keywords")
         keywords.assertDoesNotExist()
         toggle.performScrollTo().performClick()
-        compose.waitUntil(5_000) { requireNotNull(app.devicePush?.runtime).snapshot().configuration.sms.enabled }
+        compose.waitUntil(5_000) { runtime.snapshot().configuration.sms.enabled }
         // 写入账本先于 Compose 恢复可编辑状态，后续操作按实际控件就绪同步。
         awaitEnabledControl("push-sms-enabled").assertIsOn()
         awaitEnabledControl("push-sms-mode-keywords").performScrollTo().performClick()
+        compose.waitUntil("已保存短信关键词模式", 5_000) { runtime.snapshot().configuration.sms.scope.mode == SmsScopeMode.KEYWORDS }
         awaitEnabledControl("push-sms-input").performScrollTo().performTextReplacement("快递")
         awaitEnabledControl("push-sms-add").performScrollTo().performClick()
-        val runtime = requireNotNull(app.devicePush?.runtime)
         compose.waitUntil(5_000) { runtime.snapshot().configuration.sms.scope.keywords == setOf("快递") }
         awaitEnabledControl("push-sms-chip-快递").performScrollTo().assertIsDisplayed()
         awaitEnabledControl("push-sms-enabled").performScrollTo().performClick()
         compose.waitUntil(5_000) { !runtime.snapshot().configuration.sms.enabled }
         val unchecked = SemanticsMatcher.expectValue(SemanticsProperties.ToggleableState, ToggleableState.Off)
-        val offToggle = compose.onAllNodes(hasTestTag("push-sms-enabled") and unchecked and isEnabled())
-        compose.waitUntil(5_000) { offToggle.fetchSemanticsNodes().size == 1 }
+        val offToggle = hasTestTag("push-sms-enabled") and unchecked and isEnabled()
+        compose.waitUntil(5_000) { compose.onAllNodes(offToggle).fetchSemanticsNodes().size == 1 }
         keywords.assertDoesNotExist()
         assertTrue(runtime.snapshot().configuration.sms.scope.keywords.contains("快递"))
     }
@@ -118,11 +119,11 @@ class BuiltInCapabilityNavigationTest {
     @Test fun `从通知设置开启推送会同时显示单独应用入口和关键词筛选`() {
         val app = openPage("notification")
         val toggle = awaitEnabledControl("push-notification-enabled")
-        val input = compose.onAllNodes(hasTestTag("push-notification-input"))
+        val input = hasTestTag("push-notification-input")
         compose.onAllNodes(hasText("选择应用")).assertCountEquals(1)
         toggle.performScrollTo().performClick()
         compose.waitUntil(5_000) { requireNotNull(app.devicePush?.runtime).snapshot().configuration.notifications.enabled }
-        compose.waitUntil(5_000) { input.fetchSemanticsNodes().size == 1 }
+        compose.waitUntil(5_000) { compose.onAllNodes(input).fetchSemanticsNodes().size == 1 }
         toggle.assertIsOn()
         compose.onAllNodes(hasText("选择应用")).assertCountEquals(2)
     }
@@ -143,8 +144,9 @@ class BuiltInCapabilityNavigationTest {
     }
 
     private fun awaitEnabledControl(tag: String): SemanticsNodeInteraction {
-        val toggle = compose.onAllNodes(hasTestTag(tag) and isEnabled())
-        compose.waitUntil(timeoutMillis = 5_000) { toggle.fetchSemanticsNodes().size == 1 }
+        val enabledControl = hasTestTag(tag) and isEnabled()
+        // Compose 会记住一次查询命中的节点 ID。等待期间每次重新按语义匹配。
+        compose.waitUntil("控件 $tag 可操作", 5_000) { compose.onAllNodes(enabledControl).fetchSemanticsNodes().size == 1 }
         return compose.onNodeWithTag(tag).assertIsEnabled()
     }
 

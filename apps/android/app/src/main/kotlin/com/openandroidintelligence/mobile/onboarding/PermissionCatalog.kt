@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.annotation.StringRes
 import androidx.core.content.ContextCompat
+import com.openandroidintelligence.mobile.plugins.DeviceCapabilityPermissionRequests
 import com.openandroidintelligence.mobile.screen.accessibilityServiceEnabledInSettings
 import com.openandroidintelligence.ui.resources.R as UiR
 
@@ -227,11 +228,11 @@ fun resolvePermissionStatus(context: Context, entry: PermissionEntry): Permissio
         return PermissionStatus.GRANTED
     }
 
-    // 常规运行时权限：逐项检查 checkSelfPermission。
-    val allGranted = entry.manifestPermissions.all { perm ->
-        ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+    val missingPermissions = entry.manifestPermissions.filter {
+        ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
     }
-    if (allGranted) return PermissionStatus.GRANTED
+    if (entry.id == "sms" || entry.id == "call_log") return resolveDevicePermissionStatus(context, entry, missingPermissions)
+    if (missingPermissions.isEmpty()) return PermissionStatus.GRANTED
 
     // 未授予时，区分「还能弹系统框（DENIED）」与「只能去系统设置（BLOCKED）」。
     // 官方行为：首次询问前 shouldShowRationale 返回 false；被用户拒绝过一次后
@@ -247,6 +248,20 @@ fun resolvePermissionStatus(context: Context, entry: PermissionEntry): Permissio
         requestedThisSession && !shouldShowRationale(context, perm)
     }
     return if (anyPermanentlyDenied) PermissionStatus.BLOCKED else PermissionStatus.DENIED
+}
+
+private fun resolveDevicePermissionStatus(
+    context: Context,
+    entry: PermissionEntry,
+    missingPermissions: List<String>,
+): PermissionStatus {
+    val requests = DeviceCapabilityPermissionRequests(context)
+    (entry.manifestPermissions - missingPermissions.toSet()).forEach(requests::clearDenial)
+    return when {
+        missingPermissions.isEmpty() -> PermissionStatus.GRANTED
+        missingPermissions.any(requests::isBlocked) -> PermissionStatus.BLOCKED
+        else -> PermissionStatus.DENIED
+    }
 }
 
 /**

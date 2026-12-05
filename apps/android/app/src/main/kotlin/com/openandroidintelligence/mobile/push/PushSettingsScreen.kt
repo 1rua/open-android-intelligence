@@ -9,6 +9,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -16,6 +17,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.openandroidintelligence.conversation.components.SettingsListItem
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
 import com.openandroidintelligence.conversation.components.SettingsSwitchItem
@@ -46,37 +48,44 @@ internal data class PushSettingsState(
 internal enum class PushSettingsControl { NOTIFICATION_SECTION, NOTIFICATION_APPS, SMS_SECTION }
 
 @Composable
-internal fun rememberPushSettings(runtime: DevicePushRuntime?): PushSettingsState {
-    var load by remember(runtime) {
-        mutableStateOf<PushConfigurationLoad>(if (runtime == null) PushConfigurationLoad.Unavailable else PushConfigurationLoad.Loading)
-    }
-    var saving by remember(runtime) { mutableStateOf(false) }
-    var failedControl by remember(runtime) { mutableStateOf<PushSettingsControl?>(null) }
+internal fun rememberPushSettings(runtime: DevicePushRuntime?): PushSettingsState = key(runtime) {
+    val available = runtime?.configurationAvailable?.collectAsStateWithLifecycle()?.value == true
+    var configuration by remember { mutableStateOf<PushConfiguration?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    var failedControl by remember { mutableStateOf<PushSettingsControl?>(null) }
     val scope = rememberCoroutineScope()
-    LaunchedEffect(runtime) { if (runtime != null) load = readPushConfiguration(runtime) }
+    LaunchedEffect(Unit) { if (runtime != null) configuration = readPushConfiguration(runtime) }
     val save: (PushConfiguration) -> Unit = save@{ next ->
-        if (runtime == null) return@save
-        val current = (load as? PushConfigurationLoad.Ready)?.configuration ?: return@save
+        if (runtime == null || !runtime.configurationAvailable.value) return@save
+        val current = configuration ?: return@save
         if (saving || next == current) return@save
         val control = editedControl(current, next)
         failedControl = null
         saving = true
         scope.launch {
             try {
-                load = writePushConfiguration(runtime, current, next).fold(
-                    onSuccess = { PushConfigurationLoad.Ready(it) },
-                    onFailure = { failure ->
-                        Log.w("PushSettings", "主动推送设置写入失败", failure)
-                        // 重新检查账本。仍可读取时保留实际配置，否则收起所有编辑入口。
-                        readPushConfiguration(runtime).also { if (it is PushConfigurationLoad.Ready) failedControl = control }
-                    },
-                )
+                configuration = writePushConfiguration(runtime, current, next).getOrElse { failure ->
+                    Log.w("PushSettings", "主动推送设置写入失败", failure)
+                    // 可重试时显示实际保存的配置和失败提示。
+                    readPushConfiguration(runtime).also { if (it != null) failedControl = control }
+                }
             } finally {
                 saving = false
             }
         }
     }
-    return PushSettingsState(load, saving, save, failedControl)
+    PushSettingsState(configurationLoad(runtime, available, configuration), saving, save, failedControl)
+}
+
+private fun configurationLoad(
+    runtime: DevicePushRuntime?,
+    observedAvailable: Boolean,
+    configuration: PushConfiguration?,
+): PushConfigurationLoad = when {
+    // 读取或保存结果可能先于关闭通知抵达页面，渲染前再检查同一状态源。
+    !observedAvailable || runtime?.configurationAvailable?.value != true -> PushConfigurationLoad.Unavailable
+    configuration == null -> PushConfigurationLoad.Loading
+    else -> PushConfigurationLoad.Ready(configuration)
 }
 
 private fun editedControl(current: PushConfiguration, next: PushConfiguration): PushSettingsControl = when {
@@ -103,11 +112,11 @@ private suspend fun writePushConfiguration(
     Result.failure(failure)
 }
 
-private suspend fun readPushConfiguration(runtime: DevicePushRuntime): PushConfigurationLoad = try {
-    PushConfigurationLoad.Ready(withContext(Dispatchers.IO) { runtime.snapshot().configuration })
+private suspend fun readPushConfiguration(runtime: DevicePushRuntime): PushConfiguration? = try {
+    withContext(Dispatchers.IO) { runtime.snapshot().configuration }
 } catch (failure: PushStateUnavailable) {
     Log.w("PushSettings", "主动推送设置读取失败", failure)
-    PushConfigurationLoad.Unavailable
+    null
 }
 
 @Composable

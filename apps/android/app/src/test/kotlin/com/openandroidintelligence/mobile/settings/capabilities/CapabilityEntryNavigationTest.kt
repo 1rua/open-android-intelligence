@@ -7,6 +7,7 @@ import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -61,9 +62,11 @@ class CapabilityEntryNavigationTest {
         compose.onNodeWithText(manualMode).performScrollTo().assertIsDisplayed()
         compose.onNodeWithText(settingsButton).performScrollTo().assertIsDisplayed()
 
-        // 返回快捷入口后，未知能力必须使用同一套本地化的兜底规则。
+        // 同一插件的两个没有展示文案的能力也必须能从详情标题区分。
         compose.onNodeWithContentDescription("返回").performClick()
-        openCapability(UNKNOWN_READ, unknownTitle)
+        openCapability(UNKNOWN_READ, "$unknownTitle · 2")
+        compose.onNodeWithContentDescription("返回").performClick()
+        openCapability(UNKNOWN_ARCHIVE, "$unknownTitle · 3")
     }
 
     private fun openCapability(id: String, title: String) {
@@ -72,8 +75,10 @@ class CapabilityEntryNavigationTest {
         val choice = compose.onNodeWithTag("plugin-capability-choice:$PLUGIN_ID:$id@$VERSION")
         choice.performScrollTo().performClick()
         choice.assertDoesNotExist()
-        val outsideScrollContent = !hasAnyAncestor(hasScrollAction())
-        compose.onNode(hasText(title) and outsideScrollContent).assertIsDisplayed()
+        val heading = compose.onNode(hasText(title) and !hasAnyAncestor(hasScrollAction()))
+        // 弹窗退出早于详情导航完成，等待新详情标题真正进入可视区。
+        compose.waitUntil(timeoutMillis = 5_000) { heading.isDisplayed() }
+        heading.assertIsDisplayed()
         val card = hasTestTag("capability-policy:$PLUGIN_ID:$id@$VERSION")
         compose.onNode(hasText(title) and hasAnyAncestor(card), useUnmergedTree = true).assertExists()
 
@@ -83,7 +88,7 @@ class CapabilityEntryNavigationTest {
     }
 
     private fun installPlugin(app: OpenAndroidIntelligenceApplication) {
-        val ids = listOf(KNOWN_READ, UNKNOWN_READ)
+        val ids = listOf(KNOWN_READ, UNKNOWN_READ, UNKNOWN_ARCHIVE)
         val capabilities = Json.of(mapOf(
             "provides" to ids.map { id -> mapOf("id" to id, "version" to VERSION, "schema" to "schemas/$id.json") },
             "depends" to emptyList<Any>(),
@@ -99,6 +104,7 @@ class CapabilityEntryNavigationTest {
         const val PLUGIN_ID = "org.example.capability.entry"
         const val KNOWN_READ = "org.openandroidintelligence.sms.query"
         const val UNKNOWN_READ = "org.example.capability.entry.read"
+        const val UNKNOWN_ARCHIVE = "org.example.capability.entry.archive"
         const val VERSION = "1.0.0"
     }
 }

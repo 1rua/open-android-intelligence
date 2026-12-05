@@ -131,8 +131,8 @@ class NotificationReadConfigurationTest {
         // 持久化和 Compose 收到白名单更新各自完成，等待行真实显示勾选。
         findApp(MAIL)
         val checked = SemanticsMatcher.expectValue(SemanticsProperties.ToggleableState, ToggleableState.On)
-        val selected = compose.onAllNodes(hasTestTag(appTag(MAIL)) and checked)
-        compose.waitUntil(5_000) { selected.fetchSemanticsNodes().size == 1 }
+        val selected = hasTestTag(appTag(MAIL)) and checked
+        compose.waitUntil(5_000) { compose.onAllNodes(selected).fetchSemanticsNodes().size == 1 }
         compose.onNodeWithText(status).assertDoesNotExist()
     }
 

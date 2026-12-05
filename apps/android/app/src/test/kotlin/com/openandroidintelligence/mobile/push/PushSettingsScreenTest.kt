@@ -16,6 +16,8 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -27,6 +29,7 @@ import androidx.compose.ui.test.performTextReplacement
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.encrypted.store.EncryptedOutboxPersistence
 import com.openandroidintelligence.encrypted.store.InMemoryOutboxPersistence
+import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.kernel.SmsScopeMode
 import com.openandroidintelligence.ui.resources.R as UiR
 import java.io.IOException
@@ -36,6 +39,7 @@ import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.flow.flow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -82,12 +86,80 @@ class PushSettingsScreenTest {
         persistence.failWrites.set(true)
         toggle.performScrollTo().assertIsOn().performClick()
 
-        val unavailable = compose.onAllNodesWithText(label(UiR.string.capability_app_unavailable))
-        compose.waitUntil(5_000) { unavailable.fetchSemanticsNodes().size == 2 }
-        assertPushTitles()
-        assertNoPushControls()
+        assertPushUnavailable()
         compose.onNodeWithText(label(UiR.string.settings_audit_failed)).assertDoesNotExist()
         assertEquals(1, persistence.failedWrites.get())
+    }
+
+    @Test fun backgroundMaintenanceClosingTheJournalRemovesBothPushEditors() {
+        val persistence = InMemoryOutboxPersistence()
+        val clock = TestPushClock()
+        val runtime = DevicePushRuntime(
+            EncryptedPushStateStore("push-settings-maintenance", persistence, SecretKeySpec(ByteArray(32) { 3 }, "AES")),
+            PushSystemAccess { true }, clock,
+        )
+        runtime.configure(PushConfiguration(
+            notifications = NotificationPushSettings(enabled = true),
+            sms = SmsPushSettings(enabled = true, scope = SmsPushScope(mode = SmsScopeMode.KEYWORDS)),
+        ))
+        val account = RemoteActiveAccount("https://remote.example", "owner", 3)
+        val hosts = PushTargetHosts(account, listOf(PushTargetHost(account, "host", "Test Host", online = true)))
+        val activeDirectory = TestDirectory(hosts)
+        compose.setContent { MaterialTheme { PushSectionsTestContent(runtime, activeDirectory) } }
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("push-sms-enabled").fetchSemanticsNodes().size == 1 }
+        node("push-notification-enabled").assertIsOn()
+        node("push-sms-enabled").assertIsOn()
+        node("push-notification-input").assertExists()
+        node("push-sms-input").assertExists()
+        compose.onAllNodesWithText(label(UiR.string.capability_push_targets)).assertCountEquals(2)
+
+        // 让真实维护路径重新读取密文，页面不发起写入。
+        val original = checkNotNull(persistence.read())
+        persistence.write(byteArrayOf(1))
+        clock.elapsed += 1
+        assertThrows(PushStateUnavailable::class.java) { runtime.maintain() }
+        assertPushUnavailable()
+
+        persistence.write(original)
+        assertThrows(PushStateUnavailable::class.java) { runtime.configure(PushConfiguration()) }
+        assertPushUnavailable()
+    }
+
+    @Test fun aVerifiedWriteFailureKeepsTheSavedSettingsUntilRetrySucceeds() {
+        val persistence = UncertainWritePersistence(corruptOnFailure = false)
+        val runtime = DevicePushRuntime(
+            EncryptedPushStateStore("push-settings-retry", persistence, SecretKeySpec(ByteArray(32) { 3 }, "AES")),
+            PushSystemAccess { true },
+        )
+        runtime.configure(PushConfiguration(sms = SmsPushSettings(enabled = true)))
+        compose.setContent { MaterialTheme { PushSectionsTestContent(runtime, directory) } }
+        val toggle = node("push-sms-enabled")
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("push-sms-enabled").fetchSemanticsNodes().size == 1 }
+
+        persistence.failWrites.set(true)
+        toggle.performScrollTo().performClick()
+        val failure = label(UiR.string.settings_audit_failed)
+        compose.waitUntil(5_000) { compose.onAllNodesWithText(failure).fetchSemanticsNodes().size == 1 }
+        toggle.assertIsOn()
+        node("push-sms-mode-keywords").assertExists()
+        assertThrows(PushStateUnavailable::class.java) { runtime.maintain() }
+        compose.onAllNodesWithText(label(UiR.string.capability_app_unavailable)).assertCountEquals(0)
+
+        persistence.failWrites.set(false)
+        val enabled = hasTestTag("push-sms-enabled") and isEnabled()
+        compose.waitUntil(5_000) { compose.onAllNodes(enabled).fetchSemanticsNodes().size == 1 }
+        toggle.performClick()
+        compose.waitUntil(5_000) { !runtime.snapshot().configuration.sms.enabled }
+        compose.waitUntil(5_000) { compose.onAllNodesWithText(failure).fetchSemanticsNodes().isEmpty() }
+        toggle.assertIsOff()
+        node("push-sms-mode-keywords").assertDoesNotExist()
+    }
+
+    private fun assertPushUnavailable() {
+        val unavailable = label(UiR.string.capability_app_unavailable)
+        compose.waitUntil(5_000) { compose.onAllNodesWithText(unavailable).fetchSemanticsNodes().size == 2 }
+        assertPushTitles()
+        assertNoPushControls()
     }
 
     private fun assertPushTitles() {
@@ -99,7 +171,9 @@ class PushSettingsScreenTest {
         node("push-notification-enabled").assertDoesNotExist()
         node("push-sms-enabled").assertDoesNotExist()
         node("push-notification-input").assertDoesNotExist()
+        node("notification-select-apps").assertDoesNotExist()
         node("push-sms-mode-keywords").assertDoesNotExist()
+        node("push-sms-input").assertDoesNotExist()
         compose.onNodeWithText(label(UiR.string.capability_push_targets)).assertDoesNotExist()
     }
 
@@ -190,6 +264,7 @@ class PushSettingsScreenTest {
     }
 
     private class UncertainWritePersistence(
+        private val corruptOnFailure: Boolean = true,
         private val backing: InMemoryOutboxPersistence = InMemoryOutboxPersistence(),
     ) : EncryptedOutboxPersistence by backing {
         val failWrites = AtomicBoolean(false)
@@ -200,16 +275,16 @@ class PushSettingsScreenTest {
                 backing.write(ciphertext)
                 return
             }
-            // 模拟账本写入失败后无法验证原密文。
-            backing.write(byteArrayOf(1))
+            // 按用例决定原密文能否在写入失败后通过验证。
+            if (corruptOnFailure) backing.write(byteArrayOf(1))
             failedWrites.incrementAndGet()
-            throw IOException("模拟写入后密文不可读")
+            throw IOException("模拟账本写入失败")
         }
     }
 
-    private class TestDirectory : PushTargetDirectory {
+    private class TestDirectory(private val snapshot: PushTargetHosts = PushTargetHosts(null)) : PushTargetDirectory {
         val subscriptions = AtomicInteger()
-        override fun currentHosts() = PushTargetHosts(null)
+        override fun currentHosts() = snapshot
         override val hosts = flow {
             subscriptions.incrementAndGet()
             emit(currentHosts())

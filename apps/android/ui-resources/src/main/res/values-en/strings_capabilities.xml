@@ -48,4 +48,5 @@
     <string name="capability_push_unnamed_host">Unnamed host</string>
     <string name="capability_push_unnamed_agent">Unnamed agent</string>
     <string name="capability_push_unnamed_workspace">Unnamed workspace</string>
+    <string name="capability_detail_title_with_index">%1$s · %2$d</string>
 </resources>

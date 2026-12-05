@@ -60,16 +60,20 @@ object SettingsBackupCodec {
         require(appVersionCode >= 0) { "backup version code must not be negative" }
         val ordered = sections.entries.sortedWith(compareBy { entry -> entry.key })
         val settings = JsonValue.JObject(ordered.map { entry -> entry.key to entry.value })
-        val root = JsonValue.JObject(
-            listOf(
-                "schemaVersion" to Json.of(SettingsBackupSchema.CURRENT_VERSION),
-                "exportedAt" to Json.of(exportedAt),
-                "appVersionName" to Json.of(appVersionName),
-                "appVersionCode" to Json.of(appVersionCode),
-                "settings" to settings,
-            ),
+        val metadata = listOf(
+            "schemaVersion" to Json.of(SettingsBackupSchema.CURRENT_VERSION),
+            "exportedAt" to Json.of(exportedAt),
+            "appVersionName" to Json.of(appVersionName),
+            "appVersionCode" to Json.of(appVersionCode),
         )
-        return Json.canonical(root).also(SettingsBackupFile::requireExportFits)
+        val pushSectionName = BackupSection.DEVICE_PUSH.wireName
+        sections[pushSectionName]?.let { push ->
+            // 按仅含主动推送的备份计算字节数，其他节不占用这项预算。
+            val pushSettings = JsonValue.JObject(listOf(pushSectionName to push))
+            val pushBackup = JsonValue.JObject(metadata + ("settings" to pushSettings))
+            SettingsBackupFile.requireExportFits(Json.canonical(pushBackup))
+        }
+        return Json.canonical(JsonValue.JObject(metadata + ("settings" to settings)))
     }
 
     /**
