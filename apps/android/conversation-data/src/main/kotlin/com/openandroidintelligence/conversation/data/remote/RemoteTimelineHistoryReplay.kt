@@ -14,7 +14,13 @@ data class RemoteReconciliationSnapshot(
     val messages: List<TimelineMessage>,
 )
 
-internal data class ReplayedRemoteTimeline(val page: TimelinePage, val messages: List<TimelineMessage>)
+internal data class ReplayedRemoteTimeline(
+    val page: TimelinePage, val messages: List<TimelineMessage>, val recovered: RecoveredGeneration? = null,
+)
+
+internal data class RecoveredGeneration(
+    val ended: RemoteFollowTurnEnd?, val events: List<VerifiedConversationEvent>,
+)
 
 /** 同会话的镜像证据，正文候选由调用方核验身份和可见性。 */
 data class CodexArchiveEvidence(
@@ -32,6 +38,7 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
     requestCursor: String?,
     inferTrailingActiveTurnAlias: Boolean,
     archiveEvidence: CodexArchiveEvidence? = null,
+    generationRead: RemoteIdleHistory.Read? = null,
 ): ReplayedRemoteTimeline {
     val acceptedPageIds = linkedSetOf<String>()
     val retractions = linkedMapOf<String, Long>()
@@ -56,6 +63,9 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
         inferTrailingActiveTurnAlias = inferTrailingActiveTurnAlias,
         latestTurnNumber = history.latestTurnNumber.takeIf { history.activityKnown && firstPage },
     ).filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().forEach { acceptedPageIds += it.message.id }
+    val recovered = generationRead?.takeIf { idleHistory.apply(it, history) }
+        ?.let { reconcileHarnessIdle(it, history, mediaRead) }
+    recovered?.events?.forEach { recordPageVisibility(it, acceptedPageIds, retractions) }
 
     val pageIds = acceptedPageIds + history.records.flatMap { durableMessageIds(it) }
     retractions.entries.removeAll { (id, revision) -> rows[id]?.let { it.bodyVisibilityRevision > revision } == true }
@@ -64,6 +74,7 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
         TimelinePage(visibleRows.filter { it.id in pageIds }, history.nextCursor, history.revision,
             projectionRetractions = retractions, turnFileChanges = authoritativeTurnFileChanges()),
         visibleRows,
+        recovered,
     )
 }
 

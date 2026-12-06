@@ -29,7 +29,7 @@ internal fun verifyPickerAttachmentThumbnails() = withAssistantScreenImportBridg
     send("presence") { putBoolean("visible", true) }
     val redId = importPickerImage("red")
     // 一个提供方文件出错后，同批后续的照片仍须进入草稿。
-    val blueId = importPickerImage("broken", "unsupported", "blue")
+    val blueId = importPickerImage("broken", "unsupported", "invalid-state", "blue")
     assertEquals(listOf("photo.png", "photo.png"), state.attachments.map { it.filename })
     val red = pixel(previews.getValue(redId))
     val blue = pixel(previews.getValue(blueId))
@@ -114,6 +114,7 @@ private class GalleryProvider(
         beforeRead(uri.lastPathSegment)
         if (uri.lastPathSegment == "broken") throw SQLiteDiskIOException("测试相册读取失败")
         if (uri.lastPathSegment == "unsupported") throw UnsupportedOperationException("测试相册未实现查询")
+        if (uri.lastPathSegment == "invalid-state") throw IllegalStateException("测试相册已失效")
         return MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME)).apply { addRow(arrayOf("photo.png")) }
     }
 

@@ -13,6 +13,7 @@ import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.mobile.pickedAttachmentSelection
 import com.openandroidintelligence.ui.resources.R as UiR
 import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -75,6 +76,11 @@ internal class AssistantPickedAttachments(
         try {
             val selection = pickedAttachmentSelection(context, uri)
             selection.copy(previewBytes = AssistantImageThumbnail.forPickedFile(context.contentResolver, uri, selection))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: IllegalStateException) {
+            Log.w("AssistantBridge", "附件提供方的状态已失效", failure)
+            null
         } catch (failure: IOException) {
             Log.w("AssistantBridge", "无法读取所选附件", failure)
             null

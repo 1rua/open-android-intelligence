@@ -373,7 +373,7 @@ class RemoteConversationRepository(
         val prepared = if (shouldNotify) prepareTimelineSnapshot?.invoke(workspace.endpoint.key, conversationId) else null
         val mediaRead = mediaSource?.beginHistoryRead()
         val target = projection(conversationId)
-        val idleRead = synchronized(target) { target.idleHistory.begin(page.cursor) }
+        val idleRead = synchronized(target) { target.idleHistory.begin(page.cursor, target.generationId, target.generationState) }
         val history = carrier.readTimelineHistory(RemoteLocalIds.decode(conversationId), page)
         current()
         if (!history.historyAvailable) throw RemoteSessionException("REMOTE_HISTORY_NOT_RETURNED")
@@ -381,11 +381,16 @@ class RemoteConversationRepository(
         val replay = withSessionLock(conversationId) {
             val evidence = codexArchiveEvidence?.takeIf { candidates.isNotEmpty() }?.invoke(conversationId, candidates)?.also { current() }
             synchronized(target) {
-                target.replayTimelinePage(history, mediaRead, page.cursor, carrier.backend != "codex", evidence).also {
-                    target.idleHistory.apply(idleRead, history)
+                target.replayTimelinePage(history, mediaRead, page.cursor, carrier.backend != "codex", evidence, idleRead)
+            }.also { result ->
+                result.recovered?.ended?.let { ended ->
+                    recordTurnEnd(conversationId, target, ended)
+                    settleFollowTurnEnd(conversationId, target, ended)
                 }
-            }.also { activeConversationChanged() }
+                activeConversationChanged()
+            }
         }
+        if (replay.recovered != null) scope.launch { retryPendingDeliveries(conversationId) }
         val snapshot = RemoteReconciliationSnapshot(history.activeGenerationId, history.activityKnown, replay.messages)
         if (shouldNotify) notifyTimelineSnapshot(conversationId, target, history, snapshot, prepared)
         return replay.page to snapshot
@@ -536,11 +541,15 @@ class RemoteConversationRepository(
         updatePendingGeneration(id, target)
         decoded.forEach { publish(id, it) }
         approvalEvents.forEach { publish(id, it) }
+        settleFollowTurnEnd(id, target, ended)
+        activeConversationChanged()
+    }
+
+    private suspend fun settleFollowTurnEnd(id: String, target: RemoteTimelineProjection, ended: RemoteFollowTurnEnd?) {
         val settled = settlePending(id, target)
         if (ended != null && settled == 0 && !hasPendingTurns(id)) {
             synchronized(target) { target.terminal(ended.generationId) }?.let { publishRemoteTurnTerminal(id, it) }
         }
-        activeConversationChanged()
     }
 
     private fun projectFollowFrame(
@@ -858,25 +867,7 @@ class RemoteConversationRepository(
     /** 远端或恢复流中观测到的非本机发起轮次结束时，向持久化/通知宿补发同轮次终态事件。 */
     private suspend fun publishRemoteTurnTerminal(id: String, terminal: RemoteTimelineProjection.TerminalReceipt) {
         current()
-        val event = when (terminal.state) {
-            GenerationState.CANCELLED -> VerifiedConversationEvent.GenerationCancelled(
-                "remote-cancelled:${terminal.generationId}", terminal.occurredAt, terminal.generationId, ConversationId(id),
-            )
-            GenerationState.COMPLETED, GenerationState.FAILED -> {
-                val status = if (terminal.state == GenerationState.FAILED) AgentMessageStatus.FAILED else AgentMessageStatus.COMPLETED
-                val digest = java.security.MessageDigest.getInstance("SHA-256")
-                    .digest(terminal.generationId.toByteArray()).joinToString("") { "%02x".format(it) }.take(24)
-                val syntheticUser = "remote-turn-$digest"
-                VerifiedConversationEvent.MessageStatus(
-                    "remote-terminal:${terminal.generationId}", terminal.occurredAt, ConversationId(id),
-                    syntheticUser, ClientMessageId(syntheticUser), status, 2,
-                    if (status == AgentMessageStatus.FAILED) AgentMessageErrorCode.AGENT_REQUEST_FAILED else null,
-                    terminal.generationId,
-                    terminal.failure,
-                )
-            }
-            else -> return
-        }
+        val event = terminal.toRemoteTurnEvent(id) ?: return
         if (publishedTurnTerminals.add(id to terminal.generationId)) onEvent(workspace.endpoint.key, event)
     }
     override suspend fun submitBatch(batch: MessageBatch): BatchAcceptance =

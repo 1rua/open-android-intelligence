@@ -29,6 +29,11 @@ internal class AssistantHandoffCoordinator(
 
     fun request() {
         if (job?.isActive == true) return
+        if (client.screenPreparation.hasPending) {
+            client.showAdvisory(client.context.getString(UiR.string.conv_composer_attachment_preparing))
+            onFinished()
+            return
+        }
         val token = client.state.value.sessionId
         if (token.isNullOrBlank()) {
             client.showHandoffAdvisory(AssistantHandoffMessages.notConnected(client.context))
@@ -42,6 +47,11 @@ internal class AssistantHandoffCoordinator(
             onFinished()
             return
         }
+        observeHandoff(key, deadline)
+    }
+
+    private fun observeHandoff(key: AssistantHandoffKey, deadline: Long) {
+        val token = key.sessionToken
         job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 val prepared = awaitResult(key, deadline, AssistantHandoffState.PREPARED, AssistantHandoffState.REJECTED)

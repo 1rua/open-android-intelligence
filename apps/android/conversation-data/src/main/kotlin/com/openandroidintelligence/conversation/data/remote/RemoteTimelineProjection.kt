@@ -682,10 +682,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         )
     }
 
-    /**
-     * 历史批次读取完成后收口尾部历史 ACP 轮次与历史临时回合状态，避免串入后续实时流或跳过 catchUp；
-     * 若远端或快照标明 [activeGenerationId] 仍处于活跃执行中，则跳过该回合的 `RUNNING -> UNKNOWN` 收尾，避免刷新误报「未返回结果」。
-     */
+    /** 收尾历史执行段，仍在运行的工具保留原状态。 */
     fun finishHistoricalReplay(
         historyRead: Long? = null,
         activeGenerationId: String? = null,
@@ -848,6 +845,31 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val events = recordTerminal(id, state, source, failure)
         return if (resolveGeneration(id) == generationId) finalizeStreaming("submission-end:$id", source) + events else events
     }
+
+    /** 首屏只补当前轮次的漏收结果，保留读历史期间推进的新轮次。 */
+    fun reconcileHarnessIdle(read: RemoteIdleHistory.Read, history: RemoteHistoryPage, historyRead: Long?): RecoveredGeneration? {
+        if (backend != "harness" || read.state != generationState || read.generationId != generationId) return null
+        val id = read.generationId ?: return null
+        if (isUnconfirmedGeneration(id) || cancellationGeneration(id) == null) return null
+        val revision = history.revision ?: return null
+        if (revision < (lastSeq ?: -1)) return null
+        val end = history.harnessTurnEnd { resolveGeneration(it) == id }
+        if (end != null) return recoverHarnessTurnEnd(end, id, historyRead)
+        val events = finalizeStreaming("harness-history-idle:$id", Source(true, lastHistoricalTimestamp, historyRead))
+        generationId = null
+        generationState = GenerationState.IDLE
+        submittedGenerationId = null
+        clientRequestId = null
+        return RecoveredGeneration(null, events)
+    }
+
+    private fun recoverHarnessTurnEnd(end: JsonValue, id: String, historyRead: Long?): RecoveredGeneration {
+        val time = end.number("time")?.takeIf { it > 0 } ?: lastHistoricalTimestamp
+        // 复用实时结束处理，按历史补发来源展示，且不推进实时流的序号。
+        val events = durable(end, Source(false, time, historyRead, catchUpReplay = true), acpArchive = false)
+        return RecoveredGeneration(RemoteFollowTurnEnd(id, submittedGenerationId, newTerminal = true), events)
+    }
+
     fun markUnknown() { generationState = GenerationState.OUTCOME_UNKNOWN }
     fun markApprovalRequested() {
         if (generationId?.let(::terminal) == null) generationState = GenerationState.RUNNING
@@ -3273,30 +3295,4 @@ internal fun extractToolCallIdsForDurableEvent(eventType: String?, data: JsonVal
     return emptyList()
 }
 
-private fun mergeExecutionStep(existing: NativeExecutionStep, incoming: NativeExecutionStep): NativeExecutionStep {
-    val merged = existing.mergeWith(incoming)
-    // Codex 的空 changes 数组是明确的预览撤回；其他工具的缺省列表仍沿用通用合并规则。
-    return if (incoming.toolName == "fileChange" && incoming.arguments == "[]" &&
-        (!ToolCallPairing.isTerminalStatus(existing.status) || ToolCallPairing.isTerminalStatus(incoming.status))
-    ) merged.copy(fileChanges = emptyList()) else merged
-}
-
 private fun String.asToolDisplayName(): String = takeUnless(ToolCallPairing::isPlaceholderToolName).orEmpty()
-
-private fun mergeDerivedExecutionSteps(
-    timelineSteps: List<ExecutionTimelineStep>,
-    existingSteps: List<NativeExecutionStep>,
-): List<NativeExecutionStep> {
-    val merged = linkedMapOf<String, NativeExecutionStep>()
-    timelineSteps.forEach { item ->
-        if (item is ExecutionTimelineStep.ToolCallStep) {
-            merged[item.step.stepId] = merged[item.step.stepId]?.let { mergeExecutionStep(it, item.step) } ?: item.step
-        }
-    }
-    existingSteps.forEach { old ->
-        if (old.stepId !in merged) {
-            merged[old.stepId] = old
-        }
-    }
-    return merged.values.toList()
-}

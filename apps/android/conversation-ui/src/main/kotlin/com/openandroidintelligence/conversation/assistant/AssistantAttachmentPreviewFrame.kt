@@ -19,30 +19,31 @@ object AssistantAttachmentPreviewFrame {
         composerPreview: (String) -> ByteArray?,
     ): Map<String, ByteArray> {
         if (!state.sessionReady || state.sessionId.isNullOrBlank()) return emptyMap()
+        val visibleIds = visibleImageIds(state)
         val candidates = sequence {
             for (draft in state.attachments) {
                 if (draft.isImage) yield(draft.draftId to composerPreview(draft.draftId))
             }
             for (entry in entries.asReversed()) {
                 for (attachment in entry.attachments) {
-                    if (attachment.isImage) yield(attachment.draftId to attachment.previewBytes)
+                    if (attachment.draftId in visibleIds) yield(attachment.draftId to attachment.previewBytes)
                 }
             }
         }
         return bounded(candidates)
     }
 
-    /** 和 JSON 共用一笔 Parcel 预算，计入 UTF-16 键、对齐与 Bundle 信封。 */
-    internal fun reservedBytes(previews: Map<String, ByteArray>): Int =
-        if (previews.isEmpty()) 0 else 128 + previews.entries.sumOf { cost(it.key, it.value) }
-
-    internal fun write(body: Bundle, state: AssistantStateDto, previews: Map<String, ByteArray>) {
-        if (previews.isEmpty()) return
-        val visible = (state.attachments.asSequence() + state.timeline.asSequence().flatMap { it.attachments.asSequence() })
+    private fun visibleImageIds(state: AssistantStateDto): Set<String> =
+        (state.attachments.asSequence() + state.timeline.asSequence().flatMap { it.attachments.asSequence() })
             .filter { it.isImage }.map { it.draftId }.toSet()
-        val payload = Bundle()
-        previews.forEach { (id, bytes) -> if (id in visible) payload.putByteArray(id, bytes.copyOf()) }
-        if (!payload.isEmpty) body.putBundle(PREVIEWS_KEY, payload)
+
+    internal fun write(body: Bundle, previews: Map<String, ByteArray>, availableBytes: Int) {
+        if (previews.isEmpty() || availableBytes <= 128) return
+        val fitting = bounded(previews.asSequence().map { it.key to it.value }, availableBytes)
+        if (fitting.isEmpty()) return
+        body.putBundle(PREVIEWS_KEY, Bundle().apply {
+            fitting.forEach { (id, bytes) -> putByteArray(id, bytes.copyOf()) }
+        })
     }
 
     fun read(body: Bundle, visibleIds: Set<String>): Map<String, ByteArray> {
@@ -51,8 +52,10 @@ object AssistantAttachmentPreviewFrame {
         return bounded(payload.keySet().asSequence().filter { it in visibleIds }.map { it to payload.getByteArray(it) })
     }
 
-    private fun bounded(candidates: Sequence<Pair<String, ByteArray?>>): Map<String, ByteArray> = buildMap {
-        var remaining = MAX_FRAME_BYTES - 128
+    private fun bounded(
+        candidates: Sequence<Pair<String, ByteArray?>>, availableBytes: Int = MAX_FRAME_BYTES,
+    ): Map<String, ByteArray> = buildMap {
+        var remaining = availableBytes.coerceAtMost(MAX_FRAME_BYTES) - 128
         for ((id, bytes) in candidates) {
             if (size == MAX_IMAGES) break
             if (id in this) continue

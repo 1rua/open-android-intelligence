@@ -139,6 +139,24 @@ class AssistantScreenAttachmentTest {
         assertNull(target.state.value.advisory)
     }
 
+    @Test fun handoffWaitsForTheScreenCommand() {
+        val target = connectedClient()
+        val coordinator = AssistantHandoffCoordinator(target, {}, { _, _ -> false }, {})
+        try {
+            target.attachScreen(Bitmap.createBitmap(32, 24, Bitmap.Config.ARGB_8888))
+            coordinator.request()
+            assertEquals(target.context.getString(UiR.string.conv_composer_attachment_preparing), target.state.value.advisory)
+            awaitCondition { "screen" in commands && target.state.value.advisory == null }
+            assertFalse("handoff" in commands)
+
+            coordinator.request()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(listOf("screen", "handoff"), commands.filter { it == "screen" || it == "handoff" })
+        } finally {
+            coordinator.reset()
+        }
+    }
+
     @Test fun closingTheBridgeBeforeTheEncodedImageReturnsDropsTheAttachment() {
         val target = connectedClient()
         val bitmap = Bitmap.createBitmap(32, 24, Bitmap.Config.ARGB_8888)

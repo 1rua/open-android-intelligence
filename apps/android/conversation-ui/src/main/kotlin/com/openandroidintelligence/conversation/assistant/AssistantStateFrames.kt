@@ -30,9 +30,9 @@ object AssistantStateFrames {
         val candidates = AssistantWireBudget.prepareTimelineEntries(recent, protectedMessageId)
             .map { it.toDto() }
         val prepared = AssistantWireBudget.applyFileChangesBudget(state.copy(timeline = candidates))
-        val previews = if (includePreviews) AssistantAttachmentPreviewFrame.select(state, recent, composerPreview) else emptyMap()
-        val maxChars = MAX_JSON_CHARS - AssistantAttachmentPreviewFrame.reservedBytes(previews) / 2
-        val projected = projectFrame(prepared, entries.size, protectedMessageId, maxChars)
+        // 正文、审批和回执先使用原有预算，再用实际剩余空间附带图片。
+        val projected = projectFrame(prepared, entries.size, protectedMessageId, MAX_JSON_CHARS)
+        val previews = if (includePreviews) AssistantAttachmentPreviewFrame.select(projected, recent, composerPreview) else emptyMap()
         return messageWithinBudget(token, projected, MAX_MESSAGE_BYTES, previews) ?: fallback(token, state, entries.isNotEmpty())
     }
 
@@ -128,13 +128,14 @@ object AssistantStateFrames {
         token: String, state: AssistantStateDto, limit: Int, previews: Map<String, ByteArray> = emptyMap(),
     ): Message? {
         val payload = stateToJson(state).toString()
-        if (payload.length > (limit - ENVELOPE_BYTES) / 2) return null
+        val remainingBytes = limit - ENVELOPE_BYTES - payload.length * 2
+        if (remainingBytes < 0) return null
         val message = Message.obtain().apply {
             data = Bundle().apply {
                 putInt("version", ASSISTANT_BRIDGE_VERSION)
                 putString("token", token)
                 putString("state", payload)
-                AssistantAttachmentPreviewFrame.write(this, state, previews)
+                AssistantAttachmentPreviewFrame.write(this, previews, remainingBytes)
             }
         }
         if (fits(message, limit)) return message
