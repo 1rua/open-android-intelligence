@@ -1,5 +1,7 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.model.AgentQuestionAction
+import com.openandroidintelligence.conversation.model.AgentQuestionState
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.ports.CancelGenerationOutcome
 import com.openandroidintelligence.conversation.ports.PageRequest
@@ -16,6 +18,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -38,6 +41,81 @@ class HarnessReconnectGenerationTest {
             val cancelled = repository.cancelGeneration(conversationId, "host-turn", "stop-host-turn")
             assertEquals(CancelGenerationOutcome.OUTCOME_UNKNOWN, cancelled.outcome)
             assertEquals(listOf(sessionId), host.cancelledSessions)
+        }
+    }
+
+    @Test fun `首屏前收到的待答问卷随确认轮次的历史取消关闭`() = runTest {
+        val firstPage = CompletableDeferred<JsonValue>()
+        var history: suspend () -> JsonValue = { firstPage.await() }
+        val host = Host { history() }
+        withRepository(host) { repository ->
+            val reading = async { repository.timeline(conversationId, PageRequest()) }
+            host.pageRequested.await()
+            host.ask("first-question")
+            runCurrent()
+            val cards = repository.observeAgentQuestions(conversationId)
+            val question = cards.first().single()
+            assertTrue(question.canSubmit)
+            assertNull(repository.generationSnapshot.value.generationId)
+
+            firstPage.complete(page(5, "host-turn"))
+            reading.await()
+            assertEquals("host-turn", repository.generationSnapshot.value.generationId)
+            assertTrue(cards.first().single().canSubmit)
+
+            history = { page(6, null, turnEnd(6, "host-turn")) }
+            repository.timeline(conversationId, PageRequest())
+            assertEquals(GenerationState.CANCELLED, repository.generationSnapshot.value.state)
+            val closed = cards.first().single()
+            assertEquals(AgentQuestionState.CANCELLED, closed.state)
+            assertFalse(closed.canSubmit)
+            assertFalse(repository.submitQuestionAction(conversationId, question.id, AgentQuestionAction.Cancel))
+        }
+    }
+
+    @Test fun `已结束的旧轮不阻止首屏采纳明确的新轮`() = runTest {
+        var history = page(5, "old-turn")
+        val host = Host { history }
+        withRepository(host) { repository ->
+            repository.timeline(conversationId, PageRequest())
+            host.emit(6, "turn/end", obj("turnId" to "old-turn", "reason" to obj("kind" to "aborted")))
+            runCurrent()
+            assertEquals(GenerationState.CANCELLED, repository.generationSnapshot.value.state)
+
+            history = page(7, "new-turn")
+            repository.timeline(conversationId, PageRequest())
+            assertEquals("new-turn", repository.generationSnapshot.value.generationId)
+            assertEquals(GenerationState.RUNNING, repository.generationSnapshot.value.state)
+        }
+    }
+
+    @Test fun `重连先到的问卷不被旧轮历史终态关闭且随新轮结束`() = runTest {
+        val firstNewPage = CompletableDeferred<JsonValue>()
+        var history: suspend () -> JsonValue = { page(5, "old-turn") }
+        val host = Host { history() }
+        withRepository(host) { repository ->
+            repository.timeline(conversationId, PageRequest())
+            host.endFollow()
+            runCurrent()
+            history = { firstNewPage.await() }
+            val reading = async { repository.timeline(conversationId, PageRequest()) }
+            runCurrent()
+            assertFalse(reading.isCompleted)
+            assertEquals("old-turn", repository.generationSnapshot.value.generationId)
+            host.ask("new-question")
+            runCurrent()
+            val cards = repository.observeAgentQuestions(conversationId)
+            assertTrue(cards.first().single().canSubmit)
+
+            firstNewPage.complete(page(6, "new-turn", turnEnd(6, "old-turn")))
+            reading.await()
+            assertEquals("new-turn", repository.generationSnapshot.value.generationId)
+            assertTrue(cards.first().single().canSubmit)
+
+            history = { page(7, null, turnEnd(7, "new-turn")) }
+            repository.timeline(conversationId, PageRequest())
+            assertEquals(AgentQuestionState.CANCELLED, cards.first().single().state)
+            assertFalse(cards.first().single().canSubmit)
         }
     }
 
@@ -100,10 +178,14 @@ class HarnessReconnectGenerationTest {
         val pageRequested = CompletableDeferred<Unit>()
         val cancelledSessions = mutableListOf<String>()
         private lateinit var followId: String
+        private lateinit var eventsId: String
 
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue = when (method) {
             "harness.remote.stream.open" -> obj("ok" to true).also {
-                if (params.text("endpoint") == "session/follow") followId = params.requiredText("streamId")
+                when (params.text("endpoint")) {
+                    "session/follow" -> followId = params.requiredText("streamId")
+                    "\$events" -> eventsId = params.requiredText("streamId")
+                }
             }
             "harness.remote.stream.close" -> obj("ok" to true)
             "harness.remote.call" -> obj("ok" to true, "value" to call(params))
@@ -128,14 +210,33 @@ class HarnessReconnectGenerationTest {
             events.emit(RemoteRpcEvent("harness.remote.frame", obj("streamId" to followId, "value" to frame)))
         }
 
+        suspend fun endFollow() {
+            events.emit(RemoteRpcEvent("harness.remote.stream.closed", obj("streamId" to followId, "reason" to "completed")))
+        }
+
+        suspend fun ask(id: String) {
+            emitQuestionEvent(obj("type" to "ready", "clientId" to "fixture-client"))
+            emitQuestionEvent(obj("type" to "waterfall", "event" to "user-questions/request", "agentId" to sessionId,
+                "eventId" to id, "request" to obj("questions" to listOf(obj("id" to "choice", "question" to "Choose an option")))))
+        }
+
+        private suspend fun emitQuestionEvent(frame: JsonValue) {
+            events.emit(RemoteRpcEvent("harness.remote.frame", obj("streamId" to eventsId, "value" to frame)))
+        }
+
         override suspend fun close() = Unit
     }
 
     private companion object {
         const val sessionId = "harness-reconnect-generation"
         val conversationId = RemoteLocalIds.encode(sessionId)
-        fun page(cursor: Long, activeTurnId: String?) = obj(
-            "cursor" to cursor, "activeTurnId" to activeTurnId, "records" to emptyList<JsonValue>(),
+        fun page(cursor: Long, activeTurnId: String?, vararg records: JsonValue) = obj(
+            "cursor" to cursor, "activeTurnId" to activeTurnId, "records" to records.toList(),
         )
+
+        fun turnEnd(seq: Long, turnId: String) = obj("type" to "event", "event" to obj(
+            "seq" to seq, "type" to "turn/end", "time" to (1000 + seq),
+            "data" to obj("turnId" to turnId, "reason" to obj("kind" to "aborted")),
+        ))
     }
 }

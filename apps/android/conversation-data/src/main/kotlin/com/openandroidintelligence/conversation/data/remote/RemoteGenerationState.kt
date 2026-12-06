@@ -44,8 +44,16 @@ internal class RemoteIdleHistory {
     }
 
     private var latestRead = 0L
+    private var disconnectedQuestionTurn: String? = null
     var confirmed = false
         private set
+
+    /** 连接断开后，保留的旧运行态无法证明新订阅上收到的问卷属于该轮。 */
+    fun disconnectQuestionTurn(id: String?) { disconnectedQuestionTurn = id }
+    fun confirmQuestionTurn(id: String?) {
+        if (id == disconnectedQuestionTurn) disconnectedQuestionTurn = null
+    }
+    fun mayBindQuestionTurn(id: String): Boolean = id != disconnectedQuestionTurn
 
     fun begin(cursor: String?, generationId: String?, state: GenerationState): Read? =
         if (cursor == null) Read(++latestRead, generationId, state) else null
@@ -58,6 +66,25 @@ internal class RemoteIdleHistory {
         confirmed = authoritative && history.activeGenerationId == null
         return authoritative
     }
+}
+
+internal fun RemoteTimelineProjection.questionTurn(): String? = generationId
+    ?.takeIf(idleHistory::mayBindQuestionTurn)
+    ?.takeIf { generationState == GenerationState.RUNNING || generationState == GenerationState.QUEUED }
+
+internal fun RemoteTimelineProjection.disconnectQuestionTurn() = synchronized(this) {
+    idleHistory.disconnectQuestionTurn(generationId)
+}
+
+internal fun ReplayedRemoteTimeline.bindHarnessQuestions(id: String, target: RemoteTimelineProjection, questions: RemoteQuestionInbox) {
+    val turn = harnessQuestionTurn ?: return
+    target.idleHistory.confirmQuestionTurn(turn)
+    questions.bindTurn(id, turn)
+}
+
+internal fun Map<String, PendingTurn>.awaitHistoryTerminal(target: RemoteTimelineProjection, generationId: String) = synchronized(this) {
+    val retired = synchronized(target) { values.filter { target.resolveGeneration(it.generation) == generationId } }
+    retired.forEach { it.awaitingTerminalEvidence = true }
 }
 
 internal fun RemoteTimelineProjection.generationSnapshot(conversationId: String): GenerationSnapshot {

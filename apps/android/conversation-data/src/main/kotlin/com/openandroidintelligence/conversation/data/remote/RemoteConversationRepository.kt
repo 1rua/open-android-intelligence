@@ -360,12 +360,14 @@ class RemoteConversationRepository(
         val candidates = history.codexArchiveFallbackRecords.keys.mapNotNull(history::codexArchiveFallbackMessageId).toSet()
         val replay = withSessionLock(conversationId) {
             val evidence = codexArchiveEvidence?.takeIf { candidates.isNotEmpty() }?.invoke(conversationId, candidates)?.also { current() }
-            synchronized(target) {
-                target.replayTimelinePage(history, mediaRead, page.cursor, carrier.backend != "codex", evidence, idleRead)
-            }.also { result ->
-                result.recovered?.let { reconcileHistoryTurn(conversationId, target, it) }
-                activeConversationChanged()
+            val result = synchronized(target) {
+                val merged = target.replayTimelinePage(history, mediaRead, page.cursor, carrier.backend != "codex", evidence, idleRead)
+                merged.bindHarnessQuestions(conversationId, target, questions)
+                merged
             }
+            result.recovered?.let { reconcileHistoryTurn(conversationId, target, it) }
+            activeConversationChanged()
+            result
         }
         if (replay.recovered != null) scheduleDeliveryRetry(conversationId)
         val snapshot = RemoteReconciliationSnapshot(history.activeGenerationId, history.activityKnown, replay.messages)
@@ -382,11 +384,7 @@ class RemoteConversationRepository(
             recordTurnEnd(id, target, ended, recovered = true)
             return settleFollowTurnEnd(id, target, ended)
         }
-        val turns = pending[id] ?: return
-        synchronized(turns) {
-            val retired = synchronized(target) { turns.values.filter { target.resolveGeneration(it.generation) == recovered.generationId } }
-            retired.forEach { it.awaitingTerminalEvidence = true }
-        }
+        pending[id]?.awaitHistoryTerminal(target, recovered.generationId)
     }
 
     /** 装配同一工作区的镜像后，再通过此仓储读取远端历史。 */
@@ -428,6 +426,7 @@ class RemoteConversationRepository(
     }
 
     private fun finishFollow(id: String, follow: RemoteFollowBindings.Binding, failure: Exception?) {
+        if (carrier.backend == "harness") projections[id]?.disconnectQuestionTurn()
         questions.disconnect(id)
         // 先释放旧绑定，再唤醒等待开流的调用方；重试可接收 Host 重发的待答请求。
         if (carrier.supportsAgentQuestions) follows.release(id, follow)
@@ -485,9 +484,7 @@ class RemoteConversationRepository(
     private fun acceptFollowQuestion(id: String, update: RemoteQuestionUpdate): Boolean {
         val target = projection(id)
         return synchronized(target) {
-            val turn = target.generationId?.takeIf {
-                target.generationState in setOf(GenerationState.RUNNING, GenerationState.QUEUED)
-            }
+            val turn = target.questionTurn()
             val offered = questions.accept(id, update, turn)
             // 接管时问卷可能是当前轮次的第一帧，后续终态再确认轮次身份。
             if (!offered || turn != null || carrier.backend != "cursor") return@synchronized false
@@ -537,7 +534,7 @@ class RemoteConversationRepository(
     ): Pair<List<VerifiedConversationEvent>, RemoteFollowTurnEnd?> = synchronized(target) {
         val result = target.applyFollowFrame(frame, approvals)
         if (carrier.supportsAgentQuestions && result.second == null && target.generationState == GenerationState.RUNNING) {
-            target.generationId?.let { questions.bindTurn(id, it) }
+            target.questionTurn()?.let { questions.bindTurn(id, it) }
         }
         result
     }
