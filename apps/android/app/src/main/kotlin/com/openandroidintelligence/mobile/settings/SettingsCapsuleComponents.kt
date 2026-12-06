@@ -19,6 +19,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -29,6 +30,8 @@ import com.openandroidintelligence.conversation.theme.Dimensions
 private val FilterPillShape = RoundedCornerShape(AppRadius.Compact)
 private val CompactPillPadding = PaddingValues(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceSmall)
 private val CompactPillMinHeight = 40.dp
+private val LargeFontFieldShape = RoundedCornerShape(AppRadius.Card)
+internal const val LARGE_FONT_FIELD_SCALE_THRESHOLD = 1.25f
 
 /**
  * 统一全圆角胶囊输入框：供能力详情页关键词/号码筛选与应用选择器搜索栏共享。
@@ -43,18 +46,19 @@ internal fun SettingsPillTextField(
     leadingIcon: (@Composable () -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
+    val allowHintWrap = LocalDensity.current.fontScale > LARGE_FONT_FIELD_SCALE_THRESHOLD
     OutlinedTextField(
         value = value,
-        onValueChange = onValueChange,
+        onValueChange = { next -> onValueChange(if (allowHintWrap) next.replace("\n", "") else next) },
         enabled = enabled,
-        singleLine = true,
-        shape = CircleShape,
+        singleLine = !allowHintWrap,
+        shape = if (allowHintWrap) LargeFontFieldShape else CircleShape,
         placeholder = {
             Text(
                 text = placeholder,
                 style = MaterialTheme.typography.bodyMedium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                maxLines = if (allowHintWrap) Int.MAX_VALUE else 1,
+                overflow = if (allowHintWrap) TextOverflow.Clip else TextOverflow.Ellipsis,
             )
         },
         leadingIcon = leadingIcon,

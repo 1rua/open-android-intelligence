@@ -59,7 +59,6 @@ import kotlinx.coroutines.ensureActive
 
 private val TargetStatusDotSize = 8.dp
 private val TargetProgressSize = 16.dp
-private val TargetRowMinHeight = 40.dp
 private val TargetRowShape = RoundedCornerShape(AppRadius.Compact)
 
 @Composable
@@ -317,7 +316,7 @@ private fun PushTargetNodeRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = TargetRowMinHeight)
+                .heightIn(min = Dimensions.MinimumTouchTarget)
                 .padding(horizontal = Dimensions.SpaceSmall, vertical = Dimensions.SpaceTiny),
             horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact),
             verticalAlignment = Alignment.CenterVertically,

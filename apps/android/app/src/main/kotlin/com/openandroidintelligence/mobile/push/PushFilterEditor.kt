@@ -23,11 +23,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import com.openandroidintelligence.conversation.theme.Dimensions
+import com.openandroidintelligence.mobile.settings.LARGE_FONT_FIELD_SCALE_THRESHOLD
 import com.openandroidintelligence.mobile.settings.SettingsPillTextField
 import com.openandroidintelligence.mobile.settings.SettingsTonalPillButton
 import com.openandroidintelligence.ui.resources.R as UiR
@@ -75,24 +77,37 @@ private fun PushFilterInput(
     tagPrefix: String,
     onAdd: () -> Unit,
 ) {
+    val stacked = LocalDensity.current.fontScale > LARGE_FONT_FIELD_SCALE_THRESHOLD
+    val placeholder = stringResource(labelRes)
+    val addButton = @Composable {
+        SettingsTonalPillButton(
+            label = stringResource(UiR.string.capability_action_add),
+            onClick = onAdd,
+            enabled = canSubmit,
+            maxLines = if (stacked) Int.MAX_VALUE else 1,
+            modifier = Modifier.testTag("$tagPrefix-add"),
+        )
+    }
+    if (stacked) {
+        Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
+            SettingsPillTextField(
+                value = draft, onValueChange = onDraftChange, placeholder = placeholder,
+                enabled = enabled, modifier = Modifier.fillMaxWidth().testTag("$tagPrefix-input"),
+            )
+            addButton()
+        }
+        return
+    }
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         SettingsPillTextField(
-            value = draft,
-            onValueChange = onDraftChange,
-            placeholder = stringResource(labelRes),
-            enabled = enabled,
-            modifier = Modifier.weight(1f).testTag("$tagPrefix-input"),
+            value = draft, onValueChange = onDraftChange, placeholder = placeholder,
+            enabled = enabled, modifier = Modifier.weight(1f).testTag("$tagPrefix-input"),
         )
-        SettingsTonalPillButton(
-            label = stringResource(UiR.string.capability_action_add),
-            onClick = onAdd,
-            enabled = canSubmit,
-            modifier = Modifier.testTag("$tagPrefix-add"),
-        )
+        addButton()
     }
 }
 

@@ -2,6 +2,8 @@ package com.openandroidintelligence.mobile.notifications
 
 import android.app.Application
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
@@ -26,6 +28,7 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.push.PushFilterEditor
@@ -245,8 +248,58 @@ class NotificationAppPickerMotionAndLayoutTest {
         compose.onNodeWithContentDescription(expectedHint).assertIsDisplayed()
     }
 
+    @Test
+    @Config(qualifiers = "en-w320dp-h640dp-160dpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun `窄屏英文大字模式下应用搜索占位提示完整可见`() {
+        val mail = InstalledNotificationApp(packageId = "com.example.mail", label = "Mail")
+        compose.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(
+                LocalMotionPolicy provides MotionPolicy(reduceMotion = true),
+                LocalDensity provides Density(baseDensity.density, fontScale = 2f),
+            ) {
+                MaterialTheme {
+                    NotificationAppPicker(
+                        apps = listOf(mail), loadFailed = false, selectedPackages = emptySet(),
+                        enabled = true, saveFailed = false, presentation = SettingsPresentation.SCREEN,
+                        onSelectionChanged = {}, onRetry = {}, onClose = {},
+                    )
+                }
+            }
+        }
+        assertTextCompletelyVisible(context.getString(UiR.string.capability_app_search))
+    }
+
+    @Test
+    @Config(qualifiers = "en-w320dp-h640dp-160dpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun `窄屏英文大字模式下电话号码筛选占位提示完整可见`() {
+        compose.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(baseDensity.density, fontScale = 2f)) {
+                MaterialTheme {
+                    Box(Modifier.width(256.dp)) {
+                        PushFilterEditor(
+                            labelRes = UiR.string.capability_push_phone_numbers_hint,
+                            values = emptySet(),
+                            enabled = true,
+                            tagPrefix = "push-sms",
+                            onChange = {},
+                        )
+                    }
+                }
+            }
+        }
+        assertTextCompletelyVisible(context.getString(UiR.string.capability_push_phone_numbers_hint))
+    }
+
     private fun assertTextNotEllipsized(text: String) {
         compose.onNodeWithTag("notification-app-list").performScrollToNode(hasText(text))
+        assertTextCompletelyVisible(text)
+    }
+
+    private fun assertTextCompletelyVisible(text: String) {
         val layouts = mutableListOf<TextLayoutResult>()
         compose.onNodeWithText(text, useUnmergedTree = true)
             .assertIsDisplayed()

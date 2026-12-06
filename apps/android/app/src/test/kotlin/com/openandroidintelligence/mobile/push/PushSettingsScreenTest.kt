@@ -40,6 +40,7 @@ import kotlinx.coroutines.flow.flow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -238,6 +239,32 @@ class PushSettingsScreenTest {
         assertFalse(configuration.value.sms.enabled)
         node("push-notification-chip-邮件").performScrollTo().performClick()
         assertEquals(emptySet<String>(), configuration.value.notifications.scope.keywords)
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h640dp-160dpi")
+    fun adjacentPushTargetsKeepIndependent48dpTouchBounds() {
+        val account = RemoteActiveAccount("https://remote.example", "owner", 3)
+        val hosts = PushTargetHosts(
+            account,
+            listOf(
+                PushTargetHost(account, "host-1", "Host One", online = true),
+                PushTargetHost(account, "host-2", "Host Two", online = true),
+            ),
+        )
+        val activeDirectory = TestDirectory(hosts)
+        compose.setContent {
+            MaterialTheme {
+                PushTargetTree(activeDirectory, selected = emptySet(), enabled = true, onChange = {})
+            }
+        }
+        val nodes = compose.onAllNodesWithTag("push-target-host").fetchSemanticsNodes()
+        assertEquals(2, nodes.size)
+        val first = nodes[0].touchBoundsInRoot
+        val second = nodes[1].touchBoundsInRoot
+        assertTrue("首行触摸高度应至少 48dp: $first", first.height >= 48f - 0.5f)
+        assertTrue("次行触摸高度应至少 48dp: $second", second.height >= 48f - 0.5f)
+        assertTrue("相邻推送目标触摸热区不应重叠: first=$first second=$second", second.top >= first.bottom - 0.5f)
     }
 
     private fun showControls() = compose.setContent {
