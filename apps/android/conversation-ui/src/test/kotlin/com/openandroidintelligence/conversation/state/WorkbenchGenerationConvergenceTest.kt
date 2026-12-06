@@ -88,24 +88,26 @@ class WorkbenchGenerationConvergenceTest {
         }
     }
 
-    @Test fun `跳过旧轮的空闲观测后迟到分片无法重新激活停止`() = runTest {
-        val host = WorkbenchGenerationHost()
-        val controller = openGenerationWorkbench(host)
-        try {
-            host.setGeneration("turn-a", GenerationState.RUNNING)
-            runCurrent()
-            host.setGeneration(null, GenerationState.IDLE, idleConfirmed = true)
-            host.setGeneration("turn-b", GenerationState.RUNNING)
-            runCurrent()
-            host.setGeneration("turn-b", GenerationState.COMPLETED)
-            runCurrent()
-            host.emit(reply("上一轮迟到的正文", "STREAMING", 7L))
-            runCurrent()
+    @Test fun `即使新轮只观察到终态旧分片也无法重新激活停止`() = runTest {
+        for (observeNewRun in listOf(true, false)) {
+            val host = WorkbenchGenerationHost()
+            val controller = openGenerationWorkbench(host)
+            try {
+                host.setGeneration("turn-a", GenerationState.RUNNING)
+                runCurrent()
+                host.setGeneration(null, GenerationState.IDLE, idleConfirmed = true)
+                host.setGeneration("turn-b", GenerationState.RUNNING)
+                if (observeNewRun) runCurrent()
+                host.setGeneration("turn-b", GenerationState.COMPLETED)
+                runCurrent()
+                host.emit(reply("上一轮迟到的正文", "STREAMING", 7L))
+                runCurrent()
 
-            assertEquals(GenerationState.COMPLETED, controller.state.value.generation)
-            assertEquals(UnifiedComposerPrimaryMode.VOICE, controller.primaryAction())
-        } finally {
-            controller.close()
+                assertEquals(GenerationState.COMPLETED, controller.state.value.generation)
+                assertEquals(UnifiedComposerPrimaryMode.VOICE, controller.primaryAction())
+            } finally {
+                controller.close()
+            }
         }
     }
 
@@ -139,6 +141,27 @@ class WorkbenchGenerationConvergenceTest {
             val rows = (controller.state.value.timeline as Loadable.Ready).value
             assertTrue(rows.any { it.text == "最终回复" && !it.isStreaming })
             assertTrue(rows.none { it.isStreaming })
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test fun `旧宿主没有轮次快照时仍用已核对的历史回执结束生成`() = runTest {
+        val host = WorkbenchGenerationHost(exposesSnapshots = false)
+        val controller = openGenerationWorkbench(host)
+        try {
+            host.setGeneration("turn-a", GenerationState.RUNNING)
+            runCurrent()
+            assertEquals(UnifiedComposerPrimaryMode.STOP, controller.primaryAction())
+            host.timeline = listOf(
+                TimelineMessage("question", "user", emptyList(), 1L, "COMPLETED", thread, generationId = "turn-a"),
+                reply("最终回复", "CONFIRMED", 3L, id = "answer").message,
+            )
+            host.emit(VerifiedConversationEvent.SnapshotInvalidated("recover", 4, 4, thread))
+            runCurrent()
+
+            assertEquals(GenerationState.COMPLETED, controller.state.value.generation)
+            assertEquals(UnifiedComposerPrimaryMode.VOICE, controller.primaryAction())
         } finally {
             controller.close()
         }

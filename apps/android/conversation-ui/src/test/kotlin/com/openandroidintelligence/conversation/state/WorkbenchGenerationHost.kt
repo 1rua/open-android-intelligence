@@ -27,10 +27,12 @@ internal fun TestScope.openGenerationWorkbench(host: WorkbenchGenerationHost) = 
     runCurrent()
 }
 
-internal class WorkbenchGenerationHost : ConversationRepository, GenerationTracker, EventCommitBarrier {
+internal class WorkbenchGenerationHost(exposesSnapshots: Boolean = true) : ConversationRepository, GenerationTracker, EventCommitBarrier {
     private val events = MutableSharedFlow<VerifiedConversationEvent>(extraBufferCapacity = 16)
     override val generationId = MutableStateFlow<String?>(null)
-    override val generationSnapshot = MutableStateFlow(GenerationSnapshot(null, GenerationState.IDLE, generationTestThread.value))
+    override val generationState = MutableStateFlow(GenerationState.IDLE)
+    private val snapshots = MutableStateFlow(GenerationSnapshot(null, GenerationState.IDLE, generationTestThread.value))
+    override val generationSnapshot = snapshots.takeIf { exposesSnapshots }
     var timeline = emptyList<TimelineMessage>()
     var onTimelineRead: (suspend () -> Unit)? = null
     var commit: CompletableDeferred<Unit>? = null
@@ -44,7 +46,8 @@ internal class WorkbenchGenerationHost : ConversationRepository, GenerationTrack
         id: String?, state: GenerationState, conversationId: String? = generationTestThread.value, idleConfirmed: Boolean = false,
     ) {
         generationId.value = id
-        generationSnapshot.value = GenerationSnapshot(id, state, conversationId, idleConfirmed = idleConfirmed)
+        generationState.value = state
+        snapshots.value = GenerationSnapshot(id, state, conversationId, idleConfirmed = idleConfirmed)
     }
 
     fun resolveStopNotice(resource: Int): String {

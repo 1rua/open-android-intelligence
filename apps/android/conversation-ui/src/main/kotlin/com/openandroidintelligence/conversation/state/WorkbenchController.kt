@@ -2120,7 +2120,7 @@ class WorkbenchController(
     ) = update { state ->
         if (snapshot?.confirmsGenerationChange(threadId) == true) {
             val latest = (repository as? GenerationTracker)?.generationSnapshot?.value
-            if (state.activeThreadId != threadId || latest != snapshot) return@update state
+            if (state.activeThreadId != threadId || !snapshot.isStillPublishable(latest)) return@update state
             inactiveGenerations.record(threadId, state.generationSnapshot?.generationId, snapshot.generationId)
         }
         val pending = settledPendingBatch(threadId, state.pendingBatch, terminalClients = clients)

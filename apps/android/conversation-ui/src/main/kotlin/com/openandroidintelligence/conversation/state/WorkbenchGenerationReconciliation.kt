@@ -160,9 +160,18 @@ internal fun GenerationSnapshot.isIdleOrTerminal(): Boolean = state == Generatio
 internal fun GenerationSnapshot.isIdleFor(threadId: String): Boolean =
     idleConfirmed && conversationId == threadId && generationId == null && state == GenerationState.IDLE
 
-/** 状态流可能合并空闲与新一轮运行，两种观测均可关闭先前的活动身份。 */
+/** 宿主可能先公布新轮终态，同样可以隔离上一轮的流式分片。 */
 internal fun GenerationSnapshot.confirmsGenerationChange(threadId: String): Boolean =
-    conversationId == threadId && (isIdleFor(threadId) || generationId != null && state.isTurnProgress())
+    conversationId == threadId && (isIdleFor(threadId) || generationId != null && state.confirmsTurnIdentity())
+
+private fun GenerationState.confirmsTurnIdentity(): Boolean = isTurnProgress() || isTurnTerminal()
+
+/** 没有快照流的旧仓储仍可用已经核对身份的历史终态收尾。 */
+internal fun GenerationSnapshot.isStillPublishable(latest: GenerationSnapshot?): Boolean = when {
+    latest == this -> true
+    state.isTurnTerminal() -> latest == null || terminalStillApplies(latest, generationId)
+    else -> false
+}
 
 /** 宿主确认为空闲后，早到的正文可展示，生成控制等待同会话的运行快照。 */
 internal fun TimelineMessage.canAdvanceGeneration(snapshot: GenerationSnapshot?, threadId: String): Boolean {
