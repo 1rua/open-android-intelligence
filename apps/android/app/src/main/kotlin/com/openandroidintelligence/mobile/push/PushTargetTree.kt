@@ -364,7 +364,7 @@ private fun PushTargetTrailingAccessories(
 ) {
     if (loading) {
         CircularProgressIndicator(modifier = Modifier.size(TargetProgressSize), strokeWidth = Dimensions.StrokeStitch)
-    } else if (!online && (!selected || expanded != null)) {
+    } else if (!online) {
         Text(
             text = offlineLabel,
             style = MaterialTheme.typography.labelMedium,
