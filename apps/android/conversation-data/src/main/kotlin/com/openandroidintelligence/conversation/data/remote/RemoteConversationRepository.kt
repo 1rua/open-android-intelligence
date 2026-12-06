@@ -663,7 +663,7 @@ class RemoteConversationRepository(
         submitMessage(activeConversationId() ?: throw RemoteSessionException("CONVERSATION_REQUIRED"), message)
     override suspend fun submitMessage(conversationId: String, message: OutgoingMessage): MessageAcceptance {
         current()
-        ensureSubmissionFollow { ensureFollow(conversationId) }
+        message.ensureSubmissionFollow { ensureFollow(conversationId) }
         if (message.delivery == MessageDeliveryMode.STEER) return steerMessage(conversationId, message)
         if (message.delivery == MessageDeliveryMode.QUEUE) {
             val queuedResult = withSessionLock(conversationId) {

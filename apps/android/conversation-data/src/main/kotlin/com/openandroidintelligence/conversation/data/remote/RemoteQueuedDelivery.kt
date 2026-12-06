@@ -15,12 +15,22 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import java.io.IOException
 import java.util.UUID
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.withContext
 
 private const val ATTACHMENT_MESSAGE_NOT_SENT = "REMOTE_ATTACHMENT_MESSAGE_NOT_SENT:"
 private const val SUBMISSION_NOT_SENT = "REMOTE_SUBMISSION_NOT_SENT"
 
-/** 订阅恢复失败时，尚未开始读取附件或派发消息。 */
-internal suspend fun ensureSubmissionFollow(ensureFollow: suspend () -> Unit) {
+/** 队首重发复用普通发送入口，在当前协程标识此次开流失败可安全保留队首。 */
+private class QueuedSubmission : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<QueuedSubmission>
+}
+
+/** 普通文本保留订阅失败的原始诊断，队列和附件需要确认尚未派发。 */
+internal suspend fun OutgoingMessage.ensureSubmissionFollow(ensureFollow: suspend () -> Unit) {
+    if (attachmentIds.isEmpty() && currentCoroutineContext()[QueuedSubmission] == null) return ensureFollow()
     try {
         ensureFollow()
     } catch (failure: ConversationFailureException) {
@@ -74,7 +84,7 @@ internal suspend fun drainRemoteDeliveryQueue(
     while (generation() !in generationsHoldingQueue) {
         val next = synchronized(queue) { queue.entries.firstOrNull()?.let { queue.remove(it.key) } } ?: return
         try {
-            submit(conversationId, next)
+            withContext(QueuedSubmission()) { submit(conversationId, next) }
             return
         } catch (failure: RemoteSessionException) {
             if (failure.deliveryOutcome != RemoteDeliveryOutcome.NOT_SENT) throw failure
