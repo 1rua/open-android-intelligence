@@ -1,12 +1,18 @@
 package com.openandroidintelligence.mobile.notifications
 
 import android.app.Application
+import androidx.compose.foundation.clickable
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -38,19 +44,16 @@ class NotificationAppPickerMotionAndLayoutTest {
         renderPicker(open = open, reduceMotion = false)
         compose.mainClock.autoAdvance = false
 
-        // 先停止自动推进时钟再触发打开，才能观测入场中段的真实垂直位移。
-        open.value = true
-        compose.mainClock.advanceTimeByFrame()
-        compose.mainClock.advanceTimeByFrame()
-        compose.mainClock.advanceTimeBy(64)
+        compose.onNodeWithTag("open-picker").performClick()
+        advanceUntilPickerMounted()
+        compose.mainClock.advanceTimeBy(48)
         val enteringTop = pickerTop()
         compose.mainClock.advanceTimeBy(1_000)
         val settledTop = pickerTop()
         assertTrue("入场中段应位于终点下方: entering=$enteringTop settled=$settledTop", enteringTop > settledTop + 1f)
 
         compose.onNodeWithContentDescription(context.getString(UiR.string.capability_apps_close)).performClick()
-        compose.mainClock.advanceTimeByFrame()
-        compose.mainClock.advanceTimeBy(64)
+        compose.mainClock.advanceTimeBy(48)
         val exitingTop = pickerTop()
         assertTrue("退场中段应向下滑出: exiting=$exitingTop settled=$settledTop", exitingTop > settledTop + 1f)
 
@@ -64,9 +67,8 @@ class NotificationAppPickerMotionAndLayoutTest {
         renderPicker(open = open, reduceMotion = true)
         compose.mainClock.autoAdvance = false
 
-        open.value = true
-        compose.mainClock.advanceTimeByFrame()
-        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithTag("open-picker").performClick()
+        advanceUntilPickerMounted()
         compose.mainClock.advanceTimeBy(48)
         val enteringTop = pickerTop()
         compose.mainClock.advanceTimeBy(400)
@@ -74,7 +76,6 @@ class NotificationAppPickerMotionAndLayoutTest {
         assertEquals(settledTop, enteringTop, 0.5f)
 
         compose.onNodeWithContentDescription(context.getString(UiR.string.capability_apps_close)).performClick()
-        compose.mainClock.advanceTimeByFrame()
         compose.mainClock.advanceTimeBy(48)
         val exitingTop = pickerTop()
         assertEquals(settledTop, exitingTop, 0.5f)
@@ -119,11 +120,12 @@ class NotificationAppPickerMotionAndLayoutTest {
         assertEquals("长包名应保持单行展示不折行", 1, layouts.single().lineCount)
     }
 
-    private fun renderPicker(open: androidx.compose.runtime.MutableState<Boolean>, reduceMotion: Boolean) {
+    private fun renderPicker(open: MutableState<Boolean>, reduceMotion: Boolean) {
         val apps = listOf(InstalledNotificationApp(packageId = "com.example.mail", label = "示例邮件"))
         compose.setContent {
             CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = reduceMotion)) {
                 MaterialTheme {
+                    Text("open", modifier = Modifier.testTag("open-picker").clickable { open.value = true })
                     if (open.value) {
                         NotificationAppPicker(
                             apps = apps,
@@ -139,6 +141,13 @@ class NotificationAppPickerMotionAndLayoutTest {
                     }
                 }
             }
+        }
+    }
+
+    private fun advanceUntilPickerMounted() {
+        repeat(6) {
+            if (compose.onAllNodesWithTag("notification-app-picker").fetchSemanticsNodes().isNotEmpty()) return
+            compose.mainClock.advanceTimeByFrame()
         }
     }
 

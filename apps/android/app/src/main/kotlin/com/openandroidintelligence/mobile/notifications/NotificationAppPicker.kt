@@ -112,9 +112,8 @@ internal fun NotificationAppPicker(
             .map { InstalledNotificationApp(packageId = it, label = it) }
     }
     val filtered = remember(candidates, query) { candidates.filter { it.matches(query.trim()) } }
-    val visibleState = remember { MutableTransitionState(false) }
+    val visibleState = remember { MutableTransitionState(false).apply { targetState = true } }
     var closeRequested by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { visibleState.targetState = true }
     LaunchedEffect(closeRequested, visibleState.isIdle, visibleState.currentState) {
         if (closeRequested && visibleState.isIdle && !visibleState.currentState) onClose()
     }
