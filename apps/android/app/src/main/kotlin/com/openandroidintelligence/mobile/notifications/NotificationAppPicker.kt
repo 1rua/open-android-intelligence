@@ -51,6 +51,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -130,12 +131,15 @@ internal fun NotificationAppPicker(
     val view = PickerView(apps != null, loadFailed, filtered, installed, selectedPackages, interactive, saveFailed)
     val actions = PickerActions(onSelectionChanged, onRetry, requestClose)
     val sidebar = presentation == SettingsPresentation.SIDEBAR
+    val parentDensity = LocalDensity.current
     Dialog(
         onDismissRequest = requestClose,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
-        PickerDialogHost(visibleState, sidebar) {
-            PickerContent(view, actions, query, { query = it }, sidebar = sidebar)
+        CompositionLocalProvider(LocalDensity provides parentDensity) {
+            PickerDialogHost(visibleState, sidebar) {
+                PickerContent(view, actions, query, { query = it }, sidebar = sidebar)
+            }
         }
     }
 }

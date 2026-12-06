@@ -154,6 +154,12 @@ class NotificationAppPickerMotionAndLayoutTest {
         }
         assertTextNotEllipsized(context.getString(UiR.string.capability_apps_clear_selection))
         assertTextNotEllipsized(context.getString(UiR.string.capability_apps_invert_selection))
+        val selectAllBounds = compose.onNodeWithTag("notification-app-select-all").fetchSemanticsNode().boundsInRoot
+        val invertBounds = compose.onNodeWithTag("notification-app-invert-selection").fetchSemanticsNode().boundsInRoot
+        assertTrue(
+            "320dp 英文大字模式下两枚操作胶囊应分别换行展示: selectAll=$selectAllBounds invert=$invertBounds",
+            invertBounds.top >= selectAllBounds.bottom - 1f,
+        )
     }
 
     private fun assertTextNotEllipsized(text: String) {
@@ -165,10 +171,12 @@ class NotificationAppPickerMotionAndLayoutTest {
         val layout = layouts.single()
         val detail = "size=${layout.size} paragraph=${layout.multiParagraph.width}x${layout.multiParagraph.height} " +
             "lines=${layout.lineCount} overflowW=${layout.didOverflowWidth} overflowH=${layout.didOverflowHeight}"
+        // 按仓库 SettingsTextLayoutSignalTest 约定，避免 Compose 1.7 无回调 Text 的 didOverflowWidth 假阳性。
         assertEquals("全部字符应完整可见: $text ($detail)", text.length, layout.getLineEnd(layout.lineCount - 1, visibleEnd = true))
-        assertFalse("文案不应发生视觉溢出: $text ($detail)", layout.hasVisualOverflow)
+        assertFalse("文案不应发生纵向溢出: $text ($detail)", layout.didOverflowHeight)
         for (line in 0 until layout.lineCount) {
             assertFalse("文案第 $line 行不应被省略截断: $text ($detail)", layout.isLineEllipsized(line))
+            assertTrue("文案第 $line 行左缘不应越界: $text ($detail)", layout.getLineLeft(line) >= -1f)
             assertTrue("文案第 $line 行右缘不应超出容器: $text ($detail)", layout.getLineRight(line) <= layout.size.width + 1f)
         }
     }
