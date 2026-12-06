@@ -11,13 +11,14 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.SoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
-import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -300,10 +301,18 @@ class NotificationAppPickerMotionAndLayoutTest {
 
     @Test
     @Config(qualifiers = "en-w320dp-h640dp-160dpi")
-    fun `大字模式下胶囊输入框保留完成键盘动作并可收起焦点`() {
+    fun `大字模式下胶囊输入框保留完成键盘动作并收起软键盘`() {
+        var hideCount = 0
+        val keyboard = object : SoftwareKeyboardController {
+            override fun show() = Unit
+            override fun hide() { hideCount++ }
+        }
         compose.setContent {
             val baseDensity = LocalDensity.current
-            CompositionLocalProvider(LocalDensity provides Density(baseDensity.density, fontScale = 2f)) {
+            CompositionLocalProvider(
+                LocalDensity provides Density(baseDensity.density, fontScale = 2f),
+                LocalSoftwareKeyboardController provides keyboard,
+            ) {
                 MaterialTheme {
                     PushFilterEditor(
                         labelRes = UiR.string.capability_push_phone_numbers_hint,
@@ -320,7 +329,7 @@ class NotificationAppPickerMotionAndLayoutTest {
         input.performTextReplacement("10086")
         assertEquals(ImeAction.Done, input.fetchSemanticsNode().config.getOrNull(SemanticsProperties.ImeAction))
         input.performImeAction()
-        input.assertIsNotFocused()
+        assertEquals(1, hideCount)
     }
 
     private fun assertTextNotEllipsized(text: String) {

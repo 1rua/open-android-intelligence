@@ -23,6 +23,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
@@ -51,6 +52,7 @@ internal fun SettingsPillTextField(
 ) {
     val colors = MaterialTheme.colorScheme
     val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val allowHintWrap = LocalDensity.current.fontScale > LARGE_FONT_FIELD_SCALE_THRESHOLD
     OutlinedTextField(
         value = value,
@@ -59,7 +61,7 @@ internal fun SettingsPillTextField(
         singleLine = !allowHintWrap,
         shape = if (allowHintWrap) LargeFontFieldShape else CircleShape,
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-        keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
+        keyboardActions = KeyboardActions(onDone = { keyboardController?.hide(); focusManager.clearFocus() }),
         placeholder = {
             Text(
                 text = placeholder,
