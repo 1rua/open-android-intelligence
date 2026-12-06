@@ -276,13 +276,23 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
     override fun followWithApprovalSource(sessionId: String, questionControls: Flow<JsonValue>?): Flow<RemoteFollowFrame> =
         sessionFollow.open(sessionId, questionControls?.map { RemoteFollowFrame(it) })
 
-    override suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?): JsonValue {
+    override suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?): JsonValue =
+        sendPrompt(sessionId, requestId, content)
+
+    override suspend fun dispatchPrompt(
+        sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?,
+        beforeDispatch: suspend () -> Unit,
+    ): JsonValue = sendPrompt(sessionId, requestId, content, beforeDispatch)
+
+    private suspend fun sendPrompt(
+        sessionId: String, requestId: String, content: List<JsonValue>, beforeDispatch: (suspend () -> Unit)? = null,
+    ): JsonValue {
         // 原生 DSH 的消息使用 Host 已安装的会话模型，发送不会改写会话选择。
         awaitModelWrite(sessionId)
         val hasImage = content.any { it.text("type") == "image" }
         val envelope = obj("endpoint" to "session/prompt", "payload" to obj("args" to obj("request" to obj(
             "sessionId" to sessionId, "requestId" to requestId, "mode" to "queue", "content" to content))))
-        return wire.call(envelope, transfer = hasImage).unwrapResult().unwrapResult()
+        return wire.call(envelope, transfer = hasImage, beforeDispatch = beforeDispatch).unwrapResult().unwrapResult()
     }
 
     override suspend fun commands(sessionId: String?): AgentCommandCatalog {

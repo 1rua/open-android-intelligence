@@ -258,8 +258,9 @@ internal suspend fun RemoteSessionCarrier.dispatchSubmission(
 ): JsonValue {
     val client = turn.message.clientMessageId.value
     val queued = turn.queuedHead != null
-    // Codex 恢复线程和上传分块都属于准备阶段，队首在载体实际派发前核对。
-    if (preparing || (queued && this is CodexSessionCarrier)) {
+    // Harness 和 Codex 在 prompt 内仍有挂起准备，由载体在实际派发前复核。
+    val preparesInPrompt = this is HarnessSessionCarrier || this is CodexSessionCarrier
+    if (preparing || (queued && preparesInPrompt)) {
         return dispatchPrompt(sessionId, client, content, model, beforeDispatch)
     }
     if (queued) beforeDispatch()
