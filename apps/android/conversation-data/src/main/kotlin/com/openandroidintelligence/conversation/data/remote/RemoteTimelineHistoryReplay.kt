@@ -66,14 +66,15 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
         }
         events.forEach { event -> recordPageVisibility(event, acceptedPageIds, retractions) }
     }
+    // 同一次首屏校验约束轮次对账与空闲发布。
+    val reconcileActivity = generationRead?.let { applyHistoryActivity(it, history) } == true
     finishHistoricalReplay(
         historyRead = mediaRead,
         activeGenerationId = history.activeGenerationId ?: inferredActiveTurn(history),
         inferTrailingActiveTurnAlias = inferTrailingActiveTurnAlias,
-        latestTurnNumber = history.latestTurnNumber.takeIf { history.activityKnown && firstPage },
+        latestTurnNumber = history.latestTurnNumber.takeIf { reconcileActivity },
     ).filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().forEach { acceptedPageIds += it.message.id }
-    val recovered = generationRead?.takeIf { idleHistory.apply(it, history) }
-        ?.let { reconcileHarnessActivity(it, history, mediaRead) }
+    val recovered = if (reconcileActivity) reconcileHistoryActivity(history, mediaRead) else null
     recovered?.events?.forEach { recordPageVisibility(it, acceptedPageIds, retractions) }
 
     val pageIds = acceptedPageIds + history.records.flatMap { durableMessageIds(it) }
@@ -85,6 +86,34 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
         visibleRows,
         recovered,
     )
+}
+
+/** 首屏的活动身份和结束记录分别使用各后端的身份规则。 */
+internal fun RemoteTimelineProjection.reconcileHistoryActivity(
+    backend: String, history: RemoteHistoryPage, historyRead: Long?,
+): RecoveredGeneration? {
+    val id = generationId
+    if (id == null) {
+        if (backend == "harness") history.explicitActiveGenerationId?.let(::confirmGeneration)
+        return null
+    }
+    if (id == history.activeGenerationId || isUnconfirmedGeneration(id) || cancellationGeneration(id) == null) return null
+    return when (backend) {
+        "harness" -> reconcileHarnessActivity(id, history, historyRead)
+        // 数字结束记录无法建立原生身份时，空闲事实只撤销该轮的活动状态。
+        "codex" -> if (history.activeGenerationId == null) retireHistoryTurn(id, historyRead) else null
+        else -> null
+    }
+}
+
+private fun RemoteTimelineProjection.reconcileHarnessActivity(
+    id: String, history: RemoteHistoryPage, historyRead: Long?,
+): RecoveredGeneration? {
+    val end = history.harnessTurnEnd { resolveGeneration(it) == id }
+    if (!history.canReconcileHarnessTurn(end)) return null
+    val recovered = if (end != null) recoverHarnessTurnEnd(id, end, historyRead) else retireHistoryTurn(id, historyRead)
+    history.explicitActiveGenerationId?.let(::confirmGeneration)
+    return recovered
 }
 
 private fun RemoteTimelineProjection.replayCodexArchiveFallback(

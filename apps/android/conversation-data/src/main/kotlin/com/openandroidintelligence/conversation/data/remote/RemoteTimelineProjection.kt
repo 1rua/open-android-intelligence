@@ -846,27 +846,27 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         return if (resolveGeneration(id) == generationId) finalizeStreaming("submission-end:$id", source) + events else events
     }
 
-    /** 首屏只补当前轮次的漏收结果，保留读历史期间推进的新轮次。 */
-    fun reconcileHarnessActivity(read: RemoteIdleHistory.Read, history: RemoteHistoryPage, historyRead: Long?): RecoveredGeneration? {
-        val id = read.replacedBy(history, generationId, generationState, lastSeq) ?: return null
-        if (backend != "harness" || isUnconfirmedGeneration(id) || cancellationGeneration(id) == null) return null
-        val end = history.harnessTurnEnd { resolveGeneration(it) == id }
-        val replacement = history.explicitActiveGenerationId
-        if (!history.canReconcileHarnessTurn(end)) return null
-        val ended = end?.let { RemoteFollowTurnEnd(id, submittedGenerationId, newTerminal = true) }
-        val events = if (end != null) {
-            val time = end.number("time")?.takeIf { it > 0 } ?: lastHistoricalTimestamp
-            // 沿用实时终态处理，补发的正文仍标记为历史来源。
-            durable(end, Source(false, time, historyRead, catchUpReplay = true), acpArchive = false)
-        } else {
-            val finalized = finalizeStreaming("harness-history-idle:$id", Source(true, lastHistoricalTimestamp, historyRead))
-            generationId = null
-            generationState = GenerationState.IDLE
-            submittedGenerationId = null
-            finalized
-        }
+    fun applyHistoryActivity(read: RemoteIdleHistory.Read, history: RemoteHistoryPage): Boolean =
+        idleHistory.apply(read, history, generationId, generationState, lastSeq)
+
+    fun reconcileHistoryActivity(history: RemoteHistoryPage, historyRead: Long?): RecoveredGeneration? =
+        reconcileHistoryActivity(backend, history, historyRead)
+
+    fun retireHistoryTurn(id: String, historyRead: Long?): RecoveredGeneration {
+        val events = finalizeStreaming("$backend-history-retired:$id", Source(true, lastHistoricalTimestamp, historyRead))
+        generationId = null
+        generationState = GenerationState.IDLE
+        if (submittedGenerationId?.let(::resolveGeneration) == id) submittedGenerationId = null
         clientRequestId = null
-        replacement?.let(::confirmGeneration)
+        return RecoveredGeneration(id, ended = null, events = events)
+    }
+
+    fun recoverHarnessTurnEnd(id: String, end: JsonValue, historyRead: Long?): RecoveredGeneration {
+        val ended = RemoteFollowTurnEnd(id, submittedGenerationId, newTerminal = true)
+        val time = end.number("time")?.takeIf { it > 0 } ?: lastHistoricalTimestamp
+        // 沿用实时终态处理，补发的正文仍标记为历史来源。
+        val events = durable(end, Source(false, time, historyRead, catchUpReplay = true), acpArchive = false)
+        clientRequestId = null
         return RecoveredGeneration(id, ended, events)
     }
 

@@ -1,12 +1,23 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.ports.CancelGenerationOutcome
+import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.PageRequest
+import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
+import com.openandroidintelligence.conversation.remote.AgentEndpoint
+import com.openandroidintelligence.conversation.remote.BackendId
+import com.openandroidintelligence.conversation.remote.EndpointKey
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
+import com.openandroidintelligence.conversation.remote.RemoteServiceOrigin
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.schema.JsonValue
+import kotlin.test.assertFailsWith
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
@@ -40,6 +51,88 @@ class RemoteGenerationHistoryTest {
                 assertEquals(GenerationState.RUNNING, running.state)
                 assertFalse(running.idleConfirmed)
             }
+        }
+    }
+
+    @Test fun `Codex 数字结束记录无法关联原生轮次时首屏空闲仍撤销停止目标`() = runTest {
+        var page = history("native-turn")
+        val events = mutableListOf<VerifiedConversationEvent>()
+        val channel = CodexHistoryChannel { page }
+        withCodexRepository(channel, onEvent = { events += it }) { repository ->
+            repository.timeline(local, PageRequest())
+            channel.emitTurnStarted("native-turn")
+            runCurrent()
+            assertEquals("native-turn", repository.generationSnapshot.value.generationId)
+            assertEquals(GenerationState.RUNNING, repository.generationSnapshot.value.state)
+
+            // 固定 Host 的空闲页省略 activeTurnId，历史结束只带数字轮次。
+            page = endedNumberedHistory()
+            repository.timeline(local, PageRequest())
+
+            val idle = repository.generationSnapshot.value
+            assertNull(idle.generationId)
+            assertEquals(GenerationState.IDLE, idle.state)
+            assertTrue(idle.idleConfirmed)
+            assertTrue(events.none { it is VerifiedConversationEvent.MessageStatus || it is VerifiedConversationEvent.GenerationCancelled })
+            val refused = assertFailsWith<RemoteSessionException> {
+                repository.cancelGeneration(local, "native-turn", "stale-stop")
+            }
+            assertEquals("STALE_GENERATION", refused.code)
+        }
+    }
+
+    @Test fun `Codex 已建立数字和原生轮次映射时仍恢复匹配的历史终态`() = runTest {
+        var page = obj("cursor" to 1, "nextTurn" to 1, "hasMore" to false, "activeTurnId" to "native-turn",
+            "records" to listOf(numberedEvent(0, "turn/start"), numberedEvent(1, "step/start")))
+        val channel = CodexHistoryChannel { page }
+        withCodexRepository(channel) { repository ->
+            repository.timeline(local, PageRequest())
+            assertEquals("native-turn", repository.generationSnapshot.value.generationId)
+            assertEquals(GenerationState.RUNNING, repository.generationSnapshot.value.state)
+
+            page = endedNumberedHistory()
+            repository.timeline(local, PageRequest())
+            val terminal = repository.generationSnapshot.value
+            assertEquals("native-turn", terminal.generationId)
+            assertEquals(GenerationState.CANCELLED, terminal.state)
+            assertFalse(terminal.idleConfirmed)
+        }
+    }
+
+    @Test fun `Codex 空闲历史保留本机请求的原生身份等待`() = runTest {
+        val prompt = CompletableDeferred<JsonValue>()
+        val requested = CompletableDeferred<Unit>()
+        val interrupts = mutableListOf<String>()
+        val history = CodexHistoryChannel { history(null) }
+        val channel = object : RemoteRpcChannel by history {
+            override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue =
+                when (params.text("method").takeIf { method == "codex.app.call" }) {
+                    "thread/resume" -> obj()
+                    "turn/start" -> { requested.complete(Unit); prompt.await() }
+                    "turn/interrupt" -> obj().also { interrupts += checkNotNull(params.at("params")).requiredText("turnId") }
+                    else -> history.invoke(method, params, requestId, timeoutMs)
+                }
+        }
+        val repository = codexRepository(channel)
+        try {
+            val localRequest = checkNotNull(repository.submitMessage(local, OutgoingMessage(ClientMessageId("local-request"), "继续")).generationId)
+            requested.await()
+            val stopping = async { repository.cancelGeneration(local, localRequest, "stop-local-request") }
+            runCurrent()
+            repository.timeline(local, PageRequest())
+
+            val queued = repository.generationSnapshot.value
+            assertEquals(localRequest, queued.generationId)
+            assertEquals(GenerationState.QUEUED, queued.state)
+            assertFalse(queued.idleConfirmed)
+            assertFalse(stopping.isCompleted)
+            assertTrue(interrupts.isEmpty())
+
+            prompt.complete(obj("turn" to obj("id" to "actual-turn")))
+            assertEquals(CancelGenerationOutcome.OUTCOME_UNKNOWN, stopping.await().outcome)
+            assertEquals(listOf("actual-turn"), interrupts)
+        } finally {
+            repository.close()
         }
     }
 
@@ -86,6 +179,24 @@ class RemoteGenerationHistoryTest {
             assertFalse(repository.generationSnapshot.value.idleConfirmed)
         }
     }
+
+    private fun TestScope.codexRepository(channel: RemoteRpcChannel): RemoteConversationRepository {
+        val key = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(channel.scope.origin), "account", "host", BackendId("codex"), "workspace")
+        val workspace = RemoteWorkspace(AgentEndpoint(key, "工作区"), "/fixture", setOf(CODEX_HISTORY_TEST_THREAD))
+        return RemoteConversationRepository(CodexSessionCarrier(channel), workspace, backgroundScope, { local })
+    }
+
+    private fun endedNumberedHistory() = obj(
+        "cursor" to 3, "nextTurn" to 1, "hasMore" to false, "records" to listOf(
+            numberedEvent(0, "turn/start"), numberedEvent(1, "step/start"),
+            numberedEvent(2, "step/end"), numberedEvent(3, "turn/end", obj("kind" to "aborted")),
+        ),
+    )
+
+    private fun numberedEvent(seq: Int, type: String, reason: JsonValue? = null) = obj(
+        "type" to "event", "event" to obj("seq" to seq, "type" to type, "time" to (1000 + seq),
+            "data" to obj("turn" to 1, "reason" to reason)),
+    )
 
     private fun history(activeTurnId: String?) = obj(
         "cursor" to 1, "hasMore" to false, "records" to emptyList<Any>(), "activeTurnId" to activeTurnId,

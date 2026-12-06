@@ -41,12 +41,6 @@ internal class RemoteIdleHistory {
     data class Read(val order: Long, val generationId: String?, val state: GenerationState) {
         fun matches(activeId: String?, activeState: GenerationState): Boolean =
             generationId == activeId && state == activeState
-
-        /** 仅对账读取前后未变化的旧轮次，较早的宿主修订不能替换实时投影。 */
-        fun replacedBy(history: RemoteHistoryPage, activeId: String?, activeState: GenerationState, lastSeq: Long?): String? {
-            if (!matches(activeId, activeState) || (history.revision ?: return null) < (lastSeq ?: -1)) return null
-            return generationId?.takeUnless { it == history.activeGenerationId }
-        }
     }
 
     private var latestRead = 0L
@@ -56,9 +50,11 @@ internal class RemoteIdleHistory {
     fun begin(cursor: String?, generationId: String?, state: GenerationState): Read? =
         if (cursor == null) Read(++latestRead, generationId, state) else null
 
-    fun apply(read: Read, history: RemoteHistoryPage): Boolean {
-        if (read.order != latestRead) return false
-        val authoritative = history.activityKnown && history.revision != null
+    fun apply(read: Read, history: RemoteHistoryPage, activeId: String?, state: GenerationState, lastSeq: Long?): Boolean {
+        if (read.order != latestRead || !read.matches(activeId, state)) return false
+        val revision = history.revision
+        if (revision != null && lastSeq != null && revision < lastSeq) return false
+        val authoritative = history.activityKnown && revision != null
         confirmed = authoritative && history.activeGenerationId == null
         return authoritative
     }
