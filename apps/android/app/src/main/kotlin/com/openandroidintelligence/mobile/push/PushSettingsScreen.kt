@@ -199,7 +199,13 @@ internal fun NotificationPushSection(
     PushSection(PushKind.NOTIFICATION.titleRes, "push-notification", notification.enabled, editable, saveFailed, modifier,
         onEnabledChange = { update(notification.copy(enabled = it)) },
     ) {
-        ImmediateNotificationAppPickerEntry(notification.scope.packageIds, editable, presentation, saveFailed = appPickerSaveFailed) {
+        ImmediateNotificationAppPickerEntry(
+            notification.scope.packageIds,
+            editable,
+            presentation,
+            saveFailed = appPickerSaveFailed,
+            compactSurface = true,
+        ) {
             update(notification.copy(scope = notification.scope.copy(packageIds = it)))
         }
         PushFilterEditor(UiR.string.capability_push_keywords_hint, notification.scope.keywords, editable, "push-notification",

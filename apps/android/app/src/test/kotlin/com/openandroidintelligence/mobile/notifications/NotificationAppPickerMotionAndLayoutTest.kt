@@ -16,6 +16,8 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -23,10 +25,12 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
@@ -292,6 +296,31 @@ class NotificationAppPickerMotionAndLayoutTest {
             }
         }
         assertTextCompletelyVisible(context.getString(UiR.string.capability_push_phone_numbers_hint))
+    }
+
+    @Test
+    @Config(qualifiers = "en-w320dp-h640dp-160dpi")
+    fun `大字模式下胶囊输入框保留完成键盘动作并可收起焦点`() {
+        compose.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(baseDensity.density, fontScale = 2f)) {
+                MaterialTheme {
+                    PushFilterEditor(
+                        labelRes = UiR.string.capability_push_phone_numbers_hint,
+                        values = emptySet(),
+                        enabled = true,
+                        tagPrefix = "push-sms",
+                        onChange = {},
+                    )
+                }
+            }
+        }
+        val input = compose.onNodeWithTag("push-sms-input")
+        input.performClick().assertIsFocused()
+        input.performTextReplacement("10086")
+        assertEquals(ImeAction.Done, input.fetchSemanticsNode().config.getOrNull(SemanticsProperties.ImeAction))
+        input.performImeAction()
+        input.assertIsNotFocused()
     }
 
     private fun assertTextNotEllipsized(text: String) {

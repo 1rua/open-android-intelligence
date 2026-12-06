@@ -63,7 +63,7 @@ internal fun NotificationReadScopeInlineSection(presentation: SettingsPresentati
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        NotificationReadScopeEntry(presentation)
+        NotificationReadScopeEntry(presentation, compactSurface = true)
     }
 }
 
@@ -72,19 +72,19 @@ internal fun NotificationReadScopeInlineSection(presentation: SettingsPresentati
 internal fun NotificationReadConfiguration(presentation: SettingsPresentation) {
     SectionLabel(stringResource(UiR.string.capability_notification_read_scope))
     SettingsSectionCard {
-        NotificationReadScopeEntry(presentation)
+        NotificationReadScopeEntry(presentation, compactSurface = false)
     }
 }
 
 @Composable
-private fun NotificationReadScopeEntry(presentation: SettingsPresentation) {
+private fun NotificationReadScopeEntry(presentation: SettingsPresentation, compactSurface: Boolean) {
     val policy = NotificationControlRegistry.policyPort()
     val current by remember(policy) { policy.observe() }.collectAsState(initial = policy.snapshot())
     val scope = rememberCoroutineScope()
     val selected = current.packageIds.toSet()
     var saving by remember(policy) { mutableStateOf(false) }
     var saveFailed by remember(policy) { mutableStateOf(false) }
-    ImmediateNotificationAppPickerEntry(selected, current.installed && !saving, presentation, saveFailed) { next ->
+    ImmediateNotificationAppPickerEntry(selected, current.installed && !saving, presentation, saveFailed, compactSurface) { next ->
         if (saving) return@ImmediateNotificationAppPickerEntry
         val added = next - selected
         val removed = selected - next
