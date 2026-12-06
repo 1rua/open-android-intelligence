@@ -9,6 +9,7 @@ import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.PendingDelivery
 import com.openandroidintelligence.conversation.ports.PendingDeliveryState
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.gateway.remote.protocol.RemoteProtocolException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
@@ -46,6 +47,23 @@ private fun Exception.asUnsentSubmission(code: String) = RemoteSessionException(
 
 private val generationsHoldingQueue = setOf(GenerationState.RUNNING, GenerationState.QUEUED, GenerationState.OUTCOME_UNKNOWN)
 
+/** 历史恢复只处理已保留队首的开流失败，其他异常和取消由调用协程继续处理。 */
+internal suspend fun retryRecoveredDeliveries(retry: suspend () -> Unit) {
+    try {
+        retry()
+    } catch (failure: RemoteSessionException) {
+        if (!failure.isUnsentSubscription()) throw failure
+        val detail = failure.failure
+        val code = detail?.code?.takeIf { it.matches(subscriptionDiagnosticCode) } ?: failure.cause?.javaClass?.simpleName
+        GatewayLog.w("RemoteQueuedDelivery", "stage=queue.retry origin=${detail?.origin} code=$code")
+    }
+}
+
+private val subscriptionDiagnosticCode = Regex("[A-Za-z0-9_/-]{1,80}")
+
+private fun RemoteSessionException.isUnsentSubscription(): Boolean =
+    deliveryOutcome == RemoteDeliveryOutcome.NOT_SENT && code == SUBMISSION_NOT_SENT
+
 /** 调用方按会话持有队列锁，订阅失败时保留队首，附件准备失败时只结算该条。 */
 internal suspend fun drainRemoteDeliveryQueue(
     conversationId: String,
@@ -61,7 +79,7 @@ internal suspend fun drainRemoteDeliveryQueue(
             return
         } catch (failure: RemoteSessionException) {
             if (failure.deliveryOutcome != RemoteDeliveryOutcome.NOT_SENT) throw failure
-            if (failure.code == SUBMISSION_NOT_SENT) {
+            if (failure.isUnsentSubscription()) {
                 queue.restoreHead(next)
                 throw failure
             }

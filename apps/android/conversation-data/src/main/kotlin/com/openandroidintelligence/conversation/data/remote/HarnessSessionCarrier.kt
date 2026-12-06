@@ -402,7 +402,7 @@ internal fun harnessHistoryPage(result: JsonValue): RemoteHistoryPage {
     if (explicitField != null) {
         val activeTurnId = (explicitField as? JsonValue.JString)?.value?.takeIf { it.isNotBlank() }
         if (activeTurnId != null || explicitField is JsonValue.JNull) {
-            return base.copy(activeGenerationId = activeTurnId, activityKnown = true)
+            return base.copy(activeGenerationId = activeTurnId, activityKnown = true, explicitActiveGenerationId = activeTurnId)
         }
     }
     var openTurn: String? = null

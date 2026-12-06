@@ -133,6 +133,8 @@ data class RemoteHistoryPage(
     val historyAvailable: Boolean = true,
     /** 依赖归档补全的记录位置，以及其中可独立核验的原始正文。 */
     internal val codexArchiveFallbackRecords: Map<Int, JsonValue?> = emptyMap(),
+    /** 仅 Harness 首屏明确声明的活动轮次可接管中断身份。 */
+    internal val explicitActiveGenerationId: String? = null,
 )
 data class RemoteModelSelection(val key: ModelKey, val effortId: String? = null)
 data class RemoteModelCatalog(val models: List<SessionModelOption>,

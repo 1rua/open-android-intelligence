@@ -1,16 +1,25 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.ports.AgentMessageStatus
+import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
+import com.openandroidintelligence.conversation.ports.OutgoingMessage
 import com.openandroidintelligence.conversation.ports.PageRequest
+import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.remote.AgentEndpoint
 import com.openandroidintelligence.conversation.remote.BackendId
 import com.openandroidintelligence.conversation.remote.EndpointKey
 import com.openandroidintelligence.conversation.remote.RemoteLocalIds
 import com.openandroidintelligence.conversation.remote.RemoteServiceOrigin
+import com.openandroidintelligence.gateway.diagnostics.GatewayLog
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcFailureOrigin
 import com.openandroidintelligence.gateway.schema.JsonValue
+import kotlin.test.assertFailsWith
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -46,7 +55,7 @@ class HarnessGenerationHistoryTest {
         withRepository(host) { repository ->
             startLiveTurn(repository, host)
             host.history = {
-                obj("cursor" to 2, "records" to listOf(turnRecord(2, "end", "old-turn", "interrupted")))
+                obj("cursor" to 2, "records" to listOf(turnRecord(2, "end", "old-turn", "aborted")))
             }
             repository.timeline(conversationId, PageRequest())
 
@@ -57,7 +66,7 @@ class HarnessGenerationHistoryTest {
         }
     }
 
-    @Test fun `在途旧空闲历史不能清除后来收到的活跃轮次`() = runTest {
+    @Test fun `在途旧首屏不能替换后来收到的活跃轮次`() = runTest {
         val host = Host()
         withRepository(host) { repository ->
             startLiveTurn(repository, host)
@@ -69,7 +78,7 @@ class HarnessGenerationHistoryTest {
             host.emit(turnRecord(2, "end", "old-turn", "done"))
             host.emit(turnRecord(3, "start", "new-turn"))
             runCurrent()
-            pending.complete(idlePage(2, turnRecord(2, "end", "old-turn", "done")))
+            pending.complete(activePage(2, "stale-turn", turnRecord(2, "end", "old-turn", "done")))
             read.await()
 
             val running = repository.generationSnapshot.value
@@ -77,6 +86,135 @@ class HarnessGenerationHistoryTest {
             assertEquals("new-turn", running.generationId)
             assertFalse(running.idleConfirmed)
         }
+    }
+
+    @Test fun `确认空闲后无终态的本机轮次不遮蔽下一远端轮次通知`() = runTest {
+        val host = Host()
+        val events = mutableListOf<VerifiedConversationEvent>()
+        withRepository(host, events) { repository ->
+            acceptLocalTurn(repository, host)
+            host.history = { idlePage(1) }
+            repository.timeline(conversationId, PageRequest())
+            assertTrue(repository.generationSnapshot.value.idleConfirmed)
+
+            host.emit(turnRecord(2, "start", "remote-turn"))
+            host.emit(turnRecord(3, "end", "remote-turn", "done"))
+            runCurrent()
+
+            val statuses = events.filterIsInstance<VerifiedConversationEvent.MessageStatus>()
+            assertEquals(listOf(AgentMessageStatus.DELIVERED), statuses.filter { it.clientMessageId == localClient }.map { it.status })
+            assertTrue(events.none { it is VerifiedConversationEvent.GenerationCancelled })
+            assertEquals(AgentMessageStatus.COMPLETED, statuses.single { it.generationId == "remote-turn" }.status)
+        }
+    }
+
+    @Test fun `迟到的本机取消回执仅结算原轮次`() = runTest {
+        val host = Host()
+        val events = mutableListOf<VerifiedConversationEvent>()
+        withRepository(host, events) { repository ->
+            acceptLocalTurn(repository, host)
+            repository.timeline(conversationId, PageRequest())
+            host.emit(turnRecord(2, "start", "remote-turn"))
+            host.emit(turnRecord(3, "end", "old-turn", "aborted"))
+            runCurrent()
+
+            assertEquals("old-turn", events.filterIsInstance<VerifiedConversationEvent.GenerationCancelled>().single().generationId)
+            assertEquals("remote-turn", repository.generationSnapshot.value.generationId)
+            assertEquals(GenerationState.RUNNING, repository.generationSnapshot.value.state)
+            host.emit(turnRecord(4, "end", "remote-turn", "done"))
+            runCurrent()
+            assertEquals(AgentMessageStatus.COMPLETED, events.filterIsInstance<VerifiedConversationEvent.MessageStatus>()
+                .single { it.generationId == "remote-turn" }.status)
+        }
+    }
+
+    @Test fun `权威首屏收口旧轮后只能用新活动轮次中断会话`() = runTest {
+        val host = Host()
+        val events = mutableListOf<VerifiedConversationEvent>()
+        withRepository(host, events) { repository ->
+            acceptLocalTurn(repository, host)
+            host.history = { activePage(2, "remote-turn", turnRecord(2, "end", "old-turn", "done")) }
+            repository.timeline(conversationId, PageRequest())
+
+            val stale = assertFailsWith<RemoteSessionException> { repository.cancelGeneration(conversationId, "old-turn", "stop-old") }
+            assertEquals("STALE_GENERATION", stale.code)
+            assertEquals(0, host.cancelCalls)
+            assertEquals(AgentMessageStatus.COMPLETED, events.filterIsInstance<VerifiedConversationEvent.MessageStatus>()
+                .last { it.clientMessageId == localClient }.status)
+            assertEquals("remote-turn", repository.generationSnapshot.value.generationId)
+            assertEquals(GenerationState.RUNNING, repository.generationSnapshot.value.state)
+            repository.cancelGeneration(conversationId, "remote-turn", "stop-current")
+            assertEquals(1, host.cancelCalls)
+        }
+    }
+
+    @Test fun `首屏收口旧轮时保留较新本机提交的终态关联`() = runTest {
+        val host = Host()
+        val events = mutableListOf<VerifiedConversationEvent>()
+        withRepository(host, events) { repository ->
+            acceptLocalTurn(repository, host)
+            val laterClient = ClientMessageId("later-request")
+            host.promptTurn = "later-turn"
+            repository.submitMessage(conversationId, OutgoingMessage(laterClient, "later"))
+            runCurrent()
+            host.history = { activePage(2, "later-turn") }
+            repository.timeline(conversationId, PageRequest())
+            host.emit(turnRecord(2, "start", "later-turn"))
+            host.emit(turnRecord(3, "end", "later-turn", "done"))
+            runCurrent()
+
+            val statuses = events.filterIsInstance<VerifiedConversationEvent.MessageStatus>()
+            assertEquals(listOf(AgentMessageStatus.DELIVERED), statuses.filter { it.clientMessageId == localClient }.map { it.status })
+            assertEquals(listOf(AgentMessageStatus.DELIVERED, AgentMessageStatus.COMPLETED),
+                statuses.filter { it.clientMessageId == laterClient }.map { it.status })
+        }
+    }
+
+    @Test fun `历史恢复重开订阅失败时保留附件队首并记录传输错误`() = runTest {
+        val host = Host()
+        val logs = mutableListOf<String>()
+        val previousSink = GatewayLog.sink
+        GatewayLog.sink = { _, message -> logs += message }
+        try {
+            withRepository(host) { repository ->
+                acceptLocalTurn(repository, host)
+                val attachment = OutgoingMessage(ClientMessageId("with-attachment"), "attachment", listOf("draft"),
+                    delivery = MessageDeliveryMode.QUEUE)
+                val later = OutgoingMessage(ClientMessageId("later"), "later", delivery = MessageDeliveryMode.QUEUE)
+                for (message in listOf(attachment, later)) repository.submitMessage(conversationId, message)
+                host.history = {
+                    host.endFollow()
+                    runCurrent()
+                    host.openFailure = RemoteRpcException("TRANSPORT_CLOSED", origin = RemoteRpcFailureOrigin.LOCAL_TRANSPORT)
+                    idlePage(1)
+                }
+                repository.timeline(conversationId, PageRequest())
+                runCurrent()
+
+                assertEquals(listOf(localClient.value), host.prompts)
+                assertEquals(listOf(attachment.clientMessageId, later.clientMessageId),
+                    repository.pendingDeliveries(conversationId).map { it.clientMessageId })
+                assertTrue(logs.any { "stage=queue.retry" in it && "code=TRANSPORT_CLOSED" in it })
+                host.openFailure = null
+                host.promptTurn = "next-turn"
+                repository.retryPendingDeliveries(conversationId)
+                runCurrent()
+                assertEquals(listOf(localClient.value, attachment.clientMessageId.value), host.prompts)
+                assertEquals(listOf(later.clientMessageId), repository.pendingDeliveries(conversationId).map { it.clientMessageId })
+            }
+        } finally {
+            GatewayLog.sink = previousSink
+        }
+    }
+
+    private suspend fun TestScope.acceptLocalTurn(repository: RemoteConversationRepository, host: Host) {
+        repository.submitMessage(conversationId, OutgoingMessage(localClient, "original"))
+        runCurrent()
+        // Harness 的受理回执可不带原生轮次，随后由实时开始帧确认。
+        host.emit(turnRecord(1, "start", "old-turn"))
+        runCurrent()
+        assertEquals("old-turn", repository.generationSnapshot.value.generationId)
+        assertEquals(GenerationState.RUNNING, repository.generationSnapshot.value.state)
     }
 
     private suspend fun TestScope.startLiveTurn(repository: RemoteConversationRepository, host: Host) {
@@ -87,10 +225,14 @@ class HarnessGenerationHistoryTest {
         assertEquals("old-turn", repository.generationSnapshot.value.generationId)
     }
 
-    private suspend fun TestScope.withRepository(host: Host, test: suspend (RemoteConversationRepository) -> Unit) {
+    private suspend fun TestScope.withRepository(
+        host: Host, events: MutableList<VerifiedConversationEvent> = mutableListOf(), test: suspend (RemoteConversationRepository) -> Unit,
+    ) {
         val key = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(host.scope.origin), "account", "host", BackendId("harness"), "workspace")
         val workspace = RemoteWorkspace(AgentEndpoint(key, "工作区"), "/fixture", setOf(sessionId))
-        val repository = RemoteConversationRepository(HarnessSessionCarrier(host), workspace, backgroundScope, { conversationId })
+        val repository = RemoteConversationRepository(HarnessSessionCarrier(host), workspace, backgroundScope, { conversationId },
+            attachmentContent = { _, _ -> listOf(obj("type" to "resource_link", "uri" to "file:attachment")) },
+            onEvent = { _, event -> events += event })
         try {
             test(repository)
         } finally {
@@ -104,18 +246,46 @@ class HarnessGenerationHistoryTest {
         override val events = MutableSharedFlow<RemoteRpcEvent>()
         private lateinit var followId: String
         var history: suspend () -> JsonValue = { idlePage(0) }
+        var openFailure: RemoteRpcException? = null
+        var promptTurn: String? = null
+        var cancelCalls = 0
+        val prompts = mutableListOf<String>()
 
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue = when (method) {
             "harness.remote.stream.open" -> obj("ok" to true).also {
-                if (params.text("endpoint") == "session/follow") followId = params.requiredText("streamId")
+                if (params.text("endpoint") == "session/follow") {
+                    openFailure?.let { failure -> throw failure }
+                    followId = params.requiredText("streamId")
+                }
             }
             "harness.remote.stream.close" -> obj("ok" to true)
-            "harness.remote.call" -> {
-                assertEquals("session/page", params.text("endpoint"))
-                assertEquals(sessionId, params.at("payload")?.at("args")?.at("request")?.at("address")?.text("sessionId"))
-                obj("ok" to true, "value" to history())
-            }
+            "harness.remote.call" -> obj("ok" to true, "value" to call(params))
             else -> error("UNEXPECTED_HARNESS_RPC:$method")
+        }
+
+        private suspend fun call(params: JsonValue): JsonValue {
+            val request = checkNotNull(params.at("payload")?.at("args")?.at("request"))
+            return when (val endpoint = params.text("endpoint")) {
+                "session/page" -> {
+                    assertEquals(sessionId, request.at("address")?.text("sessionId"))
+                    history()
+                }
+                "session/prompt" -> {
+                    assertEquals(sessionId, request.text("sessionId"))
+                    prompts += request.requiredText("requestId")
+                    promptTurn?.let { obj("accepted" to true, "generationId" to it) } ?: obj("accepted" to true)
+                }
+                "session/cancel" -> {
+                    assertEquals(sessionId, request.text("sessionId"))
+                    cancelCalls++
+                    obj()
+                }
+                else -> error("UNEXPECTED_HARNESS_ENDPOINT:$endpoint")
+            }
+        }
+
+        suspend fun endFollow() {
+            events.emit(RemoteRpcEvent("harness.remote.stream.closed", obj("streamId" to followId, "reason" to "completed")))
         }
 
         suspend fun emit(frame: JsonValue) {
@@ -128,9 +298,12 @@ class HarnessGenerationHistoryTest {
     private companion object {
         const val sessionId = "harness-generation-history"
         val conversationId = RemoteLocalIds.encode(sessionId)
+        val localClient = ClientMessageId("local-request")
 
-        fun idlePage(cursor: Long, vararg records: JsonValue) =
-            obj("cursor" to cursor, "records" to records.toList(), "activeTurnId" to null)
+        fun idlePage(cursor: Long, vararg records: JsonValue) = activePage(cursor, null, *records)
+
+        fun activePage(cursor: Long, turnId: String?, vararg records: JsonValue) =
+            obj("cursor" to cursor, "records" to records.toList(), "activeTurnId" to turnId)
 
         fun turnRecord(seq: Long, phase: String, id: String, reason: String? = null) = obj(
             "type" to "event", "event" to obj("seq" to seq, "type" to "turn/$phase", "time" to (1000 + seq),

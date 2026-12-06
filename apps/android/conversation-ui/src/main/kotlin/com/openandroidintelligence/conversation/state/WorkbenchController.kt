@@ -6073,7 +6073,8 @@ class WorkbenchController(
         val observation = (repository as? GenerationTracker)?.historyObservation(threadId)
         val id = observation?.generationId
         return selectHistoryGeneration(current, observation?.state.takeUnless { isRetiredProgress(threadId, id) },
-            id?.let { finishedGenerations[threadId to it] }, hasStreaming && !hasUnconfirmedCancellation(threadId))
+            id?.let { finishedGenerations[threadId to it] }, hasStreaming && !hasUnconfirmedCancellation(threadId),
+            awaitingSameCancellation = hasUnconfirmedCancellation(threadId) && id == observedTurn(threadId))
     }
 
     /** 本地完整历史可先显示。在线冷切换时，部分缓存先并入时间线，等待远端历史。 */
@@ -7226,7 +7227,6 @@ class WorkbenchController(
         const val MAX_PROVISIONAL_GENERATION_ALIASES = 512
     }
 }
-
 
 /** 账号拒绝与设备连接撤销都停止当前订阅；不会在界面层清空账号或凭据。 */
 private fun remoteObservationExpired(failure: Throwable): Boolean = failure is RemoteRpcException &&

@@ -54,6 +54,8 @@ class RemoteConversationRepository(
     ) {
         var generation = requestGeneration
         var cancelledBeforeDispatch = false
+        // 已退出活跃跟踪，只保留对原轮次迟到终态的关联。
+        var awaitingTerminalEvidence = false
         fun undispatchedAttachmentClientId(): ClientMessageId? =
             message.clientMessageId.takeIf { cancelledBeforeDispatch && message.attachmentIds.isNotEmpty() }
         fun eventId(phase: String, client: ClientMessageId = message.clientMessageId) = "$phase:${client.value}:$attemptId"
@@ -383,37 +385,36 @@ class RemoteConversationRepository(
             synchronized(target) {
                 target.replayTimelinePage(history, mediaRead, page.cursor, carrier.backend != "codex", evidence, idleRead)
             }.also { result ->
-                result.recovered?.ended?.let { ended ->
-                    recordTurnEnd(conversationId, target, ended)
-                    settleFollowTurnEnd(conversationId, target, ended)
-                }
+                result.recovered?.let { reconcileHistoryTurn(conversationId, target, it) }
                 activeConversationChanged()
             }
         }
-        if (replay.recovered != null) scope.launch { retryPendingDeliveries(conversationId) }
+        if (replay.recovered != null) scope.launch { retryRecoveredDeliveries { retryPendingDeliveries(conversationId) } }
         val snapshot = RemoteReconciliationSnapshot(history.activeGenerationId, history.activityKnown, replay.messages)
-        if (shouldNotify) notifyTimelineSnapshot(conversationId, target, history, snapshot, prepared)
+        history.publishReconciledSnapshot(shouldNotify, { hasPendingTurns(conversationId) }, target) {
+            if (prepareTimelineSnapshot != null) prepared?.invoke(snapshot)
+            else onTimelineSnapshot(workspace.endpoint.key, conversationId, snapshot)
+        }
         return replay.page to snapshot
+    }
+
+    private suspend fun reconcileHistoryTurn(id: String, target: RemoteTimelineProjection, recovered: RecoveredGeneration) {
+        val ended = recovered.ended
+        if (ended != null) {
+            recordTurnEnd(id, target, ended)
+            return settleFollowTurnEnd(id, target, ended)
+        }
+        val turns = pending[id] ?: return
+        synchronized(turns) {
+            val retired = synchronized(target) { turns.values.filter { target.resolveGeneration(it.generation) == recovered.generationId } }
+            retired.forEach { it.awaitingTerminalEvidence = true }
+        }
     }
 
     /** 装配同一工作区的镜像后，再通过此仓储读取远端历史。 */
     fun bindCodexArchiveEvidence(reader: suspend (String, Set<String>) -> CodexArchiveEvidence) {
         check(codexArchiveEvidence == null) { "REMOTE_CODEX_ARCHIVE_EVIDENCE_ALREADY_BOUND" }
         codexArchiveEvidence = reader
-    }
-
-    private fun notifyTimelineSnapshot(
-        id: String,
-        target: RemoteTimelineProjection,
-        history: RemoteHistoryPage,
-        snapshot: RemoteReconciliationSnapshot,
-        prepared: ((RemoteReconciliationSnapshot) -> Unit)?,
-    ) {
-        val hasPending = hasPendingTurns(id)
-        val state = synchronized(target) { target.generationState }
-        val authoritative = (history.revision != null && history.activityKnown) || history.activeGenerationId != null
-        if (hasPending || (!authoritative && state in setOf(GenerationState.QUEUED, GenerationState.RUNNING))) return
-        if (prepareTimelineSnapshot != null) prepared?.invoke(snapshot) else onTimelineSnapshot(workspace.endpoint.key, id, snapshot)
     }
 
     private suspend fun ensureFollow(id: String, allowHistoryWithoutFollow: Boolean = false) {
@@ -596,15 +597,14 @@ class RemoteConversationRepository(
         val request = target.clientRequestId ?: return
         val turns = pending[id] ?: return
         synchronized(turns) {
-            val turn = turns[request] ?: return
+            val turn = turns[request]?.takeUnless { it.awaitingTerminalEvidence } ?: return
             target.generationId?.let { turn.generation = it }
         }
     }
 
-    private fun hasPendingTurns(id: String): Boolean {
-        val turns = pending[id] ?: return false
-        return synchronized(turns) { turns.isNotEmpty() }
-    }
+    private fun hasPendingTurns(id: String): Boolean = pending[id]?.let { turns ->
+        synchronized(turns) { turns.values.any { !it.awaitingTerminalEvidence } }
+    } == true
 
     private suspend fun publish(id: String, event: VerifiedConversationEvent) {
         current()

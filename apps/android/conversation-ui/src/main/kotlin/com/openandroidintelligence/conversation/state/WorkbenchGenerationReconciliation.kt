@@ -154,13 +154,19 @@ internal fun GenerationState.preservesOutcomeWhenTrackerIsIdle(awaitingCancel: B
 
 internal fun selectHistoryGeneration(
     current: GenerationState, tracked: GenerationState?, terminal: GenerationState?, hasStreaming: Boolean,
+    awaitingSameCancellation: Boolean,
 ): GenerationState = when {
     terminal != null -> terminal
     current.isTurnTerminal() || current == GenerationState.CANCEL_REQUESTED -> current
+    current.keepsUnconfirmedStop(awaitingSameCancellation, tracked) -> current
     tracked != null && !tracked.isIdleOrTerminal() -> tracked
     hasStreaming && current != GenerationState.OUTCOME_UNKNOWN -> GenerationState.RUNNING
     else -> current
 }
+
+/** 本地历史仍可读到停止前的同轮状态，等待宿主补回结果。 */
+private fun GenerationState.keepsUnconfirmedStop(sameTurn: Boolean, tracked: GenerationState?): Boolean =
+    this == GenerationState.OUTCOME_UNKNOWN && sameTurn && tracked?.isTurnProgress() == true
 
 private fun GenerationState.isIdleOrTerminal(): Boolean = this == GenerationState.IDLE || isTurnTerminal()
 

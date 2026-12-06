@@ -179,10 +179,20 @@ class WorkbenchGenerationConvergenceTest {
             runCurrent()
             assertEquals(GenerationState.CANCEL_REQUESTED, controller.state.value.generation)
 
-            host.onTimelineRead = { host.setGeneration(null, GenerationState.IDLE, idleConfirmed = true) }
+            val reading = CompletableDeferred<Unit>()
+            val history = CompletableDeferred<Unit>()
+            host.onTimelineRead = {
+                reading.complete(Unit)
+                history.await()
+                host.setGeneration(null, GenerationState.IDLE, idleConfirmed = true)
+            }
             cancel.complete(CancelGenerationResult(CancelGenerationOutcome.OUTCOME_UNKNOWN))
             runCurrent()
+            assertTrue(reading.isCompleted)
+            assertEquals(GenerationState.OUTCOME_UNKNOWN, controller.state.value.generation)
 
+            history.complete(Unit)
+            runCurrent()
             assertEquals(listOf("turn-a"), host.cancellations)
             assertEquals(GenerationState.IDLE, controller.state.value.generation)
             controller.editDraft("下一条消息")
@@ -383,7 +393,7 @@ class WorkbenchGenerationConvergenceTest {
         override val generationId = MutableStateFlow<String?>(null)
         override val generationSnapshot = MutableStateFlow(GenerationSnapshot(null, GenerationState.IDLE, thread.value))
         var timeline = emptyList<TimelineMessage>()
-        var onTimelineRead: (() -> Unit)? = null
+        var onTimelineRead: (suspend () -> Unit)? = null
         var commit: CompletableDeferred<Unit>? = null
         var cancelReply: CompletableDeferred<CancelGenerationResult>? = null
         val cancellations = mutableListOf<String>()

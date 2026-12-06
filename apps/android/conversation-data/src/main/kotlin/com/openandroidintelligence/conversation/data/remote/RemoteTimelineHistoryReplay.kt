@@ -19,8 +19,17 @@ internal data class ReplayedRemoteTimeline(
 )
 
 internal data class RecoveredGeneration(
-    val ended: RemoteFollowTurnEnd?, val events: List<VerifiedConversationEvent>,
+    val generationId: String, val ended: RemoteFollowTurnEnd?, val events: List<VerifiedConversationEvent>,
 )
+
+internal fun RemoteHistoryPage.publishReconciledSnapshot(
+    enabled: Boolean, hasPending: () -> Boolean, target: RemoteTimelineProjection, publish: () -> Unit,
+) {
+    if (!enabled || hasPending()) return
+    val state = synchronized(target) { target.generationState }
+    val authoritative = (revision != null && activityKnown) || activeGenerationId != null
+    if (authoritative || state !in setOf(GenerationState.QUEUED, GenerationState.RUNNING)) publish()
+}
 
 /** 同会话的镜像证据，正文候选由调用方核验身份和可见性。 */
 data class CodexArchiveEvidence(
@@ -64,7 +73,7 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
         latestTurnNumber = history.latestTurnNumber.takeIf { history.activityKnown && firstPage },
     ).filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().forEach { acceptedPageIds += it.message.id }
     val recovered = generationRead?.takeIf { idleHistory.apply(it, history) }
-        ?.let { reconcileHarnessIdle(it, history, mediaRead) }
+        ?.let { reconcileHarnessActivity(it, history, mediaRead) }
     recovered?.events?.forEach { recordPageVisibility(it, acceptedPageIds, retractions) }
 
     val pageIds = acceptedPageIds + history.records.flatMap { durableMessageIds(it) }

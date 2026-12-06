@@ -41,6 +41,12 @@ internal class RemoteIdleHistory {
     data class Read(val order: Long, val generationId: String?, val state: GenerationState) {
         fun matches(activeId: String?, activeState: GenerationState): Boolean =
             generationId == activeId && state == activeState
+
+        /** 仅对账读取前后未变化的旧轮次，较早的宿主修订不能替换实时投影。 */
+        fun replacedBy(history: RemoteHistoryPage, activeId: String?, activeState: GenerationState, lastSeq: Long?): String? {
+            if (!matches(activeId, activeState) || (history.revision ?: return null) < (lastSeq ?: -1)) return null
+            return generationId?.takeUnless { it == history.activeGenerationId }
+        }
     }
 
     private var latestRead = 0L
@@ -52,8 +58,9 @@ internal class RemoteIdleHistory {
 
     fun apply(read: Read, history: RemoteHistoryPage): Boolean {
         if (read.order != latestRead) return false
-        confirmed = history.activityKnown && history.revision != null && history.activeGenerationId == null
-        return confirmed
+        val authoritative = history.activityKnown && history.revision != null
+        confirmed = authoritative && history.activeGenerationId == null
+        return authoritative
     }
 }
 
@@ -62,6 +69,10 @@ internal fun RemoteTimelineProjection.generationSnapshot(conversationId: String)
     return GenerationSnapshot(turnId, generationState, conversationId, turnId?.let(::terminal)?.failure,
         idleConfirmed = turnId == null && generationState == GenerationState.IDLE && idleHistory.confirmed)
 }
+
+/** 推断出的活动身份不能替换中断目标，但明确的旧轮结束记录仍可结算。 */
+internal fun RemoteHistoryPage.canReconcileHarnessTurn(end: JsonValue?): Boolean =
+    end != null || activeGenerationId == null || explicitActiveGenerationId != null
 
 /** 历史结束记录须和实时投影使用同一轮次身份及可见性规则。 */
 internal fun RemoteHistoryPage.harnessTurnEnd(matches: (String) -> Boolean): JsonValue? =
@@ -72,6 +83,10 @@ internal fun RemoteHistoryPage.harnessTurnEnd(matches: (String) -> Boolean): Jso
         val id = data.text("turnId") ?: data.number("turn")?.toString() ?: return@firstNotNullOfOrNull null
         event.takeIf { matches(id) && !RemoteBodyVisibility.isHidden(record) && !RemoteBodyVisibility.isHidden(event) }
     }
+
+/** 宿主的 aborted 与 cancelled 使用同一个取消回执。 */
+internal fun JsonValue.normalizedTurnEndKind(): String? =
+    text("kind").let { kind -> if (kind == "aborted") "cancelled" else kind }
 
 internal fun RemoteTimelineProjection.TerminalReceipt.toRemoteTurnEvent(conversationId: String): VerifiedConversationEvent? =
     when (state) {
