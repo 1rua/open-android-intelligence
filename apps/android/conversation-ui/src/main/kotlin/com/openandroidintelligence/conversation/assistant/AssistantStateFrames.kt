@@ -30,10 +30,10 @@ object AssistantStateFrames {
         val candidates = AssistantWireBudget.prepareTimelineEntries(recent, protectedMessageId)
             .map { it.toDto() }
         val prepared = AssistantWireBudget.applyFileChangesBudget(state.copy(timeline = candidates))
-        // 正文、审批和回执先使用原有预算，再用实际剩余空间附带图片。
-        val projected = projectFrame(prepared, entries.size, protectedMessageId, MAX_JSON_CHARS)
-        val previews = if (includePreviews) AssistantAttachmentPreviewFrame.select(projected, recent, composerPreview) else emptyMap()
-        return messageWithinBudget(token, projected, MAX_MESSAGE_BYTES, previews) ?: fallback(token, state, entries.isNotEmpty())
+        val previews = if (includePreviews) AssistantAttachmentPreviewFrame.select(prepared, recent, composerPreview) else emptyMap()
+        val projected = projectFrame(prepared, entries.size, protectedMessageId, previews)
+        val visiblePreviews = AssistantAttachmentPreviewFrame.forVisibleRows(projected, previews)
+        return messageWithinBudget(token, projected, MAX_MESSAGE_BYTES, visiblePreviews) ?: fallback(token, state, entries.isNotEmpty())
     }
 
     private fun recentWindow(entries: List<TimelineEntry>, protectedMessageId: String?): List<TimelineEntry> {
@@ -44,16 +44,17 @@ object AssistantStateFrames {
     }
 
     private fun projectFrame(
-        state: AssistantStateDto, originalRowCount: Int, protectedMessageId: String?, maxChars: Int,
+        state: AssistantStateDto, originalRowCount: Int, protectedMessageId: String?, previews: Map<String, ByteArray>,
     ): AssistantStateDto {
-        val base = fitBase(state.withoutProjectedContent(), maxChars)
-        val selection = FrameSelection(state, maxChars - reservedLength(base))
+        val base = fitBase(state.withoutProjectedContent(), MAX_JSON_CHARS)
+        val selection = FrameSelection(state, MAX_JSON_CHARS - reservedLength(base))
         selection.retainRequiredRows(protectedMessageId)
 
         // 待答问卷与审批、实时正文共用优先额度，历史内容随后填充。
         val (activeQuestions, historicalQuestions) = state.agentQuestions.partition { !it.isHistorical() }
         val active = selection.retainQuestions(activeQuestions)
         selection.retainNewestRow()
+        selection.reserveRecentImagePreviews(base.attachments, previews)
         selection.retainFileSummaries()
         selection.retainHistoryRows()
         selection.fillHistorySummaryPreviews()
@@ -185,6 +186,18 @@ private class FrameSelection(
 
     fun retainNewestRow() {
         if (rows.isNotEmpty() && selected[rows.lastIndex] == null) retainRow(rows.lastIndex)
+    }
+
+    /** 正在生成的回复与控制项先分配，再为草稿和最近的已发图片预留传输空间。 */
+    fun reserveRecentImagePreviews(drafts: List<AssistantAttachmentDto>, previews: Map<String, ByteArray>) {
+        if (previews.isEmpty()) return
+        val imageIndex = rows.indexOfLast { row -> row.attachments.any { it.draftId in previews } }
+        val recentImageRow = if (imageIndex < 0) null else {
+            if (selected[imageIndex] == null) retainRow(imageIndex)
+            selected[imageIndex]
+        }
+        val ids = (drafts + recentImageRow?.attachments.orEmpty()).filter { it.isImage }.mapTo(mutableSetOf()) { it.draftId }
+        remaining -= AssistantAttachmentPreviewFrame.reservedJsonChars(previews, ids, remaining)
     }
 
     fun retainHistoryRows() {

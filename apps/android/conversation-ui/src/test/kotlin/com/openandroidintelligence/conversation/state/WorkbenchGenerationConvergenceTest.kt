@@ -38,6 +38,28 @@ class WorkbenchGenerationConvergenceTest {
         }
     }
 
+    @Test fun `停止遇到尚未核实的空闲状态时主动对账且不误发取消`() = runTest {
+        val host = Host()
+        val controller = openWorkbench(host)
+        try {
+            host.setGeneration("turn-a", GenerationState.RUNNING)
+            runCurrent()
+            host.setGeneration(null, GenerationState.IDLE)
+            runCurrent()
+            assertEquals(UnifiedComposerPrimaryMode.STOP, controller.primaryAction())
+
+            host.onTimelineRead = { host.setGeneration(null, GenerationState.IDLE, idleConfirmed = true) }
+            controller.stopGeneration()
+            runCurrent()
+
+            assertEquals(GenerationState.IDLE, controller.state.value.generation)
+            assertEquals(UnifiedComposerPrimaryMode.VOICE, controller.primaryAction())
+            assertTrue(host.cancellations.isEmpty())
+        } finally {
+            controller.close()
+        }
+    }
+
     @Test fun `工具完成不结束轮次且等待持久化时清除活动身份不丢失最终回执`() = runTest {
         val host = Host()
         val controller = openWorkbench(host)
@@ -140,6 +162,31 @@ class WorkbenchGenerationConvergenceTest {
             assertEquals(GenerationState.IDLE, controller.state.value.generation)
             assertEquals(UnifiedComposerPrimaryMode.VOICE, controller.primaryAction())
             assertNull(controller.state.value.notice)
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test fun `停止受理回执不含终态时立即读取宿主状态恢复发送`() = runTest {
+        val host = Host()
+        val cancel = CompletableDeferred<CancelGenerationResult>()
+        host.cancelReply = cancel
+        val controller = openWorkbench(host)
+        try {
+            host.setGeneration("turn-a", GenerationState.RUNNING)
+            runCurrent()
+            controller.stopGeneration()
+            runCurrent()
+            assertEquals(GenerationState.CANCEL_REQUESTED, controller.state.value.generation)
+
+            host.onTimelineRead = { host.setGeneration(null, GenerationState.IDLE, idleConfirmed = true) }
+            cancel.complete(CancelGenerationResult(CancelGenerationOutcome.OUTCOME_UNKNOWN))
+            runCurrent()
+
+            assertEquals(listOf("turn-a"), host.cancellations)
+            assertEquals(GenerationState.IDLE, controller.state.value.generation)
+            controller.editDraft("下一条消息")
+            assertEquals(UnifiedComposerPrimaryMode.SEND, controller.primaryAction())
         } finally {
             controller.close()
         }
@@ -336,6 +383,7 @@ class WorkbenchGenerationConvergenceTest {
         override val generationId = MutableStateFlow<String?>(null)
         override val generationSnapshot = MutableStateFlow(GenerationSnapshot(null, GenerationState.IDLE, thread.value))
         var timeline = emptyList<TimelineMessage>()
+        var onTimelineRead: (() -> Unit)? = null
         var commit: CompletableDeferred<Unit>? = null
         var cancelReply: CompletableDeferred<CancelGenerationResult>? = null
         val cancellations = mutableListOf<String>()
@@ -360,7 +408,10 @@ class WorkbenchGenerationConvergenceTest {
             ConversationPage(emptyList(), null)
         override suspend fun createConversation(scope: ConversationScope, clientConversationId: String) =
             Conversation(thread, "", 0)
-        override suspend fun timeline(conversationId: String, page: PageRequest) = TimelinePage(timeline, null)
+        override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage {
+            onTimelineRead?.invoke()
+            return TimelinePage(timeline, null)
+        }
         override suspend fun submitMessage(message: OutgoingMessage) =
             MessageAcceptance(message.clientMessageId.value, message.clientMessageId.value, authoritative = false)
         override suspend fun submitBatch(batch: MessageBatch): BatchAcceptance = error("UNEXPECTED_BATCH")

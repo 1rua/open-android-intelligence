@@ -84,6 +84,28 @@ class AssistantAttachmentPreviewFrameTest {
     }
 
     @Test
+    fun recentImageKeepsItsThumbnailWhenPlainHistoryFillsTheFrame() {
+        val text = "答".repeat(AssistantWireBudget.MAX_TEXT_CHARS)
+        val older = List(6) { index -> TimelineEntry("old-$index", "assistant", text, false, index.toLong(), false, null) }
+        val thumbnail = ByteArray(AssistantAttachmentPreviewFrame.MAX_THUMBNAIL_BYTES) { 42 }
+        val image = timelineImage("accepted-image", thumbnail, text)
+        val live = TimelineEntry("live", "assistant", "新回复", false, 9L, false, null, isStreaming = true)
+        val state = AssistantStateDto(sessionId = "session", sessionReady = true)
+        val frame = requireNotNull(AssistantStateFrames.build("token", state, older + image + live, live.key))
+        try {
+            val decoded = requireNotNull(decodeState(requireNotNull(frame.data.getString("state"))))
+            assertEquals(image.text, decoded.timeline.single { it.id == image.key }.text)
+            assertEquals(live.text, decoded.timeline.last().text)
+            assertTrue(decoded.timelineTruncated)
+            val previews = AssistantAttachmentPreviewFrame.read(frame.data, setOf("accepted-image"))
+            assertArrayEquals(thumbnail, previews["accepted-image"])
+            assertTrue(AssistantStateFrames.fits(frame))
+        } finally {
+            frame.recycle()
+        }
+    }
+
+    @Test
     fun unsharedFramesAndRawImageBytesAreOmitted() {
         val thumbnail = byteArrayOf(1, 2, 3)
         val oversized = ByteArray(AssistantAttachmentPreviewFrame.MAX_THUMBNAIL_BYTES + 1)

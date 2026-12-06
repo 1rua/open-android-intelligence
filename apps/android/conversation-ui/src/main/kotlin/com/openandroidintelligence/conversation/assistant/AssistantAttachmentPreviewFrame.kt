@@ -11,6 +11,7 @@ object AssistantAttachmentPreviewFrame {
     // 同一帧可以带两条满附件消息的小图，密集图片仍按字节预算裁剪。
     private const val MAX_IMAGES = MAX_COMPOSER_ATTACHMENTS * 2
     private const val MAX_ID_CHARS = 256
+    private const val BUNDLE_OVERHEAD_BYTES = 128
     private const val PREVIEWS_KEY = "attachmentPreviews"
 
     internal fun select(
@@ -33,12 +34,26 @@ object AssistantAttachmentPreviewFrame {
         return bounded(candidates)
     }
 
+    internal fun forVisibleRows(state: AssistantStateDto, previews: Map<String, ByteArray>): Map<String, ByteArray> {
+        if (previews.isEmpty()) return emptyMap()
+        val visible = visibleImageIds(state)
+        return previews.filterKeys(visible::contains)
+    }
+
+    internal fun reservedJsonChars(previews: Map<String, ByteArray>, ids: Set<String>, availableChars: Int): Int {
+        val candidates = previews.asSequence().filter { it.key in ids }.map { it.key to it.value }
+        val fitting = bounded(candidates, availableChars * 2)
+        if (fitting.isEmpty()) return 0
+        val bytes = fitting.entries.sumOf { (id, thumbnail) -> cost(id, thumbnail) } + BUNDLE_OVERHEAD_BYTES
+        return (bytes + 1) / 2
+    }
+
     private fun visibleImageIds(state: AssistantStateDto): Set<String> =
         (state.attachments.asSequence() + state.timeline.asSequence().flatMap { it.attachments.asSequence() })
             .filter { it.isImage }.map { it.draftId }.toSet()
 
     internal fun write(body: Bundle, previews: Map<String, ByteArray>, availableBytes: Int) {
-        if (previews.isEmpty() || availableBytes <= 128) return
+        if (previews.isEmpty() || availableBytes <= BUNDLE_OVERHEAD_BYTES) return
         val fitting = bounded(previews.asSequence().map { it.key to it.value }, availableBytes)
         if (fitting.isEmpty()) return
         body.putBundle(PREVIEWS_KEY, Bundle().apply {
@@ -55,7 +70,7 @@ object AssistantAttachmentPreviewFrame {
     private fun bounded(
         candidates: Sequence<Pair<String, ByteArray?>>, availableBytes: Int = MAX_FRAME_BYTES,
     ): Map<String, ByteArray> = buildMap {
-        var remaining = availableBytes.coerceAtMost(MAX_FRAME_BYTES) - 128
+        var remaining = availableBytes.coerceAtMost(MAX_FRAME_BYTES) - BUNDLE_OVERHEAD_BYTES
         for ((id, bytes) in candidates) {
             if (size == MAX_IMAGES) break
             if (id in this) continue

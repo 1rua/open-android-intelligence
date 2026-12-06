@@ -4923,7 +4923,7 @@ class WorkbenchController(
             !isRetiredProgress(threadId, id) && threadId to id !in requestedCancellations
 
     private fun reconcileStopWithoutActiveIdentity(tracker: GenerationTracker?, snapshot: GenerationSnapshot?, threadId: String) {
-        if (tracker != null && snapshot?.isIdleOrTerminal() == true) {
+        if (tracker != null && snapshot != null && (snapshot.state.isTurnTerminal() || snapshot.isIdleFor(threadId))) {
             workScope.launch {
                 if (tracker.generationSnapshot?.value == snapshot) applyGenerationSnapshot(tracker, snapshot)
             }
@@ -4978,7 +4978,7 @@ class WorkbenchController(
         publishGenerationSettlement(threadId, generation, clients, idle, true) {
             result.noticeAfter(if (result.lostTargetIdentity) generation else outcome, it, stopNoticeText)
         }
-        if (result.lostTargetIdentity && generation == GenerationState.OUTCOME_UNKNOWN) retryTimeline()
+        if (generation == GenerationState.OUTCOME_UNKNOWN && remoteConversationOnline) reloadTimeline(threadId)
     }
 
     fun clearRetainedMediaPreviews() {
