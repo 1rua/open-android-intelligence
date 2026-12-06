@@ -135,7 +135,7 @@ class AssistantBridgeService : Service() {
                 "cancel" -> controller.stopGeneration()
                 "attachment.remove" -> {
                     val draftId = b.getString("draftId") ?: error("DRAFT_ID_REQUIRED")
-                    client.attachmentIntentRevision++
+                    client.advanceAttachmentIntent(controller)
                     controller.removeAttachment(draftId)
                     client.removeComposerPreview(draftId)
                 }
@@ -467,7 +467,7 @@ class AssistantBridgeService : Service() {
         client.resetHandoff()
         client.pendingAttachmentSend?.cancel()
         client.pendingAttachmentSend = null
-        client.clearAttachmentImports()
+        client.clearAttachmentImportResult()
         client.sendReceipt = null
         client.sendNotice = null
         runtime.setAssistantPresence(client.token, null, false)

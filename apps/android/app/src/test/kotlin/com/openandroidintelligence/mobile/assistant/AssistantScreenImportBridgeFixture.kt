@@ -16,6 +16,7 @@ import com.openandroidintelligence.conversation.assistant.AssistantStateDto
 import com.openandroidintelligence.conversation.assistant.decodeState
 import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
 import com.openandroidintelligence.conversation.ports.AttachmentDraftCoordinator
+import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.MAIN_SESSION
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.local
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestSupport
@@ -78,12 +79,11 @@ internal class AssistantScreenImportBridgeFixture : RemoteRuntimeRedesignTestSup
         val instance = AssistantBridgeService().also { it.runtimeForTest = runtime }
         val service = ServiceController.of(instance, intent).create()
         try {
-            val bridge = Bridge(Messenger(service.get().onBind(intent)), context.cacheDir)
+            val bridge = Bridge(Messenger(service.get().onBind(intent)), context.cacheDir, runtime::reattachAssistantSession)
             bridge.send("connect")
             bridge.await { bridge.state.sessionReady }
             if (conversationId != null) {
-                val controller = requireNotNull(runtime.reattachAssistantSession(requireNotNull(bridge.state.sessionId)))
-                controller.openThread(conversationId)
+                bridge.controller.openThread(conversationId)
                 bridge.await { bridge.state.activeThread == conversationId }
             }
             test(bridge)
@@ -99,7 +99,13 @@ internal class AssistantScreenImportBridgeFixture : RemoteRuntimeRedesignTestSup
         workspace.attachments.attach(wrap(uploads))
     }
 
-    class Bridge(private val commands: Messenger, private val cacheDir: File) {
+    class Bridge(
+        private val commands: Messenger,
+        private val cacheDir: File,
+        private val controllerFor: (String) -> WorkbenchController?,
+    ) {
+        val controller: WorkbenchController get() = requireNotNull(controllerFor(requireNotNull(state.sessionId)))
+
         var state = AssistantStateDto(sessionReady = false)
             private set
         var previews: Map<String, ByteArray> = emptyMap()
@@ -171,7 +177,7 @@ internal class AssistantScreenImportBridgeFixture : RemoteRuntimeRedesignTestSup
             }
         }
 
-        suspend fun withPausedScreenRead(requestId: String, file: File, whileReading: () -> Unit) {
+        suspend fun withPausedScreenRead(requestId: String, file: File, whileReading: suspend () -> Unit) {
             val paused = PausedScreenRead(file)
             try {
                 sendScreen(requestId, paused, file.length().toInt())
