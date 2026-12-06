@@ -38,7 +38,10 @@ internal class RemoteGenerationState {
 
 /** 首屏活动信息只随当前读取更新，后续分页和迟到的并发读取不参与判断。 */
 internal class RemoteIdleHistory {
-    data class Read(val order: Long, val generationId: String?, val state: GenerationState)
+    data class Read(val order: Long, val generationId: String?, val state: GenerationState) {
+        fun matches(activeId: String?, activeState: GenerationState): Boolean =
+            generationId == activeId && state == activeState
+    }
 
     private var latestRead = 0L
     var confirmed = false
@@ -47,8 +50,8 @@ internal class RemoteIdleHistory {
     fun begin(cursor: String?, generationId: String?, state: GenerationState): Read? =
         if (cursor == null) Read(++latestRead, generationId, state) else null
 
-    fun apply(read: Read?, history: RemoteHistoryPage): Boolean {
-        if (read?.order != latestRead) return false
+    fun apply(read: Read, history: RemoteHistoryPage): Boolean {
+        if (read.order != latestRead) return false
         confirmed = history.activityKnown && history.revision != null && history.activeGenerationId == null
         return confirmed
     }

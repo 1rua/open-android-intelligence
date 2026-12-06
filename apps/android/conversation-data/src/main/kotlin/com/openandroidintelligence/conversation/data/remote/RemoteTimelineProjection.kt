@@ -848,7 +848,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
 
     /** 首屏只补当前轮次的漏收结果，保留读历史期间推进的新轮次。 */
     fun reconcileHarnessIdle(read: RemoteIdleHistory.Read, history: RemoteHistoryPage, historyRead: Long?): RecoveredGeneration? {
-        if (backend != "harness" || read.state != generationState || read.generationId != generationId) return null
+        if (backend != "harness" || !read.matches(generationId, generationState)) return null
         val id = read.generationId ?: return null
         if (isUnconfirmedGeneration(id) || cancellationGeneration(id) == null) return null
         val revision = history.revision ?: return null
