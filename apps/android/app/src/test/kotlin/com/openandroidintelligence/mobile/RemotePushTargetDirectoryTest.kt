@@ -187,25 +187,32 @@ class RemotePushTargetDirectoryTest : RemoteRuntimeRedesignTestSupport() {
         assertEquals(listOf(TARGET, TARGET), leasedHosts)
     }
 
-    @Test fun 目录隐藏移动Host和裸标识但保留已保存目标的名称与选中态() {
-        runBlocking { openPrimary() }
+    @Test fun 纯数字名称与短标识主机可以展开Agent目录() = runBlocking {
+        openPrimary()
         extraHosts = listOf(
-            RemoteHostDevice("local-phone", "这台手机", "android", "member", online = true),
-            RemoteHostDevice("other-phone", "另一台手机", "android", "member", online = true),
+            RemoteHostDevice("numeric-host", "123456789012", "linux", "member", online = true),
             RemoteHostDevice("container-host", "74734b807480", "linux", "member", online = true),
-            RemoteHostDevice("raw-device-id", "raw-device-id", "linux", "member", online = true),
-            RemoteHostDevice("offline-desktop", "离线电脑", "darwin", "member", online = false),
+            RemoteHostDevice("00042", "00042", "android", "member", online = true),
         )
+        runtime.refreshHosts().finish()
+        val directory = runtime.pushDirectory
+        val hosts = directory.currentHosts().hosts.associateBy { it.deviceId }
+        assertEquals("123456789012", hosts.getValue("numeric-host").name)
+        assertEquals("74734b807480", hosts.getValue("container-host").name)
+        extraHosts.forEach { registered ->
+            val host = hosts.getValue(registered.deviceId)
+            assertTrue(host.online)
+            assertTrue(directory.agents(host).any { it.backend == "codex" })
+        }
+        assertEquals(listOf("numeric-host", "container-host", "00042"), leasedHosts)
+    }
+
+    @Test fun 主机缺席时保留已保存目标的离线名称与选中态() {
+        runBlocking { openPrimary() }
         val historical = savedCodex()
-        val saved = historical.copy(hostDeviceId = "container-host", names = historical.names.copy(host = "历史目标电脑")).endpoint()
+        val saved = historical.copy(hostDeviceId = "missing-host", names = historical.names.copy(host = "历史目标电脑")).endpoint()
         selected.value = setOf(saved)
-        runBlocking { runtime.refreshHosts().finish() }
-        val invalid = setOf("local-phone", "other-phone", "container-host", "raw-device-id")
-        assertTrue(runtime.agentConnection.value.hosts.map { it.deviceId }.containsAll(invalid))
-        val hosts = runtime.pushDirectory.currentHosts().hosts.associateBy { it.deviceId }
-        assertTrue(requireNotNull(hosts[TARGET]).online)
-        assertFalse(requireNotNull(hosts["offline-desktop"]).online)
-        assertTrue((hosts.keys intersect invalid).isEmpty())
+        assertTrue(runtime.pushDirectory.currentHosts().hosts.none { it.deviceId == "missing-host" })
 
         showTree()
         assertOffline("历史目标电脑")
