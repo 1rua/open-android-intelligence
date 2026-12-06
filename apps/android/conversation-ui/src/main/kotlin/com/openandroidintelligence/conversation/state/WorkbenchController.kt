@@ -5776,7 +5776,7 @@ class WorkbenchController(
                 timeline = if (reply.failureDiagnostic || state.timeline.isTimelinePublished()) {
                     Loadable.Ready(renderTimeline(pending))
                 } else state.timeline,
-                generation = settlement.publishedGeneration(reply, match, state.generation,
+                generation = settlement.publishedGeneration(reply, match, state.generation, hasUnconfirmedCancellation(threadId),
                     { failedOrCancelled(threadId, generationId) }, { isRetiredProgress(threadId, generationId) }),
             )
         }

@@ -12,15 +12,18 @@ import com.openandroidintelligence.conversation.model.ApprovalId
 import com.openandroidintelligence.conversation.model.ApprovalOption
 import com.openandroidintelligence.conversation.model.ApprovalOptionStyle
 import com.openandroidintelligence.conversation.model.ApprovalRequest
+import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.FileChangeEntry
 import com.openandroidintelligence.conversation.model.FileChangeKind
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
+import com.openandroidintelligence.conversation.model.TimelineAttachment
 import com.openandroidintelligence.conversation.model.TurnFileChangeAggregator
 import com.openandroidintelligence.conversation.state.ApprovalCardState
 import com.openandroidintelligence.conversation.state.StreamPresentationMetadata
 import com.openandroidintelligence.conversation.state.TimelineEntry
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -115,6 +118,44 @@ class AssistantStateFramesTest {
         assertTrue(result.agentQuestionsTruncated)
         assertFalse(result.timelineTruncated)
         assertFalse(result.bridgeContentOmitted)
+    }
+
+    @Test fun `实时回复挤满帧时最新图片仍以原消息身份跨进程传递`() {
+        // 分别覆盖图片正文可以独自放入帧，以及正文已经超出余量。
+        for (liveChars in listOf(192_000, 205_000)) assertImageAndProtectedRowsFit(liveChars)
+    }
+
+    private fun assertImageAndProtectedRowsFit(liveChars: Int) {
+        val thumbnail = ByteArray(AssistantAttachmentPreviewFrame.MAX_THUMBNAIL_BYTES) { 42 }
+        // 图片正文等于单行上限，整帧分配前尚未裁剪。
+        val image = TimelineEntry(
+            key = "accepted-image-message", sender = "user", text = "图".repeat(32_000), isUser = true,
+            timestamp = 1L, pendingAcceptance = false, batchGroupId = null,
+            clientMessageId = ClientMessageId("client-image-message"),
+            attachments = listOf(TimelineAttachment("accepted-image-attachment", "photo.png", "image/png", thumbnail)),
+        )
+        val approval = approvalEntry("确认操作")
+        val live = entry("答".repeat(liveChars))
+        val state = state().copy(agentQuestions = listOf(question("pending", "确认设置")))
+        val frame = requireNotNull(AssistantStateFrames.build(TOKEN, state, listOf(image, approval, live), live.key))
+
+        val decoded = decodeAndCheck(frame) { result, received ->
+            assertEquals(listOf(image.key, approval.key, live.key), result.timeline.map { it.id })
+            val retained = result.timeline.first()
+            assertEquals(image.clientMessageId?.value, retained.clientMessageId)
+            assertEquals(image.toDto().attachments, retained.attachments)
+            assertTrue(retained.textTruncated)
+            assertTrue(TEXT_TRUNCATION_MARKER in retained.text && retained.text.length < image.text.length)
+            val ids = retained.attachments.mapTo(mutableSetOf()) { it.draftId }
+            val previews = AssistantAttachmentPreviewFrame.read(received.data, ids)
+            assertArrayEquals(thumbnail, previews.getValue(image.attachments.single().draftId))
+        }
+        assertEquals(approval.toDto().approval, decoded.timeline[1].approval)
+        assertEquals(live.toDto(), decoded.timeline.last())
+        assertEquals(state.agentQuestions, decoded.agentQuestions)
+        assertFalse(decoded.timelineTruncated)
+        assertFalse(decoded.agentQuestionsTruncated)
+        assertTrue(decoded.bridgeContentOmitted)
     }
 
     @Test fun `受保护流式正文在工具补丁导致整帧超限时仍完整传递`() {
@@ -291,7 +332,10 @@ class AssistantStateFramesTest {
     private fun buildAndDecode(state: AssistantStateDto, entries: List<TimelineEntry>, protectedId: String? = null) =
         decodeAndCheck(requireNotNull(AssistantStateFrames.build(TOKEN, state, entries, protectedId)))
 
-    private fun decodeAndCheck(message: Message): AssistantStateDto {
+    private fun decodeAndCheck(
+        message: Message,
+        checkReceived: (AssistantStateDto, Message) -> Unit = { _, _ -> },
+    ): AssistantStateDto {
         val parcel = Parcel.obtain()
         return try {
             message.writeToParcel(parcel, 0)
@@ -301,6 +345,7 @@ class AssistantStateFramesTest {
             try {
                 assertEquals(TOKEN, received.data.getString("token"))
                 requireNotNull(decodeState(requireNotNull(received.data.getString("state"))))
+                    .also { checkReceived(it, received) }
             } finally {
                 received.recycle()
             }

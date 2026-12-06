@@ -190,6 +190,9 @@ class WorkbenchGenerationConvergenceTest {
             runCurrent()
             assertTrue(reading.isCompleted)
             assertEquals(GenerationState.OUTCOME_UNKNOWN, controller.state.value.generation)
+            host.emit(reply("迟到的同轮分片", "STREAMING", 4L))
+            runCurrent()
+            assertEquals(GenerationState.OUTCOME_UNKNOWN, controller.state.value.generation)
 
             history.complete(Unit)
             runCurrent()

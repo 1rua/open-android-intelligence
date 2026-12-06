@@ -53,8 +53,7 @@ object AssistantStateFrames {
         // 待答问卷与审批、实时正文共用优先额度，历史内容随后填充。
         val (activeQuestions, historicalQuestions) = state.agentQuestions.partition { !it.isHistorical() }
         val active = selection.retainQuestions(activeQuestions)
-        selection.retainNewestRow()
-        selection.reserveRecentImagePreviews(base.attachments, previews)
+        selection.retainNewestRowAndImagePreviews(base.attachments, previews)
         selection.retainFileSummaries()
         selection.retainHistoryRows()
         selection.fillHistorySummaryPreviews()
@@ -67,7 +66,7 @@ object AssistantStateFrames {
             turnFileChangesByGeneration = selection.fileSummaries(),
             agentQuestions = state.agentQuestions.filter { it.id in selectedQuestionIds },
             agentQuestionsTruncated = state.agentQuestionsTruncated || active.truncated || historical.truncated,
-            bridgeContentOmitted = base.bridgeContentOmitted || selection.requiredOmitted || selection.fileSummariesOmitted,
+            bridgeContentOmitted = base.bridgeContentOmitted || selection.rowContentOmitted || selection.fileSummariesOmitted,
         )
     }
 
@@ -166,7 +165,7 @@ private class FrameSelection(
     private val summaryPriority = state.fileChangeGenerationPriority().filter(summaries::containsKey)
     private val retainedSummaries = mutableMapOf<String, AssistantTurnFileChangeSummaryDto>()
     val rowCount get() = selected.count { it != null }
-    var requiredOmitted = false
+    var rowContentOmitted = false
         private set
     val fileSummariesOmitted get() = retainedSummaries.size != summaries.size || retainedSummaries.values.any { it.filesTruncated }
 
@@ -184,21 +183,33 @@ private class FrameSelection(
             .forEach(::retainRequiredRow)
     }
 
-    fun retainNewestRow() {
-        if (rows.isNotEmpty() && selected[rows.lastIndex] == null) retainRow(rows.lastIndex)
+    /** 正在生成的回复与控制项先分配，再为草稿和最近的已发图片预留传输空间。 */
+    fun retainNewestRowAndImagePreviews(drafts: List<AssistantAttachmentDto>, previews: Map<String, ByteArray>) {
+        val imageIndex = rows.indexOfLast { row -> row.attachments.any { it.draftId in previews } }
+        val newest = rows.lastIndex
+        if (newest != imageIndex && selected[newest] == null) retainRow(newest)
+        val image = rows.getOrNull(imageIndex)
+        if (image != null && selected[imageIndex] == null) {
+            retainRecentImageRow(imageIndex, image, imagePreviewIds(drafts, image), previews)
+        }
+        val visibleIds = imagePreviewIds(drafts, selected.getOrNull(imageIndex))
+        remaining -= AssistantAttachmentPreviewFrame.reservedJsonChars(previews, visibleIds, remaining)
     }
 
-    /** 正在生成的回复与控制项先分配，再为草稿和最近的已发图片预留传输空间。 */
-    fun reserveRecentImagePreviews(drafts: List<AssistantAttachmentDto>, previews: Map<String, ByteArray>) {
-        if (previews.isEmpty()) return
-        val imageIndex = rows.indexOfLast { row -> row.attachments.any { it.draftId in previews } }
-        val recentImageRow = if (imageIndex < 0) null else {
-            if (selected[imageIndex] == null) retainRow(imageIndex)
-            selected[imageIndex]
+    private fun retainRecentImageRow(index: Int, row: AssistantTimelineEntryDto, ids: Set<String>, previews: Map<String, ByteArray>) {
+        val compact = row.compactImageBody()
+        val available = remaining - rowChars(compact ?: row)
+        val reserved = AssistantAttachmentPreviewFrame.reservedJsonChars(previews, ids, available.coerceAtLeast(0))
+        if (retainRow(index, row, reservePreviewChars = reserved)) return
+        if (compact != null && retainRow(index, compact, reservePreviewChars = reserved)) {
+            rowContentOmitted = true
+            return
         }
-        val ids = (drafts + recentImageRow?.attachments.orEmpty()).filter { it.isImage }.mapTo(mutableSetOf()) { it.draftId }
-        remaining -= AssistantAttachmentPreviewFrame.reservedJsonChars(previews, ids, remaining)
+        retainRow(index, row)
     }
+
+    private fun imagePreviewIds(drafts: List<AssistantAttachmentDto>, image: AssistantTimelineEntryDto?): Set<String> =
+        (drafts + image?.attachments.orEmpty()).filter { it.isImage }.mapTo(mutableSetOf()) { it.draftId }
 
     fun retainHistoryRows() {
         for (index in rows.indices.reversed()) {
@@ -263,7 +274,7 @@ private class FrameSelection(
     private fun retainRequiredRow(index: Int) {
         val row = rows[index]
         if (retainRow(index, row)) return
-        requiredOmitted = true
+        rowContentOmitted = true
         // 受保护的正文与待处理审批优先于附带的文件正文及元数据。
         val metadata = AssistantBridgeFileChangesBudget(metadataOnly = true).applyToEntry(row)
         if (metadata != row && retainRow(index, metadata)) return
@@ -277,11 +288,12 @@ private class FrameSelection(
         index: Int,
         row: AssistantTimelineEntryDto = rows[index],
         preserveFileAuthority: Boolean = true,
+        reservePreviewChars: Int = 0,
     ): Boolean {
-        // 数组括号已计入基础帧，多留一个逗号的空间。
-        val size = row.toJson().toString().length + 1
-        if (size > remaining) return false
-        if (preserveFileAuthority && row.generationId?.let { !reserveRowAuthority(it, remaining - size) } == true) return false
+        val size = rowChars(row)
+        val available = remaining - size - reservePreviewChars
+        if (available < 0) return false
+        if (preserveFileAuthority && row.generationId?.let { !reserveRowAuthority(it, available) } == true) return false
         selected[index] = row
         remaining -= size
         return true
@@ -296,6 +308,17 @@ private class FrameSelection(
         putSummary(id, marker)
         return true
     }
+}
+
+// 数组括号已计入基础帧，多留一个逗号的空间。
+private fun rowChars(row: AssistantTimelineEntryDto): Int = row.toJson().toString().length + 1
+
+/** 图片正文和缩略图不能同时放入帧时，保留附件原身份和现有截断提示。 */
+private fun AssistantTimelineEntryDto.compactImageBody(): AssistantTimelineEntryDto? {
+    if (streaming || approval != null || text.length <= TEXT_TRUNCATION_MARKER.length) return null
+    return copy(text = TEXT_TRUNCATION_MARKER, textTruncated = true, snapshotTextLength = 0,
+        reasoning = reasoning.map { it.copy(bodyOffset = 0) },
+        timelineSteps = timelineSteps.map { it.copy(bodyOffset = 0) })
 }
 
 private fun AssistantTimelineEntryDto.withoutToolFileChanges(): AssistantTimelineEntryDto = copy(
