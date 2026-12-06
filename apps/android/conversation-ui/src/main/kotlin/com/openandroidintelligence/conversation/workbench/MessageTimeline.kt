@@ -426,40 +426,6 @@ private fun AttachmentFallbackChip(filename: String, isImage: Boolean) {
     }
 }
 
-/**
- * 宿主级大图预览槽。
- *
- * 预览 id 与唯一的 [AttachmentLightbox] 都放在 Lazy 列表外：列表项因折叠换 key、
- * 流式自动滚底或回收时，用户正在看的大图不会跟着消失；按 id 从最新附件列表里
- * 取对象，保存/原图状态仍能实时刷新。
- */
-@Composable
-fun AttachmentPreviewHost(
-    attachments: List<TimelineAttachment>,
-    onDownload: ((String) -> Unit)?,
-    onRequestOriginal: ((String) -> Unit)?,
-    modifier: Modifier = Modifier,
-    content: @Composable (openPreview: (String) -> Unit) -> Unit,
-) {
-    var openId by rememberSaveable { mutableStateOf<String?>(null) }
-    val selected = openId?.let { id -> attachments.firstOrNull { it.draftId == id } }
-    LaunchedEffect(openId, selected) {
-        // 消息被删除/切换会话后附件不复存在：关闭预览，而不是继续显示旧对象。
-        if (openId != null && selected == null) openId = null
-    }
-    Box(modifier) {
-        content { id -> openId = id }
-    }
-    if (selected != null) {
-        AttachmentLightbox(
-            attachment = selected,
-            onDismiss = { openId = null },
-            onDownload = onDownload,
-            onRequestOriginal = onRequestOriginal,
-        )
-    }
-}
-
 /** 所有发送者和附件身份都走同一入口；图片与普通文件分别呈现。 */
 @Composable
 private fun MessageAttachments(

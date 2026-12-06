@@ -12,15 +12,18 @@ import com.openandroidintelligence.conversation.model.ApprovalId
 import com.openandroidintelligence.conversation.model.ApprovalOption
 import com.openandroidintelligence.conversation.model.ApprovalOptionStyle
 import com.openandroidintelligence.conversation.model.ApprovalRequest
+import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.FileChangeEntry
 import com.openandroidintelligence.conversation.model.FileChangeKind
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
+import com.openandroidintelligence.conversation.model.TimelineAttachment
 import com.openandroidintelligence.conversation.model.TurnFileChangeAggregator
 import com.openandroidintelligence.conversation.state.ApprovalCardState
 import com.openandroidintelligence.conversation.state.StreamPresentationMetadata
 import com.openandroidintelligence.conversation.state.TimelineEntry
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -115,6 +118,87 @@ class AssistantStateFramesTest {
         assertTrue(result.agentQuestionsTruncated)
         assertFalse(result.timelineTruncated)
         assertFalse(result.bridgeContentOmitted)
+    }
+
+    @Test fun `实时回复挤满帧时最新图片仍以原消息身份跨进程传递`() {
+        // 分别覆盖图片正文可以独自放入帧，以及正文已经超出余量。
+        for (liveChars in listOf(192_000, 205_000)) assertImageAndProtectedRowsFit(liveChars)
+    }
+
+    private fun assertImageAndProtectedRowsFit(liveChars: Int) {
+        val thumbnail = ByteArray(AssistantAttachmentPreviewFrame.MAX_THUMBNAIL_BYTES) { 42 }
+        // 图片正文等于单行上限，整帧分配前尚未裁剪。
+        val image = TimelineEntry(
+            key = "accepted-image-message", sender = "user", text = "图".repeat(32_000), isUser = true,
+            timestamp = 1L, pendingAcceptance = false, batchGroupId = null,
+            clientMessageId = ClientMessageId("client-image-message"),
+            attachments = listOf(TimelineAttachment("accepted-image-attachment", "photo.png", "image/png", thumbnail)),
+        )
+        val approval = approvalEntry("确认操作")
+        val live = entry("答".repeat(liveChars))
+        val state = state().copy(agentQuestions = listOf(question("pending", "确认设置")))
+        val frame = requireNotNull(AssistantStateFrames.build(TOKEN, state, listOf(image, approval, live), live.key))
+
+        val decoded = decodeAndCheck(frame) { result, received ->
+            assertEquals(listOf(image.key, approval.key, live.key), result.timeline.map { it.id })
+            val retained = result.timeline.first()
+            assertEquals(image.clientMessageId?.value, retained.clientMessageId)
+            assertEquals(image.toDto().attachments, retained.attachments)
+            assertTrue(retained.textTruncated)
+            assertTrue(TEXT_TRUNCATION_MARKER in retained.text && retained.text.length < image.text.length)
+            val ids = retained.attachments.mapTo(mutableSetOf()) { it.draftId }
+            val previews = AssistantAttachmentPreviewFrame.read(received.data, ids)
+            assertArrayEquals(thumbnail, previews.getValue(image.attachments.single().draftId))
+        }
+        assertEquals(approval.toDto().approval, decoded.timeline[1].approval)
+        assertEquals(live.toDto(), decoded.timeline.last())
+        assertEquals(state.agentQuestions, decoded.agentQuestions)
+        assertFalse(decoded.timelineTruncated)
+        assertFalse(decoded.agentQuestionsTruncated)
+        assertTrue(decoded.bridgeContentOmitted)
+    }
+
+    @Test fun `完整图片正文后只够一张小图时优先保留已发图`() {
+        val thumbnail = ByteArray(4 * 1024) { 42 }
+        val sent = TimelineAttachment("sent-image", "sent.png", "image/png", thumbnail)
+        val image = sentImage("图".repeat(3_700), sent)
+        val draft = AssistantAttachmentDto("draft-image", "draft.png", "image/png", isImage = true)
+        val state = state().copy(attachments = listOf(draft))
+        val live = liveWithImageRoom(state, image, previewBytes = 6 * 1024)
+        val draftThumbnail = ByteArray(AssistantAttachmentPreviewFrame.MAX_THUMBNAIL_BYTES) { 43 }
+        val frame = requireNotNull(AssistantStateFrames.build(TOKEN, state, listOf(image, live), live.key) { draftThumbnail })
+
+        val decoded = decodeAndCheck(frame) { _, received ->
+            val previews = AssistantAttachmentPreviewFrame.read(received.data, setOf(sent.draftId, draft.draftId))
+            assertEquals(setOf(sent.draftId), previews.keys)
+            assertArrayEquals(thumbnail, previews.getValue(sent.draftId))
+        }
+        assertEquals(listOf(image.toDto(), live.toDto()), decoded.timeline)
+        assertEquals(listOf(draft), decoded.attachments)
+        assertFalse(decoded.bridgeContentOmitted)
+    }
+
+    @Test fun `权威摘要标记挤掉第二张缩略图时仍保留紧凑图片行和第一张图`() {
+        val first = TimelineAttachment("first-image", "first.png", "image/png", ByteArray(4 * 1024) { 42 })
+        val second = TimelineAttachment("second-image", "second.png", "image/png", ByteArray(4 * 1024) { 43 })
+        val gen = "image-turn-${"g".repeat(192)}"
+        val authority = olderSummary(1, "src/${"d".repeat(3_000)}")
+        val image = sentImage("图".repeat(6_000), first, second).copy(generationId = gen)
+        val compact = image.copy(text = TEXT_TRUNCATION_MARKER)
+        // 不含标记时两张图都能装下，计入标记后只够一张。
+        val live = liveWithImageRoom(state(), compact, previewBytes = 8 * 1024 + 512)
+        val state = state().copy(turnFileChangesByGeneration = mapOf(gen to authority))
+        val frame = requireNotNull(AssistantStateFrames.build(TOKEN, state, listOf(image, live), live.key))
+
+        val decoded = decodeAndCheck(frame) { _, received ->
+            val previews = AssistantAttachmentPreviewFrame.read(received.data, setOf(first.draftId, second.draftId))
+            assertEquals(setOf(first.draftId), previews.keys)
+            assertArrayEquals(first.previewBytes, previews.getValue(first.draftId))
+        }
+        assertEquals(listOf(compact.toDto(), live.toDto()), decoded.timeline)
+        assertEquals(authority.copy(files = emptyList(), filesTruncated = true), decoded.turnFileChangesByGeneration[gen])
+        assertFalse(decoded.timelineTruncated)
+        assertTrue(decoded.bridgeContentOmitted)
     }
 
     @Test fun `受保护流式正文在工具补丁导致整帧超限时仍完整传递`() {
@@ -291,7 +375,10 @@ class AssistantStateFramesTest {
     private fun buildAndDecode(state: AssistantStateDto, entries: List<TimelineEntry>, protectedId: String? = null) =
         decodeAndCheck(requireNotNull(AssistantStateFrames.build(TOKEN, state, entries, protectedId)))
 
-    private fun decodeAndCheck(message: Message): AssistantStateDto {
+    private fun decodeAndCheck(
+        message: Message,
+        checkReceived: (AssistantStateDto, Message) -> Unit = { _, _ -> },
+    ): AssistantStateDto {
         val parcel = Parcel.obtain()
         return try {
             message.writeToParcel(parcel, 0)
@@ -301,6 +388,7 @@ class AssistantStateFramesTest {
             try {
                 assertEquals(TOKEN, received.data.getString("token"))
                 requireNotNull(decodeState(requireNotNull(received.data.getString("state"))))
+                    .also { checkReceived(it, received) }
             } finally {
                 received.recycle()
             }
@@ -314,6 +402,17 @@ class AssistantStateFramesTest {
         activeThread = "thread", generation = "RUNNING", questionNavigationEpoch = 2L)
 
     private fun entry(text: String) = TimelineEntry("live", "assistant", text, false, 2L, false, null, isStreaming = true)
+
+    private fun sentImage(text: String, vararg attachments: TimelineAttachment) = TimelineEntry(
+        key = "sent-image-message", sender = "user", text = text, isUser = true, timestamp = 1L,
+        pendingAcceptance = false, batchGroupId = null, attachments = attachments.toList(),
+    )
+
+    private fun liveWithImageRoom(state: AssistantStateDto, image: TimelineEntry, previewBytes: Int): TimelineEntry {
+        val reservedState = state.copy(bridgeContentOmitted = true, agentQuestionsTruncated = true)
+        val remaining = AssistantStateFrames.MAX_JSON_CHARS - jsonLength(reservedState, listOf(image, entry("")))
+        return entry("答".repeat(remaining - previewBytes / 2))
+    }
 
     private fun approvalEntry(command: String) = TimelineEntry(
         key = "approval",

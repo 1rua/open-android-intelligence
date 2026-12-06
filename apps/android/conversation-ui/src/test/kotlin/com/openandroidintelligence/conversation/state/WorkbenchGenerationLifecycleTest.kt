@@ -3,13 +3,13 @@ package com.openandroidintelligence.conversation.state
 import com.openandroidintelligence.conversation.batch.DebouncePolicy
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
+import com.openandroidintelligence.ui.resources.R as UiR
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.test.*
 import org.junit.Assert.*
 import org.junit.Test
 import kotlin.time.Duration.Companion.milliseconds
-
 @OptIn(ExperimentalCoroutinesApi::class)
 class WorkbenchGenerationLifecycleTest {
     @Test fun oldCompletionCannotSettleANewHermesSubmissionWithoutAGeneration() = runTest {
@@ -624,7 +624,7 @@ class WorkbenchGenerationLifecycleTest {
         advanceUntilIdle()
         assertEquals(GenerationState.OUTCOME_UNKNOWN,controller.state.value.generation)
         assertTrue(rows(controller).single().isStreaming)
-        assertEquals("STOP_UNCONFIRMED",controller.state.value.notice)
+        assertEquals(UiR.string.conv_state_outcome_unknown.toString(),controller.state.value.notice)
     }
 
     @Test fun completionClosesProgressEvenWhenFinalContentHasADifferentIdAndText() = runTest {
@@ -773,7 +773,7 @@ class WorkbenchGenerationLifecycleTest {
             repository.generationId.value=null; repository.generationState.value=GenerationState.IDLE
             if (repository.useSnapshot) repository.publishSnapshot(null, GenerationState.IDLE, id)
         },
-        replyTimeouts=WorkbenchController.ReplyTimeouts(enabled=false))
+        replyTimeouts=WorkbenchController.ReplyTimeouts(enabled=false)).apply { conversationNoticeText = Int::toString }
 
     private class Repository : ConversationRepository,GenerationTracker,MessageOutcomeQuery {
         override suspend fun queryMessage(conversationId:String,clientMessageId:ClientMessageId):TimelineMessage?=null

@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.model.ConversationFailure
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.TimelinePage
@@ -14,7 +15,66 @@ data class RemoteReconciliationSnapshot(
     val messages: List<TimelineMessage>,
 )
 
-internal data class ReplayedRemoteTimeline(val page: TimelinePage, val messages: List<TimelineMessage>)
+internal data class ReplayedRemoteTimeline(
+    val page: TimelinePage, val messages: List<TimelineMessage>, val recovered: RecoveredGeneration? = null,
+    val harnessQuestionTurn: String? = null,
+)
+
+internal data class FinishedHistoricalReplay(
+    val events: List<VerifiedConversationEvent>, val ended: RemoteFollowTurnEnd?, val codexActive: String?,
+)
+
+internal data class NumberedTurnEnd(
+    val number: Long, val state: GenerationState, val occurredAt: Long, val failure: ConversationFailure?,
+)
+
+internal fun isNumericTurnId(turnId: String?): Boolean =
+    !turnId.isNullOrEmpty() && turnId.all(Char::isDigit)
+
+internal data class HistoricalTurnTail(
+    val openTurn: String?, val openCodexTurn: Boolean, val codexEnd: NumberedTurnEnd?, val previousCodexEnd: NumberedTurnEnd?,
+) {
+    fun matchingEnd(reportedActive: String?, verifiedReplacement: Boolean, matches: (String) -> Boolean): NumberedTurnEnd? = when {
+        reportedActive == null -> codexEnd?.takeIf { matches(it.number.toString()) }
+        verifiedReplacement -> previousCodexEnd
+        else -> null
+    }
+}
+
+/** 单页分别保留数字尾部和读取时已映射的活动轮终态。 */
+internal class HistoricalNumberedTurnEnds {
+    private var last: NumberedTurnEnd? = null
+    private var mappedActive: NumberedTurnEnd? = null
+
+    fun record(end: NumberedTurnEnd, mappedTurnId: String?, generationId: String?) {
+        last = end
+        if (mappedTurnId != null && mappedTurnId == generationId) mappedActive = end
+    }
+
+    fun finish(open: String?, latest: Long?, verifiedNumber: Long?, inferTrailingAlias: Boolean): HistoricalTurnTail {
+        val openNumber = latest?.takeUnless { it == last?.number }
+        val openTurn = open ?: openNumber?.toString().takeUnless { inferTrailingAlias }
+        val openCodexTurn = verifiedNumber != null && openNumber == verifiedNumber && openTurn == verifiedNumber.toString()
+        val previous = verifiedNumber?.let { number -> mappedActive?.takeIf { it.number < number } }
+        val tail = HistoricalTurnTail(openTurn, openCodexTurn, last?.takeIf { it.number == verifiedNumber }, previous)
+        last = null
+        mappedActive = null
+        return tail
+    }
+}
+
+internal data class RecoveredGeneration(
+    val generationId: String, val ended: RemoteFollowTurnEnd?, val events: List<VerifiedConversationEvent>,
+)
+
+internal fun RemoteHistoryPage.publishReconciledSnapshot(
+    enabled: Boolean, hasPending: () -> Boolean, target: RemoteTimelineProjection, publish: () -> Unit,
+) {
+    if (!enabled || hasPending()) return
+    val state = synchronized(target) { target.generationState }
+    val authoritative = (revision != null && activityKnown) || activeGenerationId != null
+    if (authoritative || state !in setOf(GenerationState.QUEUED, GenerationState.RUNNING)) publish()
+}
 
 /** 同会话的镜像证据，正文候选由调用方核验身份和可见性。 */
 data class CodexArchiveEvidence(
@@ -32,11 +92,49 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
     requestCursor: String?,
     inferTrailingActiveTurnAlias: Boolean,
     archiveEvidence: CodexArchiveEvidence? = null,
+    generationRead: RemoteIdleHistory.Read? = null,
 ): ReplayedRemoteTimeline {
     val acceptedPageIds = linkedSetOf<String>()
     val retractions = linkedMapOf<String, Long>()
     val firstPage = requestCursor == null
     val archiveCompletion = codexArchivePagination.completion(history, requestCursor)
+    replayHistoryRecords(history, mediaRead, firstPage, archiveEvidence, archiveCompletion, acceptedPageIds, retractions)
+    // 同一次首屏校验约束轮次对账与空闲发布。
+    val reconcileActivity = generationRead?.let { applyHistoryActivity(it, history) } == true
+    val finished = finishHistoricalReplay(
+        historyRead = mediaRead,
+        activeGenerationId = history.activeGenerationId ?: inferredActiveTurn(history),
+        inferTrailingActiveTurnAlias = inferTrailingActiveTurnAlias,
+        latestTurnNumber = history.latestTurnNumber.takeIf { reconcileActivity },
+    )
+    finished.events.forEach { recordPageVisibility(it, acceptedPageIds, retractions) }
+    val recovered = if (reconcileActivity) recoverReplayedGeneration(history, mediaRead, finished) else null
+    recovered?.events?.forEach { recordPageVisibility(it, acceptedPageIds, retractions) }
+
+    val pageIds = acceptedPageIds + history.records.flatMap { durableMessageIds(it) }
+    retractions.entries.removeAll { (id, revision) -> rows[id]?.let { it.bodyVisibilityRevision > revision } == true }
+    val visibleRows = rows.values.filterNot { it.id in retractions || hiddenCodexItems.hidesArchiveRow(it) }
+    return ReplayedRemoteTimeline(
+        TimelinePage(visibleRows.filter { it.id in pageIds }, history.nextCursor, history.revision,
+            projectionRetractions = retractions, turnFileChanges = authoritativeTurnFileChanges()),
+        visibleRows,
+        recovered,
+        history.explicitActiveGenerationId?.takeIf { reconcileActivity && acceptsQuestionTurn(it) },
+    )
+}
+
+private fun RemoteTimelineProjection.recoverReplayedGeneration(
+    history: RemoteHistoryPage, historyRead: Long?, finished: FinishedHistoricalReplay,
+): RecoveredGeneration? {
+    // 已收口的旧轮仍需回执，首屏上的新轮独立更新活动投影。
+    val activity = reconcileHistoryActivity(history, historyRead, finished.codexActive)
+    return finished.ended?.let { RecoveredGeneration(it.generationId, it, emptyList()) } ?: activity
+}
+
+private fun RemoteTimelineProjection.replayHistoryRecords(
+    history: RemoteHistoryPage, mediaRead: Long?, firstPage: Boolean, archiveEvidence: CodexArchiveEvidence?,
+    archiveCompletion: CodexArchiveCompletion?, acceptedPageIds: MutableSet<String>, retractions: MutableMap<String, Long>,
+) {
     hiddenCodexItems.rememberArchiveEvidence(archiveEvidence)
     history.records.forEachIndexed { index, record ->
         val id = history.codexArchiveFallbackMessageId(index)
@@ -50,21 +148,52 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
         }
         events.forEach { event -> recordPageVisibility(event, acceptedPageIds, retractions) }
     }
-    finishHistoricalReplay(
-        historyRead = mediaRead,
-        activeGenerationId = history.activeGenerationId ?: inferredActiveTurn(history),
-        inferTrailingActiveTurnAlias = inferTrailingActiveTurnAlias,
-        latestTurnNumber = history.latestTurnNumber.takeIf { history.activityKnown && firstPage },
-    ).filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().forEach { acceptedPageIds += it.message.id }
+}
 
-    val pageIds = acceptedPageIds + history.records.flatMap { durableMessageIds(it) }
-    retractions.entries.removeAll { (id, revision) -> rows[id]?.let { it.bodyVisibilityRevision > revision } == true }
-    val visibleRows = rows.values.filterNot { it.id in retractions || hiddenCodexItems.hidesArchiveRow(it) }
-    return ReplayedRemoteTimeline(
-        TimelinePage(visibleRows.filter { it.id in pageIds }, history.nextCursor, history.revision,
-            projectionRetractions = retractions, turnFileChanges = authoritativeTurnFileChanges()),
-        visibleRows,
-    )
+private fun RemoteTimelineProjection.acceptsQuestionTurn(id: String): Boolean =
+    generationId == id && generationState == GenerationState.RUNNING
+
+/** 首屏的活动身份和结束记录分别使用各后端的身份规则。 */
+internal fun RemoteTimelineProjection.reconcileHistoryActivity(
+    backend: String, history: RemoteHistoryPage, historyRead: Long?, codexActive: String?,
+): RecoveredGeneration? {
+    val id = generationId
+    if (id == null || terminal(id) != null) {
+        if (codexActive != null) confirmGeneration(codexActive)
+        else adoptHistoryTurn(history.explicitActiveGenerationId)
+        return null
+    }
+    if (!mayRetireHistoryTurn(id, history.activeGenerationId)) return null
+    return when (backend) {
+        "harness" -> reconcileHarnessActivity(id, history, historyRead)
+        "codex" -> reconcileCodexActivity(id, history, historyRead, codexActive)
+        else -> null
+    }
+}
+
+private fun RemoteTimelineProjection.adoptHistoryTurn(id: String?) {
+    if (id != null && terminal(id) == null) confirmGeneration(id)
+}
+
+private fun RemoteTimelineProjection.mayRetireHistoryTurn(id: String, reportedActive: String?): Boolean =
+    id != reportedActive && !isUnconfirmedGeneration(id) && cancellationGeneration(id) != null
+
+private fun RemoteTimelineProjection.reconcileCodexActivity(
+    id: String, history: RemoteHistoryPage, historyRead: Long?, verifiedActive: String?,
+): RecoveredGeneration? {
+    if (history.activeGenerationId != null && verifiedActive == null) return null
+    // 无法关联结束记录时，只撤销活动状态。新轮的数字尾部已独立核对。
+    return retireHistoryTurn(id, historyRead).also { verifiedActive?.let(::confirmGeneration) }
+}
+
+private fun RemoteTimelineProjection.reconcileHarnessActivity(
+    id: String, history: RemoteHistoryPage, historyRead: Long?,
+): RecoveredGeneration? {
+    val end = history.harnessTurnEnd { resolveGeneration(it) == id }
+    if (!history.canReconcileHarnessTurn(end)) return null
+    val recovered = if (end != null) recoverHarnessTurnEnd(id, end, historyRead) else retireHistoryTurn(id, historyRead)
+    history.explicitActiveGenerationId?.let(::confirmGeneration)
+    return recovered
 }
 
 private fun RemoteTimelineProjection.replayCodexArchiveFallback(

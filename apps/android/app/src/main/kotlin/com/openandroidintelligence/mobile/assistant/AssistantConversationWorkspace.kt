@@ -11,6 +11,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 
+/** 气泡复用会话控制器，并使用独立的会话令牌命名空间。 */
+internal const val BUBBLE_SESSION_TOKEN_PREFIX = "bubble:"
+
 /**
  * Owns assistant controllers independently of the main window's selection and drafts.
  *

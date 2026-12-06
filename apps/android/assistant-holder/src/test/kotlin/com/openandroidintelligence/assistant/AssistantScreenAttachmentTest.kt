@@ -13,6 +13,7 @@ import android.os.Looper
 import android.os.Message
 import android.os.Messenger
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSION
+import com.openandroidintelligence.ui.resources.R as UiR
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -119,6 +120,41 @@ class AssistantScreenAttachmentTest {
         assertEquals(Color.RED, decoded.getPixel(10, 10))
         decoded.recycle()
         bytes.fill(0)
+    }
+
+    @Test fun sendingWhileTheCameraImageIsEncodingKeepsTheDraftAndWaitsForTheScreenCommand() {
+        val target = connectedClient()
+        val bitmap = Bitmap.createBitmap(32, 24, Bitmap.Config.ARGB_8888)
+        target.attachScreen(bitmap, filename = "assistant-photo.png")
+
+        assertFalse(target.send("带图片的文字", "early"))
+        assertEquals("带图片的文字", target.state.value.draft)
+        assertEquals(target.context.getString(UiR.string.conv_composer_attachment_preparing), target.state.value.advisory)
+        awaitCondition { "screen" in commands && target.state.value.advisory == null }
+        assertFalse("send" in commands)
+
+        assertTrue(target.send("带图片的文字", "retry"))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf("screen", "send"), commands.filter { it == "screen" || it == "send" })
+        assertNull(target.state.value.advisory)
+    }
+
+    @Test fun handoffWaitsForTheScreenCommand() {
+        val target = connectedClient()
+        val coordinator = AssistantHandoffCoordinator(target, {}, { _, _ -> false }, {})
+        try {
+            target.attachScreen(Bitmap.createBitmap(32, 24, Bitmap.Config.ARGB_8888))
+            coordinator.request()
+            assertEquals(target.context.getString(UiR.string.conv_composer_attachment_preparing), target.state.value.advisory)
+            awaitCondition { "screen" in commands && target.state.value.advisory == null }
+            assertFalse("handoff" in commands)
+
+            coordinator.request()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(listOf("screen", "handoff"), commands.filter { it == "screen" || it == "handoff" })
+        } finally {
+            coordinator.reset()
+        }
     }
 
     @Test fun closingTheBridgeBeforeTheEncodedImageReturnsDropsTheAttachment() {

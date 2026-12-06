@@ -143,14 +143,21 @@ internal inline fun LiveTimelineSettlement.publishedGeneration(
     reply: LiveTimelineMessage,
     match: LiveReplyMatch,
     current: GenerationState,
+    awaitingStopResult: Boolean,
     failureState: () -> GenerationState,
     isRetired: () -> Boolean,
 ): GenerationState {
     if (closesCurrentTurn) return failureState()
     if (!stillCurrentTurn || !reply.isAssistant) return current
-    if (reply.message.state == "STREAMING" && !isRetired()) return GenerationState.RUNNING
+    if (reply.message.state == "STREAMING" && current.canResumeFromReply(awaitingStopResult) && !isRetired()) {
+        return GenerationState.RUNNING
+    }
     return if (completesLegacyReply(reply, match, current)) GenerationState.COMPLETED else current
 }
+
+/** 同轮的迟到正文可以更新消息，停止结果仍由宿主回执确认。 */
+private fun GenerationState.canResumeFromReply(awaitingStopResult: Boolean): Boolean =
+    this != GenerationState.CANCEL_REQUESTED && (this != GenerationState.OUTCOME_UNKNOWN || !awaitingStopResult)
 
 private fun completesLegacyReply(reply: LiveTimelineMessage, match: LiveReplyMatch, current: GenerationState): Boolean =
     !reply.failureDiagnostic && reply.message.state == "CONFIRMED" && reply.message.generationId == null &&

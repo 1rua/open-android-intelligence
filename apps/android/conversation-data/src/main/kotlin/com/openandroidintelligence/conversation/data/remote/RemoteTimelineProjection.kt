@@ -22,6 +22,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         private set
     var generationState = GenerationState.IDLE
         private set
+    val idleHistory = RemoteIdleHistory()
     var clientRequestId: String? = null
         private set
     var terminalGeneration: Pair<String, GenerationState>? = null
@@ -44,7 +45,6 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     )
     private val terminals = mutableMapOf<String, TerminalReceipt>()
     private val failureRowIds = mutableMapOf<String, String>()
-    // 临时提交身份只能升级为本轮真实身份，不能在下一轮重新指向当前任务。
     private val generationAliases = mutableMapOf<String, String>()
     // 仅标识 beginTurn 建立的本地等待窗口，不授权使用通知中的原生身份。
     var submittedGenerationId: String? = null
@@ -491,9 +491,6 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         return true
     }
 
-    private fun isNumericTurnId(turnId: String?): Boolean =
-        !turnId.isNullOrEmpty() && turnId.all(Char::isDigit)
-
     private fun canonicalHistoricalTurnId(turnId: String?): String? {
         val trimmed = turnId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         return historicalTurnAliases[trimmed] ?: trimmed
@@ -601,10 +598,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     }
     private var historicalTurnId: String? = null
     private var lastHistoricalNumberedTurn: Long? = null
-    private data class NumberedTurnEnd(
-        val number: Long, val state: GenerationState, val occurredAt: Long, val failure: ConversationFailure? = null,
-    )
-    private var historicalNumberedTurnEnd: NumberedTurnEnd? = null
+    private val historicalNumberedTurnEnds = HistoricalNumberedTurnEnds()
     private var lastHistoricalTimestamp = 0L
     private val userRequestsByItem = mutableMapOf<String, ClientMessageId>()
 
@@ -682,61 +676,58 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         )
     }
 
-    /**
-     * 历史批次读取完成后收口尾部历史 ACP 轮次与历史临时回合状态，避免串入后续实时流或跳过 catchUp；
-     * 若远端或快照标明 [activeGenerationId] 仍处于活跃执行中，则跳过该回合的 `RUNNING -> UNKNOWN` 收尾，避免刷新误报「未返回结果」。
-     */
+    /** 收尾历史执行段，仍在运行的工具保留原状态。 */
     fun finishHistoricalReplay(
         historyRead: Long? = null,
         activeGenerationId: String? = null,
         inferTrailingActiveTurnAlias: Boolean = true,
         latestTurnNumber: Long? = null,
-    ): List<VerifiedConversationEvent> {
+    ): FinishedHistoricalReplay {
         val source = Source(historical = true, time = lastHistoricalTimestamp, historyRead = historyRead)
-        val reportedActiveGen = activeGenerationId?.trim()?.takeIf { it.isNotEmpty() }
-        // Codex 分页可能截去 turn/start，只能用日志末轮的编号和结束记录核对 Host 的活跃轮次。
-        val endedTurn = historicalNumberedTurnEnd
-        val openNumberedTurn = lastHistoricalNumberedTurn?.takeUnless { it == endedTurn?.number }
-        val openTurn = historicalTurnId ?: openNumberedTurn?.toString().takeUnless { inferTrailingActiveTurnAlias }
-        val codexTailMatches = !inferTrailingActiveTurnAlias && latestTurnNumber != null &&
-            openNumberedTurn == latestTurnNumber && openTurn == latestTurnNumber.toString()
-        if (inferTrailingActiveTurnAlias || codexTailMatches) {
-            alignHistoricalTurnWithActive(openTurn, reportedActiveGen)
-        }
+        val reportedActive = activeGenerationId?.trim()?.takeIf { it.isNotEmpty() }
+        val tail = historicalNumberedTurnEnds.finish(historicalTurnId, lastHistoricalNumberedTurn,
+            latestTurnNumber.takeUnless { inferTrailingActiveTurnAlias }, inferTrailingActiveTurnAlias)
+        if (inferTrailingActiveTurnAlias || tail.openCodexTurn) alignHistoricalTurnWithActive(tail.openTurn, reportedActive)
         val aligned = alignCodexHistoryRows(source)
-        val activeGen = reportedActiveGen?.takeUnless { !inferTrailingActiveTurnAlias && terminal(it) != null }
-        // 冷打开时由已核对的首屏绑定轮次，实时终态若已先到，应一并完成该轮的流式消息。
-        val recoveredTerminal = if (codexTailMatches && generationId == null && reportedActiveGen != null &&
-            matchesTurnIdentity(openTurn, reportedActiveGen)
-        ) {
-            confirmGeneration(reportedActiveGen)
-            terminal(reportedActiveGen)
-        } else null
-        // 最新页已收录当前轮的结束事实，可弥补断线期间遗漏的实时终态。
-        val historicalTerminal = if (!inferTrailingActiveTurnAlias && reportedActiveGen == null &&
-            endedTurn != null && endedTurn.number == latestTurnNumber
-        ) {
-            generationId?.takeIf { matchesTurnIdentity(endedTurn.number.toString(), it) && terminal(it) == null }
-                ?.let { rememberTerminal(it, endedTurn.state, endedTurn.occurredAt, endedTurn.failure) }
-        } else null
-        val skipAcpFlush = activeGen != null &&
-            acpMessageId?.startsWith("history-acp:") == true &&
-            (matchesTurnIdentity(rows[acpMessageId]?.generationId, activeGen) ||
-                matchesTurnIdentity(historicalTurnId, activeGen))
-        val flushed = if (skipAcpFlush) emptyList() else flushTrailingHistoricalAcpTurn(source)
-        val settled = openTurn
-            ?.takeUnless { turnId -> activeGen != null && matchesTurnIdentity(turnId, activeGen) }
-            ?.let { settleHistoricalRunningTools(it, source, activeGenerationId = activeGen) }
-            .orEmpty()
+        val active = reportedActive?.takeUnless { !inferTrailingActiveTurnAlias && terminal(it) != null }
+        val codexActive = reportedActive?.takeIf { tail.openCodexTurn && matchesTurnIdentity(tail.openTurn, it) }
+        val receipt = recoverCodexHistoryTerminal(codexActive, reportedActive, tail)
+        val trailing = finishHistoricalContent(tail.openTurn, active, source)
+        val finalized = receipt?.let {
+            finalizeStreaming("codex-recovered-terminal:${it.generationId}", source.copy(time = it.occurredAt))
+        }.orEmpty()
+        val ended = receipt?.let { RemoteFollowTurnEnd(it.generationId, submittedGenerationId, newTerminal = true) }
+        return FinishedHistoricalReplay(aligned + trailing + finalized, ended, codexActive)
+    }
+
+    private fun recoverCodexHistoryTerminal(
+        codexActive: String?, reportedActive: String?, tail: HistoricalTurnTail,
+    ): TerminalReceipt? {
+        // 冷打开时的实时终态可能先到，等首屏核对数字轮次后再完成正文。
+        val id = generationId ?: return codexActive?.let {
+            confirmGeneration(it)
+            terminal(it)
+        }
+        if (terminal(id) != null || isUnconfirmedGeneration(id)) return null
+        val ended = tail.matchingEnd(reportedActive, codexActive != null && codexActive != id) {
+            matchesTurnIdentity(it, id)
+        } ?: return null
+        return rememberTerminal(id, ended.state, ended.occurredAt, ended.failure)
+    }
+
+    private fun finishHistoricalContent(openTurn: String?, active: String?, source: Source): List<VerifiedConversationEvent> {
+        val keepAcp = active != null && acpMessageId?.startsWith("history-acp:") == true &&
+            (matchesTurnIdentity(rows[acpMessageId]?.generationId, active) || matchesTurnIdentity(historicalTurnId, active))
+        val flushed = if (keepAcp) emptyList() else flushTrailingHistoricalAcpTurn(source)
+        val settled = if (openTurn != null && !matchesTurnIdentity(openTurn, active)) settleHistoricalRunningTools(openTurn, source, active) else emptyList()
         historicalTurnId = null
         lastHistoricalNumberedTurn = null
-        historicalNumberedTurnEnd = null
         lastAcpHistoricalUserId = null
-        val finalized = (recoveredTerminal ?: historicalTerminal)?.let { receipt ->
-            finalizeStreaming("codex-recovered-terminal:${receipt.generationId}", source.copy(time = receipt.occurredAt))
-        }.orEmpty()
-        return aligned + flushed + settled + finalized
+        return flushed + settled
     }
+
+    private fun rememberHistoricalTurnEnd(end: NumberedTurnEnd, explicitNumber: Long?) =
+        historicalNumberedTurnEnds.record(end, historicalTurnAliases[explicitNumber?.toString()], generationId)
 
     private fun ensureAcpAssistantMessage(source: Source): String {
         if (!source.historical && acpMessageId?.startsWith("history-acp:") == true) {
@@ -848,6 +839,31 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val events = recordTerminal(id, state, source, failure)
         return if (resolveGeneration(id) == generationId) finalizeStreaming("submission-end:$id", source) + events else events
     }
+
+    fun applyHistoryActivity(read: RemoteIdleHistory.Read, history: RemoteHistoryPage): Boolean =
+        idleHistory.apply(read, history, generationId, generationState, lastSeq)
+
+    fun reconcileHistoryActivity(history: RemoteHistoryPage, historyRead: Long?, codexActive: String?): RecoveredGeneration? =
+        reconcileHistoryActivity(backend, history, historyRead, codexActive)
+
+    fun retireHistoryTurn(id: String, historyRead: Long?): RecoveredGeneration {
+        val events = finalizeStreaming("$backend-history-retired:$id", Source(true, lastHistoricalTimestamp, historyRead))
+        generationId = null
+        generationState = GenerationState.IDLE
+        if (submittedGenerationId?.let(::resolveGeneration) == id) submittedGenerationId = null
+        clientRequestId = null
+        return RecoveredGeneration(id, ended = null, events = events)
+    }
+
+    fun recoverHarnessTurnEnd(id: String, end: JsonValue, historyRead: Long?): RecoveredGeneration {
+        val ended = RemoteFollowTurnEnd(id, submittedGenerationId, newTerminal = true)
+        val time = end.number("time")?.takeIf { it > 0 } ?: lastHistoricalTimestamp
+        // 沿用实时终态处理，补发的正文仍标记为历史来源。
+        val events = durable(end, Source(false, time, historyRead, catchUpReplay = true), acpArchive = false)
+        clientRequestId = null
+        return RecoveredGeneration(id, ended, events)
+    }
+
     fun markUnknown() { generationState = GenerationState.OUTCOME_UNKNOWN }
     fun markApprovalRequested() {
         if (generationId?.let(::terminal) == null) generationState = GenerationState.RUNNING
@@ -890,7 +906,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         }.toMutableList()
         val stream = RemoteTimelineStreamSnapshot(value)
         val activeTurn = stream.activeTurn(historicalTurnId)
-        events += finishHistoricalReplay(historyRead = source.historyRead, activeGenerationId = activeTurn)
+        events += finishHistoricalReplay(historyRead = source.historyRead, activeGenerationId = activeTurn).events
         value.number("cursor")?.let { cursor ->
             if (lastSeq?.let { cursor > it } != false) lastSeq = cursor
         }
@@ -961,7 +977,9 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             return hideTimelineRow(id, durableSource, mayBeArchived = true)
         }
         val acpArchive = isAcpArchivedTimelineEvent(envelope, wrappedEvent, event, seq, source.historical, historyOrigin)
-        return inToolTurn(turn) { durable(event, durableSource, acpArchive) }
+        val events = inToolTurn(turn) { durable(event, durableSource, acpArchive) }
+        if (!source.historical && event.text("type") == "turn/start") idleHistory.confirmQuestionTurn(generationId)
+        return events
     }
 
     private fun acceptDurableSequence(seq: Long?, historical: Boolean): Boolean {
@@ -1077,7 +1095,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 clientRequestId = null
             }
             "turn/end" -> {
-                val terminal = when (data.at("reason")?.text("kind")) {
+                val terminal = when (data.at("reason")?.normalizedTurnEndKind()) {
                     "error" -> GenerationState.FAILED
                     "cancelled", "interrupted" -> GenerationState.CANCELLED
                     else -> GenerationState.COMPLETED
@@ -1086,7 +1104,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 val failure = if (terminal == GenerationState.FAILED) reason?.let { remoteConversationFailure(it) } else null
                 if (source.historical) {
                     (numberedTurn ?: lastHistoricalNumberedTurn)?.let {
-                        historicalNumberedTurnEnd = NumberedTurnEnd(it, terminal, source.time, failure)
+                        rememberHistoricalTurnEnd(NumberedTurnEnd(it, terminal, source.time, failure), numberedTurn)
                     }
                     val endedTurn = turn ?: historicalTurnId
                     val settled = if (endedTurn != null) settleHistoricalRunningTools(endedTurn, source) else emptyList()
@@ -3273,30 +3291,4 @@ internal fun extractToolCallIdsForDurableEvent(eventType: String?, data: JsonVal
     return emptyList()
 }
 
-private fun mergeExecutionStep(existing: NativeExecutionStep, incoming: NativeExecutionStep): NativeExecutionStep {
-    val merged = existing.mergeWith(incoming)
-    // Codex 的空 changes 数组是明确的预览撤回；其他工具的缺省列表仍沿用通用合并规则。
-    return if (incoming.toolName == "fileChange" && incoming.arguments == "[]" &&
-        (!ToolCallPairing.isTerminalStatus(existing.status) || ToolCallPairing.isTerminalStatus(incoming.status))
-    ) merged.copy(fileChanges = emptyList()) else merged
-}
-
 private fun String.asToolDisplayName(): String = takeUnless(ToolCallPairing::isPlaceholderToolName).orEmpty()
-
-private fun mergeDerivedExecutionSteps(
-    timelineSteps: List<ExecutionTimelineStep>,
-    existingSteps: List<NativeExecutionStep>,
-): List<NativeExecutionStep> {
-    val merged = linkedMapOf<String, NativeExecutionStep>()
-    timelineSteps.forEach { item ->
-        if (item is ExecutionTimelineStep.ToolCallStep) {
-            merged[item.step.stepId] = merged[item.step.stepId]?.let { mergeExecutionStep(it, item.step) } ?: item.step
-        }
-    }
-    existingSteps.forEach { old ->
-        if (old.stepId !in merged) {
-            merged[old.stepId] = old
-        }
-    }
-    return merged.values.toList()
-}

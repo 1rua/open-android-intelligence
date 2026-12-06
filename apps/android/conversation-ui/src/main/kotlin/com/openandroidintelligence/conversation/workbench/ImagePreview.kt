@@ -14,6 +14,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import com.openandroidintelligence.conversation.model.OriginalImageState
+import com.openandroidintelligence.conversation.model.TimelineAttachment
 import com.openandroidintelligence.conversation.motion.MotionSpecs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -221,9 +223,9 @@ internal fun rememberImagePreviewState(
     val decoder = LocalImagePreviewDecoder.current
     val scope = LocalImagePreviewScope.current
     val hasBytes = bytes != null && bytes.isNotEmpty()
-    val withinPreviewBudget = hasBytes && bytes!!.size <= MaxPreviewDecodeBytes
+    val withinPreviewBudget = hasBytes && bytes!!.size <= MAX_IMAGE_PREVIEW_DECODE_BYTES
     val ownedBytes = remember(scope, attachmentId, bytes, maxEdgePx, decoder) {
-        bytes?.takeIf { it.isNotEmpty() && it.size <= MaxPreviewDecodeBytes }?.copyOf()
+        bytes?.takeIf { it.isNotEmpty() && it.size <= MAX_IMAGE_PREVIEW_DECODE_BYTES }?.copyOf()
     }
     var load by remember(scope, attachmentId) { mutableStateOf<ImagePreviewLoad?>(null) }
     val currentLoad = load?.takeIf {
@@ -279,7 +281,7 @@ internal fun rememberImagePreviewState(
     }
 }
 
-private const val MaxPreviewDecodeBytes = 256 * 1024
+const val MAX_IMAGE_PREVIEW_DECODE_BYTES = 256 * 1024
 
 private fun ImagePreviewState?.lastGoodBitmap(): ImageBitmap? = when (this) {
     is ImagePreviewState.Ready -> bitmap
@@ -364,6 +366,15 @@ internal fun rememberDecodedPreview(
         }
     }
     return decoded
+}
+
+/** 原图不可用或无法解码时，继续使用已解码的缩略图。 */
+@Composable
+internal fun rememberLightboxBitmap(attachment: TimelineAttachment): ImageBitmap? {
+    val originalBytes = attachment.originalBytes.takeIf { attachment.originalState == OriginalImageState.READY }
+    val original = rememberDecodedPreview(originalBytes)
+    val preview = rememberDecodedPreview(attachment.previewBytes)
+    return original ?: preview
 }
 
 private const val DefaultReadBufferSize = 64 * 1024

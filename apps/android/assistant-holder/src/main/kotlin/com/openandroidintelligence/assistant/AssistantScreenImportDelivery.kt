@@ -14,18 +14,17 @@ internal fun encodeAndDeliverAssistantScreen(
     canDeliver: () -> Boolean,
     deliver: (ParcelFileDescriptor, Int) -> Boolean,
     onAdvisory: (Int) -> Unit,
-    onFailed: () -> Unit,
+    onComplete: (Boolean) -> Unit,
 ) {
     encodeAssistantScreen(bitmap) { bytes ->
-        if (!handler.post {
-                if (!canDeliver() || !deliverScreenBytes(bytes, handler, deliver, onAdvisory)) {
-                    bytes?.fill(0)
-                    onFailed()
-                }
-            }
-        ) {
+        val posted = handler.post {
+            val delivered = canDeliver() && deliverScreenBytes(bytes, handler, deliver, onAdvisory)
+            if (!delivered) bytes?.fill(0)
+            onComplete(delivered)
+        }
+        if (!posted) {
             bytes?.fill(0)
-            onFailed()
+            onComplete(false)
         }
     }
 }

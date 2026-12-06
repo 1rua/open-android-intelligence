@@ -73,10 +73,7 @@ internal fun rememberAssistantTimelineContent(
     turnFileChangesByGeneration: Map<String, TurnFileChangeSummary> = emptyMap(),
     agentQuestions: List<AgentQuestionCard> = emptyList(),
 ): AssistantTimelineContent {
-    val previewsRevision = previews.revision
-    val resolvedEntries = remember(entries, previews, previewsRevision) {
-        entries.withLocalPreviews(previews)
-    }
+    val resolvedEntries = rememberAssistantTimelineEntries(entries, previews)
     val displayItems = rememberTimelineDisplayItems(
         entries = resolvedEntries,
         threadId = threadId,
@@ -87,6 +84,12 @@ internal fun rememberAssistantTimelineContent(
     )
     return remember(resolvedEntries, displayItems) { AssistantTimelineContent(resolvedEntries, displayItems) }
 }
+
+@Composable
+internal fun rememberAssistantTimelineEntries(
+    entries: List<TimelineEntry>,
+    previews: AssistantLocalPreviews,
+): List<TimelineEntry> = remember(entries, previews, previews.revision) { entries.withLocalPreviews(previews) }
 
 /** 系统助理会话的时间线视图，复用工作台展示行与同窗口 Diff 浮层。 */
 @Composable
@@ -121,6 +124,7 @@ internal fun AssistantTimelineView(
         onDownload = onDownloadAttachment,
         onRequestOriginal = onRequestOriginalAttachment,
         modifier = modifier.fillMaxSize().testTag(AssistantTimelineTags.ROOT),
+        inWindow = true,
     ) { openPreview ->
         FileDiffSheetHost(
             state = fileDiffSheetState,

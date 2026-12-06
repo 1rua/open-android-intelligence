@@ -63,7 +63,7 @@ internal data class AssistantState(
     /**
      * 当前草稿里已加入的附件元数据（旧 → 新）。
      *
-     * 线上只有身份与元数据，没有字节；缩略图按 `localKey` 从本进程的
+     * 元数据与有界缩略图分开接收；缩略图按附件 ID 从本进程的
      * [AssistantLocalPreviews] 取回，取不到时界面按媒体类型显示图标。
      */
     val attachments: List<AssistantAttachmentDto> = emptyList(),
@@ -205,3 +205,9 @@ internal fun AssistantState.composerBlockReasonResId(): Int? = when {
 
 internal fun AssistantState.composerBlockReason(context: Context): String? =
     composerBlockReasonResId()?.let(context::getString)
+
+/** 只接收与本帧可见图片相符的缩略图。 */
+internal fun AssistantState.imagePreviewIds(): Set<String> = buildSet {
+    attachments.filter { it.isImage }.mapTo(this) { it.draftId }
+    timeline.forEach { row -> row.attachments.filter { it.isImage }.mapTo(this) { it.draftId } }
+}

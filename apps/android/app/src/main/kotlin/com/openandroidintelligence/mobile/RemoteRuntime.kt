@@ -2986,7 +2986,7 @@ class RemoteRuntime(
             local,
             active,
             primarySurface = false,
-            initialOnline = true,
+            assistantPreviewBudget = !token.startsWith(BUBBLE_SESSION_TOKEN_PREFIX),
             canReadConversations = { repo.isOnline },
             capabilitiesOverride = online.capabilities,
             onSurfaceThreadChanged = { synchronized(assistantSurfaceLock) { surface.online?.activeConversationChanged() } },
@@ -3178,7 +3178,7 @@ class RemoteRuntime(
 
     internal fun createBubbleConversation(target: ReplyNotificationTarget): WorkbenchController? {
         if (!isBubbleTargetCurrent(target)) return null
-        return createAssistantSessionController("bubble:${target.identityKey()}")?.also { it.openThread(target.conversationId) }
+        return createAssistantSessionController("$BUBBLE_SESSION_TOKEN_PREFIX${target.identityKey()}")?.also { it.openThread(target.conversationId) }
     }
 
     internal fun releaseBubbleConversation(controller: WorkbenchController) {

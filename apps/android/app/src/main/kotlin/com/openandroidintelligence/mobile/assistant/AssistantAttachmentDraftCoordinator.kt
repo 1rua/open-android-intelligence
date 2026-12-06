@@ -28,12 +28,12 @@ internal class AssistantAttachmentDraftCoordinator(
         delegate.restoredDrafts().filter { it.id.value in ownedIds }
 
     override suspend fun prepare(selection: LocalAttachmentSelection): AttachmentDraft {
-        val screen = selection.contentSource as? AssistantScreenImportSource
+        val imported = selection.contentSource as? AssistantAttachmentImportSource
         var preparedId: String? = null
         try {
             return prepareOwned(selection).also { preparedId = it.id.value }
         } finally {
-            screen?.onPrepared?.invoke(preparedId)
+            imported?.onPrepared?.invoke(preparedId)
         }
     }
 

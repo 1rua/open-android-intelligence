@@ -15,10 +15,18 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.unit.dp
+import com.openandroidintelligence.conversation.workbench.MAX_IMAGE_PREVIEW_DECODE_BYTES
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.MotionPolicy
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.random.Random
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -74,7 +82,7 @@ class AssistantSelectionStageTest {
             canvasWidth = 50f,
             canvasHeight = 100f,
             localKey = "draft_screen_1",
-            previews = previews,
+            writer = previews.selectionWriter(),
         )
 
         assertNotNull("有效选区必须产出附件", result)
@@ -94,6 +102,91 @@ class AssistantSelectionStageTest {
         }
     }
 
+    @Test
+    fun aDetailedSelectionKeepsTheOriginalAndStoresADecodableThumbnail() {
+        val width = 800
+        val height = 640
+        val random = Random(303)
+        val pixels = IntArray(width * height) { random.nextInt() or Color.BLACK }
+        val source = Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
+        val previews = AssistantLocalPreviews()
+        try {
+            val result = requireNotNull(createAssistantSelection(
+                source, 0f, 0f, width.toFloat(), height.toFloat(), width.toFloat(), height.toFloat(), "large", previews.selectionWriter(),
+            ))
+            assertTrue(result.byteSize > MAX_IMAGE_PREVIEW_DECODE_BYTES)
+            assertEquals(width, result.widthPx)
+            assertEquals(height, result.heightPx)
+            val bytes = requireNotNull(previews.thumbnail("large"))
+            assertTrue(bytes.size <= MAX_IMAGE_PREVIEW_DECODE_BYTES)
+            val image = requireNotNull(decode(bytes))
+            assertTrue(image.width < width)
+            assertTrue(image.height < height)
+            image.recycle()
+        } finally {
+            source.recycle()
+            previews.close()
+        }
+    }
+
+    @Test
+    fun selectionQueuedBeforeClearingAnEmptyStoreCannotOverwriteNewSessionPreview() {
+        val previews = AssistantLocalPreviews()
+        val oldWriter = previews.selectionWriter()
+        val source = screenshot()
+        val newPreview = byteArrayOf(1, 2, 3)
+        try {
+            // 确认已排队，但后台编码尚未保存。结束旧会话后，同一个容器被下一次唤起复用。
+            previews.clear()
+            previews.put("shared-key", newPreview)
+            val oldResult = requireNotNull(createAssistantSelection(
+                source, 0f, 0f, 50f, 100f, 100f, 200f, "shared-key", writer = oldWriter,
+            ))
+
+            assertFalse(oldResult.previewStored)
+            assertTrue(newPreview.contentEquals(previews.thumbnail("shared-key")))
+            assertTrue(previews.selectionWriter().isCurrent())
+        } finally {
+            source.recycle()
+            previews.close()
+        }
+    }
+
+    @Test
+    fun cancellingWhileTheEncodedSelectionReturnsKeepsOtherPreviews() = runBlocking {
+        val previews = AssistantLocalPreviews()
+        val source = screenshot()
+        val otherPreview = byteArrayOf(1, 2, 3)
+        previews.put("draft-kept", otherPreview)
+        val ready = CompletableDeferred<AssistantSelectionResult>()
+        val cancelled = CountDownLatch(1)
+        try {
+            val writer = previews.selectionWriter()
+            val job = launch {
+                val result = encodeCurrentSelection(writer) {
+                    val encoded = requireNotNull(createAssistantSelection(
+                        source, 0f, 0f, 50f, 100f, 100f, 200f, "cancelled-selection",
+                    ))
+                    ready.complete(encoded)
+                    check(cancelled.await(5, TimeUnit.SECONDS))
+                    encoded
+                }
+                assertNull(result)
+            }
+            val encoded = ready.await()
+            job.cancel()
+            cancelled.countDown()
+            job.cancelAndJoin()
+
+            assertNull(previews.thumbnail("cancelled-selection"))
+            assertTrue(otherPreview.contentEquals(previews.thumbnail("draft-kept")))
+            assertTrue(encoded.pngBytes().all { it == 0.toByte() })
+        } finally {
+            source.recycle()
+            previews.close()
+        }
+    }
+
     /** 圈选不能把会话手里的截图弄废：同一会话里可以连续圈选多次。 */
     @Test
     fun theScreenScreenshotStaysOwnedByTheSessionAfterCropping() {
@@ -109,7 +202,7 @@ class AssistantSelectionStageTest {
             canvasWidth = 50f,
             canvasHeight = 100f,
             localKey = "draft_full",
-            previews = previews,
+            writer = previews.selectionWriter(),
         )
 
         assertNotNull(result)
@@ -117,7 +210,7 @@ class AssistantSelectionStageTest {
         assertEquals(Color.BLUE, source.getPixel(50, 100))
         // 整图选区会返回复制件，再次圈选仍然可用。
         assertNotNull(
-            createAssistantSelection(source, 0f, 0f, 25f, 50f, 50f, 100f, "draft_second", previews),
+            createAssistantSelection(source, 0f, 0f, 25f, 50f, 50f, 100f, "draft_second", previews.selectionWriter()),
         )
     }
 
@@ -128,16 +221,16 @@ class AssistantSelectionStageTest {
 
         assertNull(
             "画布未测量时不能裁图",
-            createAssistantSelection(source, 0f, 0f, 10f, 10f, 0f, 0f, "draft_none", previews),
+            createAssistantSelection(source, 0f, 0f, 10f, 10f, 0f, 0f, "draft_none", previews.selectionWriter()),
         )
         assertNull(
             "面积过小的选区不能变成附件",
-            createAssistantSelection(source, 0f, 0f, 1f, 1f, 100f, 200f, "draft_tiny", previews),
+            createAssistantSelection(source, 0f, 0f, 1f, 1f, 100f, 200f, "draft_tiny", previews.selectionWriter()),
         )
         source.recycle()
         assertNull(
             "已回收的截图不能再裁",
-            createAssistantSelection(source, 0f, 0f, 50f, 100f, 100f, 200f, "draft_dead", previews),
+            createAssistantSelection(source, 0f, 0f, 50f, 100f, 100f, 200f, "draft_dead", previews.selectionWriter()),
         )
         assertEquals("失败的确认不能往预览里写任何东西", 0, previews.size)
     }
@@ -154,7 +247,7 @@ class AssistantSelectionStageTest {
             canvasWidth = 100f,
             canvasHeight = 100f,
             localKey = "draft_freehand",
-            previews = previews,
+            writer = previews.selectionWriter(),
         )
 
         assertNotNull(result)
@@ -176,7 +269,7 @@ class AssistantSelectionStageTest {
                 canvasWidth = 100f,
                 canvasHeight = 100f,
                 localKey = "draft_bad",
-                previews = previews,
+                writer = previews.selectionWriter(),
             ),
         )
         assertNull("无效圈选不能留下预览", previews.thumbnail("draft_bad"))
@@ -200,7 +293,7 @@ class AssistantSelectionStageTest {
             canvasWidth = 50f,
             canvasHeight = 100f,
             localKey = "draft_closed",
-            previews = previews,
+            writer = previews.selectionWriter(),
         )
 
         assertNotNull("字节仍然可用", result)

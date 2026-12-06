@@ -29,19 +29,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-/**
- * 助理进程的桥接客户端（不再依赖任何 View）。
- *
- * 职责边界：
- * - 只做"绑定主进程服务 + 收发 v2 Messenger 协议 + 把状态折成 [AssistantState]"；
- * - 命令字面量与 Bundle 字段严格对齐主进程 `AssistantBridgeService`（`version=2`）：
- *   `connect` / `session.new` / `presence` / `send` / `cancel` / `draft` /
- *   `screen` / `voice` / `attachment.remove` / `approval` / `retry` / `disconnect`；
- * - 屏幕附件编码继续交给 [encodeAssistantScreen]，管道写入与超时看门狗原样保留；
- * - 不初始化 Gateway、不持有凭据：助理进程只是呈现客户端。
- *
- * Compose 收集 [state]，截图导入结果直接写入会话的本地预览。
- */
+/** 绑定主进程并接收版本化的状态和预览。助手进程不初始化 Gateway、不持有凭据。 */
 internal class AssistantBridgeClient(
     internal val context: Context,
     private val mainHandler: Handler = Handler(Looper.getMainLooper()),
@@ -51,6 +39,7 @@ internal class AssistantBridgeClient(
     }
 
     private var screenPreviews: AssistantLocalPreviews? = null
+    val screenPreparation = AssistantScreenPreparation { mainHandler.post(::clearScreenPreparationAdvisory) }
     private val current = MutableStateFlow(AssistantState())
 
     val state: StateFlow<AssistantState> = current.asStateFlow()
@@ -60,27 +49,13 @@ internal class AssistantBridgeClient(
     private var bound = false
     private var disposed = false
 
-    /**
-     * 界面最近一次声明的可见性。
-     *
-     * 可见性属于客户端、跨 `sessionNew()` 保留；绑定建立前调用 [setPresence] 没有
-     * 通道可用（返回 false），这里记住意图，由 [onServiceConnected] 在 `connect`
-     * 之后补发一次，而不是让宿主反复重试。
-     */
     private var desiredPresence: Boolean? = null
 
-    /**
-     * 用户开始输入的回调（每次 `draft` 命令前触发）。
-     *
-     * 宿主用它在状态帧延迟期间判断「用户已经开始输入」：只看回传草稿会把刚开始打字的
-     * 那几帧误判成初态，从而在全屏定格与输入之间来回切。
-     */
+    /** 草稿入队前通知宿主，避免桥接回显延迟导致误进全屏定格。 */
     var onDraftDispatched: ((String) -> Unit)? = null
 
-    /** 主进程已确认收到的可见性；`null` 表示本次绑定还没声明过。 */
     private var sentPresence: Boolean? = null
 
-    /** 最近一次已应用的帧序号；乱序或重复帧整帧丢弃。 */
     private var lastRevision = 0L
     /** 状态帧暂时没有会话身份时，仍用上一个已知身份隔离本地编辑。 */
     private var lastKnownSessionId: String? = null
@@ -103,10 +78,9 @@ internal class AssistantBridgeClient(
             val published = message.data.getString("state") ?: return@Handler true
             val parsed = parseAssistantState(published) ?: return@Handler true
             // 状态帧按 revision 单调递增；旧帧晚到不能把界面倒退回去。
-            // 首帧无条件接受：服务端首个 revision 是 1，本地从 0 起算。
             if (lastRevision != 0L && parsed.revision <= lastRevision) return@Handler true
             lastRevision = parsed.revision
-            applySessionState(parsed, bridgeTokenChanged = updateFrameToken(message.data))
+            applyPublishedSession(message.data, parsed)
             // 首帧带回 token 后，把绑定前声明的可见性补发一次：主进程要等确认
             // 客户端仍在展示该会话后才抑制原生气泡。已经发过就不用重复。
             replayPresenceIfNeeded()
@@ -114,18 +88,24 @@ internal class AssistantBridgeClient(
         },
     )
 
+    private fun applyPublishedSession(body: Bundle, parsed: AssistantState) {
+        val tokenChanged = updateFrameToken(body)
+        val scopeChanged = tokenChanged || parsed.sessionId != lastKnownSessionId
+        if (scopeChanged || !parsed.sessionReady) screenPreparation.clear()
+        screenPreviews?.syncFrame(body, parsed, current.value.activeThread, scopeChanged, desiredPresence != false)
+        applySessionState(parsed, bridgeTokenChanged = tokenChanged)
+    }
+
     private fun receiveScreenImport(body: Bundle): Boolean {
         val result = AssistantScreenImportIpc.readResult(body, token, lastKnownSessionId) ?: return false
         screenPreviews?.finishScreenImport(result.request.requestId, result.draftId)
         return true
     }
 
-    /** 只从合法的新状态帧更新凭据。 */
     private fun updateFrameToken(body: Bundle): Boolean {
         val newToken = body.getString("token") ?: return false
         if (newToken == token) return false
         token = newToken
-        screenPreviews?.clearPendingScreenImports()
         return true
     }
 
@@ -220,8 +200,13 @@ internal class AssistantBridgeClient(
         }
     }
 
-    private fun clearSessionEdits() {
+    private fun clearPendingScreenImports() {
+        screenPreparation.clear()
         screenPreviews?.clearPendingScreenImports()
+    }
+
+    private fun clearSessionEdits() {
+        clearPendingScreenImports()
         pendingSend = null
         localDraft = null
         lastEchoedDraft = null
@@ -240,7 +225,7 @@ internal class AssistantBridgeClient(
             // 新连接在主进程侧是从 `visible=false` 开始的，可见性也要重发。
             lastRevision = 0L
             token = null
-            screenPreviews?.clearPendingScreenImports()
+            clearPendingScreenImports()
             receiver = createReceiver(++receiverGeneration)
             sentPresence = null
             command(COMMAND_CONNECT)
@@ -255,7 +240,6 @@ internal class AssistantBridgeClient(
         override fun onNullBinding(name: ComponentName?) = onServiceDisconnected(name)
     }
 
-    /** 绑定主进程服务；重复调用是幂等的。 */
     fun connect() {
         if (bound || disposed) return
         bound = runCatching {
@@ -275,6 +259,7 @@ internal class AssistantBridgeClient(
         if (disposed) return
         command(COMMAND_DISCONNECT)
         disposed = true
+        clearScreenPreviews()
         clearSessionEdits()
         lastKnownSessionId = null
         bridge = null
@@ -288,25 +273,17 @@ internal class AssistantBridgeClient(
         current.value = AssistantState(bridgeAvailable = false)
     }
 
-    /**
-     * 结束当前会话并创建一条全新会话（主进程释放旧控制器后重建）。
-     *
-     * 返回命令是否已送达；真正的会话身份由随后下发的状态帧携带。
-     */
+    /** 请求主进程切换会话，新的会话身份由状态帧下发。 */
     fun sessionNew(): Boolean {
         val delivered = command(COMMAND_SESSION_NEW)
         if (delivered) clearSessionEdits()
         return delivered
     }
 
-    /**
-     * 声明界面是否正在展示当前会话（主进程据此抑制原生通知气泡）。
-     *
-     * 可见性属于客户端，跨 `sessionNew()` 保留；未连接时返回 false，并把这次意图
-     * 记下来，绑定成功后由首帧状态补发（见 [replayPresenceIfNeeded]）。
-     */
+    /** 声明窗口可见性。桥接未就绪时保存意图，供首帧后补发。 */
     fun setPresence(visible: Boolean): Boolean {
         desiredPresence = visible
+        if (!visible) clearScreenPreviews()
         // 尚未绑定/还没拿到 token 时通道不存在，这不是"连接中断"：只记住意图，
         // 由首帧状态补发。直接走 command() 会被当成发送失败并错误地显示断连提示。
         if (bridge == null || token == null) return false
@@ -335,13 +312,13 @@ internal class AssistantBridgeClient(
         deliverPresence(desired)
     }
 
-    /**
-     * 请求发送当前草稿。
-     *
-     * 返回**命令是否已送达主进程**：false 表示桥接不可用（未绑定/已断开），
-     * 界面据此保持紧凑形态并保留草稿，而不是假装消息已经发出。
-     * 真正的 Gateway 接收结果仍由主进程随状态通道下发的 notice/generation 表达。
-     */
+    private fun clearScreenPreparationAdvisory() {
+        if (!screenPreparation.hasPending && current.value.advisory == context.getString(UiR.string.conv_composer_attachment_preparing)) {
+            clearAdvisory()
+        }
+    }
+
+    /** 返回发送命令是否入队。草稿仅在收到匹配的接纳回执后清理。 */
     fun send(): Boolean = send(current.value.draft)
 
     fun send(text: String, requestId: String = java.util.UUID.randomUUID().toString()): Boolean {
@@ -349,6 +326,11 @@ internal class AssistantBridgeClient(
         if (current.value.bridgeComposerOmitted || requestId.isBlank() || pendingSend != null) return false
         val bounded = text.take(MAX_ASSISTANT_DRAFT_CHARS)
         localDraft = bounded
+        if (screenPreparation.hasPending) {
+            current.value = current.value.copy(draft = bounded)
+            showAdvisory(context.getString(UiR.string.conv_composer_attachment_preparing))
+            return false
+        }
         val pending = PendingSend(sessionId, requestId, draftRevision)
         pendingSend = pending
         val delivered = command(COMMAND_SEND) {
@@ -501,10 +483,13 @@ internal class AssistantBridgeClient(
             return
         }
         val request = AssistantScreenImportIpc.Request(UUID.randomUUID().toString(), sessionId)
+        val preparation = screenPreparation.begin()
         previewKey?.let { screenPreviews?.beginScreenImport(request.requestId, it) }
         encodeAndDeliverAssistantScreen(
             bitmap, mainHandler,
-            canDeliver = { canSendAttachment(expectedBridge, expectedToken) && current.value.sessionId == sessionId },
+            canDeliver = {
+                preparation.isPending && canSendAttachment(expectedBridge, expectedToken) && current.value.sessionId == sessionId
+            },
             deliver = { content, size ->
                 command(AssistantScreenImportIpc.COMMAND) {
                     AssistantScreenImportIpc.writeRequest(this, request)
@@ -514,7 +499,10 @@ internal class AssistantBridgeClient(
                 }
             },
             onAdvisory = { showAdvisory(context.getString(it)) },
-            onFailed = { screenPreviews?.finishScreenImport(request.requestId, draftId = null) },
+            onComplete = { delivered ->
+                if (!delivered) screenPreviews?.finishScreenImport(request.requestId, draftId = null)
+                preparation.close()
+            },
         )
     }
 
@@ -553,9 +541,14 @@ internal class AssistantBridgeClient(
         }
     }
 
+    private fun clearScreenPreviews() {
+        screenPreparation.clear()
+        screenPreviews?.clear()
+    }
+
     private fun markDisconnected(message: String) {
         receiverGeneration++
-        screenPreviews?.clearPendingScreenImports()
+        clearScreenPreviews()
         pendingSend = null
         bridge = null
         token = null

@@ -11,10 +11,16 @@ import android.os.Messenger
 import android.os.ParcelFileDescriptor
 import com.openandroidintelligence.assistant.AssistantScreenImportIpc
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSION
+import com.openandroidintelligence.conversation.assistant.AssistantAttachmentPreviewFrame
 import com.openandroidintelligence.conversation.assistant.AssistantStateDto
 import com.openandroidintelligence.conversation.assistant.decodeState
 import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
+import com.openandroidintelligence.conversation.ports.AttachmentDraftCoordinator
+import com.openandroidintelligence.conversation.state.WorkbenchController
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.MAIN_SESSION
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.local
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestSupport
+import com.openandroidintelligence.mobile.SwappableWorkspaceHandles
 import java.io.File
 import java.io.FileDescriptor
 import java.util.concurrent.CountDownLatch
@@ -23,46 +29,98 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ServiceController
+import org.robolectric.util.ReflectionHelpers
 
 /** 使用真实助手桥接服务，账号与远端连接沿用运行时测试夹具。 */
-internal fun withAssistantScreenImportBridge(test: suspend AssistantScreenImportBridgeFixture.Bridge.() -> Unit) {
+internal fun withAssistantScreenImportBridge(
+    conversationId: String? = null,
+    wrapUploads: ((AttachmentDraftCoordinator) -> AttachmentDraftCoordinator)? = null,
+    test: suspend AssistantScreenImportBridgeFixture.Bridge.() -> Unit,
+) {
     val fixture = AssistantScreenImportBridgeFixture()
     fixture.setup()
     try {
-        runBlocking { fixture.withBridge(test) }
+        runBlocking { fixture.withBridge(conversationId, wrapUploads, test) }
     } finally {
         fixture.teardown()
     }
 }
 
+internal fun verifyQuickSendWaitsForScreenPipe() = withAssistantScreenImportBridge(local(MAIN_SESSION)) {
+    send("presence") { putBoolean("visible", true) }
+    withPausedScreenRead("slow-screen", png("slow-screen", Color.BLUE)) {
+        send("send") {
+            putString("text", "圈选图片随正文发送")
+            putString("sendRequestId", "send-screen")
+        }
+        assertNull(state.sendReceipt)
+        assertTrue(state.attachments.isEmpty())
+    }
+    await { state.sendReceipt?.requestId == "send-screen" }
+    val clientId = requireNotNull(state.sendReceipt?.clientMessageId)
+    val sent = frames.first { frame -> frame.state.timeline.any { it.clientMessageId == clientId } }
+    val attachment = sent.state.timeline.single { it.clientMessageId == clientId }.attachments.single()
+    assertTrue(attachment.draftId in sent.previewIds)
+}
+
 internal class AssistantScreenImportBridgeFixture : RemoteRuntimeRedesignTestSupport() {
-    suspend fun withBridge(test: suspend Bridge.() -> Unit) {
+    suspend fun withBridge(
+        conversationId: String?,
+        wrapUploads: ((AttachmentDraftCoordinator) -> AttachmentDraftCoordinator)?,
+        test: suspend Bridge.() -> Unit,
+    ) {
         openPrimary()
+        wrapUploads?.let(::wrapAttachmentCoordinator)
         val intent = Intent(context, AssistantBridgeService::class.java)
         val instance = AssistantBridgeService().also { it.runtimeForTest = runtime }
         val service = ServiceController.of(instance, intent).create()
         try {
-            val bridge = Bridge(Messenger(service.get().onBind(intent)), context.cacheDir)
+            val bridge = Bridge(Messenger(service.get().onBind(intent)), context.cacheDir, runtime::reattachAssistantSession)
             bridge.send("connect")
             bridge.await { bridge.state.sessionReady }
+            if (conversationId != null) {
+                bridge.controller.openThread(conversationId)
+                bridge.await { bridge.state.activeThread == conversationId }
+            }
             test(bridge)
         } finally {
             service.destroy()
         }
     }
 
-    class Bridge(private val commands: Messenger, private val cacheDir: File) {
+    /** 通过工作区替换附件端口，保留真实桥接、工作台与原上传实现。 */
+    private fun wrapAttachmentCoordinator(wrap: (AttachmentDraftCoordinator) -> AttachmentDraftCoordinator) {
+        val workspace = ReflectionHelpers.getField<SwappableWorkspaceHandles>(runtime, "swappableWorkspace")
+        val uploads = ReflectionHelpers.getField<AttachmentDraftCoordinator>(workspace.attachments, "delegate")
+        workspace.attachments.attach(wrap(uploads))
+    }
+
+    class Bridge(
+        private val commands: Messenger,
+        private val cacheDir: File,
+        private val controllerFor: (String) -> WorkbenchController?,
+    ) {
+        val controller: WorkbenchController get() = requireNotNull(controllerFor(requireNotNull(state.sessionId)))
+
         var state = AssistantStateDto(sessionReady = false)
             private set
+        var previews: Map<String, ByteArray> = emptyMap()
+            private set
+        val frames = mutableListOf<Frame>()
         val results = mutableMapOf<String, AssistantScreenImportIpc.Result>()
         private var token: String? = null
         private val reply = Messenger(Handler(Looper.getMainLooper()) { message ->
             val body = message.data
             val frame = body.getString("state")?.let(::decodeState)
             if (frame != null) {
+                val ids = (frame.attachments + frame.timeline.flatMap { it.attachments }).map { it.draftId }.toSet()
+                previews = AssistantAttachmentPreviewFrame.read(body, ids)
                 state = frame
+                frames += Frame(frame, previews.keys.toSet())
                 token = body.getString("token")
             } else {
                 val result = AssistantScreenImportIpc.readResult(body, token, state.sessionId)
@@ -119,17 +177,30 @@ internal class AssistantScreenImportBridgeFixture : RemoteRuntimeRedesignTestSup
             }
         }
 
-        fun sendScreen(requestId: String, file: File) = sendScreen(
-            requestId, ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY), file.length().toInt(),
+        suspend fun withPausedScreenRead(requestId: String, file: File, whileReading: suspend () -> Unit) {
+            val paused = PausedScreenRead(file)
+            try {
+                sendScreen(requestId, paused, file.length().toInt())
+                await { paused.readStarted }
+                whileReading()
+            } finally {
+                paused.allowRead()
+            }
+        }
+
+        fun sendScreen(requestId: String, file: File, filename: String = FILENAME) = sendScreen(
+            requestId, ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY), file.length().toInt(), filename,
         )
 
-        private fun sendScreen(requestId: String, content: ParcelFileDescriptor, size: Int) {
+        private fun sendScreen(
+            requestId: String, content: ParcelFileDescriptor, size: Int, filename: String = FILENAME,
+        ) {
             val request = AssistantScreenImportIpc.Request(requestId, requireNotNull(state.sessionId))
             send(AssistantScreenImportIpc.COMMAND) {
                 AssistantScreenImportIpc.writeRequest(this, request)
                 putParcelable("content", content)
                 putInt("size", size)
-                putString("filename", FILENAME)
+                putString("filename", filename)
             }
         }
 
@@ -146,6 +217,8 @@ internal class AssistantScreenImportBridgeFixture : RemoteRuntimeRedesignTestSup
             shadowOf(Looper.getMainLooper()).idle()
         }
     }
+
+    data class Frame(val state: AssistantStateDto, val previewIds: Set<String>)
 
     /** 仅暂停截图管道读端，让另一次真实导入先占用最后一个槽位。 */
     private class PausedScreenRead(file: File) :
