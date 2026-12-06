@@ -35,6 +35,11 @@ internal class AssistantBridgeClientState(
     /** 最近一次交接尝试的结果；没有请求时不随帧发送。 */
     var handoff: AssistantHandoffResult? = null
 
+    /** 选择批次、失败回执和等待中的发送都由这一助手会话持有。 */
+    var attachmentIntentRevision = 0L
+    var lastPickerFailure: PickerImportFailure? = null
+    var pendingAttachmentSend: Job? = null
+
     private val composerPreviews = linkedMapOf<String, ByteArray>()
 
     fun cacheComposerPreview(id: String, bytes: ByteArray) {
@@ -79,3 +84,5 @@ internal class AssistantBridgeClientState(
         const val MAX_LOGGED_EARLY_REJECTIONS = 64
     }
 }
+
+internal class PickerImportFailure(val notice: String)

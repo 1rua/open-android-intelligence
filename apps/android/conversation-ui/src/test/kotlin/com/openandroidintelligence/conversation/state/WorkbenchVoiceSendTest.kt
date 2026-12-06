@@ -273,6 +273,52 @@ class WorkbenchVoiceSendTest {
         }
     }
 
+    @Test fun `语音显示排队且仍在落盘时停止不能重放上一轮终态`() = runTest {
+        val uploads = Uploads()
+        val base = Repository()
+        val repository = TrackingRepository(base, useSnapshot = true)
+        val persistence = VoiceDispatchPersistence()
+        val controller = controller(repository, uploads, persistence = persistence)
+        try {
+            runCurrent()
+            controller.openThread("thread_a")
+            runCurrent()
+            repository.publish("old-turn", GenerationState.RUNNING)
+            runCurrent()
+            repository.publish("old-turn", GenerationState.COMPLETED)
+            runCurrent()
+            assertEquals(GenerationState.COMPLETED, controller.state.value.generation)
+
+            persistence.waitToDispatch = { controller.state.value.generation == GenerationState.QUEUED }
+            val voice = async { controller.sendVoiceAttachment(selection(), "thread_a") }
+            runCurrent()
+            uploads.completeVoice(AttachmentState.VERIFIED)
+            runCurrent()
+            assertTrue(persistence.waiting.isCompleted)
+            assertTrue(base.sent.isEmpty())
+            assertEquals(GenerationState.QUEUED, controller.state.value.generation)
+
+            controller.stopGeneration()
+            runCurrent()
+            assertEquals(GenerationState.QUEUED, controller.state.value.generation)
+            assertTrue(base.cancellations.isEmpty())
+
+            persistence.resume.complete(Unit)
+            runCurrent()
+            assertTrue(voice.await())
+            assertEquals(1, base.sent.size)
+            repository.publish("voice-turn", GenerationState.RUNNING)
+            runCurrent()
+            controller.stopGeneration()
+            runCurrent()
+            assertEquals(listOf("voice-turn"), base.cancellations)
+            assertEquals(GenerationState.CANCELLED, controller.state.value.generation)
+        } finally {
+            persistence.resume.complete(Unit)
+            controller.close()
+        }
+    }
+
     @Test fun definitiveMessageRejectionRemovesOnlyVoiceBeforeSendingThePreservedDraft() = runTest {
         val uploads=Uploads()
         val repository=Repository().apply { submitFailure=IllegalStateException("SEND_MESSAGE_FAILED:400") }
@@ -356,7 +402,10 @@ class WorkbenchVoiceSendTest {
         controller.cancel()
     }
 
-    private fun TestScope.controller(repository: ConversationRepository, uploads: Uploads, media: HistoricalMediaPort? = null) = WorkbenchController(
+    private fun TestScope.controller(
+        repository: ConversationRepository, uploads: Uploads, media: HistoricalMediaPort? = null,
+        persistence: WorkbenchPersistence? = null,
+    ) = WorkbenchController(
         workbenchTestScope(), repository,
         object : AgentCommandCatalogRepository {
             override suspend fun get(gatewayId: String, languageCode: String) = AgentCommandCatalog(CatalogVersion("v1"), emptyList())
@@ -364,6 +413,8 @@ class WorkbenchVoiceSendTest {
         { ConversationScope("profile", "gateway", "account", "install") },
         attachmentCoordinator = uploads,
         media = media,
+        persistence = persistence,
+        persistenceDispatcher = StandardTestDispatcher(testScheduler),
         replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false),
     )
 
@@ -403,6 +454,7 @@ class WorkbenchVoiceSendTest {
     private class Repository : ConversationRepository, MessageOutcomeQuery {
         override suspend fun queryMessage(conversationId:String,clientMessageId:ClientMessageId):TimelineMessage?=null
         val sent = mutableListOf<Pair<String, OutgoingMessage>>()
+        val cancellations = mutableListOf<String>()
         var submitGate: CompletableDeferred<Unit>? = null
         var submitFailure: Throwable? = null
         var createGate: CompletableDeferred<Unit>? = null
@@ -421,7 +473,10 @@ class WorkbenchVoiceSendTest {
         }
         override suspend fun submitBatch(batch: MessageBatch): BatchAcceptance = error("UNEXPECTED_BATCH")
         override fun observeEvents(scope: ConversationScope) = emptyFlow<VerifiedConversationEvent>()
-        override suspend fun cancelGeneration(generationId: String, requestId: String) = CancelGenerationResult(CancelGenerationOutcome.CANCELLED)
+        override suspend fun cancelGeneration(generationId: String, requestId: String): CancelGenerationResult {
+            cancellations += generationId
+            return CancelGenerationResult(CancelGenerationOutcome.CANCELLED)
+        }
     }
 
     private class TrackingRepository(delegate: Repository, useSnapshot: Boolean = false) :

@@ -1,6 +1,7 @@
 package com.openandroidintelligence.mobile
 
 import android.content.Context
+import com.openandroidintelligence.conversation.assistant.AssistantHistoricalMediaPreviews
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.remote.SessionCapability
 import com.openandroidintelligence.conversation.state.WorkbenchController
@@ -36,6 +37,7 @@ internal class RemoteWorkspaceControllerFactory(
         canReadConversations: () -> Boolean = { true },
         capabilitiesOverride: Set<SessionCapability>? = null,
         onSurfaceThreadChanged: (String?) -> Unit = {},
+        assistantPreviewBudget: Boolean = false,
     ): WorkbenchController {
         val supported = capabilitiesOverride ?: currentCapabilities()
         val history = workspaceHistoryRepository(repo, local)
@@ -55,7 +57,7 @@ internal class RemoteWorkspaceControllerFactory(
             streamHealthSource = repo,
             persistence = mirror.takeIf { primarySurface },
             sendAtomPersistence = mirror,
-            media = media,
+            media = if (assistantPreviewBudget) AssistantHistoricalMediaPreviews(media) else media,
             downloads = AndroidAttachmentDownloads(context, media, local, localDocumentKeyProvider),
             allowSending = true,
             initialOnline = initialOnline,

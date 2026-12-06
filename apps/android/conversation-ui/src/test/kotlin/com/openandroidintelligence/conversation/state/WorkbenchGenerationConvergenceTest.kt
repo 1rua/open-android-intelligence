@@ -170,6 +170,47 @@ class WorkbenchGenerationConvergenceTest {
         }
     }
 
+    @Test fun `取消回执在仓储解绑后到达且重连不需要用户消息终态`() = runTest {
+        val host = Host()
+        val cancel = CompletableDeferred<CancelGenerationResult>()
+        host.cancelReply = cancel
+        val controller = openWorkbench(host)
+        try {
+            host.setGeneration("turn-a", GenerationState.RUNNING)
+            host.emit(reply("部分回复", "STREAMING", 2L))
+            runCurrent()
+            controller.stopGeneration()
+            runCurrent()
+            assertEquals(GenerationState.CANCEL_REQUESTED, controller.state.value.generation)
+
+            controller.setRemoteConversationOnline(false)
+            host.setGeneration(null, GenerationState.IDLE, conversationId = null)
+            runCurrent()
+            cancel.completeExceptionally(java.io.IOException("CANCEL_REPLY_NOT_RECEIVED"))
+            runCurrent()
+            val unknownNotice = UiR.string.conv_state_outcome_unknown.toString()
+            assertEquals(GenerationState.OUTCOME_UNKNOWN, controller.state.value.generation)
+            assertEquals(unknownNotice, controller.state.value.notice)
+
+            host.timeline = listOf(reply("最终回复", "CONFIRMED", 3L, id = "answer").message)
+            host.setGeneration(null, GenerationState.IDLE)
+            runCurrent()
+            assertEquals(GenerationState.OUTCOME_UNKNOWN, controller.state.value.generation)
+            controller.setRemoteConversationOnline(true)
+            controller.onForegrounded()
+            runCurrent()
+
+            assertEquals(GenerationState.IDLE, controller.state.value.generation)
+            controller.editDraft("下一条消息")
+            assertEquals(UnifiedComposerPrimaryMode.SEND, controller.primaryAction())
+            assertEquals(unknownNotice, controller.state.value.notice)
+            assertTrue((controller.state.value.timeline as Loadable.Ready).value.any { it.text == "最终回复" })
+            assertEquals(listOf("turn-a"), host.cancellations)
+        } finally {
+            controller.close()
+        }
+    }
+
     @Test fun `等待终态落盘时切换到新轮次不回写旧终态`() = runTest {
         val host = Host()
         val controller = openWorkbench(host)
@@ -200,7 +241,7 @@ class WorkbenchGenerationConvergenceTest {
                 UiR.string.conv_composer_generation_stop_unsupported,
             Result.success(CancelGenerationResult(CancelGenerationOutcome.OUTCOME_UNKNOWN, rawDetails)) to
                 UiR.string.conv_state_outcome_unknown,
-            Result.failure(IllegalArgumentException(rawDetails)) to UiR.string.conv_state_outcome_unknown,
+            Result.failure<CancelGenerationResult>(IllegalArgumentException(rawDetails)) to UiR.string.conv_state_outcome_unknown,
             Result.success(CancelGenerationResult(CancelGenerationOutcome.CANCELLED, rawDetails)) to
                 UiR.string.conv_composer_generation_cancelled,
         )
@@ -263,9 +304,9 @@ class WorkbenchGenerationConvergenceTest {
         val cancellations = mutableListOf<String>()
         val stopNoticeResources = mutableListOf<Int>()
 
-        fun setGeneration(id: String?, state: GenerationState) {
+        fun setGeneration(id: String?, state: GenerationState, conversationId: String? = thread.value) {
             generationId.value = id
-            generationSnapshot.value = GenerationSnapshot(id, state, thread.value)
+            generationSnapshot.value = GenerationSnapshot(id, state, conversationId)
         }
 
         fun resolveStopNotice(resource: Int): String {

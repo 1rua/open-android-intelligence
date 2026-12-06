@@ -122,6 +122,11 @@ class AssistantBridgeServiceTest {
 
     @Test
     @Config(sdk = [34], application = OpenAndroidIntelligenceApplication::class)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun quickSendWaitsForTheFullPickerBatch() = verifyQuickSendWaitsForTheFullPickerBatch()
+
+    @Test
+    @Config(sdk = [34], application = OpenAndroidIntelligenceApplication::class)
     fun stopWithoutActiveGenerationKeepsTheAssistantReadyToSend() = withAssistantScreenImportBridge(local(MAIN_SESSION)) {
         assertEquals(GenerationState.IDLE.name, state.generation)
         val previousRevision = state.revision

@@ -1,12 +1,12 @@
 package com.openandroidintelligence.assistant
 
-import android.app.Activity
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import androidx.activity.ComponentActivity
 
 /**
  * 未设为默认数字助理时的 ASSIST 兜底入口。
@@ -15,7 +15,7 @@ import android.view.WindowManager
  * 换成全屏透明 Activity。系统截图只由默认助理会话提供，因此本入口的圈选入口只给出
  * 明确说明，不伪造截图能力。
  */
-class AssistantActivity : Activity() {
+class AssistantActivity : ComponentActivity() {
     private var host: AssistantComposeHost? = null
     private var client: AssistantBridgeClient? = null
     private var previews: AssistantLocalPreviews? = null
@@ -47,9 +47,9 @@ class AssistantActivity : Activity() {
         showFor(intent, state)
     }
 
-    override fun onNewIntent(intent: Intent?) {
+    override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent != null) showFor(intent)
+        showFor(intent)
     }
 
     override fun onStart() {
@@ -99,22 +99,7 @@ class AssistantActivity : Activity() {
         releaseUi()
         val localPreviews = AssistantLocalPreviews().also { previews = it }
         val bridge = AssistantBridgeClient(this, screenPreviews = localPreviews).also { client = it }
-        val coordinator = AssistantHandoffCoordinator(
-            client = bridge,
-            onFinished = {},
-            onPrepared = { result, key ->
-                val link = AssistantHandoffLink.from(
-                    profileId = result.profileId,
-                    accountId = result.accountId,
-                    conversationId = result.conversationId,
-                    agentId = result.agentId,
-                    sessionToken = key.sessionToken,
-                    handoffId = key.handoffId,
-                )
-                link != null && openAssistantMainApp(this, link)
-            },
-            onCommitted = ::finish,
-        ).also { handoffCoordinator = it }
+        val coordinator = createHandoffCoordinator(bridge).also { handoffCoordinator = it }
         val composeHost = AssistantComposeHost(this).also { host = it }
         val seed = intent
             ?.getCharSequenceExtra(Intent.EXTRA_TEXT)
@@ -141,7 +126,7 @@ class AssistantActivity : Activity() {
                     if (openAssistantMainApp(this)) finish()
                 },
                 onRequestHandoff = { coordinator.request() },
-                // 返回键语义与系统会话一致：结束这个入口。
+                // 同窗大图通过 Activity 的返回分发先关闭。
                 onExit = { finish() },
                 // 兜底页不是系统唤起：保持传入的"展开会话"初值。
                 resetOnEntry = false,
@@ -159,6 +144,23 @@ class AssistantActivity : Activity() {
         // 绑定尚未建立时客户端会记住这个意图，首帧后自动补发。
         if (present) bridge.setPresence(true)
     }
+
+    private fun createHandoffCoordinator(bridge: AssistantBridgeClient) = AssistantHandoffCoordinator(
+        client = bridge,
+        onFinished = {},
+        onPrepared = { result, key ->
+            val link = AssistantHandoffLink.from(
+                profileId = result.profileId,
+                accountId = result.accountId,
+                conversationId = result.conversationId,
+                agentId = result.agentId,
+                sessionToken = key.sessionToken,
+                handoffId = key.handoffId,
+            )
+            link != null && openAssistantMainApp(this, link)
+        },
+        onCommitted = ::finish,
+    )
 
     private fun releaseUi() {
         handoffCoordinator?.reset()

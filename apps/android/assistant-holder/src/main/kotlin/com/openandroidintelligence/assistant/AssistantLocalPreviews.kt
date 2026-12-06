@@ -33,6 +33,7 @@ internal class AssistantLocalPreviews : AutoCloseable {
     private val voiceDurations = HashMap<String, Long>()
     private var totalBytes = 0
     private var closed = false
+    private var selectionEpoch = 0L
 
     /**
      * 修订号：缩略图或时长变化时递增。
@@ -44,6 +45,17 @@ internal class AssistantLocalPreviews : AutoCloseable {
 
     /** 当前修订号；在组合中读取即可跟踪后续写入。 */
     val revision: Int get() = revisionState.intValue
+
+    /** 按下确认时取得写入资格。清理即作废，后台编码结束后仍须核对。 */
+    fun selectionWriter(): SelectionWriter = synchronized(lock) { SelectionWriter(selectionEpoch) }
+
+    inner class SelectionWriter internal constructor(private val epoch: Long) {
+        fun isCurrent(): Boolean = synchronized(lock) { !closed && epoch == selectionEpoch }
+
+        fun put(localKey: String, bytes: ByteArray): Boolean = synchronized(lock) {
+            isCurrent() && this@AssistantLocalPreviews.put(localKey, bytes)
+        }
+    }
 
     /** 暂存到请求自己的键，随后可继续用圈选舞台的本地键保存下一张图片。 */
     fun beginScreenImport(requestId: String, localKey: String) {
@@ -164,6 +176,7 @@ internal class AssistantLocalPreviews : AutoCloseable {
     /** 清空全部缩略图与时长；存储仍可继续使用。 */
     fun clear() {
         synchronized(lock) {
+            selectionEpoch++
             if (thumbnails.isEmpty() && voiceDurations.isEmpty()) return
             thumbnails.values.forEach { it.fill(0) }
             thumbnails.clear()

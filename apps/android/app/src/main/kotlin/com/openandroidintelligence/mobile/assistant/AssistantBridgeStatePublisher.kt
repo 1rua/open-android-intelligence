@@ -30,13 +30,16 @@ internal fun sendAssistantStateFrame(
     send: (Message) -> Unit,
     workbenchState: WorkbenchUiState? = null,
     attachmentSlotAvailable: Boolean? = null,
+    includePreviews: Boolean = true,
     composerPreview: (String) -> ByteArray? = { null },
     onClientDied: () -> Unit,
 ) {
     val state = dto.isolateConversationContent(workbenchState, attachmentSlotAvailable)
     val visibleEntries = if (state.sessionReady) entries else emptyList()
     try {
-        val frame = AssistantStateFrames.build(token, state, visibleEntries, protectedMessageId, composerPreview) ?: return
+        val frame = AssistantStateFrames.build(
+            token, state, visibleEntries, protectedMessageId, includePreviews, composerPreview,
+        ) ?: return
         try {
             send(frame)
         } catch (failure: TransactionTooLargeException) {

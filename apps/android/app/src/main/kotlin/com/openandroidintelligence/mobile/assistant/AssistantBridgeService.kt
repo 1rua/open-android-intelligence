@@ -8,7 +8,6 @@ import com.openandroidintelligence.assistant.AssistantScreenImportIpc
 import com.openandroidintelligence.ui.resources.R as UiR
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSION
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_HANDOFF_RESULT_TIMEOUT_MILLIS
-import com.openandroidintelligence.conversation.assistant.AssistantSendReceiptDto
 import com.openandroidintelligence.conversation.assistant.AssistantAccountDto
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffDto
@@ -49,8 +48,7 @@ import com.openandroidintelligence.mobile.assistant.AssistantBridgeClientState a
  * - `session.new` 释放旧控制器并创建全新控制器（restoreLastThread=false）；
  * - 状态通道只发布当前活动会话的时间线与轮次补丁，由 [AssistantStateFrames] 控制整帧预算。
  *
- * 协议只传身份与投影：不传凭据、内容提供方 URI、本地附件路径或附件字节。屏幕截图与
- * 原始语音由主进程读入内存后直接进入附件提交通道，字节从不进入状态帧。
+ * 状态只传身份、投影和限额内的缩略图。凭据、提供方 URI、本地路径及附件原件不进入状态帧。
  */
 class AssistantBridgeService : Service() {
     private val jobs = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -127,31 +125,12 @@ class AssistantBridgeService : Service() {
     }
 
     private fun send(client: Client, body: Bundle) {
-        val requestId = body.getString("sendRequestId")?.takeIf(String::isNotBlank)
-        if (requestId != null && client.sendReceipt?.requestId == requestId) {
-            publish(client)
-            return
-        }
-        val access = runtime.assistantAccess()
-        val controller = controllerFor(client, access)
-        val original = body.getString("text")
-        val clientMessageId = if (controller != null && access.connected &&
-            (original == null || original.length <= MAX_DRAFT_CHARS)
-        ) {
-            original?.let(controller::editDraft)
-            controller.enqueueDraft()
-        } else null
-        client.sendReceipt = requestId?.let { AssistantSendReceiptDto(it, clientMessageId) }
-        val error = when {
-            controller == null -> AssistantHandoffReasons.workbenchNotReady(this)
-            !access.connected -> AssistantHandoffReasons.notConnected(this)
-            original != null && original.length > MAX_DRAFT_CHARS ->
-                getString(UiR.string.assistant_draft_exceed_limit, MAX_DRAFT_CHARS)
-            clientMessageId == null -> controller.state.value.notice
-            else -> null
-        }
-        client.sendNotice = error
-        publish(client, error)
+        AssistantDraftSend(
+            context = this, jobs = jobs, client = client,
+            access = runtime::assistantAccess,
+            controllerFor = { controllerFor(client, it) },
+            publish = { publish(client, it) },
+        ).enqueue(body, ATTACHMENT_READ_TIMEOUT_MILLIS)
     }
 
     /** 执行一条控制命令；返回需要提示给用户的错误文案，成功时为 null。 */
@@ -166,6 +145,7 @@ class AssistantBridgeService : Service() {
                 "cancel" -> controller.stopGeneration()
                 "attachment.remove" -> {
                     val draftId = b.getString("draftId") ?: error("DRAFT_ID_REQUIRED")
+                    client.attachmentIntentRevision++
                     controller.removeAttachment(draftId)
                     client.removeComposerPreview(draftId)
                 }
@@ -492,6 +472,9 @@ class AssistantBridgeService : Service() {
         client.handoffJob = null
         if (activeHandoff?.first === client) activeHandoff = null
         client.resetHandoff()
+        client.pendingAttachmentSend?.cancel()
+        client.pendingAttachmentSend = null
+        client.lastPickerFailure = null
         client.sendReceipt = null
         client.sendNotice = null
         runtime.setAssistantPresence(client.token, null, false)
@@ -530,7 +513,7 @@ class AssistantBridgeService : Service() {
         sendAssistantStateFrame(
             client.token, dto, entries, client.protectedReplyId, client.reply::send,
             workbenchState = state, attachmentSlotAvailable = controller?.let { it.availableAttachmentSlots > 0 },
-            composerPreview = client::composerPreview,
+            includePreviews = client.visible, composerPreview = client::composerPreview,
         ) {
             if (clients.remove(client.reply.binder, client)) releaseClient(client)
         }
@@ -643,7 +626,6 @@ class AssistantBridgeService : Service() {
 
     private companion object {
         const val MAX_CLIENTS = 4
-        const val MAX_DRAFT_CHARS = 50_000
         const val ATTACHMENT_READ_TIMEOUT_MILLIS = 10_000L
     }
 }

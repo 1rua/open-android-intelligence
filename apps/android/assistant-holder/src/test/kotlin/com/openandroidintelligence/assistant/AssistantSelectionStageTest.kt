@@ -76,7 +76,7 @@ class AssistantSelectionStageTest {
             canvasWidth = 50f,
             canvasHeight = 100f,
             localKey = "draft_screen_1",
-            previews = previews,
+            writer = previews.selectionWriter(),
         )
 
         assertNotNull("有效选区必须产出附件", result)
@@ -106,7 +106,7 @@ class AssistantSelectionStageTest {
         val previews = AssistantLocalPreviews()
         try {
             val result = requireNotNull(createAssistantSelection(
-                source, 0f, 0f, width.toFloat(), height.toFloat(), width.toFloat(), height.toFloat(), "large", previews,
+                source, 0f, 0f, width.toFloat(), height.toFloat(), width.toFloat(), height.toFloat(), "large", previews.selectionWriter(),
             ))
             assertTrue(result.byteSize > MAX_IMAGE_PREVIEW_DECODE_BYTES)
             assertEquals(width, result.widthPx)
@@ -117,6 +117,29 @@ class AssistantSelectionStageTest {
             assertTrue(image.width < width)
             assertTrue(image.height < height)
             image.recycle()
+        } finally {
+            source.recycle()
+            previews.close()
+        }
+    }
+
+    @Test
+    fun selectionQueuedBeforeClearingAnEmptyStoreCannotOverwriteNewSessionPreview() {
+        val previews = AssistantLocalPreviews()
+        val oldWriter = previews.selectionWriter()
+        val source = screenshot()
+        val newPreview = byteArrayOf(1, 2, 3)
+        try {
+            // 确认已排队，但后台编码尚未保存。结束旧会话后，同一个容器被下一次唤起复用。
+            previews.clear()
+            previews.put("shared-key", newPreview)
+            val oldResult = requireNotNull(createAssistantSelection(
+                source, 0f, 0f, 50f, 100f, 100f, 200f, "shared-key", writer = oldWriter,
+            ))
+
+            assertFalse(oldResult.previewStored)
+            assertTrue(newPreview.contentEquals(previews.thumbnail("shared-key")))
+            assertTrue(previews.selectionWriter().isCurrent())
         } finally {
             source.recycle()
             previews.close()
@@ -138,7 +161,7 @@ class AssistantSelectionStageTest {
             canvasWidth = 50f,
             canvasHeight = 100f,
             localKey = "draft_full",
-            previews = previews,
+            writer = previews.selectionWriter(),
         )
 
         assertNotNull(result)
@@ -146,7 +169,7 @@ class AssistantSelectionStageTest {
         assertEquals(Color.BLUE, source.getPixel(50, 100))
         // 整图选区会返回复制件，再次圈选仍然可用。
         assertNotNull(
-            createAssistantSelection(source, 0f, 0f, 25f, 50f, 50f, 100f, "draft_second", previews),
+            createAssistantSelection(source, 0f, 0f, 25f, 50f, 50f, 100f, "draft_second", previews.selectionWriter()),
         )
     }
 
@@ -157,16 +180,16 @@ class AssistantSelectionStageTest {
 
         assertNull(
             "画布未测量时不能裁图",
-            createAssistantSelection(source, 0f, 0f, 10f, 10f, 0f, 0f, "draft_none", previews),
+            createAssistantSelection(source, 0f, 0f, 10f, 10f, 0f, 0f, "draft_none", previews.selectionWriter()),
         )
         assertNull(
             "面积过小的选区不能变成附件",
-            createAssistantSelection(source, 0f, 0f, 1f, 1f, 100f, 200f, "draft_tiny", previews),
+            createAssistantSelection(source, 0f, 0f, 1f, 1f, 100f, 200f, "draft_tiny", previews.selectionWriter()),
         )
         source.recycle()
         assertNull(
             "已回收的截图不能再裁",
-            createAssistantSelection(source, 0f, 0f, 50f, 100f, 100f, 200f, "draft_dead", previews),
+            createAssistantSelection(source, 0f, 0f, 50f, 100f, 100f, 200f, "draft_dead", previews.selectionWriter()),
         )
         assertEquals("失败的确认不能往预览里写任何东西", 0, previews.size)
     }
@@ -183,7 +206,7 @@ class AssistantSelectionStageTest {
             canvasWidth = 100f,
             canvasHeight = 100f,
             localKey = "draft_freehand",
-            previews = previews,
+            writer = previews.selectionWriter(),
         )
 
         assertNotNull(result)
@@ -205,7 +228,7 @@ class AssistantSelectionStageTest {
                 canvasWidth = 100f,
                 canvasHeight = 100f,
                 localKey = "draft_bad",
-                previews = previews,
+                writer = previews.selectionWriter(),
             ),
         )
         assertNull("无效圈选不能留下预览", previews.thumbnail("draft_bad"))
@@ -229,7 +252,7 @@ class AssistantSelectionStageTest {
             canvasWidth = 50f,
             canvasHeight = 100f,
             localKey = "draft_closed",
-            previews = previews,
+            writer = previews.selectionWriter(),
         )
 
         assertNotNull("字节仍然可用", result)

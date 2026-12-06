@@ -67,6 +67,7 @@ internal class AssistantScreenImportBridgeFixture : RemoteRuntimeRedesignTestSup
             private set
         var previews: Map<String, ByteArray> = emptyMap()
             private set
+        val frames = mutableListOf<Frame>()
         val results = mutableMapOf<String, AssistantScreenImportIpc.Result>()
         private var token: String? = null
         private val reply = Messenger(Handler(Looper.getMainLooper()) { message ->
@@ -76,6 +77,7 @@ internal class AssistantScreenImportBridgeFixture : RemoteRuntimeRedesignTestSup
                 val ids = (frame.attachments + frame.timeline.flatMap { it.attachments }).map { it.draftId }.toSet()
                 previews = AssistantAttachmentPreviewFrame.read(body, ids)
                 state = frame
+                frames += Frame(frame, previews.keys.toSet())
                 token = body.getString("token")
             } else {
                 val result = AssistantScreenImportIpc.readResult(body, token, state.sessionId)
@@ -159,6 +161,8 @@ internal class AssistantScreenImportBridgeFixture : RemoteRuntimeRedesignTestSup
             shadowOf(Looper.getMainLooper()).idle()
         }
     }
+
+    data class Frame(val state: AssistantStateDto, val previewIds: Set<String>)
 
     /** 仅暂停截图管道读端，让另一次真实导入先占用最后一个槽位。 */
     private class PausedScreenRead(file: File) :

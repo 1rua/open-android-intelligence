@@ -290,37 +290,27 @@ class WorkbenchController(
     /** Picker results belong to the exact composer that launched them. */
     var attachmentTargetRevision: Long = 0
         private set
-    private var attachmentPreparations = 0
-
-    /**
-     * 已登记但**尚未进入草稿**的附件数量（正在解析 URI、读元数据的整批文件）。
-     *
-     * 从「用户选完文件」到「附件出现在 `attachments` 里」之间存在一段异步窗口：
-     * 主进程要按 URI 查询 provider、读 MIME 与文件名。交接若只看当前附件列表，
-     * 这段时间里会看到「没有附件」而判定就绪，主进程接受交接、浮层关闭后解析结果
-     * 才会回来，于是刚选的文件既没迁移也没有提示。
-     *
-     * 因此导入方必须在开始异步读取**之前**登记整批，结束时释放；交接等待它归零。
-     */
+    private val attachmentPreparations = MutableStateFlow(0)
+    // 选择器在解析整批 URI 前登记，发送和交接都不能把尚未进草稿的文件当成空列表。
     private val pendingAttachmentImports = MutableStateFlow(0)
 
-    /** 当前仍在导入中的附件数量；交接与槽位计算都要把它算进去。 */
     val pendingAttachmentImportCount: Int get() = pendingAttachmentImports.value
 
-    /**
-     * 登记一批即将导入的附件。
-     *
-     * 必须在启动异步解析之前调用：登记之后 `awaitHandoffAttachments` 会一直等到
-     * 整批结束，而不是在列表还空着的时候误判为「没有附件要交接」。
-     */
     fun beginAttachmentImport(count: Int = 1) {
         if (count > 0) pendingAttachmentImports.update { it + count }
     }
 
-    /** 释放登记。必须放在 `finally` 里：解析失败或被取消同样要结束，否则交接会一直等到超时。 */
+    /** 成功、失败或取消都要释放登记。 */
     fun finishAttachmentImport(count: Int = 1) {
         if (count > 0) pendingAttachmentImports.update { (it - count).coerceAtLeast(0) }
     }
+
+    /** 助手只等草稿附件的身份就绪，上传和核验仍走原子提交流程。 */
+    suspend fun awaitAssistantAttachmentPreparation(timeoutMillis: Long): Boolean = withTimeoutOrNull(timeoutMillis) {
+        combine(pendingAttachmentImports, attachmentPreparations) { imports, preparations -> imports + preparations }
+            .first { it == 0 }
+        isAssistantHandoffReady()
+    } ?: false
 
     /**
      * 槽位按本会话的草稿、仍可能回填的附件和暂存名额计算，不扣整批导入的登记。
@@ -329,7 +319,7 @@ class WorkbenchController(
      * 的登记把槽位减到 0 而互相挤掉。导入方自己按批次裁剪数量即可。
      */
     val availableAttachmentSlots: Int get() =
-        (MAX_COMPOSER_ATTACHMENTS - occupiedAttachmentSlots() - attachmentPreparations).coerceAtLeast(0)
+        (MAX_COMPOSER_ATTACHMENTS - occupiedAttachmentSlots() - attachmentPreparations.value).coerceAtLeast(0)
 
     private fun occupiedAttachmentSlots(): Int = buildSet {
         _state.value.attachments.forEach { add(it.id.value) }
@@ -1525,6 +1515,7 @@ class WorkbenchController(
     /** Gateway message status and confirmed cancellation are independent durable facts. */
     private val cancelledGenerations = LinkedHashSet<Pair<String, String>>()
     private val requestedCancellations = LinkedHashMap<Pair<String, String>, PendingCancellation>()
+    private var unconfirmedCancellationRevision: Long? = null
     private data class MessageGeneration(val id: String, val revision: Long)
     private val messageGenerations = LinkedHashMap<Pair<String, String>, MessageGeneration>()
 
@@ -2097,9 +2088,15 @@ class WorkbenchController(
         else tracker.generationState?.value == snapshot.state
     }
 
-    private fun keepStateOnIdleSnapshot(threadId: String): Boolean =
-        !remoteConversationOnline || _state.value.generation.preservesOutcomeWhenTrackerIsIdle() ||
-            (!localTurnClientsByThread[threadId].isNullOrEmpty() && observedTurn(threadId) == null)
+    private fun keepStateOnIdleSnapshot(threadId: String): Boolean {
+        val id = observedTurn(threadId)
+        val awaitingCancel = requestedCancellations[threadId to id]?.factRevision == generationFactRevision
+        return !remoteConversationOnline || (id == null && !localTurnClientsByThread[threadId].isNullOrEmpty()) ||
+            _state.value.generation.preservesOutcomeWhenTrackerIsIdle(awaitingCancel, hasUnconfirmedCancellation(threadId))
+    }
+
+    private fun hasUnconfirmedCancellation(threadId: String): Boolean =
+        unconfirmedCancellationRevision == generationFactRevision && observedTurn(threadId) != null
 
     private fun publishGenerationObservation(threadId: String, snapshot: GenerationSnapshot, authoritative: Boolean) {
         val id = snapshot.generationId
@@ -2181,14 +2178,7 @@ class WorkbenchController(
         }
     }
 
-    /**
-     * Mirrors the reply channel's health into the state a screen renders.
-     *
-     * Two transitions matter for a user waiting on an answer: going from live
-     * to reconnecting means events produced in that gap may never arrive, so
-     * the timeline is pulled once as a fallback; reaching failed is reported
-     * outright, because a stream that gave up is a fact the user can act on.
-     */
+    /** 回执流中断时补读历史，重试耗尽时提示用户。 */
     private fun observeStreamHealth() {
         val source = streamHealthSource ?: return
         healthJob?.cancel()
@@ -2227,13 +2217,7 @@ class WorkbenchController(
         }
     }
 
-    /**
-     * Starts watching one sent message for an answer.
-     *
-     * A reply only ever arrives as an event, so a send with no event and no
-     * timer can only ever be silence. This turns silence into either a
-     * recovered timeline or a message the user can read.
-     */
+    /** 首帧超时先补读历史，持续无回复时再提示用户。 */
     private fun armReplyWatchdog(conversationId: String, clientMessageIds: Collection<String>, generationId: String?) {
         if (!replyTimeouts.enabled) return
         val target = ReplyWatchdogTarget(conversationId, clientMessageIds.toSet(), generationId)
@@ -3379,7 +3363,7 @@ class WorkbenchController(
         cancelUnfrozenSubmission()
         draftRevision++
         val target = attachmentTargetRevision to threadEpoch
-        attachmentPreparations++
+        attachmentPreparations.update { it + 1 }
         workScope.launch {
             try {
                 val draft = coordinator.prepare(selection)
@@ -3394,7 +3378,7 @@ class WorkbenchController(
                 }
                 observeAttachment(coordinator,draftId)
             } finally {
-                attachmentPreparations--
+                attachmentPreparations.update { it - 1 }
             }
         }
         return true
@@ -3501,7 +3485,7 @@ class WorkbenchController(
     }
 
     fun isAssistantHandoffReady(): Boolean =
-        !closed && !retiring && pendingAttachmentImports.value == 0 && attachmentPreparations == 0
+        !closed && !retiring && pendingAttachmentImports.value == 0 && attachmentPreparations.value == 0
 
     /**
      * 交给主 App 的草稿快照：文字 + 尚未发送的附件。
@@ -4371,11 +4355,16 @@ class WorkbenchController(
         if (submission.attachmentIds.isNotEmpty()) {
             inFlightAttachmentSubmissions[submission.clientMessageId] = threadId to submission.attachmentIds
         }
+        // 语音在落盘期间就能显示排队，先登记请求身份供旧轮回执校验。
+        if (submission.voiceAttempt != null) localTurnClientsByThread[threadId] = setOf(submission.clientMessageId)
         rememberOpeningSubmission(threadId, submission.clientMessageId)
     }
 
     private fun finishAttachmentSubmission(submission: DraftSubmission) {
-        inFlightAttachmentSubmissions.remove(submission.clientMessageId)
+        val threadId = inFlightAttachmentSubmissions.remove(submission.clientMessageId)?.first
+        if (threadId != null && submission.voiceAttempt?.requestStarted == false) {
+            localTurnClientsByThread.remove(threadId, setOf(submission.clientMessageId))
+        }
         update { state -> state.copy(inFlightAttachmentIds = state.inFlightAttachmentIds - submission.attachmentIds.toSet()) }
     }
 
@@ -4915,7 +4904,7 @@ class WorkbenchController(
     }
 
     fun stopGeneration() {
-        if (closed || _state.value.generation == GenerationState.CANCEL_REQUESTED) return
+        if (closed) return
         val threadId = activeThreadId ?: return
         val tracker = repository as? GenerationTracker
         val source = tracker?.generationSnapshot
@@ -4930,7 +4919,8 @@ class WorkbenchController(
     }
 
     private fun canCancelGeneration(threadId: String, id: String): Boolean =
-        !isPreviousTurn(threadId, id) && !isRetiredProgress(threadId, id) && threadId to id !in requestedCancellations
+        _state.value.generation != GenerationState.CANCEL_REQUESTED && !isPreviousTurn(threadId, id) &&
+            !isRetiredProgress(threadId, id) && threadId to id !in requestedCancellations
 
     private fun reconcileStopWithoutActiveIdentity(tracker: GenerationTracker?, snapshot: GenerationSnapshot?, threadId: String) {
         if (tracker != null && snapshot?.isIdleOrTerminal() == true) {
@@ -4958,8 +4948,9 @@ class WorkbenchController(
                 }
             } finally {
                 requestedCancellations.remove(key)
-                if (result != null && ownsCancellation(target, tracker, pending)) {
-                    applyCancelResult(target, pending, result, tracker?.generationSnapshot?.value)
+                if (ownsCancellation(target, tracker, pending)) {
+                    applyCancelResult(target, pending, result ?: CancelGenerationResult(CancelGenerationOutcome.OUTCOME_UNKNOWN),
+                        tracker?.generationSnapshot?.value)
                 } else if (activeThreadId == target.threadId) update { it.copy(timeline = Loadable.Ready(renderTimeline(it.pendingBatch))) }
             }
         }
@@ -4976,14 +4967,16 @@ class WorkbenchController(
         val id = target.generationId
         val confirmed = threadId to id in cancelledGenerations
         val outcome = pending.resolve(result.outcome, confirmed)
-        val idle = snapshot.takeIf { remoteConversationOnline && result.lostTargetIdentity && it?.state == GenerationState.IDLE }
-        val generation = if (outcome == GenerationState.OUTCOME_UNKNOWN && idle != null) GenerationState.IDLE else outcome
+        val idle = snapshot.takeIf { remoteConversationOnline && it?.isIdleFor(threadId) == true }
+            .takeIf { outcome == GenerationState.OUTCOME_UNKNOWN }
+        val generation = if (idle != null) GenerationState.IDLE else outcome
+        unconfirmedCancellationRevision = generationFactRevision.takeIf { outcome == GenerationState.OUTCOME_UNKNOWN }
         val receipt = pending.terminalReceipt
         val clients = if (generation.isTurnTerminal()) {
             settleObservedGeneration(threadId, id, generation, receipt?.failure ?: pending.trackerFailure, receipt)
         } else emptySet()
-        publishGenerationSettlement(threadId, generation, clients, idle.takeIf { generation == GenerationState.IDLE }, true) {
-            result.noticeAfter(generation, it, stopNoticeText)
+        publishGenerationSettlement(threadId, generation, clients, idle, true) {
+            result.noticeAfter(if (result.lostTargetIdentity) generation else outcome, it, stopNoticeText)
         }
         if (result.lostTargetIdentity && generation == GenerationState.OUTCOME_UNKNOWN) retryTimeline()
     }
@@ -5997,12 +5990,18 @@ class WorkbenchController(
     private fun reconcileHistoryTerminal(threadId: String, rows: List<TimelineMessage>) {
         val id = terminalTurnIdentity(threadId) ?: return
         if (isPreviousTurn(threadId, id)) return
-        val row = rows.terminalRowFor(threadId, id) ?: return
+        val row = rows.terminalRowFor(threadId, id) ?: return recoverIdleCancellation(threadId)
         val clientId = row.clientMessageId?.value
         if (clientId != null && atomsFor(threadId)[clientId]?.delivery == MessageDeliveryMode.STEER) return
         if (!terminalBelongsToCurrentTurn(threadId, id, clientId, row.id)) return
         val terminal = requireNotNull(row.recoveredGenerationTerminal())
         publishGenerationObservation(threadId, GenerationSnapshot(id, terminal, threadId, row.failure), authoritative = true)
+    }
+
+    private fun recoverIdleCancellation(threadId: String) {
+        if (!hasUnconfirmedCancellation(threadId) || keepStateOnIdleSnapshot(threadId)) return
+        val snapshot = (repository as? GenerationTracker)?.generationSnapshot?.value ?: return
+        if (snapshot.isIdleFor(threadId)) publishGenerationObservation(threadId, snapshot, authoritative = true)
     }
 
     private fun removeDeletedHistoricalAttachments(threadId: String, deletedIds: Set<String>) {
@@ -6074,7 +6073,7 @@ class WorkbenchController(
         val observation = (repository as? GenerationTracker)?.historyObservation(threadId)
         val id = observation?.generationId
         return selectHistoryGeneration(current, observation?.state.takeUnless { isRetiredProgress(threadId, id) },
-            id?.let { finishedGenerations[threadId to it] }, hasStreaming)
+            id?.let { finishedGenerations[threadId to it] }, hasStreaming && !hasUnconfirmedCancellation(threadId))
     }
 
     /** 本地完整历史可先显示。在线冷切换时，部分缓存先并入时间线，等待远端历史。 */

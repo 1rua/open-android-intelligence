@@ -23,13 +23,14 @@ object AssistantStateFrames {
         state: AssistantStateDto,
         entries: List<TimelineEntry>,
         protectedMessageId: String?,
+        includePreviews: Boolean = true,
         composerPreview: (String) -> ByteArray? = { null },
     ): Message? {
         val recent = recentWindow(entries, protectedMessageId)
         val candidates = AssistantWireBudget.prepareTimelineEntries(recent, protectedMessageId)
             .map { it.toDto() }
         val prepared = AssistantWireBudget.applyFileChangesBudget(state.copy(timeline = candidates))
-        val previews = AssistantAttachmentPreviewFrame.select(state, recent, composerPreview)
+        val previews = if (includePreviews) AssistantAttachmentPreviewFrame.select(state, recent, composerPreview) else emptyMap()
         val maxChars = MAX_JSON_CHARS - AssistantAttachmentPreviewFrame.reservedBytes(previews) / 2
         val projected = projectFrame(prepared, entries.size, protectedMessageId, maxChars)
         return messageWithinBudget(token, projected, MAX_MESSAGE_BYTES, previews) ?: fallback(token, state, entries.isNotEmpty())

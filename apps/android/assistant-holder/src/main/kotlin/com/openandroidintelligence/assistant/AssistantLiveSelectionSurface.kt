@@ -45,10 +45,8 @@ import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import kotlin.math.abs
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /** Compose 测试钩子：手势层与轨迹层分开打标签。 */
 internal object AssistantLiveSelectionTags {
@@ -154,17 +152,18 @@ internal fun AssistantLiveSelectionSurface(
         val width = canvasSize.width.toFloat()
         val height = canvasSize.height.toFloat()
         if (width <= 0f || height <= 0f) return
+        val writer = currentPreviews.selectionWriter()
+        val key = liveSelectionLocalKey(localKey, committedCount)
         confirming = true
         scope.launch {
-            val key = liveSelectionLocalKey(localKey, committedCount)
-            val result = withContext(Dispatchers.Default) {
+            val result = encodeCurrentSelection(writer) {
                 createAssistantFreehandSelection(
                     source = source,
                     points = pointsSnapshot,
                     canvasWidth = width,
                     canvasHeight = height,
                     localKey = key,
-                    previews = currentPreviews,
+                    writer = writer,
                 )
             }
             confirming = false

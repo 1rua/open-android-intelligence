@@ -100,6 +100,7 @@ internal data class CancellationTarget(val threadId: String, val generationId: S
     fun stillTrackedBy(tracker: GenerationTracker?): Boolean {
         val source = tracker?.generationSnapshot
         val snapshot = source?.value
+        if (snapshot?.isUnboundIdle() == true) return true
         if (snapshot != null && snapshot.conversationId != threadId) return false
         val id = if (source == null) tracker?.generationId?.value else snapshot?.generationId
         return id == null || id == generationId
@@ -137,8 +138,18 @@ internal fun CancelGenerationResult.noticeAfter(
 
 internal fun GenerationSnapshot.isIdleOrTerminal(): Boolean = state == GenerationState.IDLE || state.isTurnTerminal()
 
-internal fun GenerationState.preservesOutcomeWhenTrackerIsIdle(): Boolean =
-    isTurnTerminal() || this == GenerationState.OUTCOME_UNKNOWN || this == GenerationState.CANCEL_REQUESTED
+internal fun GenerationSnapshot.isIdleFor(threadId: String): Boolean = conversationId == threadId && state == GenerationState.IDLE
+
+/** 解绑只撤掉观察来源。请求自身仍持有发出时的目标身份。 */
+private fun GenerationSnapshot.isUnboundIdle(): Boolean =
+    conversationId == null && generationId == null && state == GenerationState.IDLE
+
+internal fun GenerationState.preservesOutcomeWhenTrackerIsIdle(awaitingCancel: Boolean, unconfirmedCancel: Boolean): Boolean =
+    when (this) {
+        GenerationState.CANCEL_REQUESTED -> awaitingCancel
+        GenerationState.OUTCOME_UNKNOWN -> !unconfirmedCancel
+        else -> isTurnTerminal()
+    }
 
 internal fun selectHistoryGeneration(
     current: GenerationState, tracked: GenerationState?, terminal: GenerationState?, hasStreaming: Boolean,
