@@ -69,7 +69,7 @@ internal class RemoteWorkspaceControllerFactory(
             supportsConversationArchive = SessionCapability.ARCHIVE in supported,
             supportsConversationUnarchive = SessionCapability.UNARCHIVE in supported,
             authoritativeMessageIds = true,
-        ).apply { stopNoticeText = context::getString }
+        ).apply { conversationNoticeText = context::getString }
     }
 
     private fun workspaceHistoryRepository(repo: HotSwappableConversationRepository, local: ConversationScope): ConversationRepository {

@@ -136,12 +136,12 @@ internal fun CancelGenerationResult.noticeAfter(
     else -> previous
 }
 
-/** 空闲快照只能证明已观测的轮次不再活跃，仍允许迟到的完成或失败回执结算。 */
-internal class ConfirmedIdleGenerations {
+/** 宿主确认空闲或切换轮次后，旧轮次的正文不能恢复停止按钮，终态回执仍可结算。 */
+internal class InactiveGenerationProgress {
     private val ids = LinkedHashSet<Pair<String, String>>()
 
-    @Synchronized fun record(threadId: String, previous: String?) {
-        if (previous == null) return
+    @Synchronized fun record(threadId: String, previous: String?, current: String?) {
+        if (previous == null || previous == current) return
         ids += threadId to previous
         if (ids.size > 4096) ids.remove(ids.first())
     }
@@ -159,6 +159,10 @@ internal fun GenerationSnapshot.isIdleOrTerminal(): Boolean = state == Generatio
 
 internal fun GenerationSnapshot.isIdleFor(threadId: String): Boolean =
     idleConfirmed && conversationId == threadId && generationId == null && state == GenerationState.IDLE
+
+/** 状态流可能合并空闲与新一轮运行，两种观测均可关闭先前的活动身份。 */
+internal fun GenerationSnapshot.confirmsGenerationChange(threadId: String): Boolean =
+    conversationId == threadId && (isIdleFor(threadId) || generationId != null && state.isTurnProgress())
 
 /** 宿主确认为空闲后，早到的正文可展示，生成控制等待同会话的运行快照。 */
 internal fun TimelineMessage.canAdvanceGeneration(snapshot: GenerationSnapshot?, threadId: String): Boolean {
@@ -209,6 +213,17 @@ internal fun GenerationTracker.historyObservation(threadId: String): GenerationS
     if (snapshot != null) return snapshot.takeIf { it.conversationId == threadId }
     return GenerationSnapshot(generationId.value, generationState?.value ?: GenerationState.IDLE, threadId)
 }
+
+/** 开流失败时队首仍在等待，详细诊断留在日志。 */
+internal fun Exception.queueDrainNotice(resolveText: (Int) -> String?): String? {
+    val code = errorCodeOf(this).takeIf { it.matches(queueDiagnosticCode) } ?: javaClass.simpleName
+    GatewayLog.w("OaiWorkbench", "stage=queue.drain code=$code")
+    val resource = if (code == "REMOTE_SUBMISSION_NOT_SENT") UiR.string.conv_state_stream_disconnected
+        else UiR.string.conv_composer_delivery_failed
+    return resolveText(resource)
+}
+
+private val queueDiagnosticCode = Regex("[A-Za-z0-9_/-]{1,80}")
 
 /** 读取失败时保留已有排队消息，由调度器继续对账。 */
 internal suspend fun ConversationRepository.readPendingDeliveries(threadId: String): List<PendingDelivery>? = runCatching {

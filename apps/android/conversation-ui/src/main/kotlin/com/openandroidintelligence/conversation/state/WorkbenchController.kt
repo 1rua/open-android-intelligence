@@ -245,7 +245,7 @@ class WorkbenchController(
         organizationStoredLocally=organizationStoredLocally))
     val state: StateFlow<WorkbenchUiState> = _state.asStateFlow()
     /** 由平台注入资源解析，调用端在界面和助手帧中共用解析后的提示。 */
-    var stopNoticeText: (Int) -> String? = { null }
+    var conversationNoticeText: (Int) -> String? = { null }
     /** 本地浏览位置归属不随同账号连接所有者重建而变化。 */
     val localConversationScope: ConversationScope get() = scopeFactory()
     private var remoteConversationOnline = initialOnline
@@ -1511,7 +1511,7 @@ class WorkbenchController(
     private var draftRevision = 0L
     private var userDraftUpdate = false
     private val finishedGenerations = LinkedHashMap<Pair<String,String>, GenerationState>()
-    private val idleGenerations = ConfirmedIdleGenerations()
+    private val inactiveGenerations = InactiveGenerationProgress()
     private val turnFailureRows = linkedMapOf<Pair<String, String>, TimelineEntry>()
     /** Gateway message status and confirmed cancellation are independent durable facts. */
     private val cancelledGenerations = LinkedHashSet<Pair<String, String>>()
@@ -2118,11 +2118,10 @@ class WorkbenchController(
         threadId: String, generation: GenerationState, clients: Set<String>, snapshot: GenerationSnapshot? = null,
         refreshTimeline: Boolean = generation.isTurnTerminal(), notice: (String?) -> String? = { it },
     ) = update { state ->
-        if (generation == GenerationState.IDLE && snapshot?.isIdleFor(threadId) == true) {
-            // 快照变更导致状态写入重试时，从这一版界面和最新宿主状态重新核对。
+        if (snapshot?.confirmsGenerationChange(threadId) == true) {
             val latest = (repository as? GenerationTracker)?.generationSnapshot?.value
             if (state.activeThreadId != threadId || latest != snapshot) return@update state
-            idleGenerations.record(threadId, state.generationSnapshot?.generationId)
+            inactiveGenerations.record(threadId, state.generationSnapshot?.generationId, snapshot.generationId)
         }
         val pending = settledPendingBatch(threadId, state.pendingBatch, terminalClients = clients)
         state.copy(generation = generation, pendingBatch = pending, notice = notice(state.notice),
@@ -4826,7 +4825,7 @@ class WorkbenchController(
 
     private fun isRetiredProgress(threadId: String, generationId: String?): Boolean =
         if (generationId == null) threadId in legacyTerminalBarriers
-        else threadId to generationId in finishedGenerations || idleGenerations.contains(threadId, generationId)
+        else threadId to generationId in finishedGenerations || inactiveGenerations.contains(threadId, generationId)
 
     private fun terminalClientIds(
         threadId: String,
@@ -4889,9 +4888,8 @@ class WorkbenchController(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                if (activeThreadId == threadId) {
-                    update { it.copy(notice = "QUEUE_DRAIN_FAILED:${errorCodeOf(failure)}") }
-                }
+                val text = failure.queueDrainNotice(conversationNoticeText)
+                if (text != null) update { state -> if (state.activeThreadId == threadId) state.copy(notice = text) else state }
             } finally {
                 pendingDeliveryDrainJobs.remove(threadId)
             }
@@ -4971,7 +4969,7 @@ class WorkbenchController(
             settleObservedGeneration(threadId, id, generation, receipt?.failure ?: pending.trackerFailure, receipt)
         } else emptySet()
         publishGenerationSettlement(threadId, generation, clients, idle, true) {
-            result.noticeAfter(if (result.lostTargetIdentity) generation else outcome, it, stopNoticeText)
+            result.noticeAfter(if (result.lostTargetIdentity) generation else outcome, it, conversationNoticeText)
         }
         if (generation == GenerationState.OUTCOME_UNKNOWN && remoteConversationOnline) reloadTimeline(threadId)
     }
@@ -6071,7 +6069,7 @@ class WorkbenchController(
 
     private fun canResumeFromHistory(threadId: String, snapshot: GenerationSnapshot?): Boolean =
         snapshot?.isIdleFor(threadId) != true && !hasUnconfirmedCancellation(threadId) &&
-            mirrored.values.any { it.isAssistantStream() && !idleGenerations.contains(threadId, it.generationId) }
+            mirrored.values.any { it.isAssistantStream() && !inactiveGenerations.contains(threadId, it.generationId) }
 
     /** 本地完整历史可先显示。在线冷切换时，部分缓存先并入时间线，等待远端历史。 */
     private suspend fun restoreLocalTimeline(threadId: String): Boolean =

@@ -773,7 +773,7 @@ class WorkbenchGenerationLifecycleTest {
             repository.generationId.value=null; repository.generationState.value=GenerationState.IDLE
             if (repository.useSnapshot) repository.publishSnapshot(null, GenerationState.IDLE, id)
         },
-        replyTimeouts=WorkbenchController.ReplyTimeouts(enabled=false)).apply { stopNoticeText = Int::toString }
+        replyTimeouts=WorkbenchController.ReplyTimeouts(enabled=false)).apply { conversationNoticeText = Int::toString }
 
     private class Repository : ConversationRepository,GenerationTracker,MessageOutcomeQuery {
         override suspend fun queryMessage(conversationId:String,clientMessageId:ClientMessageId):TimelineMessage?=null

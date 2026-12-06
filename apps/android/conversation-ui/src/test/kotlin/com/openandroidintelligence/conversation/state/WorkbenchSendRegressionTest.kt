@@ -2411,7 +2411,7 @@ class WorkbenchSendRegressionTest {
         // A virtual clock would run the reply watchdog's real minutes instantly,
         // so the watchdog is off here and covered by its own tests instead.
         replyTimeouts = replyTimeouts,
-    ).apply { stopNoticeText = Int::toString }
+    ).apply { conversationNoticeText = Int::toString }
 
     private open class RecordingRepository : ConversationRepository, GenerationTracker {
         var creates = 0

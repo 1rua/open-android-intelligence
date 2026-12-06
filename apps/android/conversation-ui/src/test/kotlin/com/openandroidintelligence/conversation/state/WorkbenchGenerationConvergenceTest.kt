@@ -4,12 +4,10 @@ import com.openandroidintelligence.conversation.composer.UnifiedComposerPrimaryM
 import com.openandroidintelligence.conversation.composer.resolveUnifiedPrimaryActionMode
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
+import com.openandroidintelligence.conversation.state.generationTestThread as thread
 import com.openandroidintelligence.ui.resources.R as UiR
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
@@ -18,8 +16,8 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class WorkbenchGenerationConvergenceTest {
     @Test fun `停止先于界面收到空闲快照时恢复输入且不发送取消`() = runTest {
-        val host = Host()
-        val controller = openWorkbench(host)
+        val host = WorkbenchGenerationHost()
+        val controller = openGenerationWorkbench(host)
         try {
             host.setGeneration("turn-a", GenerationState.RUNNING)
             runCurrent()
@@ -39,8 +37,8 @@ class WorkbenchGenerationConvergenceTest {
     }
 
     @Test fun `停止遇到尚未核实的空闲状态时主动对账且不误发取消`() = runTest {
-        val host = Host()
-        val controller = openWorkbench(host)
+        val host = WorkbenchGenerationHost()
+        val controller = openGenerationWorkbench(host)
         try {
             host.setGeneration("turn-a", GenerationState.RUNNING)
             runCurrent()
@@ -61,8 +59,8 @@ class WorkbenchGenerationConvergenceTest {
     }
 
     @Test fun `新轮正文先于运行快照时旧空闲快照不会拦掉新轮停止`() = runTest {
-        val host = Host()
-        val controller = openWorkbench(host)
+        val host = WorkbenchGenerationHost()
+        val controller = openGenerationWorkbench(host)
         try {
             host.setGeneration("turn-a", GenerationState.RUNNING)
             runCurrent()
@@ -90,9 +88,30 @@ class WorkbenchGenerationConvergenceTest {
         }
     }
 
+    @Test fun `跳过旧轮的空闲观测后迟到分片无法重新激活停止`() = runTest {
+        val host = WorkbenchGenerationHost()
+        val controller = openGenerationWorkbench(host)
+        try {
+            host.setGeneration("turn-a", GenerationState.RUNNING)
+            runCurrent()
+            host.setGeneration(null, GenerationState.IDLE, idleConfirmed = true)
+            host.setGeneration("turn-b", GenerationState.RUNNING)
+            runCurrent()
+            host.setGeneration("turn-b", GenerationState.COMPLETED)
+            runCurrent()
+            host.emit(reply("上一轮迟到的正文", "STREAMING", 7L))
+            runCurrent()
+
+            assertEquals(GenerationState.COMPLETED, controller.state.value.generation)
+            assertEquals(UnifiedComposerPrimaryMode.VOICE, controller.primaryAction())
+        } finally {
+            controller.close()
+        }
+    }
+
     @Test fun `工具完成不结束轮次且等待持久化时清除活动身份不丢失最终回执`() = runTest {
-        val host = Host()
-        val controller = openWorkbench(host)
+        val host = WorkbenchGenerationHost()
+        val controller = openGenerationWorkbench(host)
         try {
             host.setGeneration("turn-a", GenerationState.RUNNING)
             host.emit(reply("说明", "STREAMING", 2L))
@@ -126,8 +145,8 @@ class WorkbenchGenerationConvergenceTest {
     }
 
     @Test fun `恢复读到当前轮的终态回执后旧流式历史不能重新显示停止`() = runTest {
-        val host = Host()
-        val controller = openWorkbench(host)
+        val host = WorkbenchGenerationHost()
+        val controller = openGenerationWorkbench(host)
         try {
             host.setGeneration("turn-a", GenerationState.RUNNING)
             host.emit(reply("部分回复", "STREAMING", 2L))
@@ -153,8 +172,8 @@ class WorkbenchGenerationConvergenceTest {
     }
 
     @Test fun `停止不能把等待首个轮次身份的新请求当作旧轮次取消`() = runTest {
-        val host = Host()
-        val controller = openWorkbench(host)
+        val host = WorkbenchGenerationHost()
+        val controller = openGenerationWorkbench(host)
         try {
             controller.editDraft("刚发送的问题")
             controller.sendDraft()
@@ -171,10 +190,10 @@ class WorkbenchGenerationConvergenceTest {
     }
 
     @Test fun `取消请求目标已消失且同会话空闲时恢复输入`() = runTest {
-        val host = Host()
+        val host = WorkbenchGenerationHost()
         val cancel = CompletableDeferred<CancelGenerationResult>()
         host.cancelReply = cancel
-        val controller = openWorkbench(host)
+        val controller = openGenerationWorkbench(host)
         try {
             host.setGeneration("turn-a", GenerationState.RUNNING)
             runCurrent()
@@ -198,10 +217,10 @@ class WorkbenchGenerationConvergenceTest {
     }
 
     @Test fun `停止受理回执不含终态时立即读取宿主状态恢复发送`() = runTest {
-        val host = Host()
+        val host = WorkbenchGenerationHost()
         val cancel = CompletableDeferred<CancelGenerationResult>()
         host.cancelReply = cancel
-        val controller = openWorkbench(host)
+        val controller = openGenerationWorkbench(host)
         try {
             host.setGeneration("turn-a", GenerationState.RUNNING)
             runCurrent()
@@ -242,9 +261,29 @@ class WorkbenchGenerationConvergenceTest {
         }
     }
 
+    @Test fun `停止完成后队首仍等待连接时显示本地化提示`() = runTest {
+        val host = WorkbenchGenerationHost()
+        val queued = PendingDelivery(ClientMessageId("queued"), thread, "待发送", 0, PendingDeliveryState.QUEUED)
+        host.queued = listOf(queued)
+        val controller = openGenerationWorkbench(host)
+        try {
+            host.setGeneration("turn-a", GenerationState.RUNNING)
+            runCurrent()
+            host.drainFailure = IllegalStateException("REMOTE_SUBMISSION_NOT_SENT")
+            controller.stopGeneration()
+            runCurrent()
+
+            assertEquals(GenerationState.CANCELLED, controller.state.value.generation)
+            assertEquals(UiR.string.conv_state_stream_disconnected.toString(), controller.state.value.notice)
+            assertEquals(listOf(queued), controller.state.value.pendingDeliveries)
+        } finally {
+            controller.close()
+        }
+    }
+
     @Test fun `失去连接后的空快照和工具输出不替代未知结果`() = runTest {
-        val host = Host()
-        val controller = openWorkbench(host)
+        val host = WorkbenchGenerationHost()
+        val controller = openGenerationWorkbench(host)
         try {
             host.setGeneration("turn-a", GenerationState.RUNNING)
             runCurrent()
@@ -268,10 +307,10 @@ class WorkbenchGenerationConvergenceTest {
     }
 
     @Test fun `取消回执在仓储解绑后到达且重连不需要用户消息终态`() = runTest {
-        val host = Host()
+        val host = WorkbenchGenerationHost()
         val cancel = CompletableDeferred<CancelGenerationResult>()
         host.cancelReply = cancel
-        val controller = openWorkbench(host)
+        val controller = openGenerationWorkbench(host)
         try {
             host.setGeneration("turn-a", GenerationState.RUNNING)
             host.emit(reply("部分回复", "STREAMING", 2L))
@@ -309,8 +348,8 @@ class WorkbenchGenerationConvergenceTest {
     }
 
     @Test fun `等待终态落盘时切换到新轮次不回写旧终态`() = runTest {
-        val host = Host()
-        val controller = openWorkbench(host)
+        val host = WorkbenchGenerationHost()
+        val controller = openGenerationWorkbench(host)
         try {
             host.setGeneration("turn-a", GenerationState.RUNNING)
             runCurrent()
@@ -332,10 +371,10 @@ class WorkbenchGenerationConvergenceTest {
     }
 
     @Test fun `重连的默认空闲快照保留停止结果未知直到收到真实轮次`() = runTest {
-        val host = Host()
+        val host = WorkbenchGenerationHost()
         val cancel = CompletableDeferred<CancelGenerationResult>()
         host.cancelReply = cancel
-        val controller = openWorkbench(host)
+        val controller = openGenerationWorkbench(host)
         try {
             host.setGeneration("turn-a", GenerationState.RUNNING)
             runCurrent()
@@ -380,10 +419,10 @@ class WorkbenchGenerationConvergenceTest {
                 UiR.string.conv_composer_generation_cancelled,
         )
         for ((result, resource) in cases) {
-            val host = Host()
+            val host = WorkbenchGenerationHost()
             val reply = CompletableDeferred<CancelGenerationResult>()
             host.cancelReply = reply
-            val controller = openWorkbench(host)
+            val controller = openGenerationWorkbench(host)
             try {
                 host.setGeneration("turn-a", GenerationState.RUNNING)
                 runCurrent()
@@ -404,21 +443,6 @@ class WorkbenchGenerationConvergenceTest {
         state.value.generation, hasPendingInput = state.value.draft.isNotBlank(), supportsBusyDelivery = false,
     )
 
-    private fun TestScope.openWorkbench(host: Host) = WorkbenchController(
-        workbenchTestScope(), host,
-        object : AgentCommandCatalogRepository {
-            override suspend fun get(gatewayId: String, languageCode: String) =
-                AgentCommandCatalog(CatalogVersion("v1"), emptyList())
-        },
-        { ConversationScope("profile", "gateway", "account", "install") },
-        replyTimeouts = WorkbenchController.ReplyTimeouts(enabled = false),
-    ).also { controller ->
-        controller.stopNoticeText = host::resolveStopNotice
-        runCurrent()
-        controller.openThread(thread.value)
-        runCurrent()
-    }
-
     private fun reply(text: String, state: String, revision: Long, id: String = "progress") =
         VerifiedConversationEvent.TimelineUpsert("event-$revision", revision, revision,
             TimelineMessage(id, "assistant", listOf(MessagePart.Text(text)), revision, state, thread,
@@ -427,51 +451,4 @@ class WorkbenchGenerationConvergenceTest {
     private fun steps() = VerifiedConversationEvent.ExecutionStepsUpdated("steps", 3, thread, "turn-a", 2,
         listOf(NativeExecutionStep("step", "tool-result", "read", "{}", output = "data",
             status = NativeExecutionStatus.COMPLETED, revision = 2)))
-
-    private class Host : ConversationRepository, GenerationTracker, EventCommitBarrier {
-        private val events = MutableSharedFlow<VerifiedConversationEvent>(extraBufferCapacity = 16)
-        override val generationId = MutableStateFlow<String?>(null)
-        override val generationSnapshot = MutableStateFlow(GenerationSnapshot(null, GenerationState.IDLE, thread.value))
-        var timeline = emptyList<TimelineMessage>()
-        var onTimelineRead: (suspend () -> Unit)? = null
-        var commit: CompletableDeferred<Unit>? = null
-        var cancelReply: CompletableDeferred<CancelGenerationResult>? = null
-        val cancellations = mutableListOf<String>()
-        val stopNoticeResources = mutableListOf<Int>()
-
-        fun setGeneration(
-            id: String?, state: GenerationState, conversationId: String? = thread.value, idleConfirmed: Boolean = false,
-        ) {
-            generationId.value = id
-            generationSnapshot.value = GenerationSnapshot(id, state, conversationId, idleConfirmed = idleConfirmed)
-        }
-
-        fun resolveStopNotice(resource: Int): String {
-            stopNoticeResources += resource
-            return resource.toString()
-        }
-
-        suspend fun emit(event: VerifiedConversationEvent) = events.emit(event)
-        override suspend fun awaitPendingEventCommits() { commit?.await() }
-        override fun observeEvents(scope: ConversationScope) = events
-        override suspend fun listConversations(scope: ConversationScope, page: PageRequest) =
-            ConversationPage(emptyList(), null)
-        override suspend fun createConversation(scope: ConversationScope, clientConversationId: String) =
-            Conversation(thread, "", 0)
-        override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage {
-            onTimelineRead?.invoke()
-            return TimelinePage(timeline, null)
-        }
-        override suspend fun submitMessage(message: OutgoingMessage) =
-            MessageAcceptance(message.clientMessageId.value, message.clientMessageId.value, authoritative = false)
-        override suspend fun submitBatch(batch: MessageBatch): BatchAcceptance = error("UNEXPECTED_BATCH")
-        override suspend fun cancelGeneration(generationId: String, requestId: String): CancelGenerationResult {
-            cancellations += generationId
-            return cancelReply?.await() ?: CancelGenerationResult(CancelGenerationOutcome.CANCELLED)
-        }
-    }
-
-    companion object {
-        private val thread = ConversationId("conv-a")
-    }
 }
