@@ -140,13 +140,13 @@ internal fun CancelGenerationResult.noticeAfter(
 internal class ConfirmedIdleGenerations {
     private val ids = LinkedHashSet<Pair<String, String>>()
 
-    fun record(threadId: String, previous: String?, snapshot: GenerationSnapshot?) {
-        if (previous == null || snapshot?.isIdleFor(threadId) != true) return
+    @Synchronized fun record(threadId: String, previous: String?) {
+        if (previous == null) return
         ids += threadId to previous
         if (ids.size > 4096) ids.remove(ids.first())
     }
 
-    fun contains(threadId: String, generationId: String?): Boolean = generationId != null && threadId to generationId in ids
+    @Synchronized fun contains(threadId: String, generationId: String?): Boolean = generationId != null && threadId to generationId in ids
 }
 
 internal fun GenerationSnapshot.observedState(pending: PendingCancellation?, cancelled: Boolean): GenerationState = when {

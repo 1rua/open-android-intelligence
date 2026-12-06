@@ -2109,28 +2109,26 @@ class WorkbenchController(
         val clients = if (generation.isTurnTerminal()) {
             settleObservedGeneration(threadId, id, generation, snapshot.failure)
         } else emptySet()
-        if (authoritative) rememberOpeningGeneration(id)
+        if (authoritative && openingHistoryEpoch == threadEpoch && id != null) openingPresentationIdentities += "generation:$id"
         if (snapshot.state != GenerationState.IDLE) observeGenerationIdentity(id)
         publishGenerationSettlement(threadId, generation, clients, snapshot.takeIf { authoritative })
-    }
-
-    private fun rememberOpeningGeneration(id: String?) {
-        if (openingHistoryEpoch == threadEpoch && id != null) openingPresentationIdentities += "generation:$id"
     }
 
     private fun publishGenerationSettlement(
         threadId: String, generation: GenerationState, clients: Set<String>, snapshot: GenerationSnapshot? = null,
         refreshTimeline: Boolean = generation.isTurnTerminal(), notice: (String?) -> String? = { it },
-    ) {
-        // 空闲只能收口先前发布的宿主身份，不能认领刚到达的下一轮正文。
-        idleGenerations.record(threadId, _state.value.generationSnapshot?.generationId, snapshot.takeIf { generation == GenerationState.IDLE })
-        update { state ->
-            val pending = settledPendingBatch(threadId, state.pendingBatch, terminalClients = clients)
-            state.copy(generation = generation, pendingBatch = pending, notice = notice(state.notice),
-                generationSnapshot = snapshot ?: state.generationSnapshot,
-                timeline = if (refreshTimeline || pending.size != state.pendingBatch.size) Loadable.Ready(renderTimeline(pending))
-                else state.timeline)
+    ) = update { state ->
+        if (generation == GenerationState.IDLE && snapshot?.isIdleFor(threadId) == true) {
+            // 快照变更导致状态写入重试时，从这一版界面和最新宿主状态重新核对。
+            val latest = (repository as? GenerationTracker)?.generationSnapshot?.value
+            if (state.activeThreadId != threadId || latest != snapshot) return@update state
+            idleGenerations.record(threadId, state.generationSnapshot?.generationId)
         }
+        val pending = settledPendingBatch(threadId, state.pendingBatch, terminalClients = clients)
+        state.copy(generation = generation, pendingBatch = pending, notice = notice(state.notice),
+            generationSnapshot = snapshot ?: state.generationSnapshot,
+            timeline = if (refreshTimeline || pending.size != state.pendingBatch.size) Loadable.Ready(renderTimeline(pending))
+            else state.timeline)
     }
 
     private fun settleObservedGeneration(
