@@ -88,6 +88,13 @@ internal fun RemoteHistoryPage.harnessTurnEnd(matches: (String) -> Boolean): Jso
 internal fun JsonValue.normalizedTurnEndKind(): String? =
     text("kind").let { kind -> if (kind == "aborted") "cancelled" else kind }
 
+/** 未绑定原生身份的本机提交仍可能对应刚结束的轮次。 */
+internal fun RemoteTimelineProjection.mayOwnTerminal(generation: String, requestGeneration: String, ended: String): Boolean =
+    synchronized(this) {
+        val resolved = resolveGeneration(generation)
+        resolved == ended || resolved == requestGeneration
+    }
+
 internal fun RemoteTimelineProjection.TerminalReceipt.toRemoteTurnEvent(conversationId: String): VerifiedConversationEvent? =
     when (state) {
         GenerationState.CANCELLED -> VerifiedConversationEvent.GenerationCancelled(

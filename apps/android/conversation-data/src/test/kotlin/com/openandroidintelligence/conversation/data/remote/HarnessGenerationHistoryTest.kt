@@ -128,6 +128,33 @@ class HarnessGenerationHistoryTest {
         }
     }
 
+    @Test fun `实时开始后首屏确认远端新轮时旧本机轮次不阻塞完成通知`() = runTest {
+        val host = Host()
+        val events = mutableListOf<VerifiedConversationEvent>()
+        withRepository(host, events) { repository ->
+            acceptLocalTurn(repository, host)
+            host.emit(turnRecord(2, "start", "remote-turn"))
+            runCurrent()
+            assertEquals("remote-turn", repository.generationSnapshot.value.generationId)
+            host.history = { activePage(2, "remote-turn") }
+            repository.timeline(conversationId, PageRequest())
+
+            host.emit(turnRecord(3, "end", "remote-turn", "done"))
+            runCurrent()
+            val beforeLate = events.filterIsInstance<VerifiedConversationEvent.MessageStatus>()
+            assertEquals(AgentMessageStatus.COMPLETED, beforeLate.single { it.generationId == "remote-turn" }.status)
+            assertEquals(AgentMessageStatus.DELIVERED, beforeLate.single { it.clientMessageId == localClient }.status)
+            assertTrue(events.none { it is VerifiedConversationEvent.GenerationCancelled })
+
+            host.emit(turnRecord(4, "end", "old-turn", "done"))
+            runCurrent()
+            val afterLate = events.filterIsInstance<VerifiedConversationEvent.MessageStatus>()
+            val localTerminal = afterLate.single { it.clientMessageId == localClient && it.status == AgentMessageStatus.COMPLETED }
+            assertEquals("old-turn", localTerminal.generationId)
+            assertEquals(1, afterLate.count { it.generationId == "remote-turn" })
+        }
+    }
+
     @Test fun `权威首屏收口旧轮后只能用新活动轮次中断会话`() = runTest {
         val host = Host()
         val events = mutableListOf<VerifiedConversationEvent>()
@@ -171,6 +198,14 @@ class HarnessGenerationHistoryTest {
     }
 
     @Test fun `历史恢复重开订阅失败时保留附件队首并记录传输错误`() = runTest {
+        assertHistoryRecoveryRetainsHead(listOf("draft"))
+    }
+
+    @Test fun `历史恢复重开订阅失败时保留纯文本队首并记录传输错误`() = runTest {
+        assertHistoryRecoveryRetainsHead(emptyList())
+    }
+
+    private suspend fun TestScope.assertHistoryRecoveryRetainsHead(attachments: List<String>) {
         val host = Host()
         val logs = mutableListOf<String>()
         val previousSink = GatewayLog.sink
@@ -178,10 +213,9 @@ class HarnessGenerationHistoryTest {
         try {
             withRepository(host) { repository ->
                 acceptLocalTurn(repository, host)
-                val attachment = OutgoingMessage(ClientMessageId("with-attachment"), "attachment", listOf("draft"),
-                    delivery = MessageDeliveryMode.QUEUE)
+                val head = OutgoingMessage(ClientMessageId("head"), "queued", attachments, delivery = MessageDeliveryMode.QUEUE)
                 val later = OutgoingMessage(ClientMessageId("later"), "later", delivery = MessageDeliveryMode.QUEUE)
-                for (message in listOf(attachment, later)) repository.submitMessage(conversationId, message)
+                for (message in listOf(head, later)) repository.submitMessage(conversationId, message)
                 host.history = {
                     host.endFollow()
                     runCurrent()
@@ -192,14 +226,14 @@ class HarnessGenerationHistoryTest {
                 runCurrent()
 
                 assertEquals(listOf(localClient.value), host.prompts)
-                assertEquals(listOf(attachment.clientMessageId, later.clientMessageId),
+                assertEquals(listOf(head.clientMessageId, later.clientMessageId),
                     repository.pendingDeliveries(conversationId).map { it.clientMessageId })
                 assertTrue(logs.any { "stage=queue.retry" in it && "code=TRANSPORT_CLOSED" in it })
                 host.openFailure = null
                 host.promptTurn = "next-turn"
                 repository.retryPendingDeliveries(conversationId)
                 runCurrent()
-                assertEquals(listOf(localClient.value, attachment.clientMessageId.value), host.prompts)
+                assertEquals(listOf(localClient.value, head.clientMessageId.value), host.prompts)
                 assertEquals(listOf(later.clientMessageId), repository.pendingDeliveries(conversationId).map { it.clientMessageId })
             }
         } finally {

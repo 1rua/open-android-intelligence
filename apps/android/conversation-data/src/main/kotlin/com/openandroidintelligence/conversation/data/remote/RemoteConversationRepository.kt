@@ -548,9 +548,14 @@ class RemoteConversationRepository(
 
     private suspend fun settleFollowTurnEnd(id: String, target: RemoteTimelineProjection, ended: RemoteFollowTurnEnd?) {
         val settled = settlePending(id, target)
-        if (ended != null && settled == 0 && !hasPendingTurns(id)) {
-            synchronized(target) { target.terminal(ended.generationId) }?.let { publishRemoteTurnTerminal(id, it) }
-        }
+        val generation = ended?.generationId ?: return
+        val harness = carrier.backend == "harness"
+        if (!harness && settled != 0) return
+        if (hasPendingTurns(id) { !harness || target.mayOwnTerminal(it.generation, it.requestGeneration, generation) }) return
+        val terminal = synchronized(target) { target.terminal(generation) } ?: return
+        current()
+        val event = terminal.toRemoteTurnEvent(id) ?: return
+        if (publishedTurnTerminals.add(id to terminal.generationId)) onEvent(workspace.endpoint.key, event)
     }
 
     private fun projectFollowFrame(
@@ -602,8 +607,8 @@ class RemoteConversationRepository(
         }
     }
 
-    private fun hasPendingTurns(id: String): Boolean = pending[id]?.let { turns ->
-        synchronized(turns) { turns.values.any { !it.awaitingTerminalEvidence } }
+    private fun hasPendingTurns(id: String, blocks: (PendingTurn) -> Boolean = { true }): Boolean = pending[id]?.let { turns ->
+        synchronized(turns) { turns.values.any { !it.awaitingTerminalEvidence && blocks(it) } }
     } == true
 
     private suspend fun publish(id: String, event: VerifiedConversationEvent) {
@@ -658,7 +663,7 @@ class RemoteConversationRepository(
         submitMessage(activeConversationId() ?: throw RemoteSessionException("CONVERSATION_REQUIRED"), message)
     override suspend fun submitMessage(conversationId: String, message: OutgoingMessage): MessageAcceptance {
         current()
-        message.ensureSubmissionFollow { ensureFollow(conversationId) }
+        ensureSubmissionFollow { ensureFollow(conversationId) }
         if (message.delivery == MessageDeliveryMode.STEER) return steerMessage(conversationId, message)
         if (message.delivery == MessageDeliveryMode.QUEUE) {
             val queuedResult = withSessionLock(conversationId) {
@@ -863,12 +868,6 @@ class RemoteConversationRepository(
                 if (status == AgentMessageStatus.FAILED) AgentMessageErrorCode.AGENT_REQUEST_FAILED else null, terminal.generationId, terminal.failure)) }
         }
         return settled
-    }
-    /** 远端或恢复流中观测到的非本机发起轮次结束时，向持久化/通知宿补发同轮次终态事件。 */
-    private suspend fun publishRemoteTurnTerminal(id: String, terminal: RemoteTimelineProjection.TerminalReceipt) {
-        current()
-        val event = terminal.toRemoteTurnEvent(id) ?: return
-        if (publishedTurnTerminals.add(id to terminal.generationId)) onEvent(workspace.endpoint.key, event)
     }
     override suspend fun submitBatch(batch: MessageBatch): BatchAcceptance =
         submitBatch(batch.clientConversationId ?: activeConversationId() ?: throw RemoteSessionException("CONVERSATION_REQUIRED"), batch)

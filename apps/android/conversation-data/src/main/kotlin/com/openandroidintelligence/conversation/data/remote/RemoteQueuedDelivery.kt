@@ -20,8 +20,7 @@ private const val ATTACHMENT_MESSAGE_NOT_SENT = "REMOTE_ATTACHMENT_MESSAGE_NOT_S
 private const val SUBMISSION_NOT_SENT = "REMOTE_SUBMISSION_NOT_SENT"
 
 /** 订阅恢复失败时，尚未开始读取附件或派发消息。 */
-internal suspend fun OutgoingMessage.ensureSubmissionFollow(ensureFollow: suspend () -> Unit) {
-    if (attachmentIds.isEmpty()) return ensureFollow()
+internal suspend fun ensureSubmissionFollow(ensureFollow: suspend () -> Unit) {
     try {
         ensureFollow()
     } catch (failure: ConversationFailureException) {
