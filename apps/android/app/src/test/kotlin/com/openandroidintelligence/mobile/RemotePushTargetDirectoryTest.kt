@@ -14,9 +14,21 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import com.openandroidintelligence.conversation.data.remote.CodexSessionCarrier
+import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityProtector
+import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityRecordCodec
+import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityStore
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
+import com.openandroidintelligence.gateway.remote.authproduction.RemoteCredentialVault
+import com.openandroidintelligence.gateway.remote.identity.RemoteDeviceId
+import com.openandroidintelligence.gateway.remote.identity.RemoteIdentityScope
+import com.openandroidintelligence.gateway.remote.identity.RemotePeerPin
 import com.openandroidintelligence.gateway.remote.identity.RemoteRole
+import com.openandroidintelligence.gateway.remote.identity.RemoteRoleCredential
+import com.openandroidintelligence.gateway.remote.identity.RemoteStaticIdentityFactory
+import com.openandroidintelligence.gateway.remote.identity.RemoteTokenPair
 import com.openandroidintelligence.gateway.remote.network.AuthenticatedRemotePeer
+import com.openandroidintelligence.gateway.remote.network.RemoteHostDevice
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
@@ -29,16 +41,23 @@ import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.TARGET
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.obj
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.text
 import com.openandroidintelligence.mobile.push.PushDirectoryUnavailable
+import com.openandroidintelligence.mobile.push.PushDirectoryNetwork
 import com.openandroidintelligence.mobile.push.PushEndpoint
+import com.openandroidintelligence.mobile.push.PushTargetDirectory
 import com.openandroidintelligence.mobile.push.PushTargetTree
+import com.openandroidintelligence.mobile.push.RemotePushDirectory
+import com.openandroidintelligence.mobile.push.RemotePushIdentity
 import com.openandroidintelligence.mobile.push.RemotePushTarget
 import com.openandroidintelligence.mobile.push.RemotePushTargetNames
 import com.openandroidintelligence.ui.resources.R as UiR
+import java.io.File
+import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -63,6 +82,9 @@ class RemotePushTargetDirectoryTest : RemoteRuntimeRedesignTestSupport() {
     private val leasedHosts = CopyOnWriteArrayList<String>()
     private val rpcReads = CopyOnWriteArrayList<String>()
     @Volatile private var projectRead: suspend () -> String = { "当前工作区" }
+    private var extraHosts = emptyList<RemoteHostDevice>()
+    private var codexSessions = emptyList<JsonValue.JObject>()
+    private var peerFingerprints = fingerprint(1) to fingerprint(2)
 
     @Test fun 多Host与Agent逐层查询且工作台保留四层选择() {
         runBlocking { openPrimary() }
@@ -165,15 +187,97 @@ class RemotePushTargetDirectoryTest : RemoteRuntimeRedesignTestSupport() {
         assertEquals(listOf(TARGET, TARGET), leasedHosts)
     }
 
+    @Test fun 目录隐藏移动Host和裸标识但保留已保存目标的名称与选中态() {
+        runBlocking { openPrimary() }
+        extraHosts = listOf(
+            RemoteHostDevice("local-phone", "这台手机", "android", "member", online = true),
+            RemoteHostDevice("other-phone", "另一台手机", "android", "member", online = true),
+            RemoteHostDevice("container-host", "74734b807480", "linux", "member", online = true),
+            RemoteHostDevice("raw-device-id", "raw-device-id", "linux", "member", online = true),
+            RemoteHostDevice("offline-desktop", "离线电脑", "darwin", "member", online = false),
+        )
+        val historical = savedCodex()
+        val saved = historical.copy(hostDeviceId = "container-host", names = historical.names.copy(host = "历史目标电脑")).endpoint()
+        selected.value = setOf(saved)
+        runBlocking { runtime.refreshHosts().finish() }
+        val invalid = setOf("local-phone", "other-phone", "container-host", "raw-device-id")
+        assertTrue(runtime.agentConnection.value.hosts.map { it.deviceId }.containsAll(invalid))
+        val hosts = runtime.pushDirectory.currentHosts().hosts.associateBy { it.deviceId }
+        assertTrue(requireNotNull(hosts[TARGET]).online)
+        assertFalse(requireNotNull(hosts["offline-desktop"]).online)
+        assertTrue((hosts.keys intersect invalid).isEmpty())
+
+        showTree()
+        assertOffline("历史目标电脑")
+        click("历史目标电脑")
+        click("Codex")
+        click("已保存工作区")
+        compose.onNodeWithText("已保存会话").assertIsSelected()
+        assertOffline("已保存会话")
+        assertEquals(setOf(saved), selected.value)
+        click("已保存会话")
+        assertTrue(selected.value.isEmpty())
+        assertTrue(leasedHosts.isEmpty())
+    }
+
+    @Test fun 在线目录逐级展开并选中绑定真实设备身份的现有会话() {
+        val identity = prepareDirectoryTrust()
+        codexSessions = listOf(obj("id" to "existing-thread", "name" to "项目讨论", "createdAt" to 1, "updatedAt" to 2))
+        runBlocking { openPrimary() }
+        val directory = RemotePushDirectory(runtime.agentConnection, MutableStateFlow(PushDirectoryNetwork()),
+            accountBoundary(), identity, { listOf(CodexSessionCarrier(it)) }, { "Codex" })
+
+        showTree(directory)
+        click("目标主机")
+        click("Codex")
+        click("当前工作区")
+        click("项目讨论")
+
+        val target = requireNotNull(selected.value.single().remoteTarget)
+        assertEquals(TARGET, target.hostDeviceId)
+        assertEquals("existing-thread", target.sessionId)
+        assertEquals("project", target.workspaceId)
+        assertTrue(identity.isCurrent(target))
+        assertFalse(identity.isCurrent(target.copy(hostKeyFingerprint = fingerprint(9))))
+        assertEquals(listOf(TARGET, TARGET, TARGET), leasedHosts)
+        assertEquals(listOf("$TARGET/project/list", "$TARGET/thread/list"), rpcReads)
+        assertFalse(connection.channel(PRIMARY).closed)
+    }
+
+    /** 仓库里保存真实密钥和绑定，只替换系统密钥封装和认证后的网络通道。 */
+    private fun prepareDirectoryTrust(): RemotePushIdentity {
+        val protector = object : RemoteIdentityProtector {
+            private val keys = mutableSetOf<String>()
+            override fun hasKey(scopeKey: String) = scopeKey in keys
+            override fun seal(scopeKey: String, plaintext: ByteArray, associatedData: ByteArray) = plaintext.copyOf().also { keys += scopeKey }
+            override fun open(scopeKey: String, ciphertext: ByteArray, associatedData: ByteArray) = ciphertext.copyOf()
+        }
+        val vault = RemoteCredentialVault(File(context.noBackupFilesDir, "push-directory-test"), protector)
+        val owner = connection.restorableAccount
+        connection.restorableAccount = vault.activate(owner.origin, owner.accountId, vault.authorizationEpoch())
+        val phoneScope = RemoteIdentityScope(owner.origin, owner.accountId, RemoteRole.HOST)
+        val push = RemoteStaticIdentityFactory.generate(RemoteDeviceId("push-client"))
+        val phone = RemoteStaticIdentityFactory.generate(RemoteDeviceId("phone-host"))
+        val host = RemoteStaticIdentityFactory.generate(RemoteDeviceId(TARGET))
+        val expiresAt = System.currentTimeMillis() + 60_000
+        val tokens = RemoteTokenPair("a".repeat(16), expiresAt, "r".repeat(16), expiresAt)
+        RemoteIdentityStore(vault, protector).save(phoneScope, RemoteRoleCredential(phone, tokens))
+        val pushCredential = RemoteRoleCredential(push, tokens).pin(RemotePeerPin(RemoteRole.HOST, host.deviceId, host.publicKey))
+        val clientScope = phoneScope.copy(role = RemoteRole.CLIENT)
+        vault.writeAtomic("push-client:${clientScope.storageKey}", RemoteIdentityRecordCodec.encode(pushCredential))
+        peerFingerprints = fingerprint(push.publicKey) to fingerprint(host.publicKey)
+        return RemotePushIdentity(vault, protector)
+    }
+
     private fun workbenchSelection(): List<Any?> = with(runtime.agentConnection.value) {
         listOf(selectedHostId, activeAgent, runtime.workspaceContext.value.activeWorkspace,
             runtime.controller.value?.state?.value?.activeThreadId)
     }
 
-    private fun showTree() = compose.setContent {
+    private fun showTree(directory: PushTargetDirectory = runtime.pushDirectory) = compose.setContent {
         MaterialTheme {
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                PushTargetTree(runtime.pushDirectory, selected.value, enabled = true) { selected.value = it }
+                PushTargetTree(directory, selected.value, enabled = true) { selected.value = it }
             }
         }
     }
@@ -217,7 +321,7 @@ class RemotePushTargetDirectoryTest : RemoteRuntimeRedesignTestSupport() {
                 TARGET -> "目标主机"
                 else -> host.name
             })
-        }
+        } + extraHosts
 
         override suspend fun <T> withPushHost(
             account: RemoteActiveAccount,
@@ -249,7 +353,7 @@ class RemotePushTargetDirectoryTest : RemoteRuntimeRedesignTestSupport() {
             return when (route) {
                 "project/list" -> obj("data" to listOf(obj("id" to "project", "name" to projectRead(),
                     "roots" to listOf(obj("path" to "/project")))))
-                "thread/list" -> obj("data" to emptyList<Any>())
+                "thread/list" -> obj("data" to codexSessions)
                 "dsh/workspaceList" -> Json.of(listOf(obj("path" to "/pi", "title" to "Pi 工作区")))
                 "dsh/sessionList" -> obj("items" to emptyList<Any>())
                 else -> error("意外目录调用 $route")
@@ -260,11 +364,13 @@ class RemotePushTargetDirectoryTest : RemoteRuntimeRedesignTestSupport() {
     }
 
     private fun testLease(channel: RemoteRpcChannel, current: () -> Boolean): RemotePushPeerChannel {
-        val peer = AuthenticatedRemotePeer(channel.scope, fingerprint(1), fingerprint(2), RemoteRole.CLIENT)
+        val peer = AuthenticatedRemotePeer(channel.scope, peerFingerprints.first, peerFingerprints.second, RemoteRole.CLIENT)
         // 测试只在认证后的连接边界构造租约，避免向业务模块开放租约构造器。
         return RemotePushPeerChannel::class.java.getConstructor(RemoteRpcChannel::class.java,
             AuthenticatedRemotePeer::class.java, Function0::class.java).newInstance(channel, peer, current)
     }
 
     private fun fingerprint(digit: Int) = "sha256:" + digit.toString().repeat(64)
+    private fun fingerprint(key: ByteArray) = "sha256:" + MessageDigest.getInstance("SHA-256").digest(key)
+        .joinToString("") { "%02x".format(it) }
 }

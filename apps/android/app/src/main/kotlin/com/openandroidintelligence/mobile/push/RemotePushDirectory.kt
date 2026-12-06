@@ -6,6 +6,7 @@ import com.openandroidintelligence.conversation.data.remote.RemoteSessionRow
 import com.openandroidintelligence.conversation.data.remote.RemoteWorkspace
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
+import com.openandroidintelligence.gateway.remote.network.RemoteHostDevice
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.runtime.RemotePushPeerChannel
 import com.openandroidintelligence.mobile.AgentConnectionState
@@ -61,7 +62,7 @@ internal class RemotePushDirectory(
         val owner = connection.peekRestorableAccount()?.takeIf {
             it.origin == target.origin && it.accountId == target.accountId && it.epoch == target.accountEpoch
         } ?: return null
-        val known = workbench.value.knownPushHosts(owner).firstOrNull { it.deviceId == target.hostDeviceId }
+        val known = workbench.value.accountHosts(owner).firstOrNull { it.deviceId == target.hostDeviceId }
         if (!identity.isCurrent(target) || known?.online == false) return null
         return connection.withPushHost(owner, target.hostDeviceId) { lease ->
             val channel = lease.bound()
@@ -98,12 +99,25 @@ internal class RemotePushDirectory(
 
 internal data class PushDirectoryNetwork(val online: Boolean = true, val generation: Long = 0L)
 
-private fun AgentConnectionState.knownPushHosts(account: RemoteActiveAccount) = hosts.takeIf { this.account == account }.orEmpty()
+private fun AgentConnectionState.accountHosts(account: RemoteActiveAccount) = hosts.takeIf { this.account == account }.orEmpty()
+
+private val desktopPlatforms = setOf("aix", "cygwin", "darwin", "freebsd", "haiku", "linux", "macos", "netbsd",
+    "openbsd", "sunos", "win32", "windows")
+private val bareHostName = Regex("(?:[a-f0-9]{12}|[0-7][0-9a-hjkmnp-tv-z]{25})", RegexOption.IGNORE_CASE)
+
+/** 只发现具有可读名称的桌面主机，已保存目标的投递仍按绑定身份复核。 */
+private fun RemoteHostDevice.pushDirectoryName(): String? {
+    if (platform.lowercase() !in desktopPlatforms) return null
+    return pushTargetName(name, deviceId)?.takeUnless {
+        it.equals(deviceId, ignoreCase = true) || bareHostName.matches(it)
+    }
+}
 
 private fun pushHosts(account: RemoteActiveAccount?, state: AgentConnectionState, network: PushDirectoryNetwork): PushTargetHosts {
     if (account == null) return PushTargetHosts(null)
-    return PushTargetHosts(account, state.knownPushHosts(account).map { host ->
-        PushTargetHost(account, host.deviceId, pushTargetName(host.name, host.deviceId), network.online && host.online, network.generation)
+    return PushTargetHosts(account, state.accountHosts(account).mapNotNull { host ->
+        val name = host.pushDirectoryName() ?: return@mapNotNull null
+        PushTargetHost(account, host.deviceId, name, network.online && host.online, network.generation)
     })
 }
 
