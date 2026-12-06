@@ -491,9 +491,6 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         return true
     }
 
-    private fun isNumericTurnId(turnId: String?): Boolean =
-        !turnId.isNullOrEmpty() && turnId.all(Char::isDigit)
-
     private fun canonicalHistoricalTurnId(turnId: String?): String? {
         val trimmed = turnId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         return historicalTurnAliases[trimmed] ?: trimmed
@@ -601,7 +598,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     }
     private var historicalTurnId: String? = null
     private var lastHistoricalNumberedTurn: Long? = null
-    private var historicalNumberedTurnEnd: NumberedTurnEnd? = null
+    private val historicalNumberedTurnEnds = HistoricalNumberedTurnEnds()
     private var lastHistoricalTimestamp = 0L
     private val userRequestsByItem = mutableMapOf<String, ClientMessageId>()
 
@@ -688,13 +685,13 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     ): FinishedHistoricalReplay {
         val source = Source(historical = true, time = lastHistoricalTimestamp, historyRead = historyRead)
         val reportedActive = activeGenerationId?.trim()?.takeIf { it.isNotEmpty() }
-        val tail = historicalTurnTail(historicalTurnId, lastHistoricalNumberedTurn, historicalNumberedTurnEnd,
+        val tail = historicalNumberedTurnEnds.finish(historicalTurnId, lastHistoricalNumberedTurn,
             latestTurnNumber.takeUnless { inferTrailingActiveTurnAlias }, inferTrailingActiveTurnAlias)
         if (inferTrailingActiveTurnAlias || tail.openCodexTurn) alignHistoricalTurnWithActive(tail.openTurn, reportedActive)
         val aligned = alignCodexHistoryRows(source)
         val active = reportedActive?.takeUnless { !inferTrailingActiveTurnAlias && terminal(it) != null }
         val codexActive = reportedActive?.takeIf { tail.openCodexTurn && matchesTurnIdentity(tail.openTurn, it) }
-        val receipt = recoverCodexHistoryTerminal(codexActive, reportedActive, tail.codexEnd)
+        val receipt = recoverCodexHistoryTerminal(codexActive, reportedActive, tail)
         val trailing = finishHistoricalContent(tail.openTurn, active, source)
         val finalized = receipt?.let {
             finalizeStreaming("codex-recovered-terminal:${it.generationId}", source.copy(time = it.occurredAt))
@@ -704,16 +701,17 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     }
 
     private fun recoverCodexHistoryTerminal(
-        codexActive: String?, reportedActive: String?, ended: NumberedTurnEnd?,
+        codexActive: String?, reportedActive: String?, tail: HistoricalTurnTail,
     ): TerminalReceipt? {
         // 冷打开时的实时终态可能先到，等首屏核对数字轮次后再完成正文。
-        if (codexActive != null && generationId == null) {
-            confirmGeneration(codexActive)
-            return terminal(codexActive)
+        val id = generationId ?: return codexActive?.let {
+            confirmGeneration(it)
+            terminal(it)
         }
-        val id = generationId ?: return null
-        if (reportedActive != null || ended == null || isUnconfirmedGeneration(id)) return null
-        if (terminal(id) != null || !matchesTurnIdentity(ended.number.toString(), id)) return null
+        if (terminal(id) != null || isUnconfirmedGeneration(id)) return null
+        val ended = tail.matchingEnd(reportedActive, codexActive != null && codexActive != id) {
+            matchesTurnIdentity(it, id)
+        } ?: return null
         return rememberTerminal(id, ended.state, ended.occurredAt, ended.failure)
     }
 
@@ -724,10 +722,12 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val settled = if (openTurn != null && !matchesTurnIdentity(openTurn, active)) settleHistoricalRunningTools(openTurn, source, active) else emptyList()
         historicalTurnId = null
         lastHistoricalNumberedTurn = null
-        historicalNumberedTurnEnd = null
         lastAcpHistoricalUserId = null
         return flushed + settled
     }
+
+    private fun rememberHistoricalTurnEnd(end: NumberedTurnEnd, explicitNumber: Long?) =
+        historicalNumberedTurnEnds.record(end, historicalTurnAliases[explicitNumber?.toString()], generationId)
 
     private fun ensureAcpAssistantMessage(source: Source): String {
         if (!source.historical && acpMessageId?.startsWith("history-acp:") == true) {
@@ -1104,7 +1104,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 val failure = if (terminal == GenerationState.FAILED) reason?.let { remoteConversationFailure(it) } else null
                 if (source.historical) {
                     (numberedTurn ?: lastHistoricalNumberedTurn)?.let {
-                        historicalNumberedTurnEnd = NumberedTurnEnd(it, terminal, source.time, failure)
+                        rememberHistoricalTurnEnd(NumberedTurnEnd(it, terminal, source.time, failure), numberedTurn)
                     }
                     val endedTurn = turn ?: historicalTurnId
                     val settled = if (endedTurn != null) settleHistoricalRunningTools(endedTurn, source) else emptyList()

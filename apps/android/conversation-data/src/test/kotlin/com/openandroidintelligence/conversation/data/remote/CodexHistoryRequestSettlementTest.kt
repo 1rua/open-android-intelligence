@@ -14,8 +14,10 @@ import com.openandroidintelligence.conversation.remote.RemoteServiceOrigin
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
 import com.openandroidintelligence.gateway.schema.JsonValue
+import kotlin.test.assertFailsWith
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -73,6 +75,96 @@ class CodexHistoryRequestSettlementTest {
         }
     }
 
+    @Test fun `首屏同时补回旧轮完成和新轮开始时只结算一次旧轮`() = runTest {
+        assertMappedTurnSettlesBeforeNewTurn(nextActivePage(completedTurn(3, 1)))
+    }
+
+    @Test fun `后续轮次的数字结束记录不遮住已映射旧轮的终态`() = runTest {
+        assertMappedTurnSettlesBeforeNewTurn(nextActivePage(completedTurn(3, 1), completedTurn(7, 2), turn = 3))
+    }
+
+    private suspend fun TestScope.assertMappedTurnSettlesBeforeNewTurn(nextPage: JsonValue.JObject) {
+        var history = activePage()
+        val host = Host(CodexHistoryChannel { history })
+        val statuses = mutableListOf<VerifiedConversationEvent.MessageStatus>()
+        val repository = repository(host, statuses)
+        val request = ClientMessageId("local-request")
+        try {
+            repository.submitMessage(local, OutgoingMessage(request, "继续"))
+            runCurrent()
+            repository.timeline(local, PageRequest())
+            assertEquals(listOf(AgentMessageStatus.DELIVERED), statuses.map { it.status })
+            assertEquals(nativeTurn, repository.generationSnapshot.value.generationId)
+
+            history = nextPage
+            repository.timeline(local, PageRequest())
+            assertNextTurnRunning(repository)
+            assertCompletedOnce(statuses, request)
+
+            repository.timeline(local, PageRequest())
+            host.emitCompleted()
+            runCurrent()
+            assertNextTurnRunning(repository)
+            assertCompletedOnce(statuses, request)
+        } finally {
+            repository.close()
+        }
+    }
+
+    @Test fun `回包前新轮已实时结束时首屏收口旧轮并保留新轮终态`() = runTest {
+        val requested = CompletableDeferred<Unit>()
+        val reply = CompletableDeferred<JsonValue>()
+        val history = CodexHistoryChannel { requested.complete(Unit); reply.await() }
+        val host = Host(history)
+        val statuses = mutableListOf<VerifiedConversationEvent.MessageStatus>()
+        val repository = repository(host, statuses)
+        try {
+            repository.submitMessage(local, OutgoingMessage(ClientMessageId("local-request"), "继续"))
+            runCurrent()
+            val reading = async { repository.timeline(local, PageRequest()) }
+            requested.await()
+            host.emitCompleted("new-turn")
+            runCurrent()
+            assertEquals(nativeTurn, repository.generationSnapshot.value.generationId)
+
+            reply.complete(nextActivePage())
+            reading.await()
+            val terminal = repository.generationSnapshot.value
+            assertEquals("new-turn", terminal.generationId)
+            assertEquals(GenerationState.COMPLETED, terminal.state)
+            assertEquals(listOf(AgentMessageStatus.DELIVERED), statuses.map { it.status })
+            val stale = assertFailsWith<RemoteSessionException> { repository.cancelGeneration(local, nativeTurn, "stop-old-turn") }
+            assertEquals("STALE_GENERATION", stale.code)
+        } finally {
+            repository.close()
+        }
+    }
+
+    @Test fun `已知新轮终态的迟到首屏保留其间开始的更新轮次`() = runTest {
+        val requested = CompletableDeferred<Unit>()
+        val reply = CompletableDeferred<JsonValue>()
+        val history = CodexHistoryChannel { requested.complete(Unit); reply.await() }
+        val host = Host(history)
+        val repository = repository(host, mutableListOf())
+        try {
+            repository.submitMessage(local, OutgoingMessage(ClientMessageId("local-request"), "继续"))
+            runCurrent()
+            val reading = async { repository.timeline(local, PageRequest()) }
+            requested.await()
+            host.emitCompleted("new-turn")
+            history.emitTurnStarted("latest-turn")
+            runCurrent()
+
+            reply.complete(nextActivePage())
+            reading.await()
+            val running = repository.generationSnapshot.value
+            assertEquals("latest-turn", running.generationId)
+            assertEquals(GenerationState.RUNNING, running.state)
+        } finally {
+            repository.close()
+        }
+    }
+
     @Test fun `已校验的新轮与同数字结束记录都不接管等待受理的本机请求`() = runTest {
         val accepted = CompletableDeferred<JsonValue>()
         var history = completedPage()
@@ -106,6 +198,12 @@ class CodexHistoryRequestSettlementTest {
         assertEquals(nativeTurn, completed.single().generationId)
     }
 
+    private fun assertNextTurnRunning(repository: RemoteConversationRepository) {
+        val snapshot = repository.generationSnapshot.value
+        assertEquals("new-turn", snapshot.generationId)
+        assertEquals(GenerationState.RUNNING, snapshot.state)
+    }
+
     private fun TestScope.repository(host: Host, statuses: MutableList<VerifiedConversationEvent.MessageStatus>): RemoteConversationRepository {
         val key = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(host.scope.origin), "account", "host", BackendId("codex"), "workspace")
         val workspace = RemoteWorkspace(AgentEndpoint(key, "工作区"), "/fixture", setOf(CODEX_HISTORY_TEST_THREAD))
@@ -131,9 +229,9 @@ class CodexHistoryRequestSettlementTest {
             }
         }
 
-        suspend fun emitCompleted() {
+        suspend fun emitCompleted(turnId: String = nativeTurn) {
             val frame = obj("method" to "turn/completed", "params" to obj("threadId" to CODEX_HISTORY_TEST_THREAD,
-                "turn" to obj("id" to nativeTurn, "status" to "completed")))
+                "turn" to obj("id" to turnId, "status" to "completed")))
             history.events.emit(RemoteRpcEvent("codex.app.frame", obj("streamId" to streamId, "frame" to frame)))
         }
     }
@@ -153,9 +251,14 @@ class CodexHistoryRequestSettlementTest {
             numberedEvent(2, "step/end", "step" to 1), numberedEvent(3, "turn/end", "reason" to obj("kind" to "completed")),
         ))
 
-        fun nextActivePage() = obj("cursor" to 5, "nextTurn" to 2, "activeTurnId" to "new-turn", "records" to listOf(
-            numberedEvent(4, "turn/start", turn = 2), numberedEvent(5, "step/start", "step" to 1, turn = 2),
-        ))
+        fun completedTurn(seq: Int, turn: Int) = numberedEvent(seq, "turn/end", "reason" to obj("kind" to "completed"), turn = turn)
+
+        fun nextActivePage(vararg earlierRecords: JsonValue, turn: Int = 2): JsonValue.JObject {
+            val cursor = turn * 4 - 3
+            return obj("cursor" to cursor, "nextTurn" to turn, "activeTurnId" to "new-turn", "records" to earlierRecords.toList() + listOf(
+                numberedEvent(cursor - 1, "turn/start", turn = turn), numberedEvent(cursor, "step/start", "step" to 1, turn = turn),
+            ))
+        }
 
         fun numberedEvent(seq: Int, type: String, vararg details: Pair<String, Any?>, turn: Int = 1) = obj("type" to "event", "event" to obj(
             "seq" to seq, "type" to type, "time" to (1000 + seq), "data" to obj("turn" to turn, *details),

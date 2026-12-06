@@ -28,16 +28,39 @@ internal data class NumberedTurnEnd(
     val number: Long, val state: GenerationState, val occurredAt: Long, val failure: ConversationFailure?,
 )
 
-internal data class HistoricalTurnTail(val openTurn: String?, val openCodexTurn: Boolean, val codexEnd: NumberedTurnEnd?)
+internal fun isNumericTurnId(turnId: String?): Boolean =
+    !turnId.isNullOrEmpty() && turnId.all(Char::isDigit)
 
-/** Codex 分页可能截去 turn/start，以首屏最新日志的数字尾部核对轮次。 */
-internal fun historicalTurnTail(
-    open: String?, latest: Long?, end: NumberedTurnEnd?, verifiedNumber: Long?, inferTrailingAlias: Boolean,
-): HistoricalTurnTail {
-    val openNumber = latest?.takeUnless { it == end?.number }
-    val openTurn = open ?: openNumber?.toString().takeUnless { inferTrailingAlias }
-    val openCodexTurn = verifiedNumber != null && openNumber == verifiedNumber && openTurn == verifiedNumber.toString()
-    return HistoricalTurnTail(openTurn, openCodexTurn, end?.takeIf { it.number == verifiedNumber })
+internal data class HistoricalTurnTail(
+    val openTurn: String?, val openCodexTurn: Boolean, val codexEnd: NumberedTurnEnd?, val previousCodexEnd: NumberedTurnEnd?,
+) {
+    fun matchingEnd(reportedActive: String?, verifiedReplacement: Boolean, matches: (String) -> Boolean): NumberedTurnEnd? = when {
+        reportedActive == null -> codexEnd?.takeIf { matches(it.number.toString()) }
+        verifiedReplacement -> previousCodexEnd
+        else -> null
+    }
+}
+
+/** 单页分别保留数字尾部和读取时已映射的活动轮终态。 */
+internal class HistoricalNumberedTurnEnds {
+    private var last: NumberedTurnEnd? = null
+    private var mappedActive: NumberedTurnEnd? = null
+
+    fun record(end: NumberedTurnEnd, mappedTurnId: String?, generationId: String?) {
+        last = end
+        if (mappedTurnId != null && mappedTurnId == generationId) mappedActive = end
+    }
+
+    fun finish(open: String?, latest: Long?, verifiedNumber: Long?, inferTrailingAlias: Boolean): HistoricalTurnTail {
+        val openNumber = latest?.takeUnless { it == last?.number }
+        val openTurn = open ?: openNumber?.toString().takeUnless { inferTrailingAlias }
+        val openCodexTurn = verifiedNumber != null && openNumber == verifiedNumber && openTurn == verifiedNumber.toString()
+        val previous = verifiedNumber?.let { number -> mappedActive?.takeIf { it.number < number } }
+        val tail = HistoricalTurnTail(openTurn, openCodexTurn, last?.takeIf { it.number == verifiedNumber }, previous)
+        last = null
+        mappedActive = null
+        return tail
+    }
 }
 
 internal data class RecoveredGeneration(
@@ -102,8 +125,11 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
 
 private fun RemoteTimelineProjection.recoverReplayedGeneration(
     history: RemoteHistoryPage, historyRead: Long?, finished: FinishedHistoricalReplay,
-): RecoveredGeneration? = finished.ended?.let { RecoveredGeneration(it.generationId, it, emptyList()) }
-    ?: reconcileHistoryActivity(history, historyRead, finished.codexActive)
+): RecoveredGeneration? {
+    // 已收口的旧轮仍需回执，首屏上的新轮独立更新活动投影。
+    val activity = reconcileHistoryActivity(history, historyRead, finished.codexActive)
+    return finished.ended?.let { RecoveredGeneration(it.generationId, it, emptyList()) } ?: activity
+}
 
 private fun RemoteTimelineProjection.replayHistoryRecords(
     history: RemoteHistoryPage, mediaRead: Long?, firstPage: Boolean, archiveEvidence: CodexArchiveEvidence?,
@@ -133,7 +159,8 @@ internal fun RemoteTimelineProjection.reconcileHistoryActivity(
 ): RecoveredGeneration? {
     val id = generationId
     if (id == null || terminal(id) != null) {
-        adoptHistoryTurn(history.explicitActiveGenerationId ?: codexActive)
+        if (codexActive != null) confirmGeneration(codexActive)
+        else adoptHistoryTurn(history.explicitActiveGenerationId)
         return null
     }
     if (!mayRetireHistoryTurn(id, history.activeGenerationId)) return null
@@ -154,7 +181,7 @@ private fun RemoteTimelineProjection.mayRetireHistoryTurn(id: String, reportedAc
 private fun RemoteTimelineProjection.reconcileCodexActivity(
     id: String, history: RemoteHistoryPage, historyRead: Long?, verifiedActive: String?,
 ): RecoveredGeneration? {
-    if (history.activeGenerationId != null && (verifiedActive == null || terminal(verifiedActive) != null)) return null
+    if (history.activeGenerationId != null && verifiedActive == null) return null
     // 无法关联结束记录时，只撤销活动状态。新轮的数字尾部已独立核对。
     return retireHistoryTurn(id, historyRead).also { verifiedActive?.let(::confirmGeneration) }
 }
