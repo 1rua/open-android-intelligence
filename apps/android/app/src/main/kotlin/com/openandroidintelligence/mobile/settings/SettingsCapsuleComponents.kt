@@ -109,7 +109,7 @@ internal fun SettingsTonalPillButton(
             text = label,
             style = MaterialTheme.typography.labelLarge,
             maxLines = maxLines,
-            overflow = TextOverflow.Ellipsis,
+            overflow = if (maxLines == 1) TextOverflow.Ellipsis else TextOverflow.Clip,
         )
     }
 }

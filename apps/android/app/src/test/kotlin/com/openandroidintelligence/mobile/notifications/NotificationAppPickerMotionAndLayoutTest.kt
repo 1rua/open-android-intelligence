@@ -161,9 +161,11 @@ class NotificationAppPickerMotionAndLayoutTest {
             .assertIsDisplayed()
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
         val layout = layouts.single()
-        assertFalse("文案不应发生视觉溢出: $text", layout.hasVisualOverflow)
+        val detail = "size=${layout.size} paragraph=${layout.multiParagraph.width}x${layout.multiParagraph.height} " +
+            "lines=${layout.lineCount} overflowW=${layout.didOverflowWidth} overflowH=${layout.didOverflowHeight}"
+        assertFalse("文案不应发生视觉溢出: $text ($detail)", layout.hasVisualOverflow)
         for (line in 0 until layout.lineCount) {
-            assertFalse("文案第 $line 行不应被省略截断: $text", layout.isLineEllipsized(line))
+            assertFalse("文案第 $line 行不应被省略截断: $text ($detail)", layout.isLineEllipsized(line))
         }
     }
 

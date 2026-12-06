@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -63,6 +64,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -72,6 +74,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
@@ -90,6 +93,7 @@ import com.openandroidintelligence.ui.design.isReduced
 import com.openandroidintelligence.ui.resources.R as UiR
 
 private const val PICKER_SCRIM_ALPHA = 0.24f
+private val PickerInlineToolbarMinWidth = 290.dp
 
 /** 从系统应用目录筛选，每次更改直接更新当前选择；开关采用平滑垂直过渡动画。 */
 @Composable
@@ -230,7 +234,7 @@ private fun PickerContent(view: PickerView, actions: PickerActions, query: Strin
         containerColor = containerColor,
         contentWindowInsets = if (sidebar) WindowInsets(0, 0, 0, 0) else WindowInsets.systemBars,
         topBar = { PickerTopBar(view, actions, sidebar, containerColor) },
-    ) { padding -> PickerList(view, actions, query, onSearch, padding) }
+    ) { padding -> PickerList(view, actions, query, onSearch, padding, sidebar) }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -259,7 +263,14 @@ private fun PickerTopBar(view: PickerView, actions: PickerActions, sidebar: Bool
 }
 
 @Composable
-private fun PickerList(view: PickerView, actions: PickerActions, query: String, onSearch: (String) -> Unit, padding: PaddingValues) {
+private fun PickerList(
+    view: PickerView,
+    actions: PickerActions,
+    query: String,
+    onSearch: (String) -> Unit,
+    padding: PaddingValues,
+    sidebar: Boolean,
+) {
     LazyColumn(
         contentPadding = PaddingValues(top = Dimensions.SpaceSmall, bottom = Dimensions.SpaceLarge),
         modifier = Modifier
@@ -280,32 +291,47 @@ private fun PickerList(view: PickerView, actions: PickerActions, query: String, 
                 modifier = Modifier.fillMaxWidth().testTag("notification-app-search"),
             )
         }
-        item(key = "notification-picker:toolbar") { PickerToolbarRow(view, actions) }
+        item(key = "notification-picker:toolbar") { PickerToolbarRow(view, actions, sidebar) }
         addPickerResults(view, actions)
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PickerToolbarRow(view: PickerView, actions: PickerActions) {
+private fun PickerToolbarRow(view: PickerView, actions: PickerActions, sidebar: Boolean) {
     val showBulkActions = view.loaded && !view.failed && view.filtered.isNotEmpty()
-    FlowRow(
-        modifier = Modifier.fillMaxWidth().padding(vertical = Dimensions.SpaceCompact),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-    ) {
-        Text(
-            text = stringResource(UiR.string.capability_notification_select_apps, view.selected.size),
-            style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.align(Alignment.CenterVertically),
-        )
-        if (showBulkActions) {
-            PickerBulkActionPills(view, actions, Modifier.align(Alignment.CenterVertically))
+    val viewportWidth = LocalConfiguration.current.screenWidthDp.dp
+    val maxWidth = minOf(viewportWidth, if (sidebar) Dimensions.DrawerWidth else Dimensions.ReadingWidth)
+    val availableWidth = (maxWidth - Dimensions.SpaceMedium * 2).coerceAtLeast(0.dp)
+    val compactToolbar = availableWidth < PickerInlineToolbarMinWidth * LocalDensity.current.fontScale
+    if (compactToolbar) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(vertical = Dimensions.SpaceCompact),
+            verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+        ) {
+            PickerSelectionCountText(view.selected.size, maxLines = Int.MAX_VALUE)
+            if (showBulkActions) PickerBulkActionPills(view, actions, Modifier.fillMaxWidth())
+        }
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = Dimensions.SpaceCompact),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            PickerSelectionCountText(view.selected.size, maxLines = 1)
+            if (showBulkActions) PickerBulkActionPills(view, actions)
         }
     }
+}
+
+@Composable
+private fun PickerSelectionCountText(count: Int, maxLines: Int) {
+    Text(
+        text = stringResource(UiR.string.capability_notification_select_apps, count),
+        style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = maxLines,
+        overflow = if (maxLines == 1) TextOverflow.Ellipsis else TextOverflow.Clip,
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -321,14 +347,14 @@ private fun PickerBulkActionPills(view: PickerView, actions: PickerActions, modi
         SettingsTonalPillButton(
             label = stringResource(if (allSelected) UiR.string.capability_apps_clear_selection else UiR.string.capability_apps_select_all),
             enabled = view.enabled,
-            maxLines = 2,
+            maxLines = Int.MAX_VALUE,
             onClick = { actions.select(if (allSelected) view.selected - targets else view.selected + targets) },
             modifier = Modifier.testTag("notification-app-select-all"),
         )
         SettingsTonalPillButton(
             label = stringResource(UiR.string.capability_apps_invert_selection),
             enabled = view.enabled,
-            maxLines = 2,
+            maxLines = Int.MAX_VALUE,
             onClick = { actions.select((view.selected - targets) + (targets - view.selected)) },
             modifier = Modifier.testTag("notification-app-invert-selection"),
         )
