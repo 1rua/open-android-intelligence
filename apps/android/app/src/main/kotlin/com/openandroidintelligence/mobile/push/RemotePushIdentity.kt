@@ -2,6 +2,7 @@ package com.openandroidintelligence.mobile.push
 
 import android.content.Context
 import com.openandroidintelligence.control.remote.ControlAccessBinding
+import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityProtector
 import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityStore
 import com.openandroidintelligence.gateway.remote.authproduction.AndroidRemoteIdentityProtector
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
@@ -10,12 +11,22 @@ import com.openandroidintelligence.gateway.remote.identity.RemoteIdentityScope
 import com.openandroidintelligence.gateway.remote.identity.RemoteRole
 import com.openandroidintelligence.gateway.remote.identity.RemoteStaticIdentity
 import com.openandroidintelligence.gateway.remote.network.AuthenticatedRemotePeer
+import java.io.IOException
+import java.security.GeneralSecurityException
 import java.security.MessageDigest
+import java.util.logging.Logger
+import kotlinx.coroutines.CancellationException
+
+private val pushIdentityLogger = Logger.getLogger("RemotePushIdentity")
 
 /** 目标绑定已登记的推送 Client、Virtual Host 和已认证的远程 Host。 */
-class RemotePushIdentity(context: Context) {
-    private val vault=RemoteCredentialVault(context)
-    private val store=RemoteIdentityStore(vault,AndroidRemoteIdentityProtector())
+class RemotePushIdentity internal constructor(
+    private val vault: RemoteCredentialVault,
+    protector: RemoteIdentityProtector,
+) {
+    constructor(context: Context) : this(RemoteCredentialVault(context), AndroidRemoteIdentityProtector())
+
+    private val store = RemoteIdentityStore(vault, protector)
     fun active(): RemoteActiveAccount? = vault.activeAccount()
     fun target(
         peer: AuthenticatedRemotePeer,
@@ -39,13 +50,32 @@ class RemotePushIdentity(context: Context) {
             target.accountId == peer.scope.accountId && target.clientDeviceId == peer.scope.clientDeviceId &&
             target.hostDeviceId == peer.scope.hostDeviceId && target.clientKeyFingerprint == peer.localFingerprint &&
             target.hostKeyFingerprint == peer.peerFingerprint && isCurrent(target)
-    fun isCurrent(target: RemotePushTarget): Boolean = runCatching {
+    fun isCurrent(target: RemotePushTarget): Boolean = try {
+        hasCurrentIdentity(target)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: IllegalStateException) {
+        trustUnavailable(failure)
+    } catch (failure: IllegalArgumentException) {
+        trustUnavailable(failure)
+    } catch (failure: GeneralSecurityException) {
+        trustUnavailable(failure)
+    } catch (failure: IOException) {
+        trustUnavailable(failure)
+    }
+
+    private fun hasCurrentIdentity(target: RemotePushTarget): Boolean {
         val active = active()?.takeIf { it.matches(target) } ?: return false
         val host = store.load(RemoteIdentityScope(active.origin, active.accountId, RemoteRole.HOST)) ?: return false
         val correctClient = vault.matchesPushClientTrust(active, target.clientDeviceId, target.clientKeyFingerprint,
             target.hostDeviceId, target.hostKeyFingerprint)
-        host.identity.matches(target.phoneHostDeviceId, target.phoneHostKeyFingerprint) && correctClient
-    }.getOrDefault(false)
+        return host.identity.matches(target.phoneHostDeviceId, target.phoneHostKeyFingerprint) && correctClient
+    }
+
+    private fun trustUnavailable(failure: Exception): Boolean {
+        pushIdentityLogger.warning("PUSH_IDENTITY_CHECK_FAILED:${failure.javaClass.simpleName}")
+        return false
+    }
 
     private fun RemoteActiveAccount.matches(target: RemotePushTarget): Boolean =
         origin == target.origin && accountId == target.accountId && epoch == target.accountEpoch

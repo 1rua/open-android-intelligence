@@ -15,9 +15,13 @@
     <string name="capability_notification_push">Notification proactive delivery</string>
     <string name="capability_sms_push">SMS proactive delivery</string>
     <string name="capability_action_open_settings">Open system settings</string>
+    <string name="capability_system_permissions_title">System permissions</string>
+    <string name="capability_action_system_settings">System settings</string>
     <string name="capability_push_all">All</string>
     <string name="capability_push_keywords">Keywords</string>
+    <string name="capability_push_keywords_hint">Enter keyword</string>
     <string name="capability_push_phone_numbers">Phone numbers</string>
+    <string name="capability_push_phone_numbers_hint">Enter phone number</string>
     <string name="capability_action_add">Add</string>
     <string name="capability_status_offline">Offline</string>
     <string name="capability_screen_title">Screen</string>

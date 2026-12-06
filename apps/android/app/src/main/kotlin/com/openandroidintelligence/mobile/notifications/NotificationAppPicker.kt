@@ -2,9 +2,18 @@ package com.openandroidintelligence.mobile.notifications
 
 import android.view.Gravity
 import android.view.WindowManager
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -21,8 +30,9 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Close
@@ -33,14 +43,16 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -49,25 +61,42 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.graphics.drawable.toBitmap
+import com.openandroidintelligence.conversation.components.SettingsSectionCard
+import com.openandroidintelligence.conversation.motion.AppTransitions
+import com.openandroidintelligence.conversation.motion.MotionSpecs
+import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.mobile.SettingsPresentation
+import com.openandroidintelligence.mobile.settings.SettingsCardDivider
+import com.openandroidintelligence.mobile.settings.SettingsPillTextField
+import com.openandroidintelligence.mobile.settings.SettingsTonalPillButton
+import com.openandroidintelligence.ui.design.LocalMotionPolicy
+import com.openandroidintelligence.ui.design.isReduced
 import com.openandroidintelligence.ui.resources.R as UiR
 
-/** 从系统应用目录筛选，每次更改直接更新当前选择。 */
+private const val PICKER_SCRIM_ALPHA = 0.24f
+private val PickerInlineToolbarMinWidth = 290.dp
+
+/** 从系统应用目录筛选，每次更改直接更新当前选择；开关采用平滑垂直过渡动画。 */
 @Composable
 internal fun NotificationAppPicker(
     apps: List<InstalledNotificationApp>?,
@@ -87,19 +116,80 @@ internal fun NotificationAppPicker(
             .map { InstalledNotificationApp(packageId = it, label = it) }
     }
     val filtered = remember(candidates, query) { candidates.filter { it.matches(query.trim()) } }
-    val view = PickerView(apps != null, loadFailed, filtered, installed, selectedPackages, enabled, saveFailed)
-    val actions = PickerActions(onSelectionChanged, onRetry, onClose)
+    val visibleState = remember { MutableTransitionState(false).apply { targetState = true } }
+    var closeRequested by remember { mutableStateOf(false) }
+    LaunchedEffect(closeRequested, visibleState.isIdle, visibleState.currentState) {
+        if (closeRequested && visibleState.isIdle && !visibleState.currentState) onClose()
+    }
+    val requestClose: () -> Unit = {
+        if (enabled && !closeRequested) {
+            closeRequested = true
+            visibleState.targetState = false
+        }
+    }
+    val interactive = enabled && !closeRequested
+    val view = PickerView(apps != null, loadFailed, filtered, installed, selectedPackages, interactive, saveFailed)
+    val actions = PickerActions(onSelectionChanged, onRetry, requestClose)
     val sidebar = presentation == SettingsPresentation.SIDEBAR
+    val parentDensity = LocalDensity.current
     Dialog(
-        onDismissRequest = { if (enabled) onClose() },
+        onDismissRequest = requestClose,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
-        if (sidebar) {
-            SidebarPickerSurface { PickerContent(view, actions, query, { query = it }, sidebar = true) }
-        } else {
-            Surface(color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxSize()) {
-                Box(contentAlignment = Alignment.TopCenter) { PickerContent(view, actions, query, { query = it }, sidebar = false) }
+        CompositionLocalProvider(LocalDensity provides parentDensity) {
+            PickerDialogHost(visibleState, sidebar) {
+                PickerContent(view, actions, query, { query = it }, sidebar = sidebar)
             }
+        }
+    }
+}
+
+@Composable
+private fun PickerDialogHost(
+    visibleState: MutableTransitionState<Boolean>,
+    sidebar: Boolean,
+    content: @Composable () -> Unit,
+) {
+    val reduced = LocalMotionPolicy.current.isReduced
+    ConfigurePickerWindow(sidebar)
+    val scrimAlpha by animateFloatAsState(
+        targetValue = if (!sidebar && visibleState.targetState) PICKER_SCRIM_ALPHA else 0f,
+        animationSpec = MotionSpecs.effectsDefault(reduced),
+        label = "notification-picker-scrim",
+    )
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .then(if (scrimAlpha > 0.001f) Modifier.background(MaterialTheme.colorScheme.scrim.copy(alpha = scrimAlpha)) else Modifier),
+    ) {
+        AnimatedVisibility(
+            visibleState = visibleState,
+            enter = AppTransitions.verticalSheetEnter(reduced),
+            exit = AppTransitions.verticalSheetExit(reduced),
+            modifier = Modifier.fillMaxSize().testTag("notification-app-picker-sheet"),
+        ) {
+            if (sidebar) {
+                SidebarPickerSurface(content)
+            } else {
+                Surface(color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxSize()) {
+                    Box(contentAlignment = Alignment.TopCenter) { content() }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConfigurePickerWindow(sidebar: Boolean) {
+    val window = (LocalView.current.parent as? DialogWindowProvider)?.window
+    val drawerWidth = with(LocalDensity.current) { Dimensions.DrawerWidth.roundToPx() }
+    SideEffect {
+        window?.setWindowAnimations(0)
+        window?.setBackgroundDrawableResource(android.R.color.transparent)
+        window?.setDimAmount(0f)
+        if (sidebar) {
+            window?.setGravity(Gravity.START or Gravity.TOP)
+            window?.setLayout(drawerWidth, WindowManager.LayoutParams.MATCH_PARENT)
         }
     }
 }
@@ -126,39 +216,37 @@ private fun InstalledNotificationApp.matches(query: String) =
 @Composable
 private fun SidebarPickerSurface(content: @Composable () -> Unit) {
     // 窗口宽度与侧栏一致，侧栏外继续由工作台接收交互。
-    val window = (LocalView.current.parent as? DialogWindowProvider)?.window
-    val drawerWidth = with(LocalDensity.current) { Dimensions.DrawerWidth.roundToPx() }
-    SideEffect {
-        window?.setDimAmount(0f)
-        window?.setGravity(Gravity.START or Gravity.TOP)
-        window?.setLayout(drawerWidth, WindowManager.LayoutParams.MATCH_PARENT)
-    }
     Box(
         modifier = Modifier.fillMaxSize()
             .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Vertical + WindowInsetsSides.Start))
             .imePadding(),
         contentAlignment = Alignment.TopStart,
     ) {
-        Surface(color = MaterialTheme.colorScheme.surface,
-            modifier = Modifier.widthIn(max = Dimensions.DrawerWidth).fillMaxSize().testTag("notification-picker-sidebar"), content = content)
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            modifier = Modifier.widthIn(max = Dimensions.DrawerWidth).fillMaxSize().testTag("notification-picker-sidebar"),
+            content = content,
+        )
     }
 }
 
 @Composable
 private fun PickerContent(view: PickerView, actions: PickerActions, query: String, onSearch: (String) -> Unit, sidebar: Boolean) {
+    val containerColor = if (sidebar) MaterialTheme.colorScheme.surfaceContainerLow else MaterialTheme.colorScheme.surface
     Scaffold(
         modifier = Modifier.widthIn(max = Dimensions.ReadingWidth).fillMaxSize().testTag("notification-app-picker"),
-        containerColor = MaterialTheme.colorScheme.surface,
+        containerColor = containerColor,
         contentWindowInsets = if (sidebar) WindowInsets(0, 0, 0, 0) else WindowInsets.systemBars,
-        topBar = { PickerTopBar(view, actions, sidebar) },
-    ) { padding -> PickerList(view, actions, query, onSearch, padding) }
+        topBar = { PickerTopBar(view, actions, sidebar, containerColor) },
+    ) { padding -> PickerList(view, actions, query, onSearch, padding, sidebar) }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PickerTopBar(view: PickerView, actions: PickerActions, sidebar: Boolean) {
+private fun PickerTopBar(view: PickerView, actions: PickerActions, sidebar: Boolean, containerColor: Color) {
     TopAppBar(
-        windowInsets = if (sidebar) WindowInsets(0, 0, 0, 0) else androidx.compose.material3.TopAppBarDefaults.windowInsets,
+        windowInsets = if (sidebar) WindowInsets(0, 0, 0, 0) else TopAppBarDefaults.windowInsets,
+        colors = TopAppBarDefaults.topAppBarColors(containerColor = containerColor),
         title = { Text(stringResource(UiR.string.capability_action_select_apps)) },
         navigationIcon = {
             IconButton(onClick = actions.close, enabled = view.enabled) {
@@ -170,6 +258,7 @@ private fun PickerTopBar(view: PickerView, actions: PickerActions, sidebar: Bool
                 Text(
                     stringResource(UiR.string.settings_audit_failed),
                     style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.error,
                     modifier = Modifier.padding(end = Dimensions.SpaceSmall).semantics { liveRegion = LiveRegionMode.Polite },
                 )
             }
@@ -178,65 +267,164 @@ private fun PickerTopBar(view: PickerView, actions: PickerActions, sidebar: Bool
 }
 
 @Composable
-private fun PickerList(view: PickerView, actions: PickerActions, query: String, onSearch: (String) -> Unit, padding: PaddingValues) {
+private fun PickerList(
+    view: PickerView,
+    actions: PickerActions,
+    query: String,
+    onSearch: (String) -> Unit,
+    padding: PaddingValues,
+    sidebar: Boolean,
+) {
     LazyColumn(
-        modifier = Modifier.padding(padding).consumeWindowInsets(padding).imePadding()
-            .padding(horizontal = Dimensions.ScreenHorizontal).fillMaxSize().testTag("notification-app-list"),
+        contentPadding = PaddingValues(top = Dimensions.SpaceSmall, bottom = Dimensions.SpaceLarge),
+        modifier = Modifier
+            .padding(padding)
+            .consumeWindowInsets(padding)
+            .imePadding()
+            .padding(horizontal = Dimensions.SpaceMedium)
+            .fillMaxSize()
+            .testTag("notification-app-list"),
     ) {
-        item(key = "notification-picker:summary") { PickerSummary(view.selected.size) }
         item(key = "notification-picker:search") {
-            OutlinedTextField(enabled = view.enabled, value = query, onValueChange = onSearch, singleLine = true,
-                label = { Text(stringResource(UiR.string.capability_app_search)) },
+            SettingsPillTextField(
+                value = query,
+                onValueChange = onSearch,
+                placeholder = stringResource(UiR.string.capability_app_search),
+                enabled = view.enabled,
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                modifier = Modifier.fillMaxWidth().padding(bottom = Dimensions.SpaceSmall).testTag("notification-app-search"))
+                modifier = Modifier.fillMaxWidth().testTag("notification-app-search"),
+            )
         }
-        addPickerSelectionActions(view, actions)
+        item(key = "notification-picker:toolbar") { PickerToolbarRow(view, actions, sidebar) }
         addPickerResults(view, actions)
     }
 }
 
 @Composable
-private fun PickerSummary(count: Int) {
+private fun PickerToolbarRow(view: PickerView, actions: PickerActions, sidebar: Boolean) {
+    val showBulkActions = view.loaded && !view.failed && view.filtered.isNotEmpty()
+    val viewportWidth = LocalConfiguration.current.screenWidthDp.dp
+    val maxWidth = minOf(viewportWidth, if (sidebar) Dimensions.DrawerWidth else Dimensions.ReadingWidth)
+    val availableWidth = (maxWidth - Dimensions.SpaceMedium * 2).coerceAtLeast(0.dp)
+    val compactToolbar = availableWidth < PickerInlineToolbarMinWidth * LocalDensity.current.fontScale
+    if (compactToolbar) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(vertical = Dimensions.SpaceCompact),
+            verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+        ) {
+            PickerSelectionCountText(view.selected.size, maxLines = Int.MAX_VALUE)
+            if (showBulkActions) PickerBulkActionPills(view, actions, Modifier.fillMaxWidth())
+        }
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = Dimensions.SpaceCompact),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            PickerSelectionCountText(view.selected.size, maxLines = 1)
+            if (showBulkActions) PickerBulkActionPills(view, actions)
+        }
+    }
+}
+
+@Composable
+private fun PickerSelectionCountText(count: Int, maxLines: Int) {
     Text(
         text = stringResource(UiR.string.capability_notification_select_apps, count),
-        style = MaterialTheme.typography.bodyMedium,
+        style = MaterialTheme.typography.labelLarge,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(bottom = Dimensions.SpaceSmall),
+        maxLines = maxLines,
+        overflow = if (maxLines == 1) TextOverflow.Ellipsis else TextOverflow.Clip,
     )
 }
 
-private fun LazyListScope.addPickerSelectionActions(view: PickerView, actions: PickerActions) {
-    if (!view.loaded || view.failed || view.filtered.isEmpty()) return
-    val targets = view.filtered.mapTo(linkedSetOf()) { it.packageId }
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PickerBulkActionPills(view: PickerView, actions: PickerActions, modifier: Modifier = Modifier) {
+    val targets = remember(view.filtered) { view.filtered.mapTo(linkedSetOf()) { it.packageId } }
     val allSelected = view.selected.containsAll(targets)
-    item(key = "notification-picker:select-all") {
-        TextButton(enabled = view.enabled, onClick = {
-            actions.select(if (allSelected) view.selected - targets else view.selected + targets)
-        }, modifier = Modifier.testTag("notification-app-select-all")) {
-            Text(stringResource(if (allSelected) UiR.string.capability_apps_clear_selection else UiR.string.capability_apps_select_all))
-        }
-    }
-    item(key = "notification-picker:invert-selection") {
-        TextButton(enabled = view.enabled, onClick = {
-            actions.select((view.selected - targets) + (targets - view.selected))
-        }, modifier = Modifier.testTag("notification-app-invert-selection")) {
-            Text(stringResource(UiR.string.capability_apps_invert_selection))
-        }
+    FlowRow(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+        verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+    ) {
+        SettingsTonalPillButton(
+            label = stringResource(if (allSelected) UiR.string.capability_apps_clear_selection else UiR.string.capability_apps_select_all),
+            enabled = view.enabled,
+            maxLines = Int.MAX_VALUE,
+            onClick = { actions.select(if (allSelected) view.selected - targets else view.selected + targets) },
+            modifier = Modifier.testTag("notification-app-select-all"),
+        )
+        SettingsTonalPillButton(
+            label = stringResource(UiR.string.capability_apps_invert_selection),
+            enabled = view.enabled,
+            maxLines = Int.MAX_VALUE,
+            onClick = { actions.select((view.selected - targets) + (targets - view.selected)) },
+            modifier = Modifier.testTag("notification-app-invert-selection"),
+        )
     }
 }
 
 private fun LazyListScope.addPickerResults(view: PickerView, actions: PickerActions) {
     when {
         view.failed -> item(key = "notification-picker:failure") {
-            TextButton(onClick = actions.retry, enabled = view.enabled) { Text(stringResource(UiR.string.capability_apps_retry)) }
+            SettingsSectionCard(contentPadding = PaddingValues(Dimensions.SpaceMedium)) {
+                SettingsTonalPillButton(
+                    label = stringResource(UiR.string.capability_apps_retry),
+                    onClick = actions.retry,
+                    enabled = view.enabled,
+                )
+            }
         }
         !view.loaded -> item(key = "notification-picker:loading") {
-            CircularProgressIndicator(modifier = Modifier.size(Dimensions.Progress))
+            SettingsSectionCard(contentPadding = PaddingValues(Dimensions.SpaceMedium)) {
+                CircularProgressIndicator(modifier = Modifier.size(Dimensions.Progress))
+            }
         }
         view.filtered.isEmpty() -> item(key = "notification-picker:empty") {
-            Text(stringResource(UiR.string.capability_apps_empty), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            SettingsSectionCard(contentPadding = PaddingValues(Dimensions.SpaceMedium)) {
+                Text(
+                    text = stringResource(UiR.string.capability_apps_empty),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
-        else -> items(view.filtered, key = { it.packageId }) { app -> PickerAppRow(app, view, actions) }
+        else -> {
+            val lastIndex = view.filtered.lastIndex
+            itemsIndexed(view.filtered, key = { _, app -> app.packageId }) { index, app ->
+                PickerAppCardRow(app, index, lastIndex, view, actions)
+            }
+        }
+    }
+}
+
+/** 保持 LazyColumn 懒加载的同时，按首/中/尾圆角拼接成统一圆角大卡片。 */
+private fun pickerItemCardShape(index: Int, lastIndex: Int): Shape = when {
+    lastIndex <= 0 -> RoundedCornerShape(AppRadius.Card)
+    index == 0 -> RoundedCornerShape(topStart = AppRadius.Card, topEnd = AppRadius.Card)
+    index == lastIndex -> RoundedCornerShape(bottomStart = AppRadius.Card, bottomEnd = AppRadius.Card)
+    else -> RectangleShape
+}
+
+@Composable
+private fun PickerAppCardRow(
+    app: InstalledNotificationApp,
+    index: Int,
+    lastIndex: Int,
+    view: PickerView,
+    actions: PickerActions,
+) {
+    Surface(
+        shape = pickerItemCardShape(index, lastIndex),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.fillMaxWidth()) {
+            if (index > 0) SettingsCardDivider(Modifier.padding(horizontal = Dimensions.SpaceMedium))
+            PickerAppRow(app, view, actions)
+        }
     }
 }
 
@@ -244,11 +432,25 @@ private fun LazyListScope.addPickerResults(view: PickerView, actions: PickerActi
 private fun PickerAppRow(app: InstalledNotificationApp, view: PickerView, actions: PickerActions) {
     val checked = app.packageId in view.selected
     ListItem(
-        headlineContent = { Text(app.label, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+        headlineContent = {
+            Text(
+                text = app.label,
+                style = MaterialTheme.typography.bodyLarge,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        },
         supportingContent = {
             val description = if (app.packageId in view.installed) app.packageId
             else stringResource(UiR.string.capability_app_unavailable)
-            Text(description)
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         },
         leadingContent = { ApplicationIcon(app) },
         trailingContent = { Checkbox(checked = checked, onCheckedChange = null) },

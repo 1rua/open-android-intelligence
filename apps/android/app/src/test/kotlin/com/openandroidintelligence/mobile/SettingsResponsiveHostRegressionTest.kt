@@ -276,7 +276,7 @@ class SettingsResponsiveHostRegressionTest {
         enterPushKeywordDraft()
         val currentOffset = scrollOffset()
         // 选择两种宿主都能到达的位置，避免内容变短后切换宿主触发合法的滚动上限钳制。
-        val targetOffset = 24f
+        val targetOffset = 16f
         compose.onNode(hasScrollAction()).performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, targetOffset - currentOffset) }
         val originalNavigation = compose.runOnIdle { navigation }
         val offset = scrollOffset()

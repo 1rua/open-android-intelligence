@@ -187,19 +187,19 @@ class BuiltInCapabilityNavigationTest {
 
     private fun assertPermissionsAreLast(labels: List<String>) {
         val permissionDescendant = hasAnyAncestor(hasTestTag(PERMISSIONS))
+        compose.onNode(hasText("系统权限") and permissionDescendant, useUnmergedTree = true).assertExists()
+        compose.onNode(hasTestTag("capability-system-settings-entry") and permissionDescendant).assertExists()
         labels.forEach { label ->
             compose.onNode(hasText(label) and permissionDescendant, useUnmergedTree = true).assertExists()
         }
-        // 每条权限只展示名称、状态和系统设置按钮。
         val permissionStatus = hasText("已就绪") or hasText("未开启")
         compose.onAllNodes(permissionStatus and permissionDescendant, useUnmergedTree = true).assertCountEquals(labels.size)
-        val hasTextValue = SemanticsMatcher.keyIsDefined(SemanticsProperties.Text)
-        compose.onAllNodes(hasTextValue and permissionDescendant, useUnmergedTree = true).assertCountEquals(labels.size * 3)
         val settingsButton = (hasText("打开系统设置") or hasText("申请系统权限")) and hasClickAction()
         compose.onAllNodes(settingsButton).assertCountEquals(labels.size)
         compose.onAllNodes(settingsButton and permissionDescendant).assertCountEquals(labels.size)
         val card = compose.onNodeWithTag(PERMISSIONS).fetchSemanticsNode()
         val bottom = card.positionInRoot.y + card.size.height
+        val hasTextValue = SemanticsMatcher.keyIsDefined(SemanticsProperties.Text)
         val visibleContent = hasTextValue or hasClickAction()
         val content = compose.onAllNodes(visibleContent and hasAnyAncestor(hasScrollAction())).fetchSemanticsNodes()
         assertTrue("权限卡片之后不应再有文字或操作", content.none { it.positionInRoot.y >= bottom })
@@ -219,8 +219,6 @@ class BuiltInCapabilityNavigationTest {
         val readOnly = compose.onNodeWithTag("capability-mode:${page.route}:READ_ONLY")
         val manual = compose.onNodeWithTag("capability-mode:${page.route}:MANUAL")
         val automatic = compose.onNodeWithTag("capability-mode:${page.route}:AUTOMATIC")
-        listOf(readOnly, manual, automatic).forEach { it.assertDoesNotExist() }
-        compose.onNodeWithTag("capability-mode-card:${page.route}").performClick()
         readOnly.assertExists()
         if (page.writeModes) {
             manual.assertExists()

@@ -19,6 +19,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.emptyFlow
 import okhttp3.*
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -119,6 +120,64 @@ class FixedRemoteServerTest {
     }
 
     private fun newPushTestIdentity() = RemoteStaticIdentityFactory.generate(RemoteDeviceId(UUID.randomUUID().toString()))
+
+    @Test fun 主机详情缺省在线字段时用在线端点建立推送通道且失败后继续复用身份() = runBlocking {
+        Server().use { server ->
+            val login = server.login()
+            val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val protector = PlainProtector()
+            val vault = RemoteCredentialVault(File(context.noBackupFilesDir, "push-${UUID.randomUUID()}"), protector)
+            val active = vault.activate(server.api.origin, login.accountId, vault.authorizationEpoch())
+            val hostScope = RemoteIdentityScope(server.api.origin, login.accountId, RemoteRole.HOST)
+            val phone = server.api.registerAccountRole(hostScope, newPushTestIdentity(), login.token)
+            RemoteIdentityStore(vault, protector).save(hostScope, phone)
+            val desktop = openPushTestHost(server, parent, hostScope, login.token)
+            val workbench = openPushTestWorkbench(server, parent, hostScope, login.token)
+            val hostId = desktop.peer.device.deviceId
+            val api = withoutPeerOnline(server.api, hostId)
+            val runtime = RemoteAccountRuntime(context, parent, vault = vault, protector = protector, apiFactory = { api })
+            try {
+                val activeChat = workbench.connect(desktop.peer)
+                val firstLease = runtime.withPushHost(active, hostId) { lease ->
+                    assertTrue(lease.isCurrent())
+                    assertWorkbenchChannel(activeChat)
+                    lease
+                }
+                assertFalse(firstLease.isCurrent())
+                val failure = runCatching {
+                    runtime.withPushHost(active, hostId) { throw RemoteRpcException("TEST_READ_FAILED") }
+                }.exceptionOrNull()
+                assertEquals("TEST_READ_FAILED", (failure as? RemoteRpcException)?.code)
+                runtime.withPushHost(active, hostId) { lease ->
+                    assertEquals(firstLease.peer.scope.clientDeviceId, lease.peer.scope.clientDeviceId)
+                    assertNotEquals(activeChat.scope.clientDeviceId, lease.peer.scope.clientDeviceId)
+                    assertNotEquals(firstLease.peer.scope.connectionId, lease.peer.scope.connectionId)
+                    assertEquals(firstLease.peer.peerFingerprint, lease.peer.peerFingerprint)
+                    assertWorkbenchChannel(lease.channel)
+                    assertWorkbenchChannel(activeChat)
+                }
+            } finally {
+                workbench.close()
+                desktop.signal.close()
+                parent.cancel()
+            }
+        }
+    }
+
+    /** 仅省略详情中的可选在线字段，在线端点和 Noise 握手仍走固定服务端。 */
+    private fun withoutPeerOnline(api: RemoteServerApi, hostId: String): RemoteServerApi {
+        val http = api.http.newBuilder().addInterceptor { chain ->
+            val request = chain.request()
+            val response = chain.proceed(request)
+            if (!response.isSuccessful || request.url.encodedPath != "/api/v1/devices/$hostId") return@addInterceptor response
+            val body = response.body ?: return@addInterceptor response
+            val descriptor = body.use { Json.parse(it.string()).objectValue() }
+            val withoutOnline = JsonValue.JObject(descriptor.fields.filterNot { it.first == "online" })
+            response.newBuilder().body(Json.canonical(withoutOnline).toResponseBody(body.contentType())).build()
+        }.build()
+        return RemoteServerApi(api.origin, http)
+    }
+
     @Test fun 固定真实服务端转发OAIHost的Relay选择并保留两个不同Client() = runBlocking {
         Server().use { server ->
             val login = server.login(); val parent = CoroutineScope(SupervisorJob()+Dispatchers.Default)

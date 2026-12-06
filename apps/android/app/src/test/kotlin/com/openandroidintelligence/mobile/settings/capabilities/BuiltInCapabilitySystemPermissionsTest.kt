@@ -6,10 +6,16 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.hasAnyAncestor
@@ -18,8 +24,14 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import com.openandroidintelligence.conversation.theme.LocalWindowMaxWidth
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.MANUAL
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.READ_ONLY
 import com.openandroidintelligence.mobile.AppearancePreferences
@@ -32,9 +44,11 @@ import com.openandroidintelligence.mobile.plugins.DeviceCapabilityGrantInspector
 import com.openandroidintelligence.mobile.plugins.DeviceCapabilityGrantState
 import com.openandroidintelligence.ui.resources.R as UiR
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -42,6 +56,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowActivity.PermissionsRequest
 import org.robolectric.util.ReflectionHelpers
 import org.robolectric.util.ReflectionHelpers.ClassParameter
@@ -158,15 +173,31 @@ class BuiltInCapabilitySystemPermissionsTest {
         }
     }
 
-    @Test fun `授权结果回调触发读取系统状态并刷新状态行`() {
+    @Test fun `授权结果回调触发读取系统状态并转为低调就绪标签`() {
         showCard()
         val request = nativeRequest("sms", Manifest.permission.READ_SMS)
         status("sms").assertTextEquals(compose.activity.getString(UiR.string.capability_status_disabled))
         compose.runOnIdle { shadowOf(compose.activity.application).grantPermissions(Manifest.permission.READ_SMS) }
         respond(request, PackageManager.PERMISSION_GRANTED)
         status("sms").assertTextEquals(compose.activity.getString(UiR.string.capability_status_ready))
-        assertSettingsAction("sms")
+        action("sms").assertDoesNotExist()
+        compose.onNodeWithTag("capability-system-settings-entry").assertExists()
         assertEquals(1, compose.runOnIdle { refreshes })
+    }
+
+    @Test fun `系统权限卡片头部统一入口跳转到对应系统设置`() {
+        ready.value = setOf("sms", "sms-send", "sms-subscription", "accessibility", "notifications")
+        showCard()
+        compose.onNodeWithTag("capability-system-settings-entry").performClick()
+        assertSpecialSettings(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+
+        compose.runOnIdle { group.value = BuiltInDeviceCapability.SCREEN }
+        compose.onNodeWithTag("capability-system-settings-entry").performClick()
+        assertSpecialSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+
+        compose.runOnIdle { group.value = BuiltInDeviceCapability.NOTIFICATION }
+        compose.onNodeWithTag("capability-system-settings-entry").performClick()
+        assertSpecialSettings(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
     }
 
     @Test fun `短信手动页没有无障碍入口且只读页只显示读取权限`() {
@@ -192,6 +223,36 @@ class BuiltInCapabilitySystemPermissionsTest {
         assertSettingsAction("notifications")
         action("notifications").performClick()
         assertSpecialSettings(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+    }
+
+    @Test
+    @Config(qualifiers = "en-w320dp-h640dp-160dpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun `窄屏英文大字模式下未就绪权限操作放到下方且文案完整显示`() {
+        group.value = BuiltInDeviceCapability.SCREEN
+        compose.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(
+                LocalWindowMaxWidth provides 320.dp,
+                LocalDensity provides Density(baseDensity.density, fontScale = 2f),
+            ) {
+                MaterialTheme { Box(Modifier.width(288.dp)) { PermissionCard() } }
+            }
+        }
+        val label = compose.activity.getString(UiR.string.capability_action_open_settings)
+        val statusBounds = status("accessibility").fetchSemanticsNode().boundsInRoot
+        val actionBounds = action("accessibility").fetchSemanticsNode().boundsInRoot
+        assertTrue("操作按钮应置于状态下方", actionBounds.top >= statusBounds.bottom - 1f)
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText(label, useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        val layout = layouts.single()
+        assertEquals("权限操作文案应完整可见", label.length, layout.getLineEnd(layout.lineCount - 1, visibleEnd = true))
+        assertFalse("权限操作文案不应纵向溢出", layout.didOverflowHeight)
+        for (line in 0 until layout.lineCount) {
+            assertFalse("权限操作文案不应省略", layout.isLineEllipsized(line))
+            assertTrue("权限操作文案不应越界", layout.getLineRight(line) <= layout.size.width + 1f)
+        }
     }
 
     private fun showOnboardingAndCapability(): MutableState<Boolean> {

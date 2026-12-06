@@ -24,7 +24,6 @@ import com.openandroidintelligence.control.ScreenBounds
 import com.openandroidintelligence.control.ScreenHostRegistry
 import com.openandroidintelligence.control.remote.PhoneLocalControlUi
 import com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry
-import com.openandroidintelligence.conversation.theme.LightAppStateColors
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.AUTOMATIC
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.MANUAL
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.READ_ONLY
@@ -101,7 +100,7 @@ class BuiltInCapabilityPagesTest {
         }
     }
 
-    @Test fun `短信详情折叠和权限随模式即时更新`() {
+    @Test fun `短信详情分段模式和权限随模式即时更新`() {
         val policy = mutableStateOf(CapabilityPolicy(mode = MANUAL))
         compose.setContent {
             MaterialTheme {
@@ -113,16 +112,19 @@ class BuiltInCapabilityPagesTest {
         }
         compose.onNodeWithTag("capability-effective-status:sms").assertTextEquals("未开启")
         compose.onNodeWithTag("grant-action:accessibility").assertDoesNotExist()
+        // 已就绪权限隐藏逐行按钮，仅未就绪权限突出引导授权。
+        compose.onNodeWithTag("grant-status:sms", useUnmergedTree = true).assertTextEquals("已就绪")
+        compose.onNodeWithTag("grant-action:sms").assertDoesNotExist()
         compose.onNodeWithTag("grant-action:sms-send").assertExists()
         compose.onNodeWithTag("grant-action:sms-subscription").assertExists()
-        compose.onNodeWithTag("capability-mode:sms:READ_ONLY").assertDoesNotExist()
-        compose.onNodeWithTag("capability-mode-card:sms").performClick()
+        compose.onNodeWithTag("capability-mode:sms:READ_ONLY").assertExists()
         compose.onNodeWithTag("capability-mode:sms:AUTOMATIC").performClick()
         compose.onNodeWithTag("grant-action:accessibility").assertDoesNotExist()
         compose.onNodeWithTag("grant-action:sms-send").assertExists()
         compose.onNodeWithTag("capability-mode:sms:READ_ONLY").performClick()
         assertEquals(READ_ONLY, policy.value.mode)
-        compose.onNodeWithTag("grant-action:sms").assertExists()
+        compose.onNodeWithTag("grant-status:sms", useUnmergedTree = true).assertTextEquals("已就绪")
+        compose.onNodeWithTag("grant-action:sms").assertDoesNotExist()
         compose.onNodeWithTag("grant-action:sms-send").assertDoesNotExist()
         compose.onNodeWithTag("grant-action:sms-subscription").assertDoesNotExist()
         compose.onNodeWithTag("capability-page-enabled:sms").performClick().assertIsOff()
@@ -131,7 +133,7 @@ class BuiltInCapabilityPagesTest {
         compose.onNodeWithText("运行状态").assertDoesNotExist()
     }
 
-    @Test fun `通知只读可展开且无其他选项`() {
+    @Test fun `通知页静态展示只读说明且无其他选项`() {
         val group = BuiltInDeviceCapability.NOTIFICATION
         compose.setContent {
             MaterialTheme {
@@ -140,13 +142,13 @@ class BuiltInCapabilityPagesTest {
             }
         }
         compose.onNodeWithTag("capability-effective-status:notification").assertTextEquals("已开启")
-        compose.onNodeWithTag("capability-mode-card:notification").performClick()
         compose.onNodeWithTag("capability-mode:notification:READ_ONLY").assertExists()
+        compose.onNodeWithTag("capability-mode-desc:notification").assertExists()
         compose.onNodeWithTag("capability-mode:notification:MANUAL").assertDoesNotExist()
         compose.onNodeWithTag("capability-mode:notification:AUTOMATIC").assertDoesNotExist()
     }
 
-    @Test fun `能力状态与权限状态都使用绿红语义色`() {
+    @Test fun `未就绪使用错误语义色且就绪后转为低调状态展示`() {
         val group = BuiltInDeviceCapability.CALL
         val readiness = mutableStateOf(DeviceCapabilityReadiness(false, emptySet()))
         val palette = lightColorScheme()
@@ -160,9 +162,12 @@ class BuiltInCapabilityPagesTest {
         val permission = "grant-status:call-log"
         assertEquals(palette.error, statusColor(capability))
         assertEquals(palette.error, statusColor(permission))
+        compose.onNodeWithTag("grant-action:call-log").assertExists()
         compose.runOnIdle { readiness.value = DeviceCapabilityReadiness(true, setOf("call-log")) }
-        assertEquals(LightAppStateColors.success, statusColor(capability))
-        assertEquals(LightAppStateColors.success, statusColor(permission))
+        assertEquals(palette.onSurfaceVariant, statusColor(capability))
+        assertEquals(palette.onSurfaceVariant, statusColor(permission))
+        compose.onNodeWithTag("grant-action:call-log").assertDoesNotExist()
+        compose.onNodeWithTag("capability-system-settings-entry").assertExists()
     }
 
     private fun statusColor(tag: String): Color {

@@ -62,6 +62,9 @@ internal class RemotePushClientConnection(
             activeOperation.set(job)
             try {
                 connected(account, hostId, action)
+            } catch (failure: RemoteRpcException) {
+                logger.warning("REMOTE_PUSH_CHANNEL_FAILED:${failure.pushLogCode()}")
+                throw failure
             } finally {
                 activeOperation.compareAndSet(job, null)
             }
@@ -192,9 +195,10 @@ internal class RemotePushClientConnection(
     }
 
     private suspend fun eligibleHost(api: RemoteServerApi, local: RemoteRoleCredential, id: String): RemoteAuthorizedPeer {
+        // 详情的在线字段可缺省，连接前与主机目录使用同一个在线状态端点。
+        if (!api.presence(local.tokens.accessToken, id)) throw RemoteRpcException("HOST_OFFLINE")
         val remote = api.peer(local.tokens.accessToken, id)
         if (remote.role != RemoteRole.HOST || remote.device.deviceId != id) throw RemoteRpcException("MEMBERSHIP_REQUIRED")
-        if (!remote.device.online) throw RemoteRpcException("HOST_OFFLINE")
         if (!supportsConcurrentRemoteClients(remote.device.clientVersion)) throw RemoteRpcException("REMOTE_PUSH_HOST_UNAVAILABLE")
         return remote
     }
@@ -215,6 +219,12 @@ internal class RemotePushClientConnection(
 }
 
 private fun RemoteRpcException.isAccessTokenRejected(): Boolean = code == "TOKEN_EXPIRED" || code == "AUTH_INVALID"
+
+/** 只记录固定错误码，不记录远端错误详情、设备信息或凭据。 */
+private fun RemoteRpcException.pushLogCode(): String = when (code) {
+    "HOST_OFFLINE", "REMOTE_PUSH_HOST_UNAVAILABLE", "REMOTE_PUSH_HOST_AUTH_REQUIRED", "REMOTE_PUSH_AUTH_REQUIRED" -> code
+    else -> safeRoleErrorCode(code, "CONNECTION_FAILED")
+}
 
 private val concurrentHostVersion = Regex("^v?(\\d+)\\.(\\d+)\\.(\\d+)(?:\\+.*)?$")
 

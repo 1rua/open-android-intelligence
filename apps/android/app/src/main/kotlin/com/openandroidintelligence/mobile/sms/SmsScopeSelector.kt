@@ -5,8 +5,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.key
 import androidx.compose.ui.Modifier
@@ -21,6 +19,7 @@ import com.openandroidintelligence.mobile.push.MAX_SMS_PUSH_FILTER_ENTRIES
 import com.openandroidintelligence.mobile.push.MAX_SMS_PUSH_FILTER_ENTRY_LENGTH
 import com.openandroidintelligence.mobile.push.PushFilterEditor
 import com.openandroidintelligence.mobile.push.SmsPushScope
+import com.openandroidintelligence.mobile.settings.SettingsFilterPill
 import com.openandroidintelligence.ui.resources.R as UiR
 
 /** 短信筛选模式互斥，切换模式时保留已添加的条件。 */
@@ -31,13 +30,14 @@ internal fun SmsScopeSelector(scope: SmsPushScope, enabled: Boolean, onChange: (
         FlowRow(
             modifier = Modifier.selectableGroup(),
             horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+            verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
         ) {
             SmsScopeMode.entries.forEach { option ->
-                FilterChip(
+                SettingsFilterPill(
+                    label = stringResource(option.labelRes()),
                     selected = scope.mode == option,
-                    onClick = { if (scope.mode != option) onChange(scope.copy(mode = option)) },
-                    label = { Text(stringResource(option.labelRes())) },
                     enabled = enabled,
+                    onClick = { if (scope.mode != option) onChange(scope.copy(mode = option)) },
                     modifier = Modifier.testTag("push-sms-mode-${option.name.lowercase()}")
                         .semantics { role = Role.RadioButton },
                 )
@@ -51,7 +51,7 @@ internal fun SmsScopeSelector(scope: SmsPushScope, enabled: Boolean, onChange: (
 private fun SmsScopeConditions(scope: SmsPushScope, enabled: Boolean, onChange: (SmsPushScope) -> Unit) {
     val byKeyword = scope.mode == SmsScopeMode.KEYWORDS
     PushFilterEditor(
-        labelRes = scope.mode.labelRes(),
+        labelRes = if (byKeyword) UiR.string.capability_push_keywords_hint else UiR.string.capability_push_phone_numbers_hint,
         values = if (byKeyword) scope.keywords else scope.senderAddresses,
         enabled = enabled,
         tagPrefix = "push-sms",
