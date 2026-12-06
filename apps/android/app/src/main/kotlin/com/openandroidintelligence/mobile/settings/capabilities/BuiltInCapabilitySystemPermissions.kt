@@ -71,8 +71,8 @@ internal fun BuiltInCapabilitySystemPermissions(
     group: BuiltInDeviceCapability,
     mode: CapabilityAuthorizationMode,
     ready: Set<String>,
-    refresh: () -> Unit,
     presentation: SettingsPresentation = SettingsPresentation.SCREEN,
+    refresh: () -> Unit,
 ) {
     val context = LocalContext.current
     val requirements = remember(group, mode) { builtInSystemPermissionRequirements(group, mode) }

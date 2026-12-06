@@ -51,8 +51,8 @@ internal fun CapabilityAuthorizationModeCard(
     group: BuiltInDeviceCapability,
     policy: CapabilityPolicy,
     enabled: Boolean,
-    onPolicyChange: (CapabilityPolicy) -> Unit,
     presentation: SettingsPresentation = SettingsPresentation.SCREEN,
+    onPolicyChange: (CapabilityPolicy) -> Unit,
 ) {
     if (group.modes.size <= 1) {
         ReadOnlyCapabilityModeSummary(group, policy.mode)
@@ -153,18 +153,22 @@ private data class StackedModeColors(val container: Color, val content: Color, v
 @Composable
 private fun stackedModeColors(selected: Boolean, enabled: Boolean): StackedModeColors {
     val colors = MaterialTheme.colorScheme
-    val container = when {
-        selected && enabled -> colors.secondaryContainer
-        selected -> colors.secondaryContainer.copy(alpha = 0.5f)
-        else -> Color.Transparent
+    if (selected) {
+        return if (enabled) {
+            StackedModeColors(colors.secondaryContainer, colors.onSecondaryContainer, colors.outline)
+        } else {
+            StackedModeColors(
+                colors.secondaryContainer.copy(alpha = 0.5f),
+                colors.onSecondaryContainer.copy(alpha = 0.6f),
+                colors.outlineVariant,
+            )
+        }
     }
-    val content = when {
-        selected && enabled -> colors.onSecondaryContainer
-        selected -> colors.onSecondaryContainer.copy(alpha = 0.6f)
-        enabled -> colors.onSurface
-        else -> colors.onSurfaceVariant
+    return if (enabled) {
+        StackedModeColors(Color.Transparent, colors.onSurface, colors.outline)
+    } else {
+        StackedModeColors(Color.Transparent, colors.onSurfaceVariant, colors.outlineVariant)
     }
-    return StackedModeColors(container, content, if (enabled) colors.outline else colors.outlineVariant)
 }
 
 @Composable
