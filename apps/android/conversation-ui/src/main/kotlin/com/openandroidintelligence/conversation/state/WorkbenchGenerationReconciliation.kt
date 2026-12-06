@@ -160,6 +160,14 @@ internal fun GenerationSnapshot.isIdleOrTerminal(): Boolean = state == Generatio
 internal fun GenerationSnapshot.isIdleFor(threadId: String): Boolean =
     idleConfirmed && conversationId == threadId && generationId == null && state == GenerationState.IDLE
 
+/** 宿主确认为空闲后，早到的正文可展示，生成控制等待同会话的运行快照。 */
+internal fun TimelineMessage.canAdvanceGeneration(snapshot: GenerationSnapshot?, threadId: String): Boolean {
+    val current = snapshot?.takeIf { it.conversationId == threadId } ?: return true
+    if (isAssistantStream() && current.isIdleFor(threadId)) return false
+    val activeId = current.generationId.takeIf { current.state.isTurnProgress() }
+    return generationId == null || activeId == null || activeId == generationId
+}
+
 /** 解绑只撤掉观察来源。请求自身仍持有发出时的目标身份。 */
 private fun GenerationSnapshot.isUnboundIdle(): Boolean =
     conversationId == null && generationId == null && state == GenerationState.IDLE

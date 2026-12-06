@@ -2070,7 +2070,8 @@ class WorkbenchController(
     private fun canPublishGeneration(threadId: String, id: String?, snapshot: GenerationSnapshot, authoritative: Boolean): Boolean = when {
         isPreviousTurn(threadId, id) -> false
         snapshot.state.isTurnProgress() -> !isRetiredProgress(threadId, id)
-        snapshot.state == GenerationState.IDLE && authoritative -> snapshot.isIdleFor(threadId) && !keepStateOnIdleSnapshot(threadId)
+        snapshot.state == GenerationState.IDLE && authoritative ->
+            snapshot.isIdleFor(threadId) && snapshot != _state.value.generationSnapshot && !keepStateOnIdleSnapshot(threadId)
         else -> true
     }
 
@@ -2121,7 +2122,8 @@ class WorkbenchController(
         threadId: String, generation: GenerationState, clients: Set<String>, snapshot: GenerationSnapshot? = null,
         refreshTimeline: Boolean = generation.isTurnTerminal(), notice: (String?) -> String? = { it },
     ) {
-        idleGenerations.record(threadId, observedTurn(threadId), snapshot.takeIf { generation == GenerationState.IDLE })
+        // 空闲只能收口先前发布的宿主身份，不能认领刚到达的下一轮正文。
+        idleGenerations.record(threadId, _state.value.generationSnapshot?.generationId, snapshot.takeIf { generation == GenerationState.IDLE })
         update { state ->
             val pending = settledPendingBatch(threadId, state.pendingBatch, terminalClients = clients)
             state.copy(generation = generation, pendingBatch = pending, notice = notice(state.notice),
@@ -5689,13 +5691,10 @@ class WorkbenchController(
             message.clientMessageId?.value?.let { it in atomsFor(threadId) } != true
     }
 
-    private fun canAdvanceLiveTurn(route: ActiveConversationEvent, message: TimelineMessage): Boolean {
-        // 只有对应会话的原子快照能否定实时正文的轮次，旧接口可能返回停止请求的占位 ID。
-        val trackedTurn = (repository as? GenerationTracker)?.generationSnapshot?.value
-            ?.takeIf { it.conversationId == route.threadId && it.state.isTurnProgress() }?.generationId
-        return generationFactRevision == route.turnRevision &&
-            (message.generationId == null || trackedTurn == null || trackedTurn == message.generationId)
-    }
+    private fun canAdvanceLiveTurn(route: ActiveConversationEvent, message: TimelineMessage): Boolean =
+        generationFactRevision == route.turnRevision && message.canAdvanceGeneration(
+            (repository as? GenerationTracker)?.generationSnapshot?.value, route.threadId,
+        )
 
     private fun prepareLiveReply(reply: LiveTimelineMessage, threadId: String, canAdvance: Boolean): LiveReplyMatch {
         if (!reply.isAssistant || reply.failureDiagnostic) return LiveReplyMatch.NONE
@@ -6068,12 +6067,13 @@ class WorkbenchController(
         val observation = (repository as? GenerationTracker)?.historyObservation(threadId)
         val id = observation?.generationId
         return selectHistoryGeneration(current, observation?.state.takeUnless { isRetiredProgress(threadId, id) },
-            id?.let { finishedGenerations[threadId to it] }, hasStreaming && canResumeFromHistory(threadId),
+            id?.let { finishedGenerations[threadId to it] }, hasStreaming && canResumeFromHistory(threadId, observation),
             awaitingSameCancellation = hasUnconfirmedCancellation(threadId) && id == observedTurn(threadId))
     }
 
-    private fun canResumeFromHistory(threadId: String): Boolean = !hasUnconfirmedCancellation(threadId) &&
-        mirrored.values.any { it.isAssistantStream() && !idleGenerations.contains(threadId, it.generationId) }
+    private fun canResumeFromHistory(threadId: String, snapshot: GenerationSnapshot?): Boolean =
+        snapshot?.isIdleFor(threadId) != true && !hasUnconfirmedCancellation(threadId) &&
+            mirrored.values.any { it.isAssistantStream() && !idleGenerations.contains(threadId, it.generationId) }
 
     /** 本地完整历史可先显示。在线冷切换时，部分缓存先并入时间线，等待远端历史。 */
     private suspend fun restoreLocalTimeline(threadId: String): Boolean =

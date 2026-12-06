@@ -60,6 +60,36 @@ class WorkbenchGenerationConvergenceTest {
         }
     }
 
+    @Test fun `新轮正文先于运行快照时旧空闲快照不会拦掉新轮停止`() = runTest {
+        val host = Host()
+        val controller = openWorkbench(host)
+        try {
+            host.setGeneration("turn-a", GenerationState.RUNNING)
+            runCurrent()
+            host.setGeneration(null, GenerationState.IDLE, idleConfirmed = true)
+            runCurrent()
+            assertEquals(GenerationState.IDLE, controller.state.value.generation)
+
+            val incoming = reply("新轮先到的正文", "STREAMING", 4L, id = "early-turn-b")
+            host.emit(incoming.copy(message = incoming.message.copy(generationId = "turn-b")))
+            runCurrent()
+            assertEquals(GenerationState.IDLE, controller.state.value.generation)
+            assertTrue((controller.state.value.timeline as Loadable.Ready).value.any { it.text == "新轮先到的正文" })
+            controller.stopGeneration()
+            runCurrent()
+            assertTrue(host.cancellations.isEmpty())
+
+            host.setGeneration("turn-b", GenerationState.RUNNING)
+            runCurrent()
+            assertEquals(UnifiedComposerPrimaryMode.STOP, controller.primaryAction())
+            controller.stopGeneration()
+            runCurrent()
+            assertEquals(listOf("turn-b"), host.cancellations)
+        } finally {
+            controller.close()
+        }
+    }
+
     @Test fun `工具完成不结束轮次且等待持久化时清除活动身份不丢失最终回执`() = runTest {
         val host = Host()
         val controller = openWorkbench(host)
