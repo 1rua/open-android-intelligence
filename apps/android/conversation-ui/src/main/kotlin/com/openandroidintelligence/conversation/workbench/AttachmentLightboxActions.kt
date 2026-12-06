@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.workbench
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
@@ -99,7 +100,7 @@ private fun LightboxActionItems(
         attachment.downloadState == AttachmentDownloadState.FAILED)
     if (onDownload != null) {
         DropdownMenuItem(
-            text = { Text(saveActionLabel(attachment.downloadState)) },
+            text = { Text(stringResource(saveActionLabelResource(attachment.downloadState))) },
             modifier = lightboxActionFocus(menuFocus.takeIf { canSave }),
             onClick = {
                 onMenuDismiss()
@@ -203,7 +204,7 @@ internal fun LightboxTopBar(
                 )
             }
             Text(
-                text = attachment.filename.ifBlank { "图片" },
+                text = attachment.filename.ifBlank { stringResource(UiR.string.conv_timeline_image_fallback_name) },
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
@@ -244,16 +245,17 @@ private fun SaveActionButton(
         )
         Spacer(Modifier.width(Dimensions.SpaceTiny))
         Text(
-            text = saveActionLabel(attachment.downloadState),
+            text = stringResource(saveActionLabelResource(attachment.downloadState)),
             style = MaterialTheme.typography.labelMedium,
             maxLines = 1,
         )
     }
 }
 
-internal fun saveActionLabel(state: AttachmentDownloadState): String = when (state) {
-    AttachmentDownloadState.IDLE -> "保存至本地"
-    AttachmentDownloadState.DOWNLOADING -> "保存中…"
-    AttachmentDownloadState.SAVED -> "已保存到下载目录"
-    AttachmentDownloadState.FAILED -> "保存失败，重试保存"
+@StringRes
+private fun saveActionLabelResource(state: AttachmentDownloadState): Int = when (state) {
+    AttachmentDownloadState.IDLE -> UiR.string.conv_lightbox_save_to_local
+    AttachmentDownloadState.DOWNLOADING -> UiR.string.conv_lightbox_saving
+    AttachmentDownloadState.SAVED -> UiR.string.conv_lightbox_saved
+    AttachmentDownloadState.FAILED -> UiR.string.conv_lightbox_save_failed_retry
 }
