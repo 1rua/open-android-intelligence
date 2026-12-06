@@ -252,6 +252,20 @@ internal fun RemoteTimelineProjection.stageRemoteTurn(
     return PendingTurn(message, members, generation, CompletableDeferred(lifetime), needsPreparation || head != null, attempt, head)
 }
 
+internal suspend fun RemoteSessionCarrier.dispatchSubmission(
+    sessionId: String, turn: PendingTurn, content: List<JsonValue>, model: RemoteModelSelection?, preparing: Boolean,
+    beforeDispatch: suspend () -> Unit,
+): JsonValue {
+    val client = turn.message.clientMessageId.value
+    val queued = turn.queuedHead != null
+    // Codex 恢复线程和上传分块都属于准备阶段，队首在载体实际派发前核对。
+    if (preparing || (queued && this is CodexSessionCarrier)) {
+        return dispatchPrompt(sessionId, client, content, model, beforeDispatch)
+    }
+    if (queued) beforeDispatch()
+    return prompt(sessionId, client, content, model)
+}
+
 internal fun PendingTurn.terminalEvents(
     id: String, terminal: RemoteTimelineProjection.TerminalReceipt, revision: () -> Long, messageId: (String) -> String,
 ): List<VerifiedConversationEvent> {

@@ -656,7 +656,9 @@ class RemoteConversationRepository(
                         throw RemoteSessionException("REMOTE_SUBMISSION_NOT_SENT", failure.conversationFailure(), RemoteDeliveryOutcome.NOT_SENT)
                     }
                 }
-                val result = dispatchSubmission(conversationId, nativeSessionId, content, turn, prepare != null)
+                val result = carrier.dispatchSubmission(nativeSessionId, turn, content, models[conversationId], preparing = prepare != null) {
+                    beginPromptDispatch(conversationId, turn)
+                }
                 settlePromptResult(conversationId, turn, result)
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (cause: Exception) {
@@ -701,16 +703,6 @@ class RemoteConversationRepository(
         if (!busy) synchronized(target) { target.beginTurn(turn.requestGeneration) }
         activeConversationChanged()
         turn
-    }
-
-    private suspend fun dispatchSubmission(
-        id: String, nativeSessionId: String, content: List<JsonValue>, turn: PendingTurn, preparing: Boolean,
-    ): JsonValue {
-        val client = turn.message.clientMessageId.value
-        val model = models[id]
-        if (preparing) return carrier.dispatchPrompt(nativeSessionId, client, content, model) { beginPromptDispatch(id, turn) }
-        if (turn.queuedHead != null) beginPromptDispatch(id, turn)
-        return carrier.prompt(nativeSessionId, client, content, model)
     }
 
     private suspend fun settlePromptResult(id: String, turn: PendingTurn, result: JsonValue) {
