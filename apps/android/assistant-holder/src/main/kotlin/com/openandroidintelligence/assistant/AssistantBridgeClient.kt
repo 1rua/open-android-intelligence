@@ -29,19 +29,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-/**
- * 助理进程的桥接客户端（不再依赖任何 View）。
- *
- * 职责边界：
- * - 只做"绑定主进程服务 + 收发 v2 Messenger 协议 + 把状态折成 [AssistantState]"；
- * - 命令字面量与 Bundle 字段严格对齐主进程 `AssistantBridgeService`（`version=2`）：
- *   `connect` / `session.new` / `presence` / `send` / `cancel` / `draft` /
- *   `screen` / `voice` / `attachment.remove` / `approval` / `retry` / `disconnect`；
- * - 屏幕附件编码继续交给 [encodeAssistantScreen]，管道写入与超时看门狗原样保留；
- * - 不初始化 Gateway、不持有凭据：助理进程只是呈现客户端。
- *
- * Compose 收集 [state]，截图导入结果直接写入会话的本地预览。
- */
+/** 绑定主进程并接收版本化的状态和预览。助手进程不初始化 Gateway、不持有凭据。 */
 internal class AssistantBridgeClient(
     internal val context: Context,
     private val mainHandler: Handler = Handler(Looper.getMainLooper()),
@@ -106,7 +94,11 @@ internal class AssistantBridgeClient(
             // 首帧无条件接受：服务端首个 revision 是 1，本地从 0 起算。
             if (lastRevision != 0L && parsed.revision <= lastRevision) return@Handler true
             lastRevision = parsed.revision
-            applySessionState(parsed, bridgeTokenChanged = updateFrameToken(message.data))
+            val tokenChanged = updateFrameToken(message.data)
+            screenPreviews?.syncFrame(message.data, parsed, current.value.activeThread,
+                scopeChanged = tokenChanged || parsed.sessionId != lastKnownSessionId,
+                visible = desiredPresence != false)
+            applySessionState(parsed, bridgeTokenChanged = tokenChanged)
             // 首帧带回 token 后，把绑定前声明的可见性补发一次：主进程要等确认
             // 客户端仍在展示该会话后才抑制原生气泡。已经发过就不用重复。
             replayPresenceIfNeeded()
@@ -125,7 +117,6 @@ internal class AssistantBridgeClient(
         val newToken = body.getString("token") ?: return false
         if (newToken == token) return false
         token = newToken
-        screenPreviews?.clearPendingScreenImports()
         return true
     }
 
@@ -275,6 +266,7 @@ internal class AssistantBridgeClient(
         if (disposed) return
         command(COMMAND_DISCONNECT)
         disposed = true
+        screenPreviews?.clear()
         clearSessionEdits()
         lastKnownSessionId = null
         bridge = null
@@ -307,6 +299,7 @@ internal class AssistantBridgeClient(
      */
     fun setPresence(visible: Boolean): Boolean {
         desiredPresence = visible
+        if (!visible) screenPreviews?.clear()
         // 尚未绑定/还没拿到 token 时通道不存在，这不是"连接中断"：只记住意图，
         // 由首帧状态补发。直接走 command() 会被当成发送失败并错误地显示断连提示。
         if (bridge == null || token == null) return false
@@ -555,7 +548,7 @@ internal class AssistantBridgeClient(
 
     private fun markDisconnected(message: String) {
         receiverGeneration++
-        screenPreviews?.clearPendingScreenImports()
+        screenPreviews?.clear()
         pendingSend = null
         bridge = null
         token = null

@@ -121,6 +121,7 @@ internal fun AssistantTimelineView(
         onDownload = onDownloadAttachment,
         onRequestOriginal = onRequestOriginalAttachment,
         modifier = modifier.fillMaxSize().testTag(AssistantTimelineTags.ROOT),
+        inWindow = true,
     ) { openPreview ->
         FileDiffSheetHost(
             state = fileDiffSheetState,

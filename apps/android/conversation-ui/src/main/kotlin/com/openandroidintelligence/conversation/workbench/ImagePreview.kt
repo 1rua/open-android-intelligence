@@ -221,9 +221,9 @@ internal fun rememberImagePreviewState(
     val decoder = LocalImagePreviewDecoder.current
     val scope = LocalImagePreviewScope.current
     val hasBytes = bytes != null && bytes.isNotEmpty()
-    val withinPreviewBudget = hasBytes && bytes!!.size <= MaxPreviewDecodeBytes
+    val withinPreviewBudget = hasBytes && bytes!!.size <= MAX_IMAGE_PREVIEW_DECODE_BYTES
     val ownedBytes = remember(scope, attachmentId, bytes, maxEdgePx, decoder) {
-        bytes?.takeIf { it.isNotEmpty() && it.size <= MaxPreviewDecodeBytes }?.copyOf()
+        bytes?.takeIf { it.isNotEmpty() && it.size <= MAX_IMAGE_PREVIEW_DECODE_BYTES }?.copyOf()
     }
     var load by remember(scope, attachmentId) { mutableStateOf<ImagePreviewLoad?>(null) }
     val currentLoad = load?.takeIf {
@@ -279,7 +279,7 @@ internal fun rememberImagePreviewState(
     }
 }
 
-private const val MaxPreviewDecodeBytes = 256 * 1024
+const val MAX_IMAGE_PREVIEW_DECODE_BYTES = 256 * 1024
 
 private fun ImagePreviewState?.lastGoodBitmap(): ImageBitmap? = when (this) {
     is ImagePreviewState.Ready -> bitmap

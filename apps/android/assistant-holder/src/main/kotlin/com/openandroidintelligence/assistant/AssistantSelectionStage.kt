@@ -15,6 +15,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.IntSize
 import com.openandroidintelligence.conversation.selection.ScreenSelectionOverlay
+import com.openandroidintelligence.conversation.workbench.MAX_IMAGE_PREVIEW_DECODE_BYTES
 import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import kotlinx.coroutines.Dispatchers
@@ -29,8 +30,7 @@ internal object AssistantSelectionStageTags {
 /**
  * 确认后的圈选产物：用户所选区域的真实 PNG 字节 + 本进程的预览定位键。
  *
- * 为什么带 `localKey`：桥接协议只传附件身份与元数据，不传字节。助理进程自己裁出的
- * 图片必须留在本进程的 [AssistantLocalPreviews] 里，界面才按这个键取回缩略图。
+ * 圈选时先把缩略图存入本进程的 [AssistantLocalPreviews]，经桥接回执绑定实际草稿 ID。
  * 字节用 owned copy 语义暴露（[pngBytes] 每次返回新副本），宿主可以安全地把它交给
  * 发送管道，也可以在发送前清零自己的副本而不影响预览。
  */
@@ -230,23 +230,30 @@ private fun Bitmap.toSelectionResult(
 ): AssistantSelectionResult? {
     val width = width
     val height = height
-    val bytes = try {
-        ByteArrayOutputStream().use { output ->
-            if (compress(Bitmap.CompressFormat.PNG, 100, output)) output.toByteArray() else null
+    try {
+        val bytes = ByteArrayOutputStream().use { output ->
+            if (!compress(Bitmap.CompressFormat.PNG, 100, output)) return null
+            output.toByteArray()
         }
-    } catch (_: Exception) {
-        null
+        if (bytes.isEmpty()) return null
+        return AssistantSelectionResult(
+            localKey = localKey,
+            png = bytes,
+            widthPx = width,
+            heightPx = height,
+            previewStored = storeSelectionPreview(previews, localKey, bytes),
+        )
+    } catch (failure: IllegalArgumentException) {
+        AssistantDiagnostics.screenshot("selection-encode-failed", failure.javaClass.simpleName)
+        return null
     } finally {
-        // 裁剪函数返回的永远是独立位图（整图选区也会复制一份），这里可以安全回收，
-        // 不会碰到调用方仍持有的原始截图。
-        if (!isRecycled) recycle()
+        // 裁剪结果是独立位图，不影响调用方持有的系统截图。
+        recycle()
     }
-    if (bytes == null || bytes.isEmpty()) return null
-    return AssistantSelectionResult(
-        localKey = localKey,
-        png = bytes,
-        widthPx = width,
-        heightPx = height,
-        previewStored = previews.put(localKey, bytes),
-    )
+}
+
+private fun Bitmap.storeSelectionPreview(previews: AssistantLocalPreviews, key: String, original: ByteArray): Boolean {
+    if (original.size <= MAX_IMAGE_PREVIEW_DECODE_BYTES) return previews.put(key, original)
+    val scaled = encodeLargeSelectionPreview(this) ?: return false
+    return try { previews.put(key, scaled) } finally { scaled.fill(0) }
 }

@@ -3,6 +3,7 @@ package com.openandroidintelligence.mobile.assistant
 import android.os.Messenger
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffKey
 import com.openandroidintelligence.conversation.assistant.AssistantSendReceiptDto
+import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.mobile.RemoteRuntime
@@ -33,6 +34,27 @@ internal class AssistantBridgeClientState(
 ) {
     /** 最近一次交接尝试的结果；没有请求时不随帧发送。 */
     var handoff: AssistantHandoffResult? = null
+
+    private val composerPreviews = linkedMapOf<String, ByteArray>()
+
+    fun cacheComposerPreview(id: String, bytes: ByteArray) {
+        removeComposerPreview(id)
+        composerPreviews[id] = bytes.copyOf()
+        if (composerPreviews.size > MAX_COMPOSER_ATTACHMENTS) {
+            removeComposerPreview(composerPreviews.keys.first())
+        }
+    }
+
+    fun composerPreview(id: String): ByteArray? = composerPreviews[id]
+
+    fun removeComposerPreview(id: String) {
+        composerPreviews.remove(id)?.fill(0)
+    }
+
+    fun clearComposerPreviews() {
+        composerPreviews.values.forEach { it.fill(0) }
+        composerPreviews.clear()
+    }
 
     private val loggedEarlyRejections = linkedSetOf<String>()
 

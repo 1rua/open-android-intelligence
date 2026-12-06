@@ -6,7 +6,10 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.isPopup
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -15,6 +18,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performSemanticsAction
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.ApprovalId
 import com.openandroidintelligence.conversation.model.ApprovalOption
@@ -214,6 +218,27 @@ class AssistantTimelineViewTest {
                 .fetchSemanticsNodes().isNotEmpty()
         }
         compose.onNodeWithTag("attachment-image:att_image", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun openingAnImageUsesTheTimelineWindowAndCanReturnToTheConversation() {
+        val previews = AssistantLocalPreviews().apply { put("att_image", png()) }
+        val image = TimelineAttachment("att_image", "crop.png", "image/png")
+        setTimeline(listOf(userEntry("u1", "看这张图").copy(attachments = listOf(image))), previews)
+        compose.waitUntil(10_000) {
+            compose.onAllNodesWithTag("attachment-image:att_image", useUnmergedTree = true)
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("attachment-image-target:att_image", useUnmergedTree = true).performClick()
+
+        compose.onNodeWithContentDescription("关闭大图预览").assertIsDisplayed()
+        compose.onNode(isDialog()).assertDoesNotExist()
+        compose.onNodeWithContentDescription("大图预览").performSemanticsAction(SemanticsActions.OnLongClick)
+        compose.onNodeWithText("关闭").assertIsDisplayed()
+        compose.onNode(isPopup()).assertDoesNotExist()
+        compose.onNodeWithContentDescription("关闭大图预览").performClick()
+        compose.onNodeWithContentDescription("关闭大图预览").assertDoesNotExist()
+        compose.onNodeWithText("看这张图").assertIsDisplayed()
     }
 
     @Test

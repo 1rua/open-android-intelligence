@@ -1,10 +1,5 @@
 package com.openandroidintelligence.conversation.workbench
 
-import android.graphics.drawable.ColorDrawable
-import android.view.Gravity
-import android.view.WindowInsets as AndroidWindowInsets
-import android.view.WindowInsetsController
-import android.view.WindowManager
 import androidx.compose.animation.core.AnimationState
 import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.animateTo
@@ -37,8 +32,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -65,14 +58,10 @@ import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.DialogWindowProvider
 import com.openandroidintelligence.conversation.model.AttachmentDownloadState
 import com.openandroidintelligence.conversation.model.AttachmentLocalState
 import com.openandroidintelligence.conversation.model.OriginalImageState
@@ -84,6 +73,7 @@ import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import androidx.compose.foundation.layout.BoxScope
 
 /** 预览图节点的大图语义标签：长按菜单挂在这个节点上，宿主测试也按它查找。 */
 internal const val LightboxPreviewContentDescription = "大图预览"
@@ -97,95 +87,14 @@ private const val LightboxLongClickLabel = "显示大图操作菜单"
 /** 遮罩透明度：压暗宿主界面但仍能看出背后是对话，提醒用户这是浮层而不是新页面。 */
 private const val ScrimAlpha = 0.94f
 
-/**
- * 附件全屏大图预览。
- *
- * 挂载在 [HistoricalAttachmentCard] 内部：点击图片即打开，返回键或关闭按钮退出。
- * 图片优先使用控制器按需加载的 [TimelineAttachment.originalBytes]（已缩到展示尺寸），
- * 尚未就绪时回退 512px 缩略图，并明确标注「当前为预览图」，绝不画空白。
- *
- * 手势：双指缩放 1x–5x、拖拽平移、双击在 1x/2.5x 之间切换、长按弹出保存/关闭菜单。
- * 拖拽释放继承 [VelocityTracker] 的初速度做 decay 惯性；越界回弹由弹簧完成；
- * 系统开启「减少动态」时不投影速度、直接吸附，双击也直接落到目标值。
- */
 @Composable
-fun AttachmentLightbox(
-    attachment: TimelineAttachment,
-    onDismiss: () -> Unit,
-    onDownload: ((String) -> Unit)?,
-    onRequestOriginal: ((String) -> Unit)? = null,
-    modifier: Modifier = Modifier,
-) {
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            // Compose 1.7's non-default-width path remeasures against screenHeightDp,
-            // excluding system bars, then overwrites the window size on every layout.
-            // Let the platform measure the full window owned by DialogWindowChrome.
-            usePlatformDefaultWidth = true,
-            dismissOnClickOutside = false,
-            decorFitsSystemWindows = false,
-        ),
-    ) {
-        DialogWindowChrome()
-        LightboxContent(
-            attachment = attachment,
-            onDismiss = onDismiss,
-            onDownload = onDownload,
-            onRequestOriginal = onRequestOriginal,
-            modifier = modifier,
-        )
-    }
-}
-
-/**
- * 把 Dialog 自己的窗口改成透明并隐藏系统栏。
- *
- * Dialog 默认带不透明白底与自己的窗口 inset 策略；不改的话遮罩后面会露出一块
- * 白板，状态栏也会把图片往下压。隐藏与恢复都作用在 Dialog 窗口上，退出时恢复
- * 系统栏，宿主窗口的可见性不受影响。
- */
-@Composable
-private fun DialogWindowChrome() {
-    val view = LocalView.current
-    DisposableEffect(view) {
-        // Dialog 的内容视图由 Compose 放进一个实现了 DialogWindowProvider 的窗口容器；
-        // 取不到时保持默认外观即可，不能让一个装饰性效果把预览本身弄崩。
-        val window = runCatching { (view.parent as? DialogWindowProvider)?.window }.getOrNull()
-        val controller = window?.let { runCatching { it.insetsController }.getOrNull() }
-        if (window != null) {
-            runCatching {
-                window.setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
-                window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
-                window.setDecorFitsSystemWindows(false)
-                // A floating Dialog can retain a centered, inset frame even when
-                // its Compose content fills the available size. Own the full window.
-                window.attributes = window.attributes.apply {
-                    width = WindowManager.LayoutParams.MATCH_PARENT
-                    height = WindowManager.LayoutParams.MATCH_PARENT
-                    gravity = Gravity.TOP or Gravity.START
-                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-                    setFitInsetsTypes(0)
-                }
-            }
-            runCatching {
-                controller?.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                controller?.hide(AndroidWindowInsets.Type.systemBars())
-            }
-        }
-        onDispose {
-            runCatching { controller?.show(AndroidWindowInsets.Type.systemBars()) }
-        }
-    }
-}
-
-@Composable
-private fun LightboxContent(
+internal fun LightboxContent(
     attachment: TimelineAttachment,
     onDismiss: () -> Unit,
     onDownload: ((String) -> Unit)?,
     onRequestOriginal: ((String) -> Unit)?,
     modifier: Modifier = Modifier,
+    inWindow: Boolean = false,
 ) {
     val reduceMotion = LocalMotionPolicy.current.isReduced
     var menuOpen by remember { mutableStateOf(false) }
@@ -228,12 +137,11 @@ private fun LightboxContent(
             bitmap = bitmap,
             attachment = attachment,
             reduceMotion = reduceMotion,
-            menuOpen = menuOpen,
             onMenuOpen = { menuOpen = true },
-            onMenuDismiss = { menuOpen = false },
-            onDismiss = onDismiss,
-            onDownload = onDownload,
             onRetryOriginal = retryOriginal,
+            actions = {
+                LightboxActions(attachment, menuOpen, inWindow, { menuOpen = false }, onDismiss, onDownload)
+            },
             modifier = Modifier.weight(1f)
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)),
         )
@@ -328,12 +236,9 @@ private fun LightboxImageStage(
     bitmap: ImageBitmap?,
     attachment: TimelineAttachment,
     reduceMotion: Boolean,
-    menuOpen: Boolean,
     onMenuOpen: () -> Unit,
-    onMenuDismiss: () -> Unit,
-    onDismiss: () -> Unit,
-    onDownload: ((String) -> Unit)?,
     onRetryOriginal: (() -> Unit)?,
+    actions: @Composable BoxScope.() -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Box(modifier = modifier.fillMaxSize()) {
@@ -379,42 +284,7 @@ private fun LightboxImageStage(
             }
         }
 
-        // 长按菜单在这个 Box 内展开；下载中禁用保存项并显示「保存中…」。
-        DropdownMenu(expanded = menuOpen, onDismissRequest = onMenuDismiss) {
-            if (onDownload != null) {
-                val canSave = attachment.downloadState == AttachmentDownloadState.IDLE ||
-                    attachment.downloadState == AttachmentDownloadState.FAILED
-                DropdownMenuItem(
-                    text = { Text(saveActionLabel(attachment.downloadState)) },
-                    onClick = {
-                        onMenuDismiss()
-                        onDownload(attachment.draftId)
-                    },
-                    enabled = canSave,
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Default.Download,
-                            contentDescription = null,
-                            modifier = Modifier.size(Dimensions.SmallIcon),
-                        )
-                    },
-                )
-            }
-            DropdownMenuItem(
-                text = { Text("关闭") },
-                onClick = {
-                    onMenuDismiss()
-                    onDismiss()
-                },
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = null,
-                        modifier = Modifier.size(Dimensions.SmallIcon),
-                    )
-                },
-            )
-        }
+        actions()
     }
 }
 
@@ -709,7 +579,7 @@ private fun localStateText(localState: AttachmentLocalState): String = when (loc
 }
 
 /** 保存动作的文案随下载状态变化；失败文案必须包含「重试」，用户才知道还能再保存一次。 */
-private fun saveActionLabel(state: AttachmentDownloadState): String = when (state) {
+internal fun saveActionLabel(state: AttachmentDownloadState): String = when (state) {
     AttachmentDownloadState.IDLE -> "保存至本地"
     AttachmentDownloadState.DOWNLOADING -> "保存中…"
     AttachmentDownloadState.SAVED -> "已保存到下载目录"

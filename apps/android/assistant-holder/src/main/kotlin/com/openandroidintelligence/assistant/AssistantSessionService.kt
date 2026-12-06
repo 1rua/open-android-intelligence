@@ -307,13 +307,14 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
 
     override fun onBackPressed() {
         // 返回键先关最上层的临时界面，顺序与视觉层级一致：
-        // 附件来源卡片 → 圈选/录音覆盖层 → 收起整个会话。
+        // 附件来源卡片 → 图片预览 → 圈选/录音覆盖层 → 收起整个会话。
         // 卡片必须在这里拦下：否则一次返回会直接结束会话，尚未交接的草稿与附件
         // 随之被释放（规格 §203、§338 要求取消选择不丢草稿）。
         if (attachmentSheetOpen.value) {
             setAttachmentSheetOpen(false)
             return
         }
+        if (uiState.attachmentPreview.dismiss()) return
         // 定格截图态默认按返回即结束会话（见状态机）。**但已经圈出附件时例外**：
         // 直接结束会连同草稿与附件一起释放（规格 §338 要求取消不丢草稿），
         // 因此先退回紧凑输入栏，让用户仍能把刚圈的内容发出去。
@@ -725,7 +726,7 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
      * （会话本身没有 `ActivityResultRegistry`）。
      *
      * 选中结果经 [AssistantAttachmentPickerBroker] 回到这里：只做「去重 → 按剩余槽位截断 →
-     * 交给主进程」，本进程不读字节、不解析 MIME。
+     * 交给主进程」，由主进程解析、上传并返回与实际草稿 ID 对应的缩略图。
      *
      * [kind] 必须一路传到 Activity：照片/视频走 Photo Picker 多选，文档走 SAF。
      * 早先无论点什么都只开 Photo Picker，「文档」这类现有附件类型在浮层里不可达。
@@ -784,9 +785,13 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
      */
     private fun attachCapturedPhoto(bridge: AssistantBridgeClient, bitmap: android.graphics.Bitmap) {
         if (bitmap.isRecycled) return
-        val png = encodeCapturePreview(bitmap)
-        val previewKey = CAPTURE_PREVIEW_KEY.takeIf { previews.put(it, png) }
-        png?.fill(0)
+        if (client !== bridge || closing) {
+            bitmap.recycle()
+            return
+        }
+        val thumbnail = encodeCapturePreview(bitmap)
+        val previewKey = CAPTURE_PREVIEW_KEY.takeIf { previews.put(it, thumbnail) }
+        thumbnail?.fill(0)
         bridge.attachScreen(bitmap, filename = captureFilename(), previewKey = previewKey)
     }
 
@@ -880,53 +885,3 @@ private fun com.openandroidintelligence.conversation.workbench.ComposerAttachmen
         com.openandroidintelligence.conversation.workbench.ComposerAttachmentSource.DOCUMENT ->
             AssistantAttachmentKind.DOCUMENT
     }
-
-/**
- * 把拍照位图编码成缩略条用的预览字节。
- *
- * 桥接在编码后会回收位图，主进程又只回传附件元数据、不传字节——所以预览必须在
- * 交给桥接**之前**留下。先按最长边缩到 [CAPTURE_PREVIEW_MAX_EDGE]，再以 JPEG 压缩：
- * 预览只用于缩略条，几百像素足够，也避免被 `AssistantLocalPreviews` 的 4MB 总预算拒掉。
- *
- * @return 可直接写入 `AssistantLocalPreviews` 的字节；已回收或编码失败时返回 null
- *   （界面按媒体类型显示图标，不伪造预览）。
- */
-internal fun encodeCapturePreview(
-    source: android.graphics.Bitmap,
-    maxEdge: Int = CAPTURE_PREVIEW_MAX_EDGE,
-    quality: Int = CAPTURE_PREVIEW_QUALITY,
-): ByteArray? {
-    if (source.isRecycled || source.width <= 0 || source.height <= 0) return null
-    val longest = maxOf(source.width, source.height)
-    val scaled = if (longest <= maxEdge) {
-        source
-    } else {
-        val ratio = maxEdge.toFloat() / longest
-        runCatching {
-            android.graphics.Bitmap.createScaledBitmap(
-                source,
-                (source.width * ratio).toInt().coerceAtLeast(1),
-                (source.height * ratio).toInt().coerceAtLeast(1),
-                true,
-            )
-        }.getOrNull() ?: return null
-    }
-    return try {
-        val output = java.io.ByteArrayOutputStream()
-        if (scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, quality, output)) {
-            output.toByteArray()
-        } else {
-            null
-        }
-    } finally {
-        // 只在缩放产生了新位图时释放，调用方的原图仍要交给桥接。
-        if (scaled !== source && !scaled.isRecycled) scaled.recycle()
-    }
-}
-
-/** 拍照预览在本进程的临时键；主进程回传权威附件 ID 后由此改挂。 */
-internal const val CAPTURE_PREVIEW_KEY = "assistant-capture-preview"
-
-/** 拍照预览的 JPEG 质量与最长边。 */
-internal const val CAPTURE_PREVIEW_QUALITY = 85
-internal const val CAPTURE_PREVIEW_MAX_EDGE = 720

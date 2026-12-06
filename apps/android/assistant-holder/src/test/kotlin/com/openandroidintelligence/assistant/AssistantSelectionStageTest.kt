@@ -15,10 +15,12 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.unit.dp
+import com.openandroidintelligence.conversation.workbench.MAX_IMAGE_PREVIEW_DECODE_BYTES
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.MotionPolicy
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.random.Random
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -91,6 +93,33 @@ class AssistantSelectionStageTest {
             assertEquals(60, decoded.height)
             assertEquals(Color.BLUE, decoded.getPixel(20, 30))
             decoded.recycle()
+        }
+    }
+
+    @Test
+    fun aDetailedSelectionKeepsTheOriginalAndStoresADecodableThumbnail() {
+        val width = 800
+        val height = 640
+        val random = Random(303)
+        val pixels = IntArray(width * height) { random.nextInt() or Color.BLACK }
+        val source = Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
+        val previews = AssistantLocalPreviews()
+        try {
+            val result = requireNotNull(createAssistantSelection(
+                source, 0f, 0f, width.toFloat(), height.toFloat(), width.toFloat(), height.toFloat(), "large", previews,
+            ))
+            assertTrue(result.byteSize > MAX_IMAGE_PREVIEW_DECODE_BYTES)
+            assertEquals(width, result.widthPx)
+            assertEquals(height, result.heightPx)
+            val bytes = requireNotNull(previews.thumbnail("large"))
+            assertTrue(bytes.size <= MAX_IMAGE_PREVIEW_DECODE_BYTES)
+            val image = requireNotNull(decode(bytes))
+            assertTrue(image.width < width)
+            assertTrue(image.height < height)
+            image.recycle()
+        } finally {
+            source.recycle()
+            previews.close()
         }
     }
 

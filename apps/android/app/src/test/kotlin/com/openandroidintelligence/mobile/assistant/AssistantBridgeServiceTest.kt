@@ -7,7 +7,6 @@ import android.os.Message
 import android.os.Parcel
 import android.os.RemoteException
 import android.os.TransactionTooLargeException
-import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSION
 import com.openandroidintelligence.conversation.assistant.AssistantAccountDto
 import com.openandroidintelligence.conversation.assistant.AssistantHandoffDto
 import com.openandroidintelligence.conversation.assistant.AssistantQuestionCommand
@@ -33,6 +32,7 @@ import com.openandroidintelligence.conversation.model.AttachmentState
 import com.openandroidintelligence.conversation.model.ExecutionTimelineStep
 import com.openandroidintelligence.conversation.model.FileChangeEntry
 import com.openandroidintelligence.conversation.model.FileChangeKind
+import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
 import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.model.TimelineAttachment
@@ -40,6 +40,8 @@ import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import com.openandroidintelligence.conversation.state.WorkbenchUiState
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.MAIN_SESSION
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.local
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -111,6 +113,24 @@ class AssistantBridgeServiceTest {
         assertFalse(assistantQuestionActionAllowed(action, "session-a", state.copy(activeThreadId = "thread-b")))
         assertFalse(assistantQuestionActionAllowed(action, "session-a", state.copy(timelineRequestEpoch = 5L)))
         assertFalse(assistantQuestionActionAllowed(action, "session-a", state.copy(isOnline = false)))
+    }
+
+    @Test
+    @Config(sdk = [34], application = OpenAndroidIntelligenceApplication::class)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun galleryReturnsDistinctThumbnailsForSameNameAndClearsThemOnSessionChange() = verifyPickerAttachmentThumbnails()
+
+    @Test
+    @Config(sdk = [34], application = OpenAndroidIntelligenceApplication::class)
+    fun stopWithoutActiveGenerationKeepsTheAssistantReadyToSend() = withAssistantScreenImportBridge(local(MAIN_SESSION)) {
+        assertEquals(GenerationState.IDLE.name, state.generation)
+        val previousRevision = state.revision
+
+        send("cancel")
+        await { state.revision > previousRevision }
+
+        assertEquals(GenerationState.IDLE.name, state.generation)
+        assertNull(state.notice)
     }
 
     @Test fun noticesBecomeStableCodesAndKeepTheMessage() {
@@ -194,6 +214,7 @@ class AssistantBridgeServiceTest {
         val state = WorkbenchUiState(attachments = drafts, submittedAttachmentIds = submitted.map { it.id.value }.toSet())
 
         val (first, retry) = sendStateWithFallback(
+            TOKEN,
             AssistantStateDto(sessionReady = true), listOf(row), null,
             workbenchState = state, attachmentSlotAvailable = false,
         ).map { it.decodeStateFrame() }
@@ -302,7 +323,7 @@ class AssistantBridgeServiceTest {
             protectedReply.copy(key = "history-$index", text = "older reply")
         }
 
-        val (first, retry) = sendStateWithFallback(state, entries, protectedReply.key)
+        val (first, retry) = sendStateWithFallback(TOKEN, state, entries, protectedReply.key)
 
         assertTrue(first.parcelBytes() <= 448 * 1024)
         assertTrue(retry.parcelBytes() <= 192 * 1024)
@@ -338,6 +359,7 @@ class AssistantBridgeServiceTest {
         val entries = listOf(replyEntry())
 
         val frames = sendStateWithFallback(
+            TOKEN,
             state, entries, entries.single().key,
             workbenchState = WorkbenchUiState(attachments = listOf(imageDraft("private-draft"))),
             attachmentSlotAvailable = false,
@@ -362,7 +384,7 @@ class AssistantBridgeServiceTest {
     @Test fun 共享帧只发布活动会话问卷且超限补发仍保留身份回执和权威补丁() {
         val state = retryState()
         val entry = replyEntry()
-        val (first, retry) = sendStateWithFallback(state, listOf(entry), entry.key).map { it.decodeStateFrame() }
+        val (first, retry) = sendStateWithFallback(TOKEN, state, listOf(entry), entry.key).map { it.decodeStateFrame() }
 
         assertEquals(requireNotNull(state.activeThread), first.agentQuestions.single().conversationId)
         assertEquals(state.questionNavigationEpoch, first.questionNavigationEpoch)
@@ -423,33 +445,6 @@ class AssistantBridgeServiceTest {
     private fun imageDraft(id: String) = AttachmentDraft(
         AttachmentDraftId(id), "assist-screen.png", "image/png", 1, "0".repeat(64), AttachmentState.VERIFIED,
     )
-
-    private fun sendStateWithFallback(
-        state: AssistantStateDto,
-        entries: List<TimelineEntry>,
-        protectedReplyId: String?,
-        workbenchState: WorkbenchUiState? = null,
-        attachmentSlotAvailable: Boolean? = null,
-    ): List<Message> {
-        val frames = mutableListOf<Message>()
-        sendAssistantStateFrame(
-            TOKEN, state, entries, protectedReplyId,
-            send = {
-                frames += it
-                if (frames.size == 1) throw TransactionTooLargeException()
-            },
-            workbenchState = workbenchState,
-            attachmentSlotAvailable = attachmentSlotAvailable,
-        ) { error("容量受限不能移除客户端") }
-
-        assertEquals(2, frames.size)
-        frames.forEach { frame ->
-            assertEquals(setOf("version", "token", "state"), frame.data.keySet())
-            assertEquals(ASSISTANT_BRIDGE_VERSION, frame.data.getInt("version"))
-            assertEquals(TOKEN, frame.data.getString("token"))
-        }
-        return frames
-    }
 
     @Test fun 普通远端异常不重发也不移除客户端() {
         assertSendFailure(attemptsExpected = 1, dropsExpected = 0) { RemoteException() }

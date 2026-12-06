@@ -97,7 +97,8 @@ class AssistantActivity : Activity() {
 
     private fun showFor(intent: Intent?, savedInstanceState: Bundle? = null) {
         releaseUi()
-        val bridge = AssistantBridgeClient(this).also { client = it }
+        val localPreviews = AssistantLocalPreviews().also { previews = it }
+        val bridge = AssistantBridgeClient(this, screenPreviews = localPreviews).also { client = it }
         val coordinator = AssistantHandoffCoordinator(
             client = bridge,
             onFinished = {},
@@ -115,7 +116,6 @@ class AssistantActivity : Activity() {
             onCommitted = ::finish,
         ).also { handoffCoordinator = it }
         val composeHost = AssistantComposeHost(this).also { host = it }
-        val localPreviews = AssistantLocalPreviews().also { previews = it }
         val seed = intent
             ?.getCharSequenceExtra(Intent.EXTRA_TEXT)
             ?.toString()

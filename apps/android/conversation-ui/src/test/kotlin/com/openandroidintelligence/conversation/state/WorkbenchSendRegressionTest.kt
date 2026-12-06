@@ -3,6 +3,7 @@ package com.openandroidintelligence.conversation.state
 import com.openandroidintelligence.conversation.batch.DebouncePolicy
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
+import com.openandroidintelligence.ui.resources.R as UiR
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancelChildren
@@ -16,7 +17,6 @@ import kotlinx.coroutines.test.*
 import org.junit.Assert.*
 import org.junit.Test
 import kotlin.time.Duration.Companion.milliseconds
-
 @OptIn(ExperimentalCoroutinesApi::class)
 class WorkbenchSendRegressionTest {
     @Test fun localOriginalSurvivesRemoteEchoAndProjectionRetraction() = runTest {
@@ -590,7 +590,7 @@ class WorkbenchSendRegressionTest {
         controller.stopGeneration()
         runCurrent()
         assertEquals(GenerationState.CANCELLED, controller.state.value.generation)
-        assertEquals("已停止生成", controller.state.value.notice)
+        assertEquals(UiR.string.conv_composer_generation_cancelled.toString(), controller.state.value.notice)
     }
 
     @Test fun streamingTimelineEventSetsIsStreamingOnEntry() = runTest {
@@ -963,7 +963,7 @@ class WorkbenchSendRegressionTest {
         runCurrent()
         assertEquals(previousGeneration, controller.state.value.generation)
         assertNotEquals(GenerationState.UNSUPPORTED, controller.state.value.generation)
-        assertEquals("STOP_UNAVAILABLE:NO_GENERATION", controller.state.value.notice)
+        assertNull(controller.state.value.notice)
         coroutineContext.cancelChildren()
     }
 
@@ -2411,7 +2411,7 @@ class WorkbenchSendRegressionTest {
         // A virtual clock would run the reply watchdog's real minutes instantly,
         // so the watchdog is off here and covered by its own tests instead.
         replyTimeouts = replyTimeouts,
-    )
+    ).apply { stopNoticeText = Int::toString }
 
     private open class RecordingRepository : ConversationRepository, GenerationTracker {
         var creates = 0

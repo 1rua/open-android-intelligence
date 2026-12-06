@@ -23,12 +23,16 @@ object AssistantStateFrames {
         state: AssistantStateDto,
         entries: List<TimelineEntry>,
         protectedMessageId: String?,
+        composerPreview: (String) -> ByteArray? = { null },
     ): Message? {
-        val candidates = AssistantWireBudget.prepareTimelineEntries(recentWindow(entries, protectedMessageId), protectedMessageId)
+        val recent = recentWindow(entries, protectedMessageId)
+        val candidates = AssistantWireBudget.prepareTimelineEntries(recent, protectedMessageId)
             .map { it.toDto() }
         val prepared = AssistantWireBudget.applyFileChangesBudget(state.copy(timeline = candidates))
-        val projected = projectFrame(prepared, entries.size, protectedMessageId)
-        return messageWithinBudget(token, projected, MAX_MESSAGE_BYTES) ?: fallback(token, state, entries.isNotEmpty())
+        val previews = AssistantAttachmentPreviewFrame.select(state, recent, composerPreview)
+        val maxChars = MAX_JSON_CHARS - AssistantAttachmentPreviewFrame.reservedBytes(previews) / 2
+        val projected = projectFrame(prepared, entries.size, protectedMessageId, maxChars)
+        return messageWithinBudget(token, projected, MAX_MESSAGE_BYTES, previews) ?: fallback(token, state, entries.isNotEmpty())
     }
 
     private fun recentWindow(entries: List<TimelineEntry>, protectedMessageId: String?): List<TimelineEntry> {
@@ -38,9 +42,11 @@ object AssistantStateFrames {
         return listOf(protected) + tail.drop(1)
     }
 
-    private fun projectFrame(state: AssistantStateDto, originalRowCount: Int, protectedMessageId: String?): AssistantStateDto {
-        val base = fitBase(state.withoutProjectedContent(), MAX_JSON_CHARS)
-        val selection = FrameSelection(state, MAX_JSON_CHARS - reservedLength(base))
+    private fun projectFrame(
+        state: AssistantStateDto, originalRowCount: Int, protectedMessageId: String?, maxChars: Int,
+    ): AssistantStateDto {
+        val base = fitBase(state.withoutProjectedContent(), maxChars)
+        val selection = FrameSelection(state, maxChars - reservedLength(base))
         selection.retainRequiredRows(protectedMessageId)
 
         // 待答问卷与审批、实时正文共用优先额度，历史内容随后填充。
@@ -117,7 +123,9 @@ object AssistantStateFrames {
         bridgeContentOmitted = true,
     )).toString().length
 
-    private fun messageWithinBudget(token: String, state: AssistantStateDto, limit: Int): Message? {
+    private fun messageWithinBudget(
+        token: String, state: AssistantStateDto, limit: Int, previews: Map<String, ByteArray> = emptyMap(),
+    ): Message? {
         val payload = stateToJson(state).toString()
         if (payload.length > (limit - ENVELOPE_BYTES) / 2) return null
         val message = Message.obtain().apply {
@@ -125,6 +133,7 @@ object AssistantStateFrames {
                 putInt("version", ASSISTANT_BRIDGE_VERSION)
                 putString("token", token)
                 putString("state", payload)
+                AssistantAttachmentPreviewFrame.write(this, state, previews)
             }
         }
         if (fits(message, limit)) return message

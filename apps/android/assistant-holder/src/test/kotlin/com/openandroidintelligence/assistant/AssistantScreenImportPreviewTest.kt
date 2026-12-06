@@ -11,13 +11,19 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.os.Messenger
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.ComposeContentTestRule
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSION
 import com.openandroidintelligence.conversation.assistant.AssistantAttachmentDto
 import com.openandroidintelligence.conversation.assistant.AssistantStateDto
+import com.openandroidintelligence.conversation.assistant.AssistantStateFrames
 import com.openandroidintelligence.conversation.assistant.encodeState
+import com.openandroidintelligence.conversation.model.ClientMessageId
+import com.openandroidintelligence.conversation.model.TimelineAttachment
+import com.openandroidintelligence.conversation.state.TimelineEntry
 import java.io.ByteArrayOutputStream
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -93,6 +99,49 @@ class AssistantScreenImportPreviewTest {
         assertArrayEquals(blue, previews.thumbnail(second.localKey))
     }
 
+    @Test fun fastSendKeepsTheScreenshotThroughAnAuthoritativeAttachmentIdChange() =
+        screenWindow.withWindow(expanded = true) { bridge, _ ->
+            val draft = screenWindow.screenshot("draft-local")
+            val preview = screenWindow.submitScreen(bridge, Color.BLUE)
+            // 发送后第一帧可以直接是时间线，输入栏从未公布这个草稿。
+            bridge.publishImage("local-message", draft, pending = true)
+            bridge.confirm(request = 0, draftId = draft.draftId)
+            assertTimelineImage(draft.draftId)
+
+            val accepted = screenWindow.screenshot("remote-attachment")
+            bridge.publishImage("accepted-message", accepted, pending = false, preview = preview)
+            assertTimelineImage(accepted.draftId)
+        }
+
+    @Test fun hidingTheSessionClearsReceivedThumbnailsAndIgnoresLateFrames() =
+        screenWindow.withWindow(expanded = true) { bridge, previews ->
+            val image = screenWindow.screenshot("gallery-image")
+            val thumbnail = screenWindow.png(Color.GREEN)
+            bridge.publishImage("accepted-message", image, pending = false, preview = thumbnail)
+            assertTimelineImage(image.draftId)
+            val received = requireNotNull(previews.thumbnail(image.draftId))
+
+            compose.runOnIdle { bridge.client.setPresence(false) }
+            assertArrayEquals(ByteArray(received.size), received)
+            bridge.publishImage("accepted-message", image, pending = false, preview = thumbnail)
+            assertNull(previews.thumbnail(image.draftId))
+
+            compose.runOnIdle { bridge.client.setPresence(true) }
+            bridge.publishImage("accepted-message", image, pending = false, preview = thumbnail)
+            assertArrayEquals(thumbnail, previews.thumbnail(image.draftId))
+            bridge.sessionId = "new-session"
+            bridge.publishImage("another-message", image, pending = false)
+            assertNull(previews.thumbnail(image.draftId))
+        }
+
+    private fun assertTimelineImage(id: String) {
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithTag("attachment-image:$id", useUnmergedTree = true)
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("attachment-image:$id", useUnmergedTree = true).assertIsDisplayed()
+    }
+
     @Test fun rejectedImportAndLateResultAfterSessionChangeCannotClaimAnotherPreview() = screenWindow.withWindow { bridge, previews ->
         val removed = screenWindow.screenshot("draft-rejected")
         val next = screenWindow.screenshot("draft-new-session")
@@ -114,12 +163,15 @@ class AssistantScreenImportPreviewTest {
 
 /** 通过真实助手客户端收发 Messenger，测试端只控制主进程消息的顺序。 */
 internal class AssistantScreenPreviewTestWindow(private val compose: ComposeContentTestRule) {
-    fun withWindow(test: (ScreenBridge, AssistantLocalPreviews) -> Unit) {
+    fun withWindow(expanded: Boolean = false, test: (ScreenBridge, AssistantLocalPreviews) -> Unit) {
         val previews = AssistantLocalPreviews()
         val bridge = ScreenBridge(previews)
-        val controller = AssistantSessionUiController()
+        val controller = AssistantSessionUiController(
+            if (expanded) AssistantUiState.Visible(surface = AssistantSurfaceState.EXPANDED_CONVERSATION)
+            else AssistantUiState.Visible(),
+        )
         try {
-            compose.setContent { AssistantSessionContent(bridge.client, controller, previews) }
+            compose.setContent { AssistantSessionContent(bridge.client, controller, previews, resetOnEntry = false) }
             compose.runOnIdle { bridge.connect() }
             // Messenger 消息在 Robolectric 的主线程队列中，需要显式推进。
             shadowOf(Looper.getMainLooper()).idle()
@@ -134,10 +186,7 @@ internal class AssistantScreenPreviewTestWindow(private val compose: ComposeCont
     fun submitScreen(bridge: ScreenBridge, color: Int): ByteArray {
         val expectedCount = bridge.requests.size + 1
         val bitmap = Bitmap.createBitmap(24, 24, Bitmap.Config.ARGB_8888).apply { eraseColor(color) }
-        val bytes = ByteArrayOutputStream().use { output ->
-            bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)
-            output.toByteArray()
-        }
+        val bytes = encodePng(bitmap)
         compose.runOnIdle {
             // 两次圈选可以从同一块舞台复用本地预览键，主进程的草稿 ID 则各自独立。
             bridge.previews.put(SELECTION_KEY, bytes)
@@ -148,6 +197,16 @@ internal class AssistantScreenPreviewTestWindow(private val compose: ComposeCont
             bridge.requests.size == expectedCount
         }
         return bytes
+    }
+
+    fun png(color: Int): ByteArray {
+        val bitmap = Bitmap.createBitmap(24, 24, Bitmap.Config.ARGB_8888).apply { eraseColor(color) }
+        return try { encodePng(bitmap) } finally { bitmap.recycle() }
+    }
+
+    private fun encodePng(bitmap: Bitmap): ByteArray = ByteArrayOutputStream().use { output ->
+        check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
+        output.toByteArray()
     }
 
     fun attachment(draft: AssistantAttachmentDto) =
@@ -187,6 +246,21 @@ internal class AssistantScreenPreviewTestWindow(private val compose: ComposeCont
 
         fun publish(vararg attachments: AssistantAttachmentDto) {
             sendState(attachments.toList())
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+
+        fun publishImage(key: String, image: AssistantAttachmentDto, pending: Boolean, preview: ByteArray? = null) {
+            val entry = TimelineEntry(
+                key = key, sender = "user", text = "请看图片", isUser = true, timestamp = 1L,
+                pendingAcceptance = pending, batchGroupId = null, localPlaceholder = pending,
+                clientMessageId = ClientMessageId("same-submission"),
+                attachments = listOf(TimelineAttachment(image.draftId, image.filename, image.mediaType, preview)),
+            )
+            val state = AssistantStateDto(
+                revision = ++revision, connected = true, sessionReady = true, sessionId = sessionId,
+                activeThread = "thread",
+            )
+            reply.send(requireNotNull(AssistantStateFrames.build(TOKEN, state, listOf(entry), null)))
             shadowOf(Looper.getMainLooper()).idle()
         }
 

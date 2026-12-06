@@ -44,6 +44,7 @@ import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.voice.ActiveVoiceRecording
 import com.openandroidintelligence.conversation.workbench.AttachmentPreviewHost
+import com.openandroidintelligence.conversation.workbench.AttachmentPreviewHostState
 import com.openandroidintelligence.conversation.workbench.FileDiffSheetHost
 import com.openandroidintelligence.conversation.workbench.ThinkingIndicator
 import com.openandroidintelligence.conversation.workbench.AgentQuestionActionHandler
@@ -71,6 +72,8 @@ internal class AssistantSessionUiController(
     var state: AssistantUiState by mutableStateOf(initial)
         private set
 
+    val attachmentPreview = AttachmentPreviewHostState()
+
     var onTerminated: (() -> Unit)? = null
         private set
 
@@ -89,6 +92,9 @@ internal class AssistantSessionUiController(
         val previous = state
         val next = reduce(previous, event)
         state = next
+        if ((next as? AssistantUiState.Visible)?.surface != AssistantSurfaceState.EXPANDED_CONVERSATION) {
+            attachmentPreview.dismiss()
+        }
         onStateChanged?.invoke(next)
         if (next is AssistantUiState.Terminated && previous !is AssistantUiState.Terminated) {
             onTerminated?.invoke()
@@ -167,7 +173,10 @@ internal fun AssistantSessionRoot(
     val activePreviews = previews ?: rememberAssistantLocalPreviews(threadId)
     val fileDiffSheetState = rememberFileDiffSheetState()
     LaunchedEffect(expanded, threadId) { if (!expanded) fileDiffSheetState.dismiss() }
-    LaunchedEffect(threadId) { fileDiffSheetState.dismiss() }
+    LaunchedEffect(threadId) {
+        fileDiffSheetState.dismiss()
+        controller.attachmentPreview.dismiss()
+    }
 
     FileDiffSheetHost(
         state = fileDiffSheetState,
@@ -180,7 +189,7 @@ internal fun AssistantSessionRoot(
             notice, onDismissNotice, attachments, onRemoveAttachment, recording, onStartRecording,
             onCancelRecording, onFinishRecording, onStartScreenSelection, onAddAttachment, onOpenApp,
             onDecide, openFileDiff, onRequestHandoff, onDragWindowExpanded, onContentHeightChanged,
-            agentQuestions, onQuestionAction, onRetryTimeline, handoffEnabled,
+            agentQuestions, onQuestionAction, onRetryTimeline, handoffEnabled, controller.attachmentPreview,
         )
     }
 }
@@ -241,6 +250,7 @@ private fun AssistantSessionRootBody(
     onQuestionAction: AgentQuestionActionHandler?,
     onRetryTimeline: (() -> Unit)?,
     handoffEnabled: Boolean,
+    attachmentPreview: AttachmentPreviewHostState,
 ) {
     val density = LocalDensity.current
     val availableHeightPx = with(density) { LocalConfiguration.current.screenHeightDp.dp.toPx() }.roundToInt()
@@ -283,7 +293,7 @@ private fun AssistantSessionRootBody(
             ExpandedConversation(
                 timeline, previews, threadId, generation, generationId, turnFileChangesByGeneration,
                 isGenerating, availableHeightPx, enabled, onOpenApp, onDecide, onOpenFileDiff,
-                agentQuestions, onQuestionAction,
+                agentQuestions, onQuestionAction, attachmentPreview,
             ) { composer(false) }
         } else {
             composer(true)
@@ -308,6 +318,7 @@ private fun ExpandedConversation(
     onOpenFileDiff: (TurnFileChangeSummary, Int) -> Unit,
     agentQuestions: List<AgentQuestionCard>,
     onQuestionAction: AgentQuestionActionHandler?,
+    attachmentPreview: AttachmentPreviewHostState,
     composer: @Composable () -> Unit,
 ) {
     val content = rememberAssistantTimelineContent(
@@ -321,18 +332,16 @@ private fun ExpandedConversation(
     )
     val timing = rememberExecutionTimingStore(threadId = threadId)
     val presentations = rememberStreamingPresentations(content.entries, threadId, generation = generation)
-    val toolCardRevealTracker = rememberToolCardRevealTracker(
-        threadId = threadId,
-        displayItems = content.displayItems,
-        ready = enabled || content.displayItems.isNotEmpty(),
-    )
+    val timelineReady = enabled || content.displayItems.isNotEmpty()
+    val toolCardRevealTracker = rememberToolCardRevealTracker(threadId, content.displayItems, timelineReady)
     val isThinking = isGenerating && content.entries.none { !it.isUser && it.isStreaming }
 
     AttachmentPreviewHost(
         attachments = content.entries.flatMap { it.attachments },
         onDownload = null,
         onRequestOriginal = null,
-        modifier = Modifier.fillMaxWidth(),
+        inWindow = true,
+        state = attachmentPreview,
     ) { openPreview ->
         AssistantExpandedPanel(
             expanded = true,

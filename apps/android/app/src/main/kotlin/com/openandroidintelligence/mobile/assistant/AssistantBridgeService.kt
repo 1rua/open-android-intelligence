@@ -22,7 +22,6 @@ import com.openandroidintelligence.conversation.assistant.decodeQuestionCommand
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.ComposerState
 import com.openandroidintelligence.conversation.model.GenerationState
-import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.ports.AttachmentContentSource
 import com.openandroidintelligence.conversation.ports.LocalAttachmentSelection
@@ -35,7 +34,6 @@ import com.openandroidintelligence.core.model.MAX_ASSISTANT_AUDIO_DURATION_MS
 import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import com.openandroidintelligence.mobile.RemoteRuntime
 import com.openandroidintelligence.mobile.diagnostics.RuntimeDiagnostics
-import com.openandroidintelligence.mobile.pickedAttachmentSelection
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.combine
 import java.io.ByteArrayInputStream
@@ -169,6 +167,7 @@ class AssistantBridgeService : Service() {
                 "attachment.remove" -> {
                     val draftId = b.getString("draftId") ?: error("DRAFT_ID_REQUIRED")
                     controller.removeAttachment(draftId)
+                    client.removeComposerPreview(draftId)
                 }
                 ASSISTANT_QUESTION_COMMAND -> {
                     val request = b.getString(ASSISTANT_QUESTION_PAYLOAD_KEY)?.let(::decodeQuestionCommand)
@@ -286,69 +285,12 @@ class AssistantBridgeService : Service() {
         )
     }
 
-    /**
-     * 文件附件：来自浮层的系统选择器，只带 URI 字符串。
-     *
-     * 不复制字节：同 UID + 持久化读授权让主进程直接读同一 URI，避免 8MB 级字节跨进程
-     * 传输，也避免在本进程再实现一套文件读取逻辑（`pickedAttachmentSelection` 已在
-     * app 模块里，含 `takePersistableUriPermission`）。
-     *
-     * 每个 URI 独立入草稿：某个文件读不出来只提示这一个，其余照常加入，不整批失败。
-     *
-     * **整批先登记再解析**：从「收到 URI」到「附件进草稿」之间有一段异步窗口
-     * （查 provider 元数据、加载缩略图）。用户选完立刻上滑时，交接若只看当前附件列表，
-     * 会在这段窗口里看到空列表并判定就绪；主进程接受、浮层关闭后解析结果才回来，
-     * 客户端已被移除，刚选的文件既没迁移也没有提示。登记之后
-     * `awaitHandoffAttachments` 会一直等到整批结束（有上限）。
-     */
-    private fun queueFileAttachments(client: Client, controller: WorkbenchController, b: Bundle) {
-        val uris = fileAttachmentUris(b.getStringArray("uris"), b.getInt("count", -1))
-            ?: error("ATTACHMENT_URIS_INVALID")
-        val targetRevision = controller.attachmentTargetRevision
-        // 按剩余槽位裁剪这一批：整批登记，整批释放，不留下永久挂起的计数。
-        val accepted = uris.take(controller.availableAttachmentSlots)
-        if (accepted.isEmpty()) {
-            publish(client, getString(UiR.string.assistant_bridge_attachment_limit_reached, MAX_COMPOSER_ATTACHMENTS))
-            return
-        }
-        controller.beginAttachmentImport(accepted.size)
-        jobs.launch {
-            var failures = 0
-            val dropped = uris.size - accepted.size
-            try {
-                for (raw in accepted) {
-                    val uri = runCatching { android.net.Uri.parse(raw) }.getOrNull()
-                    val selection = if (uri != null) {
-                        runCatching { withContext(Dispatchers.IO) { pickedAttachmentSelection(applicationContext, uri) } }.getOrNull()
-                    } else {
-                        null
-                    }
-                    if (selection == null) {
-                        failures++
-                        continue
-                    }
-                    withContext(Dispatchers.Main) {
-                        // 会话/控制器一旦变化就停止，剩余文件不再加入别人的草稿。
-                        if (clients[client.reply.binder] !== client || controllerFor(client) !== controller ||
-                            client.controller !== controller || controller.attachmentTargetRevision != targetRevision) return@withContext
-                        if (controller.availableAttachmentSlots == 0) return@withContext
-                        controller.addAttachment(selection)
-                    }
-                }
-            } finally {
-                controller.finishAttachmentImport(accepted.size)
-            }
-            withContext(Dispatchers.Main) {
-                val reason = when {
-                    failures > 0 && dropped > 0 -> getString(UiR.string.assistant_bridge_attachment_read_and_dropped_error, failures, dropped)
-                    failures > 0 -> getString(UiR.string.assistant_bridge_attachment_read_failed, failures)
-                    dropped > 0 -> getString(UiR.string.assistant_bridge_attachment_limit_partial_accepted, accepted.size)
-                    else -> null
-                }
-                if (clients[client.reply.binder] !== client || controllerFor(client) !== controller) return@withContext
-                if (reason != null) publish(client, reason)
-            }
-        }
+    private fun queueFileAttachments(client: Client, controller: WorkbenchController, body: Bundle) {
+        AssistantPickedAttachments(
+            context = applicationContext, jobs = jobs, client = client, controller = controller,
+            isCurrent = { clients[client.reply.binder] === client && controllerFor(client) === controller },
+            publish = { notice -> publish(client, notice) },
+        ).enqueue(body)
     }
 
     /**
@@ -558,6 +500,7 @@ class AssistantBridgeService : Service() {
         client.controller = null
         client.protectedReplyId = null
         client.protectedThreadId = null
+        client.clearComposerPreviews()
     }
 
     /**
@@ -587,6 +530,7 @@ class AssistantBridgeService : Service() {
         sendAssistantStateFrame(
             client.token, dto, entries, client.protectedReplyId, client.reply::send,
             workbenchState = state, attachmentSlotAvailable = controller?.let { it.availableAttachmentSlots > 0 },
+            composerPreview = client::composerPreview,
         ) {
             if (clients.remove(client.reply.binder, client)) releaseClient(client)
         }

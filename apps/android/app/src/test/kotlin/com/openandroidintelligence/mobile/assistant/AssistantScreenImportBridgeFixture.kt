@@ -11,6 +11,7 @@ import android.os.Messenger
 import android.os.ParcelFileDescriptor
 import com.openandroidintelligence.assistant.AssistantScreenImportIpc
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSION
+import com.openandroidintelligence.conversation.assistant.AssistantAttachmentPreviewFrame
 import com.openandroidintelligence.conversation.assistant.AssistantStateDto
 import com.openandroidintelligence.conversation.assistant.decodeState
 import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
@@ -27,18 +28,21 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ServiceController
 
 /** 使用真实助手桥接服务，账号与远端连接沿用运行时测试夹具。 */
-internal fun withAssistantScreenImportBridge(test: suspend AssistantScreenImportBridgeFixture.Bridge.() -> Unit) {
+internal fun withAssistantScreenImportBridge(
+    conversationId: String? = null,
+    test: suspend AssistantScreenImportBridgeFixture.Bridge.() -> Unit,
+) {
     val fixture = AssistantScreenImportBridgeFixture()
     fixture.setup()
     try {
-        runBlocking { fixture.withBridge(test) }
+        runBlocking { fixture.withBridge(conversationId, test) }
     } finally {
         fixture.teardown()
     }
 }
 
 internal class AssistantScreenImportBridgeFixture : RemoteRuntimeRedesignTestSupport() {
-    suspend fun withBridge(test: suspend Bridge.() -> Unit) {
+    suspend fun withBridge(conversationId: String?, test: suspend Bridge.() -> Unit) {
         openPrimary()
         val intent = Intent(context, AssistantBridgeService::class.java)
         val instance = AssistantBridgeService().also { it.runtimeForTest = runtime }
@@ -47,6 +51,11 @@ internal class AssistantScreenImportBridgeFixture : RemoteRuntimeRedesignTestSup
             val bridge = Bridge(Messenger(service.get().onBind(intent)), context.cacheDir)
             bridge.send("connect")
             bridge.await { bridge.state.sessionReady }
+            if (conversationId != null) {
+                val controller = requireNotNull(runtime.reattachAssistantSession(requireNotNull(bridge.state.sessionId)))
+                controller.openThread(conversationId)
+                bridge.await { bridge.state.activeThread == conversationId }
+            }
             test(bridge)
         } finally {
             service.destroy()
@@ -56,12 +65,16 @@ internal class AssistantScreenImportBridgeFixture : RemoteRuntimeRedesignTestSup
     class Bridge(private val commands: Messenger, private val cacheDir: File) {
         var state = AssistantStateDto(sessionReady = false)
             private set
+        var previews: Map<String, ByteArray> = emptyMap()
+            private set
         val results = mutableMapOf<String, AssistantScreenImportIpc.Result>()
         private var token: String? = null
         private val reply = Messenger(Handler(Looper.getMainLooper()) { message ->
             val body = message.data
             val frame = body.getString("state")?.let(::decodeState)
             if (frame != null) {
+                val ids = (frame.attachments + frame.timeline.flatMap { it.attachments }).map { it.draftId }.toSet()
+                previews = AssistantAttachmentPreviewFrame.read(body, ids)
                 state = frame
                 token = body.getString("token")
             } else {

@@ -1,21 +1,19 @@
 package com.openandroidintelligence.assistant
 
+import android.os.Bundle
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import com.openandroidintelligence.conversation.assistant.AssistantAttachmentPreviewFrame
 
 /**
  * 会话级本地缩略图存储：`localKey → 缩略图字节`。
  *
- * 为什么需要它：桥接协议 v2 不传附件字节。Binder 事务有约 1MB 的硬上限，圈选截图
- * 又属于屏幕内容，跨进程复制既不可靠也不必要。助理进程自己产生的缩略图（本进程圈选 /
- * 裁剪出的图片）就留在自己的内存里，按协议里的 `localKey` 取回；主进程发布回来的
- * 附件只有元数据，取不到预览时界面显示「预览不可用」，而不是伪造一张图。
+ * 圈选和拍照产生的预览按导入回执绑定草稿 ID。相册缩略图和远端确认图片按桥接帧中的
+ * 当前附件 ID 补入。原件与原始文件路径由既有的上传和归档流程管理。
  *
- * 生命周期：**进程内内存，随会话销毁**。宿主在会话开始时用
- * [rememberAssistantLocalPreviews] 创建，会话切换/结束时 [close]；不持久化、不跨进程、
- * 不会在下一个助理会话里复用上一个会话的屏幕内容。
+ * 生命周期：进程内内存，随会话结束清空，不持久化。
  *
  * 边界：
  * - 最多保留 [MAX_ENTRIES] 张缩略图、合计 [MAX_TOTAL_BYTES] 字节，超出按最近最少使用
@@ -94,9 +92,9 @@ internal class AssistantLocalPreviews : AutoCloseable {
     fun put(localKey: String, bytes: ByteArray?): Boolean {
         if (localKey.isBlank() || bytes == null || bytes.isEmpty()) return false
         if (bytes.size > MAX_TOTAL_BYTES) return false
-        val copy = bytes.copyOf()
         synchronized(lock) {
             if (closed) return false
+            val copy = bytes.copyOf()
             removeLocked(localKey)
             thumbnails[localKey] = copy
             totalBytes += copy.size
@@ -104,6 +102,20 @@ internal class AssistantLocalPreviews : AutoCloseable {
             revisionState.intValue++
         }
         return true
+    }
+
+    /** 只应用已通过版本和修订号检查的状态，撤销共享时也清理本进程副本。 */
+    fun syncFrame(body: Bundle, state: AssistantState, oldThread: String?, scopeChanged: Boolean, visible: Boolean) {
+        if (scopeChanged || !state.sessionReady || (oldThread != null && oldThread != state.activeThread)) clear()
+        if (!visible || !state.sessionReady || state.sessionId.isNullOrBlank() || body.getString("token").isNullOrBlank()) return
+        AssistantAttachmentPreviewFrame.read(body, state.imagePreviewIds()).forEach { (id, bytes) -> putSynced(id, bytes) }
+    }
+
+    /** 附件内容由 ID 标识，优先保留本进程生成的较清晰版本。 */
+    private fun putSynced(id: String, bytes: ByteArray) {
+        synchronized(lock) {
+            if (thumbnails[id] == null) put(id, bytes)
+        }
     }
 
     /**
@@ -152,6 +164,7 @@ internal class AssistantLocalPreviews : AutoCloseable {
     /** 清空全部缩略图与时长；存储仍可继续使用。 */
     fun clear() {
         synchronized(lock) {
+            if (thumbnails.isEmpty() && voiceDurations.isEmpty()) return
             thumbnails.values.forEach { it.fill(0) }
             thumbnails.clear()
             totalBytes = 0

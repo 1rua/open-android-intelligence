@@ -5,7 +5,7 @@ import com.openandroidintelligence.conversation.ports.AttachmentContentSource
 import com.openandroidintelligence.conversation.ports.LocalAttachmentSelection
 
 /** 跟随这一个内容源进入助手附件协调器，回传它生成的草稿 ID。 */
-internal class AssistantScreenImportSource(
+internal class AssistantAttachmentImportSource(
     content: AttachmentContentSource,
     val onPrepared: (String?) -> Unit,
 ) : AttachmentContentSource by content
@@ -16,14 +16,19 @@ internal fun assistantScreenImportSelection(
     onPrepared: (String?) -> Unit,
 ): LocalAttachmentSelection {
     check(bytes.take(PNG_SIGNATURE.size).toByteArray().contentEquals(PNG_SIGNATURE)) { "CONTENT_TYPE_INVALID" }
+    val preview = AssistantImageThumbnail.fromScreen(bytes)
     val content = AttachmentContentSource.fromWriter { output ->
         try { output.write(bytes) } finally { bytes.fill(0) }
     }
     return LocalAttachmentSelection(
         filename = safeScreenFilename(requestedName),
         mediaType = "image/png",
-        contentSource = AssistantScreenImportSource(content) { draftId ->
-            if (draftId == null) bytes.fill(0)
+        previewBytes = preview,
+        contentSource = AssistantAttachmentImportSource(content) { draftId ->
+            if (draftId == null) {
+                bytes.fill(0)
+                preview?.fill(0)
+            }
             onPrepared(draftId)
         },
         recoverAfterRestart = false,
