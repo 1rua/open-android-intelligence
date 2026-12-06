@@ -39,6 +39,7 @@ internal class AssistantSelectionResult internal constructor(
     private val png: ByteArray,
     val widthPx: Int,
     val heightPx: Int,
+    val previewStored: Boolean,
 ) {
     /** PNG 字节数；宿主可据此判断是否超过发送管道上限。 */
     val byteSize: Int get() = png.size
@@ -241,11 +242,11 @@ private fun Bitmap.toSelectionResult(
         if (!isRecycled) recycle()
     }
     if (bytes == null || bytes.isEmpty()) return null
-    previews.put(localKey, bytes)
     return AssistantSelectionResult(
         localKey = localKey,
         png = bytes,
         widthPx = width,
         heightPx = height,
+        previewStored = previews.put(localKey, bytes),
     )
 }

@@ -1,10 +1,12 @@
 package com.openandroidintelligence.assistant
 
+import com.openandroidintelligence.conversation.assistant.AssistantAttachmentDto
 import com.openandroidintelligence.conversation.assistant.AssistantStateDto
 import com.openandroidintelligence.conversation.assistant.encodeState
 import com.openandroidintelligence.conversation.assistant.toAssistantDto
 import com.openandroidintelligence.conversation.model.FileChangeEntry
 import com.openandroidintelligence.conversation.model.FileChangeKind
+import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -33,6 +35,19 @@ class AssistantStateJsonTest {
         assertTrue(state.isGenerating)
         assertEquals("new-turn", state.generationId)
         assertNull(parsed("""{"version":2,"generation":"RUNNING"}""").generationId)
+    }
+
+    @Test fun publishedAttachmentSlotControlsSelectionEvenWithNoVisibleDrafts() {
+        val frame = AssistantStateDto(sessionReady = true, attachmentSlotAvailable = false)
+        assertFalse(parsed(encodeState(frame)).canAddAttachment)
+        assertTrue(parsed(encodeState(frame.copy(attachmentSlotAvailable = true))).canAddAttachment)
+    }
+
+    @Test fun legacyFrameUsesVisibleAttachmentCountForSelection() {
+        val attachments = List(MAX_COMPOSER_ATTACHMENTS) { AssistantAttachmentDto(draftId = "draft-$it") }
+        val frame = AssistantStateDto(sessionReady = true, attachments = attachments)
+        assertFalse(parsed(encodeState(frame)).canAddAttachment)
+        assertTrue(parsed(encodeState(frame.copy(attachments = attachments.dropLast(1)))).canAddAttachment)
     }
 
     @Test fun publishedFileChangesKeepTheirGenerationAndExplicitEmptyDiff() {

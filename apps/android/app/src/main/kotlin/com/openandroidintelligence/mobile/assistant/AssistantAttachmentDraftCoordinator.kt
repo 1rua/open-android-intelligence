@@ -28,6 +28,16 @@ internal class AssistantAttachmentDraftCoordinator(
         delegate.restoredDrafts().filter { it.id.value in ownedIds }
 
     override suspend fun prepare(selection: LocalAttachmentSelection): AttachmentDraft {
+        val screen = selection.contentSource as? AssistantScreenImportSource
+        var preparedId: String? = null
+        try {
+            return prepareOwned(selection).also { preparedId = it.id.value }
+        } finally {
+            screen?.onPrepared?.invoke(preparedId)
+        }
+    }
+
+    private suspend fun prepareOwned(selection: LocalAttachmentSelection): AttachmentDraft {
         synchronized(this) { check(!closed) { "ASSISTANT_ATTACHMENTS_CLOSED" } }
         val draft = delegate.prepare(selection.copy(recoverAfterRestart = false))
         val retained = synchronized(this) {

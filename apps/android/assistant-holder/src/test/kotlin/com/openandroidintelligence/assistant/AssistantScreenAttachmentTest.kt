@@ -67,7 +67,7 @@ class AssistantScreenAttachmentTest {
                             data = Bundle().apply {
                                 putInt("version", ASSISTANT_BRIDGE_VERSION)
                                 putString("token", "test-session")
-                                putString("state", """{"version":$ASSISTANT_BRIDGE_VERSION,"revision":1,"connected":$connected}""")
+                                putString("state", """{"version":$ASSISTANT_BRIDGE_VERSION,"revision":1,"connected":$connected,"sessionId":"test-session"}""")
                             }
                         },
                     )

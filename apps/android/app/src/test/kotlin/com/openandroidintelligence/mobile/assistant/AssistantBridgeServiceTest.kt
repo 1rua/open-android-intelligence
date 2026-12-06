@@ -1,6 +1,7 @@
 package com.openandroidintelligence.mobile.assistant
 
 import android.app.Application
+import android.graphics.Color
 import android.os.DeadObjectException
 import android.os.Message
 import android.os.Parcel
@@ -14,6 +15,7 @@ import com.openandroidintelligence.conversation.assistant.AssistantSendReceiptDt
 import com.openandroidintelligence.conversation.assistant.AssistantStateDto
 import com.openandroidintelligence.conversation.assistant.AssistantWireBudget
 import com.openandroidintelligence.conversation.assistant.decodeState
+import com.openandroidintelligence.conversation.assistant.decodeTimeline
 import com.openandroidintelligence.conversation.assistant.toAssistantDto
 import com.openandroidintelligence.conversation.assistant.toDto
 import com.openandroidintelligence.conversation.model.AgentQuestionAction
@@ -37,19 +39,58 @@ import com.openandroidintelligence.conversation.model.TimelineAttachment
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import com.openandroidintelligence.conversation.state.WorkbenchUiState
+import com.openandroidintelligence.mobile.OpenAndroidIntelligenceApplication
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 /** 验证助理状态帧投影与发送失败时的处理。 */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class AssistantBridgeServiceTest {
+
+    @Test
+    @Config(sdk = [34], application = OpenAndroidIntelligenceApplication::class)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun sameNameScreenImportsReturnTheirOwnDraftIds() = withAssistantScreenImportBridge {
+        val first = importPng("request-first", png("first", Color.RED), expectedCount = 1)
+        val second = importPng("request-second", png("second", Color.BLUE), expectedCount = 2)
+
+        assertNotEquals(first, second)
+        assertEquals(listOf(first, second), state.attachments.map { it.draftId })
+        assertEquals(listOf("assist-screen.png", "assist-screen.png"), state.attachments.map { it.filename })
+    }
+
+    @Test
+    @Config(sdk = [34], application = OpenAndroidIntelligenceApplication::class)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun invalidScreenImportReturnsFailureForItsRequestAndAddsNoDraft() = withAssistantScreenImportBridge {
+        sendScreen("invalid-image", invalidPng())
+        await { "invalid-image" in results }
+
+        assertNull(results.getValue("invalid-image").draftId)
+        assertTrue(state.attachments.isEmpty())
+        importPng("valid-image", png("valid", Color.BLUE), expectedCount = 1)
+    }
+
+    @Test
+    @Config(sdk = [34], application = OpenAndroidIntelligenceApplication::class)
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun screenImportRejectedWhenAnotherImportTakesTheLastSlotReceivesFailure() = withAssistantScreenImportBridge {
+        val draftsAtCapacity = fillLastSlotWhileReadingScreen()
+        // 同时验证槽位拒绝提示，确保本次成功读到了图片字节。
+        val limitNotice = "每条消息最多添加 $MAX_COMPOSER_ATTACHMENTS 个附件"
+        await { "screen-waiting" in results && state.notice?.message?.startsWith(limitNotice) == true }
+        assertNull(results.getValue("screen-waiting").draftId)
+        assertEquals(draftsAtCapacity, state.attachments.map { it.draftId })
+    }
 
     @Test fun `只为当前会话投影可重试的事件订阅失败`() {
         val failure = ConversationStreamFailure("thread-a", ConversationFailure(ConversationFailureOrigin.LOCAL_TRANSPORT),
@@ -142,6 +183,26 @@ class AssistantBridgeServiceTest {
         assertTrue(dto.isImage)
         assertEquals("draft-1", dto.localKey)
         assertEquals(AttachmentLocalState.FAILED.name, dto.localState)
+    }
+
+    @Test fun stateFrameSendsOnlyEditableAttachmentWhileKeepingTheSubmittedImageInTimeline() {
+        val drafts = List(MAX_COMPOSER_ATTACHMENTS) { imageDraft("draft-$it") }
+        val submitted = drafts.dropLast(1)
+        val sentImage = submitted.first()
+        val row = TimelineEntry("local_message", "user", "", true, 1L, true, null,
+            attachments = listOf(TimelineAttachment(sentImage.id.value, sentImage.filename, sentImage.mediaType)))
+        val state = WorkbenchUiState(attachments = drafts, submittedAttachmentIds = submitted.map { it.id.value }.toSet())
+
+        val (first, retry) = sendStateWithFallback(
+            AssistantStateDto(sessionReady = true), listOf(row), null,
+            workbenchState = state, attachmentSlotAvailable = false,
+        ).map { it.decodeStateFrame() }
+
+        listOf(first, retry).forEach { frame ->
+            assertEquals(listOf(drafts.last().id.value), frame.attachments.map { it.draftId })
+            assertEquals(false, frame.attachmentSlotAvailable)
+        }
+        assertEquals(listOf(sentImage.id.value), decodeTimeline(first).single().attachments.map { it.draftId })
     }
 
     @Test fun timelineAttachmentIsNotAnImageForAudioMediaTypes() {
@@ -268,7 +329,7 @@ class AssistantBridgeServiceTest {
         }
     }
 
-    @Test fun 在线但未共享时首帧和补发帧均省略时间线问卷及补丁() {
+    @Test fun 在线但未共享时首帧和补发帧均省略会话内容与附件名额() {
         val state = AssistantStateDto(
             connected = true, sessionReady = false, sessionId = "assistant-session", canRetryTimeline = true,
             questionNavigationEpoch = 4L, agentQuestions = listOf(question("conversation")),
@@ -276,7 +337,11 @@ class AssistantBridgeServiceTest {
         )
         val entries = listOf(replyEntry())
 
-        val frames = sendStateWithFallback(state, entries, entries.single().key)
+        val frames = sendStateWithFallback(
+            state, entries, entries.single().key,
+            workbenchState = WorkbenchUiState(attachments = listOf(imageDraft("private-draft"))),
+            attachmentSlotAvailable = false,
+        )
 
         frames.map { it.decodeStateFrame() }.forEach { frame ->
             assertTrue(frame.connected)
@@ -289,6 +354,8 @@ class AssistantBridgeServiceTest {
             assertFalse(frame.agentQuestionsTruncated)
             assertNull(frame.questionNavigationEpoch)
             assertTrue(frame.turnFileChangesByGeneration.isEmpty())
+            assertTrue(frame.attachments.isEmpty())
+            assertNull(frame.attachmentSlotAvailable)
         }
     }
 
@@ -353,12 +420,27 @@ class AssistantBridgeServiceTest {
         AgentQuestionForm(questions = listOf(AgentQuestionItem("item", "Confirm conversation"))), requestedAt = 1L, canSubmit = true,
     )
 
-    private fun sendStateWithFallback(state: AssistantStateDto, entries: List<TimelineEntry>, protectedReplyId: String?): List<Message> {
+    private fun imageDraft(id: String) = AttachmentDraft(
+        AttachmentDraftId(id), "assist-screen.png", "image/png", 1, "0".repeat(64), AttachmentState.VERIFIED,
+    )
+
+    private fun sendStateWithFallback(
+        state: AssistantStateDto,
+        entries: List<TimelineEntry>,
+        protectedReplyId: String?,
+        workbenchState: WorkbenchUiState? = null,
+        attachmentSlotAvailable: Boolean? = null,
+    ): List<Message> {
         val frames = mutableListOf<Message>()
-        sendAssistantStateFrame(TOKEN, state, entries, protectedReplyId, send = {
-            frames += it
-            if (frames.size == 1) throw TransactionTooLargeException()
-        }) { error("容量受限不能移除客户端") }
+        sendAssistantStateFrame(
+            TOKEN, state, entries, protectedReplyId,
+            send = {
+                frames += it
+                if (frames.size == 1) throw TransactionTooLargeException()
+            },
+            workbenchState = workbenchState,
+            attachmentSlotAvailable = attachmentSlotAvailable,
+        ) { error("容量受限不能移除客户端") }
 
         assertEquals(2, frames.size)
         frames.forEach { frame ->

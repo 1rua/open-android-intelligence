@@ -421,14 +421,14 @@ sealed interface VerifiedConversationEvent {
         val generationId: String? = null,
         val failure: ConversationFailure? = null,
     ) : VerifiedConversationEvent
-
     data class GenerationCancelled(
         override val eventId: String,
         override val occurredAt: Long,
         val generationId: String,
         val conversationId: ConversationId? = null,
+        /** 本机确认附件消息尚未派发时，按该消息身份恢复草稿。 */
+        val undispatchedAttachmentClientId: ClientMessageId? = null,
     ) : VerifiedConversationEvent
-
     data class CommandResult(
         override val eventId: String,
         override val occurredAt: Long,

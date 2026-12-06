@@ -142,8 +142,10 @@ class AcpPromptInteropTest {
     @Test fun `加载期间停止当前轮次后只派发已排队的下一条`() = runTest {
         val loaded = CompletableDeferred<Unit>()
         val host = Host("opencode").apply { sessionLoadReady = loaded }
-        val repository = repository(host)
-        val first = async { repository.submitMessage(resumed, OutgoingMessage(ClientMessageId("cancel-me"), "取消这条")) }
+        val events = mutableListOf<VerifiedConversationEvent>()
+        val repository = repository(host, onEvent = { events += it })
+        val clientId = ClientMessageId("cancel-me")
+        val first = async { repository.submitMessage(resumed, OutgoingMessage(clientId, "取消这条", listOf("draft"))) }
         try {
             runCurrent()
             assertEquals(listOf("initialize", "session/load"), host.sessionRequests)
@@ -154,6 +156,9 @@ class AcpPromptInteropTest {
             val next = OutgoingMessage(ClientMessageId("queued"), "保留这条", delivery = MessageDeliveryMode.QUEUE)
             assertEquals(MessageDeliveryMode.QUEUE, repository.submitMessage(resumed, next).delivery)
             assertEquals(CancelGenerationOutcome.CANCELLED, repository.cancelGeneration(resumed, generation, "cancel").outcome)
+            val undispatched = events.filterIsInstance<VerifiedConversationEvent.GenerationCancelled>()
+                .mapNotNull { it.undispatchedAttachmentClientId }
+            assertEquals(listOf(clientId), undispatched)
             loaded.complete(Unit)
             runCurrent()
 

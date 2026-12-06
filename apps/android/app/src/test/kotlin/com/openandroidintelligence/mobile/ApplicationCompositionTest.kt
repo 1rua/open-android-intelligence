@@ -1,14 +1,22 @@
 package com.openandroidintelligence.mobile
 
+import android.app.Application
 import android.content.Context
+import android.webkit.WebView
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.kernel.DeveloperTrustMode
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowApplication
+import org.robolectric.shadows.ShadowWebView
 
 /**
  * 组合根装配事实（条目 2-5 / 2-12）：
@@ -42,5 +50,44 @@ class ApplicationCompositionTest {
         // Full 装配真实运行时；Play 保持分发策略禁止动态插件。
         assertEquals(BuildConfig.ALLOW_RUNTIME_PLUGINS, app.pluginRuntimesWired)
         assertEquals(app.pluginRuntimesWired, environment.pluginRuntimesWired)
+    }
+
+    @Test
+    @Config(sdk = [31, 34], application = Application::class, shadows = [WebViewSuffixShadow::class])
+    fun assistantProcessesUseDistinctWebViewDirectoriesDuringApplicationAttach() {
+        val base = context
+        val session = "${base.packageName}:assistant_session"
+        val keeper = "${base.packageName}:assistant_keeper"
+        try {
+            attachInProcess(base, base.packageName)
+            assertEquals(emptyList<String>(), WebViewSuffixShadow.suffixes)
+            attachInProcess(base, session)
+            attachInProcess(base, keeper)
+            assertEquals(listOf(session, keeper), WebViewSuffixShadow.suffixes)
+        } finally {
+            ShadowApplication.setProcessName(base.packageName)
+            WebViewSuffixShadow.suffixes.clear()
+        }
+    }
+
+    private fun attachInProcess(base: Context, processName: String) {
+        ShadowApplication.setProcessName(processName)
+        val application = OpenAndroidIntelligenceApplication()
+        shadowOf(application).callAttach(base)
+        assertSame(base, application.baseContext)
+    }
+}
+
+// 仅替换平台边界，记录生产启动入口实际设置的目录后缀。
+@Implements(WebView::class)
+class WebViewSuffixShadow : ShadowWebView() {
+    companion object {
+        val suffixes = mutableListOf<String>()
+
+        @Implementation(minSdk = 28)
+        @JvmStatic
+        fun setDataDirectorySuffix(suffix: String) {
+            suffixes.add(suffix)
+        }
     }
 }

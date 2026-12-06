@@ -1,0 +1,169 @@
+package com.openandroidintelligence.mobile.assistant
+
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.Message
+import android.os.Messenger
+import android.os.ParcelFileDescriptor
+import com.openandroidintelligence.assistant.AssistantScreenImportIpc
+import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSION
+import com.openandroidintelligence.conversation.assistant.AssistantStateDto
+import com.openandroidintelligence.conversation.assistant.decodeState
+import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestSupport
+import java.io.File
+import java.io.FileDescriptor
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ServiceController
+
+/** 使用真实助手桥接服务，账号与远端连接沿用运行时测试夹具。 */
+internal fun withAssistantScreenImportBridge(test: suspend AssistantScreenImportBridgeFixture.Bridge.() -> Unit) {
+    val fixture = AssistantScreenImportBridgeFixture()
+    fixture.setup()
+    try {
+        runBlocking { fixture.withBridge(test) }
+    } finally {
+        fixture.teardown()
+    }
+}
+
+internal class AssistantScreenImportBridgeFixture : RemoteRuntimeRedesignTestSupport() {
+    suspend fun withBridge(test: suspend Bridge.() -> Unit) {
+        openPrimary()
+        val intent = Intent(context, AssistantBridgeService::class.java)
+        val instance = AssistantBridgeService().also { it.runtimeForTest = runtime }
+        val service = ServiceController.of(instance, intent).create()
+        try {
+            val bridge = Bridge(Messenger(service.get().onBind(intent)), context.cacheDir)
+            bridge.send("connect")
+            bridge.await { bridge.state.sessionReady }
+            test(bridge)
+        } finally {
+            service.destroy()
+        }
+    }
+
+    class Bridge(private val commands: Messenger, private val cacheDir: File) {
+        var state = AssistantStateDto(sessionReady = false)
+            private set
+        val results = mutableMapOf<String, AssistantScreenImportIpc.Result>()
+        private var token: String? = null
+        private val reply = Messenger(Handler(Looper.getMainLooper()) { message ->
+            val body = message.data
+            val frame = body.getString("state")?.let(::decodeState)
+            if (frame != null) {
+                state = frame
+                token = body.getString("token")
+            } else {
+                val result = AssistantScreenImportIpc.readResult(body, token, state.sessionId)
+                result?.let { results[it.request.requestId] = it }
+            }
+            true
+        })
+
+        fun png(name: String, color: Int): File {
+            val bitmap = Bitmap.createBitmap(24, 24, Bitmap.Config.ARGB_8888).apply { eraseColor(color) }
+            return try {
+                cacheDir.resolve("screen-$name.png").apply {
+                    outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+                }
+            } finally {
+                bitmap.recycle()
+            }
+        }
+
+        fun invalidPng(): File = cacheDir.resolve("not-a-screenshot").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+
+        suspend fun importPng(requestId: String, file: File, expectedCount: Int): String {
+            sendScreen(requestId, file)
+            await { requestId in results && state.attachments.size == expectedCount }
+            // 真实草稿列表给出 ID。回执必须指向这次新增的草稿，不能指向之前同名的图片。
+            val expected = state.attachments.last().draftId
+            assertEquals(expected, results.getValue(requestId).draftId)
+            return expected
+        }
+
+        suspend fun await(predicate: () -> Boolean) = withTimeout(5_000L) {
+            while (!predicate()) {
+                shadowOf(Looper.getMainLooper()).idle()
+                delay(10L)
+            }
+        }
+
+        suspend fun fillLastSlotWhileReadingScreen(): List<String> {
+            val file = png("slot-race", Color.BLUE)
+            repeat(MAX_COMPOSER_ATTACHMENTS - 1) { index ->
+                importPng("existing-$index", file, expectedCount = index + 1)
+            }
+            await { state.attachmentSlotAvailable == true }
+
+            val paused = PausedScreenRead(file)
+            try {
+                sendScreen("screen-waiting", paused, file.length().toInt())
+                await { paused.readStarted }
+                importPng("slot-winner", file, expectedCount = MAX_COMPOSER_ATTACHMENTS)
+                assertEquals(false, state.attachmentSlotAvailable)
+                return state.attachments.map { it.draftId }
+            } finally {
+                paused.allowRead()
+            }
+        }
+
+        fun sendScreen(requestId: String, file: File) = sendScreen(
+            requestId, ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY), file.length().toInt(),
+        )
+
+        private fun sendScreen(requestId: String, content: ParcelFileDescriptor, size: Int) {
+            val request = AssistantScreenImportIpc.Request(requestId, requireNotNull(state.sessionId))
+            send(AssistantScreenImportIpc.COMMAND) {
+                AssistantScreenImportIpc.writeRequest(this, request)
+                putParcelable("content", content)
+                putInt("size", size)
+                putString("filename", FILENAME)
+            }
+        }
+
+        fun send(command: String, fill: Bundle.() -> Unit = {}) {
+            commands.send(Message.obtain().apply {
+                replyTo = reply
+                data = Bundle().apply {
+                    putInt("version", ASSISTANT_BRIDGE_VERSION)
+                    putString("command", command)
+                    putString("token", token)
+                    fill()
+                }
+            })
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+    }
+
+    /** 仅暂停截图管道读端，让另一次真实导入先占用最后一个槽位。 */
+    private class PausedScreenRead(file: File) :
+        ParcelFileDescriptor(ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)) {
+        private val reading = CountDownLatch(1)
+        private val ready = CountDownLatch(1)
+        val readStarted: Boolean get() = reading.count == 0L
+
+        fun allowRead() = ready.countDown()
+
+        override fun getFileDescriptor(): FileDescriptor {
+            reading.countDown()
+            check(ready.await(8, TimeUnit.SECONDS)) { "SCREEN_READ_NOT_RELEASED" }
+            return super.getFileDescriptor()
+        }
+    }
+
+    private companion object {
+        const val FILENAME = "assist-screen.png"
+    }
+}

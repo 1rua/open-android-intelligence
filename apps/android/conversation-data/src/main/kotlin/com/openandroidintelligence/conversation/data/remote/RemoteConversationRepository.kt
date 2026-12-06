@@ -53,6 +53,9 @@ class RemoteConversationRepository(
         val attemptId: String,
     ) {
         var generation = requestGeneration
+        var cancelledBeforeDispatch = false
+        fun undispatchedAttachmentClientId(): ClientMessageId? =
+            message.clientMessageId.takeIf { cancelledBeforeDispatch && message.attachmentIds.isNotEmpty() }
         fun eventId(phase: String, client: ClientMessageId = message.clientMessageId) = "$phase:${client.value}:$attemptId"
     }
     private val pending = ConcurrentHashMap<String, LinkedHashMap<String, PendingTurn>>()
@@ -646,18 +649,16 @@ class RemoteConversationRepository(
         submitMessage(activeConversationId() ?: throw RemoteSessionException("CONVERSATION_REQUIRED"), message)
     override suspend fun submitMessage(conversationId: String, message: OutgoingMessage): MessageAcceptance {
         current()
-        ensureFollow(conversationId)
+        message.ensureSubmissionFollow { ensureFollow(conversationId) }
         if (message.delivery == MessageDeliveryMode.STEER) return steerMessage(conversationId, message)
         if (message.delivery == MessageDeliveryMode.QUEUE) {
             val queuedResult = withSessionLock(conversationId) {
                 val target = projection(conversationId)
                 val busy = synchronized(target) { target.generationState in setOf(GenerationState.RUNNING, GenerationState.QUEUED) }
                 if (!busy) return@withSessionLock null
-                val queue = held.computeIfAbsent(conversationId) { linkedMapOf() }
-                synchronized(queue) { queue[message.clientMessageId.value] = message.copy(delivery = MessageDeliveryMode.NORMAL) }
-                publish(conversationId, VerifiedConversationEvent.PendingDeliveryUpdated("queue:${message.clientMessageId.value}", clock(),
-                    PendingDelivery(message.clientMessageId, ConversationId(conversationId), message.text, message.attachmentIds.size, PendingDeliveryState.QUEUED)))
-                MessageAcceptance(message.clientMessageId.value, message.clientMessageId.value, delivery = MessageDeliveryMode.QUEUE, authoritative = false)
+                val admission = message.enqueueIn(held.computeIfAbsent(conversationId) { linkedMapOf() })
+                publish(conversationId, message.queueAdmission(conversationId, clock()))
+                admission
             }
             if (queuedResult != null) return queuedResult
         }
@@ -665,13 +666,14 @@ class RemoteConversationRepository(
             if (message.text.isNotEmpty()) add(obj("type" to "text", "text" to message.text))
             message.attachmentIds.forEach { draftId ->
                 try { addAll(attachmentContent(conversationId, draftId)) }
-                catch (cancelled: CancellationException) { throw cancelled }
-                catch (failure: RemoteRpcException) {
-                    throw java.io.IOException("REMOTE_ATTACHMENT_MESSAGE_NOT_SENT:${failure.code}", failure)
+                catch (failure: RemoteSessionException) {
+                    throw failure.asUnsentAttachmentMessage()
                 }
-                catch (failure: java.io.IOException) {
-                    // 尚未调用 prompt；附件未知不能伪装成消息已发，也不能使下一次创建新附件。
-                    throw java.io.IOException("REMOTE_ATTACHMENT_MESSAGE_NOT_SENT:${failure.message}", failure)
+                catch (failure: RemoteRpcException) {
+                    throw failure.asUnsentAttachmentMessage()
+                }
+                catch (failure: IOException) {
+                    throw failure.asUnsentAttachmentMessage()
                 }
             }
         }
@@ -838,7 +840,7 @@ class RemoteConversationRepository(
             if (entry === unacceptedTurn) return@forEach
             if (terminal.state == GenerationState.CANCELLED) {
                 publish(id, VerifiedConversationEvent.GenerationCancelled(entry.eventId("cancelled"), terminal.occurredAt,
-                    terminal.generationId, ConversationId(id)))
+                    terminal.generationId, ConversationId(id), entry.undispatchedAttachmentClientId()))
                 return@forEach
             }
             val status = when (terminal.state) {
@@ -891,13 +893,10 @@ class RemoteConversationRepository(
     override suspend fun pendingDeliveries(conversationId: String): List<PendingDelivery> = held[conversationId]?.let { queue ->
         synchronized(queue) { queue.values.map { PendingDelivery(it.clientMessageId, ConversationId(conversationId), it.text, it.attachmentIds.size, PendingDeliveryState.QUEUED) } }
     }.orEmpty()
-    override suspend fun retryPendingDeliveries(conversationId: String) {
-        // 附件准备会挂起；同会话的其他触发者必须等队首建立任务后再判断是否继续。
-        deliveryLocks.computeIfAbsent(conversationId) { Mutex() }.withLock {
-            if (projection(conversationId).generationState in setOf(GenerationState.RUNNING, GenerationState.QUEUED, GenerationState.OUTCOME_UNKNOWN)) return@withLock
-            val queue = held[conversationId] ?: return@withLock
-            val next = synchronized(queue) { queue.entries.firstOrNull()?.also { queue.remove(it.key) }?.value } ?: return@withLock
-            submitMessage(conversationId, next)
+    override suspend fun retryPendingDeliveries(conversationId: String) = deliveryLocks.computeIfAbsent(conversationId) { Mutex() }.withLock {
+        val queue = held[conversationId] ?: return@withLock
+        drainRemoteDeliveryQueue(conversationId, queue, { projection(conversationId).generationState }, ::submitMessage) {
+            publish(conversationId, it.toEvent(clock()))
         }
     }
     override suspend fun retryAllPendingDeliveries() { held.keys.toList().forEach { retryPendingDeliveries(it) } }
@@ -960,6 +959,7 @@ class RemoteConversationRepository(
             val preparing = synchronized(turns) {
                 turns.values.firstOrNull { it.awaitingDispatch && it.generation == active }
             } ?: return@withSessionLock false
+            preparing.cancelledBeforeDispatch = true
             preparing.identityReady.complete(IdentityResolution.TURN_ENDED)
             synchronized(target) { target.finishSubmission(active, GenerationState.CANCELLED, null, clock()) }
                 .forEach { publish(id, it) }

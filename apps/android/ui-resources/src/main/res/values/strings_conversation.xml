@@ -366,7 +366,6 @@
     <string name="conv_md_task_incomplete">未完成</string>
     <string name="conv_md_action_copy_code_cd">复制代码</string>
     <string name="conv_md_toast_link_open_failed">无法打开链接</string>
-    <string name="conv_md_math_unavailable_cd">公式渲染不可用</string>
 
     <!-- 12. 状态视图与错误提示 (StateViews) -->
     <string name="conv_state_fallback_content">暂时无法取得内容。请检查连接后重试；若持续失败，请检查 Gateway 服务。</string>

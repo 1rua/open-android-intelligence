@@ -230,13 +230,12 @@ class WorkbenchPendingAttachmentSwitchTest {
             runCurrent()
             assertEquals(expected, controller.state.value.attachments.single())
             assertEquals("A 尚未发送的附件问题", controller.state.value.draft)
+            val clientId = requireNotNull(controller.enqueueDraft())
             controller.sendDraft()
-            controller.sendDraft()
-            val clientId = (controller.state.value.timeline as Loadable.Ready).value
-                .single { it.isUser }.clientMessageId
             runCurrent()
 
             if (outcome != AttachmentState.VERIFIED) {
+                assertAttachmentReturnedToComposer(controller.state.value, clientId, original.id)
                 assertTrue("失败或取消的附件不能提交", repository.submissions.isEmpty())
                 if (retryAfterReturn) {
                     controller.retryAttachment(original.id.value)
@@ -260,7 +259,7 @@ class WorkbenchPendingAttachmentSwitchTest {
             runCurrent()
             val (threadId, message) = repository.submissions.single()
             assertEquals("conv_a", threadId)
-            assertEquals(clientId, message.clientMessageId)
+            assertEquals(clientId, message.clientMessageId.value)
             assertEquals("A 尚未发送的附件问题", message.text)
             assertEquals(listOf("remote_photo_a"), message.attachmentIds)
             controller.openThread("conv_b")
@@ -274,6 +273,12 @@ class WorkbenchPendingAttachmentSwitchTest {
         } finally {
             controller.cancel()
         }
+    }
+
+    private fun assertAttachmentReturnedToComposer(state: WorkbenchUiState, clientId: String, draftId: AttachmentDraftId) {
+        val visible = (state.displayedTimeline as? Loadable.Ready)?.value.orEmpty()
+        assertTrue(visible.none { it.clientMessageId?.value == clientId })
+        assertEquals(listOf(draftId), state.composerAttachments.map { it.id })
     }
 
     private fun TestScope.verifyFrozenUploadStartsInItsOriginalConversation(fromBlank: Boolean,

@@ -3,8 +3,9 @@ package com.openandroidintelligence.mobile.assistant
 import android.app.Service
 import android.content.Intent
 import android.os.*
+import android.util.Log
+import com.openandroidintelligence.assistant.AssistantScreenImportIpc
 import com.openandroidintelligence.ui.resources.R as UiR
-import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_ALLOWED_KEYS
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_BRIDGE_VERSION
 import com.openandroidintelligence.conversation.assistant.ASSISTANT_HANDOFF_RESULT_TIMEOUT_MILLIS
 import com.openandroidintelligence.conversation.assistant.AssistantSendReceiptDto
@@ -38,6 +39,7 @@ import com.openandroidintelligence.mobile.pickedAttachmentSelection
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.combine
 import java.io.ByteArrayInputStream
+import java.io.IOException
 import java.util.UUID
 import com.openandroidintelligence.mobile.assistant.AssistantBridgeClientState as Client
 
@@ -64,9 +66,9 @@ class AssistantBridgeService : Service() {
         val reply = message.replyTo ?: return@Handler true
         val b = message.data
         // 协议字段封闭：未知字段整条丢弃，不能把新字段误当成旧语义执行。
-        if (b.getInt("version") != ASSISTANT_BRIDGE_VERSION ||
-            b.keySet().any { it !in ALLOWED_KEYS }) return@Handler true
         val command = b.getString("command") ?: return@Handler true
+        if (b.getInt("version") != ASSISTANT_BRIDGE_VERSION ||
+            !AssistantScreenImportIpc.allowsRequestKeys(command, b)) return@Handler true
         if (command == "connect") {
             if (clients.size >= MAX_CLIENTS && !clients.containsKey(reply.binder)) return@Handler true
             val account = runtime.accountRuntime.account.value
@@ -188,7 +190,7 @@ class AssistantBridgeService : Service() {
                     "submission" -> controller.retryPendingSubmissions()
                     else -> error("RETRY_TARGET_INVALID")
                 }
-                "screen" -> readScreenAttachment(client, controller, b)
+                AssistantScreenImportIpc.COMMAND -> readScreenAttachment(client, controller, b)
                 "voice" -> readVoiceAttachment(client, controller, b)
                 "attachment" -> queueFileAttachments(client, controller, b)
                 else -> error("IPC_COMMAND_UNSUPPORTED")
@@ -199,37 +201,51 @@ class AssistantBridgeService : Service() {
         return null
     }
 
-    /** 屏幕圈选 PNG：与 v1 相同的读取/校验路径，写进 v2 的普通附件通道。 */
-    private fun readScreenAttachment(client: Client, controller: WorkbenchController, b: Bundle) {
-        val fd = b.parcelFileDescriptor("content") ?: error("CONTENT_REQUIRED")
-        val size = b.getInt("size")
-        if (size !in 1..MAX_SCREEN_ATTACHMENT_BYTES) { fd.close(); error("CONTENT_TOO_LARGE") }
-        // 展示文件名由助手进程给出：圈选与拍照都走这条命令，硬编码会让两张附件同名。
-        // 只接受安全形状（非空、无路径分隔符、长度受限），其余回落到圈选默认名 ——
-        // 这个名字会出现在附件卡与相册里，不能把任意字符串直接塞进去。
-        val requested = b.getString("filename").orEmpty()
-        val filename = requested.takeIf {
-            it.isNotBlank() && it.length <= MAX_ATTACHMENT_FILENAME_CHARS &&
-                '/' !in it && '\\' !in it && it.none { ch -> ch.isISOControl() }
-        } ?: SCREEN_ATTACHMENT_FILENAME
+    private fun readScreenAttachment(client: Client, controller: WorkbenchController, body: Bundle) {
+        val request = AssistantScreenImportIpc.readRequest(body)
+        val fd = body.parcelFileDescriptor("content")
+        if (request == null || request.sessionId != client.sessionToken) {
+            fd?.close()
+            return
+        }
+        val onPrepared = screenImportReply(client, controller, request)
+        if (fd == null) {
+            onPrepared(null)
+            error("CONTENT_REQUIRED")
+        }
+        val size = body.getInt("size")
+        if (size !in 1..AssistantScreenImportIpc.MAX_CONTENT_BYTES) {
+            fd.close()
+            onPrepared(null)
+            error("CONTENT_TOO_LARGE")
+        }
+        val filename = body.getString("filename")
         enqueueAttachmentRead(client, controller, fd, size, "屏幕附件无法读取，请重新圈选",
-            build = { bytes ->
-                check(bytes.take(PNG_SIGNATURE.size).toByteArray().contentEquals(PNG_SIGNATURE)) { "CONTENT_TYPE_INVALID" }
-                LocalAttachmentSelection(
-                    filename = filename,
-                    mediaType = "image/png",
-                    // 与 v1 一致：暂存消费完这批字节后立即清零本地副本。
-                    contentSource = AttachmentContentSource.fromWriter { output ->
-                        try { output.write(bytes) } finally { bytes.fill(0) }
-                    },
-                    recoverAfterRestart = false,
-                )
-            },
-            consume = { target, selection, _ ->
-                target.addAttachment(selection)
+            build = { assistantScreenImportSelection(filename, it, onPrepared) },
+            consume = { target, selection, bytes ->
+                if (!target.addAttachment(selection)) {
+                    bytes.fill(0)
+                    onPrepared(null)
+                }
                 null
             },
+            onReadFailed = { onPrepared(null) },
         )
+    }
+
+    private fun screenImportReply(client: Client, controller: WorkbenchController, request: AssistantScreenImportIpc.Request): (String?) -> Unit {
+        val token = client.token
+        return { draftId ->
+            handler.post {
+                if (clients[client.reply.binder] !== client || client.token != token ||
+                    client.sessionToken != request.sessionId || controllerFor(client) !== controller) return@post
+                try {
+                    client.reply.send(AssistantScreenImportIpc.resultMessage(request, token, draftId))
+                } catch (failure: RemoteException) {
+                    Log.w("AssistantBridge", "助手未收到截图导入结果", failure)
+                }
+            }
+        }
     }
 
     /**
@@ -336,13 +352,8 @@ class AssistantBridgeService : Service() {
     }
 
     /**
-     * 读取有限字节，确认客户端/账号/会话均未变化后交给 [consume]。
-     *
-     * 10 秒看门狗防止读端挂死；读取失败、长度不符或作用域已变化时丢弃字节并提示，
-     * 绝不错写进别人的会话。
-     *
-     * 字节归属：[build] 成功后字节归返回的选择所有（由内容源或草稿消费），调用方
-     * 不再清零；只有读取失败或作用域变化时才由这里清零。
+     * 在 IO 线程读取有长度限制的附件，十秒未读完即关闭管道。
+     * 作用域检查通过后，[consume] 接管读出的内容，提前拒绝时负责清零。
      */
     private fun enqueueAttachmentRead(
         client: Client,
@@ -352,6 +363,7 @@ class AssistantBridgeService : Service() {
         failureNotice: String,
         build: (ByteArray) -> LocalAttachmentSelection,
         consume: suspend (WorkbenchController, LocalAttachmentSelection, ByteArray) -> String?,
+        onReadFailed: () -> Unit = {},
     ) {
         jobs.launch(Dispatchers.IO) {
             var bytes: ByteArray? = null
@@ -359,22 +371,7 @@ class AssistantBridgeService : Service() {
             val watchdog = Runnable { runCatching { fd.close() } }
             handler.postDelayed(watchdog, ATTACHMENT_READ_TIMEOUT_MILLIS)
             try {
-                val content = ParcelFileDescriptor.AutoCloseInputStream(fd).use { stream ->
-                    val buffer = ByteArray(size)
-                    var offset = 0
-                    try {
-                        while (offset < size) {
-                            val count = stream.read(buffer, offset, size - offset)
-                            check(count > 0) { "CONTENT_LENGTH_MISMATCH" }
-                            offset += count
-                        }
-                        check(stream.read() == -1) { "CONTENT_LENGTH_MISMATCH" }
-                        buffer
-                    } catch (cause: Throwable) {
-                        buffer.fill(0)
-                        throw cause
-                    }
-                }
+                val content = readAssistantAttachmentBytes(fd, size)
                 bytes = content
                 val selection = build(content)
                 withContext(Dispatchers.Main) {
@@ -387,16 +384,25 @@ class AssistantBridgeService : Service() {
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
-                withContext(Dispatchers.Main) {
-                    if (clients[client.reply.binder] === client && controllerFor(client) === controller) publish(client, failureNotice)
-                }
+            } catch (failure: IOException) {
+                publishAttachmentReadFailure(client, controller, failureNotice, onReadFailed, failure)
+            } catch (failure: IllegalStateException) {
+                publishAttachmentReadFailure(client, controller, failureNotice, onReadFailed, failure)
             } finally {
                 handler.removeCallbacks(watchdog)
                 runCatching { fd.close() }
                 if (!handedOff) bytes?.fill(0)
             }
         }
+    }
+
+    private suspend fun publishAttachmentReadFailure(
+        client: Client, controller: WorkbenchController, notice: String, onReadFailed: () -> Unit, failure: Exception,
+    ) = withContext(Dispatchers.Main) {
+        if (clients[client.reply.binder] !== client || controllerFor(client) !== controller) return@withContext
+        Log.w("AssistantBridge", "助理附件导入失败", failure)
+        onReadFailed()
+        publish(client, notice)
     }
 
     /** 重发沿用已有请求代次，独立协程负责等待附件并准备交接。 */
@@ -574,13 +580,14 @@ class AssistantBridgeService : Service() {
     private fun publish(client: Client, error: String? = null) {
         val access = runtime.assistantAccess()
         val controller = controllerFor(client, access)
-        val shared = controller != null
         val state = controller?.state?.value
         val retired = client.identity?.let { it != access.identity } == true
-        val connected = access.connected && !retired
         val entries = visibleTimeline(client, state)
-        val dto = buildAssistantState(client, state, shared, retired, connected, error)
-        sendAssistantStateFrame(client.token, dto, entries, client.protectedReplyId, client.reply::send) {
+        val dto = buildAssistantState(client, state, controller != null, retired, access.connected && !retired, error)
+        sendAssistantStateFrame(
+            client.token, dto, entries, client.protectedReplyId, client.reply::send,
+            workbenchState = state, attachmentSlotAvailable = controller?.let { it.availableAttachmentSlots > 0 },
+        ) {
             if (clients.remove(client.reply.binder, client)) releaseClient(client)
         }
     }
@@ -625,7 +632,6 @@ class AssistantBridgeService : Service() {
             turnFileChangesByGeneration = state?.turnFileChangesByGeneration.orEmpty()
                 .mapValues { (_, summary) -> summary.toAssistantDto() },
             recentLiveTurnFileChangeGenerationIds = state?.recentLiveTurnFileChangeGenerationIds.orEmpty(),
-            attachments = if (shared) state?.attachments.orEmpty().map { it.toAssistantDto() } else emptyList(),
             notice = notice,
             appearance = appearance.toAssistantDto(),
             // 交接结果随状态帧下发：浮层据此决定打开主 App 还是保留自己。
@@ -694,14 +700,7 @@ class AssistantBridgeService : Service() {
     private companion object {
         const val MAX_CLIENTS = 4
         const val MAX_DRAFT_CHARS = 50_000
-        const val MAX_SCREEN_ATTACHMENT_BYTES = 8 * 1024 * 1024
         const val ATTACHMENT_READ_TIMEOUT_MILLIS = 10_000L
-        /** 附件展示文件名的长度上限；超出按默认名处理，不把任意长串塞进附件卡。 */
-        const val MAX_ATTACHMENT_FILENAME_CHARS = 120
-        /** 圈选附件的默认展示文件名；助手进程未给名字时使用。 */
-        const val SCREEN_ATTACHMENT_FILENAME = "assist-screen.png"
-        val PNG_SIGNATURE = byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10)
-        val ALLOWED_KEYS = ASSISTANT_BRIDGE_ALLOWED_KEYS
     }
 }
 

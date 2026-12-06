@@ -17,7 +17,7 @@ authorization: 2026-10-21 用户直接要求修复移动端对话 Markdown 渲�
 - **不替换渲染引擎**：继续使用项目自研的 Markdown 解析器 + Compose 视图，不引入 Markwon/CommonMark
   等第三方 Markdown 引擎；公式排版用本地 KaTeX（见 §4.4）。
 - **不联网**：公式 WebView 只能读 `assets/katex/`，禁止任何网络请求与 URL 跳转。
-- **不伪造状态**：公式失败必须显示原始 LaTeX 与「公式渲染不可用」描述，绝不留白或假装成功。
+- **失败兜底**：公式排版不可用时，界面直接显示完整 LaTeX 原文。
 - **保持既有守卫**：`noVpnSurfaceCheck` 等静态门禁、`MaterialTokenGuardTest` 与全部既有 Compose 测试继续通过。
 
 ## 2. 现状诊断
@@ -108,9 +108,10 @@ authorization: 2026-10-21 用户直接要求修复移动端对话 Markdown 渲�
 
 - **离线 KaTeX 0.16.22**（MIT）：`katex.min.js`、`katex.min.css`、20 个 woff2、LICENSE、
   带逐文件 SHA256 的 README，共约 548 KiB；`loadDataWithBaseURL("file:///android_asset/katex/", …)`。
+  应用启动时按进程隔离 WebView 数据目录，主进程使用默认目录。
 - **安全**：`blockNetworkLoads=true`、`allowFileAccess=false`、`allowContentAccess=false`、
   `allowFileAccessFromFileURLs=false`、`allowUniversalAccessFromFileURLs=false`（assets 在关闭
-  文件访问后仍可读）、全部 URL 跳转拦截、不注册 `JavascriptInterface`、`trust:false`；
+  文件访问后仍可读）、全部 URL 跳转拦截、不注册 `JavascriptInterface`、`trust` 回调一律拒绝外部访问；
   LaTeX 源码经 JS 字符串转义后注入。
 - **尺寸协议**：Kotlin 用 `evaluateJavascript` 主动测量，页面回传
   `nw,nh,sw,sh,failed`；字体加载完成后（`document.fonts.ready`）再测一次。
@@ -118,10 +119,10 @@ authorization: 2026-10-21 用户直接要求修复移动端对话 Markdown 渲�
 - **单位约定**：WebView 必须 `useWideViewPort=true` 让 `initial-scale=1` 生效，此时
   1 CSS px = 1dp；`buildKaTeXHtml` 收 CSS px（= 物理 px / density），测量结果乘 density 得物理 px。
   关闭 wide viewport 会让页面被整体缩到 1/density（实测 0.381），公式比正文小一半以上。
-- **深浅色**：公式颜色取 `MaterialTheme.colorScheme.onSurface`、错误色取 `error`，
-  背景透明；主题变化时重建 WebView，尺寸缓存不失效。
-- **失败兜底**：4 秒内测不到尺寸或 KaTeX 初始化失败 → 等宽字体显示原始 LaTeX +
-  「公式渲染不可用」，块级额外显示一行说明。
+- **深浅色**：公式颜色取 `MaterialTheme.colorScheme.onSurface`，背景透明；
+  主题变化时重建 WebView，尺寸缓存不失效。
+- **失败兜底**：WebView 创建失败、KaTeX 初始化或排版失败、4 秒内测不到尺寸时，直接显示等宽 LaTeX 原文。
+  行内公式收回公式占位，源码随正文换行。
 
 ### 4.5 单条消息复制（`workbench/MessageTimeline.kt`）
 
@@ -141,7 +142,7 @@ authorization: 2026-10-21 用户直接要求修复移动端对话 Markdown 渲�
 | 验收项 | 自动化 | 设备实机 |
 |---|---|---|
 | 链接可点击、打开系统浏览器 | `MarkdownInlineTest`：链接注解存在、回调触发、scheme 白名单 | 点击 OpenAI/自动链接/裸链均跳到 Chrome |
-| 行内与块级公式 | `MarkdownMathTest`（HTML、转义、颜色、缓存、尺寸解析）+ Robolectric 冒烟 | 浅色/深色截图，字号与正文一致 |
+| 行内与块级公式 | `MarkdownMathTest`（HTML、转义、缓存、尺寸解析）及不可用和超时兜底测试 | 主 App 与系统助手同时显示行内公式、积分和矩阵 |
 | 任务列表 | `MarkdownParserNestedTest` 状态与层级；`MarkdownInteractionComposeTest` 复选框语义 | 勾选/未勾选图标、删除线 |
 | 嵌套列表 | `MarkdownParserNestedTest` 2/4 空格、编号重启、流式前缀 | 三级缩进逐级 +16dp，有序子项对齐 |
 | 多级引用 | `MarkdownParserNestedTest` 三层引用、引用内代码围栏 | 三条级联竖线、无裸露 `>` |
