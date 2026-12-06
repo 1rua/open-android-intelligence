@@ -36,6 +36,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class, qualifiers = "zh-rCN-w360dp-h640dp-160dpi")
@@ -127,6 +128,7 @@ class NotificationAppPickerMotionAndLayoutTest {
 
     @Test
     @Config(qualifiers = "en-w320dp-h640dp-160dpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun `窄屏英文大字模式下批量操作胶囊分别换行且不截断`() {
         val mail = InstalledNotificationApp(packageId = "com.example.mail", label = "Mail")
         compose.setContent {
@@ -163,9 +165,11 @@ class NotificationAppPickerMotionAndLayoutTest {
         val layout = layouts.single()
         val detail = "size=${layout.size} paragraph=${layout.multiParagraph.width}x${layout.multiParagraph.height} " +
             "lines=${layout.lineCount} overflowW=${layout.didOverflowWidth} overflowH=${layout.didOverflowHeight}"
+        assertEquals("全部字符应完整可见: $text ($detail)", text.length, layout.getLineEnd(layout.lineCount - 1, visibleEnd = true))
         assertFalse("文案不应发生视觉溢出: $text ($detail)", layout.hasVisualOverflow)
         for (line in 0 until layout.lineCount) {
             assertFalse("文案第 $line 行不应被省略截断: $text ($detail)", layout.isLineEllipsized(line))
+            assertTrue("文案第 $line 行右缘不应超出容器: $text ($detail)", layout.getLineRight(line) <= layout.size.width + 1f)
         }
     }
 
