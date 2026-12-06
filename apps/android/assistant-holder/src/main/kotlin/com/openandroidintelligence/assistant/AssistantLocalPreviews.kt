@@ -6,6 +6,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import com.openandroidintelligence.conversation.assistant.AssistantAttachmentPreviewFrame
+import com.openandroidintelligence.conversation.assistant.AssistantWireBudget
 
 /**
  * 会话级本地缩略图存储：`localKey → 缩略图字节`。
@@ -221,10 +222,10 @@ internal class AssistantLocalPreviews : AutoCloseable {
     internal companion object {
         private const val PENDING_SCREEN_PREFIX = "screen-import/"
 
-        /** 最多保留的缩略图数量：一屏多的历史足够，不会随会话无限增长。 */
-        const val MAX_ENTRIES = 16
+        /** 条数上界沿用时间线窗口，图片本身仍受原有总字节预算约束。 */
+        const val MAX_ENTRIES = AssistantWireBudget.MAX_ENTRIES
 
-        /** 缩略图总预算：4MB 足够十几张压缩小图，又不会在系统助理进程里留下大块内存。 */
+        /** 缩略图总预算固定为 4 MiB，避免系统助理进程堆内存随历史增长。 */
         const val MAX_TOTAL_BYTES = 4 * 1024 * 1024
     }
 }

@@ -771,19 +771,14 @@ interface ConversationMirrorStore {
     suspend fun wipeForLocalAccountRemoval(scope: MirrorScope)
 }
 
-/**
- * The generation identity the Gateway has actually told us about.
- *
- * Cancellation needs a real `generationId`, and the phone may only use one the
- * server issued. Until an event carries it there is nothing to cancel, and the
- * UI must say so rather than invent an id or pretend the stop succeeded.
- */
-/** 同一次来源更新中的轮次身份和状态，界面不得从两个独立流拼接终态。 */
+/** 同帧发布宿主轮次身份与状态。停止只使用宿主已签发的轮次身份。 */
 data class GenerationSnapshot(
     val generationId: String?,
     val state: GenerationState,
     val conversationId: String? = null,
     val failure: ConversationFailure? = null,
+    /** 宿主已核实当前会话没有活跃轮次；默认空闲和仓储解绑都缺少这个事实。 */
+    val idleConfirmed: Boolean = false,
 )
 
 interface GenerationTracker {

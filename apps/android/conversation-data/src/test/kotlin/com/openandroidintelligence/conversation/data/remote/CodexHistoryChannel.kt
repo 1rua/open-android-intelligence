@@ -18,7 +18,7 @@ import org.junit.Assert.assertEquals
 
 internal const val CODEX_HISTORY_TEST_THREAD = "fixture-thread"
 
-internal class CodexHistoryChannel(generation: Long = 1L, private val history: (JsonValue) -> JsonValue) : RemoteRpcChannel {
+internal class CodexHistoryChannel(generation: Long = 1L, private val history: suspend (JsonValue) -> JsonValue) : RemoteRpcChannel {
     override val scope = RemoteRpcConnectionScope("https://remote.example", "account", "host", "client", "channel", generation)
     override val capabilities = setOf("codex.appserver.v1")
     override val events = MutableSharedFlow<RemoteRpcEvent>()
@@ -28,6 +28,11 @@ internal class CodexHistoryChannel(generation: Long = 1L, private val history: (
     suspend fun emitItem(item: JsonValue, completed: Boolean = true) {
         val method = if (completed) "item/completed" else "item/started"
         val frame = obj("method" to method, "params" to obj("threadId" to CODEX_HISTORY_TEST_THREAD, "item" to item))
+        events.emit(RemoteRpcEvent("codex.app.frame", obj("streamId" to streamId, "frame" to frame)))
+    }
+
+    suspend fun emitTurnStarted(turnId: String) {
+        val frame = obj("method" to "turn/started", "params" to obj("threadId" to CODEX_HISTORY_TEST_THREAD, "turn" to obj("id" to turnId)))
         events.emit(RemoteRpcEvent("codex.app.frame", obj("streamId" to streamId, "frame" to frame)))
     }
 

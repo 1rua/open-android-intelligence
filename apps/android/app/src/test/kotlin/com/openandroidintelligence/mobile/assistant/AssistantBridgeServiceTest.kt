@@ -123,8 +123,10 @@ class AssistantBridgeServiceTest {
     @Test
     @Config(sdk = [34], application = OpenAndroidIntelligenceApplication::class)
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun quickSendWaitsForTheFullPickerBatch() = verifyQuickSendWaitsForTheFullPickerBatch()
-
+    fun quickSendWaitsForAttachments() {
+        verifyQuickSendWaitsForTheFullPickerBatch()
+        verifyQuickSendWaitsForScreenPipe()
+    }
     @Test
     @Config(sdk = [34], application = OpenAndroidIntelligenceApplication::class)
     fun stopWithoutActiveGenerationKeepsTheAssistantReadyToSend() = withAssistantScreenImportBridge(local(MAIN_SESSION)) {

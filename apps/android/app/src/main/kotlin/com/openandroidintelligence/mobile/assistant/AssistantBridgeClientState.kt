@@ -37,7 +37,7 @@ internal class AssistantBridgeClientState(
 
     /** 选择批次、失败回执和等待中的发送都由这一助手会话持有。 */
     var attachmentIntentRevision = 0L
-    var lastPickerFailure: PickerImportFailure? = null
+    var lastAttachmentImportFailure: AssistantAttachmentImportFailure? = null
     var pendingAttachmentSend: Job? = null
 
     private val composerPreviews = linkedMapOf<String, ByteArray>()
@@ -85,4 +85,4 @@ internal class AssistantBridgeClientState(
     }
 }
 
-internal class PickerImportFailure(val notice: String)
+internal class AssistantAttachmentImportFailure(val notice: String)

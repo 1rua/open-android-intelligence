@@ -19,7 +19,6 @@ import com.openandroidintelligence.conversation.workbench.MAX_IMAGE_PREVIEW_DECO
 import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** Compose 测试钩子：按稳定标签断言根节点。 */
@@ -39,8 +38,23 @@ internal class AssistantSelectionResult internal constructor(
     private val png: ByteArray,
     val widthPx: Int,
     val heightPx: Int,
-    val previewStored: Boolean,
+    private var thumbnail: ByteArray?,
 ) {
+    var previewStored: Boolean = false
+        private set
+
+    /** 恢复到界面协程后再写预览，避免已取消的圈选留在临时键中。 */
+    fun storePreview(writer: AssistantLocalPreviews.SelectionWriter) {
+        val bytes = thumbnail ?: return
+        previewStored = writer.put(localKey, bytes)
+        discardThumbnail()
+    }
+
+    private fun discardThumbnail() {
+        thumbnail?.takeUnless { it === png }?.fill(0)
+        thumbnail = null
+    }
+
     /** PNG 字节数；宿主可据此判断是否超过发送管道上限。 */
     val byteSize: Int get() = png.size
 
@@ -51,6 +65,7 @@ internal class AssistantSelectionResult internal constructor(
     fun writePngTo(output: OutputStream) = output.write(png)
 
     fun wipe() {
+        discardThumbnail()
         png.fill(0)
     }
 }
@@ -68,8 +83,7 @@ internal class AssistantSelectionResult internal constructor(
  *    绝不伪造一张截图；[capturing] 为 true 时显示“正在截取屏幕…”。
  * 2. **确认后才裁剪**：拖动只产生草稿选区，用户按下“确认选区”才做事；
  *    自由圈选与矩形圈选走各自的裁剪函数，只保留用户框住/圈住的像素。
- * 3. **裁剪与编码在后台线程**：缩略图按确认时取得的会话代次写入；回到主线程后，仍属于
- *    当前会话的结果才交给宿主。
+ * 3. **裁剪与编码在后台线程**：完成后回到界面线程核对会话代次，再写入预览并通知宿主。
  * 4. **失败不冒充提交**：裁剪返回 null（选区退化、位图已回收、画布未测量）或编码
  *    失败时保持圈选层打开，并通过 [onCropRejected] 让宿主给出提示，绝不回调
  *    [onSelectionReady]。
@@ -97,6 +111,7 @@ internal fun AssistantSelectionStage(
     modifier: Modifier = Modifier,
     capturing: Boolean = false,
     onCropRejected: () -> Unit = {},
+    beginPreparation: (() -> AutoCloseable)? = null,
 ) {
     // 已回收的位图不能再解码/裁剪：按“没有截图”处理，而不是让 overlay 拿到一张假图。
     val source = screenshot?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
@@ -113,7 +128,7 @@ internal fun AssistantSelectionStage(
     val currentPreviews by rememberUpdatedState(previews)
 
     /** 统一确认路径：裁剪 + PNG 编码在后台线程，结果回到主线程再交付。 */
-    fun confirm(build: (Bitmap, Float, Float, AssistantLocalPreviews.SelectionWriter) -> AssistantSelectionResult?) {
+    fun confirm(build: (Bitmap, Float, Float) -> AssistantSelectionResult?) {
         if (confirming) return
         val bitmap = source ?: return
         // 画布尺寸在按下时刻读取：之后即使 overlay 重新测量，这一次确认也使用同一个坐标系。
@@ -121,17 +136,16 @@ internal fun AssistantSelectionStage(
         val canvasHeight = canvasSize.height.toFloat()
         val writer = currentPreviews.selectionWriter()
         confirming = true
-        scope.launch {
-            val result = encodeCurrentSelection(writer) { build(bitmap, canvasWidth, canvasHeight, writer) }
+        scope.launchPreparingScreen(beginPreparation) {
+            val result = encodeCurrentSelection(writer) { build(bitmap, canvasWidth, canvasHeight) }
             confirming = false
-            if (!writer.isCurrent()) return@launch
-            if (result != null) emitReady(result) else emitRejected()
+            if (result != null) emitReady(result) else if (writer.isCurrent()) emitRejected()
         }
     }
 
     ScreenSelectionOverlay(
         onCropConfirmed = { left, top, right, bottom ->
-            confirm { bitmap, canvasWidth, canvasHeight, writer ->
+            confirm { bitmap, canvasWidth, canvasHeight ->
                 createAssistantSelection(
                     source = bitmap,
                     left = left,
@@ -141,19 +155,17 @@ internal fun AssistantSelectionStage(
                     canvasWidth = canvasWidth,
                     canvasHeight = canvasHeight,
                     localKey = localKey,
-                    writer = writer,
                 )
             }
         },
         onFreehandConfirmed = { points ->
-            confirm { bitmap, canvasWidth, canvasHeight, writer ->
+            confirm { bitmap, canvasWidth, canvasHeight ->
                 createAssistantFreehandSelection(
                     source = bitmap,
                     points = points,
                     canvasWidth = canvasWidth,
                     canvasHeight = canvasHeight,
                     localKey = localKey,
-                    writer = writer,
                 )
             }
         },
@@ -183,7 +195,7 @@ internal fun createAssistantSelection(
     canvasWidth: Float,
     canvasHeight: Float,
     localKey: String,
-    writer: AssistantLocalPreviews.SelectionWriter,
+    writer: AssistantLocalPreviews.SelectionWriter? = null,
 ): AssistantSelectionResult? {
     val cropped = cropAssistantSelection(
         source = source,
@@ -194,7 +206,7 @@ internal fun createAssistantSelection(
         canvasWidth = canvasWidth,
         canvasHeight = canvasHeight,
     ) ?: return null
-    return cropped.toSelectionResult(localKey, writer)
+    return cropped.toSelectionResult(localKey)?.also { result -> writer?.let(result::storePreview) }
 }
 
 /**
@@ -208,7 +220,7 @@ internal fun createAssistantFreehandSelection(
     canvasWidth: Float,
     canvasHeight: Float,
     localKey: String,
-    writer: AssistantLocalPreviews.SelectionWriter,
+    writer: AssistantLocalPreviews.SelectionWriter? = null,
 ): AssistantSelectionResult? {
     val cropped = cropAssistantFreehand(
         source = source,
@@ -216,19 +228,16 @@ internal fun createAssistantFreehandSelection(
         canvasWidth = canvasWidth,
         canvasHeight = canvasHeight,
     ) ?: return null
-    return cropped.toSelectionResult(localKey, writer)
+    return cropped.toSelectionResult(localKey)?.also { result -> writer?.let(result::storePreview) }
 }
 
 /**
- * 把裁剪结果编码成 PNG 并写入本地预览；临时位图在编码后立即回收。
+ * 把裁剪结果编码成 PNG 并准备缩略图，临时位图在编码后立即回收。
  *
  * 预览写入失败时保留已编码的附件。后台统一由 [encodeCurrentSelection] 检查会话代次，
  * 过期的产物在交给宿主前清零。
  */
-private fun Bitmap.toSelectionResult(
-    localKey: String,
-    writer: AssistantLocalPreviews.SelectionWriter,
-): AssistantSelectionResult? {
+private fun Bitmap.toSelectionResult(localKey: String): AssistantSelectionResult? {
     val width = width
     val height = height
     try {
@@ -242,7 +251,7 @@ private fun Bitmap.toSelectionResult(
             png = bytes,
             widthPx = width,
             heightPx = height,
-            previewStored = storeSelectionPreview(writer, localKey, bytes),
+            thumbnail = bytes.takeIf { it.size <= MAX_IMAGE_PREVIEW_DECODE_BYTES } ?: encodeLargeSelectionPreview(this),
         )
     } catch (failure: IllegalArgumentException) {
         AssistantDiagnostics.screenshot("selection-encode-failed", failure.javaClass.simpleName)
@@ -251,12 +260,6 @@ private fun Bitmap.toSelectionResult(
         // 裁剪结果是独立位图，不影响调用方持有的系统截图。
         recycle()
     }
-}
-
-private fun Bitmap.storeSelectionPreview(writer: AssistantLocalPreviews.SelectionWriter, key: String, original: ByteArray): Boolean {
-    if (original.size <= MAX_IMAGE_PREVIEW_DECODE_BYTES) return writer.put(key, original)
-    val scaled = encodeLargeSelectionPreview(this) ?: return false
-    return try { writer.put(key, scaled) } finally { scaled.fill(0) }
 }
 
 /** 取消或换会话时释放还没有交给宿主的 PNG。 */
@@ -268,6 +271,7 @@ internal suspend fun encodeCurrentSelection(
     try {
         withContext(Dispatchers.Default) { if (writer.isCurrent()) encoded = encode() }
         if (!writer.isCurrent()) return null
+        encoded?.storePreview(writer)
         return encoded.also { encoded = null }
     } finally {
         encoded?.wipe()

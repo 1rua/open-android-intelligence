@@ -60,7 +60,7 @@ internal class AssistantDraftSend(
             val error = when {
                 !current.connected -> AssistantHandoffReasons.notConnected(context)
                 target.selectionChanged(client, controller) -> context.getString(UiR.string.assistant_attachment_add_to_draft_failed)
-                target.failure !== client.lastPickerFailure -> client.lastPickerFailure?.notice
+                target.failure !== client.lastAttachmentImportFailure -> client.lastAttachmentImportFailure?.notice
                 !ready -> context.getString(UiR.string.conv_composer_attachment_preparing)
                 else -> null
             }
@@ -84,7 +84,7 @@ internal class AssistantDraftSend(
 /** 延后发送期间只接纳点击时同一会话、同一批选择和同一份草稿。 */
 private data class PendingAssistantAttachmentSend(
     val sessionId: String?,
-    val failure: PickerImportFailure?,
+    val failure: AssistantAttachmentImportFailure?,
     private val attachmentRevision: Long,
     private val attachmentIntentRevision: Long,
     private val draft: String,
@@ -95,7 +95,7 @@ private data class PendingAssistantAttachmentSend(
 
     companion object {
         fun capture(client: AssistantBridgeClientState, controller: WorkbenchController) = PendingAssistantAttachmentSend(
-            client.sessionToken, client.lastPickerFailure, controller.attachmentTargetRevision, client.attachmentIntentRevision,
+            client.sessionToken, client.lastAttachmentImportFailure, controller.attachmentTargetRevision, client.attachmentIntentRevision,
             controller.state.value.draft,
         )
     }

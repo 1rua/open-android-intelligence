@@ -252,6 +252,7 @@ private fun BoxScope.AssistantSessionStageRouter(
             screenshot = selection.bitmap,
             previews = previews,
             localKey = SCREEN_SELECTION_LOCAL_KEY,
+            beginPreparation = client.screenPreparation::begin,
             onSelectionReady = { result ->
                 onSelectionReady(result)
                 onFinishSelection()
@@ -397,6 +398,7 @@ private fun AssistantFrozenSceneMount(
         },
         onExitFrozen = onExitFrozen,
         acceptsNewSelection = state.canAddAttachment,
+        beginPreparation = client.screenPreparation::begin,
     )
 }
 

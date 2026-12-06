@@ -29,3 +29,23 @@ internal class RemoteGenerationState {
         current.value = value
     }
 }
+
+/** 首屏活动信息只随当前读取更新，后续分页和迟到的并发读取不参与判断。 */
+internal class RemoteIdleHistory {
+    private var latestRead = 0L
+    var confirmed = false
+        private set
+
+    fun begin(cursor: String?): Long? = if (cursor == null) ++latestRead else null
+
+    fun apply(read: Long?, history: RemoteHistoryPage) {
+        if (read != latestRead) return
+        confirmed = history.activityKnown && history.revision != null && history.activeGenerationId == null
+    }
+}
+
+internal fun RemoteTimelineProjection.generationSnapshot(conversationId: String): GenerationSnapshot {
+    val turnId = generationId
+    return GenerationSnapshot(turnId, generationState, conversationId, turnId?.let(::terminal)?.failure,
+        idleConfirmed = turnId == null && generationState == GenerationState.IDLE && idleHistory.confirmed)
+}

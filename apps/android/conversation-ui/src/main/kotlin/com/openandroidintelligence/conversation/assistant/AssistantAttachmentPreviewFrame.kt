@@ -1,13 +1,15 @@
 package com.openandroidintelligence.conversation.assistant
 
 import android.os.Bundle
+import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
 import com.openandroidintelligence.conversation.state.TimelineEntry
 
 /** 状态帧中的可选缩略图，按同一帧公布的附件 ID 定位。 */
 object AssistantAttachmentPreviewFrame {
     const val MAX_THUMBNAIL_BYTES = 12 * 1024
     private const val MAX_FRAME_BYTES = 128 * 1024
-    private const val MAX_IMAGES = 16
+    // 同一帧可以带两条满附件消息的小图，密集图片仍按字节预算裁剪。
+    private const val MAX_IMAGES = MAX_COMPOSER_ATTACHMENTS * 2
     private const val MAX_ID_CHARS = 256
     private const val PREVIEWS_KEY = "attachmentPreviews"
 

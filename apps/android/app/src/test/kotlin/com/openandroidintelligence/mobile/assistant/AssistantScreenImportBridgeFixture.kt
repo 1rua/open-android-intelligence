@@ -15,6 +15,8 @@ import com.openandroidintelligence.conversation.assistant.AssistantAttachmentPre
 import com.openandroidintelligence.conversation.assistant.AssistantStateDto
 import com.openandroidintelligence.conversation.assistant.decodeState
 import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.MAIN_SESSION
+import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.local
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestSupport
 import java.io.File
 import java.io.FileDescriptor
@@ -24,6 +26,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ServiceController
 
@@ -39,6 +43,23 @@ internal fun withAssistantScreenImportBridge(
     } finally {
         fixture.teardown()
     }
+}
+
+internal fun verifyQuickSendWaitsForScreenPipe() = withAssistantScreenImportBridge(local(MAIN_SESSION)) {
+    send("presence") { putBoolean("visible", true) }
+    withPausedScreenRead("slow-screen", png("slow-screen", Color.BLUE)) {
+        send("send") {
+            putString("text", "圈选图片随正文发送")
+            putString("sendRequestId", "send-screen")
+        }
+        assertNull(state.sendReceipt)
+        assertTrue(state.attachments.isEmpty())
+    }
+    await { state.sendReceipt?.requestId == "send-screen" }
+    val clientId = requireNotNull(state.sendReceipt?.clientMessageId)
+    val sent = frames.first { frame -> frame.state.timeline.any { it.clientMessageId == clientId } }
+    val attachment = sent.state.timeline.single { it.clientMessageId == clientId }.attachments.single()
+    assertTrue(attachment.draftId in sent.previewIds)
 }
 
 internal class AssistantScreenImportBridgeFixture : RemoteRuntimeRedesignTestSupport() {
@@ -129,6 +150,17 @@ internal class AssistantScreenImportBridgeFixture : RemoteRuntimeRedesignTestSup
                 importPng("slot-winner", file, expectedCount = MAX_COMPOSER_ATTACHMENTS)
                 assertEquals(false, state.attachmentSlotAvailable)
                 return state.attachments.map { it.draftId }
+            } finally {
+                paused.allowRead()
+            }
+        }
+
+        suspend fun withPausedScreenRead(requestId: String, file: File, whileReading: () -> Unit) {
+            val paused = PausedScreenRead(file)
+            try {
+                sendScreen(requestId, paused, file.length().toInt())
+                await { paused.readStarted }
+                whileReading()
             } finally {
                 paused.allowRead()
             }

@@ -46,7 +46,6 @@ import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import kotlin.math.abs
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 /** Compose 测试钩子：手势层与轨迹层分开打标签。 */
 internal object AssistantLiveSelectionTags {
@@ -90,6 +89,7 @@ internal fun AssistantLiveSelectionSurface(
     enabled: Boolean = true,
     exclusionRects: () -> List<Rect> = { emptyList() },
     onRejected: () -> Unit = {},
+    beginPreparation: (() -> AutoCloseable)? = null,
 ) {
     val source = screenshot.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 } ?: return
     val image = remember(source) { source.asImageBitmap() }
@@ -155,7 +155,7 @@ internal fun AssistantLiveSelectionSurface(
         val writer = currentPreviews.selectionWriter()
         val key = liveSelectionLocalKey(localKey, committedCount)
         confirming = true
-        scope.launch {
+        scope.launchPreparingScreen(beginPreparation) { preparation ->
             val result = encodeCurrentSelection(writer) {
                 createAssistantFreehandSelection(
                     source = source,
@@ -163,7 +163,6 @@ internal fun AssistantLiveSelectionSurface(
                     canvasWidth = width,
                     canvasHeight = height,
                     localKey = key,
-                    writer = writer,
                 )
             }
             confirming = false
@@ -171,11 +170,12 @@ internal fun AssistantLiveSelectionSurface(
                 // 裁剪判定的退化在采样阶段已经拦下；走到这里说明尺寸/编码异常。
                 // 保持定格态，只清空轨迹：用户可以再画一笔。
                 discardTrail()
-                return@launch
+                return@launchPreparingScreen
             }
             committedCount++
             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
             currentOnSelectionReady(result)
+            preparation?.close()
             // 减少动态时轨迹立即消失，不做淡出；否则先淡出再清空点集。
             if (reduceMotion) {
                 resetTrail()

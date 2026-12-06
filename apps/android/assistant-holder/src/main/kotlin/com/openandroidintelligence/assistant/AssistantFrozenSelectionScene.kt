@@ -93,12 +93,8 @@ internal fun AssistantFrozenSelectionScene(
      * 「状态机与窗口几何同步推进」的界面侧一半。
      */
     onExitFrozen: () -> Unit = {},
+    beginPreparation: (() -> AutoCloseable)? = null,
 ) {
-    val density = LocalDensity.current
-    val imeHeightPx = WindowInsets.ime.getBottom(density)
-    // 键盘与安全区二选一：键盘弹出时只留 IME 留白，否则窗口底部会多出一段平台栏高度。
-    val useImeInset = imeHeightPx > 0
-
     // 输入区自报矩形（根坐标系）：圈选层与它共用同一画布坐标系。
     var dockRect by remember { mutableStateOf<Rect?>(null) }
     val editor = rememberTextFieldState(draft)
@@ -127,6 +123,7 @@ internal fun AssistantFrozenSelectionScene(
             previews = previews,
             localKey = FROZEN_SELECTION_LOCAL_KEY,
             onSelectionReady = onSelectionReady,
+            beginPreparation = beginPreparation,
             enabled = acceptsNewSelection,
             exclusionRects = { listOfNotNull(dockRect) },
             onRejected = onSelectionRejected,
@@ -137,11 +134,7 @@ internal fun AssistantFrozenSelectionScene(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .then(
-                    if (useImeInset) Modifier.imePadding()
-                    // 键盘收起时内容会画到系统栏下：用安全区补顶/底留白。
-                    else Modifier.windowInsetsPadding(WindowInsets.safeDrawing),
-                )
+                .frozenDockInsets()
                 .padding(
                     start = Dimensions.SpaceMedium,
                     end = Dimensions.SpaceMedium,
@@ -192,6 +185,12 @@ internal fun AssistantFrozenSelectionScene(
         }
     }
 }
+
+/** 键盘和系统安全区择一留白，避免定格输入栏被推高两次。 */
+@Composable
+private fun Modifier.frozenDockInsets(): Modifier =
+    if (WindowInsets.ime.getBottom(LocalDensity.current) > 0) imePadding()
+    else windowInsetsPadding(WindowInsets.safeDrawing)
 
 /** 定格态圈选产物的本地键基名；连续圈选会追加序号（见 `liveSelectionLocalKey`）。 */
 private const val FROZEN_SELECTION_LOCAL_KEY = "assistant-frozen-selection"

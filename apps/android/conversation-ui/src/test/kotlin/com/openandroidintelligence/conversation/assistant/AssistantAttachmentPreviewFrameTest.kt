@@ -2,9 +2,11 @@ package com.openandroidintelligence.conversation.assistant
 
 import android.os.Message
 import android.os.Parcel
+import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
 import com.openandroidintelligence.conversation.model.TimelineAttachment
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -35,6 +37,26 @@ class AssistantAttachmentPreviewFrameTest {
             received.recycle()
         } finally {
             parcel.recycle()
+            frame.recycle()
+        }
+    }
+
+    @Test
+    fun twoFullMessagesKeepTheirSmallThumbnailsInOneFrame() {
+        val previews = List(2 * MAX_COMPOSER_ATTACHMENTS) { index ->
+            TimelineAttachment("remote-$index", "same.png", "image/png", ByteArray(4_096) { index.toByte() })
+        }
+        val rows = previews.chunked(MAX_COMPOSER_ATTACHMENTS).mapIndexed { index, images ->
+            timelineImage("unused", byteArrayOf()).copy(key = "message-$index", attachments = images)
+        }
+        val ids = previews.mapTo(mutableSetOf()) { it.draftId }
+        val shared = AssistantStateDto(sessionId = "session", sessionReady = true)
+        val frame = requireNotNull(AssistantStateFrames.build("token", shared, rows, null))
+        try {
+            val actual = AssistantAttachmentPreviewFrame.read(frame.data, ids)
+            assertEquals(ids, actual.keys)
+            previews.forEach { assertArrayEquals(it.previewBytes, actual.getValue(it.draftId)) }
+        } finally {
             frame.recycle()
         }
     }

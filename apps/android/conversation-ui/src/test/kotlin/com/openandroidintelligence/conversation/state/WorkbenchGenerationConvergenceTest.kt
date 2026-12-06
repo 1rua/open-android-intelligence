@@ -25,7 +25,7 @@ class WorkbenchGenerationConvergenceTest {
             runCurrent()
             assertEquals(UnifiedComposerPrimaryMode.STOP, controller.primaryAction())
             // 快照已清除活动轮次，界面还未从同一次更新中收敛。
-            host.setGeneration(null, GenerationState.IDLE)
+            host.setGeneration(null, GenerationState.IDLE, idleConfirmed = true)
             controller.stopGeneration()
             runCurrent()
 
@@ -57,7 +57,7 @@ class WorkbenchGenerationConvergenceTest {
             runCurrent()
             assertEquals(GenerationState.RUNNING, controller.state.value.generation)
 
-            host.setGeneration(null, GenerationState.IDLE)
+            host.setGeneration(null, GenerationState.IDLE, idleConfirmed = true)
             commit.complete(Unit)
             runCurrent()
             host.emit(reply("迟到的分片", "STREAMING", 5L, id = "late"))
@@ -88,7 +88,7 @@ class WorkbenchGenerationConvergenceTest {
                 reply("部分回复", "STREAMING", 2L).message,
                 reply("最终回复", "CONFIRMED", 3L, id = "answer").message,
             )
-            host.setGeneration(null, GenerationState.IDLE)
+            host.setGeneration(null, GenerationState.IDLE, idleConfirmed = true)
             host.emit(VerifiedConversationEvent.SnapshotInvalidated("recover", 4, 4, thread))
             runCurrent()
 
@@ -131,7 +131,7 @@ class WorkbenchGenerationConvergenceTest {
             assertEquals(GenerationState.CANCEL_REQUESTED, controller.state.value.generation)
             assertEquals(listOf("turn-a"), host.cancellations)
 
-            host.setGeneration(null, GenerationState.IDLE)
+            host.setGeneration(null, GenerationState.IDLE, idleConfirmed = true)
             runCurrent()
             assertEquals(GenerationState.CANCEL_REQUESTED, controller.state.value.generation)
             cancel.completeExceptionally(IllegalStateException("STALE_GENERATION"))
@@ -154,7 +154,7 @@ class WorkbenchGenerationConvergenceTest {
             host.setGeneration("turn-a", GenerationState.OUTCOME_UNKNOWN)
             runCurrent()
             controller.setRemoteConversationOnline(false)
-            host.setGeneration(null, GenerationState.IDLE)
+            host.setGeneration(null, GenerationState.IDLE, idleConfirmed = true)
             runCurrent()
             assertEquals(GenerationState.OUTCOME_UNKNOWN, controller.state.value.generation)
 
@@ -193,7 +193,7 @@ class WorkbenchGenerationConvergenceTest {
             assertEquals(unknownNotice, controller.state.value.notice)
 
             host.timeline = listOf(reply("最终回复", "CONFIRMED", 3L, id = "answer").message)
-            host.setGeneration(null, GenerationState.IDLE)
+            host.setGeneration(null, GenerationState.IDLE, idleConfirmed = true)
             runCurrent()
             assertEquals(GenerationState.OUTCOME_UNKNOWN, controller.state.value.generation)
             controller.setRemoteConversationOnline(true)
@@ -229,6 +229,43 @@ class WorkbenchGenerationConvergenceTest {
             assertEquals(GenerationState.RUNNING, controller.state.value.generation)
             assertEquals("turn-b", controller.state.value.generationId)
             assertEquals(UnifiedComposerPrimaryMode.STOP, controller.primaryAction())
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test fun `重连的默认空闲快照保留停止结果未知直到收到真实轮次`() = runTest {
+        val host = Host()
+        val cancel = CompletableDeferred<CancelGenerationResult>()
+        host.cancelReply = cancel
+        val controller = openWorkbench(host)
+        try {
+            host.setGeneration("turn-a", GenerationState.RUNNING)
+            runCurrent()
+            controller.stopGeneration()
+            runCurrent()
+            controller.setRemoteConversationOnline(false)
+            host.setGeneration(null, GenerationState.IDLE, conversationId = null)
+            runCurrent()
+            cancel.complete(CancelGenerationResult(CancelGenerationOutcome.OUTCOME_UNKNOWN))
+            runCurrent()
+
+            controller.setRemoteConversationOnline(true)
+            host.setGeneration(null, GenerationState.IDLE)
+            controller.onForegrounded()
+            controller.stopGeneration()
+            runCurrent()
+            assertEquals(GenerationState.OUTCOME_UNKNOWN, controller.state.value.generation)
+            assertEquals(listOf("turn-a"), host.cancellations)
+
+            host.setGeneration("turn-a", GenerationState.RUNNING)
+            runCurrent()
+            assertEquals(GenerationState.RUNNING, controller.state.value.generation)
+            assertEquals(UnifiedComposerPrimaryMode.STOP, controller.primaryAction())
+            host.setGeneration("turn-a", GenerationState.COMPLETED)
+            runCurrent()
+            assertEquals(GenerationState.COMPLETED, controller.state.value.generation)
+            assertEquals(UnifiedComposerPrimaryMode.VOICE, controller.primaryAction())
         } finally {
             controller.close()
         }
@@ -304,9 +341,11 @@ class WorkbenchGenerationConvergenceTest {
         val cancellations = mutableListOf<String>()
         val stopNoticeResources = mutableListOf<Int>()
 
-        fun setGeneration(id: String?, state: GenerationState, conversationId: String? = thread.value) {
+        fun setGeneration(
+            id: String?, state: GenerationState, conversationId: String? = thread.value, idleConfirmed: Boolean = false,
+        ) {
             generationId.value = id
-            generationSnapshot.value = GenerationSnapshot(id, state, conversationId)
+            generationSnapshot.value = GenerationSnapshot(id, state, conversationId, idleConfirmed = idleConfirmed)
         }
 
         fun resolveStopNotice(resource: Int): String {

@@ -49,6 +49,7 @@ class AssistantLiveSelectionSurfaceTest {
         Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.GREEN) }
 
     private class Results {
+        var preparingAtDelivery = false
         val values = mutableListOf<AssistantSelectionResult>()
         val rejections = AtomicInteger()
     }
@@ -57,6 +58,7 @@ class AssistantLiveSelectionSurfaceTest {
         previews: AssistantLocalPreviews = AssistantLocalPreviews(),
         enabled: Boolean = true,
         exclusionRects: List<Rect> = emptyList(),
+        preparation: AssistantScreenPreparation? = null,
     ): Pair<Results, AssistantLocalPreviews> {
         val results = Results().also { this.results = it }
         compose.setContent {
@@ -71,7 +73,11 @@ class AssistantLiveSelectionSurfaceTest {
                             localKey = "live-selection",
                             enabled = enabled,
                             exclusionRects = { exclusionRects },
-                            onSelectionReady = { results.values += it },
+                            onSelectionReady = {
+                                results.preparingAtDelivery = preparation?.hasPending == true
+                                results.values += it
+                            },
+                            beginPreparation = preparation?.let { it::begin },
                             onRejected = { results.rejections.incrementAndGet() },
                             modifier = Modifier.fillMaxSize(),
                         )
@@ -113,6 +119,17 @@ class AssistantLiveSelectionSurfaceTest {
         assertTrue("预览必须写入本进程存储", previews.thumbnail("live-selection") != null)
         val decoded = BitmapFactory.decodeByteArray(result.pngBytes(), 0, result.byteSize)
         assertNotNull("产物必须是可解码的 PNG", decoded)
+    }
+
+    @Test
+    fun aConfirmedLoopRemainsRegisteredUntilTheAttachmentIsHandedToTheHost() {
+        val preparation = AssistantScreenPreparation()
+        val (results, _) = render(preparation = preparation)
+
+        drawClosedLoop()
+
+        assertTrue(results.preparingAtDelivery)
+        compose.waitUntil(5_000) { !preparation.hasPending }
     }
 
     @Test

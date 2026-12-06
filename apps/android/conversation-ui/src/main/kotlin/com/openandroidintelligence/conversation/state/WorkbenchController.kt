@@ -2061,15 +2061,15 @@ class WorkbenchController(
         val authoritative = tracker.generationSnapshot != null
         if (authoritative && snapshot.conversationId != threadId) return
         val id = snapshot.generationId ?: observedTurn(threadId).takeIf { snapshot.state.isTurnTerminal() }
-        if (!canPublishGeneration(threadId, id, snapshot.state, authoritative)) return
+        if (!canPublishGeneration(threadId, id, snapshot, authoritative)) return
         if (snapshot.state.isTurnTerminal() && !awaitCurrentTerminal(tracker, snapshot, threadId, id)) return
         publishGenerationObservation(threadId, snapshot.copy(generationId = id), authoritative)
     }
 
-    private fun canPublishGeneration(threadId: String, id: String?, state: GenerationState, authoritative: Boolean): Boolean = when {
+    private fun canPublishGeneration(threadId: String, id: String?, snapshot: GenerationSnapshot, authoritative: Boolean): Boolean = when {
         isPreviousTurn(threadId, id) -> false
-        state.isTurnProgress() -> !isRetiredProgress(threadId, id)
-        state == GenerationState.IDLE && authoritative -> !keepStateOnIdleSnapshot(threadId)
+        snapshot.state.isTurnProgress() -> !isRetiredProgress(threadId, id)
+        snapshot.state == GenerationState.IDLE && authoritative -> snapshot.isIdleFor(threadId) && !keepStateOnIdleSnapshot(threadId)
         else -> true
     }
 

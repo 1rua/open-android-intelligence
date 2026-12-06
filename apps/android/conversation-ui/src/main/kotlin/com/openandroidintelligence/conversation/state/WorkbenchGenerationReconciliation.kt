@@ -138,7 +138,8 @@ internal fun CancelGenerationResult.noticeAfter(
 
 internal fun GenerationSnapshot.isIdleOrTerminal(): Boolean = state == GenerationState.IDLE || state.isTurnTerminal()
 
-internal fun GenerationSnapshot.isIdleFor(threadId: String): Boolean = conversationId == threadId && state == GenerationState.IDLE
+internal fun GenerationSnapshot.isIdleFor(threadId: String): Boolean =
+    idleConfirmed && conversationId == threadId && generationId == null && state == GenerationState.IDLE
 
 /** 解绑只撤掉观察来源。请求自身仍持有发出时的目标身份。 */
 private fun GenerationSnapshot.isUnboundIdle(): Boolean =

@@ -18,9 +18,15 @@ import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.workbench.MAX_IMAGE_PREVIEW_DECODE_BYTES
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.MotionPolicy
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.random.Random
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -140,6 +146,41 @@ class AssistantSelectionStageTest {
             assertFalse(oldResult.previewStored)
             assertTrue(newPreview.contentEquals(previews.thumbnail("shared-key")))
             assertTrue(previews.selectionWriter().isCurrent())
+        } finally {
+            source.recycle()
+            previews.close()
+        }
+    }
+
+    @Test
+    fun cancellingWhileTheEncodedSelectionReturnsKeepsOtherPreviews() = runBlocking {
+        val previews = AssistantLocalPreviews()
+        val source = screenshot()
+        val otherPreview = byteArrayOf(1, 2, 3)
+        previews.put("draft-kept", otherPreview)
+        val ready = CompletableDeferred<AssistantSelectionResult>()
+        val cancelled = CountDownLatch(1)
+        try {
+            val writer = previews.selectionWriter()
+            val job = launch {
+                val result = encodeCurrentSelection(writer) {
+                    val encoded = requireNotNull(createAssistantSelection(
+                        source, 0f, 0f, 50f, 100f, 100f, 200f, "cancelled-selection",
+                    ))
+                    ready.complete(encoded)
+                    check(cancelled.await(5, TimeUnit.SECONDS))
+                    encoded
+                }
+                assertNull(result)
+            }
+            val encoded = ready.await()
+            job.cancel()
+            cancelled.countDown()
+            job.cancelAndJoin()
+
+            assertNull(previews.thumbnail("cancelled-selection"))
+            assertTrue(otherPreview.contentEquals(previews.thumbnail("draft-kept")))
+            assertTrue(encoded.pngBytes().all { it == 0.toByte() })
         } finally {
             source.recycle()
             previews.close()

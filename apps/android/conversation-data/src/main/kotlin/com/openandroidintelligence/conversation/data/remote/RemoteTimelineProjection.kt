@@ -22,6 +22,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         private set
     var generationState = GenerationState.IDLE
         private set
+    val idleHistory = RemoteIdleHistory()
     var clientRequestId: String? = null
         private set
     var terminalGeneration: Pair<String, GenerationState>? = null
@@ -44,7 +45,6 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     )
     private val terminals = mutableMapOf<String, TerminalReceipt>()
     private val failureRowIds = mutableMapOf<String, String>()
-    // 临时提交身份只能升级为本轮真实身份，不能在下一轮重新指向当前任务。
     private val generationAliases = mutableMapOf<String, String>()
     // 仅标识 beginTurn 建立的本地等待窗口，不授权使用通知中的原生身份。
     var submittedGenerationId: String? = null

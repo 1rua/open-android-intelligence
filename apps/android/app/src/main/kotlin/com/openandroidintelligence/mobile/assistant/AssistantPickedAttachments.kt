@@ -84,6 +84,9 @@ internal class AssistantPickedAttachments(
         } catch (failure: SQLiteException) {
             Log.w("AssistantBridge", "选择器无法读取附件元数据", failure)
             null
+        } catch (failure: UnsupportedOperationException) {
+            Log.w("AssistantBridge", "选择器未实现附件元数据查询", failure)
+            null
         } catch (failure: IllegalArgumentException) {
             Log.w("AssistantBridge", "选择器提供的附件参数无效", failure)
             null
@@ -108,7 +111,7 @@ internal class AssistantPickedAttachments(
     }
 
     private fun reportImportFailure(notice: String) {
-        client.lastPickerFailure = PickerImportFailure(notice)
+        client.lastAttachmentImportFailure = AssistantAttachmentImportFailure(notice)
         publish(notice)
     }
 

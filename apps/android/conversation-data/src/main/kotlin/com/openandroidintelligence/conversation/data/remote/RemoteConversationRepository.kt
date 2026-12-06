@@ -209,11 +209,8 @@ class RemoteConversationRepository(
         }.distinctUntilChanged()
 
     private fun snapshotFor(id: String?): GenerationSnapshot {
-        val projection = id?.let(projections::get) ?: return GenerationSnapshot(null, GenerationState.IDLE, id)
-        return synchronized(projection) {
-            val turnId = projection.generationId
-            GenerationSnapshot(turnId, projection.generationState, id, turnId?.let(projection::terminal)?.failure)
-        }
+        val projection = projections[id ?: return GenerationSnapshot(null, GenerationState.IDLE)]
+        return projection?.let { synchronized(it) { it.generationSnapshot(id) } } ?: GenerationSnapshot(null, GenerationState.IDLE, id)
     }
 
     private fun streamFailureFor(id: String): ConversationStreamFailure? {
@@ -375,15 +372,18 @@ class RemoteConversationRepository(
         // 身份围栏必须在远端历史读取前捕获，防止在途的旧快照覆盖更新的状态。
         val prepared = if (shouldNotify) prepareTimelineSnapshot?.invoke(workspace.endpoint.key, conversationId) else null
         val mediaRead = mediaSource?.beginHistoryRead()
+        val target = projection(conversationId)
+        val idleRead = synchronized(target) { target.idleHistory.begin(page.cursor) }
         val history = carrier.readTimelineHistory(RemoteLocalIds.decode(conversationId), page)
         current()
         if (!history.historyAvailable) throw RemoteSessionException("REMOTE_HISTORY_NOT_RETURNED")
         val candidates = history.codexArchiveFallbackRecords.keys.mapNotNull(history::codexArchiveFallbackMessageId).toSet()
-        val target = projection(conversationId)
         val replay = withSessionLock(conversationId) {
             val evidence = codexArchiveEvidence?.takeIf { candidates.isNotEmpty() }?.invoke(conversationId, candidates)?.also { current() }
             synchronized(target) {
-                target.replayTimelinePage(history, mediaRead, page.cursor, carrier.backend != "codex", evidence)
+                target.replayTimelinePage(history, mediaRead, page.cursor, carrier.backend != "codex", evidence).also {
+                    target.idleHistory.apply(idleRead, history)
+                }
             }.also { activeConversationChanged() }
         }
         val snapshot = RemoteReconciliationSnapshot(history.activeGenerationId, history.activityKnown, replay.messages)
