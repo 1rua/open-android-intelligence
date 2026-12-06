@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
@@ -30,15 +29,16 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode
-import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.plugins.AndroidPermissionRequirement
 import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
 import com.openandroidintelligence.mobile.plugins.DeviceCapabilityGrantKind
@@ -48,10 +48,10 @@ import com.openandroidintelligence.mobile.plugins.permissionActivity
 import com.openandroidintelligence.mobile.settings.SettingsCardDivider
 import com.openandroidintelligence.mobile.settings.SettingsStatusPill
 import com.openandroidintelligence.mobile.settings.SettingsTonalPillButton
-import com.openandroidintelligence.mobile.settings.isCompactSettingsSelector
 import com.openandroidintelligence.ui.resources.R as UiR
 
 private const val LOG_TAG = "DeviceCapabilitySettings"
+private val PermissionMetaMinInlineWidth = 96.dp
 
 // 页面显示由能力声明推导出的权限。短信本机确认的就绪条件由页面单独检查。
 internal fun builtInSystemPermissionRequirements(
@@ -71,7 +71,6 @@ internal fun BuiltInCapabilitySystemPermissions(
     group: BuiltInDeviceCapability,
     mode: CapabilityAuthorizationMode,
     ready: Set<String>,
-    presentation: SettingsPresentation = SettingsPresentation.SCREEN,
     refresh: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -80,7 +79,6 @@ internal fun BuiltInCapabilitySystemPermissions(
         rememberBuiltInPermissionActions(requirements, ready, refresh)
     } else null
     val settingsKind = requirements.firstOrNull()?.grantKind ?: DeviceCapabilityGrantKind.RUNTIME_PERMISSION
-    val stacked = isCompactSettingsSelector(presentation = presentation)
     SettingsSectionCard(
         modifier = Modifier.testTag("capability-system-permissions"),
         contentPadding = PaddingValues(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceSmall),
@@ -92,7 +90,7 @@ internal fun BuiltInCapabilitySystemPermissions(
                 if (index > 0) SettingsCardDivider()
                 val permission = requirement.manifestPermission
                 val canRequest = permission != null && runtimeActions?.requestable?.contains(permission) == true
-                BuiltInSystemPermissionRow(requirement, requirement.key in ready, canRequest, stacked) {
+                BuiltInSystemPermissionRow(requirement, requirement.key in ready, canRequest) {
                     if (permission != null && runtimeActions != null) runtimeActions.onClick(permission)
                     else openPermissionSettings(context, requirement.grantKind)
                 }
@@ -133,89 +131,80 @@ private fun BuiltInSystemPermissionRow(
     requirement: AndroidPermissionRequirement,
     ready: Boolean,
     canRequest: Boolean,
-    stacked: Boolean,
     onClick: () -> Unit,
 ) {
-    if (ready) {
-        ReadyPermissionRow(requirement, stacked)
-        return
-    }
-    PendingPermissionRow(requirement, canRequest, stacked, onClick)
-}
-
-@Composable
-private fun ReadyPermissionRow(requirement: AndroidPermissionRequirement, stacked: Boolean) {
     val label = stringResource(permissionLabelRes(requirement))
-    val pill = @Composable {
-        SettingsStatusPill(
-            text = stringResource(UiR.string.capability_status_ready),
-            modifier = Modifier.testTag("grant-status:${requirement.key}"),
+    if (ready) {
+        ResponsivePermissionRow(
+            meta = { Text(label, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface) },
+            trailing = {
+                SettingsStatusPill(
+                    text = stringResource(UiR.string.capability_status_ready),
+                    modifier = Modifier.testTag("grant-status:${requirement.key}"),
+                )
+            },
         )
-    }
-    if (stacked) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(vertical = Dimensions.SpaceCompact),
-            verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-        ) {
-            Text(label, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
-            pill()
-        }
         return
     }
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(vertical = Dimensions.SpaceCompact),
-        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(label, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.weight(1f))
-        pill()
-    }
-}
-
-@Composable
-private fun PendingPermissionRow(
-    requirement: AndroidPermissionRequirement,
-    canRequest: Boolean,
-    stacked: Boolean,
-    onClick: () -> Unit,
-) {
     val actionLabel = stringResource(
         if (canRequest) UiR.string.capability_detail_request_permission else UiR.string.capability_action_open_settings,
     )
-    val actionButton = @Composable {
-        SettingsTonalPillButton(
-            label = actionLabel,
-            onClick = onClick,
-            emphasized = true,
-            maxLines = Int.MAX_VALUE,
-            modifier = Modifier.testTag("grant-action:${requirement.key}"),
-        )
-    }
-    if (stacked) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(vertical = Dimensions.SpaceCompact),
-            verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-        ) {
-            PendingPermissionMeta(requirement)
-            actionButton()
-        }
-        return
-    }
-    Row(
+    ResponsivePermissionRow(
+        meta = { PendingPermissionMeta(label, requirement.key) },
+        trailing = {
+            SettingsTonalPillButton(
+                label = actionLabel,
+                onClick = onClick,
+                emphasized = true,
+                maxLines = Int.MAX_VALUE,
+                modifier = Modifier.testTag("grant-action:${requirement.key}"),
+            )
+        },
+    )
+}
+
+/**
+ * 权限行响应式单遍布局：横向剩余空间足够时左右对齐，大字或按钮较宽时自动折到下方完整显示。
+ */
+@Composable
+private fun ResponsivePermissionRow(meta: @Composable () -> Unit, trailing: @Composable () -> Unit) {
+    Layout(
+        content = {
+            meta()
+            trailing()
+        },
         modifier = Modifier.fillMaxWidth().padding(vertical = Dimensions.SpaceCompact),
-        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        PendingPermissionMeta(requirement, Modifier.weight(1f))
-        actionButton()
+    ) { measurables, constraints ->
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val trailingPlaceable = measurables[1].measure(loose)
+        val gap = Dimensions.SpaceCompact.roundToPx()
+        val stackGap = Dimensions.SpaceSmall.roundToPx()
+        val minMetaWidth = (PermissionMetaMinInlineWidth * fontScale).roundToPx()
+        val inlineMetaWidth = constraints.maxWidth - trailingPlaceable.width - gap
+        if (constraints.hasBoundedWidth && inlineMetaWidth < minMetaWidth) {
+            val metaPlaceable = measurables[0].measure(loose)
+            layout(constraints.maxWidth, metaPlaceable.height + stackGap + trailingPlaceable.height) {
+                metaPlaceable.placeRelative(0, 0)
+                trailingPlaceable.placeRelative(0, metaPlaceable.height + stackGap)
+            }
+        } else {
+            val metaConstraints = if (constraints.hasBoundedWidth) loose.copy(maxWidth = inlineMetaWidth) else loose
+            val metaPlaceable = measurables[0].measure(metaConstraints)
+            val width = if (constraints.hasBoundedWidth) constraints.maxWidth else metaPlaceable.width + gap + trailingPlaceable.width
+            val height = maxOf(metaPlaceable.height, trailingPlaceable.height)
+            layout(width, height) {
+                metaPlaceable.placeRelative(0, (height - metaPlaceable.height) / 2)
+                trailingPlaceable.placeRelative(width - trailingPlaceable.width, (height - trailingPlaceable.height) / 2)
+            }
+        }
     }
 }
 
 @Composable
-private fun PendingPermissionMeta(requirement: AndroidPermissionRequirement, modifier: Modifier = Modifier) {
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny)) {
+private fun PendingPermissionMeta(label: String, key: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny)) {
         Text(
-            text = stringResource(permissionLabelRes(requirement)),
+            text = label,
             style = MaterialTheme.typography.bodyLarge,
             color = MaterialTheme.colorScheme.onSurface,
         )
@@ -223,7 +212,7 @@ private fun PendingPermissionMeta(requirement: AndroidPermissionRequirement, mod
             text = stringResource(UiR.string.capability_status_disabled),
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.error,
-            modifier = Modifier.testTag("grant-status:${requirement.key}"),
+            modifier = Modifier.testTag("grant-status:$key"),
         )
     }
 }

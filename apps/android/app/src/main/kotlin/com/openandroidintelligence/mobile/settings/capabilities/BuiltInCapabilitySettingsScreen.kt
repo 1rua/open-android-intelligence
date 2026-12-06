@@ -143,7 +143,7 @@ internal fun CapabilityDetailLayout(
             if (group == BuiltInDeviceCapability.NOTIFICATION || group == BuiltInDeviceCapability.SMS) {
                 configuration()
             }
-            BuiltInCapabilitySystemPermissions(group, policy.mode, readiness.permissions, presentation, onPermissionResult)
+            BuiltInCapabilitySystemPermissions(group, policy.mode, readiness.permissions, onPermissionResult)
         }
     }
 }
