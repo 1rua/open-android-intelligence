@@ -11,6 +11,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -21,10 +23,12 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.mobile.SettingsPresentation
+import com.openandroidintelligence.mobile.push.PushFilterEditor
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.MotionPolicy
 import com.openandroidintelligence.ui.resources.R as UiR
@@ -160,6 +164,85 @@ class NotificationAppPickerMotionAndLayoutTest {
             "320dp 英文大字模式下两枚操作胶囊应分别换行展示: selectAll=$selectAllBounds invert=$invertBounds",
             invertBounds.top >= selectAllBounds.bottom - 1f,
         )
+    }
+
+    @Test
+    @Config(qualifiers = "en-w320dp-h640dp-160dpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun `窄屏英文大字模式下前缀相同的两行应用名可区分且包名保持单行`() {
+        val euPackage = "com.openandroidintelligence.enterprise.team.inbox.europe.production"
+        val usPackage = "com.openandroidintelligence.enterprise.team.inbox.americas.production"
+        val apps = listOf(
+            InstalledNotificationApp(packageId = euPackage, label = "Team Inbox EU"),
+            InstalledNotificationApp(packageId = usPackage, label = "Team Inbox US"),
+        )
+        compose.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(
+                LocalMotionPolicy provides MotionPolicy(reduceMotion = true),
+                LocalDensity provides Density(baseDensity.density, fontScale = 2f),
+            ) {
+                MaterialTheme {
+                    NotificationAppPicker(
+                        apps = apps, loadFailed = false, selectedPackages = emptySet(),
+                        enabled = true, saveFailed = false, presentation = SettingsPresentation.SCREEN,
+                        onSelectionChanged = {}, onRetry = {}, onClose = {},
+                    )
+                }
+            }
+        }
+        assertTextNotEllipsized("Team Inbox EU")
+        assertTextNotEllipsized("Team Inbox US")
+        compose.onNodeWithTag("notification-app-list").performScrollToNode(hasText(euPackage))
+        val packageLayouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText(euPackage, useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(packageLayouts) }
+        assertEquals("包名应保持单行省略", 1, packageLayouts.single().lineCount)
+    }
+
+    @Test
+    @Config(qualifiers = "en-w360dp-h640dp-160dpi")
+    fun `胶囊输入框填写内容后仍保留无障碍字段用途`() {
+        val mail = InstalledNotificationApp(packageId = "com.example.mail", label = "Mail")
+        compose.setContent {
+            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = true)) {
+                MaterialTheme {
+                    NotificationAppPicker(
+                        apps = listOf(mail), loadFailed = false, selectedPackages = emptySet(),
+                        enabled = true, saveFailed = false, presentation = SettingsPresentation.SCREEN,
+                        onSelectionChanged = {}, onRetry = {}, onClose = {},
+                    )
+                }
+            }
+        }
+        val expectedSearchLabel = context.getString(UiR.string.capability_app_search)
+        compose.onNodeWithTag("notification-app-search").performTextReplacement("mail")
+        val searchConfig = compose.onNodeWithTag("notification-app-search").fetchSemanticsNode().config
+        assertEquals("mail", searchConfig.getOrNull(SemanticsProperties.EditableText)?.text)
+        assertEquals(listOf(expectedSearchLabel), searchConfig.getOrNull(SemanticsProperties.ContentDescription))
+        compose.onNodeWithContentDescription(expectedSearchLabel).assertIsDisplayed()
+    }
+
+    @Test
+    @Config(qualifiers = "en-w360dp-h640dp-160dpi")
+    fun `推送关键词胶囊输入框填写后仍保留无障碍字段用途`() {
+        compose.setContent {
+            MaterialTheme {
+                PushFilterEditor(
+                    labelRes = UiR.string.capability_push_keywords_hint,
+                    values = emptySet(),
+                    enabled = true,
+                    tagPrefix = "push-sms",
+                    onChange = {},
+                )
+            }
+        }
+        val expectedHint = context.getString(UiR.string.capability_push_keywords_hint)
+        compose.onNodeWithTag("push-sms-input").performTextReplacement("code")
+        val filterConfig = compose.onNodeWithTag("push-sms-input").fetchSemanticsNode().config
+        assertEquals("code", filterConfig.getOrNull(SemanticsProperties.EditableText)?.text)
+        assertEquals(listOf(expectedHint), filterConfig.getOrNull(SemanticsProperties.ContentDescription))
+        compose.onNodeWithContentDescription(expectedHint).assertIsDisplayed()
     }
 
     private fun assertTextNotEllipsized(text: String) {

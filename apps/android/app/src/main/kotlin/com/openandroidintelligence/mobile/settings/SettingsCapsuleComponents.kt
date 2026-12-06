@@ -19,6 +19,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.theme.AppRadius
@@ -69,7 +71,8 @@ internal fun SettingsPillTextField(
             focusedLeadingIconColor = colors.onSurfaceVariant,
             unfocusedLeadingIconColor = colors.onSurfaceVariant,
         ),
-        modifier = modifier,
+        // 胶囊输入不绘制外浮边框 label，通过持久 contentDescription 确保输入有值时屏幕阅读器仍可识别用途。
+        modifier = modifier.semantics { contentDescription = placeholder },
     )
 }
 

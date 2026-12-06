@@ -4,8 +4,15 @@ import android.app.Application
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -15,10 +22,15 @@ import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.conversation.theme.LocalWindowMaxWidth
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.AUTOMATIC
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode.MANUAL
@@ -27,11 +39,14 @@ import com.openandroidintelligence.kernel.CapabilityPolicy
 import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
 import com.openandroidintelligence.ui.resources.R as UiR
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
@@ -55,9 +70,61 @@ class CapabilityAuthorizationModeCardTest {
         assertEquals(READ_ONLY, policy.value.mode)
     }
 
+    @Test
+    @Config(qualifiers = "en-w320dp-h640dp-160dpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun `窄屏英文大字模式下三项模式标签完整可见并保留单选语义`() {
+        val group = BuiltInDeviceCapability.SCREEN
+        val policy = mutableStateOf(CapabilityPolicy(mode = MANUAL))
+        compose.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(
+                LocalWindowMaxWidth provides 320.dp,
+                LocalDensity provides Density(baseDensity.density, fontScale = 2f),
+            ) {
+                MaterialTheme {
+                    Column(Modifier.width(288.dp)) {
+                        CapabilityAuthorizationModeCard(group, policy.value, enabled = true, onPolicyChange = { policy.value = it })
+                    }
+                }
+            }
+        }
+        val labels = listOf(
+            READ_ONLY to copy(UiR.string.capability_mode_read_only),
+            MANUAL to copy(UiR.string.capability_mode_manual),
+            AUTOMATIC to copy(UiR.string.capability_mode_automatic),
+        )
+        labels.forEach { (mode, label) ->
+            option(group, mode).assertIsDisplayed()
+                .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton))
+            assertModeLabelComplete(label)
+        }
+        option(group, MANUAL).assertIsSelected()
+        option(group, AUTOMATIC).performClick().assertIsSelected()
+        assertEquals(AUTOMATIC, policy.value.mode)
+    }
+
+    private fun assertModeLabelComplete(label: String) {
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText(label, useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        val layout = layouts.single()
+        assertEquals("模式名称应完整可见: $label", label.length, layout.getLineEnd(layout.lineCount - 1, visibleEnd = true))
+        assertFalse("模式名称不应纵向溢出: $label", layout.didOverflowHeight)
+        for (line in 0 until layout.lineCount) {
+            assertFalse("模式名称不应省略: $label", layout.isLineEllipsized(line))
+            assertTrue("模式名称不应越界: $label", layout.getLineRight(line) <= layout.size.width + 1f)
+        }
+    }
+
     private fun assertWritableModes(group: BuiltInDeviceCapability) {
         val policy = render(group, initial = CapabilityPolicy(enabled = false, mode = READ_ONLY))
         option(group, READ_ONLY).assertIsDisplayed().assertIsSelected()
+        val readOnlyTop = option(group, READ_ONLY).fetchSemanticsNode().boundsInRoot.top
+        val manualTop = option(group, MANUAL).fetchSemanticsNode().boundsInRoot.top
+        val autoTop = option(group, AUTOMATIC).fetchSemanticsNode().boundsInRoot.top
+        assertEquals("足够宽度下应保持单行分段布局", readOnlyTop, manualTop, 1f)
+        assertEquals("足够宽度下应保持单行分段布局", readOnlyTop, autoTop, 1f)
         description(group).assertTextEquals(copy(UiR.string.capability_mode_read_only_desc))
 
         option(group, MANUAL).assertIsNotSelected().performClick().assertIsSelected()
@@ -85,9 +152,11 @@ class CapabilityAuthorizationModeCardTest {
         initial: CapabilityPolicy = CapabilityPolicy(mode = READ_ONLY),
     ) = mutableStateOf(initial).also { policy ->
         compose.setContent {
-            MaterialTheme {
-                Column(Modifier.width(320.dp)) {
-                    CapabilityAuthorizationModeCard(group, policy.value, editable) { policy.value = it }
+            CompositionLocalProvider(LocalWindowMaxWidth provides 412.dp) {
+                MaterialTheme {
+                    Column(Modifier.width(380.dp)) {
+                        CapabilityAuthorizationModeCard(group, policy.value, editable) { policy.value = it }
+                    }
                 }
             }
         }

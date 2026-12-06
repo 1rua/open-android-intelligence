@@ -10,6 +10,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -36,6 +38,7 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode
+import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.plugins.AndroidPermissionRequirement
 import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
 import com.openandroidintelligence.mobile.plugins.DeviceCapabilityGrantKind
@@ -45,6 +48,7 @@ import com.openandroidintelligence.mobile.plugins.permissionActivity
 import com.openandroidintelligence.mobile.settings.SettingsCardDivider
 import com.openandroidintelligence.mobile.settings.SettingsStatusPill
 import com.openandroidintelligence.mobile.settings.SettingsTonalPillButton
+import com.openandroidintelligence.mobile.settings.isCompactSettingsSelector
 import com.openandroidintelligence.ui.resources.R as UiR
 
 private const val LOG_TAG = "DeviceCapabilitySettings"
@@ -68,6 +72,7 @@ internal fun BuiltInCapabilitySystemPermissions(
     mode: CapabilityAuthorizationMode,
     ready: Set<String>,
     refresh: () -> Unit,
+    presentation: SettingsPresentation = SettingsPresentation.SCREEN,
 ) {
     val context = LocalContext.current
     val requirements = remember(group, mode) { builtInSystemPermissionRequirements(group, mode) }
@@ -75,6 +80,7 @@ internal fun BuiltInCapabilitySystemPermissions(
         rememberBuiltInPermissionActions(requirements, ready, refresh)
     } else null
     val settingsKind = requirements.firstOrNull()?.grantKind ?: DeviceCapabilityGrantKind.RUNTIME_PERMISSION
+    val stacked = isCompactSettingsSelector(presentation = presentation)
     SettingsSectionCard(
         modifier = Modifier.testTag("capability-system-permissions"),
         contentPadding = PaddingValues(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceSmall),
@@ -86,7 +92,7 @@ internal fun BuiltInCapabilitySystemPermissions(
                 if (index > 0) SettingsCardDivider()
                 val permission = requirement.manifestPermission
                 val canRequest = permission != null && runtimeActions?.requestable?.contains(permission) == true
-                BuiltInSystemPermissionRow(requirement, requirement.key in ready, canRequest) {
+                BuiltInSystemPermissionRow(requirement, requirement.key in ready, canRequest, stacked) {
                     if (permission != null && runtimeActions != null) runtimeActions.onClick(permission)
                     else openPermissionSettings(context, requirement.grantKind)
                 }
@@ -95,22 +101,24 @@ internal fun BuiltInCapabilitySystemPermissions(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SystemPermissionsHeader(onOpenSettings: () -> Unit) {
-    Row(
+    FlowRow(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
+        verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
     ) {
         Text(
             text = stringResource(UiR.string.capability_system_permissions_title),
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.align(Alignment.CenterVertically),
         )
         TextButton(
             onClick = onOpenSettings,
             contentPadding = PaddingValues(horizontal = Dimensions.SpaceSmall, vertical = Dimensions.SpaceTiny),
-            modifier = Modifier.testTag("capability-system-settings-entry"),
+            modifier = Modifier.align(Alignment.CenterVertically).testTag("capability-system-settings-entry"),
         ) {
             Text(
                 text = stringResource(UiR.string.capability_action_system_settings),
@@ -125,46 +133,98 @@ private fun BuiltInSystemPermissionRow(
     requirement: AndroidPermissionRequirement,
     ready: Boolean,
     canRequest: Boolean,
+    stacked: Boolean,
     onClick: () -> Unit,
 ) {
+    if (ready) {
+        ReadyPermissionRow(requirement, stacked)
+        return
+    }
+    PendingPermissionRow(requirement, canRequest, stacked, onClick)
+}
+
+@Composable
+private fun ReadyPermissionRow(requirement: AndroidPermissionRequirement, stacked: Boolean) {
+    val label = stringResource(permissionLabelRes(requirement))
+    val pill = @Composable {
+        SettingsStatusPill(
+            text = stringResource(UiR.string.capability_status_ready),
+            modifier = Modifier.testTag("grant-status:${requirement.key}"),
+        )
+    }
+    if (stacked) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(vertical = Dimensions.SpaceCompact),
+            verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+        ) {
+            Text(label, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+            pill()
+        }
+        return
+    }
     Row(
         modifier = Modifier.fillMaxWidth().padding(vertical = Dimensions.SpaceCompact),
         horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (ready) {
-            Text(
-                text = stringResource(permissionLabelRes(requirement)),
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.weight(1f),
-            )
-            SettingsStatusPill(
-                text = stringResource(UiR.string.capability_status_ready),
-                modifier = Modifier.testTag("grant-status:${requirement.key}"),
-            )
-        } else {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny)) {
-                Text(
-                    text = stringResource(permissionLabelRes(requirement)),
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                    text = stringResource(UiR.string.capability_status_disabled),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.testTag("grant-status:${requirement.key}"),
-                )
-            }
-            val label = if (canRequest) UiR.string.capability_detail_request_permission else UiR.string.capability_action_open_settings
-            SettingsTonalPillButton(
-                label = stringResource(label),
-                onClick = onClick,
-                emphasized = true,
-                modifier = Modifier.testTag("grant-action:${requirement.key}"),
-            )
+        Text(label, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.weight(1f))
+        pill()
+    }
+}
+
+@Composable
+private fun PendingPermissionRow(
+    requirement: AndroidPermissionRequirement,
+    canRequest: Boolean,
+    stacked: Boolean,
+    onClick: () -> Unit,
+) {
+    val actionLabel = stringResource(
+        if (canRequest) UiR.string.capability_detail_request_permission else UiR.string.capability_action_open_settings,
+    )
+    val actionButton = @Composable {
+        SettingsTonalPillButton(
+            label = actionLabel,
+            onClick = onClick,
+            emphasized = true,
+            maxLines = Int.MAX_VALUE,
+            modifier = Modifier.testTag("grant-action:${requirement.key}"),
+        )
+    }
+    if (stacked) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(vertical = Dimensions.SpaceCompact),
+            verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+        ) {
+            PendingPermissionMeta(requirement)
+            actionButton()
         }
+        return
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = Dimensions.SpaceCompact),
+        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        PendingPermissionMeta(requirement, Modifier.weight(1f))
+        actionButton()
+    }
+}
+
+@Composable
+private fun PendingPermissionMeta(requirement: AndroidPermissionRequirement, modifier: Modifier = Modifier) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny)) {
+        Text(
+            text = stringResource(permissionLabelRes(requirement)),
+            style = MaterialTheme.typography.bodyLarge,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+        Text(
+            text = stringResource(UiR.string.capability_status_disabled),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.error,
+            modifier = Modifier.testTag("grant-status:${requirement.key}"),
+        )
     }
 }
 

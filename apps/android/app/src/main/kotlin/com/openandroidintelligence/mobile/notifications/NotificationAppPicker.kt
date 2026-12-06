@@ -437,7 +437,7 @@ private fun PickerAppRow(app: InstalledNotificationApp, view: PickerView, action
             Text(
                 text = app.label,
                 style = MaterialTheme.typography.bodyLarge,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
         },
