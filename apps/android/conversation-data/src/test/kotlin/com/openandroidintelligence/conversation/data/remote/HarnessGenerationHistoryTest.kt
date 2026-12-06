@@ -1,5 +1,7 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.model.AgentQuestionAction
+import com.openandroidintelligence.conversation.model.AgentQuestionState
 import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.ports.AgentMessageStatus
@@ -24,6 +26,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -238,6 +241,89 @@ class HarnessGenerationHistoryTest {
         }
     }
 
+    @Test fun `重开订阅先收到新轮开始时保留队列顺序直到新轮结束`() = runTest {
+        val host = Host()
+        val openReply = CompletableDeferred<Unit>()
+        val head = OutgoingMessage(ClientMessageId("head"), "queued", listOf("draft"), delivery = MessageDeliveryMode.QUEUE)
+        val later = OutgoingMessage(ClientMessageId("later"), "later", delivery = MessageDeliveryMode.QUEUE)
+        withRepository(host) { repository ->
+            startLiveTurn(repository, host)
+            listOf(head, later).forEach { repository.submitMessage(conversationId, it) }
+            host.history = {
+                host.endFollow()
+                runCurrent()
+                host.beforeFollowOpenReply = {
+                    host.emit(turnRecord(2, "start", "remote-turn"))
+                    openReply.await()
+                }
+                idlePage(1)
+            }
+            repository.timeline(conversationId, PageRequest())
+            runCurrent()
+            assertEquals("remote-turn", repository.generationSnapshot.value.generationId)
+            assertEquals(listOf(head.clientMessageId, later.clientMessageId), repository.queuedIds())
+            openReply.complete(Unit)
+            runCurrent()
+            assertEquals(emptyList<String>(), host.prompts)
+            assertEquals(listOf(head.clientMessageId, later.clientMessageId), repository.queuedIds())
+
+            host.emit(turnRecord(3, "end", "old-turn", "done"))
+            runCurrent()
+            assertEquals(emptyList<String>(), host.prompts)
+            assertEquals(listOf(head.clientMessageId, later.clientMessageId), repository.queuedIds())
+
+            host.promptTurn = "head-turn"
+            host.emit(turnRecord(4, "end", "remote-turn", "done"))
+            runCurrent()
+            assertEquals(listOf(head.clientMessageId.value), host.prompts)
+            assertEquals(listOf(later.clientMessageId), repository.queuedIds())
+            host.promptTurn = "later-turn"
+            host.emit(turnRecord(5, "end", "head-turn", "done"))
+            runCurrent()
+            assertEquals(listOf(head.clientMessageId.value, later.clientMessageId.value), host.prompts)
+            assertTrue(repository.queuedIds().isEmpty())
+        }
+    }
+
+    @Test fun `重开订阅后从历史补回取消时只取消旧轮问卷`() = runTest {
+        assertRecoveredQuestion("aborted", AgentQuestionState.CANCELLED, "remote-turn")
+    }
+
+    @Test fun `重开订阅后从历史补回完成时关闭旧轮问卷`() = runTest {
+        assertRecoveredQuestion("done", AgentQuestionState.CLOSED, null)
+    }
+
+    private suspend fun TestScope.assertRecoveredQuestion(reason: String, expected: AgentQuestionState, replacement: String?) {
+        val host = Host()
+        withRepository(host) { repository ->
+            startLiveTurn(repository, host)
+            host.emitEvent(obj("type" to "ready", "clientId" to "fixture-client"))
+            host.ask("old-question")
+            runCurrent()
+            val cards = repository.observeAgentQuestions(conversationId)
+            assertTrue(cards.first().single().canSubmit)
+            host.endFollow()
+            runCurrent()
+            assertEquals(AgentQuestionState.CLOSED, cards.first().single().state)
+
+            host.history = { activePage(2, replacement, turnRecord(2, "end", "old-turn", reason)) }
+            repository.timeline(conversationId, PageRequest())
+            runCurrent()
+            val old = cards.first().single()
+            assertEquals(expected, old.state)
+            assertFalse(old.canSubmit)
+            assertFalse(repository.submitQuestionAction(conversationId, old.id, AgentQuestionAction.Cancel))
+
+            host.ask("next-question")
+            runCurrent()
+            repository.timeline(conversationId, PageRequest())
+            assertEquals(listOf(expected, AgentQuestionState.PENDING), cards.first().map { it.state })
+            assertTrue(cards.first().last().canSubmit)
+        }
+    }
+
+    private suspend fun RemoteConversationRepository.queuedIds() = pendingDeliveries(conversationId).map { it.clientMessageId }
+
     private suspend fun TestScope.assertHistoryRecoveryRetainsHead(attachments: List<String>) {
         val host = Host()
         val logs = mutableListOf<String>()
@@ -312,6 +398,7 @@ class HarnessGenerationHistoryTest {
         override val capabilities = setOf("harness.remote.v3")
         override val events = MutableSharedFlow<RemoteRpcEvent>()
         private lateinit var followId: String
+        private lateinit var eventsId: String
         var history: suspend () -> JsonValue = { idlePage(0) }
         var openFailure: RemoteRpcException? = null
         var beforeFollowOpenReply: suspend () -> Unit = {}
@@ -325,7 +412,7 @@ class HarnessGenerationHistoryTest {
                     openFailure?.let { failure -> throw failure }
                     followId = params.requiredText("streamId")
                     beforeFollowOpenReply()
-                }
+                } else if (params.text("endpoint") == "\$events") eventsId = params.requiredText("streamId")
             }
             "harness.remote.stream.close" -> obj("ok" to true)
             "harness.remote.call" -> obj("ok" to true, "value" to call(params))
@@ -360,6 +447,15 @@ class HarnessGenerationHistoryTest {
         suspend fun emit(frame: JsonValue) {
             events.emit(RemoteRpcEvent("harness.remote.frame", obj("streamId" to followId, "value" to frame)))
         }
+
+        suspend fun emitEvent(frame: JsonValue) {
+            events.emit(RemoteRpcEvent("harness.remote.frame", obj("streamId" to eventsId, "value" to frame)))
+        }
+
+        suspend fun ask(id: String) = emitEvent(obj(
+            "type" to "waterfall", "event" to "user-questions/request", "agentId" to sessionId, "eventId" to id,
+            "request" to obj("questions" to listOf(obj("id" to "choice", "question" to "Choose an option"))),
+        ))
 
         override suspend fun close() = Unit
     }

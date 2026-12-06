@@ -27,7 +27,6 @@ internal val RemoteSessionCarrier.canReadHistoryAfterOwnershipDenied: Boolean
 internal class RemoteFollowBindings(private val scope: CoroutineScope) {
     class Binding {
         val ready = CompletableDeferred<Unit>()
-        var retryDeliveriesOnReady = false
         lateinit var job: Job
     }
 

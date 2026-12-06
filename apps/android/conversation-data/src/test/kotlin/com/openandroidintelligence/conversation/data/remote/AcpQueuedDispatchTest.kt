@@ -1,0 +1,143 @@
+package com.openandroidintelligence.conversation.data.remote
+
+import com.openandroidintelligence.conversation.model.ClientMessageId
+import com.openandroidintelligence.conversation.ports.MessageDeliveryMode
+import com.openandroidintelligence.conversation.ports.OutgoingMessage
+import com.openandroidintelligence.conversation.ports.PageRequest
+import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
+import com.openandroidintelligence.conversation.remote.AgentEndpoint
+import com.openandroidintelligence.conversation.remote.BackendId
+import com.openandroidintelligence.conversation.remote.EndpointKey
+import com.openandroidintelligence.conversation.remote.RemoteLocalIds
+import com.openandroidintelligence.conversation.remote.RemoteServiceOrigin
+import com.openandroidintelligence.gateway.remote.protocol.RemoteWireJson
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
+import com.openandroidintelligence.gateway.schema.JsonValue
+import java.io.ByteArrayOutputStream
+import java.util.Base64
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class AcpQueuedDispatchTest {
+    @Test fun `读取队首附件时收到新轮开始会保留原顺序`() = runTest { verifyInterleaving(PauseAt.ATTACHMENT) }
+    @Test fun `预加载期间收到新轮开始会保留原顺序`() = runTest { verifyInterleaving(PauseAt.LOAD) }
+    @Test fun `分块提交前收到新轮开始会保留原顺序`() = runTest { verifyInterleaving(PauseAt.CHUNK) }
+
+    private suspend fun TestScope.verifyInterleaving(pauseAt: PauseAt) {
+        val host = Host(pauseAt)
+        val deliveries = mutableListOf<VerifiedConversationEvent.PendingDeliveryUpdated>()
+        val repository = repository(host, deliveries)
+        try {
+            repository.timeline(conversationId, PageRequest())
+            host.turn("started", "old-turn")
+            runCurrent()
+            assertEquals(MessageDeliveryMode.QUEUE, repository.submitMessage(conversationId, head).delivery)
+            assertEquals(MessageDeliveryMode.QUEUE, repository.submitMessage(conversationId, tail).delivery)
+            host.turn("completed", "old-turn")
+            runCurrent()
+            assertTrue(host.paused.isCompleted)
+            assertEquals(listOf(tail.clientMessageId), repository.queuedIds())
+
+            host.turn("started", "remote-turn")
+            runCurrent()
+            assertEquals("remote-turn", repository.generationSnapshot.value.generationId)
+            host.resume.complete(Unit)
+            runCurrent()
+            assertEquals(emptyList<String>(), host.prompts)
+            assertEquals(listOf(head.clientMessageId, tail.clientMessageId), repository.queuedIds())
+            assertEquals(2, deliveries.size)
+
+            host.turn("completed", "remote-turn")
+            runCurrent()
+            assertEquals(listOf(head.text), host.prompts)
+            assertEquals(listOf(tail.clientMessageId), repository.queuedIds())
+            host.turn("completed", "head-turn")
+            runCurrent()
+            assertEquals(listOf(head.text, tail.text), host.prompts)
+            assertTrue(repository.queuedIds().isEmpty())
+        } finally {
+            repository.close()
+        }
+    }
+
+    private fun TestScope.repository(host: Host, deliveries: MutableList<VerifiedConversationEvent.PendingDeliveryUpdated>): RemoteConversationRepository {
+        val key = EndpointKey(RemoteServiceOrigin.fromCanonicalOrigin(host.scope.origin), "account", "host", BackendId("opencode"), "workspace")
+        return RemoteConversationRepository(AcpSessionCarrier(host, "opencode"), RemoteWorkspace(AgentEndpoint(key, "fixture"), "workspace"),
+            backgroundScope, { conversationId }, attachmentContent = { _, _ ->
+                host.pause(PauseAt.ATTACHMENT)
+                listOf(obj("type" to "image", "mimeType" to "image/png", "data" to "aW1hZ2U="))
+            }, onEvent = { _, event -> if (event is VerifiedConversationEvent.PendingDeliveryUpdated) deliveries += event })
+    }
+
+    private suspend fun RemoteConversationRepository.queuedIds() = pendingDeliveries(conversationId).map { it.clientMessageId }
+
+    private enum class PauseAt { ATTACHMENT, LOAD, CHUNK }
+
+    private class Host(private val pauseAt: PauseAt) : RemoteRpcChannel {
+        override val scope = RemoteRpcConnectionScope("https://remote.example", "account", "host", "client", "connection", 1)
+        override val capabilities = setOf("agent.acp.v1", "agent.acp.opencode.v1")
+        override val events = MutableSharedFlow<RemoteRpcEvent>()
+        private val transfers = mutableMapOf<String, ByteArrayOutputStream>()
+        private var historyRead = false
+        val paused = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        val prompts = mutableListOf<String>()
+
+        suspend fun pause(step: PauseAt) {
+            if (historyRead && step == pauseAt && paused.complete(Unit)) resume.await()
+        }
+
+        override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue = when (method) {
+            "agent.acp.stream.open", "agent.acp.stream.close" -> obj()
+            "agent.acp.call" -> call(params)
+            "agent.acp.transfer.open" -> obj().also { transfers[params.requiredText("transferId")] = ByteArrayOutputStream() }
+            "agent.acp.transfer.close" -> obj().also { transfers.remove(params.requiredText("transferId")) }
+            "agent.acp.transfer.chunk" -> {
+                pause(PauseAt.CHUNK)
+                transfers.getValue(params.requiredText("transferId")).write(Base64.getDecoder().decode(params.requiredText("data")))
+                obj()
+            }
+            "agent.acp.transfer.commit" -> {
+                val envelope = RemoteWireJson.decode(transfers.getValue(params.requiredText("transferId")).toByteArray())
+                obj("kind" to "inline", "response" to call(envelope))
+            }
+            else -> error("UNEXPECTED_ACP_RPC:$method")
+        }
+
+        private suspend fun call(envelope: JsonValue): JsonValue = when (val method = envelope.requiredText("method")) {
+            "dsh/sessionHistory" -> obj("events" to emptyList<JsonValue>()).also { historyRead = true }
+            "initialize" -> obj("capabilities" to obj("loadSession" to true, "methods" to listOf("session/load")))
+            "session/load" -> obj().also { pause(PauseAt.LOAD) }
+            "session/prompt" -> {
+                val text = envelope.at("params")?.array("prompt").orEmpty().first().requiredText("text")
+                prompts += text
+                obj("accepted" to true, "generationId" to "$text-turn")
+            }
+            else -> error("UNEXPECTED_ACP_METHOD:$method")
+        }
+
+        suspend fun turn(phase: String, id: String) = events.emit(RemoteRpcEvent("agent.acp.frame", obj(
+            "streamId" to "session:$nativeId", "frame" to obj("method" to "turn/$phase",
+                "params" to obj("sessionId" to nativeId, "turn" to obj("id" to id, "status" to "completed"))),
+        )))
+
+        override suspend fun close() = Unit
+    }
+
+    private companion object {
+        const val nativeId = "acp-queue-dispatch"
+        val conversationId = RemoteLocalIds.encode(nativeId)
+        val head = OutgoingMessage(ClientMessageId("head-draft"), "head", listOf("image-draft"), delivery = MessageDeliveryMode.QUEUE)
+        val tail = OutgoingMessage(ClientMessageId("tail-draft"), "tail", delivery = MessageDeliveryMode.QUEUE)
+    }
+}

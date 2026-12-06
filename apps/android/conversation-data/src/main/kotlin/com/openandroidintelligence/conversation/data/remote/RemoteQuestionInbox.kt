@@ -21,6 +21,7 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
         var turnId: String?,
         var attempt: Attempt? = null,
         var streamClosed: Boolean = false,
+        var turnQuestionAtDisconnect: Boolean = false,
         var withdrawn: Boolean = false,
         var turnCancelled: Boolean = false,
     )
@@ -54,50 +55,56 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
         if (closed) return false
         val session = sessions.getOrPut(conversationId, ::Session)
         val previous = session.entries[update.key]
-        when (update) {
-            is RemoteQuestionUpdate.Present -> {
-                if (update.key in removedKeys) return false
-                if (previous == null || previous.streamClosed) {
-                    session.entries[update.key] = Entry(
-                        AgentQuestionCard(AgentQuestionId(UUID.randomUUID().toString()), conversationId, update.form, clock())
-                            .withOffer(update),
-                        update,
-                        turnId,
-                    )
-                } else {
-                    val previousState = previous.card.state
-                    val continued = update.nextTurn && !previous.card.nextTurn
-                    val reoffered = previous.withdrawn || (previousState == AgentQuestionState.CLOSED && continued)
-                    if (previousState in terminalStates && !reoffered) return false
-                    previous.withdrawn = false
-                    previous.offer = update
-                    if (previous.turnId == null) previous.turnId = turnId
-                    previous.card = previous.card.withOffer(update).let { offered ->
-                        when {
-                            // 重发或迟答沿用原卡片，已有提交仍等待同一次回执。
-                            reoffered && previous.attempt != null ->
-                                offered.copy(state = AgentQuestionState.SUBMITTING, canSubmit = false, canCancel = false)
-                            reoffered || continued && previousState != AgentQuestionState.SUBMITTING ->
-                                offered.copy(state = AgentQuestionState.PENDING)
-                            previousState in setOf(AgentQuestionState.PENDING, AgentQuestionState.QUEUED) -> offered
-                            else -> offered.copy(canSubmit = false, canCancel = false)
-                        }
-                    }
-                }
-            }
-            is RemoteQuestionUpdate.Ended -> {
-                if (previous == null) return false
-                if (previous.card.state in terminalStates && previous.card.state != AgentQuestionState.CLOSED) return false
-                if (update.recoverable) {
-                    if (previous.card.state == AgentQuestionState.CLOSED && !previous.withdrawn) return false
-                    previous.attempt = null
-                }
-                previous.streamClosed = false
-                previous.finish(update.state, update.answers, withdrawn = update.recoverable)
-            }
+        val accepted = when (update) {
+            is RemoteQuestionUpdate.Present -> session.acceptOffer(conversationId, update, previous, turnId)
+            is RemoteQuestionUpdate.Ended -> previous?.acceptEnd(update) == true
         }
-        session.publish()
-        return update is RemoteQuestionUpdate.Present
+        if (accepted) session.publish()
+        return accepted && update is RemoteQuestionUpdate.Present
+    }
+
+    private fun Session.acceptOffer(
+        conversationId: String, update: RemoteQuestionUpdate.Present, previous: Entry?, turnId: String?,
+    ): Boolean {
+        if (update.key in removedKeys) return false
+        if (previous != null && !previous.streamClosed) return previous.refreshOffer(update, turnId)
+        entries[update.key] = Entry(
+            AgentQuestionCard(AgentQuestionId(UUID.randomUUID().toString()), conversationId, update.form, clock()).withOffer(update),
+            update,
+            previous?.turnId ?: turnId,
+        )
+        return true
+    }
+
+    private fun Entry.refreshOffer(update: RemoteQuestionUpdate.Present, turnId: String?): Boolean {
+        val continued = update.nextTurn && !card.nextTurn
+        val reoffered = withdrawn || (card.state == AgentQuestionState.CLOSED && continued)
+        if (card.state in terminalStates && !reoffered) return false
+        withdrawn = false
+        offer = update
+        if (this.turnId == null) this.turnId = turnId
+        card = card.withOffer(update).applyOfferState(reoffered, continued, attempt != null)
+        return true
+    }
+
+    // 重发或迟答沿用原卡片，已有提交仍等待同一次回执。
+    private fun AgentQuestionCard.applyOfferState(reoffered: Boolean, continued: Boolean, submitting: Boolean): AgentQuestionCard = when {
+        reoffered && submitting -> copy(state = AgentQuestionState.SUBMITTING, canSubmit = false, canCancel = false)
+        reoffered || continued && state != AgentQuestionState.SUBMITTING -> copy(state = AgentQuestionState.PENDING)
+        state == AgentQuestionState.PENDING || state == AgentQuestionState.QUEUED -> this
+        else -> copy(canSubmit = false, canCancel = false)
+    }
+
+    private fun Entry.acceptEnd(update: RemoteQuestionUpdate.Ended): Boolean {
+        if (card.state in terminalStates && card.state != AgentQuestionState.CLOSED) return false
+        if (update.recoverable) {
+            if (card.state == AgentQuestionState.CLOSED && !withdrawn) return false
+            attempt = null
+        }
+        streamClosed = false
+        turnQuestionAtDisconnect = false
+        finish(update.state, update.answers, withdrawn = update.recoverable)
+        return true
     }
 
     @Synchronized
@@ -120,22 +127,30 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
     }
 
     @Synchronized
-    fun endTurn(conversationId: String, turnId: String, cancelled: Boolean, submittedAlias: String? = null) {
+    fun endTurn(
+        conversationId: String, turnId: String, cancelled: Boolean, submittedAlias: String? = null, includeUnbound: Boolean = true,
+    ) {
         val session = sessions[conversationId] ?: return
-        session.entries.values.forEach { entry ->
-            val matchesTurn = entry.turnId == null || entry.turnId == turnId || entry.turnId == submittedAlias
-            val activeForTurn = matchesTurn && entry.followsTurn()
-            // 已结束的轮次不能把尚未绑定的问卷留给下一轮认领。
-            if (entry.turnId == null && (activeForTurn || entry.withdrawn)) entry.turnId = turnId
-            if (cancelled && matchesTurn && (activeForTurn || entry.withdrawn)) {
-                // 明确中止立即停用问卷，同一次在途提交仍可用已确认答案补全。
-                entry.turnCancelled = true
-                entry.finish(AgentQuestionState.CANCELLED)
-            } else if (activeForTurn) {
-                entry.finish(AgentQuestionState.CLOSED)
-            }
+        session.entries.values.filter { it.belongsToTurn(turnId, submittedAlias, includeUnbound) }.forEach { entry ->
+            entry.endTurn(turnId, cancelled, recovered = !includeUnbound)
         }
         session.publish()
+    }
+
+    private fun Entry.belongsToTurn(turnId: String, submittedAlias: String?, includeUnbound: Boolean): Boolean =
+        this.turnId?.let { it == turnId || it == submittedAlias } ?: includeUnbound
+
+    private fun Entry.endTurn(turnId: String, cancelled: Boolean, recovered: Boolean) {
+        val closesOnCompletion = followsTurn() || recovered && (turnQuestionAtDisconnect || withdrawn)
+        if (!closesOnCompletion && !withdrawn) return
+        // 实时终态可结算未绑定问卷，历史回执只结算已经归属此轮的问卷。
+        if (this.turnId == null) this.turnId = turnId
+        if (!cancelled && !closesOnCompletion) return
+        // 同一次在途提交仍可用已确认答案补全。
+        turnCancelled = cancelled
+        streamClosed = false
+        turnQuestionAtDisconnect = false
+        finish(if (cancelled) AgentQuestionState.CANCELLED else AgentQuestionState.CLOSED)
     }
 
     @Synchronized
@@ -144,6 +159,7 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
         session.entries.values.forEach { entry ->
             entry.attempt = null
             if (entry.card.state !in terminalStates) {
+                entry.turnQuestionAtDisconnect = entry.followsTurn()
                 entry.finish(AgentQuestionState.CLOSED)
                 entry.streamClosed = true
             }
