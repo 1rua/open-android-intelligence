@@ -295,7 +295,6 @@ private fun PickerToolbarRow(view: PickerView, actions: PickerActions) {
         modifier = Modifier.fillMaxWidth().padding(vertical = Dimensions.SpaceCompact),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-        itemVerticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = stringResource(UiR.string.capability_notification_select_apps, view.selected.size),
@@ -303,18 +302,19 @@ private fun PickerToolbarRow(view: PickerView, actions: PickerActions) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.align(Alignment.CenterVertically),
         )
         if (showBulkActions) {
-            PickerBulkActionPills(view, actions)
+            PickerBulkActionPills(view, actions, Modifier.align(Alignment.CenterVertically))
         }
     }
 }
 
 @Composable
-private fun PickerBulkActionPills(view: PickerView, actions: PickerActions) {
+private fun PickerBulkActionPills(view: PickerView, actions: PickerActions, modifier: Modifier = Modifier) {
     val targets = remember(view.filtered) { view.filtered.mapTo(linkedSetOf()) { it.packageId } }
     val allSelected = view.selected.containsAll(targets)
-    Row(horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
+    Row(modifier = modifier, horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
         SettingsTonalPillButton(
             label = stringResource(if (allSelected) UiR.string.capability_apps_clear_selection else UiR.string.capability_apps_select_all),
             enabled = view.enabled,
