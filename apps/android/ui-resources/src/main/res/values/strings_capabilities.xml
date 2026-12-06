@@ -15,9 +15,13 @@
     <string name="capability_notification_push">通知主动推送</string>
     <string name="capability_sms_push">短信主动推送</string>
     <string name="capability_action_open_settings">打开系统设置</string>
+    <string name="capability_system_permissions_title">系统权限</string>
+    <string name="capability_action_system_settings">系统设置</string>
     <string name="capability_push_all">全部</string>
     <string name="capability_push_keywords">关键词</string>
+    <string name="capability_push_keywords_hint">输入关键词</string>
     <string name="capability_push_phone_numbers">电话号码</string>
+    <string name="capability_push_phone_numbers_hint">输入电话号码</string>
     <string name="capability_action_add">添加</string>
     <string name="capability_status_offline">离线</string>
     <string name="capability_screen_title">屏幕</string>

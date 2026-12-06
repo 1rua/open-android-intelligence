@@ -1,0 +1,143 @@
+package com.openandroidintelligence.mobile.notifications
+
+import android.app.Application
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.mobile.SettingsPresentation
+import com.openandroidintelligence.ui.design.LocalMotionPolicy
+import com.openandroidintelligence.ui.design.MotionPolicy
+import com.openandroidintelligence.ui.resources.R as UiR
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = Application::class, qualifiers = "zh-rCN-w360dp-h640dp-160dpi")
+class NotificationAppPickerMotionAndLayoutTest {
+    @get:Rule val compose = createComposeRule()
+
+    private val context get() = ApplicationProvider.getApplicationContext<Application>()
+
+    @Test fun `标准动态下选择应用页自下而上滑入并自上而下退场`() {
+        val open = mutableStateOf(true)
+        renderPicker(open = open, reduceMotion = false)
+        compose.mainClock.autoAdvance = false
+
+        // 触发初始组合与首帧后推进到入场中段，确认仍在向下偏移位且未瞬间跳到终点。
+        compose.mainClock.advanceTimeByFrame()
+        compose.mainClock.advanceTimeBy(64)
+        val enteringTop = pickerTop()
+        compose.mainClock.advanceTimeBy(1_000)
+        val settledTop = pickerTop()
+        assertTrue("入场中段应位于终点下方: entering=$enteringTop settled=$settledTop", enteringTop > settledTop + 1f)
+
+        compose.onNodeWithContentDescription(context.getString(UiR.string.capability_apps_close)).performClick()
+        compose.mainClock.advanceTimeByFrame()
+        compose.mainClock.advanceTimeBy(64)
+        val exitingTop = pickerTop()
+        assertTrue("退场中段应向下滑出: exiting=$exitingTop settled=$settledTop", exitingTop > settledTop + 1f)
+
+        compose.mainClock.advanceTimeBy(1_000)
+        assertEquals(false, open.value)
+        compose.onNodeWithTag("notification-app-picker").assertDoesNotExist()
+    }
+
+    @Test fun `减少动态下选择应用页不做垂直位移并仍能正常关闭`() {
+        val open = mutableStateOf(true)
+        renderPicker(open = open, reduceMotion = true)
+        compose.mainClock.autoAdvance = false
+
+        compose.mainClock.advanceTimeByFrame()
+        compose.mainClock.advanceTimeBy(48)
+        val enteringTop = pickerTop()
+        compose.mainClock.advanceTimeBy(400)
+        val settledTop = pickerTop()
+        assertEquals(settledTop, enteringTop, 0.5f)
+
+        compose.onNodeWithContentDescription(context.getString(UiR.string.capability_apps_close)).performClick()
+        compose.mainClock.advanceTimeByFrame()
+        compose.mainClock.advanceTimeBy(48)
+        val exitingTop = pickerTop()
+        assertEquals(settledTop, exitingTop, 0.5f)
+
+        compose.mainClock.advanceTimeBy(400)
+        assertEquals(false, open.value)
+        compose.onNodeWithTag("notification-app-picker").assertDoesNotExist()
+    }
+
+    @Test fun `长包名严格单行省略且顶部操作胶囊正常工作`() {
+        val longPackage = "com.openandroidintelligence.very.long.enterprise.messaging.client.production.package.name"
+        val open = mutableStateOf(true)
+        val selected = mutableStateOf(emptySet<String>())
+        val apps = listOf(InstalledNotificationApp(packageId = longPackage, label = "超长名称应用"))
+        compose.setContent {
+            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = true)) {
+                MaterialTheme {
+                    if (open.value) {
+                        NotificationAppPicker(
+                            apps = apps,
+                            loadFailed = false,
+                            selectedPackages = selected.value,
+                            enabled = true,
+                            saveFailed = false,
+                            presentation = SettingsPresentation.SCREEN,
+                            onSelectionChanged = { selected.value = it },
+                            onRetry = {},
+                            onClose = { open.value = false },
+                        )
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("notification-app-select-all").assertIsDisplayed().performClick()
+        assertEquals(setOf(longPackage), selected.value)
+        compose.onNodeWithTag("notification-app-invert-selection").assertIsDisplayed().performClick()
+        assertEquals(emptySet<String>(), selected.value)
+
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText(longPackage, useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        assertEquals("长包名应保持单行展示不折行", 1, layouts.single().lineCount)
+    }
+
+    private fun renderPicker(open: androidx.compose.runtime.MutableState<Boolean>, reduceMotion: Boolean) {
+        val apps = listOf(InstalledNotificationApp(packageId = "com.example.mail", label = "示例邮件"))
+        compose.setContent {
+            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = reduceMotion)) {
+                MaterialTheme {
+                    if (open.value) {
+                        NotificationAppPicker(
+                            apps = apps,
+                            loadFailed = false,
+                            selectedPackages = emptySet(),
+                            enabled = true,
+                            saveFailed = false,
+                            presentation = SettingsPresentation.SCREEN,
+                            onSelectionChanged = {},
+                            onRetry = {},
+                            onClose = { open.value = false },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun pickerTop(): Float =
+        compose.onNodeWithTag("notification-app-picker").fetchSemanticsNode().boundsInRoot.top
+}

@@ -1,36 +1,33 @@
 package com.openandroidintelligence.mobile.settings.capabilities
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material3.Icon
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.font.FontWeight
-import com.openandroidintelligence.conversation.components.ExpandableRegion
-import com.openandroidintelligence.conversation.components.SwitcherMenuCard
-import com.openandroidintelligence.conversation.components.SwitcherOptionCard
-import com.openandroidintelligence.conversation.components.SwitcherTriggerCard
+import androidx.compose.ui.text.style.TextOverflow
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode
 import com.openandroidintelligence.kernel.CapabilityPolicy
 import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
+import com.openandroidintelligence.mobile.settings.SettingsStatusPill
 import com.openandroidintelligence.ui.resources.R as UiR
 
+/**
+ * 能力授权模式区：多模式能力渲染紧凑分段胶囊按钮配单行说明；
+ * 仅支持只读的能力静态展示模式与说明，不显示假下拉箭头。
+ */
 @Composable
 internal fun CapabilityAuthorizationModeCard(
     group: BuiltInDeviceCapability,
@@ -38,80 +35,92 @@ internal fun CapabilityAuthorizationModeCard(
     enabled: Boolean,
     onPolicyChange: (CapabilityPolicy) -> Unit,
 ) {
-    var expanded by rememberSaveable(group) { mutableStateOf(false) }
-    val routeKey = group.routeKey
-    Column(Modifier.fillMaxWidth()) {
-        SwitcherTriggerCard(
-            label = stringResource(policy.mode.labelRes()),
-            expanded = expanded,
-            onToggleExpand = { expanded = !expanded },
-            modifier = Modifier.fillMaxWidth().testTag("capability-mode-card:$routeKey"),
+    if (group.modes.size <= 1) {
+        ReadOnlyCapabilityModeSummary(group, policy.mode)
+        return
+    }
+    Column(
+        modifier = Modifier.fillMaxWidth().testTag("capability-mode-card:${group.routeKey}"),
+        verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+    ) {
+        MultiModeSegmentedRow(group, policy, enabled, onPolicyChange)
+        Text(
+            text = stringResource(policy.mode.descriptionRes()),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.testTag("capability-mode-desc:${group.routeKey}"),
         )
-        ExpandableRegion(expanded, modifier = Modifier.fillMaxWidth()) {
-            CapabilityAuthorizationModeMenu(group, policy, enabled, onPolicyChange)
-        }
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CapabilityAuthorizationModeMenu(
+private fun MultiModeSegmentedRow(
     group: BuiltInDeviceCapability,
     policy: CapabilityPolicy,
     enabled: Boolean,
     onPolicyChange: (CapabilityPolicy) -> Unit,
 ) {
-    SwitcherMenuCard(
-        Modifier.fillMaxWidth()
-            .padding(top = Dimensions.SpaceSmall)
-            .selectableGroup()
-            .testTag("capability-mode-options:${group.routeKey}"),
+    val colors = MaterialTheme.colorScheme
+    val buttonColors = SegmentedButtonDefaults.colors(
+        activeContainerColor = colors.secondaryContainer,
+        activeContentColor = colors.onSecondaryContainer,
+        activeBorderColor = colors.outline,
+        inactiveContainerColor = Color.Transparent,
+        inactiveContentColor = colors.onSurface,
+        inactiveBorderColor = colors.outline,
+        disabledActiveContainerColor = colors.secondaryContainer.copy(alpha = 0.5f),
+        disabledActiveContentColor = colors.onSecondaryContainer.copy(alpha = 0.6f),
+        disabledActiveBorderColor = colors.outlineVariant,
+        disabledInactiveContainerColor = Color.Transparent,
+        disabledInactiveContentColor = colors.onSurfaceVariant,
+        disabledInactiveBorderColor = colors.outlineVariant,
+    )
+    SingleChoiceSegmentedButtonRow(
+        modifier = Modifier.fillMaxWidth().testTag("capability-mode-options:${group.routeKey}"),
     ) {
-        group.modes.forEach { mode ->
-            CapabilityAuthorizationModeOption(
-                mode = mode,
-                selected = policy.mode == mode,
+        group.modes.forEachIndexed { index, mode ->
+            val selected = policy.mode == mode
+            SegmentedButton(
+                selected = selected,
+                onClick = { if (!selected) onPolicyChange(policy.copy(mode = mode)) },
                 enabled = enabled,
-                testTag = "capability-mode:${group.routeKey}:${mode.name}",
-            ) {
-                onPolicyChange(policy.copy(mode = mode))
-            }
+                shape = SegmentedButtonDefaults.itemShape(index, group.modes.size),
+                colors = buttonColors,
+                modifier = Modifier.testTag("capability-mode:${group.routeKey}:${mode.name}"),
+                label = {
+                    Text(
+                        text = stringResource(mode.labelRes()),
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+            )
         }
     }
 }
 
 @Composable
-private fun CapabilityAuthorizationModeOption(
+private fun ReadOnlyCapabilityModeSummary(
+    group: BuiltInDeviceCapability,
     mode: CapabilityAuthorizationMode,
-    selected: Boolean,
-    enabled: Boolean,
-    testTag: String,
-    onClick: () -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
-    SwitcherOptionCard(
-        selected = selected,
-        interaction = Modifier.selectable(selected, enabled, Role.RadioButton, onClick).testTag(testTag),
+    Row(
+        modifier = Modifier.fillMaxWidth().testTag("capability-mode-card:${group.routeKey}"),
+        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(Modifier.weight(1f)) {
-            Text(
-                text = stringResource(mode.labelRes()),
-                style = MaterialTheme.typography.bodySmall,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                color = when {
-                    selected -> colors.onSecondaryContainer
-                    enabled -> colors.onSurface
-                    else -> colors.onSurfaceVariant
-                },
-            )
-            Text(
-                text = stringResource(mode.descriptionRes()),
-                style = MaterialTheme.typography.labelSmall,
-                color = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant,
-            )
-        }
-        if (selected) {
-            Icon(Icons.Default.Check, contentDescription = null, tint = colors.primary, modifier = Modifier.size(Dimensions.SmallIcon))
-        }
+        SettingsStatusPill(
+            text = stringResource(mode.labelRes()),
+            modifier = Modifier.testTag("capability-mode:${group.routeKey}:${mode.name}"),
+        )
+        Text(
+            text = stringResource(mode.descriptionRes()),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f).testTag("capability-mode-desc:${group.routeKey}"),
+        )
     }
 }
 

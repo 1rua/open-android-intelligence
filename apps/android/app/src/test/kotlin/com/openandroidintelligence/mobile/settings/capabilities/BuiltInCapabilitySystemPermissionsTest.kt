@@ -158,15 +158,31 @@ class BuiltInCapabilitySystemPermissionsTest {
         }
     }
 
-    @Test fun `授权结果回调触发读取系统状态并刷新状态行`() {
+    @Test fun `授权结果回调触发读取系统状态并转为低调就绪标签`() {
         showCard()
         val request = nativeRequest("sms", Manifest.permission.READ_SMS)
         status("sms").assertTextEquals(compose.activity.getString(UiR.string.capability_status_disabled))
         compose.runOnIdle { shadowOf(compose.activity.application).grantPermissions(Manifest.permission.READ_SMS) }
         respond(request, PackageManager.PERMISSION_GRANTED)
         status("sms").assertTextEquals(compose.activity.getString(UiR.string.capability_status_ready))
-        assertSettingsAction("sms")
+        action("sms").assertDoesNotExist()
+        compose.onNodeWithTag("capability-system-settings-entry").assertExists()
         assertEquals(1, compose.runOnIdle { refreshes })
+    }
+
+    @Test fun `系统权限卡片头部统一入口跳转到对应系统设置`() {
+        ready.value = setOf("sms", "sms-send", "sms-subscription", "accessibility", "notifications")
+        showCard()
+        compose.onNodeWithTag("capability-system-settings-entry").performClick()
+        assertSpecialSettings(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+
+        compose.runOnIdle { group.value = BuiltInDeviceCapability.SCREEN }
+        compose.onNodeWithTag("capability-system-settings-entry").performClick()
+        assertSpecialSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+
+        compose.runOnIdle { group.value = BuiltInDeviceCapability.NOTIFICATION }
+        compose.onNodeWithTag("capability-system-settings-entry").performClick()
+        assertSpecialSettings(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
     }
 
     @Test fun `短信手动页没有无障碍入口且只读页只显示读取权限`() {

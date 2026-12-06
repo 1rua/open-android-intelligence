@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.MaterialTheme
@@ -35,7 +36,6 @@ import com.openandroidintelligence.control.ScreenHostRegistry
 import com.openandroidintelligence.control.remote.PhoneLocalControlUiRegistry
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
 import com.openandroidintelligence.conversation.theme.Dimensions
-import com.openandroidintelligence.conversation.theme.LocalAppStateColors
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode
 import com.openandroidintelligence.kernel.CapabilityPolicy
 import com.openandroidintelligence.mobile.LocalSettingsRuntime
@@ -104,9 +104,13 @@ internal fun BuiltInCapabilitySettingsScreen(
             host?.notifyCapabilityStateChanged()
             runtime?.refreshCapabilities?.invoke()
         },
-    ) {
-        BuiltInCapabilityConfiguration(group, presentation, environment.devicePush)
-    }
+        coreFooter = { BuiltInCapabilityCoreFooter(group, presentation) },
+    ) { BuiltInCapabilityConfiguration(group, presentation, environment.devicePush) }
+}
+
+@Composable
+private fun BuiltInCapabilityCoreFooter(group: BuiltInDeviceCapability, presentation: SettingsPresentation) {
+    if (group == BuiltInDeviceCapability.NOTIFICATION) NotificationReadScopeInlineSection(presentation)
 }
 
 @Composable
@@ -120,21 +124,26 @@ internal fun CapabilityDetailLayout(
     onPolicyChange: (CapabilityPolicy) -> Unit,
     saveFailed: Boolean = false,
     onPermissionResult: () -> Unit = {},
+    coreFooter: @Composable () -> Unit = {},
     configuration: @Composable () -> Unit,
 ) {
     val title = stringResource(group.titleRes())
     SettingsPageScaffold(title, presentation, onBack, backDescription = stringResource(UiR.string.common_action_back)) { padding ->
-        SettingsPageColumn(padding) {
-            SettingsSectionCard(Modifier.testTag("capability-detail-menu")) {
-                Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceMedium)) {
+        SettingsPageColumn(padding, modifier = Modifier.testTag("capability-detail-menu")) {
+            SettingsSectionCard(
+                modifier = Modifier.testTag("capability-core-card:${group.routeKey}"),
+                contentPadding = PaddingValues(Dimensions.SpaceMedium),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact)) {
                     CapabilityOverviewRow(group, title, policy, readiness.available, editable, saveFailed, onPolicyChange)
                     CapabilityAuthorizationModeCard(group, policy, editable, onPolicyChange)
-                    if (group == BuiltInDeviceCapability.NOTIFICATION || group == BuiltInDeviceCapability.SMS) {
-                        Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceMedium)) { configuration() }
-                    }
-                    BuiltInCapabilitySystemPermissions(group, policy.mode, readiness.permissions, onPermissionResult)
+                    coreFooter()
                 }
             }
+            if (group == BuiltInDeviceCapability.NOTIFICATION || group == BuiltInDeviceCapability.SMS) {
+                configuration()
+            }
+            BuiltInCapabilitySystemPermissions(group, policy.mode, readiness.permissions, onPermissionResult)
         }
     }
 }
@@ -171,8 +180,8 @@ private fun CapabilityOverviewRow(
 private fun CapabilityStatusText(effective: Boolean, modifier: Modifier = Modifier) {
     Text(
         text = stringResource(if (effective) UiR.string.capability_status_enabled else UiR.string.capability_status_disabled),
-        color = if (effective) LocalAppStateColors.current.success else MaterialTheme.colorScheme.error,
-        style = MaterialTheme.typography.labelLarge,
+        color = if (effective) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+        style = MaterialTheme.typography.bodyMedium,
         modifier = modifier,
     )
 }

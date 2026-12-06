@@ -1,6 +1,11 @@
 package com.openandroidintelligence.mobile.settings.capabilities
 
 import android.util.Log
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -8,8 +13,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
+import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.mobile.DevicePushComposition
 import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.notifications.ImmediateNotificationAppPickerEntry
@@ -18,6 +25,7 @@ import com.openandroidintelligence.mobile.push.PushConfigurationSection
 import com.openandroidintelligence.mobile.push.PushKind
 import com.openandroidintelligence.mobile.push.rememberPushSettings
 import com.openandroidintelligence.mobile.settings.SectionLabel
+import com.openandroidintelligence.mobile.settings.SettingsCardDivider
 import com.openandroidintelligence.notification.control.NotificationControlRegistry
 import com.openandroidintelligence.notification.control.NotificationPolicyPort
 import com.openandroidintelligence.notification.control.NotificationPolicyUpdate
@@ -28,6 +36,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/** 内置能力卡片 2（主动推送）：仅短信与通知详情页展示独立的主动推送卡片。 */
 @Composable
 internal fun BuiltInCapabilityConfiguration(
     group: BuiltInDeviceCapability,
@@ -35,38 +44,57 @@ internal fun BuiltInCapabilityConfiguration(
     push: DevicePushComposition?,
 ) {
     when (group) {
-        BuiltInDeviceCapability.NOTIFICATION -> {
-            NotificationReadConfiguration(presentation)
-            BuiltInPushConfiguration(PushKind.NOTIFICATION, presentation, push)
-        }
+        BuiltInDeviceCapability.NOTIFICATION -> BuiltInPushConfiguration(PushKind.NOTIFICATION, presentation, push)
         BuiltInDeviceCapability.SMS -> BuiltInPushConfiguration(PushKind.SMS, presentation, push)
         BuiltInDeviceCapability.SCREEN, BuiltInDeviceCapability.CALL -> Unit
+    }
+}
+
+/** 通知卡片 1 内联的读取范围区，用轻分割线与模式说明区隔，避免卡片套娃。 */
+@Composable
+internal fun NotificationReadScopeInlineSection(presentation: SettingsPresentation) {
+    SettingsCardDivider()
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
+    ) {
+        Text(
+            text = stringResource(UiR.string.capability_notification_read_scope),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        NotificationReadScopeEntry(presentation)
     }
 }
 
 /** 内建通知与声明通知读取原语的插件共用同一份读取白名单。 */
 @Composable
 internal fun NotificationReadConfiguration(presentation: SettingsPresentation) {
+    SectionLabel(stringResource(UiR.string.capability_notification_read_scope))
+    SettingsSectionCard {
+        NotificationReadScopeEntry(presentation)
+    }
+}
+
+@Composable
+private fun NotificationReadScopeEntry(presentation: SettingsPresentation) {
     val policy = NotificationControlRegistry.policyPort()
     val current by remember(policy) { policy.observe() }.collectAsState(initial = policy.snapshot())
     val scope = rememberCoroutineScope()
     val selected = current.packageIds.toSet()
     var saving by remember(policy) { mutableStateOf(false) }
     var saveFailed by remember(policy) { mutableStateOf(false) }
-    SectionLabel(stringResource(UiR.string.capability_notification_read_scope))
-    SettingsSectionCard {
-        ImmediateNotificationAppPickerEntry(selected, current.installed && !saving, presentation, saveFailed) { next ->
-            if (saving) return@ImmediateNotificationAppPickerEntry
-            val added = next - selected
-            val removed = selected - next
-            saving = true
-            saveFailed = false
-            scope.launch {
-                try {
-                    saveFailed = withContext(Dispatchers.IO) { !policy.savePackageChanges(added, removed) }
-                } finally {
-                    saving = false
-                }
+    ImmediateNotificationAppPickerEntry(selected, current.installed && !saving, presentation, saveFailed) { next ->
+        if (saving) return@ImmediateNotificationAppPickerEntry
+        val added = next - selected
+        val removed = selected - next
+        saving = true
+        saveFailed = false
+        scope.launch {
+            try {
+                saveFailed = withContext(Dispatchers.IO) { !policy.savePackageChanges(added, removed) }
+            } finally {
+                saving = false
             }
         }
     }

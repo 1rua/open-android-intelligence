@@ -12,7 +12,9 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -191,6 +193,42 @@ object AppTransitions {
                 visibilityThreshold = IntOffset.VisibilityThreshold,
             ),
             targetOffsetX = { full -> -full },
+        )
+    }
+
+    /**
+     * 全屏二级选择弹层进场动画：自下而上平滑滑入并叠加轻淡入；
+     * 减少动态时降级为简短线性淡入，不产生垂直位移。
+     */
+    fun verticalSheetEnter(reduced: Boolean): EnterTransition = when {
+        reduced -> fadeIn(MotionSpecs.reducedFade())
+        else -> slideInVertically(
+            animationSpec = MotionSpecs.modalEnter(
+                reduced = false,
+                visibilityThreshold = IntOffset.VisibilityThreshold,
+            ),
+            initialOffsetY = { fullHeight -> fullHeight },
+        ) + fadeIn(
+            animationSpec = MotionSpecs.effectsDefault(reduced = false),
+            initialAlpha = 0.0f,
+        )
+    }
+
+    /**
+     * 全屏二级选择弹层退场动画：自上而下平滑滑出并叠加轻淡出；
+     * 减少动态时降级为简短线性淡出，不产生垂直位移。
+     */
+    fun verticalSheetExit(reduced: Boolean): ExitTransition = when {
+        reduced -> fadeOut(MotionSpecs.reducedFade())
+        else -> slideOutVertically(
+            animationSpec = MotionSpecs.modalExit(
+                reduced = false,
+                visibilityThreshold = IntOffset.VisibilityThreshold,
+            ),
+            targetOffsetY = { fullHeight -> fullHeight },
+        ) + fadeOut(
+            animationSpec = MotionSpecs.effectsFast(reduced = false),
+            targetAlpha = 0.0f,
         )
     }
 
