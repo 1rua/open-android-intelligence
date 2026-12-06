@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -309,20 +308,27 @@ private fun PickerToolbarRow(view: PickerView, actions: PickerActions) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PickerBulkActionPills(view: PickerView, actions: PickerActions, modifier: Modifier = Modifier) {
     val targets = remember(view.filtered) { view.filtered.mapTo(linkedSetOf()) { it.packageId } }
     val allSelected = view.selected.containsAll(targets)
-    Row(modifier = modifier, horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
+    FlowRow(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+        verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+    ) {
         SettingsTonalPillButton(
             label = stringResource(if (allSelected) UiR.string.capability_apps_clear_selection else UiR.string.capability_apps_select_all),
             enabled = view.enabled,
+            maxLines = 2,
             onClick = { actions.select(if (allSelected) view.selected - targets else view.selected + targets) },
             modifier = Modifier.testTag("notification-app-select-all"),
         )
         SettingsTonalPillButton(
             label = stringResource(UiR.string.capability_apps_invert_selection),
             enabled = view.enabled,
+            maxLines = 2,
             onClick = { actions.select((view.selected - targets) + (targets - view.selected)) },
             modifier = Modifier.testTag("notification-app-invert-selection"),
         )

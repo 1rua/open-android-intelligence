@@ -83,6 +83,7 @@ internal fun SettingsTonalPillButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     emphasized: Boolean = false,
+    maxLines: Int = 1,
 ) {
     val colors = MaterialTheme.colorScheme
     val buttonColors = if (emphasized) {
@@ -107,7 +108,7 @@ internal fun SettingsTonalPillButton(
         Text(
             text = label,
             style = MaterialTheme.typography.labelLarge,
-            maxLines = 1,
+            maxLines = maxLines,
             overflow = TextOverflow.Ellipsis,
         )
     }

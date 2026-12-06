@@ -8,23 +8,28 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.Density
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.MotionPolicy
 import com.openandroidintelligence.ui.resources.R as UiR
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -118,6 +123,48 @@ class NotificationAppPickerMotionAndLayoutTest {
         compose.onNodeWithText(longPackage, useUnmergedTree = true)
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
         assertEquals("长包名应保持单行展示不折行", 1, layouts.single().lineCount)
+    }
+
+    @Test
+    @Config(qualifiers = "en-w320dp-h640dp-160dpi")
+    fun `窄屏英文大字模式下批量操作胶囊分别换行且不截断`() {
+        val mail = InstalledNotificationApp(packageId = "com.example.mail", label = "Mail")
+        compose.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(
+                LocalMotionPolicy provides MotionPolicy(reduceMotion = true),
+                LocalDensity provides Density(baseDensity.density, fontScale = 2f),
+            ) {
+                MaterialTheme {
+                    NotificationAppPicker(
+                        apps = listOf(mail),
+                        loadFailed = false,
+                        selectedPackages = setOf(mail.packageId),
+                        enabled = true,
+                        saveFailed = false,
+                        presentation = SettingsPresentation.SCREEN,
+                        onSelectionChanged = {},
+                        onRetry = {},
+                        onClose = {},
+                    )
+                }
+            }
+        }
+        assertTextNotEllipsized(context.getString(UiR.string.capability_apps_clear_selection))
+        assertTextNotEllipsized(context.getString(UiR.string.capability_apps_invert_selection))
+    }
+
+    private fun assertTextNotEllipsized(text: String) {
+        compose.onNodeWithTag("notification-app-list").performScrollToNode(hasText(text))
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText(text, useUnmergedTree = true)
+            .assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        val layout = layouts.single()
+        assertFalse("文案不应发生视觉溢出: $text", layout.hasVisualOverflow)
+        for (line in 0 until layout.lineCount) {
+            assertFalse("文案第 $line 行不应被省略截断: $text", layout.isLineEllipsized(line))
+        }
     }
 
     private fun renderPicker(open: MutableState<Boolean>, reduceMotion: Boolean) {
