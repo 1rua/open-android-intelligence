@@ -306,15 +306,14 @@ internal class AssistantSession(service: AssistantSessionService) : VoiceInterac
     }
 
     override fun onBackPressed() {
-        // 返回键先关最上层的临时界面，顺序与视觉层级一致：
-        // 附件来源卡片 → 图片预览 → 圈选/录音覆盖层 → 收起整个会话。
+        // 大图覆盖整个会话窗口，先于附件来源卡片处理返回键。
+        if (uiState.attachmentPreview.dismiss()) return
         // 卡片必须在这里拦下：否则一次返回会直接结束会话，尚未交接的草稿与附件
         // 随之被释放（规格 §203、§338 要求取消选择不丢草稿）。
         if (attachmentSheetOpen.value) {
             setAttachmentSheetOpen(false)
             return
         }
-        if (uiState.attachmentPreview.dismiss()) return
         // 定格截图态默认按返回即结束会话（见状态机）。**但已经圈出附件时例外**：
         // 直接结束会连同草稿与附件一起释放（规格 §338 要求取消不丢草稿），
         // 因此先退回紧凑输入栏，让用户仍能把刚圈的内容发出去。

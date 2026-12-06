@@ -14,6 +14,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import com.openandroidintelligence.conversation.model.OriginalImageState
+import com.openandroidintelligence.conversation.model.TimelineAttachment
 import com.openandroidintelligence.conversation.motion.MotionSpecs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -364,6 +366,15 @@ internal fun rememberDecodedPreview(
         }
     }
     return decoded
+}
+
+/** 原图不可用或无法解码时，继续使用已解码的缩略图。 */
+@Composable
+internal fun rememberLightboxBitmap(attachment: TimelineAttachment): ImageBitmap? {
+    val originalBytes = attachment.originalBytes.takeIf { attachment.originalState == OriginalImageState.READY }
+    val original = rememberDecodedPreview(originalBytes)
+    val preview = rememberDecodedPreview(attachment.previewBytes)
+    return original ?: preview
 }
 
 private const val DefaultReadBufferSize = 64 * 1024

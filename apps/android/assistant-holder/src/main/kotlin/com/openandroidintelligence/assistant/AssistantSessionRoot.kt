@@ -43,7 +43,6 @@ import com.openandroidintelligence.conversation.state.TimelineEntry
 import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.voice.ActiveVoiceRecording
-import com.openandroidintelligence.conversation.workbench.AttachmentPreviewHost
 import com.openandroidintelligence.conversation.workbench.AttachmentPreviewHostState
 import com.openandroidintelligence.conversation.workbench.FileDiffSheetHost
 import com.openandroidintelligence.conversation.workbench.ThinkingIndicator
@@ -189,7 +188,7 @@ internal fun AssistantSessionRoot(
             notice, onDismissNotice, attachments, onRemoveAttachment, recording, onStartRecording,
             onCancelRecording, onFinishRecording, onStartScreenSelection, onAddAttachment, onOpenApp,
             onDecide, openFileDiff, onRequestHandoff, onDragWindowExpanded, onContentHeightChanged,
-            agentQuestions, onQuestionAction, onRetryTimeline, handoffEnabled, controller.attachmentPreview,
+            agentQuestions, onQuestionAction, onRetryTimeline, handoffEnabled, controller.attachmentPreview::open,
         )
     }
 }
@@ -250,7 +249,7 @@ private fun AssistantSessionRootBody(
     onQuestionAction: AgentQuestionActionHandler?,
     onRetryTimeline: (() -> Unit)?,
     handoffEnabled: Boolean,
-    attachmentPreview: AttachmentPreviewHostState,
+    onOpenAttachmentPreview: (String) -> Unit,
 ) {
     val density = LocalDensity.current
     val availableHeightPx = with(density) { LocalConfiguration.current.screenHeightDp.dp.toPx() }.roundToInt()
@@ -293,7 +292,7 @@ private fun AssistantSessionRootBody(
             ExpandedConversation(
                 timeline, previews, threadId, generation, generationId, turnFileChangesByGeneration,
                 isGenerating, availableHeightPx, enabled, onOpenApp, onDecide, onOpenFileDiff,
-                agentQuestions, onQuestionAction, attachmentPreview,
+                agentQuestions, onQuestionAction, onOpenAttachmentPreview,
             ) { composer(false) }
         } else {
             composer(true)
@@ -318,7 +317,7 @@ private fun ExpandedConversation(
     onOpenFileDiff: (TurnFileChangeSummary, Int) -> Unit,
     agentQuestions: List<AgentQuestionCard>,
     onQuestionAction: AgentQuestionActionHandler?,
-    attachmentPreview: AttachmentPreviewHostState,
+    onOpenAttachmentPreview: (String) -> Unit,
     composer: @Composable () -> Unit,
 ) {
     val content = rememberAssistantTimelineContent(
@@ -336,39 +335,31 @@ private fun ExpandedConversation(
     val toolCardRevealTracker = rememberToolCardRevealTracker(threadId, content.displayItems, timelineReady)
     val isThinking = isGenerating && content.entries.none { !it.isUser && it.isStreaming }
 
-    AttachmentPreviewHost(
-        attachments = content.entries.flatMap { it.attachments },
-        onDownload = null,
-        onRequestOriginal = null,
-        inWindow = true,
-        state = attachmentPreview,
-    ) { openPreview ->
-        AssistantExpandedPanel(
-            expanded = true,
-            messages = content.displayItems,
-            itemKey = { it.key },
-            emptyContent = {
-                if (isThinking) ThinkingIndicator() else AssistantEmptyState(enabled = enabled, onOpenApp = onOpenApp)
-            },
-            composer = composer,
-            itemContent = { item ->
-                TimelineDisplayRow(
-                    item = item,
-                    presentations = presentations,
-                    toolCardRevealTracker = toolCardRevealTracker,
-                    onDecide = onDecide,
-                    questionActionsAvailable = onQuestionAction != null,
-                    onQuestionAction = onQuestionAction,
-                    timing = timing,
-                    onOpenAttachmentPreview = openPreview,
-                    onOpenFileDiff = onOpenFileDiff,
-                    evidenceOwner = threadId,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            },
-            availableHeightPx = availableHeightPx,
-        )
-    }
+    AssistantExpandedPanel(
+        expanded = true,
+        messages = content.displayItems,
+        itemKey = { it.key },
+        emptyContent = {
+            if (isThinking) ThinkingIndicator() else AssistantEmptyState(enabled = enabled, onOpenApp = onOpenApp)
+        },
+        composer = composer,
+        itemContent = { item ->
+            TimelineDisplayRow(
+                item = item,
+                presentations = presentations,
+                toolCardRevealTracker = toolCardRevealTracker,
+                onDecide = onDecide,
+                questionActionsAvailable = onQuestionAction != null,
+                onQuestionAction = onQuestionAction,
+                timing = timing,
+                onOpenAttachmentPreview = onOpenAttachmentPreview,
+                onOpenFileDiff = onOpenFileDiff,
+                evidenceOwner = threadId,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        },
+        availableHeightPx = availableHeightPx,
+    )
 }
 
 /** 空态：没有消息时给出一句可执行的下一步。 */

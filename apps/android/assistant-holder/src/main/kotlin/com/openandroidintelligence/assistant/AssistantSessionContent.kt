@@ -30,6 +30,8 @@ import com.openandroidintelligence.conversation.voice.VoiceRecorderState
 import com.openandroidintelligence.conversation.voice.VoiceRejection
 import com.openandroidintelligence.conversation.voice.activeRecording
 import com.openandroidintelligence.conversation.voice.voiceRejectionMessage
+import com.openandroidintelligence.conversation.workbench.AttachmentPreviewHost
+import com.openandroidintelligence.conversation.workbench.AttachmentPreviewHostState
 import com.openandroidintelligence.conversation.workbench.ComposerAttachmentOverlay
 import com.openandroidintelligence.conversation.workbench.ComposerAttachmentSource
 import com.openandroidintelligence.ui.resources.R as UiR
@@ -127,7 +129,7 @@ internal fun AssistantSessionContentWithState(
     val frozenSource = frozenScreenshot?.value?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
 
     AssistantAppearanceScope(state = state, onResolvedAppearance = onResolvedAppearance) {
-        Box(modifier = modifier.fillMaxSize()) {
+        AssistantAttachmentPreviewWindow(state, previews, controller.attachmentPreview, modifier) {
             AssistantSessionStageRouter(
                 state = state,
                 client = client,
@@ -160,6 +162,29 @@ internal fun AssistantSessionContentWithState(
                 onPick = onPickAttachmentSource,
             )
         }
+    }
+}
+
+/** 背景包含整个会话窗口，也覆盖横条、提示和就地附件来源面板。 */
+@Composable
+private fun AssistantAttachmentPreviewWindow(
+    state: AssistantState,
+    previews: AssistantLocalPreviews,
+    previewState: AttachmentPreviewHostState,
+    modifier: Modifier,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val entries = rememberAssistantTimelineEntries(state.timeline, previews)
+    val attachments = remember(entries) { entries.flatMap { it.attachments } }
+    AttachmentPreviewHost(
+        attachments = attachments,
+        onDownload = null,
+        onRequestOriginal = null,
+        modifier = modifier.fillMaxSize(),
+        inWindow = true,
+        state = previewState,
+    ) {
+        Box(Modifier.fillMaxSize(), content = content)
     }
 }
 

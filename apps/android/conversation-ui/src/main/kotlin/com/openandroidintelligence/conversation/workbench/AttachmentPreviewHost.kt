@@ -7,6 +7,7 @@ import android.view.WindowInsetsController
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
@@ -14,12 +15,19 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
@@ -61,23 +69,60 @@ fun AttachmentPreviewHost(
     val selected = id?.let { attachments.firstOrNull { item -> item.draftId == id } }
     LaunchedEffect(id, selected) { if (id != null && selected == null) state.dismiss() }
     val dismiss = { state.dismiss(); Unit }
+    if (inWindow) {
+        InWindowAttachmentPreview(selected, dismiss, onDownload, onRequestOriginal, modifier) { content(state::open) }
+    } else {
+        Box(modifier) { content(state::open) }
+        if (selected != null) AttachmentLightbox(selected, dismiss, onDownload, onRequestOriginal)
+    }
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun InWindowAttachmentPreview(
+    selected: TimelineAttachment?,
+    onDismiss: () -> Unit,
+    onDownload: ((String) -> Unit)?,
+    onRequestOriginal: ((String) -> Unit)?,
+    modifier: Modifier,
+    content: @Composable () -> Unit,
+) {
+    val backgroundFocus = remember { FocusRequester() }
+    val closeFocus = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
+    val isOpen = selected != null
+    var restoreBackgroundFocus by remember { mutableStateOf(false) }
+    LaunchedEffect(isOpen) {
+        if (isOpen) {
+            restoreBackgroundFocus = backgroundFocus.saveFocusedChild()
+            focusManager.clearFocus(force = true)
+            closeFocus.requestFocus()
+        } else if (restoreBackgroundFocus) {
+            restoreBackgroundFocus = false
+            backgroundFocus.restoreFocusedChild()
+        }
+    }
     Box(modifier) {
-        content(state::open)
-        if (inWindow && selected != null) {
-            if (LocalOnBackPressedDispatcherOwner.current != null) BackHandler(onBack = dismiss)
+        // 保持输入栏和列表在原组合中，只阻断焦点进入和 Android 无障碍遍历。
+        Box(
+            Modifier.focusRequester(backgroundFocus)
+                .then(if (isOpen) Modifier.clearAndSetSemantics {} else Modifier)
+                .focusProperties { enter = { if (isOpen) FocusRequester.Cancel else FocusRequester.Default } }
+                .focusGroup(),
+            propagateMinConstraints = true,
+        ) { content() }
+        if (selected != null) {
+            if (LocalOnBackPressedDispatcherOwner.current != null) BackHandler(onBack = onDismiss)
             LightboxContent(
                 attachment = selected,
-                onDismiss = dismiss,
+                onDismiss = onDismiss,
                 onDownload = onDownload,
                 onRequestOriginal = onRequestOriginal,
                 // 覆盖宿主范围并拦截空白区域的触摸，保持底下时间线与输入栏的位置。
                 modifier = Modifier.matchParentSize().pointerInput(Unit) { detectTapGestures { } },
-                inWindow = true,
+                windowCloseFocus = closeFocus,
             )
         }
-    }
-    if (!inWindow && selected != null) {
-        AttachmentLightbox(selected, dismiss, onDownload, onRequestOriginal)
     }
 }
 
