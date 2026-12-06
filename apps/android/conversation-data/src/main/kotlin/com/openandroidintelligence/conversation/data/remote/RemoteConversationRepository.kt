@@ -550,9 +550,8 @@ class RemoteConversationRepository(
     private fun recordTurnEnd(id: String, target: RemoteTimelineProjection, ended: RemoteFollowTurnEnd, recovered: Boolean = false) {
         val notice = streamFailures[id]
         val terminal = synchronized(target) { target.terminal(ended.generationId) }
-        if (carrier.supportsAgentQuestions && ended.newTerminal && terminal != null) {
-            questions.endTurn(id, ended.generationId, terminal.state == GenerationState.CANCELLED, ended.submittedGenerationId,
-                includeUnbound = !recovered)
+        if (carrier.supportsAgentQuestions && ended.newTerminal) {
+            questions.settleTurn(id, target, terminal, ended.submittedGenerationId, recovered)
         }
         if (notice?.sessionNotice == true && terminal?.failure?.containsNotice(notice.failure) == true) {
             streamFailures.remove(id, notice)
@@ -724,9 +723,7 @@ class RemoteConversationRepository(
 
     private fun identifyPrompt(id: String, target: RemoteTimelineProjection, turn: PendingTurn, receipt: RemotePromptReceipt) = synchronized(target) {
         val (events, terminal) = target.acceptPromptGeneration(turn.requestGeneration, turn.generation)
-        if (carrier.supportsAgentQuestions && terminal != null) {
-            questions.endTurn(id, turn.generation, terminal.state == GenerationState.CANCELLED, turn.requestGeneration)
-        }
+        if (carrier.supportsAgentQuestions) questions.settleTurn(id, target, terminal, turn.requestGeneration)
         val userItem = if (carrier.backend == "codex") receipt.codexUserItem else null
         events + (userItem?.let { target.bindUserRequest(it, turn.message.clientMessageId) } ?: emptyList())
     }

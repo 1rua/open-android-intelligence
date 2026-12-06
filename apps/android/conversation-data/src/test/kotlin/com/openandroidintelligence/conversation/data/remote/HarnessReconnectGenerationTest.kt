@@ -119,6 +119,46 @@ class HarnessReconnectGenerationTest {
         }
     }
 
+    @Test fun `重连期间旧轮实时终态只关闭已知旧问卷`() = runTest {
+        val firstNewPage = CompletableDeferred<JsonValue>()
+        var history: suspend () -> JsonValue = { page(5, "old-turn") }
+        val host = Host { history() }
+        withRepository(host) { repository ->
+            repository.timeline(conversationId, PageRequest())
+            val cards = repository.observeAgentQuestions(conversationId)
+            host.ask("old-question")
+            runCurrent()
+            assertTrue(cards.first().single().canSubmit)
+
+            host.endFollow()
+            runCurrent()
+            history = { firstNewPage.await() }
+            val reading = async { repository.timeline(conversationId, PageRequest()) }
+            runCurrent()
+            assertFalse(reading.isCompleted)
+            host.ask("new-question")
+            runCurrent()
+            val newQuestion = cards.first().single { it.form.questions.single().id == "new-question" }
+            assertTrue(newQuestion.canSubmit)
+
+            host.emit(6, "turn/end", obj("turnId" to "old-turn", "reason" to obj("kind" to "aborted")))
+            runCurrent()
+            val afterOldEnd = cards.first().associateBy { it.form.questions.single().id }
+            assertEquals(AgentQuestionState.CANCELLED, afterOldEnd["old-question"]?.state)
+            assertTrue(requireNotNull(afterOldEnd["new-question"]).canSubmit)
+
+            firstNewPage.complete(page(6, "new-turn"))
+            reading.await()
+            history = { page(7, "new-turn") }
+            repository.timeline(conversationId, PageRequest())
+            assertEquals("new-turn", repository.generationSnapshot.value.generationId)
+            assertTrue(cards.first().single { it.id == newQuestion.id }.canSubmit)
+            history = { page(8, null, turnEnd(8, "new-turn")) }
+            repository.timeline(conversationId, PageRequest())
+            assertEquals(AgentQuestionState.CANCELLED, cards.first().single { it.id == newQuestion.id }.state)
+        }
+    }
+
     @Test fun `读取时尚无轮次的迟到首屏保留其间收到的实时身份`() = runTest {
         val reply = CompletableDeferred<JsonValue>()
         val host = Host { reply.await() }
@@ -217,7 +257,7 @@ class HarnessReconnectGenerationTest {
         suspend fun ask(id: String) {
             emitQuestionEvent(obj("type" to "ready", "clientId" to "fixture-client"))
             emitQuestionEvent(obj("type" to "waterfall", "event" to "user-questions/request", "agentId" to sessionId,
-                "eventId" to id, "request" to obj("questions" to listOf(obj("id" to "choice", "question" to "Choose an option")))))
+                "eventId" to id, "request" to obj("questions" to listOf(obj("id" to id, "question" to "请选择一项")))))
         }
 
         private suspend fun emitQuestionEvent(frame: JsonValue) {

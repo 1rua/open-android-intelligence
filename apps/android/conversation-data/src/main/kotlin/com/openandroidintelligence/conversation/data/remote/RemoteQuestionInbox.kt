@@ -5,6 +5,7 @@ import com.openandroidintelligence.conversation.model.AgentQuestionAnswer
 import com.openandroidintelligence.conversation.model.AgentQuestionCard
 import com.openandroidintelligence.conversation.model.AgentQuestionId
 import com.openandroidintelligence.conversation.model.AgentQuestionState
+import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.gateway.remote.question.RemoteQuestionResult
 import com.openandroidintelligence.gateway.remote.question.RemoteQuestionUpdate
 import java.util.UUID
@@ -143,7 +144,7 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
     private fun Entry.endTurn(turnId: String, cancelled: Boolean, recovered: Boolean) {
         val closesOnCompletion = followsTurn() || recovered && (turnQuestionAtDisconnect || withdrawn)
         if (!closesOnCompletion && !withdrawn) return
-        // 实时终态可结算未绑定问卷，历史回执只结算已经归属此轮的问卷。
+        // 只有连接上已确认归属的实时轮次才可认领未绑定问卷。
         if (this.turnId == null) this.turnId = turnId
         if (!cancelled && !closesOnCompletion) return
         // 同一次在途提交仍可用已确认答案补全。
@@ -278,5 +279,22 @@ internal class RemoteQuestionInbox(private val clock: () -> Long) {
     private companion object {
         val definitiveSuccess = setOf(RemoteQuestionResult.ANSWERED, RemoteQuestionResult.CANCELLED)
         val terminalStates = setOf(AgentQuestionState.ANSWERED, AgentQuestionState.CANCELLED, AgentQuestionState.CLOSED)
+    }
+}
+
+/** 补回的历史与断流前的旧轮终态只影响已绑定的问卷。 */
+internal fun RemoteQuestionInbox.settleTurn(
+    conversationId: String,
+    target: RemoteTimelineProjection,
+    terminal: RemoteTimelineProjection.TerminalReceipt?,
+    submittedAlias: String?,
+    recovered: Boolean = false,
+) {
+    if (terminal == null) return
+    synchronized(target) {
+        val currentBinding = target.idleHistory.mayBindQuestionTurn(terminal.generationId) &&
+            (submittedAlias == null || target.idleHistory.mayBindQuestionTurn(submittedAlias))
+        endTurn(conversationId, terminal.generationId, terminal.state == GenerationState.CANCELLED, submittedAlias,
+            includeUnbound = !recovered && currentBinding)
     }
 }
