@@ -34,11 +34,13 @@ class NotificationAppPickerMotionAndLayoutTest {
     private val context get() = ApplicationProvider.getApplicationContext<Application>()
 
     @Test fun `标准动态下选择应用页自下而上滑入并自上而下退场`() {
-        val open = mutableStateOf(true)
+        val open = mutableStateOf(false)
         renderPicker(open = open, reduceMotion = false)
         compose.mainClock.autoAdvance = false
 
-        // 触发初始组合与首帧后推进到入场中段，确认仍在向下偏移位且未瞬间跳到终点。
+        // 先停止自动推进时钟再触发打开，才能观测入场中段的真实垂直位移。
+        open.value = true
+        compose.mainClock.advanceTimeByFrame()
         compose.mainClock.advanceTimeByFrame()
         compose.mainClock.advanceTimeBy(64)
         val enteringTop = pickerTop()
@@ -58,10 +60,12 @@ class NotificationAppPickerMotionAndLayoutTest {
     }
 
     @Test fun `减少动态下选择应用页不做垂直位移并仍能正常关闭`() {
-        val open = mutableStateOf(true)
+        val open = mutableStateOf(false)
         renderPicker(open = open, reduceMotion = true)
         compose.mainClock.autoAdvance = false
 
+        open.value = true
+        compose.mainClock.advanceTimeByFrame()
         compose.mainClock.advanceTimeByFrame()
         compose.mainClock.advanceTimeBy(48)
         val enteringTop = pickerTop()

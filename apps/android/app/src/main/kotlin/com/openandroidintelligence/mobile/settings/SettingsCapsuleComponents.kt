@@ -1,6 +1,7 @@
 package com.openandroidintelligence.mobile.settings
 
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.padding
@@ -14,7 +15,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -166,22 +166,23 @@ internal fun SettingsStatusPill(
     contentColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     borderColor: Color? = null,
 ) {
-    Surface(
-        shape = CircleShape,
-        color = containerColor,
-        contentColor = contentColor,
-        border = borderColor?.let { BorderStroke(Dimensions.StrokeHairline, it) },
-        modifier = modifier,
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelMedium,
-            color = contentColor,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceTiny),
-        )
-    }
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelMedium,
+        color = contentColor,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = modifier
+            .background(color = containerColor, shape = CircleShape)
+            .then(
+                if (borderColor != null) {
+                    Modifier.border(Dimensions.StrokeHairline, borderColor, CircleShape)
+                } else {
+                    Modifier
+                },
+            )
+            .padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceTiny),
+    )
 }
 
 /**
