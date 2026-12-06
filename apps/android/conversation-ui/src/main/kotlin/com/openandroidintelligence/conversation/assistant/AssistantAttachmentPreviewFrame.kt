@@ -21,15 +21,14 @@ object AssistantAttachmentPreviewFrame {
     ): Map<String, ByteArray> {
         if (!state.sessionReady || state.sessionId.isNullOrBlank()) return emptyMap()
         val visibleIds = visibleImageIds(state)
+        val newestImage = entries.indexOfLast { it.imagePreviews(visibleIds).any() }
         val candidates = sequence {
+            // 预留和写入沿用同一顺序：最新已发图片、草稿、其余历史。
+            entries.getOrNull(newestImage)?.let { yieldAll(it.imagePreviews(visibleIds)) }
             for (draft in state.attachments) {
                 if (draft.isImage) yield(draft.draftId to composerPreview(draft.draftId))
             }
-            for (entry in entries.asReversed()) {
-                for (attachment in entry.attachments) {
-                    if (attachment.draftId in visibleIds) yield(attachment.draftId to attachment.previewBytes)
-                }
-            }
+            for (index in newestImage - 1 downTo 0) yieldAll(entries[index].imagePreviews(visibleIds))
         }
         return bounded(candidates)
     }
@@ -41,12 +40,25 @@ object AssistantAttachmentPreviewFrame {
     }
 
     internal fun reservedJsonChars(previews: Map<String, ByteArray>, ids: Set<String>, availableChars: Int): Int {
-        val candidates = previews.asSequence().filter { it.key in ids }.map { it.key to it.value }
-        val fitting = bounded(candidates, availableChars * 2)
+        val fitting = fittingPreviews(previews, ids, availableChars)
         if (fitting.isEmpty()) return 0
         val bytes = fitting.entries.sumOf { (id, thumbnail) -> cost(id, thumbnail) } + BUNDLE_OVERHEAD_BYTES
         return (bytes + 1) / 2
     }
+
+    internal fun fittingPreviews(
+        previews: Map<String, ByteArray>, ids: Set<String>, availableChars: Int,
+    ): Map<String, ByteArray> {
+        val candidates = previews.asSequence().filter { it.key in ids }.map { it.key to it.value }
+        return bounded(candidates, availableChars.coerceAtLeast(0) * 2)
+    }
+
+    private fun TimelineEntry.imagePreviews(visibleIds: Set<String>): Sequence<Pair<String, ByteArray>> =
+        attachments.asSequence().mapNotNull { attachment ->
+            val id = attachment.draftId
+            val bytes = attachment.previewBytes ?: return@mapNotNull null
+            if (attachment.isImage && id in visibleIds && fitsThumbnail(id, bytes)) id to bytes else null
+        }
 
     private fun visibleImageIds(state: AssistantStateDto): Set<String> =
         (state.attachments.asSequence() + state.timeline.asSequence().flatMap { it.attachments.asSequence() })

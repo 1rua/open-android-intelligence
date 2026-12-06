@@ -136,6 +136,25 @@ internal fun CancelGenerationResult.noticeAfter(
     else -> previous
 }
 
+/** 空闲快照只能证明已观测的轮次不再活跃，仍允许迟到的完成或失败回执结算。 */
+internal class ConfirmedIdleGenerations {
+    private val ids = LinkedHashSet<Pair<String, String>>()
+
+    fun record(threadId: String, previous: String?, snapshot: GenerationSnapshot?) {
+        if (previous == null || snapshot?.isIdleFor(threadId) != true) return
+        ids += threadId to previous
+        if (ids.size > 4096) ids.remove(ids.first())
+    }
+
+    fun contains(threadId: String, generationId: String?): Boolean = generationId != null && threadId to generationId in ids
+}
+
+internal fun GenerationSnapshot.observedState(pending: PendingCancellation?, cancelled: Boolean): GenerationState = when {
+    cancelled -> GenerationState.CANCELLED
+    pending != null && state != GenerationState.COMPLETED && state != GenerationState.CANCELLED -> GenerationState.CANCEL_REQUESTED
+    else -> state
+}
+
 internal fun GenerationSnapshot.isIdleOrTerminal(): Boolean = state == GenerationState.IDLE || state.isTurnTerminal()
 
 internal fun GenerationSnapshot.isIdleFor(threadId: String): Boolean =

@@ -183,33 +183,42 @@ private class FrameSelection(
             .forEach(::retainRequiredRow)
     }
 
-    /** 正在生成的回复与控制项先分配，再为草稿和最近的已发图片预留传输空间。 */
+    /** 正在生成的回复与控制项先分配，再为最近的已发图片和草稿预留传输空间。 */
     fun retainNewestRowAndImagePreviews(drafts: List<AssistantAttachmentDto>, previews: Map<String, ByteArray>) {
-        val imageIndex = rows.indexOfLast { row -> row.attachments.any { it.draftId in previews } }
+        val imageIndex = rows.indexOfLast { row -> row.attachments.any { it.isImage && it.draftId in previews } }
         val newest = rows.lastIndex
         if (newest != imageIndex && selected[newest] == null) retainRow(newest)
         val image = rows.getOrNull(imageIndex)
-        if (image != null && selected[imageIndex] == null) {
-            retainRecentImageRow(imageIndex, image, imagePreviewIds(drafts, image), previews)
-        }
-        val visibleIds = imagePreviewIds(drafts, selected.getOrNull(imageIndex))
+        if (image != null && selected[imageIndex] == null) retainRecentImageRow(imageIndex, image, previews)
+        val visibleIds = imagePreviewIds(drafts + selected.getOrNull(imageIndex)?.attachments.orEmpty())
         remaining -= AssistantAttachmentPreviewFrame.reservedJsonChars(previews, visibleIds, remaining)
     }
 
-    private fun retainRecentImageRow(index: Int, row: AssistantTimelineEntryDto, ids: Set<String>, previews: Map<String, ByteArray>) {
+    private fun retainRecentImageRow(index: Int, row: AssistantTimelineEntryDto, previews: Map<String, ByteArray>) {
         val compact = row.compactImageBody()
-        val available = remaining - rowChars(compact ?: row)
-        val reserved = AssistantAttachmentPreviewFrame.reservedJsonChars(previews, ids, available.coerceAtLeast(0))
-        if (retainRow(index, row, reservePreviewChars = reserved)) return
-        if (compact != null && retainRow(index, compact, reservePreviewChars = reserved)) {
+        if (compact != null && preferCompactImageRow(row, compact, previews) && retainRow(index, compact)) {
             rowContentOmitted = true
             return
         }
         retainRow(index, row)
     }
 
-    private fun imagePreviewIds(drafts: List<AssistantAttachmentDto>, image: AssistantTimelineEntryDto?): Set<String> =
-        (drafts + image?.attachments.orEmpty()).filter { it.isImage }.mapTo(mutableSetOf()) { it.draftId }
+    private fun preferCompactImageRow(
+        row: AssistantTimelineEntryDto, compact: AssistantTimelineEntryDto, previews: Map<String, ByteArray>,
+    ): Boolean {
+        // 权威摘要标记也必须随行写入，先从两种正文共用的额度中扣除。
+        val available = remaining - (row.generationId?.let(::rowAuthorityChars) ?: 0)
+        val fullRemaining = available - rowChars(row)
+        if (fullRemaining < 0) return true
+        val ids = imagePreviewIds(row.attachments)
+        val fullCount = AssistantAttachmentPreviewFrame.fittingPreviews(previews, ids, fullRemaining).size
+        val compactCount = AssistantAttachmentPreviewFrame.fittingPreviews(previews, ids, available - rowChars(compact)).size
+        // 只有已发图片获益时才裁正文，草稿缩略图使用选定正文之后的余量。
+        return compactCount > fullCount
+    }
+
+    private fun imagePreviewIds(attachments: List<AssistantAttachmentDto>): Set<String> =
+        attachments.filter { it.isImage }.mapTo(mutableSetOf()) { it.draftId }
 
     fun retainHistoryRows() {
         for (index in rows.indices.reversed()) {
@@ -288,10 +297,9 @@ private class FrameSelection(
         index: Int,
         row: AssistantTimelineEntryDto = rows[index],
         preserveFileAuthority: Boolean = true,
-        reservePreviewChars: Int = 0,
     ): Boolean {
         val size = rowChars(row)
-        val available = remaining - size - reservePreviewChars
+        val available = remaining - size
         if (available < 0) return false
         if (preserveFileAuthority && row.generationId?.let { !reserveRowAuthority(it, available) } == true) return false
         selected[index] = row
@@ -299,14 +307,20 @@ private class FrameSelection(
         return true
     }
 
+    private fun rowAuthorityChars(id: String): Int = rowAuthorityMarker(id)?.let { extraSummaryChars(id, it) } ?: 0
+
     private fun reserveRowAuthority(id: String, available: Int): Boolean {
-        if (id in retainedSummaries) return true
-        val summary = summaries[id]?.takeIf { it.authoritativeTurnDiff } ?: return true
-        // 权威摘要被裁空时也要随回复传递来源，防止回退到工具临时变更。
-        val marker = if (summary.files.isEmpty()) summary else summary.copy(files = emptyList(), filesTruncated = true)
+        val marker = rowAuthorityMarker(id) ?: return true
         if (extraSummaryChars(id, marker) > available) return false
         putSummary(id, marker)
         return true
+    }
+
+    private fun rowAuthorityMarker(id: String): AssistantTurnFileChangeSummaryDto? {
+        if (id in retainedSummaries) return null
+        val summary = summaries[id]?.takeIf { it.authoritativeTurnDiff } ?: return null
+        // 权威摘要被裁空时也要随回复传递来源，防止回退到工具临时变更。
+        return if (summary.files.isEmpty()) summary else summary.copy(files = emptyList(), filesTruncated = true)
     }
 }
 

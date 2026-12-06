@@ -205,6 +205,39 @@ class HarnessGenerationHistoryTest {
         assertHistoryRecoveryRetainsHead(emptyList())
     }
 
+    @Test fun `历史恢复收到早于开流回包的首帧后仍能提交原队首`() = runTest {
+        val host = Host()
+        val events = mutableListOf<VerifiedConversationEvent>()
+        val openReply = CompletableDeferred<Unit>()
+        val head = OutgoingMessage(ClientMessageId("head"), "queued", listOf("draft"), delivery = MessageDeliveryMode.QUEUE)
+        val later = OutgoingMessage(ClientMessageId("later"), "later", delivery = MessageDeliveryMode.QUEUE)
+        withRepository(host, events) { repository ->
+            acceptLocalTurn(repository, host)
+            repository.submitMessage(conversationId, head)
+            repository.submitMessage(conversationId, later)
+            host.history = {
+                host.endFollow()
+                runCurrent()
+                host.promptTurn = "next-turn"
+                host.beforeFollowOpenReply = {
+                    val title = obj("seq" to 2, "type" to "session/title", "time" to 1002, "data" to obj("title" to "early title"))
+                    host.emit(obj("type" to "snapshot", "cursor" to 2, "records" to listOf(obj("event" to title))))
+                    openReply.await()
+                }
+                idlePage(1)
+            }
+            repository.timeline(conversationId, PageRequest())
+            runCurrent()
+            assertEquals("early title", events.filterIsInstance<VerifiedConversationEvent.TitleUpdated>().single().newTitle)
+            assertEquals(listOf(localClient.value), host.prompts)
+
+            openReply.complete(Unit)
+            runCurrent()
+            assertEquals(listOf(localClient.value, head.clientMessageId.value), host.prompts)
+            assertEquals(listOf(later.clientMessageId), repository.pendingDeliveries(conversationId).map { it.clientMessageId })
+        }
+    }
+
     private suspend fun TestScope.assertHistoryRecoveryRetainsHead(attachments: List<String>) {
         val host = Host()
         val logs = mutableListOf<String>()
@@ -281,6 +314,7 @@ class HarnessGenerationHistoryTest {
         private lateinit var followId: String
         var history: suspend () -> JsonValue = { idlePage(0) }
         var openFailure: RemoteRpcException? = null
+        var beforeFollowOpenReply: suspend () -> Unit = {}
         var promptTurn: String? = null
         var cancelCalls = 0
         val prompts = mutableListOf<String>()
@@ -290,6 +324,7 @@ class HarnessGenerationHistoryTest {
                 if (params.text("endpoint") == "session/follow") {
                     openFailure?.let { failure -> throw failure }
                     followId = params.requiredText("streamId")
+                    beforeFollowOpenReply()
                 }
             }
             "harness.remote.stream.close" -> obj("ok" to true)

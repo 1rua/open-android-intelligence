@@ -1511,6 +1511,7 @@ class WorkbenchController(
     private var draftRevision = 0L
     private var userDraftUpdate = false
     private val finishedGenerations = LinkedHashMap<Pair<String,String>, GenerationState>()
+    private val idleGenerations = ConfirmedIdleGenerations()
     private val turnFailureRows = linkedMapOf<Pair<String, String>, TimelineEntry>()
     /** Gateway message status and confirmed cancellation are independent durable facts. */
     private val cancelledGenerations = LinkedHashSet<Pair<String, String>>()
@@ -2103,7 +2104,7 @@ class WorkbenchController(
         val pending = requestedCancellations[threadId to (id ?: observedTurn(threadId))]
             ?.takeIf { it.factRevision == generationFactRevision }
         pending?.observe(snapshot)
-        val generation = observedGenerationState(threadId, snapshot, pending)
+        val generation = snapshot.observedState(pending, threadId to id in cancelledGenerations)
         val clients = if (generation.isTurnTerminal()) {
             settleObservedGeneration(threadId, id, generation, snapshot.failure)
         } else emptySet()
@@ -2119,21 +2120,15 @@ class WorkbenchController(
     private fun publishGenerationSettlement(
         threadId: String, generation: GenerationState, clients: Set<String>, snapshot: GenerationSnapshot? = null,
         refreshTimeline: Boolean = generation.isTurnTerminal(), notice: (String?) -> String? = { it },
-    ) = update { state ->
-        val pending = settledPendingBatch(threadId, state.pendingBatch, terminalClients = clients)
-        state.copy(generation = generation, pendingBatch = pending, notice = notice(state.notice),
-            generationSnapshot = snapshot ?: state.generationSnapshot,
-            timeline = if (refreshTimeline || pending.size != state.pendingBatch.size) Loadable.Ready(renderTimeline(pending))
-            else state.timeline)
-    }
-
-    private fun observedGenerationState(
-        threadId: String, snapshot: GenerationSnapshot, pending: PendingCancellation?,
-    ): GenerationState = when {
-        threadId to snapshot.generationId in cancelledGenerations -> GenerationState.CANCELLED
-        pending != null && snapshot.state != GenerationState.COMPLETED && snapshot.state != GenerationState.CANCELLED ->
-            GenerationState.CANCEL_REQUESTED
-        else -> snapshot.state
+    ) {
+        idleGenerations.record(threadId, observedTurn(threadId), snapshot.takeIf { generation == GenerationState.IDLE })
+        update { state ->
+            val pending = settledPendingBatch(threadId, state.pendingBatch, terminalClients = clients)
+            state.copy(generation = generation, pendingBatch = pending, notice = notice(state.notice),
+                generationSnapshot = snapshot ?: state.generationSnapshot,
+                timeline = if (refreshTimeline || pending.size != state.pendingBatch.size) Loadable.Ready(renderTimeline(pending))
+                else state.timeline)
+        }
     }
 
     private fun settleObservedGeneration(
@@ -4831,7 +4826,7 @@ class WorkbenchController(
 
     private fun isRetiredProgress(threadId: String, generationId: String?): Boolean =
         if (generationId == null) threadId in legacyTerminalBarriers
-        else threadId to generationId in finishedGenerations
+        else threadId to generationId in finishedGenerations || idleGenerations.contains(threadId, generationId)
 
     private fun terminalClientIds(
         threadId: String,
@@ -6073,9 +6068,12 @@ class WorkbenchController(
         val observation = (repository as? GenerationTracker)?.historyObservation(threadId)
         val id = observation?.generationId
         return selectHistoryGeneration(current, observation?.state.takeUnless { isRetiredProgress(threadId, id) },
-            id?.let { finishedGenerations[threadId to it] }, hasStreaming && !hasUnconfirmedCancellation(threadId),
+            id?.let { finishedGenerations[threadId to it] }, hasStreaming && canResumeFromHistory(threadId),
             awaitingSameCancellation = hasUnconfirmedCancellation(threadId) && id == observedTurn(threadId))
     }
+
+    private fun canResumeFromHistory(threadId: String): Boolean = !hasUnconfirmedCancellation(threadId) &&
+        mirrored.values.any { it.isAssistantStream() && !idleGenerations.contains(threadId, it.generationId) }
 
     /** 本地完整历史可先显示。在线冷切换时，部分缓存先并入时间线，等待远端历史。 */
     private suspend fun restoreLocalTimeline(threadId: String): Boolean =

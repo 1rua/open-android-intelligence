@@ -158,6 +158,49 @@ class AssistantStateFramesTest {
         assertTrue(decoded.bridgeContentOmitted)
     }
 
+    @Test fun `完整图片正文后只够一张小图时优先保留已发图`() {
+        val thumbnail = ByteArray(4 * 1024) { 42 }
+        val sent = TimelineAttachment("sent-image", "sent.png", "image/png", thumbnail)
+        val image = sentImage("图".repeat(3_700), sent)
+        val draft = AssistantAttachmentDto("draft-image", "draft.png", "image/png", isImage = true)
+        val state = state().copy(attachments = listOf(draft))
+        val live = liveWithImageRoom(state, image, previewBytes = 6 * 1024)
+        val draftThumbnail = ByteArray(AssistantAttachmentPreviewFrame.MAX_THUMBNAIL_BYTES) { 43 }
+        val frame = requireNotNull(AssistantStateFrames.build(TOKEN, state, listOf(image, live), live.key) { draftThumbnail })
+
+        val decoded = decodeAndCheck(frame) { _, received ->
+            val previews = AssistantAttachmentPreviewFrame.read(received.data, setOf(sent.draftId, draft.draftId))
+            assertEquals(setOf(sent.draftId), previews.keys)
+            assertArrayEquals(thumbnail, previews.getValue(sent.draftId))
+        }
+        assertEquals(listOf(image.toDto(), live.toDto()), decoded.timeline)
+        assertEquals(listOf(draft), decoded.attachments)
+        assertFalse(decoded.bridgeContentOmitted)
+    }
+
+    @Test fun `权威摘要标记挤掉第二张缩略图时仍保留紧凑图片行和第一张图`() {
+        val first = TimelineAttachment("first-image", "first.png", "image/png", ByteArray(4 * 1024) { 42 })
+        val second = TimelineAttachment("second-image", "second.png", "image/png", ByteArray(4 * 1024) { 43 })
+        val gen = "image-turn-${"g".repeat(192)}"
+        val authority = olderSummary(1, "src/${"d".repeat(3_000)}")
+        val image = sentImage("图".repeat(6_000), first, second).copy(generationId = gen)
+        val compact = image.copy(text = TEXT_TRUNCATION_MARKER)
+        // 不含标记时两张图都能装下，计入标记后只够一张。
+        val live = liveWithImageRoom(state(), compact, previewBytes = 8 * 1024 + 512)
+        val state = state().copy(turnFileChangesByGeneration = mapOf(gen to authority))
+        val frame = requireNotNull(AssistantStateFrames.build(TOKEN, state, listOf(image, live), live.key))
+
+        val decoded = decodeAndCheck(frame) { _, received ->
+            val previews = AssistantAttachmentPreviewFrame.read(received.data, setOf(first.draftId, second.draftId))
+            assertEquals(setOf(first.draftId), previews.keys)
+            assertArrayEquals(first.previewBytes, previews.getValue(first.draftId))
+        }
+        assertEquals(listOf(compact.toDto(), live.toDto()), decoded.timeline)
+        assertEquals(authority.copy(files = emptyList(), filesTruncated = true), decoded.turnFileChangesByGeneration[gen])
+        assertFalse(decoded.timelineTruncated)
+        assertTrue(decoded.bridgeContentOmitted)
+    }
+
     @Test fun `受保护流式正文在工具补丁导致整帧超限时仍完整传递`() {
         val state = state().copy(generationId = "current")
         val text = "x".repeat(212 * 1024)
@@ -359,6 +402,17 @@ class AssistantStateFramesTest {
         activeThread = "thread", generation = "RUNNING", questionNavigationEpoch = 2L)
 
     private fun entry(text: String) = TimelineEntry("live", "assistant", text, false, 2L, false, null, isStreaming = true)
+
+    private fun sentImage(text: String, vararg attachments: TimelineAttachment) = TimelineEntry(
+        key = "sent-image-message", sender = "user", text = text, isUser = true, timestamp = 1L,
+        pendingAcceptance = false, batchGroupId = null, attachments = attachments.toList(),
+    )
+
+    private fun liveWithImageRoom(state: AssistantStateDto, image: TimelineEntry, previewBytes: Int): TimelineEntry {
+        val reservedState = state.copy(bridgeContentOmitted = true, agentQuestionsTruncated = true)
+        val remaining = AssistantStateFrames.MAX_JSON_CHARS - jsonLength(reservedState, listOf(image, entry("")))
+        return entry("答".repeat(remaining - previewBytes / 2))
+    }
 
     private fun approvalEntry(command: String) = TimelineEntry(
         key = "approval",

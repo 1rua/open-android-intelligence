@@ -431,7 +431,7 @@ class RemoteConversationRepository(
             val sessionId = RemoteLocalIds.decode(id)
             val frames = sessionFollows.open(sessionId)
             val source = if (carrier.canReadHistoryAfterOwnershipDenied) frames.withOpeningOwnershipFailure(follow.ready) else frames
-            source.collect { acceptFollowFrame(id, sessionId, follow.ready, it) }
+            source.collect { acceptFollowFrame(id, sessionId, follow, it) }
             if (carrier.supportsAgentQuestions) throw RemoteSessionException("REMOTE_STREAM_CLOSED")
         } catch (cancelled: CancellationException) {
             failure = cancelled
@@ -469,24 +469,24 @@ class RemoteConversationRepository(
         follow.ready.completeExceptionally(outcome)
     }
 
-    private suspend fun acceptFollowFrame(id: String, sessionId: String, opened: CompletableDeferred<Unit>, frame: RemoteFollowFrame) {
+    private suspend fun acceptFollowFrame(id: String, sessionId: String, follow: RemoteFollowBindings.Binding, frame: RemoteFollowFrame) {
         current()
         if (acceptFollowControl(id, frame)) return
         if (frame.value.text("type") == "remote-stream-ready") {
             streamFailures.remove(id)
             activeConversationChanged()
             sharedStreamHealth.value = StreamHealth.LIVE
-            opened.complete(Unit)
+            val becameReady = follow.ready.complete(Unit)
+            if (becameReady && follow.retryDeliveriesOnReady) retryPendingDeliveries(id)
             return
         }
         val notice = frame.value.sessionErrorArgs(sessionId)
-        if (notice != null) {
-            acceptSessionNotice(id, notice)
-            return
-        }
+        if (notice != null) return acceptSessionNotice(id, notice)
         withSessionLock(id) { acceptTurnFrame(id, sessionId, frame) }
-        // 队列跟随原生任务状态，不依赖该轮是否由本机提交。
-        retryPendingDeliveries(id)
+        // 历史恢复可能持队列锁等待同一订阅就绪，先处理 ready 再重试。
+        if (carrier.backend == "harness" && !follow.ready.isCompleted) {
+            follow.retryDeliveriesOnReady = true
+        } else retryPendingDeliveries(id)
     }
 
     private suspend fun acceptFollowControl(id: String, frame: RemoteFollowFrame): Boolean {

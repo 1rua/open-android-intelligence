@@ -198,8 +198,15 @@ class WorkbenchGenerationConvergenceTest {
             runCurrent()
             assertEquals(listOf("turn-a"), host.cancellations)
             assertEquals(GenerationState.IDLE, controller.state.value.generation)
+            host.emit(reply("确认空闲后迟到的旧轮分片", "STREAMING", 5L, id = "old-after-idle"))
+            runCurrent()
+            assertEquals(GenerationState.IDLE, controller.state.value.generation)
             controller.editDraft("下一条消息")
             assertEquals(UnifiedComposerPrimaryMode.SEND, controller.primaryAction())
+            host.setGeneration("turn-b", GenerationState.RUNNING)
+            runCurrent()
+            assertEquals("turn-b", controller.state.value.generationSnapshot?.generationId)
+            assertEquals(UnifiedComposerPrimaryMode.STOP, controller.primaryAction())
         } finally {
             controller.close()
         }
