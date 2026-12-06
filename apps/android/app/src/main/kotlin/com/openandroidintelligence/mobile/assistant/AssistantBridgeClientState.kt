@@ -7,9 +7,10 @@ import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
 import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.mobile.RemoteRuntime
+import java.util.concurrent.CopyOnWriteArraySet
 import kotlinx.coroutines.Job
 
-/** 一个客户端的会话与发布状态；全部字段只在主线程读写。 */
+/** 一个客户端的会话与发布状态。附件批次也会由准备协程结算，其余状态归主线程。 */
 internal class AssistantBridgeClientState(
     val reply: Messenger,
     var token: String,
@@ -37,8 +38,20 @@ internal class AssistantBridgeClientState(
 
     /** 选择批次、失败回执和等待中的发送都由这一助手会话持有。 */
     var attachmentIntentRevision = 0L
-    var lastAttachmentImportFailure: AssistantAttachmentImportFailure? = null
     var pendingAttachmentSend: Job? = null
+    // 准备协程可以同时结算，发送捕获时仍要看到顺序稳定的一组批次。
+    private val attachmentImports = CopyOnWriteArraySet<AssistantAttachmentImportBatch>()
+
+    fun beginAttachmentImport(controller: WorkbenchController, count: Int = 1): AssistantAttachmentImportBatch {
+        attachmentIntentRevision++
+        return AssistantAttachmentImportBatch(sessionToken, controller, count) { attachmentImports.remove(it) }
+            .also { attachmentImports.add(it) }
+    }
+
+    fun pendingAttachmentImports(controller: WorkbenchController): List<AssistantAttachmentImportBatch> =
+        attachmentImports.filter { it.matches(sessionToken, controller) }
+
+    fun clearAttachmentImports() = attachmentImports.clear()
 
     private val composerPreviews = linkedMapOf<String, ByteArray>()
 
@@ -84,5 +97,3 @@ internal class AssistantBridgeClientState(
         const val MAX_LOGGED_EARLY_REJECTIONS = 64
     }
 }
-
-internal class AssistantAttachmentImportFailure(val notice: String)

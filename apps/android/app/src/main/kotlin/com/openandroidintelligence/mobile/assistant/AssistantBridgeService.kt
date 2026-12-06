@@ -189,27 +189,23 @@ class AssistantBridgeService : Service() {
             error("CONTENT_TOO_LARGE")
         }
         val filename = body.getString("filename")
-        val destination = controller.attachmentTargetRevision
         val failureNotice = getString(UiR.string.assistant_screen_attachment_read_failed)
-        val failed = {
-            client.lastAttachmentImportFailure = AssistantAttachmentImportFailure(failureNotice)
-            onPrepared(null)
+        val batch = client.beginAttachmentImport(controller)
+        val finish: (String?) -> Unit = { draftId ->
+            if (draftId == null) batch.fail(failureNotice)
+            onPrepared(draftId)
         }
-        client.attachmentIntentRevision++
-        controller.beginAttachmentImport()
         enqueueAttachmentRead(client, controller, fd, size, failureNotice,
-            build = { assistantScreenImportSelection(filename, it, onPrepared) },
-            consume = { target, selection, bytes ->
-                val accepted = destination == target.attachmentTargetRevision && target.addAttachment(selection)
-                if (accepted) null else {
-                    bytes.fill(0)
-                    selection.previewBytes?.fill(0)
-                    failed()
-                    null
-                }
+            build = { assistantScreenImportSelection(filename, it) },
+            consume = { _, selection, bytes ->
+                batch.addScreenAttachment(selection, bytes, finish)
+                null
             },
-            onReadFailed = failed,
-        ).invokeOnCompletion { controller.finishAttachmentImport() }
+            onReadFailed = {
+                finish(null)
+                batch.matches(client.sessionToken, controller)
+            },
+        ).invokeOnCompletion { batch.finishReading() }
     }
 
     private fun screenImportReply(client: Client, controller: WorkbenchController, request: AssistantScreenImportIpc.Request): (String?) -> Unit {
@@ -285,7 +281,7 @@ class AssistantBridgeService : Service() {
         failureNotice: String,
         build: (ByteArray) -> LocalAttachmentSelection,
         consume: suspend (WorkbenchController, LocalAttachmentSelection, ByteArray) -> String?,
-        onReadFailed: () -> Unit = {},
+        onReadFailed: () -> Boolean = { true },
     ): Job = jobs.launch(Dispatchers.IO) {
         var bytes: ByteArray? = null
         var handedOff = false
@@ -317,12 +313,11 @@ class AssistantBridgeService : Service() {
     }
 
     private suspend fun publishAttachmentReadFailure(
-        client: Client, controller: WorkbenchController, notice: String, onReadFailed: () -> Unit, failure: Exception,
+        client: Client, controller: WorkbenchController, notice: String, onReadFailed: () -> Boolean, failure: Exception,
     ) = withContext(Dispatchers.Main) {
         if (clients[client.reply.binder] !== client || controllerFor(client) !== controller) return@withContext
         Log.w("AssistantBridge", "助理附件导入失败", failure)
-        onReadFailed()
-        publish(client, notice)
+        if (onReadFailed()) publish(client, notice)
     }
 
     /** 重发沿用已有请求代次，独立协程负责等待附件并准备交接。 */
@@ -472,7 +467,7 @@ class AssistantBridgeService : Service() {
         client.resetHandoff()
         client.pendingAttachmentSend?.cancel()
         client.pendingAttachmentSend = null
-        client.lastAttachmentImportFailure = null
+        client.clearAttachmentImports()
         client.sendReceipt = null
         client.sendNotice = null
         runtime.setAssistantPresence(client.token, null, false)

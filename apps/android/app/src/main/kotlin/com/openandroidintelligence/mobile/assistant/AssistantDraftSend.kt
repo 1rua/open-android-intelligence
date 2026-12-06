@@ -35,9 +35,11 @@ internal class AssistantDraftSend(
             publishResult(requestId, null, error)
             return
         }
+        // 准备任务可以并发结算，先捕获这次点击仍待处理的批次，再检查是否就绪。
+        val target = PendingAssistantAttachmentSend.capture(client, controller, original ?: controller.state.value.draft)
         original?.let(controller::editDraft)
-        if (controller.isAssistantHandoffReady()) submit(controller, requestId)
-        else awaitPreparation(controller, requestId, timeoutMillis)
+        if (controller.isAssistantHandoffReady() && target.failureNotice == null) submit(controller, requestId)
+        else awaitPreparation(controller, target, requestId, timeoutMillis)
     }
 
     private fun hasPendingOrRepeats(requestId: String?): Boolean = client.pendingAttachmentSend?.isActive == true ||
@@ -51,16 +53,21 @@ internal class AssistantDraftSend(
         else -> null
     }
 
-    private fun awaitPreparation(controller: WorkbenchController, requestId: String?, timeoutMillis: Long) {
-        val target = PendingAssistantAttachmentSend.capture(client, controller)
+    private fun awaitPreparation(
+        controller: WorkbenchController,
+        target: PendingAssistantAttachmentSend,
+        requestId: String?,
+        timeoutMillis: Long,
+    ) {
         client.pendingAttachmentSend = jobs.launch(start = CoroutineStart.LAZY) {
             val ready = controller.awaitAssistantAttachmentPreparation(timeoutMillis)
             val current = access()
             if (controllerFor(current) !== controller || target.sessionId != client.sessionToken) return@launch
+            val failureNotice = target.failureNotice
             val error = when {
                 !current.connected -> AssistantHandoffReasons.notConnected(context)
                 target.selectionChanged(client, controller) -> context.getString(UiR.string.assistant_attachment_add_to_draft_failed)
-                target.failure !== client.lastAttachmentImportFailure -> client.lastAttachmentImportFailure?.notice
+                failureNotice != null -> failureNotice
                 !ready -> context.getString(UiR.string.conv_composer_attachment_preparing)
                 else -> null
             }
@@ -84,19 +91,22 @@ internal class AssistantDraftSend(
 /** 延后发送期间只接纳点击时同一会话、同一批选择和同一份草稿。 */
 private data class PendingAssistantAttachmentSend(
     val sessionId: String?,
-    val failure: AssistantAttachmentImportFailure?,
+    private val imports: List<AssistantAttachmentImportBatch>,
     private val attachmentRevision: Long,
     private val attachmentIntentRevision: Long,
     private val draft: String,
 ) {
+    val failureNotice: String? get() = imports.firstNotNullOfOrNull { it.failureNotice }
+
     fun selectionChanged(client: AssistantBridgeClientState, controller: WorkbenchController): Boolean =
         attachmentRevision != controller.attachmentTargetRevision || attachmentIntentRevision != client.attachmentIntentRevision ||
             draft != controller.state.value.draft
 
     companion object {
-        fun capture(client: AssistantBridgeClientState, controller: WorkbenchController) = PendingAssistantAttachmentSend(
-            client.sessionToken, client.lastAttachmentImportFailure, controller.attachmentTargetRevision, client.attachmentIntentRevision,
-            controller.state.value.draft,
-        )
+        fun capture(client: AssistantBridgeClientState, controller: WorkbenchController, draft: String) =
+            PendingAssistantAttachmentSend(
+                client.sessionToken, client.pendingAttachmentImports(controller), controller.attachmentTargetRevision,
+                client.attachmentIntentRevision, draft,
+            )
     }
 }

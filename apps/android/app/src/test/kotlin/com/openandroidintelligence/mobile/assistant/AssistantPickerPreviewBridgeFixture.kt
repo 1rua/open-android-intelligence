@@ -98,8 +98,9 @@ private fun pixel(bytes: ByteArray): Int {
     return try { bitmap.getPixel(0, 0) } finally { bitmap.recycle() }
 }
 
-private class GalleryProvider(
+internal class GalleryProvider(
     private val files: Map<String, File>,
+    private val displayName: (String?) -> String = { "photo.png" },
     private val beforeRead: (String?) -> Unit = {},
 ) : ContentProvider() {
     fun register() {
@@ -115,7 +116,7 @@ private class GalleryProvider(
         if (uri.lastPathSegment == "broken") throw SQLiteDiskIOException("测试相册读取失败")
         if (uri.lastPathSegment == "unsupported") throw UnsupportedOperationException("测试相册未实现查询")
         if (uri.lastPathSegment == "invalid-state") throw IllegalStateException("测试相册已失效")
-        return MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME)).apply { addRow(arrayOf("photo.png")) }
+        return MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME)).apply { addRow(arrayOf(displayName(uri.lastPathSegment))) }
     }
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor =
@@ -126,4 +127,4 @@ private class GalleryProvider(
     override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?) = 0
 }
 
-private const val PICKER_AUTHORITY = "test.assistant.picker"
+internal const val PICKER_AUTHORITY = "test.assistant.picker"

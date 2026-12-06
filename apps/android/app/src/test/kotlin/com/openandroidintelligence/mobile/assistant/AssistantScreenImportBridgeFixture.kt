@@ -15,9 +15,11 @@ import com.openandroidintelligence.conversation.assistant.AssistantAttachmentPre
 import com.openandroidintelligence.conversation.assistant.AssistantStateDto
 import com.openandroidintelligence.conversation.assistant.decodeState
 import com.openandroidintelligence.conversation.model.MAX_COMPOSER_ATTACHMENTS
+import com.openandroidintelligence.conversation.ports.AttachmentDraftCoordinator
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.MAIN_SESSION
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestData.local
 import com.openandroidintelligence.mobile.RemoteRuntimeRedesignTestSupport
+import com.openandroidintelligence.mobile.SwappableWorkspaceHandles
 import java.io.File
 import java.io.FileDescriptor
 import java.util.concurrent.CountDownLatch
@@ -30,16 +32,18 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ServiceController
+import org.robolectric.util.ReflectionHelpers
 
 /** 使用真实助手桥接服务，账号与远端连接沿用运行时测试夹具。 */
 internal fun withAssistantScreenImportBridge(
     conversationId: String? = null,
+    wrapUploads: ((AttachmentDraftCoordinator) -> AttachmentDraftCoordinator)? = null,
     test: suspend AssistantScreenImportBridgeFixture.Bridge.() -> Unit,
 ) {
     val fixture = AssistantScreenImportBridgeFixture()
     fixture.setup()
     try {
-        runBlocking { fixture.withBridge(conversationId, test) }
+        runBlocking { fixture.withBridge(conversationId, wrapUploads, test) }
     } finally {
         fixture.teardown()
     }
@@ -63,8 +67,13 @@ internal fun verifyQuickSendWaitsForScreenPipe() = withAssistantScreenImportBrid
 }
 
 internal class AssistantScreenImportBridgeFixture : RemoteRuntimeRedesignTestSupport() {
-    suspend fun withBridge(conversationId: String?, test: suspend Bridge.() -> Unit) {
+    suspend fun withBridge(
+        conversationId: String?,
+        wrapUploads: ((AttachmentDraftCoordinator) -> AttachmentDraftCoordinator)?,
+        test: suspend Bridge.() -> Unit,
+    ) {
         openPrimary()
+        wrapUploads?.let(::wrapAttachmentCoordinator)
         val intent = Intent(context, AssistantBridgeService::class.java)
         val instance = AssistantBridgeService().also { it.runtimeForTest = runtime }
         val service = ServiceController.of(instance, intent).create()
@@ -81,6 +90,13 @@ internal class AssistantScreenImportBridgeFixture : RemoteRuntimeRedesignTestSup
         } finally {
             service.destroy()
         }
+    }
+
+    /** 通过工作区替换附件端口，保留真实桥接、工作台与原上传实现。 */
+    private fun wrapAttachmentCoordinator(wrap: (AttachmentDraftCoordinator) -> AttachmentDraftCoordinator) {
+        val workspace = ReflectionHelpers.getField<SwappableWorkspaceHandles>(runtime, "swappableWorkspace")
+        val uploads = ReflectionHelpers.getField<AttachmentDraftCoordinator>(workspace.attachments, "delegate")
+        workspace.attachments.attach(wrap(uploads))
     }
 
     class Bridge(private val commands: Messenger, private val cacheDir: File) {
@@ -166,17 +182,19 @@ internal class AssistantScreenImportBridgeFixture : RemoteRuntimeRedesignTestSup
             }
         }
 
-        fun sendScreen(requestId: String, file: File) = sendScreen(
-            requestId, ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY), file.length().toInt(),
+        fun sendScreen(requestId: String, file: File, filename: String = FILENAME) = sendScreen(
+            requestId, ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY), file.length().toInt(), filename,
         )
 
-        private fun sendScreen(requestId: String, content: ParcelFileDescriptor, size: Int) {
+        private fun sendScreen(
+            requestId: String, content: ParcelFileDescriptor, size: Int, filename: String = FILENAME,
+        ) {
             val request = AssistantScreenImportIpc.Request(requestId, requireNotNull(state.sessionId))
             send(AssistantScreenImportIpc.COMMAND) {
                 AssistantScreenImportIpc.writeRequest(this, request)
                 putParcelable("content", content)
                 putInt("size", size)
-                putString("filename", FILENAME)
+                putString("filename", filename)
             }
         }
 

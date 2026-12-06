@@ -34,25 +34,28 @@ internal class AssistantPickedAttachments(
     fun enqueue(body: Bundle) {
         val uris = fileAttachmentUris(body.getStringArray("uris"), body.getInt("count", -1))
             ?: error("ATTACHMENT_URIS_INVALID")
-        client.attachmentIntentRevision++
         val accepted = uris.take(controller.availableAttachmentSlots)
-        if (accepted.isEmpty()) {
-            reportImportFailure(context.getString(UiR.string.assistant_bridge_attachment_limit_reached, MAX_COMPOSER_ATTACHMENTS))
-            return
-        }
-        // 先登记整批。选图后立刻上滑交接时，主进程须等解析完成才能判断附件是否已就绪。
-        controller.beginAttachmentImport(accepted.size)
+        // 先登记整批。快速发送和上滑交接都要等选择器解析完成。
+        val batch = client.beginAttachmentImport(controller, accepted.size)
         jobs.launch {
             try {
-                val failures = importFiles(accepted)
-                if (ownsTarget()) importNotice(failures, accepted.size, uris.size - accepted.size)?.let(::reportImportFailure)
+                val notice = if (accepted.isEmpty()) {
+                    context.getString(UiR.string.assistant_bridge_attachment_limit_reached, MAX_COMPOSER_ATTACHMENTS)
+                } else {
+                    val failures = importFiles(batch, accepted)
+                    importNotice(failures, accepted.size, uris.size - accepted.size)
+                }
+                if (notice != null && ownsTarget()) {
+                    batch.fail(notice)
+                    publish(notice)
+                }
             } finally {
-                controller.finishAttachmentImport(accepted.size)
+                batch.finishReading()
             }
         }
     }
 
-    private suspend fun importFiles(uris: List<String>): Int {
+    private suspend fun importFiles(batch: AssistantAttachmentImportBatch, uris: List<String>): Int {
         var failures = 0
         for ((index, raw) in uris.withIndex()) {
             if (!ownsTarget()) break
@@ -63,7 +66,7 @@ internal class AssistantPickedAttachments(
             }
             if (!ownsTarget()) break
             if (controller.availableAttachmentSlots == 0) return failures + (uris.size - index)
-            if (!addFile(selection)) failures++
+            if (!addFile(batch, selection)) failures++
         }
         return failures
     }
@@ -99,13 +102,16 @@ internal class AssistantPickedAttachments(
         }
     }
 
-    private fun addFile(selection: LocalAttachmentSelection): Boolean {
-        val preview = selection.previewBytes ?: return controller.addAttachment(selection)
-        val source = AssistantAttachmentImportSource(selection.contentSource) { draftId ->
-            if (draftId != null) publishDraftPreview(draftId, preview)
+    private fun addFile(batch: AssistantAttachmentImportBatch, selection: LocalAttachmentSelection): Boolean =
+        batch.addAttachment(selection) { draftId ->
+            if (draftId == null) {
+                val notice = context.getString(UiR.string.assistant_attachment_add_to_draft_failed)
+                batch.fail(notice)
+                Handler(Looper.getMainLooper()).post { if (ownsTarget()) publish(notice) }
+            } else {
+                selection.previewBytes?.let { publishDraftPreview(draftId, it) }
+            }
         }
-        return controller.addAttachment(selection.copy(contentSource = source))
-    }
 
     private fun publishDraftPreview(draftId: String, preview: ByteArray) {
         // 等控制器提交已准备的草稿，首帧先到时补发同一 ID 的缩略图。
@@ -114,11 +120,6 @@ internal class AssistantPickedAttachments(
             client.cacheComposerPreview(draftId, preview)
             if (controller.state.value.composerAttachments.any { it.id.value == draftId }) publish(null)
         }
-    }
-
-    private fun reportImportFailure(notice: String) {
-        client.lastAttachmentImportFailure = AssistantAttachmentImportFailure(notice)
-        publish(notice)
     }
 
     private fun importNotice(failures: Int, accepted: Int, dropped: Int): String? = when {

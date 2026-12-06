@@ -4,16 +4,9 @@ import com.openandroidintelligence.assistant.AssistantScreenImportIpc
 import com.openandroidintelligence.conversation.ports.AttachmentContentSource
 import com.openandroidintelligence.conversation.ports.LocalAttachmentSelection
 
-/** 跟随这一个内容源进入助手附件协调器，回传它生成的草稿 ID。 */
-internal class AssistantAttachmentImportSource(
-    content: AttachmentContentSource,
-    val onPrepared: (String?) -> Unit,
-) : AttachmentContentSource by content
-
 internal fun assistantScreenImportSelection(
     requestedName: String?,
     bytes: ByteArray,
-    onPrepared: (String?) -> Unit,
 ): LocalAttachmentSelection {
     check(bytes.take(PNG_SIGNATURE.size).toByteArray().contentEquals(PNG_SIGNATURE)) { "CONTENT_TYPE_INVALID" }
     val preview = AssistantImageThumbnail.fromScreen(bytes)
@@ -24,15 +17,25 @@ internal fun assistantScreenImportSelection(
         filename = safeScreenFilename(requestedName),
         mediaType = "image/png",
         previewBytes = preview,
-        contentSource = AssistantAttachmentImportSource(content) { draftId ->
-            if (draftId == null) {
-                bytes.fill(0)
-                preview?.fill(0)
-            }
-            onPrepared(draftId)
-        },
+        contentSource = content,
         recoverAfterRestart = false,
     )
+}
+
+/** 拒绝或准备失败时回收截图数据，并回传原请求的失败。 */
+internal fun AssistantAttachmentImportBatch.addScreenAttachment(
+    selection: LocalAttachmentSelection,
+    bytes: ByteArray,
+    onPrepared: (String?) -> Unit,
+) {
+    val finish: (String?) -> Unit = { draftId ->
+        if (draftId == null) {
+            bytes.fill(0)
+            selection.previewBytes?.fill(0)
+        }
+        onPrepared(draftId)
+    }
+    if (!addAttachment(selection, finish)) finish(null)
 }
 
 /** 圈选和拍照沿用各自的展示名，非法名字回退到圈选默认名。 */
