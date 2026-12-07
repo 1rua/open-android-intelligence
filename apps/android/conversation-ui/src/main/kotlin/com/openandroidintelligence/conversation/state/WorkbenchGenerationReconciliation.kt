@@ -157,10 +157,15 @@ internal class InactiveGenerationProgress {
     @Synchronized fun contains(threadId: String, generationId: String?): Boolean = generationId != null && threadId to generationId in ids
 }
 
-internal fun GenerationSnapshot.observedState(pending: PendingCancellation?, cancelled: Boolean): GenerationState = when {
+internal fun GenerationSnapshot.observedState(
+    pending: PendingCancellation?, cancelled: Boolean, authoritative: Boolean,
+): GenerationState = when {
     cancelled -> GenerationState.CANCELLED
-    pending != null && !state.isTurnTerminal() -> GenerationState.CANCEL_REQUESTED
-    else -> state
+    pending == null -> state
+    // 旧端口分别发布 ID 与状态，失败信号仍需等同轮回执核实。
+    state == GenerationState.FAILED && !authoritative -> GenerationState.CANCEL_REQUESTED
+    state.isTurnTerminal() -> state
+    else -> GenerationState.CANCEL_REQUESTED
 }
 
 internal fun GenerationSnapshot.isIdleOrTerminal(): Boolean = state == GenerationState.IDLE || state.isTurnTerminal()

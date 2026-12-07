@@ -2084,7 +2084,7 @@ class WorkbenchController(
         val pending = requestedCancellations[threadId to (id ?: observedTurn(threadId))]
             ?.takeIf { it.factRevision == generationFactRevision }
         pending?.observe(snapshot)
-        val generation = snapshot.observedState(pending, threadId to id in cancelledGenerations).withStopConnection(remoteConversationOnline)
+        val generation = snapshot.observedState(pending, threadId to id in cancelledGenerations, authoritative).withStopConnection(remoteConversationOnline)
         if (_state.value.generation == GenerationState.CANCEL_REQUESTED && generation == GenerationState.OUTCOME_UNKNOWN)
             unconfirmedCancellationRevision = generationFactRevision
         val clients = if (generation.isTurnTerminal()) {
