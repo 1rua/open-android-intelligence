@@ -24,6 +24,8 @@ internal interface RemoteRtcPeerSession : AutoCloseable {
     suspend fun acceptAnswer(sdp: String)
     fun acceptIce(value: JsonValue.JObject)
     suspend fun selectedTransport(): String
+    suspend fun sendPrefetchCiphertext(carrier: RtcDataChannelTransport, bytes: ByteArray): Unit =
+        throw RemoteRpcException("HISTORY_PREFETCH_RTC_WIFI_UNAVAILABLE")
     suspend fun awaitOpen(): RtcDataChannelTransport
 }
 
@@ -36,7 +38,9 @@ internal class RemoteRtcPeer(
     iceServers: List<RemoteIceServer>,
     turnOnly: Boolean,
     private val signal: (String, JsonValue.JObject) -> Unit,
+    requireCurrent: () -> Unit,
 ) : RemoteRtcPeerSession {
+    private val prefetchNetwork = scope.coroutineContext[RemotePrefetchRoute]?.network?.rtcNetwork()
     private val opened = CompletableDeferred<RtcDataChannelTransport>()
     private val pendingIce = mutableListOf<IceCandidate>()
     private var remoteDescriptionSet = false
@@ -53,52 +57,76 @@ internal class RemoteRtcPeer(
     override val observedTransport: StateFlow<RemoteTransportType?> = transportObserver.observedTransport
     private lateinit var factory: PeerConnectionFactory
     private lateinit var peer: PeerConnection
+    private val prefetchRoute = prefetchNetwork?.let { network ->
+        RemotePrefetchRtcRoute(network, requireCurrent = {
+            scope.coroutineContext.ensureActive()
+            requireCurrent()
+            scope.coroutineContext.ensureActive()
+        }, closePeer = ::close)
+    }
     init {
+        var initializedPeer = false
         try {
+            initializeFactory(context)
+            factory = createPeerFactory(prefetchNetwork)
+            peer = factory.createPeerConnection(rtcConfig(iceServers, turnOnly), nativeObserver())
+                ?: throw RemoteRpcException("RTC_UNAVAILABLE")
+            initializedPeer = true
+        } finally {
+            try {
+                if (!initializedPeer) boundary.close()
+            } finally {
+                nativeReady.countDown()
+            }
+        }
+    }
+
+    private fun initializeFactory(context: Context) {
         synchronized(factoryLock) {
             if (!initialized) {
                 PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context.applicationContext).createInitializationOptions())
                 initialized = true
             }
         }
-        factory = PeerConnectionFactory.builder().createPeerConnectionFactory()
-        val config = PeerConnection.RTCConfiguration(iceServers.map { row ->
+    }
+
+    private fun rtcConfig(iceServers: List<RemoteIceServer>, turnOnly: Boolean): PeerConnection.RTCConfiguration =
+        PeerConnection.RTCConfiguration(iceServers.map { row ->
             PeerConnection.IceServer.builder(row.urls).apply { row.username?.let(::setUsername); row.credential?.let(::setPassword) }.createIceServer()
         }).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             iceTransportsType = if (turnOnly) PeerConnection.IceTransportsType.RELAY else PeerConnection.IceTransportsType.ALL
         }
-        peer = factory.createPeerConnection(config, object : PeerConnection.Observer {
-            override fun onSignalingChange(state: PeerConnection.SignalingState) = Unit
-            override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
-                when (state) {
-                    PeerConnection.IceConnectionState.FAILED, PeerConnection.IceConnectionState.CLOSED -> close()
-                    PeerConnection.IceConnectionState.CONNECTED, PeerConnection.IceConnectionState.COMPLETED ->
-                        transportObserver.requestRefresh()
-                    else -> Unit
-                }
+
+    private fun nativeObserver(): PeerConnection.Observer = object : PeerConnection.Observer {
+        override fun onSignalingChange(state: PeerConnection.SignalingState) = Unit
+        override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
+            when (state) {
+                PeerConnection.IceConnectionState.FAILED, PeerConnection.IceConnectionState.CLOSED -> close()
+                PeerConnection.IceConnectionState.CONNECTED, PeerConnection.IceConnectionState.COMPLETED ->
+                    transportObserver.requestRefresh()
+                else -> Unit
             }
-            override fun onSelectedCandidatePairChanged(event: CandidatePairChangeEvent) {
-                transportObserver.requestRefresh()
-            }
-            override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
-            override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) = Unit
-            override fun onIceCandidate(candidate: IceCandidate) { boundary.callback {
-                signal("signal.ice", obj("candidate" to obj("candidate" to candidate.sdp,
-                    "sdpMid" to candidate.sdpMid, "sdpMLineIndex" to candidate.sdpMLineIndex)))
-            } }
-            override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>) = Unit
-            override fun onAddStream(stream: MediaStream) = Unit
-            override fun onRemoveStream(stream: MediaStream) = Unit
-            override fun onDataChannel(channel: DataChannel) {
-                // 回调只移交句柄，在应用线程注册观察者以避免重入 SDK。
-                if (!boundary.dispatchCallback(channelTasks) { adopt(channel) }) disposeChannel(channel)
-            }
-            override fun onRenegotiationNeeded() = Unit
-            override fun onAddTrack(receiver: RtpReceiver, streams: Array<out MediaStream>) = Unit
-        }) ?: throw RemoteRpcException("RTC_UNAVAILABLE")
-        } catch (failure: Exception) { boundary.close(); throw failure }
-        finally { nativeReady.countDown() }
+        }
+        override fun onSelectedCandidatePairChanged(event: CandidatePairChangeEvent) {
+            prefetchRoute?.invalidate()
+            transportObserver.requestRefresh()
+        }
+        override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
+        override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) = Unit
+        override fun onIceCandidate(candidate: IceCandidate) { boundary.callback {
+            signal("signal.ice", obj("candidate" to obj("candidate" to candidate.sdp,
+                "sdpMid" to candidate.sdpMid, "sdpMLineIndex" to candidate.sdpMLineIndex)))
+        } }
+        override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>) = Unit
+        override fun onAddStream(stream: MediaStream) = Unit
+        override fun onRemoveStream(stream: MediaStream) = Unit
+        override fun onDataChannel(channel: DataChannel) {
+            // 回调只移交句柄，在应用线程注册观察者以避免重入 SDK。
+            if (!boundary.dispatchCallback(channelTasks) { adopt(channel) }) disposeChannel(channel)
+        }
+        override fun onRenegotiationNeeded() = Unit
+        override fun onAddTrack(receiver: RtpReceiver, streams: Array<out MediaStream>) = Unit
     }
     override suspend fun initiate(): RtcDataChannelTransport {
         boundary.native {
@@ -128,18 +156,22 @@ internal class RemoteRtcPeer(
     }
     override suspend fun selectedTransport(): String = transportObserver.selectedTransport()
 
-    private suspend fun readSelectedTransport(): String {
-        val report = suspendCancellableCoroutine<RTCStatsReport> { continuation ->
-            boundary.native(closeOnFailure = false) {
-                peer.getStats { stats ->
-                    if (continuation.isActive) {
-                        if (boundary.isClosed) continuation.resumeWithException(RemoteRpcException("RTC_CLOSED"))
-                        else continuation.resume(stats)
-                    }
+    override suspend fun sendPrefetchCiphertext(carrier: RtcDataChannelTransport, bytes: ByteArray) =
+        prefetchRoute?.sendCiphertext(carrier, bytes, transportObserver::requestRefresh)
+            ?: super.sendPrefetchCiphertext(carrier, bytes)
+
+    private suspend fun readSelectedTransport(): String =
+        prefetchRoute?.measure(::readStats) ?: readSelectedIceTransport(readStats())
+
+    private suspend fun readStats(): RTCStatsReport = suspendCancellableCoroutine { continuation ->
+        boundary.native(closeOnFailure = false) {
+            peer.getStats { stats ->
+                if (continuation.isActive) {
+                    if (boundary.isClosed) continuation.resumeWithException(RemoteRpcException("RTC_CLOSED"))
+                    else continuation.resume(stats)
                 }
             }
         }
-        return readSelectedIceTransport(report)
     }
 
     override suspend fun awaitOpen(): RtcDataChannelTransport = withTimeout(15_000) {
@@ -161,42 +193,62 @@ internal class RemoteRtcPeer(
             disposeChannel(channel)
             return
         }
-        val native = try { NativeDataChannelPort(channel, RtcChannelIdentity(binding, generation)) }
-        catch (failure: Exception) { disposeChannel(channel); throw failure }
-        val claimed = synchronized(channelLock) {
-            if (boundary.isClosed || ownedPort != null || native.label != RtcDataChannelTransport.CHANNEL_LABEL) {
-                false
-            } else {
-                ownedPort = native
-                true
-            }
-        }
-        if (!claimed) {
+        val native = openNativePort(channel)
+        if (!claimPort(native)) {
             native.closeAndAwaitRelease()
             return
         }
-        val carrier = try { RtcDataChannelTransport(native.identity, native, scope) }
-        catch (failure: Exception) { native.close(); throw failure }
-        val published = synchronized(channelLock) {
-            if (boundary.isClosed) false else {
-                transport = carrier
-                true
-            }
-        }
-        if (!published) {
+        val carrier = createCarrier(native)
+        if (!publishCarrier(carrier)) {
             carrier.close()
             return
         }
-        scope.launch {
-            try {
-                carrier.awaitOpen()
-                if (!boundary.isClosed) opened.complete(carrier)
-            } catch (cancelled: CancellationException) {
-                close()
-                throw cancelled
-            } catch (_: Exception) {
-                opened.completeExceptionally(RemoteRpcException("RTC_UNAVAILABLE"))
-            }
+        scope.launch { completeOpened(carrier) }
+    }
+
+    private fun openNativePort(channel: DataChannel): NativeDataChannelPort {
+        var openedPort = false
+        try {
+            return NativeDataChannelPort(channel, RtcChannelIdentity(binding, generation)).also { openedPort = true }
+        } finally {
+            if (!openedPort) disposeChannel(channel)
+        }
+    }
+
+    private fun claimPort(native: NativeDataChannelPort): Boolean = synchronized(channelLock) {
+        if (boundary.isClosed || ownedPort != null || native.label != RtcDataChannelTransport.CHANNEL_LABEL) {
+            return@synchronized false
+        }
+        ownedPort = native
+        true
+    }
+
+    private fun createCarrier(native: NativeDataChannelPort): RtcDataChannelTransport {
+        val port = prefetchRoute?.guard(native) ?: native
+        var created = false
+        try {
+            return RtcDataChannelTransport(native.identity, port, scope).also { created = true }
+        } finally {
+            if (!created) native.close()
+        }
+    }
+
+    private fun publishCarrier(carrier: RtcDataChannelTransport): Boolean = synchronized(channelLock) {
+        if (boundary.isClosed) return@synchronized false
+        transport = carrier
+        true
+    }
+
+    private suspend fun completeOpened(carrier: RtcDataChannelTransport) {
+        try {
+            carrier.awaitOpen()
+            if (!boundary.isClosed) opened.complete(carrier)
+        } catch (cancelled: CancellationException) {
+            close()
+            throw cancelled
+        } catch (failure: RtcTransportException) {
+            logRtcFailure("RTC_DATA_CHANNEL_OPEN_FAILED", failure)
+            opened.completeExceptionally(RemoteRpcException("RTC_UNAVAILABLE"))
         }
     }
 
@@ -231,6 +283,7 @@ internal class RemoteRtcPeer(
     }
 
     private fun onClosing() {
+        prefetchRoute?.close()
         transportObserver.close()
         opened.completeExceptionally(RemoteRpcException("RTC_CLOSED"))
         val owned = synchronized(channelLock) { transport }
@@ -263,18 +316,26 @@ internal class RemoteRtcPeer(
 }
 
 /** 从统计快照读取已选候选对，无法确认实际路由时沿用选路未就绪的错误码。 */
-internal fun readSelectedIceTransport(report: RTCStatsReport): String {
+internal fun readSelectedIceTransport(
+    report: RTCStatsReport,
+    requireSelectedPair: Boolean = false,
+    validateLocal: (RTCStats?) -> Unit = {},
+): String {
     val statsById = report.statsMap
     val stats = statsById.values
     val selectedId = stats.firstOrNull { it.type == "transport" }?.members?.get("selectedCandidatePairId") as? String
-    val pair = selectedId?.let(statsById::get) ?: stats.firstOrNull {
-        it.type == "candidate-pair" && it.members["state"] == "succeeded" && it.members["nominated"] == true
-    } ?: throw RemoteRpcException("RTC_SELECTED_PAIR_UNAVAILABLE")
-    fun candidateType(idField: String): Any? = (pair.members[idField] as? String)
-        ?.let(statsById::get)?.members?.get("candidateType")
-    return classifyIceCandidatePairTransport(candidateType("localCandidateId"), candidateType("remoteCandidateId"))
+    val pair = selectedId?.let(statsById::get)
+        ?: (if (requireSelectedPair) null else stats.firstOrNull(RTCStats::isNominatedPair))
+        ?: throw RemoteRpcException("RTC_SELECTED_PAIR_UNAVAILABLE")
+    fun candidate(idField: String): RTCStats? = (pair.members[idField] as? String)?.let(statsById::get)
+    val local = candidate("localCandidateId")
+    validateLocal(local)
+    return classifyIceCandidatePairTransport(local?.members?.get("candidateType"), candidate("remoteCandidateId")?.members?.get("candidateType"))
         ?: throw RemoteRpcException("RTC_SELECTED_PAIR_UNAVAILABLE")
 }
+
+private fun RTCStats.isNominatedPair(): Boolean =
+    type == "candidate-pair" && members["state"] == "succeeded" && members["nominated"] == true
 
 private val DIRECT_ICE_CANDIDATE_TYPES = setOf("host", "srflx", "prflx")
 

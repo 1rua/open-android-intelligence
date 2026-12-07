@@ -40,19 +40,13 @@ class WorkbenchScrollToLatestTest {
 
     @After fun close() { scope.cancel() }
 
-    @Test fun `冷会话收齐分页后在首屏直接定位最新回复`() {
+    @Test fun `旧页尚未请求时首屏已经直接定位最新回复`() {
         val releaseLastPage = CompletableDeferred<Unit>()
-        openConversation(releaseLastPage)
-        compose.onNodeWithTag("message-bubble:latest").assertDoesNotExist()
-        compose.mainClock.autoAdvance = false
-        try {
-            compose.runOnIdle { releaseLastPage.complete(Unit) }
-            compose.mainClock.advanceTimeBy(32)
-            compose.onNodeWithText("最新回复开头").assertIsDisplayed()
-            compose.onNodeWithTag("message-bubble:history-1").assertDoesNotExist()
-        } finally {
-            compose.mainClock.autoAdvance = true
-        }
+        val controller = openConversation(releaseLastPage)
+        compose.onNodeWithText("最新回复开头").assertIsDisplayed()
+        compose.onNodeWithTag("message-bubble:history-1").assertDoesNotExist()
+        assertTrue(controller.state.value.historyWindow.canLoadOlder)
+        assertTrue(!controller.state.value.historyWindow.loadingOlder)
     }
 
     @Config(qualifiers = "zh-rCN-w411dp-h891dp-420dpi")
@@ -189,11 +183,15 @@ class WorkbenchScrollToLatestTest {
         val gateway = object : ConversationRepository {
             override suspend fun listConversations(scope: ConversationScope, page: PageRequest) =
                 ConversationPage(emptyList(), null)
-            override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage {
+            override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage =
+                error("工作台应使用历史窗口入口")
+            override suspend fun readRecentHistory(conversationId: String): TimelinePage {
                 historyFailure?.let { error(it) }
                 if (releaseLastPage == null) return TimelinePage(history + latest, null)
-                if (page.cursor == null) return TimelinePage(listOf(latest), "older")
-                releaseLastPage.await()
+                return TimelinePage(listOf(latest), "older", hasCompleteHistory = false, hasRecentHistory = true)
+            }
+            override suspend fun readOlderHistory(conversationId: String, cursor: String): TimelinePage {
+                requireNotNull(releaseLastPage).await()
                 return TimelinePage(history, null)
             }
             override suspend fun createConversation(scope: ConversationScope, clientConversationId: String) =

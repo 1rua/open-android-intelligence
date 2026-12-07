@@ -41,6 +41,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.components.LoadableRegion
 import com.openandroidintelligence.conversation.components.OpeningHistoryStatus
@@ -91,8 +92,38 @@ internal data class WorkbenchMainPaneConfig(
     val onOpenAttachments: () -> Unit,
     val onRequestRename: () -> Unit,
     val header: @Composable () -> Unit,
+    val olderHistoryNotice: @Composable (String, () -> Unit) -> Unit,
     val pluginCards: @Composable () -> Unit,
 )
+
+@Composable
+internal fun rememberWorkbenchMainPaneConfig(
+    params: WorkbenchHostParams,
+    expanded: Boolean,
+    sidebarPanel: SidebarPanel,
+    onRequestRename: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenAttachments: () -> Unit,
+): WorkbenchMainPaneConfig {
+    val allAttachments = remember(params.handles.entries) { params.handles.entries.flatMap { it.attachments } }
+    return WorkbenchMainPaneConfig(
+        controller = params.controller, state = params.state, handles = params.handles,
+        allAttachments = allAttachments, gatewayLabel = params.gatewayLabel,
+        displayStreamHealth = params.displayStreamHealth, transportRoute = params.transportRoute,
+        expanded = expanded, sidebarPanel = sidebarPanel, drawer = params.drawer, snackbar = params.snackbar,
+        bottomDockHeightPx = params.bottomDockHeightPx, reduceMotion = params.reduceMotion,
+        emptyTimelineMessage = params.emptyTimelineMessage, recording = params.recording,
+        modelSelector = params.modelSelector, quickControlState = params.quickControlState,
+        quickControlCallbacks = params.quickControlCallbacks, onPickCamera = params.onPickCamera,
+        onPickGallery = params.onPickGallery, onPickDocument = params.onPickDocument,
+        onVoiceInput = params.onVoiceInput, onCancelRecording = params.onCancelRecording,
+        onFinishRecording = params.onFinishRecording, onPasteImages = params.onPasteImages,
+        onOpenSettingsFromTopBar = onOpenSettings,
+        onOpenAttachments = onOpenAttachments,
+        onRequestRename = onRequestRename, header = params.header, pluginCards = params.pluginCards,
+        olderHistoryNotice = params.olderHistoryNotice,
+    )
+}
 
 @Composable
 internal fun WorkbenchMainScaffold(config: WorkbenchMainPaneConfig) {
@@ -281,6 +312,7 @@ private fun WorkbenchTimelineArea(config: WorkbenchMainPaneConfig, modifier: Mod
         ScrollToLatestButton(
             visible = !handles.followLatestState.value && handles.displayItems.isNotEmpty() && !handles.latestItemVisible.value,
             onClick = {
+                handles.readingPosition.keepHistoricalPosition = false
                 handles.followLatestState.value = true
                 scope.launch {
                     val target = handles.latestScrollTarget() ?: return@launch
@@ -312,7 +344,9 @@ private fun WorkbenchTimelineLazyList(config: WorkbenchMainPaneConfig, scope: Co
         lastEntryKey = key
         lastEntryHeightPx = height
         if (sameRow && handles.followLatestState.value && previous > 0 && height > previous) {
-            scope.launch { handles.listState.scrollBy((height - previous).toFloat()) }
+            scope.launch {
+                if (handles.followLatestState.value) handles.listState.scrollBy((height - previous).toFloat())
+            }
         }
     }
 
@@ -323,22 +357,36 @@ private fun WorkbenchTimelineLazyList(config: WorkbenchMainPaneConfig, scope: Co
         modifier = Modifier.fillMaxSize(),
     ) { openPreview ->
         FileDiffSheetHost(state = handles.fileDiffSheetState, useModalBottomSheet = true, modifier = Modifier.fillMaxSize()) { openFileDiff ->
-            LazyColumn(
-                state = handles.listState,
-                modifier = Modifier.fillMaxSize().then(handles.firstFrameModifier).testTag("chat-timeline"),
-                contentPadding = PaddingValues(
-                    start = Dimensions.TimelineHorizontal,
-                    end = Dimensions.TimelineHorizontal,
-                    top = Dimensions.SpaceSmall,
-                    bottom = Dimensions.SpaceLarge,
-                ),
-                verticalArrangement = Arrangement.spacedBy(Dimensions.TimelineSpacing),
-            ) {
-                workbenchPluginCardsItem(config)
-                workbenchTimelineDisplayItems(config, downloadAction, openPreview, openFileDiff, onTailSizeChanged)
-                workbenchTimelineTailStatusItems(config)
+            WorkbenchOlderHistoryBox(config) {
+                WorkbenchHistoryRows(config, downloadAction, openPreview, openFileDiff, onTailSizeChanged)
             }
         }
+    }
+}
+
+@Composable
+private fun WorkbenchHistoryRows(
+    config: WorkbenchMainPaneConfig,
+    downloadAction: ((String) -> Unit)?,
+    openPreview: (String) -> Unit,
+    openFileDiff: (TurnFileChangeSummary, Int) -> Unit,
+    onTailSizeChanged: (String, Int) -> Unit,
+) {
+    val handles = config.handles
+    LazyColumn(
+        state = handles.listState,
+        modifier = Modifier.fillMaxSize().then(handles.firstFrameModifier).testTag("chat-timeline"),
+        contentPadding = PaddingValues(
+            start = Dimensions.TimelineHorizontal,
+            end = Dimensions.TimelineHorizontal,
+            top = Dimensions.SpaceSmall,
+            bottom = Dimensions.SpaceLarge,
+        ),
+        verticalArrangement = Arrangement.spacedBy(Dimensions.TimelineSpacing),
+    ) {
+        workbenchPluginCardsItem(config)
+        workbenchTimelineDisplayItems(config, downloadAction, openPreview, openFileDiff, onTailSizeChanged)
+        workbenchTimelineTailStatusItems(config)
     }
 }
 
@@ -366,6 +414,7 @@ private fun LazyListScope.workbenchTimelineDisplayItems(
 ) {
     val handles = config.handles
     val lastKey = handles.displayItems.lastOrNull()?.key
+    val placement = MotionSpecs.morph<IntOffset>(config.reduceMotion).takeUnless { handles.isPrepending(config.state) }
     items(handles.displayItems, key = { it.key }, contentType = { it.contentType }) { item ->
         val fresh = item.key in handles.freshEntryKeys && item.hasLiveEntrance()
         val tailModifier = if (item.key == lastKey) {
@@ -374,7 +423,7 @@ private fun LazyListScope.workbenchTimelineDisplayItems(
         val rowModifier = Modifier
             .animateItem(
                 fadeInSpec = if (fresh) MotionSpecs.fade(config.reduceMotion) else null,
-                placementSpec = MotionSpecs.morph(config.reduceMotion),
+                placementSpec = placement,
             )
             .timelineItemRise(fresh = fresh, reduced = config.reduceMotion)
             .then(tailModifier)

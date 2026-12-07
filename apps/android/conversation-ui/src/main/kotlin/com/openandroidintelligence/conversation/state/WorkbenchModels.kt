@@ -92,6 +92,7 @@ data class WorkbenchUiState(
     val timelineOpenedAtNs: Long = 0L,
     val timelineRequestEpoch: Long = 0L,
     val timelineDataSource: String? = null,
+    val historyWindow: WorkbenchHistoryWindowState = WorkbenchHistoryWindowState(),
     val composer: ComposerState = ComposerState.EDITING,
     val attachments: List<com.openandroidintelligence.conversation.model.AttachmentDraft> = emptyList(),
     /** 防抖窗口期内收集的待合并批次成员（最新项在最后）。 */

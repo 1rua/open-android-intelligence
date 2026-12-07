@@ -25,20 +25,6 @@ data class ConversationPage(val conversations: List<ConversationSummary>, val ne
     val authoritative: Boolean = true)
 data class ConversationSummary(val id: ConversationId, val title: String, val updatedAt: Long, val archived: Boolean = false)
 data class Conversation(val id: ConversationId, val title: String, val createdAt: Long)
-data class TimelinePage(
-    val messages: List<TimelineMessage>, val nextCursor: String?, val snapshotRevision: Long? = null,
-    /** 内部删除身份来自明确的宿主行；正文合并后仍需通知已显示的时间线。 */
-    val deletedMessageIds: Set<String> = emptySet(),
-    /** Local fence for a verified idle-generation receipt; distinct from the Gateway history revision. */
-    val idleGenerationRevision: Long? = null,
-    /** 已确认不应展示的行，保留原档和附件。 */
-    val projectionRetractions: Map<String, Long> = emptyMap(),
-    /** 仅由本地镜像标记为 false，表示返回的缓存缺少一次完整的历史读取。 */
-    val hasCompleteHistory: Boolean = true,
-    /** 轮次级文件变动权威快照（键为 generationId），供冷启动、离线镜像与历史同步回填。 */
-    val turnFileChanges: Map<String, TurnFileChangeSummary> = emptyMap(),
-)
-
 /** 正文来源由 Android 的构造入口或加密镜像确定，与消息身份和修订号独立。 */
 enum class MessageBodyOrigin {
     LOCAL_SUBMISSION,
@@ -581,82 +567,6 @@ interface EventSynchronizedHistory {
     fun observesHistory(conversationId: String): Boolean
 }
 
-interface ConversationRepository {
-    suspend fun listConversations(scope: ConversationScope, page: PageRequest): ConversationPage
-    suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation
-    suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage
-    /** Only the repository which verified the idle receipt may validate its local fact revision. */
-    fun isIdleGenerationReceiptCurrent(conversationId: String, revision: Long): Boolean = false
-    suspend fun submitBatch(batch: MessageBatch): BatchAcceptance
-    /** Scoped overload used by delayed batches so a thread switch cannot retarget a send. */
-    suspend fun submitBatch(conversationId: String, batch: MessageBatch): BatchAcceptance =
-        submitBatch(batch.copy(clientConversationId = conversationId))
-    suspend fun submitMessage(message: OutgoingMessage): MessageAcceptance
-    /** Scoped overload used by in-flight sends; legacy implementations may delegate. */
-    suspend fun submitMessage(conversationId: String, message: OutgoingMessage): MessageAcceptance =
-        submitMessage(message)
-    /** Inject a text correction into one exact running generation. */
-    suspend fun steerMessage(conversationId: String, message: OutgoingMessage): MessageAcceptance =
-        error("STEERING_UNSUPPORTED")
-    suspend fun pendingDeliveries(conversationId: String): List<PendingDelivery> = emptyList()
-    suspend fun retryPendingDeliveries(conversationId: String): Unit = Unit
-    suspend fun retryAllPendingDeliveries(): Unit = Unit
-    fun observeEvents(scope: ConversationScope): Flow<VerifiedConversationEvent>
-    suspend fun cancelGeneration(generationId: String, requestId: String): CancelGenerationResult
-    /** Scoped cancellation overload; the default keeps old test adapters source-compatible. */
-    suspend fun cancelGeneration(
-        conversationId: String,
-        generationId: String,
-        requestId: String,
-    ): CancelGenerationResult = cancelGeneration(generationId, requestId)
-    suspend fun updateTitle(conversationId: String, title: String): Boolean = false
-
-    suspend fun readOrganization(): ConversationOrganization = error("CONVERSATION_MANAGEMENT_UNSUPPORTED")
-    /** The server commits this complete state only if [expectedRevision] is still current. */
-    suspend fun updateOrganization(expectedRevision: Long, organization: ConversationOrganization): ConversationOrganization =
-        error("CONVERSATION_MANAGEMENT_UNSUPPORTED")
-    suspend fun setArchived(conversationId: String, archived: Boolean): Unit = error("CONVERSATION_MANAGEMENT_UNSUPPORTED")
-    suspend fun deleteConversation(conversationId: String): Unit = error("CONVERSATION_MANAGEMENT_UNSUPPORTED")
-
-    /**
-     * One conversation's authoritative metadata as the Gateway has it.
-     *
-     * `null` means this repository cannot answer, which is a fact the caller
-     * must handle by falling back to the thread list — never by inventing a
-     * title or a creation time locally.
-     */
-    suspend fun readConversation(conversationId: String): Conversation? = null
-
-    /**
-     * One approval decision, sent through its own endpoint rather than as text.
-     *
-     * The default answers `UNSUPPORTED` on purpose: a repository that cannot
-     * reach the decision endpoint must say so, because a card that pretends to
-     * submit would leave the command blocked while the UI shows it as allowed.
-     */
-    suspend fun submitApprovalDecision(
-        approvalId: ApprovalId,
-        choice: ApprovalChoice,
-    ): ApprovalSubmissionResult =
-        ApprovalSubmissionResult(
-            outcome = ApprovalSubmissionOutcome.UNSUPPORTED,
-        )
-
-    /** Text approval prompts that remain pending on this host. */
-    /** 只观察当前会话的问答状态。有操作权限的请求由实时仓储维护。 */
-    fun observeAgentQuestions(conversationId: String): Flow<List<AgentQuestionCard>> =
-        kotlinx.coroutines.flow.flowOf(emptyList())
-
-    suspend fun submitQuestionAction(
-        conversationId: String,
-        questionId: AgentQuestionId,
-        action: AgentQuestionAction,
-    ): Boolean = false
-
-    suspend fun pendingApprovalFallbacks(conversationId: String): List<VerifiedConversationEvent.ApprovalTextFallback> =
-        emptyList()
-}
-
 /**
  * Optional recovery port for a request whose HTTP result is unknown.
  * Implementations must query the Gateway by the original client message ID
@@ -693,20 +603,6 @@ suspend fun ConversationRepository.completeConversations(scope: ConversationScop
         }
     }
     error("CONVERSATIONS_RESYNC_FAILED")
-}
-
-/** 顺序读取完整时间轴，分页快照失效时从首页重读。 */
-suspend fun ConversationRepository.completeTimeline(conversationId: String): TimelinePage {
-    repeat(3) { attempt ->
-        val snapshot = runCatching { readTimelineSnapshot(conversationId) }
-        val cause = snapshot.exceptionOrNull() ?: return snapshot.getOrThrow()
-        if (cause is kotlinx.coroutines.CancellationException || cause !is Exception ||
-            attempt == 2 || !cause.isExpiredTimelineCursor()
-        ) {
-            throw cause
-        }
-    }
-    error("TIMELINE_RESYNC_FAILED")
 }
 
 interface AgentCommandCatalogRepository {

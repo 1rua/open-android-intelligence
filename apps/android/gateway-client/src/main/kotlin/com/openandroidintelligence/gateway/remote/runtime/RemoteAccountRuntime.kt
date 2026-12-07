@@ -19,12 +19,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.random.Random
 
-enum class RemoteAccountConnectionState { SIGNED_OUT, READY, CONNECTING, CONNECTED, DISCONNECTED }
-enum class RemoteHostConnectionState { STOPPED, CONNECTING, ONLINE, FAILED }
-
-private val clientReauthorizationCodes = setOf("TOKEN_EXPIRED", "AUTH_INVALID")
-private fun safeClientErrorCode(code: String, fallback: String) =
-    if (code == "CLIENT_CLOSED") code else safeRoleErrorCode(code, fallback)
 private val hostRegistrationCredentialRetryCodes = RETRYABLE_HOST_REGISTRATION_ERRORS + setOf(
     "REMOTE_REFRESH_FAILED", "REMOTE_REFRESH_CONFLICT", "REMOTE_IDENTITY_LOCKED",
 )
@@ -86,6 +80,27 @@ class RemoteAccountRuntime(
     private val selectionLock = Any()
     private var pendingConnect: Deferred<RemoteRpcChannel>? = null
     private val peers = ConcurrentHashMap<String, AuthenticatedRemotePeer>()
+    private val historyPrefetch = RemoteHistoryPrefetchClient(context, vault, store)
+    private val historyPrefetchLease = RemoteHistoryPrefetchLease(selectionLock)
+    val hasHistoryPrefetchLease: Boolean get() = historyPrefetchLease.isHeld
+    fun cancelHistoryPrefetch() = historyPrefetchLease.cancel()
+    fun currentHistoryPrefetchAccount(): RemoteActiveAccount? = vault.activeAccount()
+
+    suspend fun withHistoryPrefetchClient(
+        active: RemoteActiveAccount, hostId: String, network: RemotePrefetchNetwork,
+        stillCurrent: () -> Boolean, read: suspend (RemoteRpcChannel, () -> Boolean) -> Unit,
+    ) = historyPrefetchLease.run(
+        canAcquire = { pendingConnect?.isCompleted != false && clientControlRestartJob == null },
+        stillCurrent = stillCurrent,
+        detach = {
+            val closing = client
+            closing?.stopTransportCreation()
+            client = null
+            if (clientAvailable.isCompleted) clientAvailable = CompletableDeferred()
+            closing to detachClientControlLocked()
+        },
+        onRelease = { mutableAccount.value?.takeUnless { it == standbyAwaitingForeground }?.let(::startClientWhenIdle) },
+    ) { historyPrefetch.run(active, hostId, network, stillCurrent, read) }
 
     suspend fun login(origin: String, email: String, password: String): RemoteLoginResult =
         loginAuthorized(origin, vault.beginLoginAttempt()) { it.login(email, password) }
@@ -98,7 +113,7 @@ class RemoteAccountRuntime(
         return try {
             lifecycle.withLock {
                 vault.requireLoginAttempt(loginAttemptId)
-                revokeLocal()
+                cancelPrefetchAndRevokeLocal()
                 val installation = installationIdentities()
                 val server = server(origin)
                 val epoch = vault.revokeActive()
@@ -156,12 +171,12 @@ class RemoteAccountRuntime(
                         check(existing.peers.any { it.peerDeviceId == expected.peerDeviceId && it.matches(expected.publicKey) }) { "REMOTE_PEER_PIN_MISMATCH" }
                     }
                     api = server; mutableAccount.value = active; mutableState.value = RemoteAccountConnectionState.READY
-                    startClient(active)
+                    startClientWhenIdle(active)
                     return@withLock
                 }
                 vault.requireLoginAttempt(value.loginAttemptId)
                 vault.requireEpoch(value.epoch)
-                revokeLocal()
+                cancelPrefetchAndRevokeLocal()
                 val epoch = vault.authorizationEpoch()
                 vault.credentialTransaction {
                     ensureActiveAuthorization(epoch)
@@ -174,7 +189,7 @@ class RemoteAccountRuntime(
                     api = server; mutableAccount.value = saved; mutableState.value = RemoteAccountConnectionState.READY
                     mutableHostState.value = RemoteHostConnectionState.STOPPED
                 }
-                startClient(mutableAccount.value ?: throw RemoteRpcException("ACCOUNT_AUTH_REQUIRED"))
+                startClientWhenIdle(mutableAccount.value ?: throw RemoteRpcException("ACCOUNT_AUTH_REQUIRED"))
             }
         } finally { if (loginJob === operation) loginJob = null }
     }
@@ -197,7 +212,7 @@ class RemoteAccountRuntime(
             // 待命恢复只启动 Host；普通前台恢复在这里补齐尚未启动的 Client。
             if (standbyAwaitingForeground == current && mutableClientFailure.value == null) {
                 val failures = vault.roleFailures(current)
-                val client = readStoredRole(current, RemoteRole.CLIENT)
+                val client = store.readStoredRole(current, RemoteRole.CLIENT)
                 val clientError = clientRoleError(failures, client)
                 startClientRole(current, clientError)
                 standbyAwaitingForeground = null
@@ -207,8 +222,8 @@ class RemoteAccountRuntime(
         val active = vault.activeAccount() ?: return@withLock null
         val server = server(active.origin)
         val failures = vault.roleFailures(active)
-        val client = readStoredRole(active, RemoteRole.CLIENT)
-        val hostReceipt = readStoredRole(active, RemoteRole.HOST)
+        val client = store.readStoredRole(active, RemoteRole.CLIENT)
+        val hostReceipt = store.readStoredRole(active, RemoteRole.HOST)
         val hostCredential = hostReceipt.first
         if (client.first == null && hostCredential == null && client.second == null && hostReceipt.second == null) { vault.revokeActive(); return@withLock null }
         if (installation.existingIdentities() == null) {
@@ -253,7 +268,7 @@ class RemoteAccountRuntime(
         val active = vault.activeAccount() ?: return@withLock null
         val failures = vault.roleFailures(active)
         if (failures.hostStop != null || failures.hostRegistration != null) return@withLock null
-        val hostReceipt = readStoredRole(active, RemoteRole.HOST)
+        val hostReceipt = store.readStoredRole(active, RemoteRole.HOST)
         val hostCredential = hostReceipt.first
         val hostTemporarilyLocked = hostReceipt.second == "REMOTE_IDENTITY_LOCKED"
         if (hostCredential == null && !hostTemporarilyLocked) return@withLock null
@@ -261,7 +276,7 @@ class RemoteAccountRuntime(
         if (installation.existingIdentities() == null) {
             if (hostCredential == null) return@withLock null
             // 迁移安装密钥时只读取另一角色用于保留旧身份，不启动 Client。
-            val clientReceipt = readStoredRole(active, RemoteRole.CLIENT)
+            val clientReceipt = store.readStoredRole(active, RemoteRole.CLIENT)
             clientReceipt.second?.let { throw RemoteRpcException(it) }
             installation.loadOrCreate(clientReceipt.first?.identity, hostCredential.identity)
         }
@@ -278,26 +293,12 @@ class RemoteAccountRuntime(
         active
     }
 
-    /** Client 的前台启动判定；暂锁、终态与缺凭据的优先级只在这里维护。 */
-    private fun clientRoleError(
-        failures: RemoteCredentialVault.RoleFailures,
-        client: Pair<RemoteRoleCredential?, String?>,
-    ): String? = failures.clientStop ?: when {
-        client.first != null -> null
-        client.second == "REMOTE_IDENTITY_LOCKED" -> failures.clientRegistration
-        else -> client.second ?: failures.clientRegistration ?: "REMOTE_CREDENTIAL_MISSING"
-    }
-    private fun readStoredRole(active: RemoteActiveAccount, role: RemoteRole): Pair<RemoteRoleCredential?, String?> = try {
-        store.load(RemoteIdentityScope(active.origin, active.accountId, role)) to null
-    } catch (_: RemoteIdentityLockedException) { null to "REMOTE_IDENTITY_LOCKED" }
-      catch (_: RemoteIdentityCorruptedException) { null to "REMOTE_IDENTITY_CORRUPTED" }
-
     private fun startClientRole(active: RemoteActiveAccount, error: String?) = synchronized(selectionLock) {
         requireActive(active)
         mutableClientFailure.value = error?.let { RemoteClientFailure(active, it) }
         if (error != null) android.util.Log.w("RemoteAccountRuntime", "CLIENT_UNAVAILABLE $error")
         mutableState.value = if (error == null) RemoteAccountConnectionState.READY else RemoteAccountConnectionState.DISCONNECTED
-        if (error == null) startClient(active)
+        if (error == null) startClientWhenIdle(active)
     }
     suspend fun listHosts(): List<RemoteHostDevice> {
         val active = current()
@@ -314,7 +315,7 @@ class RemoteAccountRuntime(
     private suspend fun listHostsLocked(active: RemoteActiveAccount, canPublish: () -> Boolean): List<RemoteHostDevice>? {
         requireActive(active)
         if (mutableClientFailure.value != null) return emptyList()
-        val localHost = readStoredRole(active, RemoteRole.HOST).first?.identity?.deviceId?.value
+        val localHost = store.readStoredRole(active, RemoteRole.HOST).first?.identity?.deviceId?.value
         val installationHost = installation.loadOrCreate().host.deviceId.value
         val devices = withReadCredential(active, RemoteRole.CLIENT) { server, token -> server.listHosts(token) }
             .filter { it.deviceId != localHost && it.deviceId != installationHost }
@@ -333,6 +334,7 @@ class RemoteAccountRuntime(
         val operation: Deferred<RemoteRpcChannel>
         synchronized(selectionLock) {
             requireActive(active)
+            cancelHistoryPrefetch()
             selection = selectionGeneration.incrementAndGet()
             pendingConnect?.cancel()
             client?.cancelPendingSelection()
@@ -363,29 +365,11 @@ class RemoteAccountRuntime(
             synchronized(selectionLock) { requireSelection(active, selection); clientAvailable }.await()
         }
         currentCoroutineContext().ensureActive(); requireSelection(active, selection)
-        var channel: RemoteRpcChannel? = null
-        return try {
-            val opened = service.connect(peer).also { channel = it }
-            currentCoroutineContext().ensureActive(); requireSelection(active, selection)
-            val described = opened.withRemoteCapabilities()
-            currentCoroutineContext().ensureActive(); requireSelection(active, selection)
-            object : RemoteRpcChannel by described {
-                override suspend fun close() {
-                    try {
-                        opened.close()
-                    } finally {
-                        peerClosed(opened.scope, "CLIENT_CLOSED")
-                    }
-                }
-            }
-        } catch (failure: Exception) {
-            channel?.close()
-            throw failure
-        }
+        return connectAuthorizedClientTunnel(peer, service, { requireSelection(active, selection) }, ::peerClosed)
     }
     private fun peerClosed(connection: RemoteRpcConnectionScope, code: String) {
         peers.computeIfPresent(connection.connectionId) { _, peer -> peer.takeUnless { it.scope == connection } }
-        mutableDataConnectionClosures.tryEmit(RemoteDataConnectionClosure(connection, safeRoleErrorCode(code, "TRANSPORT_CLOSED")))
+        mutableDataConnectionClosures.tryEmit(clientTunnelClosure(connection, code))
         runCatching { hostHandler?.connectionClosed(connection) }.onFailure { failure ->
             failure.rethrowRemoteFatalOrCancellation()
             android.util.Log.w(RemoteHostControl.TAG, "PEER_CLEANUP_FAILED")
@@ -395,8 +379,13 @@ class RemoteAccountRuntime(
     suspend fun logout() {
         loginJob?.cancel(); loginJob = null
         hostRegistrationRecoveryJob?.cancel(); hostRegistrationRecoveryJob = null; hostRegistrationRecoveryEpoch = null
-        lifecycle.withLock { revokeLocal() }
+        lifecycle.withLock { cancelPrefetchAndRevokeLocal() }
     }
+    private fun cancelPrefetchAndRevokeLocal() {
+        cancelHistoryPrefetch()
+        revokeLocal()
+    }
+
     private fun revokeLocal() {
         pushClient.cancel()
         var old = mutableAccount.value
@@ -448,6 +437,9 @@ class RemoteAccountRuntime(
         } catch (_: Exception) { cleanupFailed = true }
         if (revocationFailed || cleanupFailed) throw RemoteRpcException("REMOTE_LOGOUT_INCOMPLETE")
         mutableState.value = RemoteAccountConnectionState.SIGNED_OUT
+    }
+    private fun startClientWhenIdle(active: RemoteActiveAccount) = synchronized(selectionLock) {
+        if (!hasHistoryPrefetchLease) startClient(active)
     }
     /** 账号控制面与 Host 业务隧道分别拥有生命周期；登录后不等待选工作区才上线。 */
     private fun startClient(active: RemoteActiveAccount): Unit = synchronized(selectionLock) {
@@ -678,6 +670,9 @@ class RemoteAccountRuntime(
             }
         }
     }
+    private fun shouldRefreshClientControl(active: RemoteActiveAccount) =
+        !hasHistoryPrefetchLease && standbyAwaitingForeground != active && mutableClientFailure.value == null
+
     fun refreshControlConnection() {
         val active = mutableAccount.value ?: return
         scheduleHostRegistrationRecovery(active)
@@ -687,9 +682,9 @@ class RemoteAccountRuntime(
             if (mutableHostState.value == RemoteHostConnectionState.FAILED) host?.wake()
             // 只有同一账号仍停留在 Host-only 待命时才阻断 Client；普通账号即使旧 job
             // 已清空，也继续允许网络恢复重新启动 Client。
-            if (standbyAwaitingForeground != active && mutableClientFailure.value == null) {
+            if (shouldRefreshClientControl(active)) {
                 val job = clientJob
-                if (job == null || !job.isActive) startClient(active)
+                if (job == null || !job.isActive) startClientWhenIdle(active)
                 refreshClient = true
             }
         }
@@ -702,6 +697,7 @@ class RemoteAccountRuntime(
         val restart = synchronized(selectionLock) {
             val active = mutableAccount.value ?: return
             if (mutableClientFailure.value != null || standbyAwaitingForeground == active || clientControlRestartJob != null) return
+            if (hasHistoryPrefetchLease) return cancelHistoryPrefetch()
             val closing = client
             val supervisor = clientSupervisor
             val job = scope.launch(start = CoroutineStart.LAZY) {
@@ -716,7 +712,7 @@ class RemoteAccountRuntime(
                     synchronized(selectionLock) {
                         if (clientControlRestartJob === runningJob) {
                             clientControlRestartJob = null
-                            if (mutableAccount.value == active) startClient(active)
+                            if (mutableAccount.value == active) startClientWhenIdle(active)
                         }
                     }
                 } finally {
@@ -912,7 +908,7 @@ class RemoteAccountRuntime(
         }
     }
     private fun storedHostRegistrationBlock(active: RemoteActiveAccount): String? {
-        val receipt = readStoredRole(active, RemoteRole.HOST)
+        val receipt = store.readStoredRole(active, RemoteRole.HOST)
         return when {
             receipt.first != null -> OLD_HOST_REGISTRATION_CONFLICT
             receipt.second != null -> receipt.second
@@ -1036,17 +1032,7 @@ class RemoteAccountRuntime(
     private suspend fun authorize(active: RemoteActiveAccount, localRole: RemoteRole, id: String, expectedRole: RemoteRole): RemoteAuthorizedPeer {
         val descriptor = withReadCredential(active, localRole) { server, token -> server.peer(token, id) }
         requireActive(active)
-        if (descriptor.role != expectedRole || descriptor.device.deviceId != id) throw RemoteRpcException("MEMBERSHIP_REQUIRED")
-        val identityScope = RemoteIdentityScope(active.origin, active.accountId, localRole)
-        vault.credentialTransaction {
-            requireActive(active)
-            val current = store.load(identityScope) ?: throw RemoteRpcException("ACCOUNT_AUTH_REQUIRED")
-            val pin = RemotePeerPin(expectedRole, RemoteDeviceId(id), descriptor.publicKey)
-            val updated = try { current.pin(pin) } catch (_: RemotePeerPinMismatchException) {
-                throw RemoteRpcException("PEER_IDENTITY_MISMATCH")
-            }
-            if (updated !== current) store.save(identityScope, updated)
-        }
+        vault.bindAuthorizedPeer(store, active, localRole, id, expectedRole, descriptor) { requireActive(active) }
         requireActive(active); return descriptor
     }
 }

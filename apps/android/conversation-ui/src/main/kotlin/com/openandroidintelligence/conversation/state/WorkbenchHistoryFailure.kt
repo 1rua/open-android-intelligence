@@ -74,8 +74,8 @@ internal fun WorkbenchUiState.withLocalHistoryRestoreFailure(cause: Throwable): 
     return copy(historyHydrated = false, timeline = Loadable.Failed(code), notice = failureNotice)
 }
 
-internal fun canShowLocalHistory(cacheIsComplete: Boolean, offline: Boolean, rows: List<TimelineEntry>): Boolean =
-    cacheIsComplete || (offline && rows.isNotEmpty())
+internal fun canShowLocalHistory(cacheIsReady: Boolean, offline: Boolean, rows: List<TimelineEntry>): Boolean =
+    cacheIsReady || (offline && rows.isNotEmpty())
 
 internal fun WorkbenchUiState.withRestoredLocalHistory(
     rows: List<TimelineEntry>,

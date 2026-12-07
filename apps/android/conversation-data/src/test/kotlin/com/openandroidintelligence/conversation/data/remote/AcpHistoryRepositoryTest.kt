@@ -93,6 +93,30 @@ class AcpHistoryRepositoryTest {
         }
     }
 
+    @Test fun `较早轮次在下拉时从同一次 ACP 回放展开`() = runTest {
+        val response = hostHistory("opencode")
+        val records = response.requiredArray("events")
+        val separated = records.take(11) + List(50) { obj("type" to "header") } + records.drop(11)
+        withRepository("opencode", response.replacing("events", JsonValue.JArray(separated))) { repo ->
+            val page = repo.readRecentHistory(local)
+            assertEquals(fullTranscript.takeLast(4), page.messages.transcript())
+            val older = repo.readOlderHistory(local, requireNotNull(page.nextCursor))
+            assertEquals(fullTranscript.take(4), older.messages.transcript())
+        }
+    }
+
+    @Test fun `活动状态缺失或正在生成时保留上一轮而不相信历史合成的结束事件`() = runTest {
+        val response = hostHistory("opencode")
+        for (running in listOf(null, JsonValue.JBool(true))) {
+            withRepository("opencode", response.replacing("running", running)) { repo ->
+                val page = repo.readRecentHistory(local)
+                assertEquals("opencode-history:$native:2", page.recentTurnStartId)
+                assertEquals(fullTranscript, page.messages.transcript())
+                assertEquals(emptyList<String>(), page.earlierTurnStartIds)
+            }
+        }
+    }
+
     private suspend fun TestScope.assertArchiveReplay(backend: String) =
         withRepository(backend, hostHistory(backend)) { repo ->
             val first = repo.timeline(local, PageRequest()).messages

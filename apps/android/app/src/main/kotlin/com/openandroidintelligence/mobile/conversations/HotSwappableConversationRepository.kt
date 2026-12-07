@@ -27,7 +27,8 @@ class HotSwappableConversationRepository(
     private val onlineFlow = MutableStateFlow<MirroredConversationRepository?>(null)
     private val bridgeLock = Any()
     private var bridgeJob: Job? = null
-    private var bridgeOwner: Any? = null
+    @Volatile
+    private var bridgeOwner = Any()
 
     private val mutableStreamHealth = MutableStateFlow(initialStreamHealth)
     override val streamHealth: Flow<StreamHealth> = mutableStreamHealth.asStateFlow()
@@ -122,7 +123,7 @@ class HotSwappableConversationRepository(
     /** 网络断开或需要重连时原地退回本地镜像，保留控制器实例和用户输入草稿。 */
     fun detachOnline(nextHealth: StreamHealth = StreamHealth.RECONNECTING) {
         synchronized(bridgeLock) {
-            bridgeOwner = null
+            bridgeOwner = Any()
             bridgeJob?.cancel()
             bridgeJob = null
             onlineDelegate = null
@@ -153,6 +154,25 @@ class HotSwappableConversationRepository(
 
     override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage =
         currentRepo().timeline(conversationId, page)
+
+    override suspend fun readRecentHistory(conversationId: String): TimelinePage = withinHistoryOwner { online, current ->
+        online?.readRecentWhile(conversationId, current) ?: offline.readRecentHistory(conversationId)
+    }
+
+    override suspend fun readOlderHistory(conversationId: String, cursor: String): TimelinePage = withinHistoryOwner { online, current ->
+        online?.readOlderWhile(conversationId, cursor, current) ?: offline.readOlderHistory(conversationId, cursor)
+    }
+
+    /** 每次附着生成独立身份，重新挂载同一对象也要拒绝上一代的结果。 */
+    private suspend fun withinHistoryOwner(
+        read: suspend (MirroredConversationRepository?, () -> Boolean) -> TimelinePage,
+    ): TimelinePage {
+        val (online, owner) = synchronized(bridgeLock) { onlineDelegate to bridgeOwner }
+        val current = { bridgeOwner === owner }
+        val page = read(online, current)
+        if (!current()) throw MirrorHistoryWriteAborted()
+        return page
+    }
 
     override fun isIdleGenerationReceiptCurrent(conversationId: String, revision: Long): Boolean =
         onlineDelegate?.isIdleGenerationReceiptCurrent(conversationId, revision) ?: false

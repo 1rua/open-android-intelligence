@@ -5,7 +5,7 @@ date: 2026-10-14
 
 # 本地会话、持久附件与下载实施规格
 
-本规格落实用户批准的 Android、Hermes、OpenClaw 联合修复，依总架构、ADR 0053 和 Gateway Protocol v2 实施。长期跨设备内容权威仍属于 Agent 宿主，Android 保存可离线阅读的本地副本。
+本规格落实用户批准的 Android、Hermes、OpenClaw 联合修复，依总架构、ADR 0053 和 Gateway Protocol v2 实施。长期跨设备内容权威仍属于 Agent 宿主，Android 保存可离线阅读的本地副本。 近期窗口、渐进读取与预缓存见[长对话专项规格](2026-12-07-android-progressive-history.zh-CN.md)。
 
 ## 用户行为
 

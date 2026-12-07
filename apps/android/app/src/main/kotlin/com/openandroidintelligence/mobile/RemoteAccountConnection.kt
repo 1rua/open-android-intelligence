@@ -5,6 +5,7 @@ import com.openandroidintelligence.gateway.remote.auth.RemoteLoginResult
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.network.AuthenticatedRemotePeer
 import com.openandroidintelligence.gateway.remote.network.RemoteHostDevice
+import com.openandroidintelligence.gateway.remote.network.RemotePrefetchNetwork
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcHostHandler
 import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountRuntime
@@ -75,6 +76,13 @@ internal class HostRegistrationStandby(private val reserve: () -> Unit) {
 
 internal class ProductionRemoteAccountConnection(context: Context, scope: CoroutineScope, host: RemoteRpcHostHandler) : RemoteAccountConnection {
     private val runtime = RemoteAccountRuntime(context, scope, host)
+    val hasHistoryPrefetchLease get() = runtime.hasHistoryPrefetchLease
+    fun cancelHistoryPrefetch() = runtime.cancelHistoryPrefetch()
+    fun currentHistoryPrefetchAccount() = runtime.currentHistoryPrefetchAccount()
+    suspend fun withHistoryPrefetchClient(
+        account: RemoteActiveAccount, hostId: String, network: RemotePrefetchNetwork,
+        stillCurrent: () -> Boolean, read: suspend (RemoteRpcChannel, () -> Boolean) -> Unit,
+    ) = runtime.withHistoryPrefetchClient(account, hostId, network, stillCurrent, read)
     private val registration = HostRegistrationStandby {
         if (androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
             RemoteHostStandbyService.requestStart(context)

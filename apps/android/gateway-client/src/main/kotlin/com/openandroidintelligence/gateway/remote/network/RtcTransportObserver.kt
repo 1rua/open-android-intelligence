@@ -20,6 +20,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 
+internal const val RTC_ROUTE_TIMEOUT_MILLIS = 5_000L
+
 /** 将 ICE 通知移出原生回调线程，并合并查询期间到达的刷新请求。 */
 internal class RtcTransportObserver(
     scope: CoroutineScope,
@@ -65,7 +67,7 @@ internal class RtcTransportObserver(
         if (!dispatched) dispatchPending.set(false)
     }
 
-    suspend fun selectedTransport(): String = withTimeout(5_000) {
+    suspend fun selectedTransport(): String = withTimeout(RTC_ROUTE_TIMEOUT_MILLIS) {
         // 主动选路与后台刷新共用查询顺序，防止旧结果晚于新结果回填。
         statsRequest.withLock {
             if (boundary.isClosed) throw RemoteRpcException("RTC_CLOSED")

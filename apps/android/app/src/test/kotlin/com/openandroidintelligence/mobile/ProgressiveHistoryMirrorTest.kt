@@ -1,0 +1,360 @@
+package com.openandroidintelligence.mobile
+
+import android.app.Application
+import android.database.sqlite.SQLiteDatabase
+import androidx.test.core.app.ApplicationProvider
+import com.openandroidintelligence.conversation.model.*
+import com.openandroidintelligence.conversation.ports.*
+import com.openandroidintelligence.conversation.state.WorkbenchCheckpoint
+import com.openandroidintelligence.encrypted.store.AesGcmKeyProvider
+import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.mobile.conversations.EncryptedConversationMirror
+import com.openandroidintelligence.mobile.conversations.HotSwappableConversationRepository
+import com.openandroidintelligence.mobile.conversations.MirroredConversationRepository
+import com.openandroidintelligence.mobile.conversations.OfflineMirrorRepository
+import com.openandroidintelligence.mobile.conversations.SqliteConversationRecords
+import java.io.File
+import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = Application::class)
+class ProgressiveHistoryMirrorTest {
+    @Test fun recentAndOlderPagesSurviveReopenWithoutReadingTheGenericTimeline() = runBlocking {
+        val host = HistoryHost()
+        withMirror("reopen") { mirror ->
+            val repository = MirroredConversationRepository(host, mirror)
+            assertEquals(listOf("recent-question", "recent-reply"), repository.readRecentHistory(SESSION).ids())
+            assertEquals(0, host.olderReads)
+        }
+        withMirror("reopen") { mirror ->
+            val cached = mirror.progressiveHistory.loadRecentWindow(SESSION, online = true)!!
+            assertTrue(cached.hasRecentHistory)
+            assertFalse(cached.hasCompleteHistory)
+            assertEquals("recent-question", cached.recentTurnStartId)
+            assertNull(OfflineMirrorRepository(mirror).readRecentHistory(SESSION).nextCursor)
+            val repository = MirroredConversationRepository(host, mirror)
+            val older = repository.readOlderHistory(SESSION, cached.nextCursor!!)
+            assertEquals(listOf("older-question", "older-reply"), older.ids())
+            assertTrue(older.hasCompleteHistory)
+        }
+        withMirror("reopen") { mirror ->
+            val offline = OfflineMirrorRepository(mirror)
+            val recent = offline.readRecentHistory(SESSION)
+            assertEquals(listOf("recent-question", "recent-reply"), recent.ids())
+            val older = offline.readOlderHistory(SESSION, recent.nextCursor!!)
+            assertEquals(listOf("older-question", "older-reply"), older.ids())
+            assertNull(older.nextCursor)
+            assertEquals(1, host.recentReads)
+            assertEquals(1, host.olderReads)
+        }
+    }
+
+    @Test fun refreshWithANewRevisionKeepsOfflineRowsAndDoesNotInventCoverage() = runBlocking {
+        val initial = HistoryHost()
+        withMirror("new-revision") { mirror ->
+            val original = MirroredConversationRepository(initial, mirror)
+            val cached = original.readRecentHistory(SESSION)
+            original.readOlderHistory(SESSION, cached.nextCursor!!)
+            assertTrue(mirror.loadTimeline(SESSION)!!.hasCompleteHistory)
+
+            val next = recentPage().copy(messages = recentPage().messages + row("new-reply", 5),
+                snapshotRevision = 21, nextCursor = "new-older")
+            val refreshed = MirroredConversationRepository(HistoryHost(recent = { next }), mirror).readRecentHistory(SESSION)
+            assertEquals("new-older", refreshed.nextCursor)
+            assertFalse(refreshed.hasCompleteHistory)
+            assertEquals(listOf("older-question", "older-reply", "recent-question", "recent-reply", "new-reply"), mirror.loadTimeline(SESSION)!!.ids())
+            val offline = OfflineMirrorRepository(mirror)
+            val offlineOlder = offline.readOlderHistory(SESSION, offline.readRecentHistory(SESSION).nextCursor!!)
+            assertEquals(listOf("older-question", "older-reply"), offlineOlder.ids())
+            assertFalse(offlineOlder.hasCompleteHistory)
+        }
+    }
+
+    @Test fun disjointRefreshKeepsEarlierHistoryReadableAfterReopen() = runBlocking {
+        withMirror("disjoint-refresh") { mirror ->
+            cacheHistoryFromStart(mirror)
+            val refreshed = MirroredConversationRepository(HistoryHost(recent = { advancedRecentPage() }), mirror)
+                .readRecentHistory(SESSION)
+            assertEquals(listOf("new-question", "new-reply"), refreshed.ids())
+            assertEquals("new-older", refreshed.nextCursor)
+            assertFalse(refreshed.hasCompleteHistory)
+        }
+        withMirror("disjoint-refresh") { mirror ->
+            val offline = OfflineMirrorRepository(mirror)
+            val recent = offline.readRecentHistory(SESSION)
+            assertEquals(listOf("new-question", "new-reply"), recent.ids())
+            assertFalse(recent.hasCompleteHistory)
+            assertTrue(mirror.loadTimeline(SESSION)!!.ids().contains("older-question"))
+            assertNotNull("离线最近窗口应能续读旧区段", recent.nextCursor)
+            val earlier = offline.readOlderHistory(SESSION, requireNotNull(recent.nextCursor))
+            assertEquals(listOf("older-question", "older-reply", "recent-question", "recent-reply"), earlier.ids())
+            assertFalse(earlier.hasCompleteHistory)
+            assertNull(earlier.nextCursor)
+        }
+    }
+
+    @Test fun onlineContinuationFillsTheGapWithoutOverwritingCachedBody() = runBlocking {
+        val host = HistoryHost(recent = { advancedRecentPage() }, older = ::bridgePage)
+        withMirror("bridge-gap") { mirror ->
+            cacheHistoryFromStart(mirror)
+            val online = MirroredConversationRepository(host, mirror)
+            val offline = OfflineMirrorRepository(mirror)
+            assertEquals("new-older", online.readRecentHistory(SESSION).nextCursor)
+            val cached = offline.readRecentHistory(SESSION)
+            val middle = online.readOlderHistory(SESSION, requireNotNull(cached.nextCursor))
+            assertEquals(listOf("middle-question", "middle-reply"), middle.ids())
+            assertFalse(middle.hasCompleteHistory)
+
+            val offlineMiddle = offline.readOlderHistory(SESSION, requireNotNull(offline.readRecentHistory(SESSION).nextCursor))
+            assertEquals(middle.ids(), offlineMiddle.ids())
+            val offlinePastGap = offline.readOlderHistory(SESSION, requireNotNull(offlineMiddle.nextCursor))
+            assertEquals(listOf("older-question", "older-reply", "recent-question", "recent-reply"), offlinePastGap.ids())
+            assertFalse(offlinePastGap.hasCompleteHistory)
+            assertNull(offlinePastGap.nextCursor)
+
+            val completed = online.readOlderHistory(SESSION, requireNotNull(middle.nextCursor))
+            assertTrue(completed.hasCompleteHistory)
+            assertEquals(2, host.olderReads)
+        }
+        withMirror("bridge-gap") { mirror ->
+            val offline = OfflineMirrorRepository(mirror)
+            val recent = offline.readRecentHistory(SESSION)
+            val earlier = offline.readOlderHistory(SESSION, requireNotNull(recent.nextCursor))
+            assertEquals(listOf("older-question", "older-reply", "recent-question", "recent-reply",
+                "gap-question", "gap-reply", "middle-question", "middle-reply"), earlier.ids())
+            assertEquals(listOf(MessagePart.Text("older-reply")), earlier.messages.single { it.id == "older-reply" }.parts)
+            assertTrue(earlier.hasCompleteHistory)
+            assertNull(earlier.nextCursor)
+        }
+    }
+
+    @Test fun recentWindowDoesNotDecryptOlderIndexedBody() = runBlocking {
+        withMirror("indexed-read") { mirror ->
+            val repository = MirroredConversationRepository(HistoryHost(), mirror)
+            val recent = repository.readRecentHistory(SESSION)
+            repository.readOlderHistory(SESSION, recent.nextCursor!!)
+        }
+        damageStoredBody("indexed-read", "older-question")
+        withMirror("indexed-read") { mirror ->
+            val offline = OfflineMirrorRepository(mirror)
+            val recent = offline.readRecentHistory(SESSION)
+            assertEquals(listOf("recent-question", "recent-reply"), recent.ids())
+            val error = runCatching { offline.readOlderHistory(SESSION, recent.nextCursor!!) }.exceptionOrNull()
+            assertTrue(error is LocalTimelineCorruptionException)
+        }
+    }
+
+    @Test fun checkpointReopensRecentTurnAndAllowsLoadingPreviouslyExpandedRows() = runBlocking {
+        val earlier = earlierPage().messages
+        val latest = recentPage().copy(messages = earlier + recentPage().messages, nextCursor = null,
+            hasCompleteHistory = true, earlierTurnStartIds = listOf("older-question"))
+        withMirror("checkpoint-window") { mirror ->
+            val repository = MirroredConversationRepository(HistoryHost(recent = { latest }), mirror)
+            repository.readRecentHistory(SESSION)
+            mirror.saveCheckpoint(WorkbenchCheckpoint(emptyList(), SESSION, "Cached session", latest.messages,
+                latest.messages.associate { it.id to 42L }, "draft", 1L, emptyList(), null, emptySet(), emptySet()))
+        }
+        withMirror("checkpoint-window") { mirror ->
+            val checkpoint = mirror.load()!!
+            assertEquals(listOf("recent-question", "recent-reply"), checkpoint.messages.map { it.id })
+            assertEquals("draft", checkpoint.draft)
+            assertFalse("older-question" in checkpoint.revisions)
+            assertEquals(listOf("older-question", "older-reply", "recent-question", "recent-reply"), mirror.loadRecentTimeline(SESSION)!!.ids())
+        }
+    }
+
+    @Test fun lateReadFromPreviousOnlineAttachmentCannotCommit() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val host = HistoryHost(recent = { entered.complete(Unit); release.await(); recentPage() })
+        withMirror("replaced") { mirror ->
+            val scope = CoroutineScope(coroutineContext + SupervisorJob())
+            try {
+                val repository = HotSwappableConversationRepository(OfflineMirrorRepository(mirror), scope)
+                val online = MirroredConversationRepository(host, mirror)
+                repository.attachOnline(online)
+                val late = async { runCatching { repository.readRecentHistory(SESSION) }.exceptionOrNull() }
+                entered.await()
+                repository.detachOnline()
+                repository.attachOnline(online)
+                release.complete(Unit)
+                assertTrue(late.await() is CancellationException)
+                assertNull(mirror.loadRecentTimeline(SESSION))
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test fun prefetchFreshnessAndSummaryRollBackWithTheWindow() = runBlocking {
+        val summary = ConversationSummary(ConversationId(SESSION), "Cached session", 42)
+        withMirror("prefetch-atomic") { mirror ->
+            var qualificationChecks = 0
+            assertFalse(mirror.commitPrefetchedRecent(summary, recentPage()) { ++qualificationChecks == 1 })
+            assertFalse(mirror.isPrefetchCurrent(SESSION, summary.updatedAt))
+            assertNull(mirror.loadRecentTimeline(SESSION))
+            assertNull(mirror.loadConversations())
+            assertTrue(mirror.commitPrefetchedRecent(summary, recentPage()) { true })
+            assertFalse(mirror.commitPrefetchedRecent(summary.copy(updatedAt = 41), recentPage()) { true })
+        }
+        withMirror("prefetch-atomic") { mirror ->
+            assertTrue(mirror.isPrefetchCurrent(SESSION, summary.updatedAt))
+            assertEquals(listOf(summary), mirror.loadConversations()!!.conversations)
+            assertEquals(listOf("recent-question", "recent-reply"), mirror.loadRecentTimeline(SESSION)!!.ids())
+            mirror.deleteConversationDurably(SESSION)
+            assertFalse(mirror.commitPrefetchedRecent(summary.copy(updatedAt = 50), recentPage()) { true })
+            assertFalse(mirror.isPrefetchCurrent(SESSION, 42))
+            assertNull(mirror.loadRecentTimeline(SESSION))
+        }
+    }
+
+    @Test fun olderHistoryKeepsLiveBodyAndHonorsDeletionAndRetraction() = runBlocking {
+        val candidate = row("recent-reply", 4).copy(state = "STREAMING", contentRevision = 100)
+        val older = earlierPage().copy(messages = earlierPage().messages + candidate + row("hidden-reply", 2))
+        withMirror("older-fences") { mirror ->
+            val repository = MirroredConversationRepository(HistoryHost(older = { older }), mirror)
+            val recent = repository.readRecentHistory(SESSION)
+            val final = candidate.copy(parts = listOf(MessagePart.Text("Live reply")), state = "CONFIRMED", contentRevision = 8)
+            mirror.applyAndCommit(VerifiedConversationEvent.TimelineUpsert("live", 4, 8, final))
+            mirror.applyAndCommit(VerifiedConversationEvent.TimelineTombstoned("deleted", 5, "older-reply", 9, ConversationId(SESSION)))
+            mirror.applyAndCommit(VerifiedConversationEvent.TimelineTombstoned("withdrawn", 5, "hidden-reply", 10,
+                ConversationId(SESSION), projectionOnly = true))
+
+            val result = repository.readOlderHistory(SESSION, recent.nextCursor!!)
+            assertEquals(listOf("older-question", "recent-reply"), result.ids())
+            assertEquals(final.parts, result.messages.last().parts)
+            assertEquals("CONFIRMED", result.messages.last().state)
+        }
+    }
+
+    @Test fun prefetchLocalRevisionsCannotOverrideForegroundBodyOrSendOriginal() = runBlocking {
+        withMirror("prefetch-versions") { mirror ->
+            val question = row("recent-question", 3).copy(clientMessageId = ClientMessageId("client"))
+            val attachment = MessagePart.Attachment(AttachmentDraftId("file"), "original.txt", "text/plain")
+            val atom = LocalSendAtom(ConversationId(SESSION), question.clientMessageId!!, listOf(attachment), 3,
+                bodyOrigin = MessageBodyOrigin.LOCAL_SUBMISSION)
+                .identified(question.id, null)
+            mirror.saveSendAtomsDurably(SESSION, listOf(atom))
+            val durableReply = row("recent-reply", 4).copy(contentRevision = 8, parts = listOf(MessagePart.Text("Verified reply")))
+            mirror.applyAndCommit(VerifiedConversationEvent.TimelineUpsert("live", 4, 8, durableReply))
+            val backdrop = recentPage().copy(messages = listOf(question.copy(contentRevision = 500),
+                durableReply.copy(parts = listOf(MessagePart.Text("Stale copy")), contentRevision = 501)),
+                projectionRetractions = mapOf(durableReply.id to 600))
+            val summary = ConversationSummary(ConversationId(SESSION), "Cached session", 42)
+            assertTrue(mirror.commitPrefetchedRecent(summary, backdrop) { true })
+            val original = mirror.loadTimeline(SESSION)!!.messages.associateBy { it.id }
+            assertEquals(durableReply.parts, original.getValue(durableReply.id).parts)
+            assertEquals(listOf(attachment), original.getValue(question.id).parts)
+            assertEquals(atom.messageId, mirror.loadSendAtoms(SESSION).single().messageId)
+        }
+    }
+
+    private fun damageStoredBody(label: String, messageId: String) {
+        val scope = scope(label)
+        val partition = "conversation-mirror-v1:" + Json.canonical(Json.of(listOf(scope.profileId, scope.gatewayId, scope.accountId, scope.installId)))
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val dbFile = File(app.noBackupFilesDir, "conversation-mirror/${SqliteConversationRecords.digest(partition)}/mirror-v1.db")
+        val key = SqliteConversationRecords.digest("message-record:$SESSION:$messageId")
+        SQLiteDatabase.openDatabase(dbFile.path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+            // 模拟指定旧记录的密文损坏，首屏仍应正常读取其他记录。
+            db.execSQL("UPDATE records SET payload=zeroblob(length(payload)) WHERE lookup_key=?", arrayOf(key))
+        }
+    }
+
+    private suspend fun cacheHistoryFromStart(mirror: EncryptedConversationMirror) {
+        val online = MirroredConversationRepository(HistoryHost(), mirror)
+        val recent = online.readRecentHistory(SESSION)
+        assertTrue(online.readOlderHistory(SESSION, requireNotNull(recent.nextCursor)).hasCompleteHistory)
+    }
+
+    private suspend fun withMirror(label: String, test: suspend (EncryptedConversationMirror) -> Unit) {
+        val mirror = EncryptedConversationMirror(ApplicationProvider.getApplicationContext<Application>(), scope(label), key)
+        try {
+            test(mirror)
+        } finally {
+            mirror.closeStore()
+        }
+    }
+
+    private fun scope(label: String) = ConversationScope("progressive-$label", "gateway", "account", "installation")
+
+    private class HistoryHost(
+        private val recent: suspend () -> TimelinePage = { recentPage() },
+        private val older: suspend (String) -> TimelinePage = {
+            assertEquals("older", it)
+            earlierPage()
+        },
+    ) : ConversationRepository, GenerationTracker, StreamHealthSource {
+        var recentReads = 0
+        var olderReads = 0
+        override val generationId = MutableStateFlow<String?>(null)
+        override val streamHealth = flowOf(StreamHealth.LIVE)
+        override suspend fun readRecentHistory(conversationId: String): TimelinePage {
+            recentReads++
+            return recent()
+        }
+
+        override suspend fun readOlderHistory(conversationId: String, cursor: String): TimelinePage {
+            olderReads++
+            return older(cursor)
+        }
+
+        override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage = error("UNEXPECTED_TIMELINE")
+        override suspend fun listConversations(scope: ConversationScope, page: PageRequest) = ConversationPage(emptyList(), null)
+        override suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation = error("UNEXPECTED_CREATE")
+        override suspend fun submitBatch(batch: MessageBatch): BatchAcceptance = error("UNEXPECTED_SUBMIT")
+        override suspend fun submitMessage(message: OutgoingMessage): MessageAcceptance = error("UNEXPECTED_SUBMIT")
+        override fun observeEvents(scope: ConversationScope) = emptyFlow<VerifiedConversationEvent>()
+        override suspend fun cancelGeneration(generationId: String, requestId: String) = CancelGenerationResult(CancelGenerationOutcome.UNSUPPORTED)
+    }
+
+    private companion object {
+        const val SESSION = "session"
+        val key = object : AesGcmKeyProvider {
+            override fun getOrCreate() = SecretKeySpec(ByteArray(32) { 42 }, "AES")
+            override fun delete() = Unit
+        }
+
+        fun TimelinePage.ids() = messages.map { it.id }
+
+        fun recentPage() = TimelinePage(listOf(row("recent-question", 3), row("recent-reply", 4)), "older", 20,
+            hasCompleteHistory = false, hasRecentHistory = true, recentTurnStartId = "recent-question")
+
+        fun advancedRecentPage() = TimelinePage(listOf(row("new-question", 9), row("new-reply", 10)), "new-older", 21,
+            hasCompleteHistory = false, hasRecentHistory = true, recentTurnStartId = "new-question")
+
+        fun bridgePage(cursor: String): TimelinePage = when (cursor) {
+            "new-older" -> TimelinePage(listOf(row("middle-question", 7), row("middle-reply", 8)), "gap", 21,
+                hasCompleteHistory = false)
+            "gap" -> {
+                val staleReply = row("older-reply", 2).copy(parts = listOf(MessagePart.Text("stale")), contentRevision = 100)
+                val rows = listOf(row("older-question", 1), staleReply) + recentPage().messages +
+                    listOf(row("gap-question", 5), row("gap-reply", 6))
+                TimelinePage(rows, null, 21)
+            }
+            else -> error("UNEXPECTED_CURSOR")
+        }
+
+        fun earlierPage() = TimelinePage(listOf(row("older-question", 1), row("older-reply", 2)), null, 20)
+
+        fun row(id: String, timestamp: Long) = TimelineMessage(
+            id, if (id.endsWith("question")) "user" else "assistant", listOf(MessagePart.Text(id)), timestamp,
+            conversationId = ConversationId(SESSION), bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE,
+        )
+    }
+}

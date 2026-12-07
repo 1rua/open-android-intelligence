@@ -35,6 +35,19 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class HarnessGenerationHistoryTest {
+    @Test fun `DSH 使用真实分页请求打开最新轮次并按边界续拉`() = runTest {
+        val host = Host()
+        host.history = { harnessWindowHistory(host.historyRequests.last()) }
+        withRepository(host) { repository ->
+            val recent = repository.readRecentHistory(conversationId)
+            assertEquals(1, host.historyRequests.size)
+            assertEquals(listOf("latest-user", "latest-answer"), recent.messages.map { it.id })
+            val older = repository.readOlderHistory(conversationId, requireNotNull(recent.nextCursor))
+            assertEquals(listOf("previous-user", "previous-answer"), older.messages.map { it.id })
+            assertTrue(older.hasCompleteHistory)
+        }
+    }
+
     @Test fun `首屏缺少活动信息时保留运行态而宿主确认空闲后清除旧身份`() = runTest {
         val host = Host()
         withRepository(host) { repository ->
@@ -400,6 +413,7 @@ class HarnessGenerationHistoryTest {
         private lateinit var followId: String
         private lateinit var eventsId: String
         var history: suspend () -> JsonValue = { idlePage(0) }
+        val historyRequests = mutableListOf<JsonValue>()
         var openFailure: RemoteRpcException? = null
         var beforeFollowOpenReply: suspend () -> Unit = {}
         var promptTurn: String? = null
@@ -424,6 +438,7 @@ class HarnessGenerationHistoryTest {
             return when (val endpoint = params.text("endpoint")) {
                 "session/page" -> {
                     assertEquals(sessionId, request.at("address")?.text("sessionId"))
+                    historyRequests += request
                     history()
                 }
                 "session/prompt" -> {

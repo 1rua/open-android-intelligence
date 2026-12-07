@@ -21,7 +21,7 @@ internal suspend fun AwaitableWorkbenchPersistence.loadHistoryTimeline(
     dispatcher: CoroutineDispatcher,
     canReadRemote: () -> Boolean,
 ): TimelinePage? = try {
-    withContext(dispatcher) { loadTimeline(conversationId) }
+    withContext(dispatcher) { loadRecentTimeline(conversationId) }
 } catch (failure: LocalTimelineCorruptionException) {
     if (!canReadRemote()) throw failure
     GatewayLog.w("OaiWorkbench", "stage=timeline.local_read code=MIRROR_CORRUPTED")

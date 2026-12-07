@@ -11,6 +11,19 @@ import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
 
+/** 事件检查点是 SQLite 值中的不透明身份，不继承旧请求 ID 的路径字母表。 */
+internal fun validEventCheckpoint(value: String): Boolean {
+    if (value.isBlank() || value.any(Char::isISOControl)) return false
+    return try {
+        Charsets.UTF_8.newEncoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+            .encode(java.nio.CharBuffer.wrap(value)).remaining() <= 4096
+    } catch (invalid: java.nio.charset.CharacterCodingException) {
+        android.util.Log.w("ConversationMirror", "MIRROR_CURSOR_ENCODING_INVALID ${invalid.javaClass.simpleName}")
+        false
+    }
+}
+
 internal fun eventConversationId(event: VerifiedConversationEvent): String? = when (event) {
     is VerifiedConversationEvent.TimelineUpsert -> event.message.conversationId?.value
     is VerifiedConversationEvent.TimelineTombstoned -> event.conversationId?.value

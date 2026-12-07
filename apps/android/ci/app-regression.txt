@@ -135,6 +135,9 @@ SettingsLogScreenTest
 SettingsShortcutsTest
 
 [conversations]
+ProgressiveHistoryMirrorTest
+RemoteHistoryPrefetchBatchTest
+RemoteHistoryPrefetchJobTest
 TurnFileChangesMirrorTest
 TurnFileChangesProjectionTest
 EncryptedRemoteAttachmentRecoveryTest

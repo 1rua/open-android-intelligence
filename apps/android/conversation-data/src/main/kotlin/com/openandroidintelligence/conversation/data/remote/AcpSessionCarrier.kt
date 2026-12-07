@@ -34,6 +34,7 @@ import kotlinx.coroutines.sync.withLock
 
 private const val ACP_SELECT_PERMISSION = "dsh/selectPermission"
 private const val ACP_SESSION_LIST_MAX = 100
+private const val ACP_SESSION_OFFSET_MAX = 100_000
 private val unavailableAcpMethods = setOf("METHOD_NOT_ALLOWED", "METHOD_NOT_FOUND")
 private val unsupportedAcpPermission = SessionPermissionState(supported = false)
 
@@ -128,15 +129,28 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
     suspend fun containsSession(workspace: RemoteWorkspace, sessionId: String): Boolean =
         pushSessionRows(workspace).any { it.text("conversationId") == sessionId }
 
-    private suspend fun pushSessionRows(workspace: RemoteWorkspace): List<JsonValue> {
+    private suspend fun pushSessionRows(workspace: RemoteWorkspace): List<JsonValue> =
+        workspaceSessionList(workspace, ACP_SESSION_LIST_MAX).rowsFor(workspace)
+
+    internal suspend fun prefetchDirectoryPage(workspace: RemoteWorkspace, cursor: String?, limit: Int): RemoteSessionPage {
+        val offset = if (cursor == null) 0 else cursor.toIntOrNull()?.takeIf { it in 0..ACP_SESSION_OFFSET_MAX }
+            ?: throw RemoteSessionException("CURSOR_EXPIRED")
+        val result = workspaceSessionList(workspace, limit, offset)
+        val next = (offset + limit).takeIf { it <= ACP_SESSION_OFFSET_MAX && result.flag("hasMore") == true }
+        return RemoteSessionPage(result.rowsFor(workspace).map(::sessionRow), next?.toString())
+    }
+
+    private suspend fun workspaceSessionList(workspace: RemoteWorkspace, limit: Int, offset: Int? = null): JsonValue {
         requireWorkspaceConnection(workspace)
         check(workspace.path.isNotBlank() && workspace.endpoint.key.workspaceId == workspace.path) { "REMOTE_WORKSPACE_MISMATCH" }
-        val result = call("dsh/sessionList", obj("path" to workspace.path, "backend" to backend,
-            "limit" to ACP_SESSION_LIST_MAX, "prewarm" to false))
+        val args = obj("path" to workspace.path, "backend" to backend, "limit" to limit, "prewarm" to false)
+        val params = offset?.let { JsonValue.JObject(args.fields + obj("offset" to it).fields) } ?: args
+        return call("dsh/sessionList", params)
+    }
+
+    private fun JsonValue.rowsFor(workspace: RemoteWorkspace): List<JsonValue> = requiredArray("items").filter { row ->
         // 有些后端由 Host 按请求路径筛选，不返回 cwd。有该字段时应与工作区一致。
-        return result.requiredArray("items").filter { row ->
-            (row.at("cwd") ?: JsonValue.JString(workspace.path)) == JsonValue.JString(workspace.path)
-        }
+        (row.at("cwd") ?: JsonValue.JString(workspace.path)) == JsonValue.JString(workspace.path)
     }
 
     private fun sessionRow(row: JsonValue): RemoteSessionRow = RemoteSessionRow(
@@ -175,7 +189,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
             origin = RemoteHistoryOrigin.ACP_SESSION_HISTORY,
         )
         result.nonBlankText("permissionPreset")?.let { recordPermissionPreset(sessionId, it, readOrder) }
-        return history
+        return history.copy(windowActivity = result.flag("running"))
     }
 
     override suspend fun readQuickControlSnapshot(sessionId: String): SessionQuickControlSnapshot =

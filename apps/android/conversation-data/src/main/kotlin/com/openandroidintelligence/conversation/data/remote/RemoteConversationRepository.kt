@@ -294,17 +294,7 @@ class RemoteConversationRepository(
             result.items.forEach { rows[RemoteLocalIds.encode(it.id)] = it }
         }
         result.items.forEach { mediaSource?.confirmSession(it.id) }
-        return ConversationPage(
-            result.items.map {
-                ConversationSummary(
-                    ConversationId(RemoteLocalIds.encode(it.id)),
-                    ContextInjectionFilter.sanitizeTitleText(it.title),
-                    it.updatedAt,
-                    it.archived,
-                )
-            },
-            result.nextCursor,
-        )
+        return result.toConversationPage()
     }
     override suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation {
         current()
@@ -336,6 +326,12 @@ class RemoteConversationRepository(
     override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage =
         loadTimeline(conversationId, page, notifySnapshot = true).first
 
+    private val historyWindows by lazy { RemoteHistoryWindows(carrier, workspace.endpoint.key.workspaceId) }
+    override suspend fun readRecentHistory(conversationId: String): TimelinePage =
+        loadTimeline(conversationId, PageRequest(), notifySnapshot = true, historyWindows::recent).first
+    override suspend fun readOlderHistory(conversationId: String, cursor: String): TimelinePage =
+        loadTimeline(conversationId, PageRequest(cursor), notifySnapshot = false) { historyWindows.older(it, cursor) }.first
+
     /** 仅拉取并合并第 1 页权威快照，供通知对账器读取远端活跃轮次、元数据确定性与最新消息。 */
     suspend fun fetchReconciliationSnapshot(conversationId: String): RemoteReconciliationSnapshot =
         loadTimeline(conversationId, PageRequest(), notifySnapshot = false).second
@@ -344,17 +340,17 @@ class RemoteConversationRepository(
         conversationId: String,
         page: PageRequest,
         notifySnapshot: Boolean,
+        read: suspend (String) -> RemoteHistoryPage = { carrier.readTimelineHistory(it, page) },
     ): Pair<TimelinePage, RemoteReconciliationSnapshot> {
         current()
-        ensureFollow(conversationId, allowHistoryWithoutFollow = carrier.canReadHistoryAfterOwnershipDenied)
-        val firstPage = page.cursor == null
-        val shouldNotify = notifySnapshot && firstPage && carrier.backend in setOf("harness", "codex")
+        ensureHistoryFollow(conversationId, page.cursor, notifySnapshot)
+        val shouldNotify = notifySnapshot && page.cursor == null && carrier.backend in setOf("harness", "codex")
         // 身份围栏必须在远端历史读取前捕获，防止在途的旧快照覆盖更新的状态。
         val prepared = if (shouldNotify) prepareTimelineSnapshot?.invoke(workspace.endpoint.key, conversationId) else null
         val mediaRead = mediaSource?.beginHistoryRead()
         val target = projection(conversationId)
         val idleRead = synchronized(target) { target.idleHistory.begin(page.cursor, target.generationId, target.generationState) }
-        val history = carrier.readTimelineHistory(RemoteLocalIds.decode(conversationId), page)
+        val history = read(RemoteLocalIds.decode(conversationId))
         current()
         if (!history.historyAvailable) throw RemoteSessionException("REMOTE_HISTORY_NOT_RETURNED")
         val candidates = history.codexArchiveFallbackRecords.keys.mapNotNull(history::codexArchiveFallbackMessageId).toSet()
@@ -391,6 +387,10 @@ class RemoteConversationRepository(
     fun bindCodexArchiveEvidence(reader: suspend (String, Set<String>) -> CodexArchiveEvidence) {
         check(codexArchiveEvidence == null) { "REMOTE_CODEX_ARCHIVE_EVIDENCE_ALREADY_BOUND" }
         codexArchiveEvidence = reader
+    }
+
+    private suspend fun ensureHistoryFollow(id: String, cursor: String?, legacyRead: Boolean) {
+        if (cursor == null || legacyRead) ensureFollow(id, carrier.canReadHistoryAfterOwnershipDenied)
     }
 
     private suspend fun ensureFollow(id: String, allowHistoryWithoutFollow: Boolean = false) {
