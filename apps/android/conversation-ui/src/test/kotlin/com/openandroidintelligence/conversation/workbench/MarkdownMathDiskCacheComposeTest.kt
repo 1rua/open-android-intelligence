@@ -25,6 +25,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Before
@@ -169,6 +171,49 @@ class MarkdownMathDiskCacheComposeTest {
         compose.onNodeWithTag(MARKDOWN_MATH_INLINE_TAG, useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithTag(MARKDOWN_MATH_FALLBACK_TAG).assertDoesNotExist()
         assertEquals("命中磁盘恢复时不应触发实时渲染", 0, liveRenderCalls.get())
+    }
+
+    @Test
+    fun lateSizeIndexPreloadRecompositionSnapsPlaceholderHeightBeforeBitmapCompletes() {
+        val blockGate = CompletableDeferred<MathRenderOutcome.Ready?>()
+        val expectedBlockSize = IntSize(180, 120)
+        val indexRevision = MutableStateFlow(0)
+        var indexLoaded = false
+        val delayedIndexRenderer = object : MathFormulaRenderer {
+            override fun cached(key: MarkdownMathRenderKey): MathRenderOutcome? = null
+            override fun cachedDisplaySize(key: MarkdownMathRenderKey): IntSize? =
+                if (indexLoaded) expectedBlockSize else null
+            override val sizeIndexRevision: StateFlow<Int> = indexRevision
+            override val supportsDiskRestore: Boolean = true
+            override suspend fun restorePersisted(key: MarkdownMathRenderKey): MathRenderOutcome.Ready? = blockGate.await()
+            override suspend fun render(request: MathRenderRequest): MathRenderOutcome = MathRenderOutcome.Unavailable
+        }
+
+        compose.setContent {
+            MaterialTheme {
+                CompositionLocalProvider(LocalMathFormulaRenderer provides delayedIndexRenderer) {
+                    MarkdownMathBlock(latex = "\\sum_{k=1}^{n} k^2", isStreaming = false, isComplete = true)
+                }
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag(MARKDOWN_MATH_FALLBACK_TAG).assertDoesNotExist()
+
+        // 模拟冷启动首帧之后后台 sizes.idx 才预加载完毕：位图未返回前即应重组对齐到精确逻辑高度
+        compose.runOnIdle {
+            indexLoaded = true
+            indexRevision.value = 1
+        }
+        compose.waitForIdle()
+        val snappedBounds = compose.onNodeWithTag(MARKDOWN_MATH_BLOCK_TAG).getUnclippedBoundsInRoot()
+
+        blockGate.complete(MathRenderOutcome.Ready(sampleImageBitmap(expectedBlockSize.width, expectedBlockSize.height), expectedBlockSize))
+        compose.waitForIdle()
+        val renderedBounds = compose.onNodeWithTag(MARKDOWN_MATH_BLOCK_TAG).getUnclippedBoundsInRoot()
+        val snappedHeight = snappedBounds.bottom.value - snappedBounds.top.value
+        val renderedHeight = renderedBounds.bottom.value - renderedBounds.top.value
+        assertEquals("索引晚到触发重组后高度应与最终位图完全一致", renderedHeight, snappedHeight, 0.5f)
+        compose.onNodeWithTag(MARKDOWN_MATH_RENDERED_TAG).assertIsDisplayed()
     }
 
     @Test

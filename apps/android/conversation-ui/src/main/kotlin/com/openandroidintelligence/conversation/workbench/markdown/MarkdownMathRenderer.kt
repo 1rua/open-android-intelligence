@@ -8,6 +8,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -37,6 +38,7 @@ sealed interface MathRenderOutcome {
 interface MathFormulaRenderer {
     fun cached(key: MarkdownMathRenderKey): MathRenderOutcome?
     fun cachedDisplaySize(key: MarkdownMathRenderKey): IntSize? = null
+    val sizeIndexRevision: StateFlow<Int>? get() = null
     val supportsDiskRestore: Boolean get() = false
     suspend fun restorePersisted(key: MarkdownMathRenderKey): MathRenderOutcome.Ready? = null
     suspend fun render(request: MathRenderRequest): MathRenderOutcome
@@ -167,6 +169,8 @@ internal class QueuedMathFormulaRenderer(
 
     override fun cachedDisplaySize(key: MarkdownMathRenderKey): IntSize? =
         (cache.get(key) as? MathRenderOutcome.Ready)?.size ?: diskBridge?.cachedDisplaySize(key)
+
+    override val sizeIndexRevision: StateFlow<Int>? get() = diskBridge?.sizeIndexRevision
 
     override val supportsDiskRestore: Boolean get() = diskBridge != null
 

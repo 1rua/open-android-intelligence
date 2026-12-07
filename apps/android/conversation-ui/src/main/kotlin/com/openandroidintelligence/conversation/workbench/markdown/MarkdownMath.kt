@@ -15,6 +15,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -269,32 +270,15 @@ internal fun computeBlockMathContentBounds(
 
 @Composable
 private fun RenderedBlockMathImage(
-    latex: String,
-    ready: MathRenderOutcome.Ready,
-    density: Density,
-    viewportWidth: Dp,
-    scrollState: ScrollState,
+    latex: String, ready: MathRenderOutcome.Ready, density: Density, viewportWidth: Dp, scrollState: ScrollState,
 ) {
     val widthDp = with(density) { ready.size.width.toDp() }
     val heightDp = with(density) { ready.size.height.toDp() }
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(scrollState),
-    ) {
-        Box(
-            modifier = Modifier
-                .widthIn(min = viewportWidth)
-                .height(heightDp),
-            contentAlignment = Alignment.Center,
-        ) {
+    Box(modifier = Modifier.fillMaxWidth().horizontalScroll(scrollState)) {
+        Box(modifier = Modifier.widthIn(min = viewportWidth).height(heightDp), contentAlignment = Alignment.Center) {
             Image(
-                bitmap = ready.bitmap,
-                contentDescription = latex,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .size(widthDp, heightDp)
-                    .testTag(MARKDOWN_MATH_RENDERED_TAG),
+                bitmap = ready.bitmap, contentDescription = latex, contentScale = ContentScale.Fit,
+                modifier = Modifier.size(widthDp, heightDp).testTag(MARKDOWN_MATH_RENDERED_TAG),
             )
         }
     }
@@ -389,7 +373,17 @@ private fun rememberRenderedMathState(
         diskChecked = true
     }
     val outcome = cached ?: rendered
-    return RenderedMathState(outcome, outcome == null && !diskChecked, renderer.cachedDisplaySize(request.key))
+    val restoringFromDisk = outcome == null && !diskChecked
+    val persistedSize = observePersistedDisplaySize(renderer, request.key, restoringFromDisk)
+    return RenderedMathState(outcome, restoringFromDisk, persistedSize)
+}
+
+@Composable
+private fun observePersistedDisplaySize(
+    renderer: MathFormulaRenderer, key: MarkdownMathRenderKey, restoringFromDisk: Boolean,
+): IntSize? {
+    if (restoringFromDisk) renderer.sizeIndexRevision?.collectAsState()?.value
+    return renderer.cachedDisplaySize(key)
 }
 
 private suspend fun resolveMathOutcome(

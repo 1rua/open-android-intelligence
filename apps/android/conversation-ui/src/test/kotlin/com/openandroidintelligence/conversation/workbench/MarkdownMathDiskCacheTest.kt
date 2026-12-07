@@ -275,7 +275,65 @@ class MarkdownMathDiskCacheTest {
 
         val coldDisk = FileMathFormulaDiskCache(cacheDir)
         coldDisk.preloadSizeIndex()
-        assertEquals("冷启预加载 sizes.idx 后应同步得到精确逻辑尺寸", IntSize(240, 80), coldDisk.cachedDisplaySize(keys[3]))
+        // 两进程交错写入且仍存活于目录中的条目都必须保留在 sizes.idx 中，不得被后写进程整表覆盖丢失
+        assertNull("已被淘汰的最旧条目不应留在尺寸索引中", coldDisk.cachedDisplaySize(keys[0]))
+        assertEquals("数字助手进程写入的存活条目尺寸应保留", IntSize(160, 56), coldDisk.cachedDisplaySize(keys[1]))
+        assertEquals("主进程写入的存活条目尺寸应保留", IntSize(200, 68), coldDisk.cachedDisplaySize(keys[2]))
+        assertEquals("末写条目尺寸应保留", IntSize(240, 80), coldDisk.cachedDisplaySize(keys[3]))
+    }
+
+    @Test
+    fun closedBridgeWithSharedScopeRejectsSubsequentReadsAndWrites() = runBlocking {
+        val sharedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val readCalls = AtomicInteger(0)
+        val writeCalls = AtomicInteger(0)
+        val spyDisk = object : MathFormulaDiskCache {
+            override fun read(key: MarkdownMathRenderKey): PersistedMathBitmap? {
+                readCalls.incrementAndGet()
+                return PersistedMathBitmap(sampleImageBitmap(), IntSize(40, 20))
+            }
+
+            override fun write(key: MarkdownMathRenderKey, bitmap: ImageBitmap, displaySize: IntSize) {
+                writeCalls.incrementAndGet()
+            }
+
+            override fun clear() = Unit
+        }
+        try {
+            val bridge = MathDiskCacheBridge(spyDisk, Dispatchers.IO, externalScope = sharedScope)
+            bridge.closeIfOwned()
+            val result = withTimeout(1_000L) { bridge.readDedup(testKey("after_close")) }
+            assertNull("关闭后的桥接器即使共用外部作用域也不得发起新读等待", result)
+            bridge.persistAsync(testKey("after_close"), sampleImageBitmap(), IntSize(40, 20))
+            sharedScope.coroutineContext[Job]?.children?.toList()?.forEach { it.join() }
+            assertEquals("关闭后不应再触发底层读盘", 0, readCalls.get())
+            assertEquals("关闭后不应再触发底层写盘", 0, writeCalls.get())
+        } finally {
+            sharedScope.cancel()
+        }
+    }
+
+    @Test
+    fun corruptSizeIndexAndUnlistableDirReportErrorsSafely() {
+        val errors = mutableListOf<String>()
+        val disk = FileMathFormulaDiskCache(cacheDir, onError = { event, _ -> errors += event })
+        val indexFile = File(cacheDir, "sizes.idx").apply { writeBytes("bad-size-index-payload".toByteArray()) }
+        disk.preloadSizeIndex()
+        assertFalse("损坏的 sizes.idx 应在目录锁校验后被清理", indexFile.exists())
+
+        val key = testKey("\\pi r^2")
+        disk.write(key, sampleImageBitmap(32, 16), IntSize(96, 36))
+        val cold = FileMathFormulaDiskCache(cacheDir)
+        cold.preloadSizeIndex()
+        assertEquals("清理损坏索引后后续写入应自动重建有效 sizes.idx", IntSize(96, 36), cold.cachedDisplaySize(key))
+        assertTrue("正常恢复流程不应上报索引错误", errors.isEmpty())
+
+        // 当缓存目录被同名普通文件占住导致 listFiles 为 null 时，应显式上报错误而非静默成功
+        val fakeDir = File(cacheDir, "not-dir-quota").apply { writeText("occupied") }
+        val quotaErrors = mutableListOf<String>()
+        val badDisk = FileMathFormulaDiskCache(fakeDir, onError = { event, _ -> quotaErrors += event })
+        badDisk.write(key, sampleImageBitmap(32, 16), IntSize(96, 36))
+        assertTrue("无法写入异常缓存目录时必须上报错误", quotaErrors.isNotEmpty())
     }
 
     @Test
