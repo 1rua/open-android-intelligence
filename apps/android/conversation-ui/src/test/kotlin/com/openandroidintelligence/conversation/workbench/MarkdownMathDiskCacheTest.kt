@@ -165,6 +165,16 @@ class MarkdownMathDiskCacheTest {
         target.writeBytes(fullBytes.copyOf(fullBytes.size - 8))
         assertNull("截断的 PNG 文件必须被校验拒绝", disk.read(truncatedKey))
         assertFalse("截断的缓存文件应被自动删除", target.exists())
+
+        // 篡改头部逻辑尺寸（即便仍在合法范围内）也必须被覆盖头+载荷的 CRC-32 拒绝
+        val tamperedKey = testKey("\\sqrt{x^2+y^2}")
+        disk.write(tamperedKey, sampleImageBitmap(48, 24), IntSize(48, 24))
+        val tamperedFile = File(cacheDir, "${mathDiskCacheKeyHash(tamperedKey)}.omath")
+        val tamperedBytes = tamperedFile.readBytes()
+        tamperedBytes[11] = (tamperedBytes[11].toInt() xor 0x01).toByte()
+        tamperedFile.writeBytes(tamperedBytes)
+        assertNull("头部逻辑尺寸被篡改时必须被 CRC-32 拒绝", disk.read(tamperedKey))
+        assertFalse("头部损坏文件应被自动删除", tamperedFile.exists())
     }
 
     @Test
@@ -190,7 +200,7 @@ class MarkdownMathDiskCacheTest {
         try {
             val probe = FileMathFormulaDiskCache(byteDir)
             probe.write(k1, sampleImageBitmap(48, 24), IntSize(48, 24))
-            val singleFileBytes = byteDir.listFiles()!!.single().length()
+            val singleFileBytes = byteDir.listFiles()!!.first { it.name.endsWith(".omath") }.length()
             probe.clear()
             var byteClock = 2_000_000L
             val tightDisk = FileMathFormulaDiskCache(byteDir, maxEntries = 64, maxBytes = singleFileBytes + 32L, clockMs = { byteClock })
@@ -242,6 +252,61 @@ class MarkdownMathDiskCacheTest {
         )
         val result = withTimeout(2_000L) { bridge.readDedup(testKey("cancelled")) }
         assertNull("作用域已取消时读盘不得挂起，应安全返回 null", result)
+    }
+
+    @Test
+    fun crossProcessQuotaAndPreloadedSizeIndexWorkAcrossIndependentInstances() {
+        var now = 3_000_000L
+        val mainDisk = FileMathFormulaDiskCache(cacheDir, maxEntries = 3, maxBytes = 10L * 1024L * 1024L, clockMs = { now })
+        val assistantDisk = FileMathFormulaDiskCache(cacheDir, maxEntries = 3, maxBytes = 10L * 1024L * 1024L, clockMs = { now })
+        val keys = (1..4).map { testKey("cross_$it") }
+
+        mainDisk.write(keys[0], sampleImageBitmap(32, 16), IntSize(120, 44))
+        now += 60_000L
+        assistantDisk.write(keys[1], sampleImageBitmap(32, 16), IntSize(160, 56))
+        now += 60_000L
+        mainDisk.write(keys[2], sampleImageBitmap(32, 16), IntSize(200, 68))
+        now += 60_000L
+        assistantDisk.write(keys[3], sampleImageBitmap(32, 16), IntSize(240, 80))
+
+        val omathFiles = cacheDir.listFiles()?.filter { it.name.endsWith(".omath") }.orEmpty()
+        assertEquals("双进程合计写入不得超过共享目录条数上限", 3, omathFiles.size)
+        assertNull("最旧条目应被另一进程写入时按全局目录配额淘汰", mainDisk.read(keys[0]))
+
+        val coldDisk = FileMathFormulaDiskCache(cacheDir)
+        coldDisk.preloadSizeIndex()
+        assertEquals("冷启预加载 sizes.idx 后应同步得到精确逻辑尺寸", IntSize(240, 80), coldDisk.cachedDisplaySize(keys[3]))
+    }
+
+    @Test
+    fun disposeUnblocksInFlightBlockedDiskReadImmediately() = runBlocking {
+        val readStarted = CountDownLatch(1)
+        val releaseRead = CountDownLatch(1)
+        val slowDisk = object : MathFormulaDiskCache {
+            override fun read(key: MarkdownMathRenderKey): PersistedMathBitmap? {
+                readStarted.countDown()
+                releaseRead.await(5, TimeUnit.SECONDS)
+                return null
+            }
+
+            override fun write(key: MarkdownMathRenderKey, bitmap: ImageBitmap, displaySize: IntSize) = Unit
+            override fun clear() = Unit
+        }
+        val renderer = QueuedMathFormulaRenderer(
+            cache = MarkdownMathBitmapCache(),
+            driverFactory = { null },
+            diskCache = slowDisk,
+            ioDispatcher = Dispatchers.IO,
+        )
+        try {
+            val pending = async(Dispatchers.Default) { renderer.render(testRequest(testKey("slow_io"))) }
+            assertTrue(readStarted.await(5, TimeUnit.SECONDS))
+            renderer.dispose()
+            val outcome = withTimeout(1_000L) { pending.await() }
+            assertEquals("dispose 时进行中的阻塞读盘应立即释放调用方", MathRenderOutcome.Unavailable, outcome)
+        } finally {
+            releaseRead.countDown()
+        }
     }
 
     @Test

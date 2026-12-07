@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.workbench
 
+import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.RenderProcessGoneDetail
@@ -204,6 +205,7 @@ class MarkdownMathStreamingComposeTest {
             }
         }
         compose.waitUntil(5_000) {
+            shadowOf(Looper.getMainLooper()).idle()
             compose.mainClock.advanceTimeByFrame()
             root.rootView.allViews.filterIsInstance<WebView>().any()
         }

@@ -221,6 +221,7 @@ fun MarkdownMathBlock(
     val cachedSize = remember(legacyKey) { MarkdownMathSizeCache.size(legacyKey) }
     val state = rememberRenderedMathState(request, enabled = shouldRender, debounceStreaming = isStreaming)
     val ready = state.outcome as? MathRenderOutcome.Ready
+    val knownSize = state.persistedDisplaySize ?: cachedSize
     val scrollState = rememberScrollState()
 
     // 外层 BoxWithConstraints 先获取有限视口宽度，避免放入 horizontalScroll 内得到 Infinity。
@@ -234,11 +235,12 @@ fun MarkdownMathBlock(
         } else {
             Modifier
         }
+        val exactHeight = ready != null || (state.restoringFromDisk && knownSize != null)
         Box(
             containerModifier
                 .fillMaxWidth()
                 .testTag(MARKDOWN_MATH_BLOCK_TAG)
-                .then(mathBlockHeightModifier(ready?.size ?: cachedSize, density, exactHeight = ready != null)),
+                .then(mathBlockHeightModifier(ready?.size ?: knownSize, density, exactHeight = exactHeight)),
         ) {
             if (ready != null) {
                 RenderedBlockMathImage(latex, ready, density, viewportWidthDp, scrollState)
@@ -336,7 +338,7 @@ internal fun rememberInlineMath(
         }
     }
     if (!state.restoringFromDisk) return null
-    val placeholderSize = remember(request.key.latex, request.key.fontSizePx) {
+    val placeholderSize = state.persistedDisplaySize ?: remember(request.key.latex, request.key.fontSizePx) {
         MarkdownMathSizeCache.size(MarkdownMathKey(request.key.latex, false, request.key.fontSizePx))
             ?: MarkdownMathSizeCache.estimateInlineSize(latex, request.key.fontSizePx)
     }
@@ -370,13 +372,13 @@ private fun rememberMathRenderRequest(
     }
 }
 
-private data class RenderedMathState(val outcome: MathRenderOutcome?, val restoringFromDisk: Boolean)
+private data class RenderedMathState(val outcome: MathRenderOutcome?, val restoringFromDisk: Boolean, val persistedDisplaySize: IntSize?)
 
 @Composable
 private fun rememberRenderedMathState(
     request: MathRenderRequest, enabled: Boolean, debounceStreaming: Boolean,
 ): RenderedMathState {
-    if (!enabled) return RenderedMathState(outcome = null, restoringFromDisk = false)
+    if (!enabled) return RenderedMathState(outcome = null, restoringFromDisk = false, persistedDisplaySize = null)
     val view = LocalView.current
     val renderer = LocalMathFormulaRenderer.current ?: remember(view) { SharedKaTeXRendererRegistry.forView(view) }
     val cached = renderer.cached(request.key)
@@ -387,7 +389,7 @@ private fun rememberRenderedMathState(
         diskChecked = true
     }
     val outcome = cached ?: rendered
-    return RenderedMathState(outcome = outcome, restoringFromDisk = outcome == null && !diskChecked)
+    return RenderedMathState(outcome, outcome == null && !diskChecked, renderer.cachedDisplaySize(request.key))
 }
 
 private suspend fun resolveMathOutcome(

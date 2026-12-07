@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.workbench
 
+import android.os.Looper
 import android.view.View
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -35,6 +36,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.Implementation
@@ -422,12 +424,14 @@ class MarkdownMathComposeTest {
 
     private fun 等待公式测量超时(root: View) {
         compose.waitUntil(5_000) {
+            shadowOf(Looper.getMainLooper()).idle()
             compose.mainClock.advanceTimeByFrame()
             root.rootView.allViews.filterIsInstance<WebView>().any()
         }
         compose.mainClock.advanceTimeByFrame()
         compose.mainClock.advanceTimeBy(4_100L)
         compose.mainClock.advanceTimeByFrame()
+        shadowOf(Looper.getMainLooper()).idle()
         compose.waitForIdle()
     }
 
@@ -445,6 +449,7 @@ class MarkdownMathComposeTest {
             }
         }
         compose.waitUntil(5_000) {
+            shadowOf(Looper.getMainLooper()).idle()
             compose.mainClock.advanceTimeByFrame()
             compose.onAllNodesWithTag(MARKDOWN_MATH_FALLBACK_TAG).fetchSemanticsNodes().isNotEmpty()
         }

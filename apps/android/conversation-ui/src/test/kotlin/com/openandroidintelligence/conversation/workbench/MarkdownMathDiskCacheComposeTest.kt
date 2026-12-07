@@ -12,6 +12,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
@@ -116,9 +117,13 @@ class MarkdownMathDiskCacheComposeTest {
     fun coldStartDiskRestoreSkipsRawLatexFlashForBothBlockAndInlineMath() {
         val blockGate = CompletableDeferred<MathRenderOutcome.Ready?>()
         val inlineGate = CompletableDeferred<MathRenderOutcome.Ready?>()
+        val expectedBlockSize = IntSize(180, 96)
+        val expectedInlineSize = IntSize(72, 30)
         val liveRenderCalls = AtomicInteger(0)
         val restoringRenderer = object : MathFormulaRenderer {
             override fun cached(key: MarkdownMathRenderKey): MathRenderOutcome? = null
+            override fun cachedDisplaySize(key: MarkdownMathRenderKey): IntSize =
+                if (key.displayMode) expectedBlockSize else expectedInlineSize
             override val supportsDiskRestore: Boolean = true
             override suspend fun restorePersisted(key: MarkdownMathRenderKey): MathRenderOutcome.Ready? =
                 if (key.displayMode) blockGate.await() else inlineGate.await()
@@ -138,18 +143,28 @@ class MarkdownMathDiskCacheComposeTest {
             }
         }
         compose.waitForIdle()
+        val restoringBlockBounds = compose.onNodeWithTag(MARKDOWN_MATH_BLOCK_TAG).getUnclippedBoundsInRoot()
         compose.onNodeWithTag(MARKDOWN_MATH_FALLBACK_TAG).assertDoesNotExist()
-        // 行内公式磁盘恢复期必须以空白占位符隐藏原文，而非直接绘制 LaTeX 源码
+        // 行内公式磁盘恢复期必须以精确逻辑尺寸的空白占位符隐藏原文，而非闪现源码
         val layouts = mutableListOf<TextLayoutResult>()
         compose.onNodeWithText("结果 E=mc^2 成立", useUnmergedTree = true)
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
         assertEquals("行内公式恢复期应占用 1 个内联占位符而不闪现源码", 1, layouts.single().layoutInput.placeholders.size)
+        val restoringInlineWidth = layouts.single().placeholderRects.single()!!.width
         compose.onAllNodesWithTag(MARKDOWN_MATH_INLINE_TAG, useUnmergedTree = true).assertCountEquals(0)
 
-        blockGate.complete(MathRenderOutcome.Ready(sampleImageBitmap(60, 24), IntSize(60, 24)))
-        inlineGate.complete(MathRenderOutcome.Ready(sampleImageBitmap(40, 18), IntSize(40, 18)))
+        blockGate.complete(MathRenderOutcome.Ready(sampleImageBitmap(expectedBlockSize.width, expectedBlockSize.height), expectedBlockSize))
+        inlineGate.complete(MathRenderOutcome.Ready(sampleImageBitmap(expectedInlineSize.width, expectedInlineSize.height), expectedInlineSize))
         compose.waitForIdle()
 
+        val renderedBlockBounds = compose.onNodeWithTag(MARKDOWN_MATH_BLOCK_TAG).getUnclippedBoundsInRoot()
+        val restoringHeight = restoringBlockBounds.bottom.value - restoringBlockBounds.top.value
+        val renderedHeight = renderedBlockBounds.bottom.value - renderedBlockBounds.top.value
+        assertEquals("恢复前后块级高度应完全一致无跳动", restoringHeight, renderedHeight, 0.5f)
+        val renderedLayouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText("结果 E=mc^2 成立", useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(renderedLayouts) }
+        assertEquals("恢复前后行内占位宽度应完全一致无换行跳动", restoringInlineWidth, renderedLayouts.single().placeholderRects.single()!!.width, 1f)
         compose.onNodeWithTag(MARKDOWN_MATH_RENDERED_TAG).assertIsDisplayed()
         compose.onNodeWithTag(MARKDOWN_MATH_INLINE_TAG, useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithTag(MARKDOWN_MATH_FALLBACK_TAG).assertDoesNotExist()

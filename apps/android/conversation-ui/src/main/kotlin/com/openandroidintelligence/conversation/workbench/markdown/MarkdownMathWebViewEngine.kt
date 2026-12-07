@@ -15,6 +15,7 @@ import androidx.compose.ui.unit.IntSize
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.io.File
 import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -71,10 +72,13 @@ internal object SharedKaTeXRendererRegistry {
     private fun ensureDiskCacheLocked(context: Context): FileMathFormulaDiskCache {
         diskCache?.let { return it }
         val appContext = context.applicationContext ?: context
-        // 目录路径延迟到 Dispatchers.IO 读写时解析，确保主线程零磁盘 I/O。
+        // 目录路径延迟到 Dispatchers.IO 读写时解析，同时后台预加载轻量尺寸索引，确保主线程零磁盘 I/O。
         return FileMathFormulaDiskCache(
             directoryProvider = { File(appContext.cacheDir, MATH_DISK_CACHE_SUBDIR) },
-        ).also { diskCache = it }
+        ).also { created ->
+            diskCache = created
+            persistScope.launch { created.preloadSizeIndex() }
+        }
     }
 
     fun disposeAll() {

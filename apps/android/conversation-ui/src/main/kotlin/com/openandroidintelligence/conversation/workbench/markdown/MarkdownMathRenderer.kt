@@ -36,6 +36,7 @@ sealed interface MathRenderOutcome {
 /** 数学公式渲染边界：默认由窗口级单一复用离屏 WebView 实现，测试可按边界注入替身。 */
 interface MathFormulaRenderer {
     fun cached(key: MarkdownMathRenderKey): MathRenderOutcome?
+    fun cachedDisplaySize(key: MarkdownMathRenderKey): IntSize? = null
     val supportsDiskRestore: Boolean get() = false
     suspend fun restorePersisted(key: MarkdownMathRenderKey): MathRenderOutcome.Ready? = null
     suspend fun render(request: MathRenderRequest): MathRenderOutcome
@@ -163,6 +164,9 @@ internal class QueuedMathFormulaRenderer(
     private var disposed = false
 
     override fun cached(key: MarkdownMathRenderKey): MathRenderOutcome? = cache.get(key)
+
+    override fun cachedDisplaySize(key: MarkdownMathRenderKey): IntSize? =
+        (cache.get(key) as? MathRenderOutcome.Ready)?.size ?: diskBridge?.cachedDisplaySize(key)
 
     override val supportsDiskRestore: Boolean get() = diskBridge != null
 
