@@ -2,6 +2,8 @@ package com.openandroidintelligence.conversation.workbench
 
 private const val MAX_DETAILS_TAG_LENGTH = 256
 private const val MAX_DETAILS_CODE_SPAN_LOOKAHEAD = 4096
+private const val DETAILS_OPEN_PREFIX = "<details"
+private const val SUMMARY_OPEN_PREFIX = "<summary"
 private const val SUMMARY_OPEN_TAG = "<summary>"
 
 internal data class DetailsOpenTag(
@@ -41,9 +43,41 @@ private fun isBlankDetailsLineBreakAt(text: String, index: Int): Boolean {
     return cursor < text.length && (text[cursor] == '\n' || text[cursor] == '\r')
 }
 
-internal fun matchDetailsOpenAtLineStart(text: String, lineStart: Int, lineEnd: Int): DetailsOpenTag? {
-    val index = skipLeadingThreeSpaces(text, lineStart, lineEnd)
+internal fun matchDetailsOpenAtLineStart(
+    text: String,
+    lineStart: Int,
+    lineEnd: Int,
+    allowDeepIndent: Boolean = false,
+): DetailsOpenTag? {
+    val index = if (allowDeepIndent) {
+        skipHorizontalWhitespace(text, lineStart, lineEnd)
+    } else {
+        skipLeadingThreeSpaces(text, lineStart, lineEnd)
+    }
     return matchDetailsOpenTagAt(text, index, lineEnd)
+}
+
+/** 识别流式输出末尾尚未闭合 `>` 的行首半截 `<details` / `<details open` 开标签，避免首帧闪现原标签。 */
+internal fun matchIncompleteDetailsOpenAtEof(
+    text: String,
+    lineStart: Int,
+    lineEnd: Int,
+    allowDeepIndent: Boolean = false,
+): DetailsOpenTag? {
+    if (lineEnd != text.length) return null
+    val openStart = if (allowDeepIndent) {
+        skipHorizontalWhitespace(text, lineStart, lineEnd)
+    } else {
+        skipLeadingThreeSpaces(text, lineStart, lineEnd)
+    }
+    val nameEnd = openStart + DETAILS_OPEN_PREFIX.length
+    if (nameEnd > lineEnd || !text.regionMatches(openStart, DETAILS_OPEN_PREFIX, 0, DETAILS_OPEN_PREFIX.length, ignoreCase = true)) {
+        return null
+    }
+    if (nameEnd < lineEnd && !text[nameEnd].isWhitespace()) return null
+    val rawAttrs = text.substring(nameEnd, lineEnd)
+    if (rawAttrs.contains('>') || rawAttrs.contains('<')) return null
+    return DetailsOpenTag(openStart, lineEnd, hasDetailsOpenAttribute(rawAttrs))
 }
 
 internal fun matchDetailsOpenTagAt(text: String, openStart: Int, lineEnd: Int): DetailsOpenTag? {
@@ -73,6 +107,7 @@ private fun matchDetailsOpenTagNameEnd(text: String, start: Int, end: Int, tagNa
     return nameEnd
 }
 
+/** 扫描开标签闭合 `>`；非引号区间遇到 `<` 立即判定非法，防止跨标签误吞正文。 */
 private fun findDetailsTagCloseBracket(text: String, start: Int, limit: Int): Int {
     var quote: Char? = null
     var index = start
@@ -82,6 +117,8 @@ private fun findDetailsTagCloseBracket(text: String, start: Int, limit: Int): In
             if (ch == quote) quote = null
         } else if (ch == '"' || ch == '\'') {
             quote = ch
+        } else if (ch == '<') {
+            return -1
         } else if (ch == '>') {
             return index
         }
@@ -181,13 +218,20 @@ internal fun skipLeadingThreeSpaces(text: String, lineStart: Int, lineEnd: Int):
     return index
 }
 
+internal fun skipHorizontalWhitespace(text: String, start: Int, end: Int): Int {
+    var index = start
+    while (index < end && (text[index] == ' ' || text[index] == '\t')) index++
+    return index
+}
+
 internal fun isIncompleteSummaryOpenAtEof(text: String, start: Int): Boolean {
     val tail = text.substring(start).trimEnd()
     if (tail.isEmpty() || tail[0] != '<' || tail.contains('>')) return false
     if (SUMMARY_OPEN_TAG.startsWith(tail, ignoreCase = true)) return true
-    return tail.length > 8 &&
-        tail.regionMatches(0, "<summary", 0, 8, ignoreCase = true) &&
-        tail[8].isWhitespace()
+    val prefixLen = SUMMARY_OPEN_PREFIX.length
+    return tail.length > prefixLen &&
+        tail.regionMatches(0, SUMMARY_OPEN_PREFIX, 0, prefixLen, ignoreCase = true) &&
+        tail[prefixLen].isWhitespace()
 }
 
 internal fun findSummaryCloseRange(text: String, start: Int): Pair<Int, Int>? {

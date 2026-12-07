@@ -197,18 +197,19 @@ private const val MaxBlockquoteDepth = 8
      */
     private fun parseContentWithCodeBlocks(
         text: String, quoteDepth: Int = 0, recognizeToolCalls: Boolean = true,
-        trace: MarkdownParseTrace? = null, source: MarkdownSourceText? = null, detailsDepth: Int = 0,
+        trace: MarkdownParseTrace? = null, source: MarkdownSourceText? = null,
+        detailsDepth: Int = 0, allowDetails: Boolean = true,
     ): List<TimelineBlock> {
         parseDetailsBlocksIfPresent(
-            text = text, detailsDepth = detailsDepth, trace = trace, source = source,
-            parseRaw = { raw, rawSource -> parseContentWithCodeBlocks(raw, quoteDepth, recognizeToolCalls, trace, rawSource, MaxDetailsDepth) },
-            parseBody = { body, bodySource -> parseContentWithCodeBlocks(body, quoteDepth, false, trace, bodySource, detailsDepth + 1) },
+            text = text, detailsDepth = detailsDepth, allowDetails = allowDetails, trace = trace, source = source,
+            parseRaw = { raw, rawSource -> parseContentWithCodeBlocks(raw, quoteDepth, recognizeToolCalls, trace, rawSource, detailsDepth, false) },
+            parseBody = { body, bodySource -> parseContentWithCodeBlocks(body, quoteDepth, false, trace, bodySource, detailsDepth + 1, true) },
         )?.let { return it }
-        if (!text.contains("```")) return parseNonCodeText(text, quoteDepth, recognizeToolCalls, trace, source)
+        if (!text.contains("```")) return parseNonCodeText(text, quoteDepth, recognizeToolCalls, trace, source, detailsDepth)
         val matches = codeBlockRegex.findAll(text).toList()
         if (matches.isNotEmpty()) return parseClosedCodeBlocks(text, matches, quoteDepth, recognizeToolCalls, trace, source, detailsDepth)
-        val unclosed = unclosedCodeBlockRegex.find(text) ?: return parseNonCodeText(text, quoteDepth, recognizeToolCalls, trace, source)
-        return parseUnclosedCodeBlock(text, unclosed, quoteDepth, recognizeToolCalls, trace, source)
+        val unclosed = unclosedCodeBlockRegex.find(text) ?: return parseNonCodeText(text, quoteDepth, recognizeToolCalls, trace, source, detailsDepth)
+        return parseUnclosedCodeBlock(text, unclosed, quoteDepth, recognizeToolCalls, trace, source, detailsDepth)
     }
 
     private fun parseClosedCodeBlocks(
@@ -218,7 +219,7 @@ private const val MaxBlockquoteDepth = 8
         val blocks = mutableListOf<TimelineBlock>()
         var lastIndex = 0
         for (match in matches) {
-            appendPrecedingNonCode(text, lastIndex, match.range.first, quoteDepth, recognizeToolCalls, trace, source, blocks)
+            appendPrecedingNonCode(text, lastIndex, match.range.first, quoteDepth, recognizeToolCalls, trace, source, detailsDepth, blocks)
             blocks.add(buildFencedCodeBlock(match, recognizeToolCalls, trace, source, closed = true))
             lastIndex = match.range.last + 1
         }
@@ -231,21 +232,21 @@ private const val MaxBlockquoteDepth = 8
 
     private fun parseUnclosedCodeBlock(
         text: String, match: MatchResult, quoteDepth: Int, recognizeToolCalls: Boolean,
-        trace: MarkdownParseTrace?, source: MarkdownSourceText?,
+        trace: MarkdownParseTrace?, source: MarkdownSourceText?, detailsDepth: Int,
     ): List<TimelineBlock> {
         val blocks = mutableListOf<TimelineBlock>()
-        appendPrecedingNonCode(text, 0, match.range.first, quoteDepth, recognizeToolCalls, trace, source, blocks)
+        appendPrecedingNonCode(text, 0, match.range.first, quoteDepth, recognizeToolCalls, trace, source, detailsDepth, blocks)
         blocks.add(buildFencedCodeBlock(match, recognizeToolCalls, trace, source, closed = false))
         return blocks
     }
 
     private fun appendPrecedingNonCode(
         text: String, start: Int, end: Int, quoteDepth: Int, recognizeToolCalls: Boolean,
-        trace: MarkdownParseTrace?, source: MarkdownSourceText?, blocks: MutableList<TimelineBlock>,
+        trace: MarkdownParseTrace?, source: MarkdownSourceText?, detailsDepth: Int, blocks: MutableList<TimelineBlock>,
     ) {
         val before = text.substring(start, end).trim()
         if (before.isNotEmpty()) {
-            blocks.addAll(parseNonCodeText(before, quoteDepth, recognizeToolCalls, trace, source?.slice(start, end)?.trim()))
+            blocks.addAll(parseNonCodeText(before, quoteDepth, recognizeToolCalls, trace, source?.slice(start, end)?.trim(), detailsDepth))
         }
     }
 
@@ -436,11 +437,8 @@ private const val MaxBlockquoteDepth = 8
     }
 
     private fun parseNonCodeText(
-        text: String,
-        quoteDepth: Int = 0,
-        recognizeToolCalls: Boolean = true,
-        trace: MarkdownParseTrace? = null,
-        source: MarkdownSourceText? = null,
+        text: String, quoteDepth: Int = 0, recognizeToolCalls: Boolean = true,
+        trace: MarkdownParseTrace? = null, source: MarkdownSourceText? = null, detailsDepth: Int = 0,
     ): List<TimelineBlock> {
         val lines = text.lines()
         val sourceLines = source?.lines()
@@ -452,21 +450,16 @@ private const val MaxBlockquoteDepth = 8
                 continue
             }
             lineIndex = consumeNextNonCodeBlock(
-                lines, sourceLines, lineIndex, quoteDepth, recognizeToolCalls, trace, source, blocks,
+                lines, sourceLines, lineIndex, quoteDepth, recognizeToolCalls, trace, source, detailsDepth, blocks,
             )
         }
         return blocks
     }
 
     private fun consumeNextNonCodeBlock(
-        lines: List<String>,
-        sourceLines: List<MarkdownSourceText>?,
-        lineIndex: Int,
-        quoteDepth: Int,
-        recognizeToolCalls: Boolean,
-        trace: MarkdownParseTrace?,
-        source: MarkdownSourceText?,
-        blocks: MutableList<TimelineBlock>,
+        lines: List<String>, sourceLines: List<MarkdownSourceText>?, lineIndex: Int, quoteDepth: Int,
+        recognizeToolCalls: Boolean, trace: MarkdownParseTrace?, source: MarkdownSourceText?,
+        detailsDepth: Int, blocks: MutableList<TimelineBlock>,
     ): Int {
         consumeSingleLineStructuralBlock(lines[lineIndex], sourceLines?.get(lineIndex), trace, blocks)?.let {
             return lineIndex + 1
@@ -474,7 +467,7 @@ private const val MaxBlockquoteDepth = 8
         consumeMathOrFallbackBlock(lines, sourceLines, lineIndex, trace, blocks)?.let { return it }
         consumeTableBlock(lines, sourceLines, lineIndex, trace, blocks)?.let { return it }
         if (isBlockquoteLine(lines[lineIndex])) {
-            return consumeBlockquoteBlock(lines, sourceLines, lineIndex, quoteDepth, recognizeToolCalls, trace, source, blocks)
+            return consumeBlockquoteBlock(lines, sourceLines, lineIndex, quoteDepth, recognizeToolCalls, trace, source, detailsDepth, blocks)
         }
         val listBlock = parseListBlock(lines, lineIndex, sourceLines)
         if (listBlock != null) {
@@ -557,14 +550,9 @@ private const val MaxBlockquoteDepth = 8
     }
 
     private fun consumeBlockquoteBlock(
-        lines: List<String>,
-        sourceLines: List<MarkdownSourceText>?,
-        start: Int,
-        quoteDepth: Int,
-        recognizeToolCalls: Boolean,
-        trace: MarkdownParseTrace?,
-        source: MarkdownSourceText?,
-        blocks: MutableList<TimelineBlock>,
+        lines: List<String>, sourceLines: List<MarkdownSourceText>?, start: Int, quoteDepth: Int,
+        recognizeToolCalls: Boolean, trace: MarkdownParseTrace?, source: MarkdownSourceText?,
+        detailsDepth: Int, blocks: MutableList<TimelineBlock>,
     ): Int {
         val quoteLines = mutableListOf<String>()
         val quoteSources = mutableListOf<MarkdownSourceText>()
@@ -583,7 +571,7 @@ private const val MaxBlockquoteDepth = 8
             blocks.add(record(trace, TimelineBlock.Paragraph(innerText.trim()), innerSource?.trim()))
             return index
         }
-        val innerBlocks = parseContentWithCodeBlocks(innerText, quoteDepth + 1, recognizeToolCalls, trace, innerSource)
+        val innerBlocks = parseContentWithCodeBlocks(innerText, quoteDepth + 1, recognizeToolCalls, trace, innerSource, detailsDepth)
         if (innerBlocks.isNotEmpty()) {
             blocks.add(record(trace, TimelineBlock.Blockquote(innerBlocks), sliceSourceRange(sourceLines, start, index), emptyList()))
         }

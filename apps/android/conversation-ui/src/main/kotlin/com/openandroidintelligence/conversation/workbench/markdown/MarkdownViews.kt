@@ -67,20 +67,9 @@ fun MarkdownDocumentView(
 ) {
     val colors = defaultMarkdownColors()
     val compact = LocalMarkdownCompact.current
-    val visibleBlocks = remember(blocks) {
-        blocks.filterNot { it is TimelineBlock.Paragraph && it.text.isBlank() }
-    }
-
+    val visibleBlocks = remember(blocks) { filterVisibleMarkdownBlocks(blocks) }
     ProvideMarkdownDetailsState {
-        Column(
-            modifier = modifier,
-            verticalArrangement = Arrangement.spacedBy(if (compact) Dimensions.SpaceTiny else Dimensions.SpaceSmall),
-        ) {
-            visibleBlocks.forEachIndexed { index, block ->
-                val isLast = isStreaming && index == visibleBlocks.lastIndex
-                CompositionLocalProvider(LocalMarkdownBlockPath provides "b$index") { MarkdownBlockView(block, isLast, colors) }
-            }
-        }
+        MarkdownBlockColumn(visibleBlocks, isStreaming, colors, pathPrefix = "b", compact = compact, modifier = modifier)
     }
 }
 
@@ -116,7 +105,7 @@ private fun MarkdownStructuredBlockView(block: TimelineBlock, isStreaming: Boole
         is TimelineBlock.ListBlock -> MarkdownListView(block, isStreaming, colors)
         is TimelineBlock.Table -> MarkdownTableView(block, isStreaming, colors)
         is TimelineBlock.MathBlock -> MarkdownMathBlockView(block, isStreaming = isStreaming)
-        else -> Unit
+        else -> error("Unhandled TimelineBlock: ${block::class.simpleName}")
     }
 }
 

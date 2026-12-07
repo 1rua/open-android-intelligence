@@ -30,8 +30,7 @@ private data class DetailsLineScanResult(
     val nextPos: Int,
     val atLineStart: Boolean,
     val depth: Int,
-    val matchedCloseStart: Int = -1,
-    val matchedCloseEnd: Int = -1,
+    val matchedClose: IntRange? = null,
 )
 
 private data class ExtractedSummaryBody(
@@ -41,6 +40,13 @@ private data class ExtractedSummaryBody(
     val bodySource: MarkdownSourceText?,
 )
 
+private data class AngleTagStep(
+    val nextIndex: Int,
+    val nextDepth: Int,
+    val allowOpenAfter: Boolean,
+    val matchedClose: IntRange? = null,
+)
+
 /**
  * 在当前块级文本中识别顶层 `<details>` 折叠块并按顺序组装 AST。
  * 未发现合法块级 `<details>` 或已达递归深度上限时返回 null，回退既有围栏与正文解析路径。
@@ -48,13 +54,14 @@ private data class ExtractedSummaryBody(
 internal fun parseDetailsBlocksIfPresent(
     text: String,
     detailsDepth: Int,
+    allowDetails: Boolean,
     trace: MarkdownParseTrace?,
     source: MarkdownSourceText?,
     parseRaw: (String, MarkdownSourceText?) -> List<TimelineBlock>,
     parseBody: (String, MarkdownSourceText?) -> List<TimelineBlock>,
 ): List<TimelineBlock>? {
-    if (detailsDepth >= MaxDetailsDepth || !text.contains("<details", ignoreCase = true)) return null
-    val segments = splitTopLevelDetails(text, source) ?: return null
+    if (!allowDetails || detailsDepth >= MaxDetailsDepth || !text.contains("<details", ignoreCase = true)) return null
+    val segments = splitTopLevelDetails(text, source, allowDeepIndent = detailsDepth > 0) ?: return null
     return buildList {
         for (segment in segments) {
             appendDetailsSegment(segment, trace, parseRaw, parseBody, this)
@@ -87,6 +94,7 @@ private fun appendDetailsSegment(
 internal fun splitTopLevelDetails(
     text: String,
     source: MarkdownSourceText?,
+    allowDeepIndent: Boolean = false,
 ): List<DetailsTopSegment>? {
     val segments = mutableListOf<DetailsTopSegment>()
     var cursor = 0
@@ -96,16 +104,16 @@ internal fun splitTopLevelDetails(
 
     while (cursor < text.length) {
         val lineEnd = findDetailsLineEnd(text, cursor)
-        val nextLineStart = skipDetailsLineBreak(text, lineEnd)
         val updatedFence = updateDetailsFenceState(text, cursor, lineEnd, activeFenceLen)
         if (updatedFence != null) {
             activeFenceLen = updatedFence
-            cursor = nextLineStart
+            cursor = skipDetailsLineBreak(text, lineEnd)
             continue
         }
-        val openTag = matchDetailsOpenAtLineStart(text, cursor, lineEnd)
+        val openTag = matchDetailsOpenAtLineStart(text, cursor, lineEnd, allowDeepIndent)
+            ?: matchIncompleteDetailsOpenAtEof(text, cursor, lineEnd, allowDeepIndent)
         if (openTag == null) {
-            cursor = nextLineStart
+            cursor = advanceRawLineSkippingCodeSpans(text, cursor, lineEnd)
             continue
         }
         foundDetails = true
@@ -122,6 +130,22 @@ internal fun splitTopLevelDetails(
         segments.add(DetailsTopSegment.Raw(text.substring(rawStart), source?.slice(rawStart)))
     }
     return segments
+}
+
+/** 扫描普通段落行并跳过可能跨行的闭合反引号代码段，避免代码段内行首 `<details>` 被误解析。 */
+private fun advanceRawLineSkippingCodeSpans(text: String, start: Int, initialLineEnd: Int): Int {
+    var index = start
+    var lineEnd = initialLineEnd
+    while (index < lineEnd) {
+        if (text[index] != '`') {
+            index++
+            continue
+        }
+        val afterSpan = skipBoundedDetailsCodeSpan(text, index)
+        index = afterSpan
+        if (afterSpan > lineEnd) lineEnd = findDetailsLineEnd(text, afterSpan)
+    }
+    return skipDetailsLineBreak(text, lineEnd)
 }
 
 /** 维护围栏代码状态：处于围栏内或本行开启/关闭围栏时返回新围栏长度，否则返回 null 交给正常扫描。 */
@@ -180,8 +204,9 @@ private fun findMatchingDetailsClose(text: String, start: Int): DetailsBodyMatch
             continue
         }
         val scanned = scanDetailsLineTags(text, pos, lineEnd, atLineStart || allowOpenHere, depth)
-        if (scanned.matchedCloseStart >= 0) {
-            return DetailsBodyMatch(scanned.matchedCloseStart, scanned.matchedCloseEnd, isComplete = true, endedInsideFence = false)
+        val close = scanned.matchedClose
+        if (close != null) {
+            return DetailsBodyMatch(close.first, close.last, isComplete = true, endedInsideFence = false)
         }
         depth = scanned.depth
         pos = scanned.nextPos
@@ -190,13 +215,6 @@ private fun findMatchingDetailsClose(text: String, start: Int): DetailsBodyMatch
     }
     return DetailsBodyMatch(text.length, text.length, isComplete = false, endedInsideFence = activeFenceLen > 0)
 }
-
-private data class AngleTagStep(
-    val nextIndex: Int,
-    val nextDepth: Int,
-    val matchedCloseStart: Int = -1,
-    val matchedCloseEnd: Int = -1,
-)
 
 private fun scanDetailsLineTags(
     text: String,
@@ -207,7 +225,8 @@ private fun scanDetailsLineTags(
 ): DetailsLineScanResult {
     var depth = initialDepth
     var allowOpen = allowOpenAtStart
-    var index = if (allowOpen) skipLeadingThreeSpaces(text, start, lineEnd) else start
+    // 折叠体内部允许任意水平缩进（如 4 空格/Tab），与递归 splitTopLevelDetails(allowDeepIndent = true) 保持对称
+    var index = nextDetailsScanIndex(text, start, lineEnd, allowOpen)
 
     while (index < lineEnd) {
         val ch = text[index]
@@ -222,12 +241,12 @@ private fun scanDetailsLineTags(
         }
         val tagStep = if (ch == '<') tryStepDetailsAngleTag(text, index, lineEnd, allowOpen, depth) else null
         if (tagStep != null) {
-            if (tagStep.matchedCloseStart >= 0) {
-                return DetailsLineScanResult(tagStep.matchedCloseEnd, false, 0, tagStep.matchedCloseStart, tagStep.matchedCloseEnd)
+            tagStep.matchedClose?.let { close ->
+                return DetailsLineScanResult(close.last, atLineStart = false, depth = 0, matchedClose = close)
             }
             depth = tagStep.nextDepth
-            allowOpen = true
-            index = skipLeadingThreeSpaces(text, tagStep.nextIndex, lineEnd)
+            allowOpen = tagStep.allowOpenAfter
+            index = nextDetailsScanIndex(text, tagStep.nextIndex, lineEnd, allowOpen)
             continue
         }
         allowOpen = false
@@ -235,6 +254,9 @@ private fun scanDetailsLineTags(
     }
     return DetailsLineScanResult(skipDetailsLineBreak(text, lineEnd), atLineStart = true, depth = depth)
 }
+
+private fun nextDetailsScanIndex(text: String, start: Int, lineEnd: Int, allowOpen: Boolean): Int =
+    if (allowOpen) skipHorizontalWhitespace(text, start, lineEnd) else start
 
 private fun tryStepDetailsAngleTag(
     text: String,
@@ -247,14 +269,17 @@ private fun tryStepDetailsAngleTag(
     if (closeEnd >= 0) {
         val nextDepth = depth - 1
         return if (nextDepth == 0) {
-            AngleTagStep(closeEnd, 0, matchedCloseStart = index, matchedCloseEnd = closeEnd)
+            AngleTagStep(closeEnd, 0, allowOpenAfter = true, matchedClose = index..closeEnd)
         } else {
-            AngleTagStep(closeEnd, nextDepth)
+            AngleTagStep(closeEnd, nextDepth, allowOpenAfter = true)
         }
     }
+    // `</summary>` 紧接同行的嵌套 `<details>` 时重新允许开启嵌套计数，避免外层提前闭合
+    val summaryCloseEnd = matchDetailsTagCloseAt(text, index, lineEnd, "summary")
+    if (summaryCloseEnd >= 0) return AngleTagStep(summaryCloseEnd, depth, allowOpenAfter = true)
     if (!allowOpen) return null
     val nestedOpen = matchDetailsOpenTagAt(text, index, lineEnd) ?: return null
-    return AngleTagStep(nestedOpen.end, depth + 1)
+    return AngleTagStep(nestedOpen.end, depth + 1, allowOpenAfter = true)
 }
 
 private fun extractDetailsSummaryAndBody(

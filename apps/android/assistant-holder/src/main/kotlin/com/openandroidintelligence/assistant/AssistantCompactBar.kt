@@ -47,6 +47,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
@@ -59,6 +60,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.composer.ComposerCircleIconAction
 import com.openandroidintelligence.conversation.composer.UnifiedComposer
@@ -218,6 +220,31 @@ private fun rememberAssistantComposerAppearance(cardShape: Shape?): UnifiedCompo
         voiceIcon = Icons.Outlined.Mic,
     )
 
+private data class AttachmentStripStyle(
+    val stripModifier: Modifier,
+    val horizontalPadding: Dp,
+    val tileColor: Color,
+    val animateHeight: Boolean,
+)
+
+@Composable
+private fun rememberAttachmentStripStyle(embeddedInCard: Boolean): AttachmentStripStyle = if (embeddedInCard) {
+    // 展开态内嵌在输入栏卡片内：顶部避开分隔边框，高度过渡交给外层卡片 animateContentSize 统一驱动，避免双层动画叠加。
+    AttachmentStripStyle(
+        stripModifier = Modifier.padding(top = Dimensions.SpaceSmall),
+        horizontalPadding = Dimensions.SpaceSmall,
+        tileColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+        animateHeight = false,
+    )
+} else {
+    AttachmentStripStyle(
+        stripModifier = Modifier.padding(bottom = Dimensions.SpaceSmall),
+        horizontalPadding = Dimensions.SpaceTiny,
+        tileColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        animateHeight = true,
+    )
+}
+
 @Composable
 private fun CompactAttachmentStripSlot(
     attachments: List<AssistantCompactAttachment>,
@@ -225,21 +252,23 @@ private fun CompactAttachmentStripSlot(
     onRemoveAttachment: (String) -> Unit,
     embeddedInCard: Boolean = false,
 ) {
-    AnimatedVisibility(
-        visible = attachments.isNotEmpty(),
-        enter = fadeIn(MotionSpecs.fade(reduceMotion)) + expandVertically(animationSpec = MotionSpecs.morph(reduceMotion)),
-        exit = fadeOut(MotionSpecs.fade(reduceMotion)) + shrinkVertically(animationSpec = MotionSpecs.morph(reduceMotion)),
-    ) {
+    val style = rememberAttachmentStripStyle(embeddedInCard)
+    val enter = if (style.animateHeight) {
+        fadeIn(MotionSpecs.fade(reduceMotion)) + expandVertically(animationSpec = MotionSpecs.morph(reduceMotion))
+    } else {
+        fadeIn(MotionSpecs.fade(reduceMotion))
+    }
+    val exit = if (style.animateHeight) {
+        fadeOut(MotionSpecs.fade(reduceMotion)) + shrinkVertically(animationSpec = MotionSpecs.morph(reduceMotion))
+    } else {
+        fadeOut(MotionSpecs.fade(reduceMotion))
+    }
+    AnimatedVisibility(visible = attachments.isNotEmpty(), enter = enter, exit = exit) {
         CompactAttachmentStrip(
             attachments = attachments,
             onRemove = onRemoveAttachment,
-            embeddedInCard = embeddedInCard,
-            // 内嵌进展开态输入栏卡片时顶部留白避开分割边框；外置浮动时保持底部间距。
-            modifier = if (embeddedInCard) {
-                Modifier.padding(top = Dimensions.SpaceSmall)
-            } else {
-                Modifier.padding(bottom = Dimensions.SpaceSmall)
-            },
+            style = style,
+            modifier = style.stripModifier,
         )
     }
 }
@@ -269,7 +298,7 @@ internal data class AssistantCompactAttachment(
 private fun CompactAttachmentStrip(
     attachments: List<AssistantCompactAttachment>,
     onRemove: (String) -> Unit,
-    embeddedInCard: Boolean = false,
+    style: AttachmentStripStyle,
     modifier: Modifier = Modifier,
 ) {
     LazyRow(
@@ -277,16 +306,10 @@ private fun CompactAttachmentStrip(
             .fillMaxWidth()
             .testTag(AssistantCompactBarTags.ATTACHMENTS),
         horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-        contentPadding = PaddingValues(
-            horizontal = if (embeddedInCard) Dimensions.SpaceSmall else Dimensions.SpaceTiny,
-        ),
+        contentPadding = PaddingValues(horizontal = style.horizontalPadding),
     ) {
         items(attachments, key = { it.id }) { attachment ->
-            CompactAttachmentTile(
-                attachment = attachment,
-                onRemove = onRemove,
-                embeddedInCard = embeddedInCard,
-            )
+            CompactAttachmentTile(attachment = attachment, onRemove = onRemove, tileColor = style.tileColor)
         }
     }
 }
@@ -295,16 +318,12 @@ private fun CompactAttachmentStrip(
 private fun CompactAttachmentTile(
     attachment: AssistantCompactAttachment,
     onRemove: (String) -> Unit,
-    embeddedInCard: Boolean = false,
+    tileColor: Color,
 ) {
     val attachmentDescription = stringResource(UiR.string.assistant_compact_attachment_desc, attachment.filename)
     Surface(
         shape = RoundedCornerShape(AppRadius.Card),
-        color = if (embeddedInCard) {
-            MaterialTheme.colorScheme.surfaceContainerHighest
-        } else {
-            MaterialTheme.colorScheme.surfaceContainerHigh
-        },
+        color = tileColor,
         contentColor = MaterialTheme.colorScheme.onSurface,
         border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier

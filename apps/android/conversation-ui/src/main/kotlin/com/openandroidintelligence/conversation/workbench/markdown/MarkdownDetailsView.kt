@@ -190,6 +190,33 @@ private fun DetailsHeader(
     }
 }
 
+/** 过滤无需渲染的空白段落，供顶层文档与折叠块正文复用。 */
+internal fun filterVisibleMarkdownBlocks(blocks: List<TimelineBlock>): List<TimelineBlock> =
+    blocks.filterNot { it is TimelineBlock.Paragraph && it.text.isBlank() }
+
+/** 按路径前缀顺序渲染块列表，使同消息内多个或嵌套折叠块各自拥有独立状态键。 */
+@Composable
+internal fun MarkdownBlockColumn(
+    blocks: List<TimelineBlock>,
+    isStreaming: Boolean,
+    colors: MarkdownColors,
+    pathPrefix: String,
+    compact: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(if (compact) Dimensions.SpaceTiny else Dimensions.SpaceSmall),
+    ) {
+        blocks.forEachIndexed { index, child ->
+            val isLast = isStreaming && index == blocks.lastIndex
+            CompositionLocalProvider(LocalMarkdownBlockPath provides "$pathPrefix$index") {
+                MarkdownBlockView(child, isLast, colors)
+            }
+        }
+    }
+}
+
 @Composable
 private fun DetailsBody(
     blocks: List<TimelineBlock>,
@@ -199,9 +226,7 @@ private fun DetailsBody(
     depth: Int,
     parentPath: String,
 ) {
-    val visibleBlocks = remember(blocks) {
-        blocks.filterNot { it is TimelineBlock.Paragraph && it.text.isBlank() }
-    }
+    val visibleBlocks = remember(blocks) { filterVisibleMarkdownBlocks(blocks) }
     if (visibleBlocks.isEmpty()) return
 
     Box(
@@ -211,20 +236,15 @@ private fun DetailsBody(
             .background(MaterialTheme.colorScheme.outlineVariant),
     )
     CompositionLocalProvider(LocalMarkdownDetailsDepth provides depth + 1) {
-        Column(
+        MarkdownBlockColumn(
+            blocks = visibleBlocks,
+            isStreaming = isStreaming,
+            colors = colors,
+            pathPrefix = "$parentPath/d",
+            compact = compact,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceSmall),
-            verticalArrangement = Arrangement.spacedBy(
-                if (compact) Dimensions.SpaceTiny else Dimensions.SpaceSmall,
-            ),
-        ) {
-            visibleBlocks.forEachIndexed { index, child ->
-                val isLast = isStreaming && index == visibleBlocks.lastIndex
-                CompositionLocalProvider(LocalMarkdownBlockPath provides "$parentPath/d$index") {
-                    MarkdownBlockView(child, isLast, colors)
-                }
-            }
-        }
+        )
     }
 }

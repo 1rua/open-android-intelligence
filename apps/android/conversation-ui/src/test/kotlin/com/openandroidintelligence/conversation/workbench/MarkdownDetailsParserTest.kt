@@ -322,4 +322,93 @@ class MarkdownDetailsParserTest {
         val innerParagraph = details.blocks.filterIsInstance<TimelineBlock.Paragraph>().single()
         assertEquals("折叠内段落 **加粗**", doc.trace.blocks[innerParagraph]?.source?.text)
     }
+
+    @Test
+    fun rejectsUnquotedAngleBracketInsideMalformedDetailsOpenTag() {
+        val input = """
+            <details 与 <summary> 都是标签名
+            下一行正文不应被吞掉。
+        """.trimIndent()
+
+        val blocks = MarkdownParser.parse(input)
+
+        assertEquals(1, blocks.size)
+        assertTrue(blocks[0] is TimelineBlock.Paragraph)
+        assertEquals(input, (blocks[0] as TimelineBlock.Paragraph).text)
+    }
+
+    @Test
+    fun ignoresDetailsInsideMultiLineInlineCodeSpan() {
+        val input = """
+            这是一段跨行代码 `前文
+            <details>
+            <summary>不应解析</summary>
+            </details>
+            后文` 结束。
+        """.trimIndent()
+
+        val blocks = MarkdownParser.parse(input)
+
+        assertEquals(1, blocks.size)
+        assertTrue(blocks[0] is TimelineBlock.Paragraph)
+        assertEquals(input, (blocks[0] as TimelineBlock.Paragraph).text)
+    }
+
+    @Test
+    fun parsesIndentedNestedDetailsAndSingleLineNestedDetailsAfterSummary() {
+        val indented = """
+            <details>
+              <summary>外层</summary>
+                <details>
+                  <summary>四空格内层</summary>
+                  内层正文
+                </details>
+            </details>
+        """.trimIndent()
+        val indentedBlocks = MarkdownParser.parse(indented)
+        assertEquals(1, indentedBlocks.size)
+        val outerIndented = indentedBlocks[0] as TimelineBlock.DetailsBlock
+        assertEquals("外层", outerIndented.summary)
+        assertEquals(1, outerIndented.blocks.size)
+        val innerIndented = outerIndented.blocks[0] as TimelineBlock.DetailsBlock
+        assertEquals("四空格内层", innerIndented.summary)
+        assertEquals(listOf(TimelineBlock.Paragraph("内层正文")), innerIndented.blocks)
+
+        val inlineNested = "<details><summary>外</summary><details><summary>内</summary>正文</details></details>"
+        val inlineBlocks = MarkdownParser.parse(inlineNested)
+        assertEquals(1, inlineBlocks.size)
+        val outerInline = inlineBlocks[0] as TimelineBlock.DetailsBlock
+        assertEquals("外", outerInline.summary)
+        val innerInline = outerInline.blocks.single() as TimelineBlock.DetailsBlock
+        assertEquals("内", innerInline.summary)
+        assertEquals(listOf(TimelineBlock.Paragraph("正文")), innerInline.blocks)
+    }
+
+    @Test
+    fun capsAlternatingBlockquoteAndDetailsDepthAndHidesPartialStreamingOpenTag() {
+        val alternating = buildString {
+            repeat(12) { append("> <details>\n> <summary>层</summary>\n") }
+            append("> 底部正文\n")
+            repeat(12) { append("> </details>\n") }
+        }
+        val altBlocks = MarkdownParser.parse(alternating)
+        assertTrue(altBlocks.isNotEmpty())
+
+        val partialClosed = MarkdownParser.parse("前言\n<details")
+        assertEquals(
+            listOf(
+                TimelineBlock.Paragraph("前言"),
+                TimelineBlock.DetailsBlock(summary = null, blocks = emptyList(), isOpen = false, isComplete = false),
+            ),
+            partialClosed,
+        )
+
+        val partialOpen = MarkdownParser.parse("<details open")
+        assertEquals(
+            listOf(
+                TimelineBlock.DetailsBlock(summary = null, blocks = emptyList(), isOpen = true, isComplete = false),
+            ),
+            partialOpen,
+        )
+    }
 }
