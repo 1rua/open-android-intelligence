@@ -6,19 +6,29 @@ private const val DETAILS_OPEN_PREFIX = "<details"
 private const val SUMMARY_OPEN_PREFIX = "<summary"
 private const val SUMMARY_OPEN_TAG = "<summary>"
 
+/** 文本中的半开区间 `[start, end)`，替代闭区间 `IntRange` 与无语义 `Pair`。 */
+internal data class DetailsTextSpan(
+    val start: Int,
+    val end: Int,
+)
+
 internal data class DetailsOpenTag(
     val start: Int,
     val end: Int,
     val isOpen: Boolean,
 )
 
-/** 跳过闭合的行内反引号代码段（允许同一段落内跨行，上限 4096 字符）；未闭合时仅跳过当前反引号串。 */
-internal fun skipBoundedDetailsCodeSpan(text: String, tickStart: Int): Int {
+/** 跳过闭合的行内反引号代码段（允许同一段落内跨行，遇空行或代码围栏起始行立即停止）。 */
+internal fun skipBoundedDetailsCodeSpan(
+    text: String,
+    tickStart: Int,
+    allowDeepFenceIndent: Boolean = false,
+): Int {
     val ticks = countBacktickRun(text, tickStart, text.length)
     val limit = minOf(text.length, tickStart + MAX_DETAILS_CODE_SPAN_LOOKAHEAD)
     var index = tickStart + ticks
     while (index < limit) {
-        if (isBlankDetailsLineBreakAt(text, index)) return tickStart + ticks
+        if (stopsDetailsCodeSpanAt(text, index, allowDeepFenceIndent)) return tickStart + ticks
         if (text[index] != '`') {
             index++
             continue
@@ -36,11 +46,21 @@ private fun countBacktickRun(text: String, start: Int, limit: Int): Int {
     return count
 }
 
-private fun isBlankDetailsLineBreakAt(text: String, index: Int): Boolean {
+private fun stopsDetailsCodeSpanAt(text: String, index: Int, allowDeepFenceIndent: Boolean): Boolean {
     if (text[index] != '\n' && text[index] != '\r') return false
-    var cursor = skipDetailsLineBreak(text, index)
-    while (cursor < text.length && (text[cursor] == ' ' || text[cursor] == '\t')) cursor++
-    return cursor < text.length && (text[cursor] == '\n' || text[cursor] == '\r')
+    val nextLineStart = skipDetailsLineBreak(text, index)
+    if (nextLineStart >= text.length) return false
+    val nextLineEnd = findDetailsLineEnd(text, nextLineStart)
+    // 空行或新代码围栏起行均结束当前段落，防止未闭合反引号跨过开围栏导致围栏内标签失护
+    return isLineBlank(text, nextLineStart, nextLineEnd) ||
+        matchOpeningDetailsCodeFence(text, nextLineStart, nextLineEnd, allowDeepFenceIndent) > 0
+}
+
+private fun isLineBlank(text: String, start: Int, end: Int): Boolean {
+    for (index in start until end) {
+        if (text[index] != ' ' && text[index] != '\t') return false
+    }
+    return true
 }
 
 internal fun matchDetailsOpenAtLineStart(
@@ -49,11 +69,7 @@ internal fun matchDetailsOpenAtLineStart(
     lineEnd: Int,
     allowDeepIndent: Boolean = false,
 ): DetailsOpenTag? {
-    val index = if (allowDeepIndent) {
-        skipHorizontalWhitespace(text, lineStart, lineEnd)
-    } else {
-        skipLeadingThreeSpaces(text, lineStart, lineEnd)
-    }
+    val index = skipDetailsIndent(text, lineStart, lineEnd, allowDeepIndent)
     return matchDetailsOpenTagAt(text, index, lineEnd)
 }
 
@@ -65,11 +81,7 @@ internal fun matchIncompleteDetailsOpenAtEof(
     allowDeepIndent: Boolean = false,
 ): DetailsOpenTag? {
     if (lineEnd != text.length) return null
-    val openStart = if (allowDeepIndent) {
-        skipHorizontalWhitespace(text, lineStart, lineEnd)
-    } else {
-        skipLeadingThreeSpaces(text, lineStart, lineEnd)
-    }
+    val openStart = skipDetailsIndent(text, lineStart, lineEnd, allowDeepIndent)
     val nameEnd = openStart + DETAILS_OPEN_PREFIX.length
     if (nameEnd > lineEnd || !text.regionMatches(openStart, DETAILS_OPEN_PREFIX, 0, DETAILS_OPEN_PREFIX.length, ignoreCase = true)) {
         return null
@@ -187,8 +199,13 @@ internal fun matchDetailsTagCloseAt(text: String, start: Int, end: Int, tagName:
     return if (cursor < end && text[cursor] == '>') cursor + 1 else -1
 }
 
-internal fun matchOpeningDetailsCodeFence(text: String, lineStart: Int, lineEnd: Int): Int {
-    val index = skipLeadingThreeSpaces(text, lineStart, lineEnd)
+internal fun matchOpeningDetailsCodeFence(
+    text: String,
+    lineStart: Int,
+    lineEnd: Int,
+    allowDeepIndent: Boolean = false,
+): Int {
+    val index = skipDetailsIndent(text, lineStart, lineEnd, allowDeepIndent)
     val ticks = countBacktickRun(text, index, lineEnd)
     if (ticks < 3) return 0
     // CommonMark：反引号围栏的 info 字符串不得含反引号，避免把行内代码误判为围栏
@@ -198,8 +215,14 @@ internal fun matchOpeningDetailsCodeFence(text: String, lineStart: Int, lineEnd:
     return ticks
 }
 
-internal fun isClosingDetailsCodeFence(text: String, lineStart: Int, lineEnd: Int, requiredTicks: Int): Boolean {
-    val index = skipLeadingThreeSpaces(text, lineStart, lineEnd)
+internal fun isClosingDetailsCodeFence(
+    text: String,
+    lineStart: Int,
+    lineEnd: Int,
+    requiredTicks: Int,
+    allowDeepIndent: Boolean = false,
+): Boolean {
+    val index = skipDetailsIndent(text, lineStart, lineEnd, allowDeepIndent)
     val ticks = countBacktickRun(text, index, lineEnd)
     if (ticks < requiredTicks) return false
     for (cursor in (index + ticks) until lineEnd) {
@@ -208,7 +231,10 @@ internal fun isClosingDetailsCodeFence(text: String, lineStart: Int, lineEnd: In
     return true
 }
 
-internal fun skipLeadingThreeSpaces(text: String, lineStart: Int, lineEnd: Int): Int {
+internal fun skipDetailsIndent(text: String, lineStart: Int, lineEnd: Int, allowDeepIndent: Boolean): Int =
+    if (allowDeepIndent) skipHorizontalWhitespace(text, lineStart, lineEnd) else skipLeadingThreeSpaces(text, lineStart, lineEnd)
+
+private fun skipLeadingThreeSpaces(text: String, lineStart: Int, lineEnd: Int): Int {
     var index = lineStart
     var spaces = 0
     while (index < lineEnd && text[index] == ' ' && spaces < 3) {
@@ -234,7 +260,7 @@ internal fun isIncompleteSummaryOpenAtEof(text: String, start: Int): Boolean {
         tail[prefixLen].isWhitespace()
 }
 
-internal fun findSummaryCloseRange(text: String, start: Int): Pair<Int, Int>? {
+internal fun findSummaryCloseSpan(text: String, start: Int): DetailsTextSpan? {
     var index = start
     while (index < text.length) {
         if (text[index] == '`') {
@@ -243,7 +269,7 @@ internal fun findSummaryCloseRange(text: String, start: Int): Pair<Int, Int>? {
         }
         if (text[index] == '<') {
             val closeEnd = matchDetailsTagCloseAt(text, index, text.length, "summary")
-            if (closeEnd >= 0) return index to closeEnd
+            if (closeEnd >= 0) return DetailsTextSpan(index, closeEnd)
         }
         index++
     }
@@ -278,6 +304,55 @@ internal fun normalizeSummaryWithSource(
     val text = out.toString()
     val mapped = source?.let { MarkdownSourceText(text, offsets.toIntArray(), it.offsets[first]) }
     return text to mapped
+}
+
+/** 剥离折叠体首尾空行并按非空行公共缩进统一 dedent，保留相对缩进与原文偏移映射。 */
+internal fun normalizeDetailsBodyWithSource(
+    raw: String,
+    source: MarkdownSourceText?,
+): Pair<String, MarkdownSourceText?> {
+    val lines = raw.lines()
+    val first = lines.indexOfFirst { it.isNotBlank() }
+    if (first < 0) return "" to null
+    val last = lines.indexOfLast { it.isNotBlank() }
+    val keptLines = lines.subList(first, last + 1)
+    val keptSources = source?.lines()?.subList(first, last + 1)
+    val commonIndent = commonHorizontalIndentLength(keptLines)
+    val outLines = ArrayList<String>(keptLines.size)
+    val outSources = if (keptSources != null) ArrayList<MarkdownSourceText>(keptLines.size) else null
+    for (i in keptLines.indices) {
+        val line = keptLines[i]
+        val lineSource = keptSources?.get(i)
+        if (line.isBlank()) {
+            outLines.add("")
+            outSources?.add(lineSource?.slice(0, 0) ?: MarkdownSourceText.original(""))
+        } else {
+            val dedented = line.substring(commonIndent)
+            val finalLine = if (keptLines.size == 1) dedented.trimEnd() else dedented
+            outLines.add(finalLine)
+            outSources?.add(lineSource?.slice(commonIndent, commonIndent + finalLine.length) ?: MarkdownSourceText.original(finalLine))
+        }
+    }
+    return outLines.joinToString("\n") to outSources?.let { MarkdownSourceText.join(it, "\n") }
+}
+
+private fun commonHorizontalIndentLength(lines: List<String>): Int {
+    var prefix: String? = null
+    for (line in lines) {
+        if (line.isBlank()) continue
+        val indentEnd = skipHorizontalWhitespace(line, 0, line.length)
+        val current = line.substring(0, indentEnd)
+        prefix = if (prefix == null) current else commonPrefixOf(prefix, current)
+        if (prefix.isEmpty()) return 0
+    }
+    return prefix?.length ?: 0
+}
+
+private fun commonPrefixOf(a: String, b: String): String {
+    val limit = minOf(a.length, b.length)
+    var index = 0
+    while (index < limit && a[index] == b[index]) index++
+    return a.substring(0, index)
 }
 
 /** 流式未闭合期间剥离末尾半截闭合标签前缀（如 `</det`、`</sum`），避免界面闪现残缺标签。 */

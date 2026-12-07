@@ -411,4 +411,61 @@ class MarkdownDetailsParserTest {
             partialOpen,
         )
     }
+
+    @Test
+    fun unclosedBackticksBeforeFenceDoNotExposeDetailsInsideFencedCode() {
+        val input = """
+            请勿漏写反引号 ```
+            ```html
+            <details>
+            <summary>围栏示例</summary>
+            </details>
+            ```
+        """.trimIndent()
+
+        val blocks = MarkdownParser.parse(input)
+
+        assertEquals(2, blocks.size)
+        assertEquals(TimelineBlock.Paragraph("请勿漏写反引号 ```"), blocks[0])
+        val code = blocks[1] as TimelineBlock.CodeBlock
+        assertEquals("html", code.language)
+        assertTrue(code.code.contains("<details>"))
+        assertTrue(code.code.contains("</details>"))
+    }
+
+    @Test
+    fun uniformlyIndentedListAndFencedCodeInsideDetailsKeepProperLevelsAndClosing() {
+        val input = """
+            <details>
+              <summary>缩进内容</summary>
+              - 第一项
+              - 第二项
+                - 子项
+            </details>
+
+            <details>
+                <summary>四空格围栏</summary>
+                ```html
+                </details>
+                ```
+            </details>
+        """.trimIndent()
+
+        val blocks = MarkdownParser.parse(input)
+
+        assertEquals(2, blocks.size)
+        val listDetails = blocks[0] as TimelineBlock.DetailsBlock
+        val listBlock = listDetails.blocks.single() as TimelineBlock.ListBlock
+        assertEquals(
+            listOf(
+                MarkdownListItem("第一项", level = 0),
+                MarkdownListItem("第二项", level = 0),
+                MarkdownListItem("子项", level = 1),
+            ),
+            listBlock.items,
+        )
+
+        val codeDetails = blocks[1] as TimelineBlock.DetailsBlock
+        assertEquals(listOf(TimelineBlock.CodeBlock("html", "</details>")), codeDetails.blocks)
+    }
 }

@@ -207,14 +207,14 @@ private const val MaxBlockquoteDepth = 8
         )?.let { return it }
         if (!text.contains("```")) return parseNonCodeText(text, quoteDepth, recognizeToolCalls, trace, source, detailsDepth)
         val matches = codeBlockRegex.findAll(text).toList()
-        if (matches.isNotEmpty()) return parseClosedCodeBlocks(text, matches, quoteDepth, recognizeToolCalls, trace, source, detailsDepth)
+        if (matches.isNotEmpty()) return parseClosedCodeBlocks(text, matches, quoteDepth, recognizeToolCalls, trace, source, detailsDepth, allowDetails)
         val unclosed = unclosedCodeBlockRegex.find(text) ?: return parseNonCodeText(text, quoteDepth, recognizeToolCalls, trace, source, detailsDepth)
         return parseUnclosedCodeBlock(text, unclosed, quoteDepth, recognizeToolCalls, trace, source, detailsDepth)
     }
 
     private fun parseClosedCodeBlocks(
         text: String, matches: List<MatchResult>, quoteDepth: Int, recognizeToolCalls: Boolean,
-        trace: MarkdownParseTrace?, source: MarkdownSourceText?, detailsDepth: Int,
+        trace: MarkdownParseTrace?, source: MarkdownSourceText?, detailsDepth: Int, allowDetails: Boolean,
     ): List<TimelineBlock> {
         val blocks = mutableListOf<TimelineBlock>()
         var lastIndex = 0
@@ -225,7 +225,7 @@ private const val MaxBlockquoteDepth = 8
         }
         val remaining = text.substring(lastIndex).trim()
         if (remaining.isNotEmpty()) {
-            blocks.addAll(parseContentWithCodeBlocks(remaining, quoteDepth, recognizeToolCalls, trace, source?.slice(lastIndex)?.trim(), detailsDepth))
+            blocks.addAll(parseContentWithCodeBlocks(remaining, quoteDepth, recognizeToolCalls, trace, source?.slice(lastIndex)?.trim(), detailsDepth, allowDetails))
         }
         return blocks
     }

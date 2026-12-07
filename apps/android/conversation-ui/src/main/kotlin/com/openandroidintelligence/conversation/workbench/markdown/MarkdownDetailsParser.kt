@@ -1,7 +1,7 @@
 package com.openandroidintelligence.conversation.workbench
 
 /** 折叠块最大嵌套递归深度，超出后保留正文避免异常输入打爆调用栈。 */
-internal const val MaxDetailsDepth = 8
+internal const val MAX_DETAILS_DEPTH = 8
 
 private const val DETAILS_CLOSE_TAG = "</details>"
 private const val SUMMARY_CLOSE_TAG = "</summary>"
@@ -30,7 +30,7 @@ private data class DetailsLineScanResult(
     val nextPos: Int,
     val atLineStart: Boolean,
     val depth: Int,
-    val matchedClose: IntRange? = null,
+    val matchedClose: DetailsTextSpan? = null,
 )
 
 private data class ExtractedSummaryBody(
@@ -44,7 +44,7 @@ private data class AngleTagStep(
     val nextIndex: Int,
     val nextDepth: Int,
     val allowOpenAfter: Boolean,
-    val matchedClose: IntRange? = null,
+    val matchedClose: DetailsTextSpan? = null,
 )
 
 /**
@@ -60,7 +60,7 @@ internal fun parseDetailsBlocksIfPresent(
     parseRaw: (String, MarkdownSourceText?) -> List<TimelineBlock>,
     parseBody: (String, MarkdownSourceText?) -> List<TimelineBlock>,
 ): List<TimelineBlock>? {
-    if (!allowDetails || detailsDepth >= MaxDetailsDepth || !text.contains("<details", ignoreCase = true)) return null
+    if (!allowDetails || detailsDepth >= MAX_DETAILS_DEPTH || !text.contains("<details", ignoreCase = true)) return null
     val segments = splitTopLevelDetails(text, source, allowDeepIndent = detailsDepth > 0) ?: return null
     return buildList {
         for (segment in segments) {
@@ -82,8 +82,9 @@ private fun appendDetailsSegment(
             if (trimmed.isNotEmpty()) output.addAll(parseRaw(trimmed, segment.source?.trim()))
         }
         is DetailsTopSegment.Details -> {
-            val trimmedBody = segment.body.trim()
-            val children = if (trimmedBody.isEmpty()) emptyList() else parseBody(trimmedBody, segment.bodySource?.trim())
+            // 仅剥离首尾空行并按公共缩进 dedent，避免 trim() 只去掉首行缩进导致列表层级错乱或代码围栏失配
+            val (normalizedBody, normalizedSource) = normalizeDetailsBodyWithSource(segment.body, segment.bodySource)
+            val children = if (normalizedBody.isEmpty()) emptyList() else parseBody(normalizedBody, normalizedSource)
             val block = TimelineBlock.DetailsBlock(segment.summary, children, segment.isOpen, segment.isComplete)
             val leaves = segment.summarySource?.let(::listOf).orEmpty()
             output.add(trace?.record(block, segment.blockSource, leaves, closed = segment.isComplete) ?: block)
@@ -104,7 +105,7 @@ internal fun splitTopLevelDetails(
 
     while (cursor < text.length) {
         val lineEnd = findDetailsLineEnd(text, cursor)
-        val updatedFence = updateDetailsFenceState(text, cursor, lineEnd, activeFenceLen)
+        val updatedFence = updateDetailsFenceState(text, cursor, lineEnd, activeFenceLen, allowDeepIndent)
         if (updatedFence != null) {
             activeFenceLen = updatedFence
             cursor = skipDetailsLineBreak(text, lineEnd)
@@ -113,7 +114,7 @@ internal fun splitTopLevelDetails(
         val openTag = matchDetailsOpenAtLineStart(text, cursor, lineEnd, allowDeepIndent)
             ?: matchIncompleteDetailsOpenAtEof(text, cursor, lineEnd, allowDeepIndent)
         if (openTag == null) {
-            cursor = advanceRawLineSkippingCodeSpans(text, cursor, lineEnd)
+            cursor = advanceRawLineSkippingCodeSpans(text, cursor, lineEnd, allowDeepIndent)
             continue
         }
         foundDetails = true
@@ -133,7 +134,12 @@ internal fun splitTopLevelDetails(
 }
 
 /** 扫描普通段落行并跳过可能跨行的闭合反引号代码段，避免代码段内行首 `<details>` 被误解析。 */
-private fun advanceRawLineSkippingCodeSpans(text: String, start: Int, initialLineEnd: Int): Int {
+private fun advanceRawLineSkippingCodeSpans(
+    text: String,
+    start: Int,
+    initialLineEnd: Int,
+    allowDeepFenceIndent: Boolean,
+): Int {
     var index = start
     var lineEnd = initialLineEnd
     while (index < lineEnd) {
@@ -141,7 +147,7 @@ private fun advanceRawLineSkippingCodeSpans(text: String, start: Int, initialLin
             index++
             continue
         }
-        val afterSpan = skipBoundedDetailsCodeSpan(text, index)
+        val afterSpan = skipBoundedDetailsCodeSpan(text, index, allowDeepFenceIndent)
         index = afterSpan
         if (afterSpan > lineEnd) lineEnd = findDetailsLineEnd(text, afterSpan)
     }
@@ -154,11 +160,12 @@ private fun updateDetailsFenceState(
     lineStart: Int,
     lineEnd: Int,
     activeFenceLen: Int,
+    allowDeepIndent: Boolean,
 ): Int? {
     if (activeFenceLen > 0) {
-        return if (isClosingDetailsCodeFence(text, lineStart, lineEnd, activeFenceLen)) 0 else activeFenceLen
+        return if (isClosingDetailsCodeFence(text, lineStart, lineEnd, activeFenceLen, allowDeepIndent)) 0 else activeFenceLen
     }
-    val opened = matchOpeningDetailsCodeFence(text, lineStart, lineEnd)
+    val opened = matchOpeningDetailsCodeFence(text, lineStart, lineEnd, allowDeepIndent)
     return if (opened > 0) opened else null
 }
 
@@ -197,7 +204,8 @@ private fun findMatchingDetailsClose(text: String, start: Int): DetailsBodyMatch
     while (pos < text.length) {
         val lineEnd = findDetailsLineEnd(text, pos)
         val nextLineStart = skipDetailsLineBreak(text, lineEnd)
-        val updatedFence = if (atLineStart) updateDetailsFenceState(text, pos, lineEnd, activeFenceLen) else null
+        // 折叠体内部经 dedent 后可包含 4 空格缩进围栏，这里同步放开围栏缩进检测以保护围栏内标签
+        val updatedFence = if (atLineStart) updateDetailsFenceState(text, pos, lineEnd, activeFenceLen, allowDeepIndent = true) else null
         if (updatedFence != null) {
             activeFenceLen = updatedFence
             pos = nextLineStart
@@ -206,7 +214,7 @@ private fun findMatchingDetailsClose(text: String, start: Int): DetailsBodyMatch
         val scanned = scanDetailsLineTags(text, pos, lineEnd, atLineStart || allowOpenHere, depth)
         val close = scanned.matchedClose
         if (close != null) {
-            return DetailsBodyMatch(close.first, close.last, isComplete = true, endedInsideFence = false)
+            return DetailsBodyMatch(close.start, close.end, isComplete = true, endedInsideFence = false)
         }
         depth = scanned.depth
         pos = scanned.nextPos
@@ -231,7 +239,7 @@ private fun scanDetailsLineTags(
     while (index < lineEnd) {
         val ch = text[index]
         if (ch == '`') {
-            val afterSpan = skipBoundedDetailsCodeSpan(text, index)
+            val afterSpan = skipBoundedDetailsCodeSpan(text, index, allowDeepFenceIndent = true)
             if (afterSpan > lineEnd) {
                 return DetailsLineScanResult(afterSpan, atLineStart = text[afterSpan - 1] == '\n', depth = depth)
             }
@@ -242,7 +250,7 @@ private fun scanDetailsLineTags(
         val tagStep = if (ch == '<') tryStepDetailsAngleTag(text, index, lineEnd, allowOpen, depth) else null
         if (tagStep != null) {
             tagStep.matchedClose?.let { close ->
-                return DetailsLineScanResult(close.last, atLineStart = false, depth = 0, matchedClose = close)
+                return DetailsLineScanResult(close.end, atLineStart = false, depth = 0, matchedClose = close)
             }
             depth = tagStep.nextDepth
             allowOpen = tagStep.allowOpenAfter
@@ -269,7 +277,7 @@ private fun tryStepDetailsAngleTag(
     if (closeEnd >= 0) {
         val nextDepth = depth - 1
         return if (nextDepth == 0) {
-            AngleTagStep(closeEnd, 0, allowOpenAfter = true, matchedClose = index..closeEnd)
+            AngleTagStep(closeEnd, 0, allowOpenAfter = true, matchedClose = DetailsTextSpan(index, closeEnd))
         } else {
             AngleTagStep(closeEnd, nextDepth, allowOpenAfter = true)
         }
@@ -296,17 +304,17 @@ private fun extractDetailsSummaryAndBody(
         }
         return ExtractedSummaryBody(null, null, rawInner, rawSource)
     }
-    val closeRange = findSummaryCloseRange(rawInner, openEnd)
-    if (closeRange != null) {
+    val closeSpan = findSummaryCloseSpan(rawInner, openEnd)
+    if (closeSpan != null) {
         val normalized = normalizeSummaryWithSource(
-            rawInner.substring(openEnd, closeRange.first),
-            rawSource?.slice(openEnd, closeRange.first),
+            rawInner.substring(openEnd, closeSpan.start),
+            rawSource?.slice(openEnd, closeSpan.start),
         )
         return ExtractedSummaryBody(
             summary = normalized.first,
             summarySource = normalized.second,
-            body = rawInner.substring(closeRange.second),
-            bodySource = rawSource?.slice(closeRange.second),
+            body = rawInner.substring(closeSpan.end),
+            bodySource = rawSource?.slice(closeSpan.end),
         )
     }
     return handleUnclosedSummary(rawInner, rawSource, openEnd, isComplete)
