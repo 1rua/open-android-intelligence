@@ -17,6 +17,7 @@ internal class HarnessReplyAttempts(private val enabled: Boolean) {
 
     private val active = linkedMapOf<String, Attempt>()
     private val ended = linkedMapOf<String, Long?>()
+    private val awaitingArchive = linkedSetOf<String>()
     private val archives = linkedMapOf<Long, Archive>()
     private val replaced = linkedMapOf<String, Map<String, Long>>()
     private var newestCursor = -1L
@@ -51,8 +52,10 @@ internal class HarnessReplyAttempts(private val enabled: Boolean) {
         val cursor = snapshot.cursor ?: return emptyList()
         val activeId = snapshot.activeAttempt?.nonBlankText("attemptId")
         val missing = active.filter { (id, attempt) -> id != activeId && attempt.start < cursor }.keys.toList()
+        val committed = awaitingArchive.filter { id -> id != activeId && ended[id]?.let { it <= cursor } == true }
         missing.forEach { recordEnd(it, null) }
-        return missing
+        awaitingArchive.removeAll(committed.toSet())
+        return missing + committed
     }
 
     fun end(frame: JsonValue, retire: (String) -> List<VerifiedConversationEvent>,
@@ -71,10 +74,12 @@ internal class HarnessReplyAttempts(private val enabled: Boolean) {
     private fun endCommitted(id: String, outcome: JsonValue,
         replace: (String, TimelineUpsert) -> List<VerifiedConversationEvent>): List<VerifiedConversationEvent> {
         val sequence = committedSequence(id, outcome) ?: return emptyList()
+        val hadAttempt = id in active
         recordEnd(id, sequence)
         val archive = archives[sequence]
         val replacement = archive?.let { replace(id, it.event) }.orEmpty()
         if (archive != null && replacement.isNotEmpty()) archives[sequence] = Archive(archive.event)
+        else if (hadAttempt) awaitingArchive.add(id)
         return replacement + releaseWaitingArchives()
     }
 
@@ -93,11 +98,15 @@ internal class HarnessReplyAttempts(private val enabled: Boolean) {
     private fun recordEnd(id: String, seq: Long?) {
         active.remove(id)
         ended[id] = seq
-        if (ended.size > 4096) ended.remove(ended.keys.first())
+        if (ended.size > 4096) {
+            val oldest = ended.keys.first()
+            ended.remove(oldest)
+            awaitingArchive.remove(oldest)
+        }
     }
 
     fun reconcile(
-        record: JsonValue, projected: List<VerifiedConversationEvent>, historical: Boolean,
+        record: JsonValue, projected: List<VerifiedConversationEvent>,
         replace: (String, TimelineUpsert) -> List<VerifiedConversationEvent>,
     ): List<VerifiedConversationEvent> {
         val sequence = record.number("seq") ?: return projected
@@ -109,9 +118,7 @@ internal class HarnessReplyAttempts(private val enabled: Boolean) {
         val attemptId = ended.entries.firstOrNull { it.value == sequence }?.key
         if (attemptId != null) return projectCommit(attemptId, event, sequence, projected, replace)
         val contenders = active.filterValues { it.mayCommit(data, sequence) }.keys
-        val old = archives[sequence]
-        val waiting = if (historical) old?.waitingFor.orEmpty() else contenders
-        rememberArchive(sequence, Archive(event, waiting))
+        rememberArchive(sequence, Archive(event, contenders))
         return withoutWaitingArchives(projected.map { if (it == event) knownReplacement(event) else it })
     }
 
@@ -120,6 +127,7 @@ internal class HarnessReplyAttempts(private val enabled: Boolean) {
         replace: (String, TimelineUpsert) -> List<VerifiedConversationEvent>,
     ): List<VerifiedConversationEvent> {
         rememberArchive(sequence, Archive(event))
+        awaitingArchive.remove(attemptId)
         val existing = replaced[event.message.id].orEmpty().filterKeys { it == "remote-stream:$attemptId" }
         if (existing.isNotEmpty()) return projected.map { if (it == event) knownReplacement(event) else it }
         val replacement = replace(attemptId, event)

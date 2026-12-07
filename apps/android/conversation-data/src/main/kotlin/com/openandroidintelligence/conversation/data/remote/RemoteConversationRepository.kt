@@ -36,7 +36,7 @@ class RemoteConversationRepository(
     private val lifetime = SupervisorJob(parentScope.coroutineContext[Job])
     private val scope = CoroutineScope(parentScope.coroutineContext + lifetime)
     private val projections = ConcurrentHashMap<String, RemoteTimelineProjection>()
-    private val stopRequests = RemoteStopRequests(carrier, scope, ::isCurrent, ::activeConversationChanged, ::fetchReconciliationSnapshot)
+    private val stopRequests = RemoteStopRequests(carrier, scope, ::isCurrent, ::activeConversationChanged) { fetchReconciliationSnapshot(it) }
     private var codexArchiveEvidence: (suspend (String, Set<String>) -> CodexArchiveEvidence)? = null
     private val follows = RemoteFollowBindings(scope)
     private val pending = ConcurrentHashMap<String, LinkedHashMap<String, PendingTurn>>()

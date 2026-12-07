@@ -29,7 +29,6 @@ import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -86,17 +85,18 @@ class RemoteSignalServiceClientTransportTest {
         val first = launch { channel.invoke("first", obj()) }
         try {
             wire.entered.await()
-            val current = AtomicBoolean(true)
+            val targetLock = Any()
+            var current = true
             val stop = async(start = CoroutineStart.UNDISPATCHED) {
                 runCatching {
-                    withContext(RemoteRpcSendGuard(current::get)) {
+                    withContext(RemoteRpcSendGuard(targetLock) { current }) {
                         channel.invoke("harness.remote.call", obj("endpoint" to "session/cancel"), timeoutMs = 1_000)
                     }
                 }
             }
             // 前一条占用一个线程，另一个线程处理完已排队的停止任务后才能越过此处。
             withContext(dispatcher) { assertTrue(stop.isActive) }
-            current.set(false)
+            synchronized(targetLock) { current = false }
             wire.release.countDown()
             val failure = stop.await().exceptionOrNull() as RemoteRpcException
             assertEquals("STALE_GENERATION", failure.code)

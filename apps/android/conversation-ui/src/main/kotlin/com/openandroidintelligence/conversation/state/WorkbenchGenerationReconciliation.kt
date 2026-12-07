@@ -159,7 +159,7 @@ internal class InactiveGenerationProgress {
 
 internal fun GenerationSnapshot.observedState(pending: PendingCancellation?, cancelled: Boolean): GenerationState = when {
     cancelled -> GenerationState.CANCELLED
-    pending != null && state != GenerationState.COMPLETED && state != GenerationState.CANCELLED -> GenerationState.CANCEL_REQUESTED
+    pending != null && !state.isTurnTerminal() -> GenerationState.CANCEL_REQUESTED
     else -> state
 }
 

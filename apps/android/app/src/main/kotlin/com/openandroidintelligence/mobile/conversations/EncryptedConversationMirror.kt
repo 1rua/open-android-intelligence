@@ -918,8 +918,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
             (it.id in retractions && it.bodyOrigin != MessageBodyOrigin.LOCAL_SUBMISSION) }
             .map { settleFailedStreamingRow(conversationId,withDurableStatus(conversationId,it)) }
         val merged = mergeLocalSendAtoms(visible,atoms.map { withDeletionBarrier(conversationId,it) })
-        // 磁盘记录已经过写入仲裁，也可能含有显式空补丁；输入页只补磁盘尚未保存的轮次。
-        // 原始只读镜像完整保留在磁盘，在输出投影出口执行确定性过滤与信封剥离
+        // 保留磁盘原文，输出时净化；轮次文件变动以磁盘仲裁结果为准，包括显式空补丁。
         return canonical.copy(messages=ContextInjectionFilter.projectTimeline(merged),
             deletedMessageIds=deletedIds,projectionRetractions=retractions,
             turnFileChanges=canonical.turnFileChanges + storedDiffs)
@@ -1021,10 +1020,14 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         }
     }
     override suspend fun loadTimeline(conversationId: String): TimelinePage? = withContext(ioDispatcher) {
-        val page = readStoredTimeline(conversationId, reportLocalFailure = true)
-        if (page == null && loadSendAtoms(conversationId).isEmpty() && legacySent(conversationId).isEmpty() &&
-            projectionRetractionIds(conversationId).isEmpty() && readTurnFileChanges(conversationId).isEmpty()) null
-        else mergeTimeline(conversationId, page ?: TimelinePage(emptyList(), null, hasCompleteHistory = false))
+        readLocalTimelineIo(true) { localTimeline(conversationId, reportLocalFailure = true) }
+    }
+    /** 先锁镜像实例，再用同一数据库事务读取正文、撤回和本地发送记录。 */
+    @Synchronized private fun localTimeline(id: String, reportLocalFailure: Boolean): TimelinePage? = documents.transaction {
+        val page = readStoredTimeline(id, reportLocalFailure)
+        if (page == null && loadSendAtoms(id).isEmpty() && legacySent(id).isEmpty() &&
+            projectionRetractionIds(id).isEmpty() && readTurnFileChanges(id).isEmpty()) return@transaction null
+        mergeTimeline(id, page ?: TimelinePage(emptyList(), null, hasCompleteHistory = false))
     }
 
     override suspend fun loadRecentTimeline(conversationId: String): TimelinePage? = progressiveHistory.loadRecentWindow(conversationId, online = false)
@@ -1115,7 +1118,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         val ids = listOf("timeline", "send-atoms", "legacy-sent").flatMap { type ->
             documents.keys(type).map { it.removePrefix("$type:") }
         }.distinct()
-        ids.flatMap { id -> mergeTimeline(id, timeline(id) ?: TimelinePage(emptyList(), null, hasCompleteHistory = false)).messages.mapNotNull { row ->
+        ids.flatMap { id -> localTimeline(id, reportLocalFailure = false)?.messages.orEmpty().mapNotNull { row ->
             check(row.conversationId?.value?.let { it == id } != false) { "MESSAGE_CONVERSATION_CONFLICT" }
             val attachments=row.parts.filterIsInstance<MessagePart.Attachment>()
             if (row.isDeleted || attachments.isEmpty()) null else row.copy(conversationId=ConversationId(id),parts=attachments)
@@ -1289,15 +1292,13 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
             deletedMessageIds=canonical.deletedMessageIds + previous?.deletedMessageIds.orEmpty() + canonical.messages.filter { it.isDeleted }.map { it.id }))
         turnFileChanges.saveHistory(id, page.turnFileChanges, turnFileChangeReadVersion)
     }
-    fun timeline(id: String): TimelinePage? = readStoredTimeline(id)
+    @Synchronized fun timeline(id: String): TimelinePage? = readStoredTimeline(id)
 
-    @Synchronized private fun readStoredTimeline(id: String, reportLocalFailure: Boolean = false): TimelinePage? =
-        readLocalTimelineIo(reportLocalFailure) {
-            if (isConversationDeleted(id)) return@readLocalTimelineIo null
-            val page = readLocalTimelineRecord(reportLocalFailure) { read("timeline:$id")?.let(::decodeTimeline) }
-                ?: return@readLocalTimelineIo null
-            page.copy(messages = page.messages.map { settleFailedStreamingRow(id, it) }.sortedWith(timelineOrderComparator))
-        }
+    private fun readStoredTimeline(id: String, reportLocalFailure: Boolean = false): TimelinePage? {
+        if (isConversationDeleted(id)) return null
+        val page = readLocalTimelineRecord(reportLocalFailure) { read("timeline:$id")?.let(::decodeTimeline) } ?: return null
+        return page.copy(messages = page.messages.map { settleFailedStreamingRow(id, it) }.sortedWith(timelineOrderComparator))
+    }
     @Synchronized fun apply(event: VerifiedConversationEvent): Unit = documents.transaction {
         if (eventConversationId(event)?.let(::isConversationDeleted) == true && event !is VerifiedConversationEvent.ConversationsChanged) {
             return@transaction

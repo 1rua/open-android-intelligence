@@ -139,6 +139,42 @@ class HarnessReplyIdentityTest {
         }
     }
 
+    @Test fun `读到同一步的新归档时先保留流式回复直到收到归档回执`() = runTest {
+        withRepository { repository, host, events ->
+            host.startReply()
+            runCurrent()
+            val before = events.size
+            host.records = listOf(answer(3, "host-reply", turn = 1, step = 1))
+            val beforeReceipt = repository.timeline(conversationId, PageRequest())
+            assertFalse(beforeReceipt.messages.any { it.id == "host-reply" })
+            assertEquals(before, events.size)
+
+            host.emit(end("attempt-1", 3))
+            runCurrent()
+            val replacement = events.drop(before).filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single()
+            assertEquals("host-reply", replacement.message.id)
+            assertEquals(setOf("remote-stream:attempt-1"), replacement.projectionRetractions.keys)
+        }
+    }
+
+    @Test fun `无可见归档的已提交尝试在较新完整快照后撤下且不会复活`() = runTest {
+        withRepository { _, host, events ->
+            host.startReply()
+            runCurrent()
+            val before = events.size
+            host.emit(end("attempt-1", 3))
+            host.emit(snapshot(2, null))
+            runCurrent()
+            assertEquals(before, events.size)
+
+            host.emit(snapshot(3, null))
+            host.emit(chunk(1, obj("type" to "text-delta", "index" to 0, "text" to "迟到片段")))
+            runCurrent()
+            val removed = events.drop(before).single() as VerifiedConversationEvent.TimelineTombstoned
+            assertEquals("remote-stream:attempt-1", removed.messageId)
+        }
+    }
+
     @Test fun `重连同游标的早期空快照保留之后启动的尝试`() = runTest {
         withRepository { _, host, events ->
             host.startReply()

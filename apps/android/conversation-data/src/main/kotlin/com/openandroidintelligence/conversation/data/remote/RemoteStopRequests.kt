@@ -16,6 +16,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** 同一会话的界面共用一次中断及确认状态。 */
 internal class RemoteStopRequests(
@@ -23,18 +24,17 @@ internal class RemoteStopRequests(
     private val scope: CoroutineScope,
     private val isCurrent: () -> Boolean,
     private val publishGeneration: () -> Unit,
-    private val readHistory: suspend (String) -> RemoteReconciliationSnapshot,
+    private val reconcileHistory: suspend (String) -> Unit,
 ) {
     private inner class Request(val conversationId: String, val generationId: String, val target: RemoteTimelineProjection) {
         val receipt = scope.async(start = CoroutineStart.LAZY) { dispatch(this@Request) }
         @Volatile var timedOut = false
 
         // 鉴权连接与原始轮次都必须仍有效。
-        fun maySend(): Boolean = isCurrent() && synchronized(target) {
-            stopping[conversationId] === this && activeId() != null
+        fun maySend(expectedNativeId: String? = null): Boolean = isCurrent() && synchronized(target) {
+            val active = target.cancellationGeneration(generationId)
+            stopping[conversationId] === this && active != null && (expectedNativeId == null || active == expectedNativeId)
         }
-
-        fun activeId(): String? = synchronized(target) { target.cancellationGeneration(generationId) }
     }
 
     private val stopping = ConcurrentHashMap<String, Request>()
@@ -69,7 +69,7 @@ internal class RemoteStopRequests(
             if (!request.maySend()) throw RemoteSessionException("STALE_GENERATION")
             val turnId = synchronized(request.target) { nativeGeneration(request.target, request.generationId) }
                 ?: throw RemoteSessionException("STALE_GENERATION")
-            withContext(RemoteRpcSendGuard(request::maySend)) {
+            withContext(RemoteRpcSendGuard(request.target) { request.maySend(turnId) }) {
                 carrier.interrupt(RemoteLocalIds.decode(request.conversationId), turnId)
             }
             check(isCurrent()) { "REMOTE_CONNECTION_REPLACED" }
@@ -86,8 +86,9 @@ internal class RemoteStopRequests(
 
     private suspend fun reconcileTimeout(request: Request) {
         if (!request.maySend()) return
-        val history = try {
-            readHistory(request.conversationId)
+        // 只接受共享投影确认的轮次变化，读取被较新请求取代时不能据此解除等待。
+        try {
+            withTimeoutOrNull(STOP_CONFIRMATION_TIMEOUT_MS) { reconcileHistory(request.conversationId) }
         } catch (failure: IOException) {
             historyUnavailable(failure)
         } catch (failure: IllegalStateException) {
@@ -96,17 +97,13 @@ internal class RemoteStopRequests(
             historyUnavailable(failure)
         }
         if (!request.maySend()) return
-        if (history?.activityKnown == true && history.activeGenerationId == request.activeId()) release(request)
-        else {
-            request.timedOut = true
-            publishGeneration()
-        }
+        request.timedOut = true
+        publishGeneration()
     }
 
-    private fun historyUnavailable(failure: Exception): RemoteReconciliationSnapshot? {
+    private fun historyUnavailable(failure: Exception) {
         if (failure is CancellationException) throw failure
         GatewayLog.w("OaiRemoteStop", "stage=stop.reconcile code=${failure.javaClass.simpleName}")
-        return null
     }
 
     private fun nativeGeneration(target: RemoteTimelineProjection, generationId: String): String? {

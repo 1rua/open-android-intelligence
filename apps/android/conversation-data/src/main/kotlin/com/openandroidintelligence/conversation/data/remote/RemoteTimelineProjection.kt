@@ -964,7 +964,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val acpArchive = isAcpArchivedTimelineEvent(envelope, wrappedEvent, event, seq, source.historical, historyOrigin)
         val events = inToolTurn(turn) { durable(event, durableSource, acpArchive) }
         if (!source.historical && event.text("type") == "turn/start") idleHistory.confirmQuestionTurn(generationId)
-        return harnessReplyAttempts.reconcile(event, events, source.historical) { attempt, archive ->
+        return harnessReplyAttempts.reconcile(event, events) { attempt, archive ->
             replaceHarnessAttempt(attempt, archive, durableSource)
         }
     }
