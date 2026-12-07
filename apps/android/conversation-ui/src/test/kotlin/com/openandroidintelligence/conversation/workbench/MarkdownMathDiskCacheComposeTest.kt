@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -174,16 +175,18 @@ class MarkdownMathDiskCacheComposeTest {
     }
 
     @Test
-    fun lateSizeIndexPreloadRecompositionSnapsPlaceholderHeightBeforeBitmapCompletes() {
+    fun lateSizeIndexPreloadWaitsBeforeFirstVisibleLayoutForZeroHeightJump() {
         val blockGate = CompletableDeferred<MathRenderOutcome.Ready?>()
         val expectedBlockSize = IntSize(180, 120)
         val indexRevision = MutableStateFlow(0)
+        val indexReady = MutableStateFlow(false)
         var indexLoaded = false
         val delayedIndexRenderer = object : MathFormulaRenderer {
             override fun cached(key: MarkdownMathRenderKey): MathRenderOutcome? = null
             override fun cachedDisplaySize(key: MarkdownMathRenderKey): IntSize? =
                 if (indexLoaded) expectedBlockSize else null
             override val sizeIndexRevision: StateFlow<Int> = indexRevision
+            override val sizeIndexReady: StateFlow<Boolean> = indexReady
             override val supportsDiskRestore: Boolean = true
             override suspend fun restorePersisted(key: MarkdownMathRenderKey): MathRenderOutcome.Ready? = blockGate.await()
             override suspend fun render(request: MathRenderRequest): MathRenderOutcome = MathRenderOutcome.Unavailable
@@ -197,23 +200,77 @@ class MarkdownMathDiskCacheComposeTest {
             }
         }
         compose.waitForIdle()
+        // 索引尚未就绪时不应先以错误的 40dp 默认占位进入可见布局，也不得闪现源码
+        compose.onAllNodesWithTag(MARKDOWN_MATH_BLOCK_TAG).assertCountEquals(0)
         compose.onNodeWithTag(MARKDOWN_MATH_FALLBACK_TAG).assertDoesNotExist()
 
-        // 模拟冷启动首帧之后后台 sizes.idx 才预加载完毕：位图未返回前即应重组对齐到精确逻辑高度
+        // 索引加载完毕后首个可见布局即直接对齐到精确逻辑高度（比较起点为首个可见布局）
         compose.runOnIdle {
             indexLoaded = true
             indexRevision.value = 1
+            indexReady.value = true
         }
         compose.waitForIdle()
-        val snappedBounds = compose.onNodeWithTag(MARKDOWN_MATH_BLOCK_TAG).getUnclippedBoundsInRoot()
+        val firstVisibleBounds = compose.onNodeWithTag(MARKDOWN_MATH_BLOCK_TAG).getUnclippedBoundsInRoot()
 
         blockGate.complete(MathRenderOutcome.Ready(sampleImageBitmap(expectedBlockSize.width, expectedBlockSize.height), expectedBlockSize))
         compose.waitForIdle()
         val renderedBounds = compose.onNodeWithTag(MARKDOWN_MATH_BLOCK_TAG).getUnclippedBoundsInRoot()
-        val snappedHeight = snappedBounds.bottom.value - snappedBounds.top.value
+        val firstVisibleHeight = firstVisibleBounds.bottom.value - firstVisibleBounds.top.value
         val renderedHeight = renderedBounds.bottom.value - renderedBounds.top.value
-        assertEquals("索引晚到触发重组后高度应与最终位图完全一致", renderedHeight, snappedHeight, 0.5f)
+        assertEquals("从首个可见布局到最终位图渲染高度应完全一致零跳动", renderedHeight, firstVisibleHeight, 0.5f)
         compose.onNodeWithTag(MARKDOWN_MATH_RENDERED_TAG).assertIsDisplayed()
+    }
+
+    @Test
+    fun evictedEntryFailureFallbackDoesNotKeepGiantStaleHeight() {
+        val latex = "\\begin{pmatrix}1\\\\2\\end{pmatrix}"
+        val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val firstDrivers = AtomicInteger(0)
+            val firstRenders = AtomicInteger(0)
+            var activeRenderer by mutableStateOf(
+                createStubRenderer(FileMathFormulaDiskCache(cacheDir), persistScope, firstDrivers, firstRenders, IntSize(80, 2048)),
+            )
+            var mounted by mutableStateOf(true)
+            compose.setContent {
+                MaterialTheme {
+                    if (mounted) {
+                        CompositionLocalProvider(LocalMathFormulaRenderer provides activeRenderer) {
+                            MarkdownMathBlock(latex = latex, isStreaming = false, isComplete = true)
+                        }
+                    }
+                }
+            }
+            awaitRenderedTag(MARKDOWN_MATH_RENDERED_TAG)
+            compose.waitUntil(5_000) { cacheDir.listFiles()?.any { it.name.endsWith(".omath") } == true }
+
+            // 预加载含 2048px 高度的尺寸索引，随后模拟另一进程淘汰 .omath 文件并让重渲失败
+            val coldDisk = FileMathFormulaDiskCache(cacheDir)
+            coldDisk.preloadSizeIndex()
+            val entryFile = cacheDir.listFiles()!!.first { it.name.endsWith(".omath") }
+            assertTrue(entryFile.delete())
+
+            val failDrivers = AtomicInteger(0)
+            val failRenders = AtomicInteger(0)
+            val failingRenderer = createStubRenderer(coldDisk, persistScope, failDrivers, failRenders, resultSize = null)
+            compose.runOnIdle { mounted = false }
+            compose.waitForIdle()
+            compose.runOnIdle {
+                activeRenderer.dispose()
+                activeRenderer = failingRenderer
+                mounted = true
+            }
+            compose.waitUntil(5_000) {
+                compose.onAllNodesWithTag(MARKDOWN_MATH_FALLBACK_TAG).fetchSemanticsNodes().isNotEmpty()
+            }
+            val fallbackBounds = compose.onNodeWithTag(MARKDOWN_MATH_BLOCK_TAG).getUnclippedBoundsInRoot()
+            val fallbackHeightDp = fallbackBounds.bottom.value - fallbackBounds.top.value
+            assertTrue("失败回退高度不应沿用陈旧 2048px 高度留下大块空白，实际: ${fallbackHeightDp}dp", fallbackHeightDp < 160f)
+            failingRenderer.dispose()
+        } finally {
+            persistScope.cancel()
+        }
     }
 
     @Test

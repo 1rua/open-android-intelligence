@@ -39,7 +39,6 @@ import androidx.compose.ui.unit.sp
 import com.openandroidintelligence.conversation.theme.Dimensions
 import kotlinx.coroutines.delay
 import java.util.LinkedHashMap
-import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
@@ -221,8 +220,8 @@ fun MarkdownMathBlock(
     }
     val cachedSize = remember(legacyKey) { MarkdownMathSizeCache.size(legacyKey) }
     val state = rememberRenderedMathState(request, enabled = shouldRender, debounceStreaming = isStreaming)
-    val ready = state.outcome as? MathRenderOutcome.Ready
-    val knownSize = state.persistedDisplaySize ?: cachedSize
+    val layoutSpec = resolveMathBlockLayoutSpec(state, cachedSize) ?: return
+    val ready = layoutSpec.ready
     val scrollState = rememberScrollState()
 
     // 外层 BoxWithConstraints 先获取有限视口宽度，避免放入 horizontalScroll 内得到 Infinity。
@@ -236,12 +235,11 @@ fun MarkdownMathBlock(
         } else {
             Modifier
         }
-        val exactHeight = ready != null || (state.restoringFromDisk && knownSize != null)
         Box(
             containerModifier
                 .fillMaxWidth()
                 .testTag(MARKDOWN_MATH_BLOCK_TAG)
-                .then(mathBlockHeightModifier(ready?.size ?: knownSize, density, exactHeight = exactHeight)),
+                .then(mathBlockHeightModifier(layoutSpec.heightSize, density, exactHeight = layoutSpec.exactHeight)),
         ) {
             if (ready != null) {
                 RenderedBlockMathImage(latex, ready, density, viewportWidthDp, scrollState)
@@ -250,6 +248,26 @@ fun MarkdownMathBlock(
             }
         }
     }
+}
+
+private data class MathBlockLayoutSpec(
+    val ready: MathRenderOutcome.Ready?,
+    val heightSize: IntSize?,
+    val exactHeight: Boolean,
+)
+
+private fun resolveMathBlockLayoutSpec(state: RenderedMathState, cachedSize: IntSize?): MathBlockLayoutSpec? {
+    val outcome = state.outcome
+    if (outcome is MathRenderOutcome.Ready) {
+        return MathBlockLayoutSpec(outcome, outcome.size, exactHeight = true)
+    }
+    if (state.restoringFromDisk) {
+        val restoringSize = state.persistedDisplaySize ?: cachedSize
+        if (restoringSize == null && !state.sizeReady) return null
+        return MathBlockLayoutSpec(null, restoringSize, exactHeight = restoringSize != null)
+    }
+    val fallbackSize = if (outcome is MathRenderOutcome.Unavailable) null else cachedSize
+    return MathBlockLayoutSpec(null, fallbackSize, exactHeight = false)
 }
 
 /** 计算块级公式字形在视口容器中的真实边界，使流式光标贴合居中或滚动后的公式右缘。 */
@@ -356,34 +374,69 @@ private fun rememberMathRenderRequest(
     }
 }
 
-private data class RenderedMathState(val outcome: MathRenderOutcome?, val restoringFromDisk: Boolean, val persistedDisplaySize: IntSize?)
+private data class RenderedMathState(
+    val outcome: MathRenderOutcome?, val restoringFromDisk: Boolean, val persistedDisplaySize: IntSize?, val sizeReady: Boolean,
+)
 
 @Composable
 private fun rememberRenderedMathState(
     request: MathRenderRequest, enabled: Boolean, debounceStreaming: Boolean,
 ): RenderedMathState {
-    if (!enabled) return RenderedMathState(outcome = null, restoringFromDisk = false, persistedDisplaySize = null)
+    if (!enabled) return RenderedMathState(null, restoringFromDisk = false, persistedDisplaySize = null, sizeReady = true)
     val view = LocalView.current
     val renderer = LocalMathFormulaRenderer.current ?: remember(view) { SharedKaTeXRendererRegistry.forView(view) }
     val cached = renderer.cached(request.key)
     var rendered by remember(renderer, request.key) { mutableStateOf(cached) }
     var diskChecked by remember(renderer, request.key) { mutableStateOf(cached != null || !renderer.supportsDiskRestore) }
+    var preparedSize by remember(renderer, request.key) { mutableStateOf<IntSize?>(null) }
+    var sizePrepared by remember(renderer, request.key) { mutableStateOf(hasImmediateDisplaySize(renderer, request.key, cached)) }
     LaunchedEffect(renderer, request, debounceStreaming) {
-        rendered = resolveMathOutcome(renderer, request, debounceStreaming) { diskChecked = true }
+        rendered = prepareAndResolveMathOutcome(
+            renderer = renderer,
+            request = request,
+            debounceStreaming = debounceStreaming,
+            onSizePrepared = { size ->
+                preparedSize = size
+                sizePrepared = true
+            },
+            onDiskChecked = { diskChecked = true },
+        )
         diskChecked = true
     }
     val outcome = cached ?: rendered
     val restoringFromDisk = outcome == null && !diskChecked
-    val persistedSize = observePersistedDisplaySize(renderer, request.key, restoringFromDisk)
-    return RenderedMathState(outcome, restoringFromDisk, persistedSize)
+    val (persistedSize, indexReady) = observePersistedDisplayState(renderer, request.key, restoringFromDisk)
+    val resolvedSize = if (restoringFromDisk) persistedSize ?: preparedSize else persistedSize
+    return RenderedMathState(outcome, restoringFromDisk, resolvedSize, indexReady || sizePrepared || resolvedSize != null)
+}
+
+private fun hasImmediateDisplaySize(
+    renderer: MathFormulaRenderer, key: MarkdownMathRenderKey, cached: MathRenderOutcome?,
+): Boolean = cached != null || !renderer.supportsDiskRestore ||
+    renderer.cachedDisplaySize(key) != null || renderer.sizeIndexReady?.value != false
+
+private suspend fun prepareAndResolveMathOutcome(
+    renderer: MathFormulaRenderer,
+    request: MathRenderRequest,
+    debounceStreaming: Boolean,
+    onSizePrepared: (IntSize?) -> Unit,
+    onDiskChecked: () -> Unit,
+): MathRenderOutcome {
+    if (renderer.supportsDiskRestore && renderer.cached(request.key) == null && renderer.cachedDisplaySize(request.key) == null) {
+        onSizePrepared(renderer.prepareDisplaySize(request.key))
+    } else {
+        onSizePrepared(renderer.cachedDisplaySize(request.key))
+    }
+    return resolveMathOutcome(renderer, request, debounceStreaming, onDiskChecked)
 }
 
 @Composable
-private fun observePersistedDisplaySize(
+private fun observePersistedDisplayState(
     renderer: MathFormulaRenderer, key: MarkdownMathRenderKey, restoringFromDisk: Boolean,
-): IntSize? {
+): Pair<IntSize?, Boolean> {
+    val indexReady = if (restoringFromDisk) renderer.sizeIndexReady?.collectAsState()?.value ?: true else true
     if (restoringFromDisk) renderer.sizeIndexRevision?.collectAsState()?.value
-    return renderer.cachedDisplaySize(key)
+    return renderer.cachedDisplaySize(key) to indexReady
 }
 
 private suspend fun resolveMathOutcome(
@@ -438,53 +491,4 @@ private fun resolveFontSizePx(fontSize: TextUnit, density: Density): Float {
     val pixels = with(density) { resolved.toPx() }
     if (pixels.isFinite() && pixels > 0f) return pixels
     return with(density) { DEFAULT_MATH_FONT_SIZE.toPx() }
-}
-
-/** ARGB → CSS 颜色；不透明时用 `#RRGGBB`，带透明度时用 CSS Color 4 的 `#RRGGBBAA`。 */
-internal fun argbToCssColor(argb: Int): String {
-    val alpha = (argb ushr 24) and 0xFF
-    val red = (argb ushr 16) and 0xFF
-    val green = (argb ushr 8) and 0xFF
-    val blue = argb and 0xFF
-    return if (alpha == 0xFF) {
-        String.format(Locale.US, "#%02X%02X%02X", red, green, blue)
-    } else {
-        String.format(Locale.US, "#%02X%02X%02X%02X", red, green, blue, alpha)
-    }
-}
-
-/** CSS 像素值：最多保留 4 位小数并去掉尾零，16.0f 输出 `16px`。 */
-internal fun formatCssPx(value: Float): String {
-    val safe = if (value.isFinite() && value > 0f) value.coerceIn(1f, 512f) else 16f
-    val text = String.format(Locale.US, "%.4f", safe).trimEnd('0').trimEnd('.')
-    return "$text" + "px"
-}
-
-/** 把任意文本转成安全的 JS 字符串字面量（含外层双引号），阻止 `</script>` 等脚本截断注入。 */
-internal fun escapeJsStringLiteral(value: String): String {
-    val builder = StringBuilder(value.length + 16)
-    builder.append('"')
-    for (ch in value) {
-        when (ch) {
-            '\\' -> builder.append("\\\\")
-            '"' -> builder.append("\\\"")
-            '\n' -> builder.append("\\n")
-            '\r' -> builder.append("\\r")
-            '\t' -> builder.append("\\t")
-            '\b' -> builder.append("\\b")
-            '\u000C' -> builder.append("\\f")
-            '<' -> builder.append("\\u003c")
-            '>' -> builder.append("\\u003e")
-            '&' -> builder.append("\\u0026")
-            '\u2028' -> builder.append("\\u2028")
-            '\u2029' -> builder.append("\\u2029")
-            else -> if (ch < ' ') {
-                builder.append(String.format(Locale.US, "\\u%04x", ch.code))
-            } else {
-                builder.append(ch)
-            }
-        }
-    }
-    builder.append('"')
-    return builder.toString()
 }

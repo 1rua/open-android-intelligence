@@ -9,8 +9,16 @@ import android.view.ViewGroup
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebView
 import android.widget.FrameLayout
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.IntSize
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -64,6 +72,10 @@ internal object SharedKaTeXRendererRegistry {
         }
     }
 
+    fun warmUp(context: Context) {
+        synchronized(byRoot) { ensureDiskCacheLocked(context) }
+    }
+
     fun clearCache() {
         processCache.clear()
         diskCache?.clear()
@@ -75,6 +87,7 @@ internal object SharedKaTeXRendererRegistry {
         // 目录路径延迟到 Dispatchers.IO 读写时解析，同时后台预加载轻量尺寸索引，确保主线程零磁盘 I/O。
         return FileMathFormulaDiskCache(
             directoryProvider = { File(appContext.cacheDir, MATH_DISK_CACHE_SUBDIR) },
+            deferredCleanupScope = persistScope,
         ).also { created ->
             diskCache = created
             persistScope.launch { created.preloadSizeIndex() }
@@ -124,6 +137,32 @@ private object UnavailableMathRenderer : MathFormulaRenderer {
     override fun cached(key: MarkdownMathRenderKey): MathRenderOutcome? = null
     override suspend fun render(request: MathRenderRequest): MathRenderOutcome = MathRenderOutcome.Unavailable
 }
+
+/** 在工作台或数字助手窗口进入时提前异步预热公式尺寸索引，零主线程磁盘 I/O。 */
+fun warmUpMarkdownMathDiskCache(context: Context) {
+    SharedKaTeXRendererRegistry.warmUp(context)
+}
+
+/** 历史消息首次可见布局前短暂等待磁盘尺寸索引就绪，避免块级高度与行内换行在首帧跳动。 */
+@Composable
+internal fun rememberMathDiskSizesReady(isStreaming: Boolean, text: String): Boolean {
+    if (isStreaming || !mayContainMathCandidate(text)) return true
+    val view = LocalView.current
+    val renderer = LocalMathFormulaRenderer.current ?: remember(view) { SharedKaTeXRendererRegistry.forView(view) }
+    if (!renderer.supportsDiskRestore) return true
+    val readyFlow = renderer.sizeIndexReady ?: return true
+    val indexReady by readyFlow.collectAsState()
+    if (indexReady) return true
+    var waitDone by remember(renderer) { mutableStateOf(false) }
+    LaunchedEffect(renderer) {
+        renderer.awaitSizeIndexReady()
+        waitDone = true
+    }
+    return indexReady || waitDone
+}
+
+private fun mayContainMathCandidate(text: String): Boolean =
+    text.indexOf('$') >= 0 || text.contains("\\(") || text.contains("\\[")
 
 /**
  * 单个复用离屏 KaTeX WebView 驱动：

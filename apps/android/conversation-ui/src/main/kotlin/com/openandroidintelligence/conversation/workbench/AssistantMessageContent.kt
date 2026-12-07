@@ -61,6 +61,7 @@ private fun renderPlainStreamingReply(
     presentations: StreamingPresentationRegistry?,
     renderInBubble: @Composable (@Composable ColumnScope.() -> Unit) -> Unit,
 ) {
+    if (!rememberMathDiskSizesReady(entry.isStreaming, entry.text)) return
     renderInBubble {
         StreamingReplyBody(entry, presentations) { shownBlocks, presenting ->
             MarkdownDocumentView(blocks = shownBlocks, isStreaming = presenting)
@@ -124,6 +125,7 @@ private fun renderFinalAnswerInBubble(
     presentations: StreamingPresentationRegistry?,
     renderInBubble: @Composable (@Composable ColumnScope.() -> Unit) -> Unit,
 ) {
+    if (!rememberMathDiskSizesReady(entryStreaming, entry.text)) return
     renderInBubble {
         if (presentations != null) {
             StreamingReplyBody(entry, presentations, finalOnly = true) { shownBlocks, presenting ->

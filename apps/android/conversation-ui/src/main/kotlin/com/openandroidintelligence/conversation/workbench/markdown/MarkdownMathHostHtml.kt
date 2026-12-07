@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.workbench
 
 import androidx.compose.ui.unit.IntSize
+import java.util.Locale
 
 /** 常驻壳页面返回的错误语义，区分公式自身失败（可缓存）与引擎未就绪（暂态可重试）。 */
 internal enum class MathHostErrorKind {
@@ -126,3 +127,54 @@ private fun parseHostErrorKind(code: String): MathHostErrorKind? = when (code) {
 /** 将常驻壳页面测得的 CSS 像素尺寸换算为 Compose 物理像素尺寸。 */
 internal fun MathHostMeasurement.toPhysicalSize(density: Float): IntSize =
     cssToPhysicalSize(natural, document, density)
+
+/** ARGB → CSS 颜色；不透明时用 `#RRGGBB`，带透明度时用 CSS Color 4 的 `#RRGGBBAA`。 */
+internal fun argbToCssColor(argb: Int): String {
+    val alpha = (argb ushr 24) and 0xFF
+    val red = (argb ushr 16) and 0xFF
+    val green = (argb ushr 8) and 0xFF
+    val blue = argb and 0xFF
+    return if (alpha == 0xFF) {
+        String.format(Locale.US, "#%02X%02X%02X", red, green, blue)
+    } else {
+        String.format(Locale.US, "#%02X%02X%02X%02X", red, green, blue, alpha)
+    }
+}
+
+/** CSS 像素值：最多保留 4 位小数并去掉尾零，16.0f 输出 `16px`。 */
+internal fun formatCssPx(value: Float): String {
+    val safe = if (value.isFinite() && value > 0f) value.coerceIn(1f, 512f) else 16f
+    val text = String.format(Locale.US, "%.4f", safe).trimEnd('0').trimEnd('.')
+    return "$text" + "px"
+}
+
+private val JS_STRING_ESCAPES = mapOf(
+    '\\' to "\\\\",
+    '"' to "\\\"",
+    '\n' to "\\n",
+    '\r' to "\\r",
+    '\t' to "\\t",
+    '\b' to "\\b",
+    '\u000C' to "\\f",
+    '<' to "\\u003c",
+    '>' to "\\u003e",
+    '&' to "\\u0026",
+    '\u2028' to "\\u2028",
+    '\u2029' to "\\u2029",
+)
+
+/** 把任意文本转成安全的 JS 字符串字面量（含外层双引号），阻止 `</script>` 等脚本截断注入。 */
+internal fun escapeJsStringLiteral(value: String): String {
+    val builder = StringBuilder(value.length + 16)
+    builder.append('"')
+    for (ch in value) {
+        val mapped = JS_STRING_ESCAPES[ch]
+        when {
+            mapped != null -> builder.append(mapped)
+            ch < ' ' -> builder.append(String.format(Locale.US, "\\u%04x", ch.code))
+            else -> builder.append(ch)
+        }
+    }
+    builder.append('"')
+    return builder.toString()
+}

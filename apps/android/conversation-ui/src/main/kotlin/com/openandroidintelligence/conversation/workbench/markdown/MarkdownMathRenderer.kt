@@ -9,6 +9,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -39,7 +40,16 @@ interface MathFormulaRenderer {
     fun cached(key: MarkdownMathRenderKey): MathRenderOutcome?
     fun cachedDisplaySize(key: MarkdownMathRenderKey): IntSize? = null
     val sizeIndexRevision: StateFlow<Int>? get() = null
+    val sizeIndexReady: StateFlow<Boolean>? get() = null
     val supportsDiskRestore: Boolean get() = false
+    suspend fun prepareDisplaySize(key: MarkdownMathRenderKey): IntSize? {
+        sizeIndexReady?.first { it }
+        return cachedDisplaySize(key)
+    }
+    suspend fun awaitSizeIndexReady(): Boolean {
+        sizeIndexReady?.first { it }
+        return true
+    }
     suspend fun restorePersisted(key: MarkdownMathRenderKey): MathRenderOutcome.Ready? = null
     suspend fun render(request: MathRenderRequest): MathRenderOutcome
     suspend fun renderAfterDiskMiss(request: MathRenderRequest): MathRenderOutcome = render(request)
@@ -58,72 +68,11 @@ internal interface KaTeXOffscreenDriver {
     fun dispose()
 }
 
-private const val DEFAULT_MAX_BITMAP_ENTRIES = 256
-private const val DEFAULT_MAX_BITMAP_BYTES = 24L * 1024L * 1024L
-private const val DEFAULT_MAX_UNAVAILABLE_ENTRIES = 64
 private const val MAX_CONSECUTIVE_RENDER_PROCESS_CRASHES = 3
 internal const val RENDER_PROCESS_CRASH_COOLDOWN_MS = 15_000L
 internal const val DEFAULT_MATH_RENDER_TIMEOUT_MS = 4_000L
-
-/**
- * 公式渲染结果 LRU 缓存：对成功位图按条数与像素字节双上限淘汰，对明确语法失败仅缓存轻量键。
- * 不主动调用 `recycle()`，避免 Compose 正在绘制帧引用已回收位图，交由运行时自然回收。
- */
-class MarkdownMathBitmapCache(
-    private val maxEntries: Int = DEFAULT_MAX_BITMAP_ENTRIES,
-    private val maxBytes: Long = DEFAULT_MAX_BITMAP_BYTES,
-    private val maxUnavailableEntries: Int = DEFAULT_MAX_UNAVAILABLE_ENTRIES,
-) {
-    private data class ReadyEntry(val outcome: MathRenderOutcome.Ready, val byteSize: Long)
-
-    private val readyEntries = LinkedHashMap<MarkdownMathRenderKey, ReadyEntry>(32, 0.75f, true)
-    private val unavailableEntries = LinkedHashMap<MarkdownMathRenderKey, Unit>(16, 0.75f, true)
-    private var totalBytes: Long = 0L
-
-    @Synchronized
-    fun get(key: MarkdownMathRenderKey): MathRenderOutcome? {
-        readyEntries[key]?.let { return it.outcome }
-        if (unavailableEntries.containsKey(key)) return MathRenderOutcome.Unavailable
-        return null
-    }
-
-    @Synchronized
-    fun putReady(key: MarkdownMathRenderKey, bitmap: ImageBitmap, size: IntSize) {
-        if (size.width <= 0 || size.height <= 0) return
-        val bytes = bitmap.width.toLong() * bitmap.height.toLong() * 4L
-        if (bytes <= 0L || bytes > maxBytes) return
-        unavailableEntries.remove(key)
-        readyEntries.remove(key)?.let { totalBytes -= it.byteSize }
-        readyEntries[key] = ReadyEntry(MathRenderOutcome.Ready(bitmap, size), bytes)
-        totalBytes += bytes
-        evictOverflow()
-    }
-
-    @Synchronized
-    fun putUnavailable(key: MarkdownMathRenderKey) {
-        readyEntries.remove(key)?.let { totalBytes -= it.byteSize }
-        unavailableEntries[key] = Unit
-        while (unavailableEntries.size > maxUnavailableEntries) {
-            val oldest = unavailableEntries.keys.firstOrNull() ?: return
-            unavailableEntries.remove(oldest)
-        }
-    }
-
-    @Synchronized
-    fun clear() {
-        readyEntries.clear()
-        unavailableEntries.clear()
-        totalBytes = 0L
-    }
-
-    private fun evictOverflow() {
-        while (readyEntries.size > maxEntries || totalBytes > maxBytes) {
-            val oldest = readyEntries.entries.firstOrNull() ?: return
-            totalBytes -= oldest.value.byteSize
-            readyEntries.remove(oldest.key)
-        }
-    }
-}
+internal const val DEFAULT_DISK_RESTORE_TIMEOUT_MS = 1_200L
+internal const val INITIAL_SIZE_PREPARE_TIMEOUT_MS = 150L
 
 /**
  * 窗口级串行共享公式渲染器：
@@ -142,6 +91,7 @@ internal class QueuedMathFormulaRenderer(
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     persistScope: CoroutineScope? = null,
     private val driverDispatcher: CoroutineDispatcher? = null,
+    private val diskRestoreTimeoutMs: Long = DEFAULT_DISK_RESTORE_TIMEOUT_MS,
 ) : MathFormulaRenderer {
 
     private class PendingEntry(
@@ -171,12 +121,21 @@ internal class QueuedMathFormulaRenderer(
         (cache.get(key) as? MathRenderOutcome.Ready)?.size ?: diskBridge?.cachedDisplaySize(key)
 
     override val sizeIndexRevision: StateFlow<Int>? get() = diskBridge?.sizeIndexRevision
-
+    override val sizeIndexReady: StateFlow<Boolean>? get() = diskBridge?.sizeIndexReady
     override val supportsDiskRestore: Boolean get() = diskBridge != null
+
+    override suspend fun prepareDisplaySize(key: MarkdownMathRenderKey): IntSize? {
+        (cache.get(key) as? MathRenderOutcome.Ready)?.size?.let { return it }
+        return diskBridge?.prepareDisplaySize(key, INITIAL_SIZE_PREPARE_TIMEOUT_MS)
+    }
+
+    override suspend fun awaitSizeIndexReady(): Boolean =
+        diskBridge?.awaitSizeIndexReady(INITIAL_SIZE_PREPARE_TIMEOUT_MS) ?: true
 
     override suspend fun restorePersisted(key: MarkdownMathRenderKey): MathRenderOutcome.Ready? {
         (cache.get(key) as? MathRenderOutcome.Ready)?.let { return it }
-        val persisted = diskBridge?.readDedup(key) ?: return null
+        val bridge = diskBridge ?: return null
+        val persisted = withTimeoutOrNull(diskRestoreTimeoutMs) { bridge.readDedup(key) } ?: return null
         cache.putReady(key, persisted.bitmap, persisted.displaySize)
         return MathRenderOutcome.Ready(persisted.bitmap, persisted.displaySize)
     }
