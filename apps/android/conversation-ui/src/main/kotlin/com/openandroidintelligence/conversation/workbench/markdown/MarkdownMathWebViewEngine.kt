@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.workbench
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.util.Log
@@ -8,13 +9,28 @@ import android.view.ViewGroup
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebView
 import android.widget.FrameLayout
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.IntSize
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import java.io.File
 import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 private const val KATEX_OFFSCREEN_ASSET_BASE = "file:///android_asset/katex/"
+private const val MATH_DISK_CACHE_SUBDIR = "markdown_math_cache/v1"
 private const val FONT_POLL_DELAY_MS = 24L
 private const val MAX_FONT_POLL_ATTEMPTS = 14
 private const val BLANK_RETRY_DELAY_MS = 32L
@@ -28,20 +44,28 @@ private const val MAX_BLANK_CAPTURE_RETRIES = 2
 internal object SharedKaTeXRendererRegistry {
 
     private val processCache = MarkdownMathBitmapCache()
+    private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val byRoot = WeakHashMap<ViewGroup, QueuedMathFormulaRenderer>()
     private val wholeDocumentDrawEnabled = AtomicBoolean(false)
+
+    @Volatile
+    private var diskCache: FileMathFormulaDiskCache? = null
 
     fun forView(view: View): MathFormulaRenderer {
         val root = view.rootView as? ViewGroup
             ?: return UnavailableMathRenderer
         synchronized(byRoot) {
             byRoot[root]?.let { return it }
+            val disk = ensureDiskCacheLocked(root.context)
             val renderer = QueuedMathFormulaRenderer(
                 cache = processCache,
                 driverFactory = { onInvalidated -> createAndroidOffscreenDriver(root, onInvalidated) },
                 onError = { event, failure ->
                     Log.w(KATEX_LOG_TAG, "$event:${failure.javaClass.simpleName}")
                 },
+                diskCache = disk,
+                persistScope = persistScope,
+                driverDispatcher = Dispatchers.Main.immediate,
             )
             byRoot[root] = renderer
             attachDisposeOnDetach(root, renderer)
@@ -49,8 +73,26 @@ internal object SharedKaTeXRendererRegistry {
         }
     }
 
+    fun warmUp(context: Context) {
+        synchronized(byRoot) { ensureDiskCacheLocked(context) }
+    }
+
     fun clearCache() {
         processCache.clear()
+        diskCache?.clear()
+    }
+
+    private fun ensureDiskCacheLocked(context: Context): FileMathFormulaDiskCache {
+        diskCache?.let { return it }
+        val appContext = context.applicationContext ?: context
+        // 目录路径延迟到 Dispatchers.IO 读写时解析，同时后台预加载轻量尺寸索引，确保主线程零磁盘 I/O。
+        return FileMathFormulaDiskCache(
+            directoryProvider = { File(appContext.cacheDir, MATH_DISK_CACHE_SUBDIR) },
+            deferredCleanupScope = persistScope,
+        ).also { created ->
+            diskCache = created
+            persistScope.launch { created.preloadSizeIndex() }
+        }
     }
 
     fun disposeAll() {
@@ -95,6 +137,60 @@ internal object SharedKaTeXRendererRegistry {
 private object UnavailableMathRenderer : MathFormulaRenderer {
     override fun cached(key: MarkdownMathRenderKey): MathRenderOutcome? = null
     override suspend fun render(request: MathRenderRequest): MathRenderOutcome = MathRenderOutcome.Unavailable
+}
+
+/** 在工作台或数字助手窗口进入时提前异步预热公式尺寸索引，零主线程磁盘 I/O。 */
+fun warmUpMarkdownMathDiskCache(context: Context) {
+    SharedKaTeXRendererRegistry.warmUp(context)
+}
+
+/** 历史含真实公式消息首次可见布局前短暂等待磁盘尺寸索引就绪，不含公式（如普通美元金额）的消息不等待。 */
+@Composable
+internal fun rememberMathDiskSizesReady(isStreaming: Boolean, text: String, parsedBlocks: List<TimelineBlock>? = null): Boolean {
+    if (isStreaming) return true
+    val hasMath = remember(text, parsedBlocks) {
+        if (parsedBlocks != null) hasParsedMathInBlocks(parsedBlocks) else hasParsedMathInMarkdown(text)
+    }
+    if (!hasMath) return true
+    val view = LocalView.current
+    val renderer = LocalMathFormulaRenderer.current ?: remember(view) { SharedKaTeXRendererRegistry.forView(view) }
+    if (!renderer.supportsDiskRestore) return true
+    val readyFlow = renderer.sizeIndexReady ?: return true
+    val indexReady by readyFlow.collectAsState()
+    if (indexReady) return true
+    var waitDone by remember(renderer) { mutableStateOf(false) }
+    LaunchedEffect(renderer) {
+        renderer.awaitSizeIndexReady()
+        waitDone = true
+    }
+    return indexReady || waitDone
+}
+
+private val mathProbeColors = MarkdownColors(
+    textColor = Color.Unspecified, boldColor = Color.Unspecified, italicColor = Color.Unspecified,
+    codeColor = Color.Unspecified, codeBackground = Color.Unspecified, linkColor = Color.Unspecified,
+)
+
+private fun hasParsedMathInMarkdown(text: String): Boolean {
+    if (text.indexOf('$') < 0 && !text.contains("\\(") && !text.contains("\\[")) return false
+    return hasParsedMathInBlocks(MarkdownParser.parse(text))
+}
+
+private fun hasParsedMathInBlocks(blocks: List<TimelineBlock>): Boolean = blocks.any(::blockContainsParsedMath)
+
+private fun blockContainsParsedMath(block: TimelineBlock): Boolean = when (block) {
+    is TimelineBlock.MathBlock -> block.latex.isNotBlank()
+    is TimelineBlock.Paragraph -> hasParsedInlineMath(block.text)
+    is TimelineBlock.Heading -> hasParsedInlineMath(block.text)
+    is TimelineBlock.Blockquote -> hasParsedMathInBlocks(block.blocks)
+    is TimelineBlock.ListBlock -> block.items.any { hasParsedInlineMath(it.text) }
+    is TimelineBlock.Table -> block.headers.any(::hasParsedInlineMath) || block.rows.any { row -> row.any(::hasParsedInlineMath) }
+    else -> false
+}
+
+private fun hasParsedInlineMath(text: String): Boolean {
+    if (text.indexOf('$') < 0 && !text.contains("\\(")) return false
+    return buildMarkdownInline(text, mathProbeColors).inlineMath.isNotEmpty()
 }
 
 /**

@@ -69,7 +69,10 @@ fun MarkdownInlineText(
     }
     val effectiveFontSize = resolveInlineFontSize(fontSize, style)
     val effectiveColor = if (color != Color.Unspecified) color else MaterialTheme.colorScheme.onSurface
-    val (annotated, inlineContent) = inlineMathPresentation(result, laidOutSource, effectiveFontSize, effectiveColor)
+    val presentation = inlineMathPresentation(result, laidOutSource, effectiveFontSize, effectiveColor)
+    if (presentation.awaitingInitialSize) return
+    val annotated = presentation.annotated
+    val inlineContent = presentation.inlineContent
     val sourceOffsets = remember(result, laidOutSource, inlineContent.keys) {
         val embeddedMath = result.inlineMath.filter { it.id in inlineContent }
         sourceOffsetsFor(result.copy(inlineMath = embeddedMath), laidOutSource)
@@ -119,23 +122,34 @@ private fun resolveInlineFontSize(fontSize: TextUnit, style: TextStyle): TextUni
     else -> 16.sp
 }
 
+private data class InlineMathPresentation(
+    val annotated: AnnotatedString,
+    val inlineContent: Map<String, InlineTextContent>,
+    val awaitingInitialSize: Boolean,
+)
+
 @Composable
 private fun inlineMathPresentation(
     result: MarkdownInlineResult,
     source: MarkdownSourceText?,
     fontSize: TextUnit,
     textColor: Color,
-): Pair<AnnotatedString, Map<String, InlineTextContent>> {
-    if (result.inlineMath.isEmpty()) return result.annotated to emptyMap()
+): InlineMathPresentation {
+    if (result.inlineMath.isEmpty()) return InlineMathPresentation(result.annotated, emptyMap(), awaitingInitialSize = false)
     val density = LocalDensity.current
     val content = mutableMapOf<String, InlineTextContent>()
+    var awaitingInitialSize = false
     for (span in result.inlineMath) {
         val math = key(span.id, span.latex) { rememberInlineMath(span.latex, fontSize, textColor) } ?: continue
+        if (math.awaitingInitialSize) {
+            awaitingInitialSize = true
+            continue
+        }
         content[span.id] = inlineMathContent(math, density, inlineMathSource(result, span, source))
     }
     val style = SpanStyle(color = textColor, fontFamily = FontFamily.Monospace, fontSize = fontSize)
     val text = remember(result, content.keys, style) { inlineMathFallbackText(result, content.keys, style) }
-    return text to content
+    return InlineMathPresentation(text, content, awaitingInitialSize)
 }
 
 private fun inlineMathContent(math: InlineMathRender, density: Density, source: MarkdownSourceText?): InlineTextContent {

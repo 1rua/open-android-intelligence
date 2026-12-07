@@ -108,7 +108,7 @@ authorization: 2026-10-21 用户直接要求修复移动端对话 Markdown 渲�
 - **离线 KaTeX 0.16.22**（MIT）：`katex.min.js`、`katex.min.css`、20 个 woff2、LICENSE、
   带逐文件 SHA256 的 README，共约 548 KiB；`loadDataWithBaseURL("file:///android_asset/katex/", …)`。
   应用启动时按进程隔离 WebView 数据目录，主进程使用默认目录。
-- **单实例复用离屏渲染与位图缓存**：同一窗口（主会话、气泡会话、数字助手浮层）至多创建并复用 **1 个** 离屏 `WebView`（只加载一次离线壳页面，后续通过 JS `window.__oaiRenderMath` 原地重排并通过 `postVisualStateCallback` 抓取透明背景 `ImageBitmap` + 像素非空自检），进程内维护条数与像素字节双上限的 LRU 缓存（最多 128 条 / 12 MiB）并合并同 key 并发请求；列表视图树统一使用 Compose 原生 `Image` 绘制（块级窄公式居中、超宽公式走原生 `horizontalScroll`），避免列表中同时挂载十几个独立 `WebView` 阻塞主线程与远程心跳。
+- **单实例复用离屏渲染与内存/磁盘二级持久缓存**：同一窗口（主会话、气泡会话、数字助手浮层）至多创建并复用 **1 个** 离屏 `WebView`（只加载一次离线壳页面，后续通过 JS `window.__oaiRenderMath` 原地重排并通过 `postVisualStateCallback` 抓取透明背景 `ImageBitmap` + 像素非空自检）；渲染结果写入进程内 L1 内存 LRU 缓存（最多 256 条 / 24 MiB）并异步原子落盘至应用缓存目录 L2 持久缓存（最多 1024 条 / 32 MiB，PNG + 逻辑尺寸头，主进程与 `:assistant` 进程并发安全共享）。切换/重载历史会话、App 冷重启或跨数字助手查看已渲染公式时直接命中缓存展示，不再重复触发 WebView 实时重排，同时合并同 key 并发请求；列表视图树统一使用 Compose 原生 `Image` 绘制（块级窄公式居中、超宽公式走原生 `horizontalScroll`），避免列表中同时挂载十几个独立 `WebView` 阻塞主线程与远程心跳。
 - **流式防抖与未闭合轻占位**：未闭合块级公式（`isStreaming && !isComplete`）与未闭合行内公式零 WebView 渲染开销，先轻量展示原文；流式期间高频变更通过防抖合并，窗口脱离时自动销毁共享 `WebView`。
 - **安全**：`blockNetworkLoads=true`、`allowFileAccess=false`、`allowContentAccess=false`、
   `allowFileAccessFromFileURLs=false`、`allowUniversalAccessFromFileURLs=false`（assets 在关闭
