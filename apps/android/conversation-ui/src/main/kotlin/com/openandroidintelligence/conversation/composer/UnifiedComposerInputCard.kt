@@ -9,6 +9,7 @@ import androidx.compose.foundation.content.consume
 import androidx.compose.foundation.content.contentReceiver
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -79,6 +80,7 @@ internal fun UnifiedComposerInputCard(
     callbacks: UnifiedComposerCallbacks,
     appearance: UnifiedComposerAppearance,
     actionState: ComposerActionState,
+    cardTopSlot: (@Composable () -> Unit)?,
     extraLeadingActions: (@Composable RowScope.() -> Unit)?,
     onSelectorMenuVisibilityChanged: (Boolean) -> Unit,
     onSubmitDraft: () -> Unit,
@@ -105,21 +107,24 @@ internal fun UnifiedComposerInputCard(
             .semantics { if (expanded) stateDescription = labels.expandedDesc }
             .testTag(UnifiedComposerTags.CONTAINER),
     ) {
-        UnifiedComposerCardLayout(
-            expanded = expanded,
-            editor = editor,
-            editorKey = editorKey,
-            inputTransformation = inputTransformation,
-            labels = labels,
-            onFocusChange = onFocusChange,
-            state = state,
-            callbacks = callbacks,
-            appearance = appearance,
-            actionState = actionState,
-            extraLeadingActions = extraLeadingActions,
-            onSelectorMenuVisibilityChanged = onSelectorMenuVisibilityChanged,
-            onSubmitDraft = onSubmitDraft,
-        )
+        Column(modifier = Modifier.fillMaxWidth()) {
+            cardTopSlot?.invoke()
+            UnifiedComposerCardLayout(
+                expanded = expanded,
+                editor = editor,
+                editorKey = editorKey,
+                inputTransformation = inputTransformation,
+                labels = labels,
+                onFocusChange = onFocusChange,
+                state = state,
+                callbacks = callbacks,
+                appearance = appearance,
+                actionState = actionState,
+                extraLeadingActions = extraLeadingActions,
+                onSelectorMenuVisibilityChanged = onSelectorMenuVisibilityChanged,
+                onSubmitDraft = onSubmitDraft,
+            )
+        }
     }
 }
 

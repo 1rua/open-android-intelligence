@@ -1,13 +1,16 @@
 package com.openandroidintelligence.conversation.composer
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
@@ -194,5 +197,32 @@ class UnifiedComposerTest {
         compose.waitForIdle()
         compose.onNodeWithContentDescription("添加附件").assertDoesNotExist()
         compose.onNodeWithContentDescription("正在录音").assertIsDisplayed()
+    }
+
+    @Test fun topSlotRendersOutsideCardWhileCardTopSlotRendersInsideCardAboveInput() {
+        compose.setContent {
+            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = true)) {
+                MaterialTheme {
+                    Box(Modifier.width(360.dp)) {
+                        UnifiedComposer(
+                            state = UnifiedComposerState(draft = "", hasAttachments = true),
+                            callbacks = defaultCallbacks(),
+                            topSlot = { Text("外置槽位", modifier = Modifier.height(24.dp).testTag("outer_top_slot")) },
+                            cardTopSlot = { Text("卡片内槽位", modifier = Modifier.height(24.dp).testTag("inner_card_top_slot")) },
+                        )
+                    }
+                }
+            }
+        }
+
+        val outerTop = compose.onNodeWithTag("outer_top_slot").getUnclippedBoundsInRoot()
+        val container = compose.onNodeWithTag(UnifiedComposerTags.CONTAINER).getUnclippedBoundsInRoot()
+        val innerTop = compose.onNodeWithTag("inner_card_top_slot").getUnclippedBoundsInRoot()
+        val input = compose.onNodeWithTag("chat-composer-input").getUnclippedBoundsInRoot()
+
+        assertTrue("topSlot 应保持在输入卡片外侧上方", outerTop.bottom <= container.top + 1.dp)
+        assertTrue("cardTopSlot 应位于输入卡片容器内部", innerTop.top >= container.top - 1.dp)
+        assertTrue("cardTopSlot 应位于输入框上方", innerTop.bottom <= input.top + 1.dp)
+        assertTrue("cardTopSlot 不得超出卡片容器底缘", innerTop.bottom <= container.bottom + 1.dp)
     }
 }

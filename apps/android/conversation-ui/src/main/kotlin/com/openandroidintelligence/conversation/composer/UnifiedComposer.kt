@@ -63,6 +63,7 @@ fun UnifiedComposer(
     modifier: Modifier = Modifier,
     appearance: UnifiedComposerAppearance = UnifiedComposerAppearance(),
     topSlot: (@Composable () -> Unit)? = null,
+    cardTopSlot: (@Composable () -> Unit)? = null,
     extraLeadingActions: (@Composable RowScope.() -> Unit)? = null,
     bottomSlot: (@Composable () -> Unit)? = null,
 ) {
@@ -96,9 +97,9 @@ fun UnifiedComposer(
                 } else {
                     UnifiedComposerInputCard(
                         editorBinding.editor, state.editorKey, editorBinding.inputTransformation, labels, expanded,
-                        focused, { focused = it }, state, callbacks, appearance, actionState, extraLeadingActions,
-                        { selectorMenuOpen = it }, editorBinding.submitDraft, containerShape, containerColor,
-                        Modifier.fillMaxWidth().then(sharedBounds),
+                        focused, { focused = it }, state, callbacks, appearance, actionState, cardTopSlot,
+                        extraLeadingActions, { selectorMenuOpen = it }, editorBinding.submitDraft, containerShape,
+                        containerColor, Modifier.fillMaxWidth().then(sharedBounds),
                     )
                 }
             }

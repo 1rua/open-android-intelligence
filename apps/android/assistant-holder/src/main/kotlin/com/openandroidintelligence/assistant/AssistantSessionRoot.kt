@@ -255,13 +255,15 @@ private fun AssistantSessionRootBody(
     val availableHeightPx = with(density) { LocalConfiguration.current.screenHeightDp.dp.toPx() }.roundToInt()
     var handoffProgress by remember { mutableFloatStateOf(0f) }
     val handoffShiftPx = with(density) { handoffLiftDistance.toPx() }
-    val composer: @Composable (Boolean) -> Unit = { animateEntrance ->
+    val composer: @Composable (Boolean) -> Unit = { expandedMode ->
         AssistantCompactBar(
             editor, reportDraft, isGenerating, isStopping, send, onStop, onStartRecording,
             onStartScreenSelection, onAddAttachment, enabled = enabled, hasUnknownOutcome = hasUnknownOutcome,
             attachments = attachments, onRemoveAttachment = onRemoveAttachment, recording = recording,
             onCancelRecording = onCancelRecording, onFinishRecording = onFinishRecording,
-            animateEntrance = animateEntrance, cardShape = if (animateEntrance) null else InputBarShape,
+            animateEntrance = !expandedMode,
+            cardShape = if (expandedMode) InputBarShape else null,
+            embedAttachmentsInCard = expandedMode,
         )
     }
 
@@ -293,9 +295,9 @@ private fun AssistantSessionRootBody(
                 timeline, previews, threadId, generation, generationId, turnFileChangesByGeneration,
                 isGenerating, availableHeightPx, enabled, onOpenApp, onDecide, onOpenFileDiff,
                 agentQuestions, onQuestionAction, onOpenAttachmentPreview,
-            ) { composer(false) }
+            ) { composer(true) }
         } else {
-            composer(true)
+            composer(false)
         }
     }
 }
