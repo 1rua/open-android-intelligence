@@ -1,6 +1,7 @@
 package com.openandroidintelligence.conversation.workbench
 
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -20,6 +21,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.isSpecified
 import androidx.compose.ui.graphics.toArgb
@@ -29,6 +31,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.sp
@@ -212,21 +215,55 @@ fun MarkdownMathBlock(
     val textColor = MaterialTheme.colorScheme.onSurface
     val shouldRender = !isStreaming || isComplete
     val request = rememberMathRenderRequest(latex, displayMode = true, fontSize, textColor, density)
+    val legacyKey = remember(request.key.latex, request.key.displayMode, request.key.fontSizePx) {
+        MarkdownMathKey(request.key.latex, request.key.displayMode, request.key.fontSizePx)
+    }
+    val cachedSize = remember(legacyKey) { MarkdownMathSizeCache.size(legacyKey) }
     val outcome = rememberRenderedMathOutcome(request, enabled = shouldRender, debounceStreaming = isStreaming)
     val ready = outcome as? MathRenderOutcome.Ready
+    val scrollState = rememberScrollState()
 
-    Box(
-        streamingAtomicModifier(LocalMarkdownLeafSource.current, modifier, measured = true)
-            .fillMaxWidth()
-            .testTag(MARKDOWN_MATH_BLOCK_TAG)
-            .then(mathBlockHeightModifier(ready?.size, density)),
-    ) {
-        if (ready != null) {
-            RenderedBlockMathImage(latex = latex, ready = ready, density = density)
-        } else {
-            MarkdownMathFallback(latex = latex, fontSize = fontSize)
+    // 外层 BoxWithConstraints 先获取有限视口宽度，避免放入 horizontalScroll 内得到 Infinity。
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+        val viewportWidthDp = maxWidth
+        val viewportWidthPx = with(density) { viewportWidthDp.toPx() }
+        val contentBounds = ready?.let {
+            computeBlockMathContentBounds(viewportWidthPx, it.size, scrollState.value.toFloat())
+        }
+        Box(
+            streamingAtomicModifier(
+                LocalMarkdownLeafSource.current,
+                Modifier,
+                measured = true,
+                contentBounds = contentBounds,
+            )
+                .fillMaxWidth()
+                .testTag(MARKDOWN_MATH_BLOCK_TAG)
+                .then(mathBlockHeightModifier(ready?.size ?: cachedSize, density, exactHeight = ready != null)),
+        ) {
+            if (ready != null) {
+                RenderedBlockMathImage(latex, ready, density, viewportWidthDp, scrollState)
+            } else {
+                MarkdownMathFallback(latex = latex, fontSize = fontSize)
+            }
         }
     }
+}
+
+/** 计算块级公式字形在视口容器中的真实边界，使流式光标贴合居中或滚动后的公式右缘。 */
+internal fun computeBlockMathContentBounds(
+    viewportWidthPx: Float,
+    imageSize: IntSize,
+    scrollOffsetPx: Float,
+): Rect {
+    val width = imageSize.width.toFloat().coerceAtLeast(1f)
+    val height = imageSize.height.toFloat().coerceAtLeast(1f)
+    val left = if (width < viewportWidthPx) {
+        (viewportWidthPx - width) / 2f
+    } else {
+        -scrollOffsetPx
+    }
+    return Rect(left, 0f, left + width, height)
 }
 
 @Composable
@@ -234,17 +271,19 @@ private fun RenderedBlockMathImage(
     latex: String,
     ready: MathRenderOutcome.Ready,
     density: Density,
+    viewportWidth: Dp,
+    scrollState: ScrollState,
 ) {
     val widthDp = with(density) { ready.size.width.toDp() }
     val heightDp = with(density) { ready.size.height.toDp() }
-    BoxWithConstraints(
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
+            .horizontalScroll(scrollState),
     ) {
         Box(
             modifier = Modifier
-                .widthIn(min = maxWidth)
+                .widthIn(min = viewportWidth)
                 .height(heightDp),
             contentAlignment = Alignment.Center,
         ) {
@@ -260,14 +299,22 @@ private fun RenderedBlockMathImage(
     }
 }
 
-private fun mathBlockHeightModifier(size: IntSize?, density: Density): Modifier {
+private fun mathBlockHeightModifier(size: IntSize?, density: Density, exactHeight: Boolean): Modifier {
     val resolvedHeight = size?.height?.let { with(density) { it.toDp() } }
-    return if (resolvedHeight != null) Modifier.height(resolvedHeight) else Modifier.heightIn(min = MARKDOWN_MATH_MIN_HEIGHT)
+    return when {
+        exactHeight && resolvedHeight != null -> Modifier.height(resolvedHeight)
+        resolvedHeight != null -> Modifier.heightIn(min = resolvedHeight.coerceAtLeast(MARKDOWN_MATH_MIN_HEIGHT))
+        else -> Modifier.heightIn(min = MARKDOWN_MATH_MIN_HEIGHT)
+    }
 }
 
 internal class InlineMathRender(val size: IntSize, val content: @Composable (Modifier) -> Unit)
 
-/** 在正文中复用共享离屏渲染器获取行内公式图像；等待或失败时返回 null 由正文自然显示等宽源码。 */
+/**
+ * 在正文中复用共享离屏渲染器获取行内公式图像；等待或失败时返回 null 由正文自然显示等宽源码。
+ * 行内公式只有在收到完整闭合定界符后才由解析器生成 span，不会随未闭合 token 高频变动，
+ * 因此闭合后直接入串行共享队列即可，无需额外防抖延迟。
+ */
 @Composable
 internal fun rememberInlineMath(
     latex: String,

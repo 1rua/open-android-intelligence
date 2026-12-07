@@ -44,7 +44,7 @@ private fun parseMathContentBounds(parts: List<String>): Rect? {
 }
 
 /** 优先用自然尺寸，测不到时退回文档滚动尺寸并按密度换算为物理像素。 */
-internal fun MathMeasurement.toPhysicalSize(density: Float): IntSize {
+internal fun cssToPhysicalSize(natural: IntSize, document: IntSize, density: Float): IntSize {
     val cssWidth = if (natural.width > 0) natural.width else document.width
     val cssHeight = if (natural.height > 0) natural.height else document.height
     return IntSize(
@@ -52,3 +52,6 @@ internal fun MathMeasurement.toPhysicalSize(density: Float): IntSize {
         (cssHeight * density).roundToInt().coerceAtLeast(0),
     )
 }
+
+internal fun MathMeasurement.toPhysicalSize(density: Float): IntSize =
+    cssToPhysicalSize(natural, document, density)

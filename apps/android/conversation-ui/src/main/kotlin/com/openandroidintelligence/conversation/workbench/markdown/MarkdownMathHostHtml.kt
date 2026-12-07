@@ -1,7 +1,6 @@
 package com.openandroidintelligence.conversation.workbench
 
 import androidx.compose.ui.unit.IntSize
-import kotlin.math.roundToInt
 
 /** 共享离屏 KaTeX 壳页面的单次测量状态（CSS 像素）。 */
 internal data class MathHostMeasurement(
@@ -104,11 +103,5 @@ internal fun parseMathHostMeasurement(raw: String?): MathHostMeasurement? {
 }
 
 /** 将常驻壳页面测得的 CSS 像素尺寸换算为 Compose 物理像素尺寸。 */
-internal fun MathHostMeasurement.toPhysicalSize(density: Float): IntSize {
-    val cssWidth = if (natural.width > 0) natural.width else document.width
-    val cssHeight = if (natural.height > 0) natural.height else document.height
-    return IntSize(
-        (cssWidth * density).roundToInt().coerceAtLeast(0),
-        (cssHeight * density).roundToInt().coerceAtLeast(0),
-    )
-}
+internal fun MathHostMeasurement.toPhysicalSize(density: Float): IntSize =
+    cssToPhysicalSize(natural, document, density)

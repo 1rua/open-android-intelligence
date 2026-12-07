@@ -3,6 +3,7 @@ package com.openandroidintelligence.conversation.workbench
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.unit.IntSize
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -28,7 +29,7 @@ sealed interface MathRenderOutcome {
     data object Unavailable : MathRenderOutcome
 }
 
-/** 数学公式渲染边界：默认由进程内单一复用离屏 WebView 实现，测试可按边界注入替身。 */
+/** 数学公式渲染边界：默认由窗口级单一复用离屏 WebView 实现，测试可按边界注入替身。 */
 interface MathFormulaRenderer {
     fun cached(key: MarkdownMathRenderKey): MathRenderOutcome?
     suspend fun render(request: MathRenderRequest): MathRenderOutcome
@@ -41,7 +42,8 @@ internal interface KaTeXOffscreenDriver {
     fun render(
         request: MathRenderRequest,
         onSuccess: (bitmap: ImageBitmap, size: IntSize) -> Unit,
-        onFailure: () -> Unit,
+        onFailure: (permanent: Boolean) -> Unit,
+        onFatalCrash: () -> Unit,
     ): () -> Unit
 
     fun dispose()
@@ -50,10 +52,11 @@ internal interface KaTeXOffscreenDriver {
 private const val DEFAULT_MAX_BITMAP_ENTRIES = 128
 private const val DEFAULT_MAX_BITMAP_BYTES = 12L * 1024L * 1024L
 private const val DEFAULT_MAX_UNAVAILABLE_ENTRIES = 64
+private const val MAX_CONSECUTIVE_RENDER_PROCESS_CRASHES = 3
 internal const val DEFAULT_MATH_RENDER_TIMEOUT_MS = 4_000L
 
 /**
- * 公式渲染结果 LRU 缓存：对成功位图按条数与像素字节双上限淘汰，对明确失败仅缓存轻量键。
+ * 公式渲染结果 LRU 缓存：对成功位图按条数与像素字节双上限淘汰，对明确语法失败仅缓存轻量键。
  * 不主动调用 `recycle()`，避免 Compose 正在绘制帧引用已回收位图，交由运行时自然回收。
  */
 class MarkdownMathBitmapCache(
@@ -77,8 +80,8 @@ class MarkdownMathBitmapCache(
     @Synchronized
     fun putReady(key: MarkdownMathRenderKey, bitmap: ImageBitmap, size: IntSize) {
         if (size.width <= 0 || size.height <= 0) return
-        val bytes = size.width.toLong() * size.height.toLong() * 4L
-        if (bytes > maxBytes) return
+        val bytes = bitmap.width.toLong() * bitmap.height.toLong() * 4L
+        if (bytes <= 0L || bytes > maxBytes) return
         unavailableEntries.remove(key)
         readyEntries.remove(key)?.let { totalBytes -= it.byteSize }
         readyEntries[key] = ReadyEntry(MathRenderOutcome.Ready(bitmap, size), bytes)
@@ -113,16 +116,17 @@ class MarkdownMathBitmapCache(
 }
 
 /**
- * 进程/窗口级串行共享公式渲染器：
+ * 窗口级串行共享公式渲染器：
  * - 懒创建并复用至多 1 个 [KaTeXOffscreenDriver]；
  * - 合并同 key 并发请求，避免重复排版；
- * - 订阅协程全部取消时自动跳过排队项或中止当前任务；
+ * - 仅缓存明确语法/策略失败，暂态抓图空白与渲染进程崩溃不污染跨窗口缓存并支持自愈；
  * - 单任务超时从真正进入驱动执行时起算，防止排队误杀且避免坏公式卡死队列。
  */
 internal class QueuedMathFormulaRenderer(
     private val cache: MarkdownMathBitmapCache,
     private val driverFactory: () -> KaTeXOffscreenDriver?,
     private val timeoutMs: Long = DEFAULT_MATH_RENDER_TIMEOUT_MS,
+    private val onError: (String, Throwable) -> Unit = { _, _ -> },
 ) : MathFormulaRenderer {
 
     private class PendingEntry(
@@ -139,6 +143,7 @@ internal class QueuedMathFormulaRenderer(
     private var activeEntry: PendingEntry? = null
     private var driver: KaTeXOffscreenDriver? = null
     private var driverUnavailable = false
+    private var consecutiveCrashes = 0
     private var disposed = false
 
     override fun cached(key: MarkdownMathRenderKey): MathRenderOutcome? = cache.get(key)
@@ -178,7 +183,7 @@ internal class QueuedMathFormulaRenderer(
             entry.started.complete(Unit)
             entry.result.complete(MathRenderOutcome.Unavailable)
         }
-        runCatching { driverToDispose?.dispose() }
+        disposeDriverSafely(driverToDispose, "DRIVER_DISPOSE_FAILED")
     }
 
     private fun enqueueOrJoin(request: MathRenderRequest): PendingEntry? {
@@ -208,34 +213,65 @@ internal class QueuedMathFormulaRenderer(
             return
         }
         next.started.complete(Unit)
-        val cancel = runCatching {
-            activeDriver.render(
-                request = next.request,
-                onSuccess = { bitmap, size ->
-                    cache.putReady(next.request.key, bitmap, size)
-                    completeActive(next, MathRenderOutcome.Ready(bitmap, size))
-                },
-                onFailure = {
-                    cache.putUnavailable(next.request.key)
-                    completeActive(next, MathRenderOutcome.Unavailable)
-                },
-            )
-        }.getOrNull()
+        val cancel = invokeDriverRender(activeDriver, next)
         if (cancel == null) {
             completeActive(next, MathRenderOutcome.Unavailable)
             return
         }
+        attachCancelOrAbort(next, cancel)
+    }
+
+    private fun invokeDriverRender(
+        activeDriver: KaTeXOffscreenDriver,
+        entry: PendingEntry,
+    ): (() -> Unit)? = guardDriverAction("DRIVER_RENDER_FAILED", fallback = null) {
+        activeDriver.render(
+            request = entry.request,
+            onSuccess = { bitmap, size ->
+                synchronized(lock) { consecutiveCrashes = 0 }
+                cache.putReady(entry.request.key, bitmap, size)
+                completeActive(entry, MathRenderOutcome.Ready(bitmap, size))
+            },
+            onFailure = { permanent ->
+                if (permanent) cache.putUnavailable(entry.request.key)
+                completeActive(entry, MathRenderOutcome.Unavailable)
+            },
+            onFatalCrash = { handleDriverCrash(activeDriver, entry) },
+        )
+    }
+
+    private fun attachCancelOrAbort(entry: PendingEntry, cancel: () -> Unit) {
         val cancelledBeforeAssign = synchronized(lock) {
-            if (next.result.isCompleted) {
-                false
-            } else if (activeEntry === next && next.waiters > 0 && !disposed) {
-                next.cancelDriver = cancel
-                false
-            } else {
-                true
+            when {
+                entry.result.isCompleted -> false
+                activeEntry === entry && entry.waiters > 0 && !disposed -> {
+                    entry.cancelDriver = cancel
+                    false
+                }
+                else -> true
             }
         }
         if (cancelledBeforeAssign) cancel()
+    }
+
+    private fun handleDriverCrash(crashedDriver: KaTeXOffscreenDriver, entry: PendingEntry) {
+        var shouldPump = false
+        synchronized(lock) {
+            if (driver === crashedDriver) driver = null
+            consecutiveCrashes++
+            if (consecutiveCrashes >= MAX_CONSECUTIVE_RENDER_PROCESS_CRASHES) {
+                driverUnavailable = true
+            }
+            if (activeEntry === entry) {
+                activeEntry = null
+                entry.cancelDriver = null
+                entries.remove(entry.request.key)
+                shouldPump = !disposed
+            }
+        }
+        disposeDriverSafely(crashedDriver, "CRASHED_DRIVER_DISPOSE_FAILED")
+        entry.result.complete(MathRenderOutcome.Unavailable)
+        if (shouldPump) pumpNext()
     }
 
     private fun pollNextEntry(): PendingEntry? = synchronized(lock) {
@@ -258,19 +294,47 @@ internal class QueuedMathFormulaRenderer(
             if (disposed || driverUnavailable) return null
             driver?.let { return it }
         }
-        val created = runCatching { driverFactory() }.getOrNull()
-        synchronized(lock) {
-            if (disposed) {
-                runCatching { created?.dispose() }
-                return null
-            }
-            if (created == null) {
-                driverUnavailable = true
-                return null
-            }
-            driver = created
-            return created
+        val created = guardDriverAction("DRIVER_FACTORY_FAILED", fallback = null) {
+            driverFactory()
         }
+        var shouldDisposeEarly = false
+        val resolved = synchronized(lock) {
+            if (disposed) {
+                shouldDisposeEarly = created != null
+                null
+            } else if (created == null) {
+                driverUnavailable = true
+                null
+            } else {
+                driver = created
+                created
+            }
+        }
+        if (shouldDisposeEarly) disposeDriverSafely(created, "DISPOSED_EARLY_DRIVER_CLEANUP_FAILED")
+        return resolved
+    }
+
+    private fun disposeDriverSafely(target: KaTeXOffscreenDriver?, event: String) {
+        if (target == null) return
+        guardDriverAction(event, fallback = Unit) { target.dispose() }
+    }
+
+    private inline fun <T> guardDriverAction(event: String, fallback: T, action: () -> T): T = try {
+        action()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: IllegalStateException) {
+        onError(event, failure)
+        fallback
+    } catch (failure: IllegalArgumentException) {
+        onError(event, failure)
+        fallback
+    } catch (failure: UnsupportedOperationException) {
+        onError(event, failure)
+        fallback
+    } catch (failure: SecurityException) {
+        onError(event, failure)
+        fallback
     }
 
     private fun failAllAsDriverUnavailable(current: PendingEntry) {

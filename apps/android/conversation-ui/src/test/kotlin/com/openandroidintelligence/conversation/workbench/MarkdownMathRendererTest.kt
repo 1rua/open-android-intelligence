@@ -33,7 +33,7 @@ class MarkdownMathRendererTest {
         assertFalse("不得引用 https 资源", html.contains("https://"))
         assertFalse("不得硬编码绝对 file 路径", html.contains("file:///"))
         assertTrue("必须声明透明背景", html.contains("background:transparent"))
-        assertTrue("必须提供原地重排入口以复用单页", html.contains("window.__oaiRenderMath"))
+        assertTrue("壳页面必须提供离线公式排版脚本", html.contains("katex.render("))
         assertTrue("必须拒绝不受信任的外部命令", html.contains("trust:function(){rejected=true;return false;}"))
 
         val script = buildKaTeXRenderScript(
@@ -42,7 +42,6 @@ class MarkdownMathRendererTest {
             cssFontPx = 16f,
             textColorArgb = 0xFF112233.toInt(),
         )
-        assertTrue(script.contains("window.__oaiRenderMath("))
         assertTrue("注入的脚本标签必须转义", script.contains("\\u003c/script\\u003e"))
         assertTrue(script.contains("#112233"))
         assertTrue(script.contains("16px"))
@@ -191,6 +190,69 @@ class MarkdownMathRendererTest {
         assertEquals("驱动不可用后不得反复重试创建 WebView", 1, attempts)
     }
 
+    @Test
+    fun transientFailureIsNotCachedAndAllowsSubsequentRetry() = runTest {
+        val driver = FakeOffscreenDriver()
+        val renderer = QueuedMathFormulaRenderer(
+            cache = MarkdownMathBitmapCache(),
+            driverFactory = { driver },
+            timeoutMs = 4_000L,
+        )
+        val req = MathRenderRequest(key("x+y"), 16f, 2f)
+
+        val first = async { renderer.render(req) }
+        runCurrent()
+        driver.failNext(permanent = false)
+        runCurrent()
+        assertEquals(MathRenderOutcome.Unavailable, first.await())
+        assertNull("暂态抓图失败不得写入永久失败缓存", renderer.cached(req.key))
+
+        val second = async { renderer.render(req) }
+        runCurrent()
+        driver.completeNext(48, 22)
+        runCurrent()
+        val recovered = second.await() as MathRenderOutcome.Ready
+        assertEquals(IntSize(48, 22), recovered.size)
+    }
+
+    @Test
+    fun renderProcessCrashDisposesBrokenDriverAndRecoversOnNextRequest() = runTest {
+        val drivers = mutableListOf<FakeOffscreenDriver>()
+        val renderer = QueuedMathFormulaRenderer(
+            cache = MarkdownMathBitmapCache(),
+            driverFactory = { FakeOffscreenDriver().also { drivers += it } },
+            timeoutMs = 4_000L,
+        )
+
+        val crashed = async { renderer.render(MathRenderRequest(key("a"), 16f, 2f)) }
+        runCurrent()
+        drivers[0].crashNext()
+        runCurrent()
+        assertEquals(MathRenderOutcome.Unavailable, crashed.await())
+        assertTrue("渲染进程异常退出后必须销毁旧驱动", drivers[0].disposed)
+
+        val next = async { renderer.render(MathRenderRequest(key("b"), 16f, 2f)) }
+        runCurrent()
+        assertEquals("后续请求应按需重建健康驱动", 2, drivers.size)
+        drivers[1].completeNext(32, 20)
+        runCurrent()
+        assertTrue(next.await() is MathRenderOutcome.Ready)
+    }
+
+    @Test
+    fun oversizedWideFormulaScalesCaptureBitmapWhilePreservingDisplaySize() {
+        val normal = requireNotNull(computeMathCapturePlan(IntSize(600, 80)))
+        assertEquals(IntSize(600, 80), normal.displaySize)
+        assertEquals(IntSize(600, 80), normal.bitmapSize)
+        assertEquals(1f, normal.scale, 0.001f)
+
+        val wide = requireNotNull(computeMathCapturePlan(IntSize(6_000, 120)))
+        assertEquals("超宽公式必须保留真实物理展示尺寸以支持横向滚动", IntSize(6_000, 120), wide.displaySize)
+        assertTrue("抓图位图宽度受限于显存安全上限", wide.bitmapSize.width <= 4096)
+        assertTrue("抓图位图尺寸必须为正", wide.bitmapSize.width > 0 && wide.bitmapSize.height > 0)
+        assertTrue("超宽公式缩放因子必须小于 1", wide.scale < 1f)
+    }
+
     private fun key(
         latex: String,
         displayMode: Boolean = false,
@@ -226,7 +288,8 @@ class MarkdownMathRendererTest {
         data class PendingTask(
             val request: MathRenderRequest,
             val onSuccess: (ImageBitmap, IntSize) -> Unit,
-            val onFailure: () -> Unit,
+            val onFailure: (Boolean) -> Unit,
+            val onFatalCrash: () -> Unit,
             var cancelled: Boolean = false,
         )
 
@@ -234,15 +297,18 @@ class MarkdownMathRendererTest {
         val renderedLatexHistory = mutableListOf<String>()
         var totalRenderCount = 0
             private set
+        var disposed = false
+            private set
 
         override fun render(
             request: MathRenderRequest,
             onSuccess: (ImageBitmap, IntSize) -> Unit,
-            onFailure: () -> Unit,
+            onFailure: (Boolean) -> Unit,
+            onFatalCrash: () -> Unit,
         ): () -> Unit {
             totalRenderCount++
             renderedLatexHistory += request.key.latex
-            val task = PendingTask(request, onSuccess, onFailure)
+            val task = PendingTask(request, onSuccess, onFailure, onFatalCrash)
             activeTasks.addLast(task)
             return {
                 task.cancelled = true
@@ -273,12 +339,18 @@ class MarkdownMathRendererTest {
             task.onSuccess(bitmap, IntSize(width, height))
         }
 
-        fun failNext() {
+        fun failNext(permanent: Boolean = true) {
             val task = activeTasks.removeFirst()
-            if (!task.cancelled) task.onFailure()
+            if (!task.cancelled) task.onFailure(permanent)
+        }
+
+        fun crashNext() {
+            val task = activeTasks.removeFirst()
+            if (!task.cancelled) task.onFatalCrash()
         }
 
         override fun dispose() {
+            disposed = true
             activeTasks.clear()
         }
     }

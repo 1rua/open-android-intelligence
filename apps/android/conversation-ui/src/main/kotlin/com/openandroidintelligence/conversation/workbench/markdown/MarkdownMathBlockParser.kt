@@ -3,7 +3,7 @@ package com.openandroidintelligence.conversation.workbench
 internal data class MathBlockDelimiter(
     val open: String,
     val close: String,
-    val allowBlankLine: Boolean,
+    val rejectInnerOpen: Boolean,
     val protectUnmatchedBracket: Boolean,
 )
 
@@ -16,16 +16,19 @@ internal data class ParsedMathBlock(
 private val DollarMathBlockDelimiter = MathBlockDelimiter(
     open = "$$",
     close = "$$",
-    allowBlankLine = true,
+    rejectInnerOpen = false,
     protectUnmatchedBracket = false,
 )
 
 private val BracketMathBlockDelimiter = MathBlockDelimiter(
     open = "\\[",
     close = "\\]",
-    allowBlankLine = false,
+    rejectInnerOpen = true,
     protectUnmatchedBracket = true,
 )
+
+private val MathBlockHeadingBoundary = Regex("^#{1,6}\\s+.*$")
+private val MathBlockBreakBoundary = Regex("^\\s*(?:-{3,}|\\*{3,}|_{3,})\\s*$")
 
 /** 判断当前行是否以块级数学公式开启定界符（`$$` 或 `\[`）开头。 */
 internal fun startsMathBlockDelimiter(line: String): Boolean {
@@ -36,7 +39,7 @@ internal fun startsMathBlockDelimiter(line: String): Boolean {
 
 /**
  * 识别 `$$ ... $$` 与 `\[ ... \]` 块级公式（含单行、多行及流式未闭合态）。
- * 闭合后仍有正文或内容为空时返回 null，由调用方按段落或行内公式安全消费。
+ * 闭合后仍有正文、跨未配对开定界符或内容为空时返回 null，由调用方按段落或行内公式安全消费。
  */
 internal fun parseMathBlock(lines: List<String>, start: Int): ParsedMathBlock? {
     val trimmed = lines[start].trim()
@@ -80,11 +83,20 @@ private fun buildSingleLineMathBlock(
     val latex = rest.substring(0, closeIndex).trim()
     val trailing = rest.substring(closeIndex + delimiter.close.length).trim()
     if (latex.isEmpty() || trailing.isNotEmpty()) return null
+    if (delimiter.rejectInnerOpen && containsUnescapedSequence(latex, delimiter.open)) return null
     return ParsedMathBlock(
         block = TimelineBlock.MathBlock(latex = latex, isComplete = true),
         nextLine = start + 1,
         delimiter = delimiter,
     )
+}
+
+private class MultiLineMathScanState(firstLineRest: String) {
+    val body = StringBuilder(firstLineRest.trim())
+    var sawBlankLine = false
+    var sawStructuralBoundary = false
+    var sawInlineTrailingClose = false
+    var sawInnerOpen = false
 }
 
 private fun parseMultiLineMathBlock(
@@ -93,40 +105,38 @@ private fun parseMultiLineMathBlock(
     firstLineRest: String,
     delimiter: MathBlockDelimiter,
 ): ParsedMathBlock? {
-    val body = StringBuilder(firstLineRest.trim())
+    val scan = MultiLineMathScanState(firstLineRest)
+    if (delimiter.rejectInnerOpen && containsUnescapedSequence(firstLineRest, delimiter.open)) {
+        scan.sawInnerOpen = true
+    }
     var index = start + 1
     while (index < lines.size) {
         val currentTrimmed = lines[index].trim()
-        if (!delimiter.allowBlankLine && currentTrimmed.isEmpty()) return null
-        val closeIndex = findMathBlockClosingDelimiter(currentTrimmed, delimiter.close)
-        if (closeIndex >= 0) {
-            return finishClosedMultiLineMath(body, currentTrimmed, closeIndex, index, delimiter)
-        }
-        appendMathLine(body, lines[index].trimEnd())
+        val closed = tryCloseMultiLineMath(scan, currentTrimmed, index, delimiter)
+        if (closed != null) return closed
+        recordMultiLineContent(scan, lines[index], currentTrimmed, delimiter)
         index++
     }
-    val latex = body.toString().trim()
-    if (latex.isEmpty()) return null
-    if (delimiter.protectUnmatchedBracket && hasUnmatchedRightBracket(latex)) return null
-    return ParsedMathBlock(
-        block = TimelineBlock.MathBlock(latex = latex, isComplete = false),
-        nextLine = lines.size,
-        delimiter = delimiter,
-    )
+    return finishUnclosedMultiLineMath(scan, lines.size, delimiter)
 }
 
-private fun finishClosedMultiLineMath(
-    body: StringBuilder,
+private fun tryCloseMultiLineMath(
+    scan: MultiLineMathScanState,
     currentTrimmed: String,
-    closeIndex: Int,
     lineIndex: Int,
     delimiter: MathBlockDelimiter,
 ): ParsedMathBlock? {
-    // 行内出现闭合符但后面还有文字时不是块级闭合，整体降级为段落避免吞掉正文。
-    if (closeIndex + delimiter.close.length < currentTrimmed.length) return null
+    val closeIndex = findMathBlockClosingDelimiter(currentTrimmed, delimiter.close)
+    if (closeIndex < 0) return null
+    if (closeIndex + delimiter.close.length < currentTrimmed.length) {
+        scan.sawInlineTrailingClose = true
+        return null
+    }
+    if (scan.sawInnerOpen) return null
     val content = currentTrimmed.substring(0, closeIndex).trim()
-    if (content.isNotEmpty()) appendMathLine(body, content)
-    val latex = body.toString().trim()
+    if (delimiter.rejectInnerOpen && containsUnescapedSequence(content, delimiter.open)) return null
+    if (content.isNotEmpty()) appendMathLine(scan.body, content)
+    val latex = scan.body.toString().trim()
     if (latex.isEmpty()) return null
     return ParsedMathBlock(
         block = TimelineBlock.MathBlock(latex = latex, isComplete = true),
@@ -134,6 +144,48 @@ private fun finishClosedMultiLineMath(
         delimiter = delimiter,
     )
 }
+
+private fun recordMultiLineContent(
+    scan: MultiLineMathScanState,
+    rawLine: String,
+    currentTrimmed: String,
+    delimiter: MathBlockDelimiter,
+) {
+    if (currentTrimmed.isEmpty()) {
+        scan.sawBlankLine = true
+    } else if (isUnclosedMathBoundary(currentTrimmed)) {
+        scan.sawStructuralBoundary = true
+    }
+    if (delimiter.rejectInnerOpen && containsUnescapedSequence(currentTrimmed, delimiter.open)) {
+        scan.sawInnerOpen = true
+    }
+    appendMathLine(scan.body, rawLine.trimEnd())
+}
+
+private fun finishUnclosedMultiLineMath(
+    scan: MultiLineMathScanState,
+    endLine: Int,
+    delimiter: MathBlockDelimiter,
+): ParsedMathBlock? {
+    if (scan.sawBlankLine || scan.sawStructuralBoundary || scan.sawInlineTrailingClose || scan.sawInnerOpen) {
+        return null
+    }
+    val latex = scan.body.toString().trim()
+    if (latex.isEmpty()) return null
+    if (delimiter.protectUnmatchedBracket && hasUnmatchedRightBracket(latex)) return null
+    return ParsedMathBlock(
+        block = TimelineBlock.MathBlock(latex = latex, isComplete = false),
+        nextLine = endLine,
+        delimiter = delimiter,
+    )
+}
+
+private fun isUnclosedMathBoundary(trimmedLine: String): Boolean =
+    MathBlockHeadingBoundary.matches(trimmedLine) ||
+        MathBlockBreakBoundary.matches(trimmedLine) ||
+        trimmedLine.startsWith(">") ||
+        trimmedLine.startsWith("```") ||
+        startsMathBlockDelimiter(trimmedLine)
 
 private fun appendMathLine(body: StringBuilder, line: String) {
     if (body.isNotEmpty()) body.append('\n')
@@ -143,12 +195,19 @@ private fun appendMathLine(body: StringBuilder, line: String) {
 /** 查找未转义的闭合定界符；`\\]` 属于 LaTeX 换行加普通右方括号，不得误判为 `\]`。 */
 internal fun findMathBlockClosingDelimiter(text: String, close: String): Int {
     if (close != "\\]") return text.indexOf(close)
+    return findUnescapedSequence(text, "\\]")
+}
+
+private fun containsUnescapedSequence(text: String, sequence: String): Boolean =
+    findUnescapedSequence(text, sequence) >= 0
+
+private fun findUnescapedSequence(text: String, sequence: String): Int {
     var searchFrom = 0
     while (searchFrom < text.length) {
-        val index = text.indexOf("\\]", searchFrom)
+        val index = text.indexOf(sequence, searchFrom)
         if (index < 0) return -1
         if (countPrecedingBackslashes(text, index) % 2 == 0) return index
-        searchFrom = index + 2
+        searchFrom = index + sequence.length
     }
     return -1
 }

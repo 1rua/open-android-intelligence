@@ -1,31 +1,20 @@
 package com.openandroidintelligence.conversation.workbench
 
-import android.annotation.SuppressLint
-import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.Color as AndroidColor
 import android.util.Log
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebView
-import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.IntSize
 import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.roundToInt
 
 private const val KATEX_OFFSCREEN_ASSET_BASE = "file:///android_asset/katex/"
-private const val KATEX_LOG_TAG = "OaiMarkdownMath"
-private const val MAX_MATH_BITMAP_WIDTH_PX = 4096
-private const val MAX_MATH_BITMAP_HEIGHT_PX = 2048
-private const val MAX_MATH_BITMAP_PIXELS = 4_194_304L
 private const val FONT_POLL_DELAY_MS = 24L
 private const val MAX_FONT_POLL_ATTEMPTS = 14
 private const val BLANK_RETRY_DELAY_MS = 32L
@@ -50,6 +39,9 @@ internal object SharedKaTeXRendererRegistry {
             val renderer = QueuedMathFormulaRenderer(
                 cache = processCache,
                 driverFactory = { createAndroidOffscreenDriver(root) },
+                onError = { event, failure ->
+                    Log.w(KATEX_LOG_TAG, "$event:${failure.javaClass.simpleName}")
+                },
             )
             byRoot[root] = renderer
             attachDisposeOnDetach(root, renderer)
@@ -69,12 +61,15 @@ internal object SharedKaTeXRendererRegistry {
     }
 
     private fun createAndroidOffscreenDriver(root: ViewGroup): KaTeXOffscreenDriver? {
+        // 本应用仅数学公式使用 WebView；启用整页绘制确保 1×1 离屏宿主内超宽公式不被视口裁剪。
         if (wholeDocumentDrawEnabled.compareAndSet(false, true)) {
-            runCatching { WebView.enableSlowWholeDocumentDraw() }
+            guardWebViewPlatformCall("WHOLE_DOCUMENT_DRAW_ENABLE_FAILED", fallback = Unit) {
+                WebView.enableSlowWholeDocumentDraw()
+            }
         }
-        return runCatching { AndroidKaTeXWebViewDriver(root) }
-            .onFailure { Log.w(KATEX_LOG_TAG, "OFFSCREEN_WEBVIEW_CREATE_FAILED:${it.javaClass.simpleName}") }
-            .getOrNull()
+        return guardWebViewPlatformCall("OFFSCREEN_WEBVIEW_CREATE_FAILED", fallback = null) {
+            AndroidKaTeXWebViewDriver(root)
+        }
     }
 
     private fun attachDisposeOnDetach(root: ViewGroup, renderer: QueuedMathFormulaRenderer) {
@@ -100,42 +95,6 @@ private object UnavailableMathRenderer : MathFormulaRenderer {
 }
 
 /**
- * 1×1 透明无交互离屏宿主：不影响父窗口尺寸（尤其是数字助手自适应高度），
- * 同时将内部的唯一共享 WebView 按当前公式精确像素尺寸布局以完成光栅化抓图。
- */
-private class OffscreenMathWebViewHost(context: Context) : FrameLayout(context) {
-    var targetWidthPx: Int = (320f * context.resources.displayMetrics.density).roundToInt().coerceAtLeast(1)
-    var targetHeightPx: Int = (64f * context.resources.displayMetrics.density).roundToInt().coerceAtLeast(1)
-
-    init {
-        alpha = 0.004f
-        clipChildren = false
-        clipToPadding = false
-        isClickable = false
-        isFocusable = false
-        isFocusableInTouchMode = false
-        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-    }
-
-    override fun dispatchTouchEvent(ev: MotionEvent?): Boolean = false
-
-    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        setMeasuredDimension(1, 1)
-        val childWidthSpec = MeasureSpec.makeMeasureSpec(targetWidthPx, MeasureSpec.EXACTLY)
-        val childHeightSpec = MeasureSpec.makeMeasureSpec(targetHeightPx, MeasureSpec.EXACTLY)
-        for (index in 0 until childCount) {
-            getChildAt(index).measure(childWidthSpec, childHeightSpec)
-        }
-    }
-
-    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
-        for (index in 0 until childCount) {
-            getChildAt(index).layout(0, 0, targetWidthPx, targetHeightPx)
-        }
-    }
-}
-
-/**
  * 单个复用离屏 KaTeX WebView 驱动：
  * 首次加载常驻壳页面后，所有公式串行通过 JS 原地重排并抓取精确尺寸透明位图。
  */
@@ -147,14 +106,19 @@ internal class AndroidKaTeXWebViewDriver(
         val id: Long,
         val request: MathRenderRequest,
         val onSuccess: (ImageBitmap, IntSize) -> Unit,
-        val onFailure: () -> Unit,
+        val onFailure: (Boolean) -> Unit,
+        val onFatalCrash: () -> Unit,
         var cancelled: Boolean = false,
         var fontPolls: Int = 0,
         var blankRetries: Int = 0,
     )
 
     private val host = OffscreenMathWebViewHost(rootContainer.context)
-    private val webView: WebView = createSharedOffscreenKaTeXWebView(rootContainer.context) { onHostPageReady() }
+    private val webView: WebView = createSharedOffscreenKaTeXWebView(
+        context = rootContainer.context,
+        onPageFinished = { onHostPageReady() },
+        onRenderProcessGone = { detail -> handleRenderProcessGone(detail) },
+    )
     private var hostReady = false
     private var disposed = false
     private var nextJobId = 1L
@@ -162,26 +126,32 @@ internal class AndroidKaTeXWebViewDriver(
     private var pendingRunnable: Runnable? = null
 
     init {
-        host.addView(webView, FrameLayout.LayoutParams(host.targetWidthPx, host.targetHeightPx))
-        rootContainer.addView(host, ViewGroup.LayoutParams(1, 1))
-        webView.loadDataWithBaseURL(KATEX_OFFSCREEN_ASSET_BASE, buildKaTeXHostHtml(), "text/html", "utf-8", null)
+        val mounted = guardWebViewPlatformCall("OFFSCREEN_WEBVIEW_MOUNT_FAILED", fallback = false) {
+            host.addView(webView, FrameLayout.LayoutParams(host.targetWidthPx, host.targetHeightPx))
+            rootContainer.addView(host, ViewGroup.LayoutParams(1, 1))
+            webView.loadDataWithBaseURL(KATEX_OFFSCREEN_ASSET_BASE, buildKaTeXHostHtml(), "text/html", "utf-8", null)
+            true
+        }
+        if (!mounted) {
+            dispose()
+            throw IllegalStateException("Offscreen KaTeX WebView mount failed")
+        }
     }
 
     override fun render(
         request: MathRenderRequest,
         onSuccess: (bitmap: ImageBitmap, size: IntSize) -> Unit,
-        onFailure: () -> Unit,
+        onFailure: (permanent: Boolean) -> Unit,
+        onFatalCrash: () -> Unit,
     ): () -> Unit {
-        val job = ActiveJob(nextJobId++, request, onSuccess, onFailure)
+        val job = ActiveJob(nextJobId++, request, onSuccess, onFailure, onFatalCrash)
         if (disposed) {
-            onFailure()
+            onFailure(false)
             return {}
         }
         clearPendingRunnable()
         activeJob = job
-        if (hostReady) {
-            dispatchRenderScript(job)
-        }
+        if (hostReady) dispatchRenderScript(job)
         return { cancelJob(job) }
     }
 
@@ -191,10 +161,21 @@ internal class AndroidKaTeXWebViewDriver(
         clearPendingRunnable()
         activeJob?.cancelled = true
         activeJob = null
-        runCatching { webView.stopLoading() }
+        guardWebViewPlatformCall("WEBVIEW_STOP_FAILED", fallback = Unit) { webView.stopLoading() }
         (host.parent as? ViewGroup)?.removeView(host)
         host.removeAllViews()
-        runCatching { webView.destroy() }
+        guardWebViewPlatformCall("WEBVIEW_DESTROY_FAILED", fallback = Unit) { webView.destroy() }
+    }
+
+    private fun handleRenderProcessGone(detail: RenderProcessGoneDetail): Boolean {
+        Log.w(KATEX_LOG_TAG, "OFFSCREEN_RENDER_PROCESS_GONE:didCrash=${detail.didCrash()}")
+        val crashedJob = activeJob
+        dispose()
+        if (crashedJob != null && !crashedJob.cancelled) {
+            crashedJob.onFatalCrash()
+        }
+        // 返回 true 阻止系统因离屏 WebView 渲染进程回收而杀死宿主 App 或数字助手进程。
+        return true
     }
 
     private fun onHostPageReady() {
@@ -213,16 +194,18 @@ internal class AndroidKaTeXWebViewDriver(
             cssFontPx = job.request.cssFontPx,
             textColorArgb = key.textColorArgb,
         )
-        runCatching {
-            webView.evaluateJavascript(script) { raw -> handleMeasurement(job, raw) }
-        }.onFailure { failJob(job) }
+        evaluateJsForJob(job, script) { raw -> handleMeasurement(job, raw) }
     }
 
     private fun handleMeasurement(job: ActiveJob, raw: String?) {
         if (!isJobCurrent(job)) return
         val measurement = parseMathHostMeasurement(raw)
-        if (measurement == null || measurement.failed) {
-            failJob(job)
+        if (measurement == null) {
+            failJob(job, permanent = false)
+            return
+        }
+        if (measurement.failed) {
+            failJob(job, permanent = true)
             return
         }
         if (!measurement.fontsReady && job.fontPolls < MAX_FONT_POLL_ATTEMPTS) {
@@ -230,59 +213,61 @@ internal class AndroidKaTeXWebViewDriver(
             postForJob(job, FONT_POLL_DELAY_MS) { pollHostState(job) }
             return
         }
-        val size = measurement.toPhysicalSize(job.request.density)
-        if (!isWithinBitmapLimits(size)) {
-            failJob(job)
+        val plan = computeMathCapturePlan(measurement.toPhysicalSize(job.request.density))
+        if (plan == null) {
+            failJob(job, permanent = true)
             return
         }
-        resizeAndCapture(job, size)
+        resizeAndCapture(job, plan)
     }
 
     private fun pollHostState(job: ActiveJob) {
         if (!isJobCurrent(job)) return
-        runCatching {
-            webView.evaluateJavascript(KATEX_HOST_STATE_SCRIPT) { raw -> handleMeasurement(job, raw) }
-        }.onFailure { failJob(job) }
+        evaluateJsForJob(job, KATEX_HOST_STATE_SCRIPT) { raw -> handleMeasurement(job, raw) }
     }
 
-    private fun resizeAndCapture(job: ActiveJob, size: IntSize) {
+    private fun evaluateJsForJob(job: ActiveJob, script: String, onResult: (String?) -> Unit) {
+        val dispatched = guardWebViewPlatformCall("WEBVIEW_EVAL_JS_FAILED", fallback = false) {
+            webView.evaluateJavascript(script, onResult)
+            true
+        }
+        if (!dispatched) failJob(job, permanent = false)
+    }
+
+    private fun resizeAndCapture(job: ActiveJob, plan: MathCapturePlan) {
         if (!isJobCurrent(job)) return
-        host.targetWidthPx = size.width
-        host.targetHeightPx = size.height
+        val layoutSize = plan.displaySize
+        host.targetWidthPx = layoutSize.width
+        host.targetHeightPx = layoutSize.height
         webView.scrollTo(0, 0)
         webView.measure(
-            View.MeasureSpec.makeMeasureSpec(size.width, View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(size.height, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(layoutSize.width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(layoutSize.height, View.MeasureSpec.EXACTLY),
         )
-        webView.layout(0, 0, size.width, size.height)
+        webView.layout(0, 0, layoutSize.width, layoutSize.height)
         webView.postVisualStateCallback(
             job.id,
             object : WebView.VisualStateCallback() {
                 override fun onComplete(requestId: Long) {
                     if (!isJobCurrent(job)) return
-                    captureBitmap(job, size)
+                    captureBitmap(job, plan)
                 }
             },
         )
     }
 
-    private fun captureBitmap(job: ActiveJob, size: IntSize) {
-        val bitmap = runCatching {
-            Bitmap.createBitmap(size.width, size.height, Bitmap.Config.ARGB_8888).also { target ->
-                webView.draw(Canvas(target))
-            }
-        }.getOrNull()
-        if (bitmap == null) {
-            failJob(job)
+    private fun captureBitmap(job: ActiveJob, plan: MathCapturePlan) {
+        val bitmap = drawWebViewToBitmap(plan) ?: run {
+            failJob(job, permanent = false)
             return
         }
         if (!bitmapHasVisiblePixels(bitmap)) {
             bitmap.recycle()
             if (job.blankRetries < MAX_BLANK_CAPTURE_RETRIES) {
                 job.blankRetries++
-                postForJob(job, BLANK_RETRY_DELAY_MS) { resizeAndCapture(job, size) }
+                postForJob(job, BLANK_RETRY_DELAY_MS) { resizeAndCapture(job, plan) }
             } else {
-                failJob(job)
+                failJob(job, permanent = false)
             }
             return
         }
@@ -291,8 +276,17 @@ internal class AndroidKaTeXWebViewDriver(
             return
         }
         activeJob = null
-        job.onSuccess(bitmap.asImageBitmap(), size)
+        job.onSuccess(bitmap.asImageBitmap(), plan.displaySize)
     }
+
+    private fun drawWebViewToBitmap(plan: MathCapturePlan): Bitmap? =
+        guardWebViewPlatformCall("OFFSCREEN_BITMAP_DRAW_FAILED", fallback = null) {
+            Bitmap.createBitmap(plan.bitmapSize.width, plan.bitmapSize.height, Bitmap.Config.ARGB_8888).also { target ->
+                val canvas = Canvas(target)
+                if (plan.scale < 1f) canvas.scale(plan.scale, plan.scale)
+                webView.draw(canvas)
+            }
+        }
 
     private fun cancelJob(job: ActiveJob) {
         job.cancelled = true
@@ -302,11 +296,11 @@ internal class AndroidKaTeXWebViewDriver(
         }
     }
 
-    private fun failJob(job: ActiveJob) {
+    private fun failJob(job: ActiveJob, permanent: Boolean) {
         if (!isJobCurrent(job)) return
         clearPendingRunnable()
         activeJob = null
-        job.onFailure()
+        job.onFailure(permanent)
     }
 
     private fun isJobCurrent(job: ActiveJob): Boolean = !disposed && !job.cancelled && activeJob === job
@@ -324,85 +318,5 @@ internal class AndroidKaTeXWebViewDriver(
     private fun clearPendingRunnable() {
         pendingRunnable?.let { webView.removeCallbacks(it) }
         pendingRunnable = null
-    }
-}
-
-private fun isWithinBitmapLimits(size: IntSize): Boolean =
-    size.width in 1..MAX_MATH_BITMAP_WIDTH_PX &&
-        size.height in 1..MAX_MATH_BITMAP_HEIGHT_PX &&
-        size.width.toLong() * size.height.toLong() <= MAX_MATH_BITMAP_PIXELS
-
-/** 快速抽样检查位图是否存在非透明像素，防止极端机型离屏抓图出现全空白。 */
-internal fun bitmapHasVisiblePixels(bitmap: Bitmap): Boolean {
-    val width = bitmap.width
-    val height = bitmap.height
-    if (width <= 0 || height <= 0) return false
-    val row = IntArray(width)
-    val stepY = (height / 24).coerceAtLeast(1)
-    var y = 0
-    while (y < height) {
-        bitmap.getPixels(row, 0, width, 0, y, width, 1)
-        for (pixel in row) {
-            if ((pixel ushr 24) != 0) return true
-        }
-        y += stepY
-    }
-    return false
-}
-
-@SuppressLint("SetJavaScriptEnabled")
-private fun createSharedOffscreenKaTeXWebView(
-    context: Context,
-    onPageFinished: () -> Unit,
-): WebView {
-    val webView = WebView(context)
-    return runCatching {
-        configureSecureKaTeXWebView(webView, onPageFinished)
-        webView
-    }.onFailure { runCatching { webView.destroy() } }.getOrThrow()
-}
-
-@SuppressLint("SetJavaScriptEnabled")
-private fun configureSecureKaTeXWebView(webView: WebView, onPageFinished: () -> Unit) {
-    webView.setBackgroundColor(AndroidColor.TRANSPARENT)
-    webView.isVerticalScrollBarEnabled = false
-    webView.isHorizontalScrollBarEnabled = false
-    webView.isScrollbarFadingEnabled = false
-    webView.overScrollMode = View.OVER_SCROLL_NEVER
-    webView.isLongClickable = false
-    webView.isFocusable = false
-    webView.isFocusableInTouchMode = false
-    webView.isHapticFeedbackEnabled = false
-    webView.settings.apply {
-        javaScriptEnabled = true
-        allowFileAccess = false
-        allowContentAccess = false
-        @Suppress("DEPRECATION")
-        allowFileAccessFromFileURLs = false
-        @Suppress("DEPRECATION")
-        allowUniversalAccessFromFileURLs = false
-        blockNetworkLoads = true
-        blockNetworkImage = true
-        setSupportZoom(false)
-        builtInZoomControls = false
-        displayZoomControls = false
-        loadWithOverviewMode = false
-        useWideViewPort = true
-        textZoom = 100
-        domStorageEnabled = false
-        @Suppress("DEPRECATION")
-        databaseEnabled = false
-        javaScriptCanOpenWindowsAutomatically = false
-        setSupportMultipleWindows(false)
-        mediaPlaybackRequiresUserGesture = true
-        cacheMode = WebSettings.LOAD_NO_CACHE
-    }
-    webView.webViewClient = object : WebViewClient() {
-        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean = true
-
-        @Deprecated("API 24 以下仍会回调字符串版本，同样全部拦截。")
-        override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean = true
-
-        override fun onPageFinished(view: WebView, url: String) = onPageFinished()
     }
 }

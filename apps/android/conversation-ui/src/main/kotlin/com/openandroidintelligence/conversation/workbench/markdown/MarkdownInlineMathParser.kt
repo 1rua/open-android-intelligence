@@ -9,7 +9,7 @@ internal data class ParsedInlineMath(
 /**
  * 在 [start, end) 位置尝试解析一段闭合的行内数学公式：
  * 支持 `\(...\)`、行内 `\[...\]`、`$$...$$` 与 `$...$`。
- * 未闭合、空体或不合法货币写法返回 null，由调用方按普通转义或正文处理。
+ * 未闭合、空体、跨越行内代码或货币写法返回 null，由调用方按普通转义或正文处理。
  */
 internal fun parseInlineMathSpan(
     input: String,
@@ -32,25 +32,46 @@ private fun parseBackslashInlineMath(
     maxLength: Int,
 ): ParsedInlineMath? {
     if (start + 1 >= end) return null
-    val closeChar = when (input[start + 1]) {
-        '(' -> ')'
-        '[' -> ']'
-        else -> return null
-    }
+    val openChar = input[start + 1]
+    val closeChar = matchingBackslashCloser(openChar) ?: return null
     val searchLimit = minOf(end, start + maxLength)
-    var cursor = start + 2
-    while (cursor < searchLimit) {
-        if (input[cursor] == '\\' && cursor + 1 < searchLimit) {
-            if (input[cursor + 1] == closeChar) {
-                return buildTrimmedInlineMath(input, start + 2, cursor, cursor + 2)
-            }
-            // 跳过 `\\` 及其他反斜杠序列，避免把 `\\)` / `\\]` 误判为闭合定界符。
-            cursor += 2
+    val closingIndex = findBackslashMathCloser(input, start + 2, searchLimit, openChar, closeChar)
+    if (closingIndex < 0) return null
+    return buildTrimmedInlineMath(input, start + 2, closingIndex, closingIndex + 2)
+}
+
+private fun findBackslashMathCloser(
+    input: String,
+    from: Int,
+    limit: Int,
+    openChar: Char,
+    closeChar: Char,
+): Int {
+    var cursor = from
+    while (cursor < limit) {
+        val current = input[cursor]
+        if (current == '`') {
+            cursor = skipClosedCodeSpan(input, cursor, limit) ?: (cursor + 1)
             continue
         }
-        cursor++
+        if (current != '\\' || cursor + 1 >= limit) {
+            cursor++
+            continue
+        }
+        val next = input[cursor + 1]
+        // 闭合前遇到新的未转义同类开定界符，说明前一个只是孤立转义，避免吞并。
+        if (next == openChar) return -1
+        if (next == closeChar) return cursor
+        // 跳过 `\\` 及其他反斜杠序列，避免把 `\\)` / `\\]` 误判为闭合定界符。
+        cursor += 2
     }
-    return null
+    return -1
+}
+
+private fun matchingBackslashCloser(openChar: Char): Char? = when (openChar) {
+    '(' -> ')'
+    '[' -> ']'
+    else -> null
 }
 
 private fun parseDollarInlineMath(
@@ -60,14 +81,32 @@ private fun parseDollarInlineMath(
     maxLength: Int,
 ): ParsedInlineMath? {
     if (input.startsWith("$$", start)) {
-        val searchLimit = minOf(end, start + maxLength)
-        val closing = input.indexOf("$$", start + 2)
-        if (closing !in (start + 2) until searchLimit) return null
-        val raw = input.substring(start + 2, closing)
-        if (raw.contains('\n')) return null
-        return buildTrimmedInlineMath(input, start + 2, closing, closing + 2)
+        return parseDoubleDollarInlineMath(input, start, end, maxLength)
     }
     return parseSingleDollarInlineMath(input, start, end)
+}
+
+private fun parseDoubleDollarInlineMath(
+    input: String,
+    start: Int,
+    end: Int,
+    maxLength: Int,
+): ParsedInlineMath? {
+    val searchLimit = minOf(end, start + maxLength)
+    var cursor = start + 2
+    while (cursor + 1 < searchLimit) {
+        val current = input[cursor]
+        if (current == '\n') return null
+        if (current == '`') {
+            cursor = skipClosedCodeSpan(input, cursor, searchLimit) ?: (cursor + 1)
+            continue
+        }
+        if (current == '$' && input[cursor + 1] == '$') {
+            return buildTrimmedInlineMath(input, start + 2, cursor, cursor + 2)
+        }
+        cursor++
+    }
+    return null
 }
 
 private fun parseSingleDollarInlineMath(
@@ -77,21 +116,45 @@ private fun parseSingleDollarInlineMath(
 ): ParsedInlineMath? {
     val next = input.getOrNull(start + 1) ?: return null
     if (next.isWhitespace() || next == '$') return null
+    val closingIndex = findSingleDollarCloser(input, start, end)
+    if (closingIndex < 0) return null
+    val content = input.substring(start + 1, closingIndex)
+    val leading = content.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
+    return ParsedInlineMath(content, start + 1 + leading, closingIndex + 1)
+}
+
+private fun findSingleDollarCloser(input: String, start: Int, end: Int): Int {
     var index = start + 1
     while (index < end) {
-        val character = input[index]
-        if (character == '\\') {
-            index += 2
+        when (input[index]) {
+            '\\' -> index += 2
+            '`' -> index = skipClosedCodeSpan(input, index, end) ?: (index + 1)
+            '$' -> {
+                val content = input.substring(start + 1, index)
+                if (isValidSingleDollarMath(input, start, index, content)) return index
+                index++
+            }
+            else -> index++
+        }
+    }
+    return -1
+}
+
+/** 若 [start] 是闭合反引号代码段，返回闭合后的下标，避免公式偷取代码内的定界符。 */
+private fun skipClosedCodeSpan(input: String, start: Int, end: Int): Int? {
+    var runEnd = start
+    while (runEnd < end && input[runEnd] == '`') runEnd++
+    val tickCount = runEnd - start
+    var cursor = runEnd
+    while (cursor < end) {
+        if (input[cursor] != '`') {
+            cursor++
             continue
         }
-        if (character == '$') {
-            val content = input.substring(start + 1, index)
-            if (isValidSingleDollarMath(input, start, index, content)) {
-                val leading = content.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
-                return ParsedInlineMath(content, start + 1 + leading, index + 1)
-            }
-        }
-        index++
+        var closeEnd = cursor
+        while (closeEnd < end && input[closeEnd] == '`') closeEnd++
+        if (closeEnd - cursor == tickCount) return closeEnd
+        cursor = closeEnd
     }
     return null
 }

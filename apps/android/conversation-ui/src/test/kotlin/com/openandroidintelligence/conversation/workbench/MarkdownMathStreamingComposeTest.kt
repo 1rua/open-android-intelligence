@@ -204,8 +204,45 @@ class MarkdownMathStreamingComposeTest {
 
         compose.runOnIdle {
             val webViewCount = root.rootView.allViews.filterIsInstance<WebView>().count()
-            assertTrue("整窗口内共享 WebView 数量不得超过 1，实际 $webViewCount", webViewCount <= 1)
+            assertEquals("整窗口多公式应精确复用 1 个共享离屏 WebView", 1, webViewCount)
         }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun narrowBlockMathIsHorizontallyCenteredAndCursorBoundsTrackFormulaEdge() {
+        val driver = RecordingOffscreenDriver(widthPx = 60, heightPx = 30)
+        val renderer = QueuedMathFormulaRenderer(
+            cache = MarkdownMathBitmapCache(),
+            driverFactory = { driver },
+        )
+        compose.setContent {
+            MaterialTheme {
+                CompositionLocalProvider(LocalMathFormulaRenderer provides renderer) {
+                    MarkdownMathBlock(
+                        latex = "x^2",
+                        modifier = Modifier.width(320.dp),
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+
+        val blockBounds = compose.onNodeWithTag(MARKDOWN_MATH_BLOCK_TAG).fetchSemanticsNode().boundsInRoot
+        val imageBounds = compose.onNodeWithTag(MARKDOWN_MATH_RENDERED_TAG).fetchSemanticsNode().boundsInRoot
+        val expectedCenterLeft = blockBounds.left + (blockBounds.width - imageBounds.width) / 2f
+        assertTrue(
+            "窄块级公式必须居中，实际 left=${imageBounds.left}，期望约 $expectedCenterLeft",
+            kotlin.math.abs(imageBounds.left - expectedCenterLeft) <= 2f,
+        )
+
+        val centeredCursorBounds = computeBlockMathContentBounds(320f, IntSize(60, 30), scrollOffsetPx = 0f)
+        assertEquals(130f, centeredCursorBounds.left, 0.5f)
+        assertEquals(190f, centeredCursorBounds.right, 0.5f)
+
+        val scrolledCursorBounds = computeBlockMathContentBounds(320f, IntSize(800, 30), scrollOffsetPx = 250f)
+        assertEquals(-250f, scrolledCursorBounds.left, 0.5f)
+        assertEquals(550f, scrolledCursorBounds.right, 0.5f)
     }
 
     @Test
@@ -243,19 +280,22 @@ class MarkdownMathStreamingComposeTest {
 
     private class RecordingOffscreenDriver(
         private val failingLatex: Set<String> = emptySet(),
+        private val widthPx: Int = 36,
+        private val heightPx: Int = 22,
     ) : KaTeXOffscreenDriver {
         val renderedLatex = mutableListOf<String>()
 
         override fun render(
             request: MathRenderRequest,
             onSuccess: (ImageBitmap, IntSize) -> Unit,
-            onFailure: () -> Unit,
+            onFailure: (Boolean) -> Unit,
+            onFatalCrash: () -> Unit,
         ): () -> Unit {
             renderedLatex += request.key.latex
             if (request.key.latex in failingLatex) {
-                onFailure()
+                onFailure(true)
             } else {
-                onSuccess(fakeBitmap(36, 22), IntSize(36, 22))
+                onSuccess(fakeBitmap(widthPx, heightPx), IntSize(widthPx, heightPx))
             }
             return {}
         }

@@ -246,4 +246,85 @@ class MarkdownLatexDelimiterTest {
         assertEquals(text.indexOf('后'), inline.sourceOffsets[inline.annotated.text.indexOf('后')])
         assertEquals(text.indexOf('新'), inline.sourceOffsets[inline.annotated.text.indexOf('新')])
     }
+
+    @Test
+    fun parseClosedMultiLineBracketMathAllowsInternalBlankLines() {
+        val input = """
+            \[
+            a = 1,
+
+            b = 2
+            \]
+        """.trimIndent()
+
+        val blocks = MarkdownParser.parse(input)
+
+        assertEquals(
+            listOf(TimelineBlock.MathBlock("a = 1,\n\nb = 2", isComplete = true)),
+            blocks,
+        )
+    }
+
+    @Test
+    fun parseMultiLineDollarMathPreservesInnerNonTrailingDoubleDollar() {
+        val input = "$$\n\\verb|$$|\n$$"
+
+        val blocks = MarkdownParser.parse(input)
+
+        assertEquals(
+            listOf(TimelineBlock.MathBlock("\\verb|$$|", isComplete = true)),
+            blocks,
+        )
+    }
+
+    @Test
+    fun parseUnclosedBracketMathDoesNotSwallowFollowingHeadingOrParagraphAfterBlankLine() {
+        val withHeading = "\\[\n未闭合说明\n# 后续标题"
+        val headingBlocks = MarkdownParser.parse(withHeading)
+        assertTrue("未配对 \\[ 不得吞掉后续标题", headingBlocks.any { it == TimelineBlock.Heading(1, "后续标题") })
+        assertTrue(headingBlocks.none { it is TimelineBlock.MathBlock })
+
+        val withBlankParagraph = "\\[\n未闭合说明\n\n后续正常段落"
+        val paragraphBlocks = MarkdownParser.parse(withBlankParagraph)
+        assertTrue("未配对 \\[ 不得跨空行吞掉后续段落", paragraphBlocks.any { it == TimelineBlock.Paragraph("后续正常段落") })
+        assertTrue(paragraphBlocks.none { it is TimelineBlock.MathBlock })
+    }
+
+    @Test
+    fun parseEscapedBracketLinkFollowedByBracketMathOnSameLineDoesNotMergeIntoOneFormula() {
+        val input = "\\[链接](https://example.com) \\[x\\]"
+
+        val blocks = MarkdownParser.parse(input)
+        val paragraph = blocks.single() as TimelineBlock.Paragraph
+        val inline = buildMarkdownInline(paragraph.text, colors)
+
+        assertEquals(listOf("x"), inline.inlineMath.map { it.latex })
+        assertTrue("前面的转义方括号链接文本必须保留", inline.annotated.text.startsWith("[链接](https://example.com) "))
+    }
+
+    @Test
+    fun parseHalfOpenIntervalInsideClosedBracketMathRemainsValid() {
+        val blocks = MarkdownParser.parse("\\[ x \\in (a, b] \\]")
+
+        assertEquals(
+            listOf(TimelineBlock.MathBlock("x \\in (a, b]", isComplete = true)),
+            blocks,
+        )
+    }
+
+    @Test
+    fun inlineBackslashMathDoesNotCloseOnDelimiterInsideInlineCodeSpan() {
+        val result = buildMarkdownInline("\\(前缀 `代码 \\)` 后文", colors)
+
+        assertTrue("行内代码里的 \\) 不能成为外层 \\( 的闭合符", result.inlineMath.isEmpty())
+        assertEquals("(前缀 代码 \\) 后文", result.annotated.text)
+    }
+
+    @Test
+    fun inlineBackslashMathDoesNotMergeStrayOpenWithFollowingFormula() {
+        val result = buildMarkdownInline("\\(孤立 \\(x\\) 结束", colors)
+
+        assertEquals(listOf("x"), result.inlineMath.map { it.latex })
+        assertEquals("(孤立 x 结束", result.annotated.text)
+    }
 }
