@@ -18,6 +18,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.composer.UnifiedComposerTags
+import com.openandroidintelligence.conversation.voice.ActiveVoiceRecording
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.MotionPolicy
 import org.junit.Assert.assertEquals
@@ -225,5 +226,55 @@ class AssistantExpandedAttachmentLayoutTest {
         compose.onNodeWithText("点击查看助手折叠详情").performClick()
         compose.waitForIdle()
         compose.onNodeWithText("折叠里的 重要结论").assertDoesNotExist()
+    }
+
+    @Test
+    fun expandedPanelKeepsPendingAttachmentsVisibleAndRemovableDuringVoiceRecording() {
+        var attachments by mutableStateOf<List<AssistantCompactAttachment>>(emptyList())
+        var recording by mutableStateOf<ActiveVoiceRecording?>(null)
+        val removed = mutableListOf<String>()
+        val controller = AssistantSessionUiController()
+        compose.setContent {
+            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = true)) {
+                MaterialTheme {
+                    Box(Modifier.size(360.dp, 640.dp)) {
+                        AssistantSessionRoot(
+                            draft = "",
+                            onDraftChange = {},
+                            enabled = true,
+                            isGenerating = false,
+                            isStopping = false,
+                            hasUnknownOutcome = false,
+                            onSend = { true },
+                            onStop = {},
+                            onExit = {},
+                            controller = controller,
+                            timeline = listOf(assistantUserEntry("u1", "语音测试")),
+                            attachments = attachments,
+                            onRemoveAttachment = { removed += it },
+                            recording = recording,
+                        )
+                    }
+                }
+            }
+        }
+        compose.runOnIdle { controller.dispatch(AssistantUiEvent.SendRequested(accepted = true)) }
+        compose.waitForIdle()
+
+        // 先开始录音，再异步收到导入完成的附件：附件条在录音期间必须保持可见、可移除且与对话区零缝隙
+        compose.runOnIdle { recording = ActiveVoiceRecording(elapsedMs = 1_500L, level = 0.4f) }
+        compose.waitForIdle()
+        compose.runOnIdle { attachments = listOf(sampleAttachment("rec-att", "voice_doc.png")) }
+        compose.waitForIdle()
+
+        val conversationBox = compose.onNodeWithTag(ASSISTANT_CONVERSATION_BOX_TAG).getUnclippedBoundsInRoot()
+        val inputContainer = compose.onNodeWithTag(UnifiedComposerTags.CONTAINER).getUnclippedBoundsInRoot()
+        val stripBounds = compose.onNodeWithTag(AssistantCompactBarTags.ATTACHMENTS).getUnclippedBoundsInRoot()
+        val gapDp = abs(inputContainer.top.value - conversationBox.bottom.value)
+        assertTrue("录音期间对话区与输入栏卡片也必须零缝隙衔接，实际 gap=${gapDp}dp", gapDp <= 1f)
+        assertTrue("录音期间附件条应嵌入输入栏卡片内", stripBounds.top >= inputContainer.top - 1.dp)
+        compose.onNodeWithText("voice_doc.png").assertIsDisplayed()
+        compose.onNodeWithContentDescription("移除附件：voice_doc.png").performClick()
+        assertEquals(listOf("rec-att"), removed)
     }
 }

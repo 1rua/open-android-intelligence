@@ -19,6 +19,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,8 +47,19 @@ internal val LocalMarkdownDetailsDepth = compositionLocalOf { 0 }
 /** 当前块在所属文档内的结构路径，确保同消息内多个或嵌套折叠块独立维护展开态。 */
 internal val LocalMarkdownBlockPath = compositionLocalOf { "" }
 
-/** 文档级折叠展开态覆盖表：外层收起再展开时仍保留内层折叠块的展开选择。 */
-internal val LocalDetailsExpansionStore = compositionLocalOf<SnapshotStateMap<String, Boolean>?> { null }
+/** 单个折叠块在所属容器中的身份快照，供流式标题补全期间无感迁移已选展开态。 */
+internal data class DetailsSlotSnapshot(
+    val summary: String,
+    val key: String,
+)
+
+/** 文档级折叠展开态与流式标题迁移存储：外层收起再展开、插入前言或流式补全标题均保留原卡片展开选择。 */
+internal class DetailsExpansionStore(
+    val expandedByKey: SnapshotStateMap<String, Boolean>,
+    val lastSlotsByContainer: MutableMap<String, List<DetailsSlotSnapshot>> = mutableMapOf(),
+)
+
+internal val LocalDetailsExpansionStore = compositionLocalOf<DetailsExpansionStore?> { null }
 
 private val DetailsExpansionMapSaver = listSaver<SnapshotStateMap<String, Boolean>, Any>(
     save = { map ->
@@ -74,9 +86,10 @@ private val DetailsExpansionMapSaver = listSaver<SnapshotStateMap<String, Boolea
 /** 为单篇 Markdown 文档提供独立的折叠展开态作用域。 */
 @Composable
 internal fun ProvideMarkdownDetailsState(content: @Composable () -> Unit) {
-    val store = rememberSaveable(saver = DetailsExpansionMapSaver) {
+    val expandedMap = rememberSaveable(saver = DetailsExpansionMapSaver) {
         mutableStateMapOf()
     }
+    val store = remember(expandedMap) { DetailsExpansionStore(expandedMap) }
     CompositionLocalProvider(
         LocalDetailsExpansionStore provides store,
         LocalMarkdownBlockPath provides "",
@@ -134,9 +147,9 @@ fun MarkdownDetailsBlockView(
 private fun rememberDetailsExpansion(path: String, defaultOpen: Boolean): Pair<Boolean, (Boolean) -> Unit> {
     val store = LocalDetailsExpansionStore.current
     var fallbackExpanded by rememberSaveable(path, defaultOpen) { mutableStateOf(defaultOpen) }
-    val expanded = if (store != null) store[path] ?: defaultOpen else fallbackExpanded
+    val expanded = if (store != null) store.expandedByKey[path] ?: defaultOpen else fallbackExpanded
     val onExpandedChange: (Boolean) -> Unit = { next ->
-        if (store != null) store[path] = next else fallbackExpanded = next
+        if (store != null) store.expandedByKey[path] = next else fallbackExpanded = next
     }
     return expanded to onExpandedChange
 }
@@ -194,7 +207,7 @@ private fun DetailsHeader(
 internal fun filterVisibleMarkdownBlocks(blocks: List<TimelineBlock>): List<TimelineBlock> =
     blocks.filterNot { it is TimelineBlock.Paragraph && it.text.isBlank() }
 
-/** 按路径前缀顺序渲染块列表，使同消息内多个或嵌套折叠块各自拥有独立状态键。 */
+/** 按稳定内容身份键顺序渲染块列表，插入前言不串位，同名卡独立，流式标题补全平滑迁移展开态。 */
 @Composable
 internal fun MarkdownBlockColumn(
     blocks: List<TimelineBlock>,
@@ -204,15 +217,95 @@ internal fun MarkdownBlockColumn(
     compact: Boolean,
     modifier: Modifier = Modifier,
 ) {
+    val store = LocalDetailsExpansionStore.current
+    val childPaths = resolveStableBlockPaths(blocks, pathPrefix)
+    if (store != null) {
+        reconcileStreamingDetailsSlots(store, pathPrefix, blocks, childPaths)
+    }
     Column(
         modifier = modifier,
         verticalArrangement = Arrangement.spacedBy(if (compact) Dimensions.SpaceTiny else Dimensions.SpaceSmall),
     ) {
         blocks.forEachIndexed { index, child ->
             val isLast = isStreaming && index == blocks.lastIndex
-            CompositionLocalProvider(LocalMarkdownBlockPath provides "$pathPrefix$index") {
-                MarkdownBlockView(child, isLast, colors)
+            val childPath = childPaths[index]
+            key(childPath) {
+                CompositionLocalProvider(LocalMarkdownBlockPath provides childPath) {
+                    MarkdownBlockView(child, isLast, colors)
+                }
             }
+        }
+    }
+}
+
+private fun resolveStableBlockPaths(blocks: List<TimelineBlock>, pathPrefix: String): List<String> {
+    val summaryCounts = HashMap<String, Int>()
+    var quoteCount = 0
+    return blocks.mapIndexed { index, child ->
+        when (child) {
+            is TimelineBlock.DetailsBlock -> {
+                val summary = child.summary?.trim().orEmpty()
+                val occurrence = summaryCounts.getOrDefault(summary, 0)
+                summaryCounts[summary] = occurrence + 1
+                "$pathPrefix/s:$summary#$occurrence"
+            }
+            is TimelineBlock.Blockquote -> "$pathPrefix/q${quoteCount++}"
+            else -> "$pathPrefix/$index"
+        }
+    }
+}
+
+private fun reconcileStreamingDetailsSlots(
+    store: DetailsExpansionStore,
+    containerKey: String,
+    blocks: List<TimelineBlock>,
+    childPaths: List<String>,
+) {
+    val currentSlots = buildList {
+        blocks.forEachIndexed { index, block ->
+            if (block is TimelineBlock.DetailsBlock) {
+                add(DetailsSlotSnapshot(block.summary?.trim().orEmpty(), childPaths[index]))
+            }
+        }
+    }
+    val previousSlots = store.lastSlotsByContainer[containerKey]
+    if (previousSlots != null && currentSlots.isNotEmpty()) {
+        migrateGrownSummaryKeys(store.expandedByKey, previousSlots, currentSlots)
+    }
+    store.lastSlotsByContainer[containerKey] = currentSlots
+}
+
+private fun migrateGrownSummaryKeys(
+    expandedByKey: SnapshotStateMap<String, Boolean>,
+    previousSlots: List<DetailsSlotSnapshot>,
+    currentSlots: List<DetailsSlotSnapshot>,
+) {
+    val currentKeys = currentSlots.mapTo(HashSet()) { it.key }
+    val limit = minOf(previousSlots.size, currentSlots.size)
+    for (index in 0 until limit) {
+        val prev = previousSlots[index]
+        val curr = currentSlots[index]
+        val isGrownPrefix = prev.key != curr.key &&
+            prev.key !in currentKeys &&
+            (prev.summary.isEmpty() || curr.summary.startsWith(prev.summary))
+        if (isGrownPrefix) migrateKeySubtree(expandedByKey, prev.key, curr.key)
+    }
+}
+
+private fun migrateKeySubtree(
+    expandedByKey: SnapshotStateMap<String, Boolean>,
+    oldKey: String,
+    newKey: String,
+) {
+    if (!expandedByKey.containsKey(newKey)) {
+        expandedByKey.remove(oldKey)?.let { expandedByKey[newKey] = it }
+    }
+    val oldPrefix = "$oldKey/d"
+    val descendants = expandedByKey.keys.filter { it.startsWith(oldPrefix) }
+    for (descendant in descendants) {
+        val migrated = "$newKey/d${descendant.removePrefix(oldPrefix)}"
+        if (!expandedByKey.containsKey(migrated)) {
+            expandedByKey.remove(descendant)?.let { expandedByKey[migrated] = it }
         }
     }
 }

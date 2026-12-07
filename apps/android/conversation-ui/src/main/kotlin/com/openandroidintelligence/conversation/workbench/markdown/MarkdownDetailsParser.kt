@@ -112,7 +112,12 @@ internal fun splitTopLevelDetails(
             cursor = skipDetailsLineBreak(text, lineEnd)
             continue
         }
-        val openTag = if (isDetailsBlockquoteLine(text, cursor, lineEnd)) null else matchTopLevelDetailsOpen(text, cursor, lineEnd, allowDeepIndent)
+        val mathEnd = matchDetailsMathBlockEnd(text, cursor, lineEnd)
+        if (mathEnd >= 0) {
+            cursor = mathEnd
+            continue
+        }
+        val openTag = matchNonQuotedDetailsOpen(text, cursor, lineEnd, allowDeepIndent)
         if (openTag == null) {
             cursor = advanceNonDetailsLine(text, cursor, lineEnd, allowDeepIndent)
             continue
@@ -128,6 +133,9 @@ internal fun splitTopLevelDetails(
     appendRawRangeIfNonEmpty(segments, text, source, rawStart, text.length)
     return segments
 }
+
+private fun matchNonQuotedDetailsOpen(text: String, lineStart: Int, lineEnd: Int, allowDeepIndent: Boolean): DetailsOpenTag? =
+    if (isDetailsBlockquoteLine(text, lineStart, lineEnd)) null else matchTopLevelDetailsOpen(text, lineStart, lineEnd, allowDeepIndent)
 
 private fun advanceNonDetailsLine(text: String, lineStart: Int, lineEnd: Int, allowDeepIndent: Boolean): Int =
     if (isDetailsBlockquoteLine(text, lineStart, lineEnd)) {
@@ -165,7 +173,7 @@ private fun advanceRawLineSkippingCodeSpans(
     var index = start
     var lineEnd = initialLineEnd
     while (index < lineEnd) {
-        if (text[index] != '`') {
+        if (text[index] != '`' || isEscapedByBackslash(text, index)) {
             index++
             continue
         }
@@ -235,9 +243,9 @@ private fun findMatchingDetailsClose(text: String, start: Int): DetailsBodyMatch
                 pos = nextLineStart
                 continue
             }
-            // 引用块属于内部独立容器：引用行内的 `</details>` 或未闭合围栏不得提前闭合外层 `<details>`
-            if (isDetailsBlockquoteLine(text, pos, lineEnd)) {
-                pos = nextLineStart
+            val skippedContainerEnd = skipDetailsProtectedContainerLine(text, pos, lineEnd, nextLineStart)
+            if (skippedContainerEnd >= 0) {
+                pos = skippedContainerEnd
                 allowOpenHere = false
                 continue
             }
@@ -269,7 +277,7 @@ private fun scanDetailsLineTags(
 
     while (index < lineEnd) {
         val ch = text[index]
-        if (ch == '`') {
+        if (ch == '`' && !isEscapedByBackslash(text, index)) {
             val afterSpan = skipBoundedDetailsCodeSpan(text, index, allowDeepFenceIndent = true)
             if (afterSpan > lineEnd) {
                 return DetailsLineScanResult(afterSpan, atLineStart = text[afterSpan - 1] == '\n', depth = depth)
@@ -292,6 +300,13 @@ private fun scanDetailsLineTags(
         index++
     }
     return DetailsLineScanResult(skipDetailsLineBreak(text, lineEnd), atLineStart = true, depth = depth)
+}
+
+private fun skipDetailsProtectedContainerLine(text: String, pos: Int, lineEnd: Int, nextLineStart: Int): Int {
+    // 块级公式与引用块属于内部独立容器，其内部的 `</details>` 不得提前闭合外层折叠卡
+    val mathEnd = matchDetailsMathBlockEnd(text, pos, lineEnd)
+    if (mathEnd >= 0) return mathEnd
+    return if (isDetailsBlockquoteLine(text, pos, lineEnd)) nextLineStart else -1
 }
 
 private fun nextDetailsScanIndex(text: String, start: Int, lineEnd: Int, allowOpen: Boolean): Int =

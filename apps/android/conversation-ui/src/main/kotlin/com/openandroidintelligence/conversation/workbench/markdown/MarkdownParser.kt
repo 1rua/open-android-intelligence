@@ -2,16 +2,6 @@ package com.openandroidintelligence.conversation.workbench
 
 object MarkdownParser {
 
-    // 代码围栏必须从行首（最多 3 个前导空格）开始，否则引用块里的 "> ```" 会被外层误吞，
-    // 导致代码块跑到引用外面。引用块会先剥掉 "> " 再递归解析，围栏在那里才成为真正的围栏。
-    private val codeBlockRegex = Regex(
-        "^ {0,3}```([a-zA-Z0-9_+:-]*)[\\r\\n]+([\\s\\S]*?)^ {0,3}```[ \\t]*$",
-        RegexOption.MULTILINE,
-    )
-    private val unclosedCodeBlockRegex = Regex(
-        "^ {0,3}```([a-zA-Z0-9_+:-]*)[\\r\\n]+([\\s\\S]*)$",
-        RegexOption.MULTILINE,
-    )
     private val toolCallXmlRegex = Regex(
         "<tool_call(?:\\s+name=[\"']([^\"']*)[\"'])?\\s*>([\\s\\S]*?)</tool_call>",
         RegexOption.IGNORE_CASE
@@ -211,59 +201,45 @@ private const val MaxBlockquoteDepth = 8
                 parseContentWithCodeBlocks(body, ctx.copy(recognizeToolCalls = false, detailsDepth = ctx.detailsDepth + 1, allowDetails = true), bodySource)
             },
         )?.let { return it }
-        if (!text.contains("```")) return parseNonCodeText(text, ctx, source)
-        val matches = codeBlockRegex.findAll(text).toList()
-        if (matches.isNotEmpty()) return parseClosedCodeBlocks(text, matches, ctx, source)
-        val unclosed = unclosedCodeBlockRegex.find(text) ?: return parseNonCodeText(text, ctx, source)
-        return parseUnclosedCodeBlock(text, unclosed, ctx, source)
+        if (!text.contains("```") && !text.contains("~~~")) return parseNonCodeText(text, ctx, source)
+        val fences = findSharedFencedCodeBlocks(text)
+        if (fences.isEmpty()) return parseNonCodeText(text, ctx, source)
+        return parseFencedCodeBlocks(text, fences, ctx, source)
     }
 
-    private fun parseClosedCodeBlocks(
-        text: String, matches: List<MatchResult>, ctx: MarkdownBlockParseContext, source: MarkdownSourceText?,
+    private fun parseFencedCodeBlocks(
+        text: String, fences: List<ParsedFencedCodeBlock>, ctx: MarkdownBlockParseContext, source: MarkdownSourceText?,
     ): List<TimelineBlock> {
         val blocks = mutableListOf<TimelineBlock>()
         var lastIndex = 0
-        for (match in matches) {
-            appendPrecedingNonCode(text, lastIndex, match.range.first, ctx, source, blocks)
-            blocks.add(buildFencedCodeBlock(match, ctx.recognizeToolCalls, ctx.trace, source, closed = true))
-            lastIndex = match.range.last + 1
+        for (fence in fences) {
+            appendPrecedingNonCode(text, lastIndex, fence.blockStart, ctx, source, blocks)
+            blocks.add(buildFencedCodeBlock(text, fence, ctx.recognizeToolCalls, ctx.trace, source))
+            lastIndex = fence.blockEnd
         }
-        val remaining = text.substring(lastIndex).trim()
-        if (remaining.isNotEmpty()) {
-            blocks.addAll(parseContentWithCodeBlocks(remaining, ctx, source?.slice(lastIndex)?.trim()))
-        }
-        return blocks
-    }
-
-    private fun parseUnclosedCodeBlock(
-        text: String, match: MatchResult, ctx: MarkdownBlockParseContext, source: MarkdownSourceText?,
-    ): List<TimelineBlock> {
-        val blocks = mutableListOf<TimelineBlock>()
-        appendPrecedingNonCode(text, 0, match.range.first, ctx, source, blocks)
-        blocks.add(buildFencedCodeBlock(match, ctx.recognizeToolCalls, ctx.trace, source, closed = false))
+        val (remaining, remainingSource) = trimBlankEdgesWithSource(text.substring(lastIndex), source?.slice(lastIndex))
+        if (remaining.isNotEmpty()) blocks.addAll(parseContentWithCodeBlocks(remaining, ctx, remainingSource))
         return blocks
     }
 
     private fun appendPrecedingNonCode(
         text: String, start: Int, end: Int, ctx: MarkdownBlockParseContext, source: MarkdownSourceText?, blocks: MutableList<TimelineBlock>,
     ) {
-        val before = text.substring(start, end).trim()
-        if (before.isNotEmpty()) blocks.addAll(parseNonCodeText(before, ctx, source?.slice(start, end)?.trim()))
+        val (before, beforeSource) = trimBlankEdgesWithSource(text.substring(start, end), source?.slice(start, end))
+        if (before.isNotEmpty()) blocks.addAll(parseNonCodeText(before, ctx, beforeSource))
     }
 
     private fun buildFencedCodeBlock(
-        match: MatchResult, recognizeToolCalls: Boolean, trace: MarkdownParseTrace?, source: MarkdownSourceText?, closed: Boolean,
+        text: String, fence: ParsedFencedCodeBlock, recognizeToolCalls: Boolean, trace: MarkdownParseTrace?, source: MarkdownSourceText?,
     ): TimelineBlock {
-        val language = match.groupValues[1].trim()
-        val code = match.groupValues[2].trimEnd()
-        val blockSource = if (closed) source?.slice(match.range.first, match.range.last + 1) else source?.slice(match.range.first)
-        val toolCall = if (recognizeToolCalls) tryParseCodeBlockAsToolCall(language, code) else null
+        val code = text.substring(fence.bodyStart, fence.bodyEnd).trimEnd()
+        val blockSource = source?.slice(fence.blockStart, fence.blockEnd)
+        val toolCall = if (recognizeToolCalls) tryParseCodeBlockAsToolCall(fence.language, code) else null
         if (toolCall != null) {
-            return record(trace, if (closed) toolCall else toolCall.copy(isRunning = true), blockSource, emptyList(), closed = closed)
+            return record(trace, if (fence.closed) toolCall else toolCall.copy(isRunning = true), blockSource, emptyList(), closed = fence.closed)
         }
-        val bodySource = if (closed) source?.slice(match.groups[2]!!.range.first, match.groups[2]!!.range.last + 1)?.trimEnd()
-        else source?.slice(match.groups[2]!!.range.first)?.trimEnd()
-        return record(trace, TimelineBlock.CodeBlock(language.ifBlank { "代码" }, code), blockSource, bodySource?.let(::listOf).orEmpty(), closed = closed)
+        val bodySource = source?.slice(fence.bodyStart, fence.bodyEnd)?.trimEnd()
+        return record(trace, TimelineBlock.CodeBlock(fence.language.ifBlank { "代码" }, code), blockSource, bodySource?.let(::listOf).orEmpty(), closed = fence.closed)
     }
 
     private fun tryParseCodeBlockAsToolCall(language: String, code: String): TimelineBlock.ToolCallBlock? {

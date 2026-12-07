@@ -159,17 +159,15 @@ class StreamingMarkdownCache {
         narrative: Boolean,
         trace: MarkdownParseTrace,
     ): List<TimelineBlock> {
-        // 原解析器在围栏/执行块之后 trim 剩余原文；折叠块保留后续行缩进（不在此 trim），确保增量与全量一致。
+        // 仅当紧邻尾段的前置块（Thought/ToolCall）在原解析器中对剩余文本执行 trim 时才沿用，避免更早代码块抹掉尾段缩进。
         val suffix = MarkdownSourceText.original(text.substring(prefixEnd), prefixEnd)
-        val tailSource = if (prefix.any(::trimsFollowingText)) suffix.trim() else suffix
+        val tailSource = if (prefix.lastOrNull()?.let(::trimsFollowingText) == true) suffix.trim() else suffix
         if (tailSource.text.isEmpty() && prefix.isNotEmpty()) return emptyList()
         return MarkdownParser.parseTraced(tailSource.text, trace, tailSource.start, narrative, allowEmpty = prefix.isNotEmpty())
     }
 
     private fun trimsFollowingText(block: TimelineBlock): Boolean =
-        block is TimelineBlock.CodeBlock ||
-            block is TimelineBlock.ThoughtBlock ||
-            block is TimelineBlock.ToolCallBlock
+        block is TimelineBlock.ThoughtBlock || block is TimelineBlock.ToolCallBlock
 
     private fun computeClosedThroughOffset(
         text: String,

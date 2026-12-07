@@ -138,4 +138,105 @@ class MarkdownDetailsEdgeCaseTest {
         assertTrue(outerFence.blocks[0] is TimelineBlock.Blockquote)
         assertEquals(TimelineBlock.Paragraph("外层续文"), outerFence.blocks[1])
     }
+
+    @Test
+    fun blockMathBoundaryProtectsDetailsTagsOutsideAndInsideDetails() {
+        val topMath = """
+            $$
+            \text{Example:
+            <details>
+            }
+            $$
+
+            结论
+        """.trimIndent()
+        val topBlocks = MarkdownParser.parse(topMath)
+        assertEquals(2, topBlocks.size)
+        assertTrue("块级公式不得被内部 <details> 切断", topBlocks[0] is TimelineBlock.MathBlock)
+        assertEquals(TimelineBlock.Paragraph("结论"), topBlocks[1])
+
+        val mathInDetails = """
+            <details>
+            <summary>含公式折叠</summary>
+            $$
+            \text{</details>}
+            $$
+            公式后正文
+            </details>
+        """.trimIndent()
+        val nestedBlocks = MarkdownParser.parse(mathInDetails)
+        assertEquals("公式内字面 </details> 不得提前闭合外层折叠卡", 1, nestedBlocks.size)
+        val details = nestedBlocks.single() as TimelineBlock.DetailsBlock
+        assertTrue(details.isComplete)
+        assertEquals(2, details.blocks.size)
+        assertTrue(details.blocks[0] is TimelineBlock.MathBlock)
+        assertEquals(TimelineBlock.Paragraph("公式后正文"), details.blocks[1])
+    }
+
+    @Test
+    fun codeBlockThenDetailsThenFourSpaceTailMatchesFullAndStreamingParse() {
+        val prefix = "```kotlin\nval x = 1\n```\n\n<details>\n<summary>卡一</summary>\n正文\n</details>\n\n"
+        val full = "${prefix}    <details>\n    尾部正文\n    </details>"
+
+        val fullBlocks = MarkdownParser.parse(full)
+        assertEquals(3, fullBlocks.size)
+        assertTrue(fullBlocks[0] is TimelineBlock.CodeBlock)
+        assertTrue(fullBlocks[1] is TimelineBlock.DetailsBlock)
+        assertTrue("全量解析中 4 空格缩进尾段应保持段落", fullBlocks[2] is TimelineBlock.Paragraph)
+
+        val cache = StreamingMarkdownCache()
+        cache.parse(prefix)
+        val incremental = cache.parse(full)
+        assertEquals("代码块后接折叠块与 4 空格尾段时，增量与全量必须一致", fullBlocks, incremental.blocks)
+    }
+
+    @Test
+    fun tildeAndSpacePrefixedInfoCodeFencesRenderLiteralCodeInsideDetails() {
+        val tildeInput = """
+            <details open>
+            <summary>波浪围栏代码块</summary>
+            ~~~text
+            # 字面标题
+            **字面正文**
+            </details>
+            ~~~
+            围栏后正文
+            </details>
+        """.trimIndent()
+        val tildeDetails = MarkdownParser.parse(tildeInput).single() as TimelineBlock.DetailsBlock
+        assertEquals(2, tildeDetails.blocks.size)
+        assertEquals(
+            TimelineBlock.CodeBlock("text", "# 字面标题\n**字面正文**\n</details>"),
+            tildeDetails.blocks[0],
+        )
+        assertEquals(TimelineBlock.Paragraph("围栏后正文"), tildeDetails.blocks[1])
+
+        val spaceInfoInput = """
+            <details open>
+            <summary>空格语言标记围栏</summary>
+            ``` text
+            # 字面标题
+            </details>
+            ```
+            后续正文
+            </details>
+        """.trimIndent()
+        val spaceDetails = MarkdownParser.parse(spaceInfoInput).single() as TimelineBlock.DetailsBlock
+        assertEquals(2, spaceDetails.blocks.size)
+        assertEquals(TimelineBlock.CodeBlock("text", "# 字面标题\n</details>"), spaceDetails.blocks[0])
+        assertEquals(TimelineBlock.Paragraph("后续正文"), spaceDetails.blocks[1])
+    }
+
+    @Test
+    fun escapedBackticksDoNotSwallowDetailsWhileDoubleBackslashBackticksDo() {
+        val escaped = "前文 \\`\n<details open>\n<summary>查看</summary>\n正文\n</details>\n后文 \\`"
+        val escapedBlocks = MarkdownParser.parse(escaped)
+        assertEquals("转义反引号不得吞掉合法折叠块", 3, escapedBlocks.size)
+        assertTrue(escapedBlocks[1] is TimelineBlock.DetailsBlock)
+        assertEquals("查看", (escapedBlocks[1] as TimelineBlock.DetailsBlock).summary)
+
+        val realCodeSpan = "前文 \\\\`\n<details open>\n<summary>查看</summary>\n正文\n</details>\n后文 `"
+        val codeSpanBlocks = MarkdownParser.parse(realCodeSpan)
+        assertTrue("偶数反斜杠后的真反引号代码段应继续保护内部标签", codeSpanBlocks.none { it is TimelineBlock.DetailsBlock })
+    }
 }

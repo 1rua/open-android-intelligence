@@ -24,6 +24,7 @@ import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -37,6 +38,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import com.openandroidintelligence.conversation.model.GenerationState
@@ -93,7 +96,10 @@ fun UnifiedComposer(
                     Modifier
                 }
                 if (activeRecording != null) {
-                    UnifiedComposerRecordingHost(activeRecording, state.enabled, appearance, labels.attachDesc, callbacks, sharedBounds)
+                    UnifiedComposerRecordingHost(
+                        activeRecording, state.enabled, appearance, labels.attachDesc, callbacks,
+                        cardTopSlot, containerShape, containerColor, sharedBounds,
+                    )
                 } else {
                     UnifiedComposerInputCard(
                         editorBinding.editor, state.editorKey, editorBinding.inputTransformation, labels, expanded,
@@ -312,12 +318,46 @@ private fun UnifiedComposerRecordingHost(
     appearance: UnifiedComposerAppearance,
     attachDesc: String,
     callbacks: UnifiedComposerCallbacks,
+    cardTopSlot: (@Composable () -> Unit)?,
+    containerShape: Shape,
+    containerColor: Color,
     sharedBounds: Modifier,
+) {
+    if (cardTopSlot != null) {
+        // 展开态录音分支与文本分支共享输入栏卡片表面与顶部附件槽，确保录音期间仍可查看/移除待发附件且无缝衔接。
+        Surface(
+            shape = containerShape,
+            color = containerColor,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            border = appearance.borderStroke,
+            modifier = Modifier.fillMaxWidth().then(sharedBounds).testTag(UnifiedComposerTags.CONTAINER),
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                cardTopSlot()
+                UnifiedComposerRecordingControls(
+                    recording, enabled, appearance, attachDesc, callbacks,
+                    Modifier.fillMaxWidth().padding(horizontal = Dimensions.SpaceSmall, vertical = Dimensions.SpaceTiny),
+                )
+            }
+        }
+    } else {
+        UnifiedComposerRecordingControls(recording, enabled, appearance, attachDesc, callbacks, sharedBounds)
+    }
+}
+
+@Composable
+private fun UnifiedComposerRecordingControls(
+    recording: ActiveVoiceRecording,
+    enabled: Boolean,
+    appearance: UnifiedComposerAppearance,
+    attachDesc: String,
+    callbacks: UnifiedComposerCallbacks,
+    containerModifier: Modifier,
 ) {
     val recordingTag = appearance.recordingTestTag ?: UnifiedComposerTags.RECORDING
     if (appearance.keepAttachDuringRecording) {
         Row(
-            modifier = Modifier.fillMaxWidth().then(sharedBounds).padding(vertical = Dimensions.SpaceTiny),
+            modifier = Modifier.fillMaxWidth().then(containerModifier).padding(vertical = Dimensions.SpaceTiny),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
         ) {
@@ -342,7 +382,7 @@ private fun UnifiedComposerRecordingHost(
             level = recording.level,
             onCancel = callbacks.onCancelRecording,
             onSend = callbacks.onFinishRecording,
-            modifier = Modifier.fillMaxWidth().then(sharedBounds).testTag(recordingTag),
+            modifier = Modifier.fillMaxWidth().then(containerModifier).testTag(recordingTag),
         )
     }
 }

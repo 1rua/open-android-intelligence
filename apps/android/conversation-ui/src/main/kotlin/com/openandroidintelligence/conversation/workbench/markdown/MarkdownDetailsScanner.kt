@@ -5,12 +5,6 @@ private const val DETAILS_OPEN_PREFIX = "<details"
 private const val SUMMARY_OPEN_PREFIX = "<summary"
 private const val SUMMARY_OPEN_TAG = "<summary>"
 
-/** 代码围栏状态：同时记录围栏字符（`` ` `` 或 `~`）与长度，遵循 CommonMark 同字符闭合规则。 */
-internal data class DetailsFenceState(
-    val marker: Char,
-    val length: Int,
-)
-
 /** 文本中的半开区间 `[start, end)`，替代闭区间 `IntRange` 与无语义 `Pair`。 */
 internal data class DetailsTextSpan(
     val start: Int,
@@ -22,6 +16,30 @@ internal data class DetailsOpenTag(
     val end: Int,
     val isOpen: Boolean,
 )
+
+/** 与行内渲染一致的反斜杠转义判断：连续奇数个 `\` 修饰的字符（如 `` \` ``）按字面字符处理。 */
+internal fun isEscapedByBackslash(text: String, index: Int): Boolean {
+    var backslashes = 0
+    var cursor = index - 1
+    while (cursor >= 0 && text[cursor] == '\\') {
+        backslashes++
+        cursor--
+    }
+    return backslashes % 2 == 1
+}
+
+/** 复用 `parseMathBlock` 识别块级公式（`$$...$$` / `\[...\]`）边界，防止公式内标签被折叠扫描截断。 */
+internal fun matchDetailsMathBlockEnd(text: String, lineStart: Int, lineEnd: Int): Int {
+    if (!startsMathBlockDelimiter(text.substring(lineStart, lineEnd))) return -1
+    val remainingLines = text.substring(lineStart).lines()
+    val parsed = parseMathBlock(remainingLines, 0) ?: return -1
+    var pos = lineStart
+    repeat(parsed.nextLine) {
+        if (pos >= text.length) return text.length
+        pos = skipDetailsLineBreak(text, findDetailsLineEnd(text, pos))
+    }
+    return pos
+}
 
 /** 快路径判定：全文含 `<details` 或末尾行出现至少 2 字符的 `<details` 前缀（如流式 `<deta`）时才进入扫描。 */
 internal fun mayContainDetailsCandidate(text: String): Boolean {
@@ -53,12 +71,6 @@ internal fun skipBoundedDetailsCodeSpan(
         index += run
     }
     return tickStart + ticks
-}
-
-private fun countCharRun(text: String, start: Int, limit: Int, target: Char): Int {
-    var count = 0
-    while (start + count < limit && text[start + count] == target) count++
-    return count
 }
 
 private fun stopsDetailsCodeSpanAt(text: String, index: Int, allowDeepFenceIndent: Boolean): Boolean {
@@ -223,43 +235,6 @@ internal fun isDetailsBlockquoteLine(text: String, lineStart: Int, lineEnd: Int)
     return index < lineEnd && text[index] == '>'
 }
 
-internal fun matchOpeningDetailsCodeFence(
-    text: String,
-    lineStart: Int,
-    lineEnd: Int,
-    allowDeepIndent: Boolean = false,
-): DetailsFenceState? {
-    val index = skipDetailsIndent(text, lineStart, lineEnd, allowDeepIndent)
-    if (index >= lineEnd) return null
-    val marker = text[index]
-    if (marker != '`' && marker != '~') return null
-    val run = countCharRun(text, index, lineEnd, marker)
-    if (run < 3) return null
-    // CommonMark：反引号围栏的 info 字符串不得含反引号，避免把行内代码误判为围栏
-    if (marker == '`') {
-        for (cursor in (index + run) until lineEnd) {
-            if (text[cursor] == '`') return null
-        }
-    }
-    return DetailsFenceState(marker, run)
-}
-
-internal fun isClosingDetailsCodeFence(
-    text: String,
-    lineStart: Int,
-    lineEnd: Int,
-    activeFence: DetailsFenceState,
-    allowDeepIndent: Boolean = false,
-): Boolean {
-    val index = skipDetailsIndent(text, lineStart, lineEnd, allowDeepIndent)
-    val run = countCharRun(text, index, lineEnd, activeFence.marker)
-    if (run < activeFence.length) return false
-    for (cursor in (index + run) until lineEnd) {
-        if (text[cursor] != ' ' && text[cursor] != '\t') return false
-    }
-    return true
-}
-
 internal fun skipDetailsIndent(text: String, lineStart: Int, lineEnd: Int, allowDeepIndent: Boolean): Int =
     if (allowDeepIndent) skipHorizontalWhitespace(text, lineStart, lineEnd) else skipLeadingThreeSpaces(text, lineStart, lineEnd)
 
@@ -292,7 +267,7 @@ internal fun isIncompleteSummaryOpenAtEof(text: String, start: Int): Boolean {
 internal fun findSummaryCloseSpan(text: String, start: Int): DetailsTextSpan? {
     var index = start
     while (index < text.length) {
-        if (text[index] == '`') {
+        if (text[index] == '`' && !isEscapedByBackslash(text, index)) {
             index = skipBoundedDetailsCodeSpan(text, index)
             continue
         }

@@ -279,4 +279,60 @@ class MarkdownDetailsComposeTest {
         compose.waitForIdle()
         compose.onNodeWithText("减弱动效正文").assertDoesNotExist()
     }
+
+    @Test
+    fun insertingPrefaceBlocksAndStreamingSummaryCompletionKeepExpandedChoiceBoundToOriginalCard() {
+        var markdown by mutableStateOf(
+            """
+            <details>
+            <summary>甲</summary>
+            甲正文
+            </details>
+
+            <details>
+            <summary>乙</summary>
+            乙正文
+            </details>
+            """.trimIndent(),
+        )
+        var streaming by mutableStateOf(true)
+        compose.setContent {
+            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = true)) {
+                MaterialTheme {
+                    MarkdownDocumentView(blocks = MarkdownParser.parse(markdown), isStreaming = streaming)
+                }
+            }
+        }
+
+        // 只展开乙，甲保持折叠
+        compose.onNodeWithText("乙").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("甲正文").assertDoesNotExist()
+        compose.onNodeWithText("乙正文").assertIsDisplayed()
+
+        // 非追加更正：在甲、乙之前补入前言段落，展开态不得串位到甲
+        compose.runOnIdle {
+            markdown = "补入的前言说明\n\n$markdown"
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("补入的前言说明").assertIsDisplayed()
+        compose.onNodeWithText("甲正文").assertDoesNotExist()
+        compose.onNodeWithText("乙正文").assertIsDisplayed()
+
+        // 追加流式未闭合第三张卡，标题在展开后继续补全时仍保持展开
+        compose.runOnIdle {
+            markdown = "$markdown\n\n<details>\n<summary>流式"
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("流式").performClick()
+        compose.waitForIdle()
+        compose.runOnIdle {
+            markdown = markdown.removeSuffix("<summary>流式") + "<summary>流式完整标题</summary>\n第三卡正文\n</details>"
+            streaming = false
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("第三卡正文").assertIsDisplayed()
+        compose.onNodeWithText("乙正文").assertIsDisplayed()
+        compose.onNodeWithText("甲正文").assertDoesNotExist()
+    }
 }
