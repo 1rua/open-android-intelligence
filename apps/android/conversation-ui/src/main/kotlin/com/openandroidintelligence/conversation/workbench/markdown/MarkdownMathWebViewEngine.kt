@@ -15,7 +15,6 @@ import androidx.compose.ui.unit.IntSize
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
 import java.io.File
 import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -56,6 +55,7 @@ internal object SharedKaTeXRendererRegistry {
                 },
                 diskCache = disk,
                 persistScope = persistScope,
+                driverDispatcher = Dispatchers.Main.immediate,
             )
             byRoot[root] = renderer
             attachDisposeOnDetach(root, renderer)
@@ -69,19 +69,12 @@ internal object SharedKaTeXRendererRegistry {
     }
 
     private fun ensureDiskCacheLocked(context: Context): FileMathFormulaDiskCache {
-        val existing = diskCache
-        if (existing != null) {
-            if (existing.invalidateIndexIfDirectoryChanged()) {
-                persistScope.launch { existing.warmIndex() }
-            }
-            return existing
-        }
+        diskCache?.let { return it }
         val appContext = context.applicationContext ?: context
-        val cacheDir = File(appContext.cacheDir, MATH_DISK_CACHE_SUBDIR)
-        return FileMathFormulaDiskCache(cacheDir).also { created ->
-            diskCache = created
-            persistScope.launch { created.warmIndex() }
-        }
+        // 目录路径延迟到 Dispatchers.IO 读写时解析，确保主线程零磁盘 I/O。
+        return FileMathFormulaDiskCache(
+            directoryProvider = { File(appContext.cacheDir, MATH_DISK_CACHE_SUBDIR) },
+        ).also { diskCache = it }
     }
 
     fun disposeAll() {

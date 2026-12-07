@@ -203,6 +203,10 @@ class MarkdownMathStreamingComposeTest {
                 MarkdownDocumentView(blocks = MarkdownParser.parse(markdown), isStreaming = false)
             }
         }
+        compose.waitUntil(5_000) {
+            compose.mainClock.advanceTimeByFrame()
+            root.rootView.allViews.filterIsInstance<WebView>().any()
+        }
         repeat(3) { compose.mainClock.advanceTimeByFrame() }
         compose.waitForIdle()
 

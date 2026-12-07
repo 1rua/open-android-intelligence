@@ -8,6 +8,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** 完整渲染结果缓存键，区分公式、显示模式、字号、前景色与屏幕密度。 */
@@ -35,8 +36,10 @@ sealed interface MathRenderOutcome {
 /** 数学公式渲染边界：默认由窗口级单一复用离屏 WebView 实现，测试可按边界注入替身。 */
 interface MathFormulaRenderer {
     fun cached(key: MarkdownMathRenderKey): MathRenderOutcome?
-    fun isPersisted(key: MarkdownMathRenderKey): Boolean = false
+    val supportsDiskRestore: Boolean get() = false
+    suspend fun restorePersisted(key: MarkdownMathRenderKey): MathRenderOutcome.Ready? = null
     suspend fun render(request: MathRenderRequest): MathRenderOutcome
+    suspend fun renderAfterDiskMiss(request: MathRenderRequest): MathRenderOutcome = render(request)
 }
 
 val LocalMathFormulaRenderer = staticCompositionLocalOf<MathFormulaRenderer?> { null }
@@ -135,6 +138,7 @@ internal class QueuedMathFormulaRenderer(
     diskCache: MathFormulaDiskCache? = null,
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     persistScope: CoroutineScope? = null,
+    private val driverDispatcher: CoroutineDispatcher? = null,
 ) : MathFormulaRenderer {
 
     private class PendingEntry(
@@ -160,11 +164,36 @@ internal class QueuedMathFormulaRenderer(
 
     override fun cached(key: MarkdownMathRenderKey): MathRenderOutcome? = cache.get(key)
 
-    override fun isPersisted(key: MarkdownMathRenderKey): Boolean = diskBridge?.isPersisted(key) == true
+    override val supportsDiskRestore: Boolean get() = diskBridge != null
+
+    override suspend fun restorePersisted(key: MarkdownMathRenderKey): MathRenderOutcome.Ready? {
+        (cache.get(key) as? MathRenderOutcome.Ready)?.let { return it }
+        val persisted = diskBridge?.readDedup(key) ?: return null
+        cache.putReady(key, persisted.bitmap, persisted.displaySize)
+        return MathRenderOutcome.Ready(persisted.bitmap, persisted.displaySize)
+    }
 
     override suspend fun render(request: MathRenderRequest): MathRenderOutcome {
         cache.get(request.key)?.let { return it }
-        restoreFromDisk(request.key)?.let { return it }
+        restorePersisted(request.key)?.let { return it }
+        return renderViaDriver(request)
+    }
+
+    override suspend fun renderAfterDiskMiss(request: MathRenderRequest): MathRenderOutcome {
+        cache.get(request.key)?.let { return it }
+        return renderViaDriver(request)
+    }
+
+    private suspend fun renderViaDriver(request: MathRenderRequest): MathRenderOutcome {
+        val dispatcher = driverDispatcher
+        return if (dispatcher != null) {
+            withContext(dispatcher) { renderViaDriverInContext(request) }
+        } else {
+            renderViaDriverInContext(request)
+        }
+    }
+
+    private suspend fun renderViaDriverInContext(request: MathRenderRequest): MathRenderOutcome {
         val entry = enqueueOrJoin(request) ?: return MathRenderOutcome.Unavailable
         return try {
             entry.started.await()
@@ -178,12 +207,6 @@ internal class QueuedMathFormulaRenderer(
         } finally {
             releaseWaiter(entry)
         }
-    }
-
-    private suspend fun restoreFromDisk(key: MarkdownMathRenderKey): MathRenderOutcome.Ready? {
-        val persisted = diskBridge?.readDedup(key) ?: return null
-        cache.putReady(key, persisted.bitmap, persisted.displaySize)
-        return MathRenderOutcome.Ready(persisted.bitmap, persisted.displaySize)
     }
 
     fun dispose() {

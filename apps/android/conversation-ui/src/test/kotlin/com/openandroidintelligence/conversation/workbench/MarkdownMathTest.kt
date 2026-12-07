@@ -323,8 +323,12 @@ class MarkdownMathComposeTest {
     fun 行间公式超时后只显示源码() {
         val latex = "\\int_0^1 x^2\\,\\mathrm{d}x"
         compose.mainClock.autoAdvance = false
-        compose.setContent { MaterialTheme { MarkdownMathBlock(latex) } }
-        等待公式测量超时()
+        lateinit var root: View
+        compose.setContent {
+            root = LocalView.current
+            MaterialTheme { MarkdownMathBlock(latex) }
+        }
+        等待公式测量超时(root)
 
         compose.onNodeWithText(latex, useUnmergedTree = true).assertExists()
         compose.onNodeWithText("公式渲染不可用", useUnmergedTree = true).assertDoesNotExist()
@@ -337,12 +341,14 @@ class MarkdownMathComposeTest {
         val latex = "E = mc^2 + \\frac{123456789}{987654321} + x^{2} + y^{2} + z^{2}"
         val paragraph = "质能关系是 $latex。"
         compose.mainClock.autoAdvance = false
+        lateinit var root: View
         compose.setContent {
+            root = LocalView.current
             MaterialTheme {
                 MarkdownInlineText("质能关系是 \$${latex}\$。", defaultMarkdownColors(), modifier = Modifier.width(150.dp))
             }
         }
-        等待公式测量超时()
+        等待公式测量超时(root)
 
         val layouts = mutableListOf<TextLayoutResult>()
         compose.onNodeWithText(paragraph, useUnmergedTree = true)
@@ -414,7 +420,11 @@ class MarkdownMathComposeTest {
         return layouts.single()
     }
 
-    private fun 等待公式测量超时() {
+    private fun 等待公式测量超时(root: View) {
+        compose.waitUntil(5_000) {
+            compose.mainClock.advanceTimeByFrame()
+            root.rootView.allViews.filterIsInstance<WebView>().any()
+        }
         compose.mainClock.advanceTimeByFrame()
         compose.mainClock.advanceTimeBy(4_100L)
         compose.mainClock.advanceTimeByFrame()
@@ -433,6 +443,10 @@ class MarkdownMathComposeTest {
                     MarkdownInlineText("正文 \$x^2\$ 结尾", defaultMarkdownColors())
                 }
             }
+        }
+        compose.waitUntil(5_000) {
+            compose.mainClock.advanceTimeByFrame()
+            compose.onAllNodesWithTag(MARKDOWN_MATH_FALLBACK_TAG).fetchSemanticsNodes().isNotEmpty()
         }
         repeat(3) { compose.mainClock.advanceTimeByFrame() }
         compose.waitForIdle()

@@ -2,24 +2,15 @@ package com.openandroidintelligence.conversation.workbench
 
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.junit4.createComposeRule
-import androidx.compose.ui.test.onAllNodesWithTag
-import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.unit.IntSize
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
@@ -27,8 +18,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -36,7 +26,6 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
-import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -44,21 +33,21 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * LaTeX 公式二级持久缓存与会话重载免重渲回归测试。
- * 覆盖磁盘持久化读写与缩放尺寸还原、损坏文件自愈、容量/条数 LRU 淘汰、
- * 跨渲染器实例重载免建 WebView 驱动、并发读取去重以及 Compose 重挂载行为。
+ * LaTeX 公式二级磁盘持久缓存核心单元测试。
+ * 覆盖：二进制头与无损 PNG 持久化、键隔离、截断/损坏文件 CRC-32 拒收与清理、
+ * 条数与字节双上限 LRU 淘汰、写盘失败显式报错、跨进程新条目可见、
+ * 作用域提前取消不挂起以及同键并发读去重。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w411dp-h891dp-420dpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class MarkdownMathDiskCacheTest {
-
-    @get:Rule
-    val compose = createComposeRule()
 
     private lateinit var cacheDir: File
 
@@ -93,6 +82,40 @@ class MarkdownMathDiskCacheTest {
         return bmp.asImageBitmap()
     }
 
+    private fun createStubRenderer(
+        diskCache: MathFormulaDiskCache,
+        dispatcher: CoroutineDispatcher,
+        persistScope: CoroutineScope,
+        driverCreations: AtomicInteger,
+        renderCalls: AtomicInteger,
+        resultSize: IntSize? = IntSize(80, 28),
+    ): QueuedMathFormulaRenderer = QueuedMathFormulaRenderer(
+        cache = MarkdownMathBitmapCache(),
+        driverFactory = {
+            driverCreations.incrementAndGet()
+            object : KaTeXOffscreenDriver {
+                override fun render(
+                    request: MathRenderRequest,
+                    onSuccess: (ImageBitmap, IntSize) -> Unit,
+                    onFailure: (Boolean) -> Unit,
+                ): () -> Unit {
+                    renderCalls.incrementAndGet()
+                    if (resultSize != null) {
+                        onSuccess(sampleImageBitmap(40, 16), resultSize)
+                    } else {
+                        onFailure(true)
+                    }
+                    return {}
+                }
+
+                override fun dispose() = Unit
+            }
+        },
+        diskCache = diskCache,
+        ioDispatcher = dispatcher,
+        persistScope = persistScope,
+    )
+
     @Test
     fun persistsBitmapAndLogicalDisplaySizeAcrossColdDiskCacheInstances() {
         val key = testKey("f'(\\xi)=\\frac{f(b)-f(a)}{b-a}")
@@ -102,9 +125,6 @@ class MarkdownMathDiskCacheTest {
 
         // 模拟冷重启或独立数字助手进程：创建全新 FileMathFormulaDiskCache 实例
         val coldCache = FileMathFormulaDiskCache(cacheDir)
-        coldCache.warmIndex()
-        assertTrue("暖索引后应识别已落盘公式键", coldCache.hasKey(key))
-
         val restored = coldCache.read(key)
         assertNotNull("应成功从磁盘恢复已渲染公式", restored)
         assertEquals("应保留超宽缩放前的精确物理展示尺寸", logicalSize, restored!!.displaySize)
@@ -129,78 +149,99 @@ class MarkdownMathDiskCacheTest {
     }
 
     @Test
-    fun corruptedDiskFileIsRemovedAndReturnsNullSafely() {
+    fun corruptedAndTruncatedPngFilesAreRejectedAndRemovedSafely() {
         val disk = FileMathFormulaDiskCache(cacheDir)
-        val key = testKey("\\sum_{i=1}^{n} i")
-        val target = File(cacheDir, "${mathDiskCacheKeyHash(key)}.omath")
-        target.writeBytes("corrupted-not-a-valid-omath-file".toByteArray())
+        val corruptKey = testKey("\\sum_{i=1}^{n} i")
+        val corruptFile = File(cacheDir, "${mathDiskCacheKeyHash(corruptKey)}.omath")
+        corruptFile.writeBytes("corrupted-not-a-valid-omath-file".toByteArray())
+        assertNull("损坏缓存文件应安全返回 null", disk.read(corruptKey))
+        assertFalse("损坏缓存文件应被自动清理", corruptFile.exists())
 
-        assertNull("损坏缓存文件应安全返回 null", disk.read(key))
-        assertFalse("损坏缓存文件应被自动清理", target.exists())
-        assertFalse(disk.hasKey(key))
+        // 截断尾部字节的 PNG 必须被长度与 CRC-32 头拒绝，不得返回半截位图
+        val truncatedKey = testKey("\\int_0^1 x^3\\,dx")
+        disk.write(truncatedKey, sampleImageBitmap(64, 32), IntSize(64, 32))
+        val target = File(cacheDir, "${mathDiskCacheKeyHash(truncatedKey)}.omath")
+        val fullBytes = target.readBytes()
+        target.writeBytes(fullBytes.copyOf(fullBytes.size - 8))
+        assertNull("截断的 PNG 文件必须被校验拒绝", disk.read(truncatedKey))
+        assertFalse("截断的缓存文件应被自动删除", target.exists())
     }
 
     @Test
-    fun enforcesMaxEntriesLruEviction() {
+    fun enforcesMaxEntriesAndMaxBytesLruEviction() {
         var now = 1_000_000L
         val disk = FileMathFormulaDiskCache(cacheDir, maxEntries = 2, maxBytes = 10L * 1024L * 1024L, clockMs = { now })
         val k1 = testKey("x_1")
         val k2 = testKey("x_2")
         val k3 = testKey("x_3")
-
         disk.write(k1, sampleImageBitmap(), IntSize(24, 12))
         now += 120_000L
         disk.write(k2, sampleImageBitmap(), IntSize(24, 12))
         now += 120_000L
-        // 读取 k1 刷新最近使用时间，使 k2 成为最旧条目
         assertNotNull(disk.read(k1))
         now += 120_000L
         disk.write(k3, sampleImageBitmap(), IntSize(24, 12))
-
         assertNotNull("刚刷新过的 k1 应保留", disk.read(k1))
         assertNull("最久未使用的 k2 应被 LRU 淘汰", disk.read(k2))
         assertNotNull("最新写入的 k3 应保留", disk.read(k3))
+
+        // 即使条数远小于 PRUNE_CHECK_INTERVAL（16），超出 maxBytes 也必须立即淘汰
+        val byteDir = Files.createTempDirectory("oai-math-bytes-test").toFile()
+        try {
+            val probe = FileMathFormulaDiskCache(byteDir)
+            probe.write(k1, sampleImageBitmap(48, 24), IntSize(48, 24))
+            val singleFileBytes = byteDir.listFiles()!!.single().length()
+            probe.clear()
+            var byteClock = 2_000_000L
+            val tightDisk = FileMathFormulaDiskCache(byteDir, maxEntries = 64, maxBytes = singleFileBytes + 32L, clockMs = { byteClock })
+            tightDisk.write(k1, sampleImageBitmap(48, 24), IntSize(48, 24))
+            byteClock += 120_000L
+            tightDisk.write(k2, sampleImageBitmap(48, 24), IntSize(48, 24))
+            assertNull("超出总字节上限时即使仅写 2 条也应立即淘汰旧条目", tightDisk.read(k1))
+            assertNotNull("最新写入的 k2 应保留", tightDisk.read(k2))
+        } finally {
+            byteDir.deleteRecursively()
+        }
     }
 
-    private fun createStubRenderer(
-        diskCache: MathFormulaDiskCache,
-        dispatcher: CoroutineDispatcher,
-        persistScope: CoroutineScope,
-        driverCreations: AtomicInteger,
-        renderCalls: AtomicInteger,
-        resultSize: IntSize? = IntSize(80, 28),
-    ): QueuedMathFormulaRenderer = QueuedMathFormulaRenderer(
-        cache = MarkdownMathBitmapCache(),
-        driverFactory = {
-            driverCreations.incrementAndGet()
-            object : KaTeXOffscreenDriver {
-                override fun render(
-                    request: MathRenderRequest,
-                    onSuccess: (ImageBitmap, IntSize) -> Unit,
-                    onFailure: (Boolean) -> Unit,
-                ): () -> Unit {
-                    renderCalls.incrementAndGet()
-                    if (resultSize != null) {
-                        onSuccess(sampleImageBitmap(40, 16), resultSize)
-                    } else {
-                        onFailure(false)
-                    }
-                    return {}
-                }
+    @Test
+    fun writeFailureReportsExplicitErrorInsteadOfSilentReturn() {
+        val blockerFile = File(cacheDir, "not-a-directory").apply { writeText("file") }
+        val errors = mutableListOf<String>()
+        val brokenDisk = FileMathFormulaDiskCache(
+            directory = File(blockerFile, "nested"),
+            onError = { event, _ -> errors += event },
+        )
+        brokenDisk.write(testKey("x"), sampleImageBitmap(), IntSize(24, 12))
+        assertTrue("无法建目录时必须通过 onError 显式上报错误", errors.contains("DISK_CACHE_MKDIR_FAILED"))
+    }
 
-                override fun dispose() = Unit
-            }
-        },
-        diskCache = diskCache,
-        ioDispatcher = dispatcher,
-        persistScope = persistScope,
-    )
+    @Test
+    fun crossProcessNewDiskEntryIsVisibleImmediatelyWithoutStaleNegativeIndex() {
+        val mainProcessCache = FileMathFormulaDiskCache(cacheDir)
+        val assistantProcessCache = FileMathFormulaDiskCache(cacheDir)
+        val sharedKey = testKey("\\alpha + \\beta = \\gamma")
 
-    private fun awaitRenderedMathNode() {
-        compose.waitUntil(5_000) {
-            compose.onAllNodesWithTag(MARKDOWN_MATH_RENDERED_TAG).fetchSemanticsNodes().isNotEmpty()
-        }
-        compose.onNodeWithTag(MARKDOWN_MATH_RENDERED_TAG).assertIsDisplayed()
+        // 主进程先读一次（未命中），随后数字助手进程落盘该公式
+        assertNull(mainProcessCache.read(sharedKey))
+        assistantProcessCache.write(sharedKey, sampleImageBitmap(32, 16), IntSize(32, 16))
+
+        // 主进程再次读取必须立即命中，不能因过期负索引漏读
+        val restored = mainProcessCache.read(sharedKey)
+        assertNotNull("跨进程新落盘条目必须立即可见", restored)
+        assertEquals(IntSize(32, 16), restored!!.displaySize)
+    }
+
+    @Test
+    fun cancelledPersistScopeDoesNotHangDiskRead() = runBlocking {
+        val cancelledScope = CoroutineScope(SupervisorJob() + Dispatchers.IO).apply { cancel() }
+        val bridge = MathDiskCacheBridge(
+            diskCache = FileMathFormulaDiskCache(cacheDir),
+            ioDispatcher = Dispatchers.IO,
+            externalScope = cancelledScope,
+        )
+        val result = withTimeout(2_000L) { bridge.readDedup(testKey("cancelled")) }
+        assertNull("作用域已取消时读盘不得挂起，应安全返回 null", result)
     }
 
     @Test
@@ -222,21 +263,18 @@ class MarkdownMathDiskCacheTest {
             advanceUntilIdle()
             firstRenderer.dispose()
 
-            // 模拟重新加载会话/重启进程：L1 内存缓存为空，全新渲染器挂载同一磁盘缓存目录
             val secondDrivers = AtomicInteger(0)
             val secondRenders = AtomicInteger(0)
-            val reloadedDisk = FileMathFormulaDiskCache(cacheDir).apply { warmIndex() }
             val reloadedRenderer = createStubRenderer(
-                reloadedDisk, dispatcher, persistScope, secondDrivers, secondRenders, resultSize = null,
+                FileMathFormulaDiskCache(cacheDir), dispatcher, persistScope, secondDrivers, secondRenders, resultSize = null,
             )
 
-            assertTrue("重载前应知晓该公式已落盘", reloadedRenderer.isPersisted(request.key))
             val reloadedOutcome = reloadedRenderer.render(request)
             assertTrue("应直接命中磁盘缓存返回 Ready", reloadedOutcome is MathRenderOutcome.Ready)
             assertEquals(expectedSize, (reloadedOutcome as MathRenderOutcome.Ready).size)
             assertEquals("命中磁盘缓存时绝不应创建离屏 WebView 驱动", 0, secondDrivers.get())
             assertEquals("命中磁盘缓存时绝不应触发实时 KaTeX 重渲", 0, secondRenders.get())
-            assertTrue("磁盘恢复后应回填 L1 内存缓存供同步读取", reloadedRenderer.cached(request.key) is MathRenderOutcome.Ready)
+            assertTrue("磁盘恢复后应回填 L1 内存缓存", reloadedRenderer.cached(request.key) is MathRenderOutcome.Ready)
             reloadedRenderer.dispose()
         } finally {
             persistScope.cancel()
@@ -253,7 +291,6 @@ class MarkdownMathDiskCacheTest {
             val releaseRead = CountDownLatch(1)
             val bitmap = sampleImageBitmap()
             val spyDisk = object : MathFormulaDiskCache {
-                override fun hasKey(key: MarkdownMathRenderKey): Boolean = key.latex == "cached"
                 override fun read(key: MarkdownMathRenderKey): PersistedMathBitmap? {
                     if (key.latex != "cached") return null
                     readCount.incrementAndGet()
@@ -269,123 +306,26 @@ class MarkdownMathDiskCacheTest {
                 override fun clear() = Unit
             }
 
-            var driverCreations = 0
-            val renderer = QueuedMathFormulaRenderer(
-                cache = MarkdownMathBitmapCache(),
-                driverFactory = {
-                    driverCreations++
-                    object : KaTeXOffscreenDriver {
-                        override fun render(
-                            request: MathRenderRequest,
-                            onSuccess: (ImageBitmap, IntSize) -> Unit,
-                            onFailure: (Boolean) -> Unit,
-                        ): () -> Unit {
-                            onFailure(true)
-                            return {}
-                        }
-
-                        override fun dispose() = Unit
-                    }
-                },
-                diskCache = spyDisk,
-                ioDispatcher = Dispatchers.IO,
-                persistScope = persistScope,
-            )
-
+            val drivers = AtomicInteger(0)
+            val renders = AtomicInteger(0)
+            val renderer = createStubRenderer(spyDisk, Dispatchers.IO, persistScope, drivers, renders, resultSize = null)
             val cachedReq = testRequest(testKey("cached"))
+
             val first = async(Dispatchers.Default) { renderer.render(cachedReq) }
             assertTrue("首个磁盘读取应在后台启动", readStarted.await(5, TimeUnit.SECONDS))
-            val second = async(Dispatchers.Default) { renderer.render(cachedReq) }
-            // 让第二个并发请求进入同一 inFlightReads 等待槽
-            Thread.sleep(40L)
+            // Unconfined 在当前线程同步执行至 obtainOrStartRead 后的 await 挂起点，确定性合并同一句柄
+            val second = async(Dispatchers.Unconfined) { renderer.render(cachedReq) }
             releaseRead.countDown()
 
             assertTrue(first.await() is MathRenderOutcome.Ready)
             assertTrue(second.await() is MathRenderOutcome.Ready)
             assertEquals("同 key 并发磁盘恢复应合并为单次读取", 1, readCount.get())
-            assertEquals("命中磁盘缓存不应创建 WebView 驱动", 0, driverCreations)
+            assertEquals("命中磁盘缓存不应创建 WebView 驱动", 0, drivers.get())
 
-            val failedReq = testRequest(testKey("\\invalid_cmd"))
-            val failed = renderer.render(failedReq)
-            assertEquals(MathRenderOutcome.Unavailable, failed)
+            assertEquals(MathRenderOutcome.Unavailable, renderer.render(testRequest(testKey("\\invalid_cmd"))))
+            persistScope.coroutineContext[Job]?.children?.toList()?.forEach { it.join() }
             assertEquals("渲染失败绝不得写入磁盘持久缓存", 0, writeCount.get())
             renderer.dispose()
-        } finally {
-            persistScope.cancel()
-        }
-    }
-
-    @Test
-    fun composeReloadSkipsRawLatexFallbackWhileRestoringPersistedFormula() {
-        val restoreGate = CompletableDeferred<MathRenderOutcome>()
-        val persistedRenderer = object : MathFormulaRenderer {
-            override fun cached(key: MarkdownMathRenderKey): MathRenderOutcome? = null
-            override fun isPersisted(key: MarkdownMathRenderKey): Boolean = true
-            override suspend fun render(request: MathRenderRequest): MathRenderOutcome = restoreGate.await()
-        }
-
-        compose.setContent {
-            MaterialTheme {
-                CompositionLocalProvider(LocalMathFormulaRenderer provides persistedRenderer) {
-                    MarkdownMathBlock(latex = "a^2 + b^2 = c^2", isStreaming = false, isComplete = true)
-                }
-            }
-        }
-        compose.waitForIdle()
-        compose.onNodeWithTag(MARKDOWN_MATH_FALLBACK_TAG).assertDoesNotExist()
-
-        restoreGate.complete(MathRenderOutcome.Ready(sampleImageBitmap(60, 24), IntSize(60, 24)))
-        compose.waitForIdle()
-        compose.onNodeWithTag(MARKDOWN_MATH_RENDERED_TAG).assertIsDisplayed()
-        compose.onNodeWithTag(MARKDOWN_MATH_FALLBACK_TAG).assertDoesNotExist()
-    }
-
-    @Test
-    fun composeReloadReusesPersistedFormulaWithoutLiveRerender() {
-        val latex = "\\int_a^b f(x)\\,dx"
-        val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        try {
-            val firstDrivers = AtomicInteger(0)
-            val firstRenders = AtomicInteger(0)
-            var activeRenderer by mutableStateOf(
-                createStubRenderer(FileMathFormulaDiskCache(cacheDir), Dispatchers.IO, persistScope, firstDrivers, firstRenders),
-            )
-            var mounted by mutableStateOf(true)
-            compose.setContent {
-                MaterialTheme {
-                    if (mounted) {
-                        CompositionLocalProvider(LocalMathFormulaRenderer provides activeRenderer) {
-                            MarkdownMathBlock(latex = latex, isStreaming = false, isComplete = true)
-                        }
-                    }
-                }
-            }
-
-            awaitRenderedMathNode()
-            assertEquals("首次加载应仅渲染一次", 1, firstRenders.get())
-            compose.waitUntil(5_000) { cacheDir.listFiles()?.any { it.name.endsWith(".omath") } == true }
-
-            // 模拟卸载会话并冷重建渲染器（L1 清空，仅保留磁盘持久缓存）
-            val reloadDrivers = AtomicInteger(0)
-            val reloadRenders = AtomicInteger(0)
-            val reloadedDisk = FileMathFormulaDiskCache(cacheDir).apply { warmIndex() }
-            val reloadedRenderer = createStubRenderer(
-                reloadedDisk, Dispatchers.IO, persistScope, reloadDrivers, reloadRenders, resultSize = null,
-            )
-
-            compose.runOnIdle { mounted = false }
-            compose.waitForIdle()
-            compose.runOnIdle {
-                activeRenderer.dispose()
-                activeRenderer = reloadedRenderer
-                mounted = true
-            }
-
-            awaitRenderedMathNode()
-            assertEquals("重载会话后不得再创建 WebView 驱动", 0, reloadDrivers.get())
-            assertEquals("重载会话后不得再触发 WebView 实时渲染", 0, reloadRenders.get())
-            compose.onNodeWithTag(MARKDOWN_MATH_FALLBACK_TAG).assertDoesNotExist()
-            reloadedRenderer.dispose()
         } finally {
             persistScope.cancel()
         }

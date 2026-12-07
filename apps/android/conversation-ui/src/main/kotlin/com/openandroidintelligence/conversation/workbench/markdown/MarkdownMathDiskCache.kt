@@ -21,20 +21,21 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.zip.CRC32
 
 private const val MATH_DISK_CACHE_MAGIC = 0x4F4D5448 // "OMTH"
-private const val MATH_DISK_CACHE_FORMAT_VERSION = 1
-private const val MATH_DISK_CACHE_HEADER_BYTES = 16
-private const val MATH_DISK_CACHE_SCHEMA_TAG = "katex-0.16.22-v1"
+private const val MATH_DISK_CACHE_FORMAT_VERSION = 2
+private const val MATH_DISK_CACHE_HEADER_BYTES = 24
+private const val MATH_DISK_CACHE_SCHEMA_TAG = "katex-0.16.22-v2"
 private const val MATH_DISK_CACHE_FILE_EXT = ".omath"
 private const val MAX_DISK_DISPLAY_WIDTH_PX = 16_384
 private const val MAX_DISK_DISPLAY_HEIGHT_PX = 4_096
-private const val MAX_SINGLE_DISK_ENTRY_BYTES = 4L * 1024L * 1024L
 private const val DEFAULT_MAX_DISK_ENTRIES = 1024
 private const val DEFAULT_MAX_DISK_BYTES = 32L * 1024L * 1024L
 private const val TOUCH_THROTTLE_MS = 60_000L
@@ -49,10 +50,6 @@ internal data class PersistedMathBitmap(
 
 /** 数学公式磁盘持久缓存边界：供跨会话重载、冷启动与多进程（主进程/数字助手）复用已渲染结果。 */
 internal interface MathFormulaDiskCache {
-    fun hasKey(key: MarkdownMathRenderKey): Boolean = false
-    fun mayContain(key: MarkdownMathRenderKey): Boolean = true
-    fun invalidateIndexIfDirectoryChanged(): Boolean = false
-    fun warmIndex() = Unit
     fun read(key: MarkdownMathRenderKey): PersistedMathBitmap?
     fun write(key: MarkdownMathRenderKey, bitmap: ImageBitmap, displaySize: IntSize)
     fun clear()
@@ -80,16 +77,28 @@ internal fun mathDiskCacheKeyHash(key: MarkdownMathRenderKey): String {
     return String(chars)
 }
 
+private data class ParsedDiskHeader(
+    val displaySize: IntSize,
+    val payloadLength: Int,
+    val payloadCrc32: Int,
+)
+
+private data class DiskFileIdentity(
+    val fileKey: Any?,
+    val size: Long,
+    val lastModifiedMs: Long,
+)
+
 /**
  * 基于应用缓存目录的原子磁盘公式缓存：
- * - 单公式单文件（16 字节二进制头 + 无损 PNG），采用临时文件 + `renameTo` 原子提交，
- *   主进程与数字助手 `:assistant` 进程并发读写安全无锁竞争；
- * - 损坏/截断文件自动清理并返回 null，由上层无感重渲；
- * - 超过条数或字节双上限时按最近使用时间（`lastModified`）LRU 淘汰；
- * - `hasKey` 仅查询内存索引，严禁在主线程产生磁盘 I/O。
+ * - 构造期与主线程零磁盘 I/O，所有目录解析与读写均由调用方在后台 `Dispatchers.IO` 触发；
+ * - 单公式单文件（24 字节含长度与 CRC-32 二进制头 + 无损 PNG），临时文件 + `renameTo` 原子提交，
+ *   主进程与数字助手 `:assistant` 进程并发读写安全且无过期负索引漏读；
+ * - 损坏/截断文件先校验文件身份（inode）未变更再安全清理，避免误删并发原子换入的新文件；
+ * - 超出条数或总字节双上限时按最近使用时间（`lastModified`）LRU 淘汰。
  */
 internal class FileMathFormulaDiskCache(
-    private val directory: File,
+    private val directoryProvider: () -> File,
     private val maxEntries: Int = DEFAULT_MAX_DISK_ENTRIES,
     private val maxBytes: Long = DEFAULT_MAX_DISK_BYTES,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
@@ -98,77 +107,28 @@ internal class FileMathFormulaDiskCache(
     },
 ) : MathFormulaDiskCache {
 
-    private val knownKeys = ConcurrentHashMap.newKeySet<String>()
-    private val indexWarmed = AtomicBoolean(false)
-    private val warmingInFlight = AtomicBoolean(false)
+    constructor(
+        directory: File,
+        maxEntries: Int = DEFAULT_MAX_DISK_ENTRIES,
+        maxBytes: Long = DEFAULT_MAX_DISK_BYTES,
+        clockMs: () -> Long = { System.currentTimeMillis() },
+        onError: (String, Throwable) -> Unit = { event, failure ->
+            Log.w(KATEX_LOG_TAG, "$event:${failure.javaClass.simpleName}")
+        },
+    ) : this({ directory }, maxEntries, maxBytes, clockMs, onError)
+
     private val tempSeq = AtomicLong(0L)
     private val writesSincePrune = AtomicInteger(0)
+    private val estimatedEntries = AtomicInteger(0)
+    private val estimatedBytes = AtomicLong(0L)
+    private val statsSynced = AtomicBoolean(false)
     private val clearEpoch = AtomicLong(0L)
-
-    @Volatile
-    private var lastScannedDirMtime: Long = 0L
-
-    init {
-        if (!directory.exists()) {
-            indexWarmed.set(true)
-            lastScannedDirMtime = 0L
-        }
-    }
-
-    override fun hasKey(key: MarkdownMathRenderKey): Boolean =
-        knownKeys.contains(mathDiskCacheKeyHash(key))
-
-    override fun mayContain(key: MarkdownMathRenderKey): Boolean =
-        knownKeys.contains(mathDiskCacheKeyHash(key)) || !indexWarmed.get()
-
-    override fun invalidateIndexIfDirectoryChanged(): Boolean {
-        val currentMtime = if (directory.isDirectory) directory.lastModified() else 0L
-        if (currentMtime == lastScannedDirMtime) return false
-        indexWarmed.set(false)
-        return true
-    }
-
-    override fun warmIndex() {
-        if (indexWarmed.get() || !warmingInFlight.compareAndSet(false, true)) return
-        try {
-            guardDiskIo("DISK_CACHE_WARM_INDEX_FAILED", fallback = Unit) {
-                val mtimeBefore = if (directory.isDirectory) directory.lastModified() else 0L
-                if (directory.isDirectory) scanDirectoryEntries(clockMs())
-                lastScannedDirMtime = mtimeBefore
-                indexWarmed.set(true)
-            }
-        } finally {
-            warmingInFlight.set(false)
-        }
-    }
-
-    private fun scanDirectoryEntries(now: Long) {
-        directory.listFiles()?.forEach { file ->
-            if (file.name.endsWith(MATH_DISK_CACHE_FILE_EXT) && file.isFile) {
-                knownKeys.add(file.name.removeSuffix(MATH_DISK_CACHE_FILE_EXT))
-            } else if (file.name.endsWith(".tmp") && now - file.lastModified() > STALE_TEMP_FILE_AGE_MS) {
-                file.delete()
-            }
-        }
-    }
 
     override fun read(key: MarkdownMathRenderKey): PersistedMathBitmap? {
         val hash = mathDiskCacheKeyHash(key)
-        val file = File(directory, "$hash$MATH_DISK_CACHE_FILE_EXT")
         return guardDiskIo("DISK_CACHE_READ_FAILED", fallback = null) {
-            if (!file.isFile) {
-                knownKeys.remove(hash)
-                return@guardDiskIo null
-            }
-            val parsed = decodePersistedFile(file)
-            if (parsed == null) {
-                file.delete()
-                knownKeys.remove(hash)
-                return@guardDiskIo null
-            }
-            knownKeys.add(hash)
-            touchIfStale(file)
-            parsed
+            val file = File(directoryProvider(), "$hash$MATH_DISK_CACHE_FILE_EXT")
+            readWithConcurrentReplaceRetry(file)
         }
     }
 
@@ -177,83 +137,147 @@ internal class FileMathFormulaDiskCache(
         val epoch = clearEpoch.get()
         val hash = mathDiskCacheKeyHash(key)
         guardDiskIo("DISK_CACHE_WRITE_FAILED", fallback = Unit) {
-            if (!directory.exists() && !directory.mkdirs() && !directory.isDirectory) return@guardDiskIo
+            val dir = directoryProvider()
+            if (!ensureDirectoryReady(dir)) return@guardDiskIo
             val payload = encodePersistedPayload(bitmap, displaySize) ?: return@guardDiskIo
-            if (payload.size.toLong() > minOf(maxBytes, MAX_SINGLE_DISK_ENTRY_BYTES)) return@guardDiskIo
+            if (payload.size.toLong() > maxBytes) return@guardDiskIo
             if (clearEpoch.get() != epoch) return@guardDiskIo
-            val target = File(directory, "$hash$MATH_DISK_CACHE_FILE_EXT")
-            if (!writeAtomically(target, hash, payload)) return@guardDiskIo
-            if (clearEpoch.get() != epoch) {
-                target.delete()
-                knownKeys.remove(hash)
+            val target = File(dir, "$hash$MATH_DISK_CACHE_FILE_EXT")
+            if (!writeAtomically(dir, target, hash, payload)) {
+                onError("DISK_CACHE_RENAME_FAILED", IOException("Atomic rename failed for $hash"))
                 return@guardDiskIo
             }
-            knownKeys.add(hash)
-            lastScannedDirMtime = directory.lastModified()
-            maybePruneOverflow()
+            if (clearEpoch.get() != epoch) {
+                deleteIfExists(target, "DISK_CACHE_STALE_DELETE_FAILED")
+                return@guardDiskIo
+            }
+            estimatedEntries.incrementAndGet()
+            estimatedBytes.addAndGet(payload.size.toLong())
+            maybePruneOverflow(dir)
         }
     }
 
     override fun clear() {
         clearEpoch.incrementAndGet()
-        knownKeys.clear()
+        estimatedEntries.set(0)
+        estimatedBytes.set(0L)
+        statsSynced.set(true)
         guardDiskIo("DISK_CACHE_CLEAR_FAILED", fallback = Unit) {
-            directory.listFiles()?.forEach { file ->
+            val dir = directoryProvider()
+            dir.listFiles()?.forEach { file ->
                 if (file.isFile && (file.name.endsWith(MATH_DISK_CACHE_FILE_EXT) || file.name.endsWith(".tmp"))) {
-                    file.delete()
+                    deleteIfExists(file, "DISK_CACHE_CLEAR_DELETE_FAILED")
                 }
             }
-            lastScannedDirMtime = if (directory.isDirectory) directory.lastModified() else 0L
         }
-        indexWarmed.set(true)
+    }
+
+    private fun readWithConcurrentReplaceRetry(file: File): PersistedMathBitmap? {
+        repeat(2) { attempt ->
+            if (!file.isFile) return null
+            val beforeId = captureFileIdentity(file)
+            val parsed = decodePersistedFile(file)
+            if (parsed != null) {
+                touchIfStale(file)
+                return parsed
+            }
+            val afterId = captureFileIdentity(file)
+            if (beforeId != null && afterId != null && beforeId != afterId) {
+                if (attempt == 0) return@repeat
+                return null
+            }
+            deleteIfExists(file, "DISK_CACHE_CORRUPT_DELETE_FAILED")
+            return null
+        }
+        return null
+    }
+
+    private fun ensureDirectoryReady(dir: File): Boolean {
+        if (dir.isDirectory || dir.mkdirs() || dir.isDirectory) return true
+        onError("DISK_CACHE_MKDIR_FAILED", IOException("Cannot create cache directory: ${dir.name}"))
+        return false
+    }
+
+    private fun deleteIfExists(file: File, event: String) {
+        if (file.exists() && !file.delete() && file.exists()) {
+            onError(event, IOException("Failed to delete cache file: ${file.name}"))
+        }
+    }
+
+    private fun captureFileIdentity(file: File): DiskFileIdentity? = try {
+        val attrs = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java)
+        DiskFileIdentity(attrs.fileKey(), attrs.size(), attrs.lastModifiedTime().toMillis())
+    } catch (failure: IOException) {
+        if (file.isFile) {
+            onError("DISK_CACHE_STAT_FAILED", failure)
+            DiskFileIdentity(null, file.length(), file.lastModified())
+        } else {
+            null
+        }
     }
 
     private fun decodePersistedFile(file: File): PersistedMathBitmap? {
         val length = file.length()
-        if (length <= MATH_DISK_CACHE_HEADER_BYTES || length > MAX_SINGLE_DISK_ENTRY_BYTES) return null
+        if (length <= MATH_DISK_CACHE_HEADER_BYTES || length > maxBytes) return null
         val bytes = file.readBytes()
-        if (bytes.size <= MATH_DISK_CACHE_HEADER_BYTES) return null
-        val header = parseHeader(bytes) ?: return null
-        val decoded = BitmapFactory.decodeByteArray(
-            bytes,
-            MATH_DISK_CACHE_HEADER_BYTES,
-            bytes.size - MATH_DISK_CACHE_HEADER_BYTES,
-        ) ?: return null
+        val header = parseAndVerifyPayload(bytes) ?: return null
+        val decoded = BitmapFactory.decodeByteArray(bytes, MATH_DISK_CACHE_HEADER_BYTES, header.payloadLength)
+            ?: return null
         if (decoded.width <= 0 || decoded.height <= 0) {
             decoded.recycle()
             return null
         }
-        return PersistedMathBitmap(decoded.asImageBitmap(), header)
+        return PersistedMathBitmap(decoded.asImageBitmap(), header.displaySize)
     }
 
-    private fun parseHeader(bytes: ByteArray): IntSize? {
+    private fun parseAndVerifyPayload(bytes: ByteArray): ParsedDiskHeader? {
+        if (bytes.size <= MATH_DISK_CACHE_HEADER_BYTES) return null
         val input = DataInputStream(bytes.inputStream(0, MATH_DISK_CACHE_HEADER_BYTES))
         val magic = input.readInt()
         val version = input.readInt()
         val displayWidth = input.readInt()
         val displayHeight = input.readInt()
+        val payloadLength = input.readInt()
+        val expectedCrc = input.readInt()
         if (magic != MATH_DISK_CACHE_MAGIC || version != MATH_DISK_CACHE_FORMAT_VERSION) return null
         val size = IntSize(displayWidth, displayHeight)
-        return if (isValidDisplaySize(size)) size else null
+        if (!isValidDisplaySize(size)) return null
+        if (payloadLength <= 0 || bytes.size != MATH_DISK_CACHE_HEADER_BYTES + payloadLength) return null
+        val actualCrc = computeCrc32(bytes, MATH_DISK_CACHE_HEADER_BYTES, payloadLength)
+        if (actualCrc != expectedCrc) return null
+        return ParsedDiskHeader(size, payloadLength, expectedCrc)
     }
 
     private fun encodePersistedPayload(bitmap: ImageBitmap, displaySize: IntSize): ByteArray? {
         val androidBitmap = bitmap.asAndroidBitmap()
         if (androidBitmap.isRecycled || androidBitmap.width <= 0 || androidBitmap.height <= 0) return null
-        val out = ByteArrayOutputStream(4096)
+        val pngOut = ByteArrayOutputStream(4096)
+        if (!androidBitmap.compress(Bitmap.CompressFormat.PNG, 100, pngOut)) return null
+        val pngBytes = pngOut.toByteArray()
+        if (pngBytes.isEmpty()) return null
+        val crc32 = computeCrc32(pngBytes, 0, pngBytes.size)
+        val out = ByteArrayOutputStream(MATH_DISK_CACHE_HEADER_BYTES + pngBytes.size)
         DataOutputStream(out).apply {
             writeInt(MATH_DISK_CACHE_MAGIC)
             writeInt(MATH_DISK_CACHE_FORMAT_VERSION)
             writeInt(displaySize.width)
             writeInt(displaySize.height)
+            writeInt(pngBytes.size)
+            writeInt(crc32)
             flush()
         }
-        if (!androidBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) return null
+        out.write(pngBytes)
         return out.toByteArray()
     }
 
-    private fun writeAtomically(target: File, hash: String, payload: ByteArray): Boolean {
-        val temp = File(directory, "$hash.${Process.myPid()}.${tempSeq.incrementAndGet()}.tmp")
+    private fun computeCrc32(bytes: ByteArray, offset: Int, length: Int): Int {
+        val crc = CRC32()
+        crc.update(bytes, offset, length)
+        return crc.value.toInt()
+    }
+
+    private fun writeAtomically(dir: File, target: File, hash: String, payload: ByteArray): Boolean {
+        val temp = File(dir, "$hash.${Process.myPid()}.${tempSeq.incrementAndGet()}.tmp")
         var committed = false
         try {
             temp.outputStream().use { stream ->
@@ -264,7 +288,7 @@ internal class FileMathFormulaDiskCache(
             committed = temp.renameTo(target)
             return committed
         } finally {
-            if (!committed && temp.exists()) temp.delete()
+            if (!committed) deleteIfExists(temp, "DISK_CACHE_TEMP_DELETE_FAILED")
         }
     }
 
@@ -275,30 +299,53 @@ internal class FileMathFormulaDiskCache(
         }
     }
 
-    private fun maybePruneOverflow() {
+    private fun maybePruneOverflow(dir: File) {
         val count = writesSincePrune.incrementAndGet()
-        if (knownKeys.size <= maxEntries && count % PRUNE_CHECK_INTERVAL != 0) return
-        val files = listPersistedFiles() ?: return
-        val totalBytes = files.sumOf { it.length() }
-        if (files.size <= maxEntries && totalBytes <= maxBytes) return
-        evictOldestFiles(files, files.size, totalBytes)
+        val needsScan = !statsSynced.get() ||
+            estimatedEntries.get() > maxEntries ||
+            estimatedBytes.get() > maxBytes ||
+            count % PRUNE_CHECK_INTERVAL == 0
+        if (!needsScan) return
+        val now = clockMs()
+        val files = scanAndCleanTemps(dir, now) ?: return
+        var totalCount = files.size
+        var totalBytes = files.sumOf { it.length() }
+        if (totalCount > maxEntries || totalBytes > maxBytes) {
+            val remaining = evictOldestFiles(files, totalCount, totalBytes)
+            totalCount = remaining.first
+            totalBytes = remaining.second
+        }
+        estimatedEntries.set(totalCount)
+        estimatedBytes.set(totalBytes)
+        statsSynced.set(true)
     }
 
-    private fun listPersistedFiles(): List<File>? =
-        directory.listFiles()?.filter { it.isFile && it.name.endsWith(MATH_DISK_CACHE_FILE_EXT) }
+    private fun scanAndCleanTemps(dir: File, now: Long): List<File>? {
+        val entries = dir.listFiles() ?: return null
+        val persisted = ArrayList<File>(entries.size)
+        for (file in entries) {
+            if (!file.isFile) continue
+            if (file.name.endsWith(MATH_DISK_CACHE_FILE_EXT)) {
+                persisted.add(file)
+            } else if (file.name.endsWith(".tmp") && now - file.lastModified() > STALE_TEMP_FILE_AGE_MS) {
+                deleteIfExists(file, "DISK_CACHE_STALE_TEMP_DELETE_FAILED")
+            }
+        }
+        return persisted
+    }
 
-    private fun evictOldestFiles(files: List<File>, initialCount: Int, initialBytes: Long) {
+    private fun evictOldestFiles(files: List<File>, initialCount: Int, initialBytes: Long): Pair<Int, Long> {
         var totalCount = initialCount
         var totalBytes = initialBytes
         for (candidate in files.sortedBy { it.lastModified() }) {
             if (totalCount <= maxEntries && totalBytes <= maxBytes) break
             val size = candidate.length()
             if (candidate.delete()) {
-                knownKeys.remove(candidate.name.removeSuffix(MATH_DISK_CACHE_FILE_EXT))
                 totalCount--
                 totalBytes -= size
             }
         }
+        return totalCount to totalBytes.coerceAtLeast(0L)
     }
 
     private fun isValidDisplaySize(size: IntSize): Boolean =
@@ -326,6 +373,7 @@ internal class FileMathFormulaDiskCache(
 /**
  * 磁盘缓存读写并发协调器：
  * - 合并同 key 并发磁盘读取，单个调用方取消不影响其他等待者；
+ * - 通过 `job.invokeOnCompletion` 兜底完结等待句柄，避免作用域提前取消导致等待者挂起；
  * - 写入放到后台 IO 协程执行，不阻塞渲染队列；窗口销毁时不取消外部共享作用域。
  */
 internal class MathDiskCacheBridge(
@@ -338,13 +386,8 @@ internal class MathDiskCacheBridge(
     private val lock = Any()
     private val inFlightReads = HashMap<MarkdownMathRenderKey, CompletableDeferred<PersistedMathBitmap?>>()
 
-    fun isPersisted(key: MarkdownMathRenderKey): Boolean = diskCache.hasKey(key)
-
-    suspend fun readDedup(key: MarkdownMathRenderKey): PersistedMathBitmap? {
-        if (!diskCache.mayContain(key)) return null
-        val deferred = obtainOrStartRead(key)
-        return deferred.await()
-    }
+    suspend fun readDedup(key: MarkdownMathRenderKey): PersistedMathBitmap? =
+        obtainOrStartRead(key).await()
 
     fun persistAsync(key: MarkdownMathRenderKey, bitmap: ImageBitmap, displaySize: IntSize) {
         scope.launch(ioDispatcher) {
@@ -365,14 +408,12 @@ internal class MathDiskCacheBridge(
             }
         }
         if (shouldLaunch) {
-            scope.launch(ioDispatcher) {
-                var result: PersistedMathBitmap? = null
-                try {
-                    result = diskCache.read(key)
-                } finally {
-                    synchronized(lock) { inFlightReads.remove(key, deferred) }
-                    deferred.complete(result)
-                }
+            val job = scope.launch(ioDispatcher) {
+                deferred.complete(diskCache.read(key))
+            }
+            job.invokeOnCompletion {
+                synchronized(lock) { inFlightReads.remove(key, deferred) }
+                if (!deferred.isCompleted) deferred.complete(null)
             }
         }
         return deferred

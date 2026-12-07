@@ -219,10 +219,8 @@ fun MarkdownMathBlock(
         MarkdownMathKey(request.key.latex, request.key.displayMode, request.key.fontSizePx)
     }
     val cachedSize = remember(legacyKey) { MarkdownMathSizeCache.size(legacyKey) }
-    val renderer = rememberMathFormulaRenderer()
-    val outcome = rememberRenderedMathOutcome(renderer, request, enabled = shouldRender, debounceStreaming = isStreaming)
-    val ready = outcome as? MathRenderOutcome.Ready
-    val restoringFromDisk = shouldRender && outcome == null && renderer.isPersisted(request.key)
+    val state = rememberRenderedMathState(request, enabled = shouldRender, debounceStreaming = isStreaming)
+    val ready = state.outcome as? MathRenderOutcome.Ready
     val scrollState = rememberScrollState()
 
     // 外层 BoxWithConstraints 先获取有限视口宽度，避免放入 horizontalScroll 内得到 Infinity。
@@ -244,7 +242,7 @@ fun MarkdownMathBlock(
         ) {
             if (ready != null) {
                 RenderedBlockMathImage(latex, ready, density, viewportWidthDp, scrollState)
-            } else if (!restoringFromDisk) {
+            } else if (!state.restoringFromDisk) {
                 MarkdownMathFallback(latex = latex, fontSize = fontSize, source = leafSource)
             }
         }
@@ -325,17 +323,24 @@ internal fun rememberInlineMath(
     val density = LocalDensity.current
     val resolvedColor = if (textColor.isSpecified) textColor else MaterialTheme.colorScheme.onSurface
     val request = rememberMathRenderRequest(latex, displayMode = false, fontSize, resolvedColor, density)
-    val renderer = rememberMathFormulaRenderer()
-    val outcome = rememberRenderedMathOutcome(renderer, request, enabled = true, debounceStreaming = false)
-    val ready = outcome as? MathRenderOutcome.Ready ?: return null
-    return InlineMathRender(ready.size) { modifier ->
-        Image(
-            bitmap = ready.bitmap,
-            contentDescription = null,
-            contentScale = ContentScale.Fit,
-            modifier = modifier.testTag(MARKDOWN_MATH_INLINE_TAG),
-        )
+    val state = rememberRenderedMathState(request, enabled = true, debounceStreaming = false)
+    val ready = state.outcome as? MathRenderOutcome.Ready
+    if (ready != null) {
+        return InlineMathRender(ready.size) { modifier ->
+            Image(
+                bitmap = ready.bitmap,
+                contentDescription = null,
+                contentScale = ContentScale.Fit,
+                modifier = modifier.testTag(MARKDOWN_MATH_INLINE_TAG),
+            )
+        }
     }
+    if (!state.restoringFromDisk) return null
+    val placeholderSize = remember(request.key.latex, request.key.fontSizePx) {
+        MarkdownMathSizeCache.size(MarkdownMathKey(request.key.latex, false, request.key.fontSizePx))
+            ?: MarkdownMathSizeCache.estimateInlineSize(latex, request.key.fontSizePx)
+    }
+    return InlineMathRender(placeholderSize) { modifier -> Box(modifier) }
 }
 
 @Composable
@@ -365,39 +370,46 @@ private fun rememberMathRenderRequest(
     }
 }
 
-@Composable
-private fun rememberMathFormulaRenderer(): MathFormulaRenderer {
-    val view = LocalView.current
-    return LocalMathFormulaRenderer.current ?: remember(view) { SharedKaTeXRendererRegistry.forView(view) }
-}
+private data class RenderedMathState(val outcome: MathRenderOutcome?, val restoringFromDisk: Boolean)
 
 @Composable
-private fun rememberRenderedMathOutcome(
-    renderer: MathFormulaRenderer,
-    request: MathRenderRequest,
-    enabled: Boolean,
-    debounceStreaming: Boolean,
-): MathRenderOutcome? {
-    if (!enabled) return null
+private fun rememberRenderedMathState(
+    request: MathRenderRequest, enabled: Boolean, debounceStreaming: Boolean,
+): RenderedMathState {
+    if (!enabled) return RenderedMathState(outcome = null, restoringFromDisk = false)
+    val view = LocalView.current
+    val renderer = LocalMathFormulaRenderer.current ?: remember(view) { SharedKaTeXRendererRegistry.forView(view) }
     val cached = renderer.cached(request.key)
     var rendered by remember(renderer, request.key) { mutableStateOf(cached) }
+    var diskChecked by remember(renderer, request.key) { mutableStateOf(cached != null || !renderer.supportsDiskRestore) }
     LaunchedEffect(renderer, request, debounceStreaming) {
-        val currentCached = renderer.cached(request.key)
-        if (currentCached != null) {
-            rendered = currentCached
-            return@LaunchedEffect
-        }
-        if (debounceStreaming && !renderer.isPersisted(request.key)) delay(STREAMING_MATH_DEBOUNCE_MS)
-        val result = renderer.render(request)
-        if (result is MathRenderOutcome.Ready) {
-            MarkdownMathSizeCache.record(
-                MarkdownMathKey(request.key.latex, request.key.displayMode, request.key.fontSizePx),
-                result.size,
-            )
-        }
-        rendered = result
+        rendered = resolveMathOutcome(renderer, request, debounceStreaming) { diskChecked = true }
+        diskChecked = true
     }
-    return cached ?: rendered
+    val outcome = cached ?: rendered
+    return RenderedMathState(outcome = outcome, restoringFromDisk = outcome == null && !diskChecked)
+}
+
+private suspend fun resolveMathOutcome(
+    renderer: MathFormulaRenderer, request: MathRenderRequest, debounceStreaming: Boolean, onDiskChecked: () -> Unit,
+): MathRenderOutcome {
+    renderer.cached(request.key)?.let { return it }
+    if (renderer.supportsDiskRestore) {
+        val restored = renderer.restorePersisted(request.key)
+        onDiskChecked()
+        if (restored != null) {
+            recordMathSize(request.key, restored.size)
+            return restored
+        }
+    }
+    if (debounceStreaming) delay(STREAMING_MATH_DEBOUNCE_MS)
+    val result = if (renderer.supportsDiskRestore) renderer.renderAfterDiskMiss(request) else renderer.render(request)
+    if (result is MathRenderOutcome.Ready) recordMathSize(request.key, result.size)
+    return result
+}
+
+private fun recordMathSize(key: MarkdownMathRenderKey, size: IntSize) {
+    MarkdownMathSizeCache.record(MarkdownMathKey(key.latex, key.displayMode, key.fontSizePx), size)
 }
 
 @Composable
