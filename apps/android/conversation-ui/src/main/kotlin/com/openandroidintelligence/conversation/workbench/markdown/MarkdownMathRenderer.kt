@@ -1,0 +1,340 @@
+package com.openandroidintelligence.conversation.workbench
+
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.unit.IntSize
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
+
+/** 完整渲染结果缓存键，区分公式、显示模式、字号、前景色与屏幕密度。 */
+data class MarkdownMathRenderKey(
+    val latex: String,
+    val displayMode: Boolean,
+    val fontSizePx: Int,
+    val textColorArgb: Int,
+    val densityScalePercent: Int,
+)
+
+/** 提交给共享公式渲染器的单次请求。 */
+data class MathRenderRequest(
+    val key: MarkdownMathRenderKey,
+    val cssFontPx: Float,
+    val density: Float,
+)
+
+/** 公式渲染结果：成功得到轻量位图与精确物理尺寸，失败则由界面静默回退原文。 */
+sealed interface MathRenderOutcome {
+    data class Ready(val bitmap: ImageBitmap, val size: IntSize) : MathRenderOutcome
+    data object Unavailable : MathRenderOutcome
+}
+
+/** 数学公式渲染边界：默认由进程内单一复用离屏 WebView 实现，测试可按边界注入替身。 */
+interface MathFormulaRenderer {
+    fun cached(key: MarkdownMathRenderKey): MathRenderOutcome?
+    suspend fun render(request: MathRenderRequest): MathRenderOutcome
+}
+
+val LocalMathFormulaRenderer = staticCompositionLocalOf<MathFormulaRenderer?> { null }
+
+/** 平台级离屏排版驱动边界（生产侧为单实例复用 WebView）。 */
+internal interface KaTeXOffscreenDriver {
+    fun render(
+        request: MathRenderRequest,
+        onSuccess: (bitmap: ImageBitmap, size: IntSize) -> Unit,
+        onFailure: () -> Unit,
+    ): () -> Unit
+
+    fun dispose()
+}
+
+private const val DEFAULT_MAX_BITMAP_ENTRIES = 128
+private const val DEFAULT_MAX_BITMAP_BYTES = 12L * 1024L * 1024L
+private const val DEFAULT_MAX_UNAVAILABLE_ENTRIES = 64
+internal const val DEFAULT_MATH_RENDER_TIMEOUT_MS = 4_000L
+
+/**
+ * 公式渲染结果 LRU 缓存：对成功位图按条数与像素字节双上限淘汰，对明确失败仅缓存轻量键。
+ * 不主动调用 `recycle()`，避免 Compose 正在绘制帧引用已回收位图，交由运行时自然回收。
+ */
+class MarkdownMathBitmapCache(
+    private val maxEntries: Int = DEFAULT_MAX_BITMAP_ENTRIES,
+    private val maxBytes: Long = DEFAULT_MAX_BITMAP_BYTES,
+    private val maxUnavailableEntries: Int = DEFAULT_MAX_UNAVAILABLE_ENTRIES,
+) {
+    private data class ReadyEntry(val outcome: MathRenderOutcome.Ready, val byteSize: Long)
+
+    private val readyEntries = LinkedHashMap<MarkdownMathRenderKey, ReadyEntry>(32, 0.75f, true)
+    private val unavailableEntries = LinkedHashMap<MarkdownMathRenderKey, Unit>(16, 0.75f, true)
+    private var totalBytes: Long = 0L
+
+    @Synchronized
+    fun get(key: MarkdownMathRenderKey): MathRenderOutcome? {
+        readyEntries[key]?.let { return it.outcome }
+        if (unavailableEntries.containsKey(key)) return MathRenderOutcome.Unavailable
+        return null
+    }
+
+    @Synchronized
+    fun putReady(key: MarkdownMathRenderKey, bitmap: ImageBitmap, size: IntSize) {
+        if (size.width <= 0 || size.height <= 0) return
+        val bytes = size.width.toLong() * size.height.toLong() * 4L
+        if (bytes > maxBytes) return
+        unavailableEntries.remove(key)
+        readyEntries.remove(key)?.let { totalBytes -= it.byteSize }
+        readyEntries[key] = ReadyEntry(MathRenderOutcome.Ready(bitmap, size), bytes)
+        totalBytes += bytes
+        evictOverflow()
+    }
+
+    @Synchronized
+    fun putUnavailable(key: MarkdownMathRenderKey) {
+        readyEntries.remove(key)?.let { totalBytes -= it.byteSize }
+        unavailableEntries[key] = Unit
+        while (unavailableEntries.size > maxUnavailableEntries) {
+            val oldest = unavailableEntries.keys.firstOrNull() ?: return
+            unavailableEntries.remove(oldest)
+        }
+    }
+
+    @Synchronized
+    fun clear() {
+        readyEntries.clear()
+        unavailableEntries.clear()
+        totalBytes = 0L
+    }
+
+    private fun evictOverflow() {
+        while (readyEntries.size > maxEntries || totalBytes > maxBytes) {
+            val oldest = readyEntries.entries.firstOrNull() ?: return
+            totalBytes -= oldest.value.byteSize
+            readyEntries.remove(oldest.key)
+        }
+    }
+}
+
+/**
+ * 进程/窗口级串行共享公式渲染器：
+ * - 懒创建并复用至多 1 个 [KaTeXOffscreenDriver]；
+ * - 合并同 key 并发请求，避免重复排版；
+ * - 订阅协程全部取消时自动跳过排队项或中止当前任务；
+ * - 单任务超时从真正进入驱动执行时起算，防止排队误杀且避免坏公式卡死队列。
+ */
+internal class QueuedMathFormulaRenderer(
+    private val cache: MarkdownMathBitmapCache,
+    private val driverFactory: () -> KaTeXOffscreenDriver?,
+    private val timeoutMs: Long = DEFAULT_MATH_RENDER_TIMEOUT_MS,
+) : MathFormulaRenderer {
+
+    private class PendingEntry(
+        val request: MathRenderRequest,
+        val started: CompletableDeferred<Unit> = CompletableDeferred(),
+        val result: CompletableDeferred<MathRenderOutcome> = CompletableDeferred(),
+        var waiters: Int = 0,
+        var cancelDriver: (() -> Unit)? = null,
+    )
+
+    private val lock = Any()
+    private val queue = ArrayDeque<MarkdownMathRenderKey>()
+    private val entries = LinkedHashMap<MarkdownMathRenderKey, PendingEntry>()
+    private var activeEntry: PendingEntry? = null
+    private var driver: KaTeXOffscreenDriver? = null
+    private var driverUnavailable = false
+    private var disposed = false
+
+    override fun cached(key: MarkdownMathRenderKey): MathRenderOutcome? = cache.get(key)
+
+    override suspend fun render(request: MathRenderRequest): MathRenderOutcome {
+        cache.get(request.key)?.let { return it }
+        val entry = enqueueOrJoin(request) ?: return MathRenderOutcome.Unavailable
+        return try {
+            entry.started.await()
+            val outcome = withTimeoutOrNull(timeoutMs) { entry.result.await() }
+            if (outcome != null) {
+                outcome
+            } else {
+                handleTimeout(entry)
+                MathRenderOutcome.Unavailable
+            }
+        } finally {
+            releaseWaiter(entry)
+        }
+    }
+
+    fun dispose() {
+        val driverToDispose: KaTeXOffscreenDriver?
+        val toComplete: List<PendingEntry>
+        synchronized(lock) {
+            if (disposed) return
+            disposed = true
+            activeEntry?.cancelDriver?.invoke()
+            activeEntry = null
+            toComplete = entries.values.toList()
+            entries.clear()
+            queue.clear()
+            driverToDispose = driver
+            driver = null
+        }
+        toComplete.forEach { entry ->
+            entry.started.complete(Unit)
+            entry.result.complete(MathRenderOutcome.Unavailable)
+        }
+        runCatching { driverToDispose?.dispose() }
+    }
+
+    private fun enqueueOrJoin(request: MathRenderRequest): PendingEntry? {
+        var shouldStart = false
+        val entry: PendingEntry
+        synchronized(lock) {
+            if (disposed || driverUnavailable) return null
+            val existing = entries[request.key]
+            if (existing != null) {
+                existing.waiters++
+                return existing
+            }
+            entry = PendingEntry(request = request, waiters = 1)
+            entries[request.key] = entry
+            queue.addLast(request.key)
+            shouldStart = activeEntry == null
+        }
+        if (shouldStart) pumpNext()
+        return entry
+    }
+
+    private fun pumpNext() {
+        val next = pollNextEntry() ?: return
+        val activeDriver = ensureDriver()
+        if (activeDriver == null) {
+            failAllAsDriverUnavailable(next)
+            return
+        }
+        next.started.complete(Unit)
+        val cancel = runCatching {
+            activeDriver.render(
+                request = next.request,
+                onSuccess = { bitmap, size ->
+                    cache.putReady(next.request.key, bitmap, size)
+                    completeActive(next, MathRenderOutcome.Ready(bitmap, size))
+                },
+                onFailure = {
+                    cache.putUnavailable(next.request.key)
+                    completeActive(next, MathRenderOutcome.Unavailable)
+                },
+            )
+        }.getOrNull()
+        if (cancel == null) {
+            completeActive(next, MathRenderOutcome.Unavailable)
+            return
+        }
+        val cancelledBeforeAssign = synchronized(lock) {
+            if (next.result.isCompleted) {
+                false
+            } else if (activeEntry === next && next.waiters > 0 && !disposed) {
+                next.cancelDriver = cancel
+                false
+            } else {
+                true
+            }
+        }
+        if (cancelledBeforeAssign) cancel()
+    }
+
+    private fun pollNextEntry(): PendingEntry? = synchronized(lock) {
+        if (disposed || activeEntry != null) return null
+        while (queue.isNotEmpty()) {
+            val nextKey = queue.removeFirst()
+            val candidate = entries[nextKey] ?: continue
+            if (candidate.waiters <= 0) {
+                entries.remove(nextKey)
+                continue
+            }
+            activeEntry = candidate
+            return candidate
+        }
+        null
+    }
+
+    private fun ensureDriver(): KaTeXOffscreenDriver? {
+        synchronized(lock) {
+            if (disposed || driverUnavailable) return null
+            driver?.let { return it }
+        }
+        val created = runCatching { driverFactory() }.getOrNull()
+        synchronized(lock) {
+            if (disposed) {
+                runCatching { created?.dispose() }
+                return null
+            }
+            if (created == null) {
+                driverUnavailable = true
+                return null
+            }
+            driver = created
+            return created
+        }
+    }
+
+    private fun failAllAsDriverUnavailable(current: PendingEntry) {
+        val pending: List<PendingEntry>
+        synchronized(lock) {
+            if (activeEntry === current) activeEntry = null
+            pending = entries.values.toList()
+            entries.clear()
+            queue.clear()
+        }
+        current.started.complete(Unit)
+        current.result.complete(MathRenderOutcome.Unavailable)
+        pending.forEach { entry ->
+            entry.started.complete(Unit)
+            entry.result.complete(MathRenderOutcome.Unavailable)
+        }
+    }
+
+    private fun completeActive(entry: PendingEntry, outcome: MathRenderOutcome) {
+        val shouldPump = synchronized(lock) {
+            if (activeEntry !== entry) return
+            activeEntry = null
+            entry.cancelDriver = null
+            entries.remove(entry.request.key)
+            !disposed
+        }
+        entry.result.complete(outcome)
+        if (shouldPump) pumpNext()
+    }
+
+    private fun handleTimeout(entry: PendingEntry) {
+        val cancel: (() -> Unit)?
+        val shouldPump: Boolean
+        synchronized(lock) {
+            if (activeEntry !== entry) return
+            cancel = entry.cancelDriver
+            entry.cancelDriver = null
+            activeEntry = null
+            entries.remove(entry.request.key)
+            shouldPump = !disposed
+        }
+        cancel?.invoke()
+        entry.result.complete(MathRenderOutcome.Unavailable)
+        if (shouldPump) pumpNext()
+    }
+
+    private fun releaseWaiter(entry: PendingEntry) {
+        var cancel: (() -> Unit)? = null
+        var shouldPump = false
+        synchronized(lock) {
+            entry.waiters = (entry.waiters - 1).coerceAtLeast(0)
+            if (entry.waiters > 0 || entry.result.isCompleted) return
+            if (activeEntry === entry) {
+                cancel = entry.cancelDriver
+                entry.cancelDriver = null
+                activeEntry = null
+                entries.remove(entry.request.key)
+                shouldPump = !disposed
+            } else {
+                entries.remove(entry.request.key)
+                queue.remove(entry.request.key)
+            }
+        }
+        cancel?.invoke()
+        if (shouldPump) pumpNext()
+    }
+}

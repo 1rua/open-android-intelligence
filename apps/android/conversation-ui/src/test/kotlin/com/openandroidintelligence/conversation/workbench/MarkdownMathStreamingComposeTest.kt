@@ -1,0 +1,283 @@
+package com.openandroidintelligence.conversation.workbench
+
+import android.view.View
+import android.webkit.WebView
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.ImageBitmapConfig
+import androidx.compose.ui.graphics.colorspace.ColorSpaces
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.core.view.allViews
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+/**
+ * Seam 4：Compose 流式输出与多公式端到端行为测试。
+ * 验证未闭合公式不提前触发渲染、流式不反复重建 WebView、多公式共享单一渲染器，以及失败静默回退原文。
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class MarkdownMathStreamingComposeTest {
+
+    @get:Rule
+    val compose = createComposeRule()
+
+    @Before
+    fun setUp() {
+        MarkdownMathSizeCache.clear()
+        SharedKaTeXRendererRegistry.clearCache()
+    }
+
+    @After
+    fun tearDown() {
+        SharedKaTeXRendererRegistry.disposeAll()
+        SharedKaTeXRendererRegistry.clearCache()
+    }
+
+    @Test
+    fun streamingUnclosedBlockMathDefersRenderUntilClosedWithoutRebuildingWebView() {
+        val driver = RecordingOffscreenDriver()
+        var driverCreations = 0
+        val renderer = QueuedMathFormulaRenderer(
+            cache = MarkdownMathBitmapCache(),
+            driverFactory = {
+                driverCreations++
+                driver
+            },
+        )
+        val rawMarkdown = mutableStateOf("推导：\n\\[\nf'(\\xi)")
+        val streaming = mutableStateOf(true)
+        lateinit var root: View
+
+        compose.setContent {
+            root = LocalView.current
+            MaterialTheme {
+                CompositionLocalProvider(LocalMathFormulaRenderer provides renderer) {
+                    val blocks = MarkdownParser.parse(rawMarkdown.value)
+                    MarkdownDocumentView(blocks = blocks, isStreaming = streaming.value)
+                }
+            }
+        }
+
+        // 流式逐段增长，公式尚未闭合：绝不创建渲染驱动，也不提交 KaTeX 渲染
+        val partialSteps = listOf(
+            "推导：\n\\[\nf'(\\xi) = ",
+            "推导：\n\\[\nf'(\\xi) = \\frac{f(b)",
+            "推导：\n\\[\nf'(\\xi) = \\frac{f(b)-f(a)}{b-a}",
+        )
+        partialSteps.forEach { partial ->
+            compose.runOnIdle { rawMarkdown.value = partial }
+            compose.waitForIdle()
+            assertEquals("未闭合公式流式增量期间不得创建渲染驱动", 0, driverCreations)
+            assertEquals("未闭合公式流式增量期间不得触发公式渲染", 0, driver.renderedLatex.size)
+            compose.onNodeWithTag(MARKDOWN_MATH_FALLBACK_TAG).assertExists()
+        }
+
+        // 公式闭合后触发 1 次渲染并切换为渲染图像
+        compose.runOnIdle {
+            rawMarkdown.value = "推导：\n\\[\nf'(\\xi) = \\frac{f(b)-f(a)}{b-a}\n\\]"
+            streaming.value = false
+        }
+        compose.waitForIdle()
+
+        assertEquals("闭合后应仅创建 1 次共享驱动", 1, driverCreations)
+        assertEquals(listOf("f'(\\xi) = \\frac{f(b)-f(a)}{b-a}"), driver.renderedLatex)
+        compose.onNodeWithTag(MARKDOWN_MATH_RENDERED_TAG).assertExists()
+        compose.runOnIdle {
+            assertEquals("注入渲染器时视图树不应挂载公式 WebView", 0, root.rootView.allViews.filterIsInstance<WebView>().count())
+        }
+    }
+
+    @Test
+    fun messageWithManyLatexFormulasSharesSingleOffscreenRendererWithoutMountingManyWebViews() {
+        val driver = RecordingOffscreenDriver()
+        var driverCreations = 0
+        val renderer = QueuedMathFormulaRenderer(
+            cache = MarkdownMathBitmapCache(),
+            driverFactory = {
+                driverCreations++
+                driver
+            },
+        )
+        val markdown = """
+            设 \(f(x)\) 在 \([a, b]\) 上连续，在 \((a, b)\) 内可导，则存在 \(\xi \in (a, b)\) 使 \(f'(\xi)\) 满足：
+
+            \[ f'(\xi) = \frac{f(b) - f(a)}{b - a}. \]
+
+            重复引用 \(f(x)\) 与 \(\xi \in (a, b)\)，以及 \(g(x)\)、\(h(x)\)、\(a < \xi < b\) 与：
+
+            \[ \int_a^b f'(x)\,dx = f(b) - f(a) \]
+        """.trimIndent()
+        lateinit var root: View
+
+        compose.setContent {
+            root = LocalView.current
+            MaterialTheme {
+                CompositionLocalProvider(LocalMathFormulaRenderer provides renderer) {
+                    MarkdownDocumentView(blocks = MarkdownParser.parse(markdown), isStreaming = false)
+                }
+            }
+        }
+        compose.waitForIdle()
+
+        assertEquals("整条含 12 个公式的消息只能创建 1 次底层渲染驱动", 1, driverCreations)
+        assertEquals("12 个公式含 2 个重复行内公式，应命中缓存/合并仅渲染 10 个唯一公式", 10, driver.renderedLatex.size)
+        compose.onAllNodesWithTag(MARKDOWN_MATH_INLINE_TAG, useUnmergedTree = true).assertCountEquals(10)
+        compose.onAllNodesWithTag(MARKDOWN_MATH_RENDERED_TAG, useUnmergedTree = true).assertCountEquals(2)
+        compose.runOnIdle {
+            assertEquals("Compose 视图树中不得为每个公式挂载独立 WebView", 0, root.allViews.filterIsInstance<WebView>().count())
+        }
+    }
+
+    @Test
+    fun rapidStreamingUpdatesToClosedBlockMathAreDebouncedIntoSingleRender() {
+        val driver = RecordingOffscreenDriver()
+        var driverCreations = 0
+        val renderer = QueuedMathFormulaRenderer(
+            cache = MarkdownMathBitmapCache(),
+            driverFactory = {
+                driverCreations++
+                driver
+            },
+        )
+        val latex = mutableStateOf("x")
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            MaterialTheme {
+                CompositionLocalProvider(LocalMathFormulaRenderer provides renderer) {
+                    MarkdownMathBlock(latex = latex.value, isStreaming = true, isComplete = true)
+                }
+            }
+        }
+        listOf("x + 1", "x + 1 + 2", "x + 1 + 2 + 3").forEach { next ->
+            compose.mainClock.advanceTimeBy(40L)
+            compose.runOnIdle { latex.value = next }
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
+        }
+        assertEquals("防抖窗口内高频变化不应立即触发渲染", 0, driver.renderedLatex.size)
+
+        compose.mainClock.advanceTimeBy(200L)
+        compose.waitForIdle()
+
+        assertEquals("防抖稳定后只应创建 1 次驱动", 1, driverCreations)
+        assertEquals("高频更新合并为最终一次渲染", listOf("x + 1 + 2 + 3"), driver.renderedLatex)
+        compose.onNodeWithTag(MARKDOWN_MATH_RENDERED_TAG).assertExists()
+    }
+
+    @Test
+    fun defaultAndroidRendererMountsAtMostOneSharedWebViewForManyFormulas() {
+        val markdown = "多项公式：\\(f(x)\\)、\\(g(x)\\)、\\(h(x)\\)、\\(a+b\\)、\\(c+d\\) 与：\n\n\\[ E = mc^2 \\]"
+        lateinit var root: View
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            root = LocalView.current
+            MaterialTheme {
+                MarkdownDocumentView(blocks = MarkdownParser.parse(markdown), isStreaming = false)
+            }
+        }
+        repeat(3) { compose.mainClock.advanceTimeByFrame() }
+        compose.waitForIdle()
+
+        compose.runOnIdle {
+            val webViewCount = root.rootView.allViews.filterIsInstance<WebView>().count()
+            assertTrue("整窗口内共享 WebView 数量不得超过 1，实际 $webViewCount", webViewCount <= 1)
+        }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun firstInlineFormulaFailureFallsBackSilentlyWhileSecondFormulaRendersNormally() {
+        val driver = RecordingOffscreenDriver(failingLatex = setOf("\\bad"))
+        val renderer = QueuedMathFormulaRenderer(
+            cache = MarkdownMathBitmapCache(),
+            driverFactory = { driver },
+        )
+        val markdown = "正文 \\(\\bad\\) 和 \\(y^2\\) 结尾"
+        val expectedText = "正文 \\bad 和 y^2 结尾"
+
+        compose.setContent {
+            MaterialTheme {
+                CompositionLocalProvider(LocalMathFormulaRenderer provides renderer) {
+                    MarkdownInlineText(markdown, defaultMarkdownColors(), modifier = Modifier.width(240.dp))
+                }
+            }
+        }
+        compose.waitForIdle()
+
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText(expectedText, useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        val layout = layouts.single()
+
+        assertEquals("只有成功的第二个公式占用内联图像占位", 1, layout.layoutInput.placeholders.size)
+        assertEquals(expectedText.indexOf("y^2"), layout.layoutInput.placeholders.single().start)
+        assertTrue(requireNotNull(layout.placeholderRects.single()).width > 0f)
+        compose.onAllNodesWithTag(MARKDOWN_MATH_INLINE_TAG, useUnmergedTree = true).assertCountEquals(1)
+        compose.onNodeWithText("公式渲染不可用", useUnmergedTree = true).assertDoesNotExist()
+        assertFalse(layout.hasVisualOverflow)
+    }
+
+    private class RecordingOffscreenDriver(
+        private val failingLatex: Set<String> = emptySet(),
+    ) : KaTeXOffscreenDriver {
+        val renderedLatex = mutableListOf<String>()
+
+        override fun render(
+            request: MathRenderRequest,
+            onSuccess: (ImageBitmap, IntSize) -> Unit,
+            onFailure: () -> Unit,
+        ): () -> Unit {
+            renderedLatex += request.key.latex
+            if (request.key.latex in failingLatex) {
+                onFailure()
+            } else {
+                onSuccess(fakeBitmap(36, 22), IntSize(36, 22))
+            }
+            return {}
+        }
+
+        override fun dispose() = Unit
+
+        private fun fakeBitmap(width: Int, height: Int): ImageBitmap = object : ImageBitmap {
+            override val width: Int = width
+            override val height: Int = height
+            override val config = ImageBitmapConfig.Argb8888
+            override val colorSpace = ColorSpaces.Srgb
+            override val hasAlpha: Boolean = true
+            override fun readPixels(
+                buffer: IntArray,
+                startX: Int,
+                startY: Int,
+                width: Int,
+                height: Int,
+                bufferOffset: Int,
+                stride: Int,
+            ) = Unit
+            override fun prepareToDraw() = Unit
+        }
+    }
+}

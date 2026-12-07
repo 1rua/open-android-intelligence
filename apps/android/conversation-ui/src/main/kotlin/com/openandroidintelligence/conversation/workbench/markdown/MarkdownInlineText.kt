@@ -51,8 +51,6 @@ fun MarkdownInlineText(
     overflow: TextOverflow = TextOverflow.Clip,
     onLinkClick: ((String) -> Unit)? = null,
 ) {
-    val context = LocalContext.current
-    val uriHandler = LocalUriHandler.current
     // 正文以当前叶节点为准；来源图只能定位相同文字，不能把补齐的空单元格替换成整块原文。
     // 无匹配来源时保留空映射，避免从消息开头伪造光标、渐入和触觉范围。
     val source = LocalMarkdownLeafSource.current?.takeIf { it.text == text }
@@ -65,26 +63,13 @@ fun MarkdownInlineText(
     }
     val laidOutText = laidOutSource?.text ?: text
 
-    // 默认行为：交给系统处理（浏览器 / 邮件 / 电话），失败时给用户一个明确提示而不是静默无响应。
-    val linkHandler: (String) -> Unit = remember(uriHandler, onLinkClick, context) {
-        onLinkClick ?: { url: String ->
-            runCatching { uriHandler.openUri(url) }.onFailure {
-                Toast.makeText(context, "无法打开链接", Toast.LENGTH_SHORT).show()
-            }
-            Unit
-        }
-    }
-
+    val linkHandler = rememberMarkdownLinkHandler(onLinkClick)
     val result = remember(laidOutText, colors, linkHandler) {
         buildMarkdownInline(laidOutText, colors, linkHandler)
     }
-
-    val effectiveFontSize = when {
-        fontSize.isSpecified -> fontSize
-        style.fontSize.isSpecified -> style.fontSize
-        else -> 16.sp
-    }
-    val (annotated, inlineContent) = inlineMathPresentation(result, laidOutSource, effectiveFontSize)
+    val effectiveFontSize = resolveInlineFontSize(fontSize, style)
+    val effectiveColor = if (color != Color.Unspecified) color else MaterialTheme.colorScheme.onSurface
+    val (annotated, inlineContent) = inlineMathPresentation(result, laidOutSource, effectiveFontSize, effectiveColor)
     val sourceOffsets = remember(result, laidOutSource, inlineContent.keys) {
         val embeddedMath = result.inlineMath.filter { it.id in inlineContent }
         sourceOffsetsFor(result.copy(inlineMath = embeddedMath), laidOutSource)
@@ -115,20 +100,40 @@ fun MarkdownInlineText(
 
 
 @Composable
+private fun rememberMarkdownLinkHandler(onLinkClick: ((String) -> Unit)?): (String) -> Unit {
+    val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
+    return remember(uriHandler, onLinkClick, context) {
+        onLinkClick ?: { url: String ->
+            runCatching { uriHandler.openUri(url) }.onFailure {
+                Toast.makeText(context, "无法打开链接", Toast.LENGTH_SHORT).show()
+            }
+            Unit
+        }
+    }
+}
+
+private fun resolveInlineFontSize(fontSize: TextUnit, style: TextStyle): TextUnit = when {
+    fontSize.isSpecified -> fontSize
+    style.fontSize.isSpecified -> style.fontSize
+    else -> 16.sp
+}
+
+@Composable
 private fun inlineMathPresentation(
     result: MarkdownInlineResult,
     source: MarkdownSourceText?,
     fontSize: TextUnit,
+    textColor: Color,
 ): Pair<AnnotatedString, Map<String, InlineTextContent>> {
     if (result.inlineMath.isEmpty()) return result.annotated to emptyMap()
     val density = LocalDensity.current
-    val color = MaterialTheme.colorScheme.onSurface
     val content = mutableMapOf<String, InlineTextContent>()
     for (span in result.inlineMath) {
-        val math = key(span.id, span.latex) { rememberInlineMath(span.latex, fontSize) } ?: continue
+        val math = key(span.id, span.latex) { rememberInlineMath(span.latex, fontSize, textColor) } ?: continue
         content[span.id] = inlineMathContent(math, density, inlineMathSource(result, span, source))
     }
-    val style = SpanStyle(color = color, fontFamily = FontFamily.Monospace, fontSize = fontSize)
+    val style = SpanStyle(color = textColor, fontFamily = FontFamily.Monospace, fontSize = fontSize)
     val text = remember(result, content.keys, style) { inlineMathFallbackText(result, content.keys, style) }
     return text to content
 }

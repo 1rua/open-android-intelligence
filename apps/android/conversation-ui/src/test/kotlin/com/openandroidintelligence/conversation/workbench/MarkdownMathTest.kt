@@ -6,8 +6,11 @@ import android.webkit.WebView
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.ImageBitmapConfig
+import androidx.compose.ui.graphics.colorspace.ColorSpaces
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
@@ -21,18 +24,17 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.core.view.allViews
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.Implementation
@@ -305,6 +307,18 @@ class MarkdownMathComposeTest {
     @get:Rule
     val compose = createComposeRule()
 
+    @Before
+    fun resetSharedRendererBefore() {
+        MarkdownMathSizeCache.clear()
+        SharedKaTeXRendererRegistry.clearCache()
+    }
+
+    @After
+    fun resetSharedRendererAfter() {
+        SharedKaTeXRendererRegistry.disposeAll()
+        SharedKaTeXRendererRegistry.clearCache()
+    }
+
     @Test
     fun 行间公式超时后只显示源码() {
         val latex = "\\int_0^1 x^2\\,\\mathrm{d}x"
@@ -342,52 +356,55 @@ class MarkdownMathComposeTest {
 
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun 同段首个行内公式失败后第二个公式仍使用原有WebView() {
+    fun 同段首个行内公式失败后第二个公式仍正常渲染且不挂载多WebView() {
         val markdown = "正文 \$x^2\$ 和 \$y^2\$ 结尾"
         val paragraph = "正文 x^2 和 y^2 结尾"
+        val renderer = object : MathFormulaRenderer {
+            override fun cached(key: MarkdownMathRenderKey): MathRenderOutcome? = null
+            override suspend fun render(request: MathRenderRequest): MathRenderOutcome =
+                if (request.key.latex == "x^2") {
+                    MathRenderOutcome.Unavailable
+                } else {
+                    MathRenderOutcome.Ready(stubBitmap(24, 18), IntSize(24, 18))
+                }
+        }
         lateinit var root: View
-        compose.mainClock.autoAdvance = false
         compose.setContent {
             root = LocalView.current
-            MaterialTheme { MarkdownInlineText(markdown, defaultMarkdownColors()) }
+            MaterialTheme {
+                CompositionLocalProvider(LocalMathFormulaRenderer provides renderer) {
+                    MarkdownInlineText(markdown, defaultMarkdownColors())
+                }
+            }
         }
-        val formulas = compose.onAllNodesWithTag(MARKDOWN_MATH_INLINE_TAG, useUnmergedTree = true)
-        formulas.assertCountEquals(2)
-        val (first, second) = compose.runOnIdle {
-            val views = root.allViews.filterIsInstance<WebView>().toList()
-            val first = views.single { "x^2" in shadowOf(it).lastLoadDataWithBaseURL.data }
-            val second = views.single { "y^2" in shadowOf(it).lastLoadDataWithBaseURL.data }
-            first to second
-        }
-        val before = formulaParagraphLayout(paragraph).placeholderRects[1]
-        compose.runOnIdle {
-            requireNotNull(shadowOf(second).lastEvaluatedJavascriptCallback).onReceiveValue("\"12,18,12,18,0\"")
-            Snapshot.sendApplyNotifications()
-        }
-        compose.mainClock.advanceTimeBy(128L)
-        compose.waitForIdle()
-        val measured = formulaParagraphLayout(paragraph)
-        assertEquals(2, measured.layoutInput.placeholders.size)
-        val initialWidth = requireNotNull(before).width
-        val measuredWidth = requireNotNull(measured.placeholderRects[1]).width
-        assertTrue("第二个公式的测量宽度应小于占位估算 $initialWidth，实际 $measuredWidth", measuredWidth < initialWidth)
-
-        compose.runOnIdle {
-            requireNotNull(shadowOf(first).lastEvaluatedJavascriptCallback).onReceiveValue("\"0,0,0,0,1\"")
-            Snapshot.sendApplyNotifications()
-        }
-        compose.mainClock.advanceTimeBy(128L)
         compose.waitForIdle()
 
         val layout = formulaParagraphLayout(paragraph)
         assertEquals(1, layout.layoutInput.placeholders.size)
         assertEquals(paragraph.indexOf("y^2"), layout.layoutInput.placeholders.single().start)
         assertTrue(requireNotNull(layout.placeholderRects.single()).width > 0f)
+        compose.onAllNodesWithTag(MARKDOWN_MATH_INLINE_TAG, useUnmergedTree = true).assertCountEquals(1)
         compose.runOnIdle {
-            assertSame(second, root.allViews.filterIsInstance<WebView>().single())
-            assertTrue(shadowOf(first).wasDestroyCalled())
-            assertFalse(shadowOf(second).wasDestroyCalled())
+            assertEquals(0, root.allViews.filterIsInstance<WebView>().count())
         }
+    }
+
+    private fun stubBitmap(width: Int, height: Int): ImageBitmap = object : ImageBitmap {
+        override val width: Int = width
+        override val height: Int = height
+        override val config = ImageBitmapConfig.Argb8888
+        override val colorSpace = ColorSpaces.Srgb
+        override val hasAlpha: Boolean = true
+        override fun readPixels(
+            buffer: IntArray,
+            startX: Int,
+            startY: Int,
+            width: Int,
+            height: Int,
+            bufferOffset: Int,
+            stride: Int,
+        ) = Unit
+        override fun prepareToDraw() = Unit
     }
 
     private fun formulaParagraphLayout(paragraph: String): TextLayoutResult {
