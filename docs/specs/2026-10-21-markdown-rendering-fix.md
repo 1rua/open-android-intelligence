@@ -48,7 +48,7 @@ authorization: 2026-10-21 用户直接要求修复移动端对话 Markdown 渲�
   列表、代码块，从而支持任意层级递归。
 - `MarkdownListItem` 增加 `level`、`taskState`、`number`；`taskState = NONE/UNCHECKED/CHECKED`，
   有序列表的 `number` 由解析器按层级计数，不在视图层猜。
-- 新增 `TimelineBlock.MathBlock(latex)`；`TableAlignment` 独立成枚举。
+- 新增 `TimelineBlock.MathBlock(latex, isComplete)`；`TableAlignment` 独立成枚举。
 
 ### 3.2 列表与引用（`markdown/MarkdownParser.kt`）
 
@@ -58,12 +58,11 @@ authorization: 2026-10-21 用户直接要求修复移动端对话 Markdown 渲�
 - **有序编号**：按层级维护计数器，出现更浅层级时重置更深层级，`1.` 可续写也可重复。
 - **引用递归**：逐行剥掉一层 `>` 后重新走「块解析」，因此 `>>` 天然得到两层 `Blockquote`，
   代码围栏在引用里也能正确闭合（围栏正则按行锚定，不会被外层提前吞掉）。
-- **解析必须前进**：`$$` 内容为空（例如单独一行 `$$`）时按普通段落消费，绝不让游标停滞；
-  闭合后还有正文的 `$$x$$ tail` 降级为行内公式，不会吞掉后续标题。
+- **解析必须前进**：`$$` / `\[` 内容为空（例如单独一行 `$$` 或 `\[`）时按普通段落消费，绝不让游标停滞；
+  闭合后还有正文的 `$$x$$ tail` / `\[x\] tail` 降级为行内公式，不会吞掉后续标题；`\[链接](url)` 等合法方括号转义与 `\\]` 不误判为块级公式。
 - **深度预算**：引用递归最多 8 层，超出部分去掉剩余 `>` 后扁平化为段落，避免超长 `>>>>…`
   打爆调用栈；Compose 视图递归因此也有上界。
-- 流式输出时未闭合的 `$$` 有稳定中间态：若已累积到非空公式体则立即按 `MathBlock` 渲染，
-  只有空体（单独 `$$`）或闭合后还带正文时才退回普通段落；围栏代码与引用同理，不会吞掉整段正文。
+- 流式输出时未闭合的 `$$` / `\[` 标记为 `MathBlock(latex, isComplete = false)`：保留块级结构且不暴露原始定界符，但在流式未闭合期间仅轻量展示等宽原文，闭合或流式结束后才提交 KaTeX 渲染；围栏代码与引用同理，不会吞掉整段正文。
 
 ### 3.3 行内解析（`markdown/MarkdownInline.kt`）
 
@@ -74,8 +73,8 @@ authorization: 2026-10-21 用户直接要求修复移动端对话 Markdown 渲�
   `pointerInput` 命中逻辑；回调在语言层注入，测试可断言。
 - **自动链接**：`<https://…>`、`<user@example.com>`（转 `mailto:`）与裸 `https://…` 都识别；
   裸链尾部的中文标点、右括号会被裁掉（`，。；：！？、）》】` 等）。
-- **数学占位**：`$…$`、`$$…$$` 生成 `MarkdownInlineMathSpan(id, latex)`，正文里替换为
-  inline content 占位；货币写法 `$5`、`$10` 不误判（未闭合或纯数字不进入公式）。
+- **数学占位**：`$…$`、`$$…$$`、`\(...\)`、行内 `\[...\]` 生成 `MarkdownInlineMathSpan(id, latex)`，正文里替换为
+  inline content 占位；货币写法 `$5`、`$10`、孤立反斜杠转义与 `\\(x\\)` 不误判，代码块与行内代码完全隔离，强调标记扫描视行内公式为不可穿透原子。
 - **安全 HTML 白名单**：`a/strong/b/em/i/u/s/del/strike/code/kbd/mark/small/sub/sup/br/span`，
   逐标签映射样式；`<a href>` 走同一套链接校验；`<script>`、`<img>` 等不在白名单一律按文本显示。
 - **实体解码**：命名实体（`&nbsp; &amp; &lt; &gt; &quot; &copy;` 等）与数字实体统一解码，
@@ -104,25 +103,19 @@ authorization: 2026-10-21 用户直接要求修复移动端对话 Markdown 渲�
 `MarkdownBlockquoteView` 递归渲染，左侧竖线透明度随层级 `0.85 - depth*0.18` 递减，内容逐级内缩；
 引用内段落使用 `onSurfaceVariant` + 斜体，和正文区分但不抢注意力。
 
-### 4.4 数学公式（新增 `markdown/MarkdownMath.kt` + `assets/katex/`）
+### 4.4 数学公式（`markdown/MarkdownMath*.kt` + `assets/katex/`）
 
 - **离线 KaTeX 0.16.22**（MIT）：`katex.min.js`、`katex.min.css`、20 个 woff2、LICENSE、
   带逐文件 SHA256 的 README，共约 548 KiB；`loadDataWithBaseURL("file:///android_asset/katex/", …)`。
   应用启动时按进程隔离 WebView 数据目录，主进程使用默认目录。
+- **单实例复用离屏渲染与位图缓存**：同一窗口（主会话、气泡会话、数字助手浮层）至多创建并复用 **1 个** 离屏 `WebView`（只加载一次离线壳页面，后续通过 JS `window.__oaiRenderMath` 原地重排并通过 `postVisualStateCallback` 抓取透明背景 `ImageBitmap` + 像素非空自检），进程内维护条数与像素字节双上限的 LRU 缓存（最多 128 条 / 12 MiB）并合并同 key 并发请求；列表视图树统一使用 Compose 原生 `Image` 绘制（块级窄公式居中、超宽公式走原生 `horizontalScroll`），避免列表中同时挂载十几个独立 `WebView` 阻塞主线程与远程心跳。
+- **流式防抖与未闭合轻占位**：未闭合块级公式（`isStreaming && !isComplete`）与未闭合行内公式零 WebView 渲染开销，先轻量展示原文；流式期间高频变更通过防抖合并，窗口脱离时自动销毁共享 `WebView`。
 - **安全**：`blockNetworkLoads=true`、`allowFileAccess=false`、`allowContentAccess=false`、
   `allowFileAccessFromFileURLs=false`、`allowUniversalAccessFromFileURLs=false`（assets 在关闭
   文件访问后仍可读）、全部 URL 跳转拦截、不注册 `JavascriptInterface`、`trust` 回调一律拒绝外部访问；
   LaTeX 源码经 JS 字符串转义后注入。
-- **尺寸协议**：Kotlin 用 `evaluateJavascript` 主动测量，页面回传
-  `nw,nh,sw,sh,failed`；字体加载完成后（`document.fonts.ready`）再测一次。
-  行内占位用 `InlineTextContent`，块级用 40dp 起占位，实测后精确回填；尺寸缓存 LRU 256。
-- **单位约定**：WebView 必须 `useWideViewPort=true` 让 `initial-scale=1` 生效，此时
-  1 CSS px = 1dp；`buildKaTeXHtml` 收 CSS px（= 物理 px / density），测量结果乘 density 得物理 px。
-  关闭 wide viewport 会让页面被整体缩到 1/density（实测 0.381），公式比正文小一半以上。
-- **深浅色**：公式颜色取 `MaterialTheme.colorScheme.onSurface`，背景透明；
-  主题变化时重建 WebView，尺寸缓存不失效。
-- **失败兜底**：WebView 创建失败、KaTeX 初始化或排版失败、4 秒内测不到尺寸时，直接显示等宽 LaTeX 原文。
-  行内公式收回公式占位，源码随正文换行。
+- **深浅色**：缓存键包含前景色与密度，深浅色切换时复用同一共享 `WebView` 按新配色重排并缓存，不销毁重建 `WebView`。
+- **失败兜底**：WebView 创建失败、KaTeX 初始化或排版失败、4 秒内未完成或离屏抓图为空时，静默展示等宽 LaTeX 原文，不显示任何报错文案；行内公式源码随正文自然换行。
 
 ### 4.5 单条消息复制（`workbench/MessageTimeline.kt`）
 
@@ -161,8 +154,7 @@ authorization: 2026-10-21 用户直接要求修复移动端对话 Markdown 渲�
    Compose `PlaceholderSpan` 内部的线性换算并不互逆；在 `fontScale` 很大时，公式占位可能比实际
    内容偏大，表现为多余空白或提前换行。行内公式的**内容**始终由 WebView 实测尺寸决定，不会被裁剪；
    后续可改用与正文像素字号一致的 `em` 占位或等待 Compose 上游修复。
-2. **每个公式一个 WebView**：行内公式各建一个 WebView，一条消息含十几个公式时创建成本叠加。
-   当前只按可见组合创建、离开即销毁，并缓存尺寸；后续可评估共享离屏渲染或位图缓存。
+2. **共享离屏渲染与位图缓存（2026-12 已优化）**：已从「每公式一个 WebView」重构为窗口级单实例复用离屏 `WebView` + 进程级轻量 `ImageBitmap` LRU 缓存，消除多公式并发挂载与流式逐字重建 `WebView` 引发的卡顿。
 3. **任务项读屏语义**：复选框是 Compose 图标 + `contentDescription`，TalkBack 能读出完成状态，
    但 uiautomator 里 `checkable=false`；后续可给整行加 `stateDescription`/`toggleable` 语义。
 4. **键帽与高亮视觉**：`<kbd>` 与 `<mark>` 目前底色接近，后续可给键帽加圆角描边以区分。

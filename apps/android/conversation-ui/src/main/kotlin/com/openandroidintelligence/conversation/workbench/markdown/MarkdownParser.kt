@@ -450,152 +450,174 @@ private const val MaxBlockquoteDepth = 8
     ): List<TimelineBlock> {
         val lines = text.lines()
         val sourceLines = source?.lines()
-        fun sourceRange(start: Int, end: Int) = sourceLines?.subList(start, end)?.let(MarkdownSourceText::join)
         val blocks = mutableListOf<TimelineBlock>()
         var lineIndex = 0
-
         while (lineIndex < lines.size) {
-            val line = lines[lineIndex]
-            val blockStart = lineIndex
-
-            // 跳过空行
-            if (line.isBlank()) {
+            if (lines[lineIndex].isBlank()) {
                 lineIndex++
                 continue
             }
-
-            // 1. 分割线
-            if (thematicBreakRegex.matches(line)) {
-                blocks.add(record(trace, TimelineBlock.ThematicBreak, sourceLines?.get(lineIndex), emptyList()))
-                lineIndex++
-                continue
-            }
-
-            // 2. 标题
-            val headingMatch = headingRegex.matchEntire(line)
-            if (headingMatch != null) {
-                val level = headingMatch.groupValues[1].length
-                val title = headingMatch.groupValues[2].trim()
-                blocks.add(record(trace, TimelineBlock.Heading(level, title), sourceLines?.get(lineIndex),
-                    sourceLines?.get(lineIndex)?.slice(headingMatch.groups[2]!!.range.first, headingMatch.groups[2]!!.range.last + 1)?.trim()?.let(::listOf).orEmpty()))
-                lineIndex++
-                continue
-            }
-
-            // 3. 块级数学公式 $$ ... $$
-            val mathBlock = parseMathBlock(lines, lineIndex)
-            if (mathBlock != null) {
-                val mathSource = sourceRange(lineIndex, mathBlock.nextLine)
-                val raw = mathSource?.trim()
-                val content = raw?.slice(2, if (raw.text.endsWith("$$")) raw.text.length - 2 else raw.text.length)?.trim()
-                blocks.add(record(trace, mathBlock.block, mathSource, content?.let(::listOf).orEmpty(),
-                    closed = raw?.text?.endsWith("$$") ?: true))
-                lineIndex = mathBlock.nextLine
-                continue
-            }
-            // `$$` 开头但未形成合法公式（例如仅有 `$$`、或闭合后还有正文）：
-            // 必须按段落消费当前行，否则外层循环不会推进，组合期会死循环。
-            if (line.trim().startsWith("$$")) {
-                val paragraphLines = mutableListOf(line)
-                lineIndex++
-                while (lineIndex < lines.size &&
-                    lines[lineIndex].isNotBlank() &&
-                    !startsStructuralBlock(lines, lineIndex)
-                ) {
-                    paragraphLines.add(lines[lineIndex])
-                    lineIndex++
-                }
-                blocks.add(record(trace, TimelineBlock.Paragraph(paragraphLines.joinToString("\n")), sourceRange(blockStart, lineIndex)))
-                continue
-            }
-
-            // 4. 表格检测
-            if (line.contains("|") && lineIndex + 1 < lines.size && isTableSeparatorRow(lines[lineIndex + 1])) {
-                val headers = parseTableCells(line)
-                val cellSources = sourceLines?.get(lineIndex)?.let(::tableCellSources)?.toMutableList()
-                val separatorCells = parseTableCells(lines[lineIndex + 1])
-                val alignments = separatorCells.map { cell ->
-                    val trimmed = cell.trim()
-                    when {
-                        trimmed.startsWith(":") && trimmed.endsWith(":") -> TableAlignment.CENTER
-                        trimmed.endsWith(":") -> TableAlignment.RIGHT
-                        else -> TableAlignment.LEFT
-                    }
-                }
-                lineIndex += 2
-                val rows = mutableListOf<List<String>>()
-                while (lineIndex < lines.size && lines[lineIndex].isNotBlank() && lines[lineIndex].contains("|")) {
-                    rows.add(parseTableCells(lines[lineIndex]))
-                    sourceLines?.get(lineIndex)?.let(::tableCellSources)?.let { cellSources?.addAll(it) }
-                    lineIndex++
-                }
-                blocks.add(record(trace, TimelineBlock.Table(headers, alignments, rows), sourceRange(blockStart, lineIndex), cellSources.orEmpty()))
-                continue
-            }
-
-            // 5. 引用块：剥掉一层 `>` 后递归解析，嵌套引用自然形成 Blockquote(Blockquote(...))
-            if (isBlockquoteLine(line)) {
-                val quoteLines = mutableListOf<String>()
-                val quoteSources = mutableListOf<MarkdownSourceText>()
-                val atDepthLimit = quoteDepth >= MaxBlockquoteDepth
-                while (lineIndex < lines.size && isBlockquoteLine(lines[lineIndex])) {
-                    val stripped = if (atDepthLimit) {
-                        stripAllBlockquoteMarkers(lines[lineIndex])
-                    } else {
-                        stripBlockquoteMarker(lines[lineIndex])
-                    }
-                    quoteLines.add(stripped)
-                    sourceLines?.get(lineIndex)?.let { raw -> quoteSources.add(raw.slice(raw.text.length - stripped.length)) }
-                    lineIndex++
-                }
-                val innerText = quoteLines.joinToString("\n")
-                val innerSource = quoteSources.takeIf { source != null }?.let(MarkdownSourceText::join)
-                if (innerText.isNotBlank()) {
-                    if (atDepthLimit) {
-                        // 超出深度预算：保留内容但停止递归，避免无限嵌套与栈溢出
-                        blocks.add(record(trace, TimelineBlock.Paragraph(innerText.trim()), innerSource?.trim()))
-                    } else {
-                        val innerBlocks = parseContentWithCodeBlocks(
-                            innerText,
-                            quoteDepth + 1,
-                            recognizeToolCalls = recognizeToolCalls,
-                            trace = trace,
-                            source = innerSource,
-                        )
-                        if (innerBlocks.isNotEmpty()) {
-                            blocks.add(record(trace, TimelineBlock.Blockquote(innerBlocks), sourceRange(blockStart, lineIndex), emptyList()))
-                        }
-                    }
-                }
-                continue
-            }
-
-            // 6. 列表：一次收集整个列表（含嵌套项），层级与任务标记在解析阶段定好
-            val listBlock = parseListBlock(lines, lineIndex, sourceLines)
-            if (listBlock != null) {
-                blocks.add(record(trace, listBlock.block, sourceRange(blockStart, listBlock.nextLine), listBlock.sources))
-                lineIndex = listBlock.nextLine
-                continue
-            }
-
-            // 7. 普通段落：收集连续非空非结构行
-            val paragraphLines = mutableListOf<String>()
-            while (lineIndex < lines.size) {
-                val current = lines[lineIndex]
-                if (current.isBlank()) break
-                // 如果遇到新的结构开始，中断段落
-                if (startsStructuralBlock(lines, lineIndex)) {
-                    break
-                }
-                paragraphLines.add(current)
-                lineIndex++
-            }
-            if (paragraphLines.isNotEmpty()) {
-                blocks.add(record(trace, TimelineBlock.Paragraph(paragraphLines.joinToString("\n")), sourceRange(blockStart, lineIndex)))
-            }
+            lineIndex = consumeNextNonCodeBlock(
+                lines, sourceLines, lineIndex, quoteDepth, recognizeToolCalls, trace, source, blocks,
+            )
         }
-
         return blocks
+    }
+
+    private fun consumeNextNonCodeBlock(
+        lines: List<String>,
+        sourceLines: List<MarkdownSourceText>?,
+        lineIndex: Int,
+        quoteDepth: Int,
+        recognizeToolCalls: Boolean,
+        trace: MarkdownParseTrace?,
+        source: MarkdownSourceText?,
+        blocks: MutableList<TimelineBlock>,
+    ): Int {
+        consumeSingleLineStructuralBlock(lines[lineIndex], sourceLines?.get(lineIndex), trace, blocks)?.let {
+            return lineIndex + 1
+        }
+        consumeMathOrFallbackBlock(lines, sourceLines, lineIndex, trace, blocks)?.let { return it }
+        consumeTableBlock(lines, sourceLines, lineIndex, trace, blocks)?.let { return it }
+        if (isBlockquoteLine(lines[lineIndex])) {
+            return consumeBlockquoteBlock(lines, sourceLines, lineIndex, quoteDepth, recognizeToolCalls, trace, source, blocks)
+        }
+        val listBlock = parseListBlock(lines, lineIndex, sourceLines)
+        if (listBlock != null) {
+            blocks.add(record(trace, listBlock.block, sliceSourceRange(sourceLines, lineIndex, listBlock.nextLine), listBlock.sources))
+            return listBlock.nextLine
+        }
+        return consumeParagraphBlock(lines, sourceLines, lineIndex, trace, blocks, consumeFirstLine = false)
+    }
+
+    private fun sliceSourceRange(sourceLines: List<MarkdownSourceText>?, start: Int, end: Int): MarkdownSourceText? =
+        sourceLines?.subList(start, end)?.let(MarkdownSourceText::join)
+
+    private fun consumeSingleLineStructuralBlock(
+        line: String,
+        lineSource: MarkdownSourceText?,
+        trace: MarkdownParseTrace?,
+        blocks: MutableList<TimelineBlock>,
+    ): Unit? {
+        if (thematicBreakRegex.matches(line)) {
+            blocks.add(record(trace, TimelineBlock.ThematicBreak, lineSource, emptyList()))
+            return Unit
+        }
+        val headingMatch = headingRegex.matchEntire(line) ?: return null
+        val level = headingMatch.groupValues[1].length
+        val title = headingMatch.groupValues[2].trim()
+        val titleSource = lineSource?.slice(headingMatch.groups[2]!!.range.first, headingMatch.groups[2]!!.range.last + 1)?.trim()
+        blocks.add(record(trace, TimelineBlock.Heading(level, title), lineSource, titleSource?.let(::listOf).orEmpty()))
+        return Unit
+    }
+
+    private fun consumeMathOrFallbackBlock(
+        lines: List<String>,
+        sourceLines: List<MarkdownSourceText>?,
+        lineIndex: Int,
+        trace: MarkdownParseTrace?,
+        blocks: MutableList<TimelineBlock>,
+    ): Int? {
+        val mathBlock = parseMathBlock(lines, lineIndex)
+        if (mathBlock != null) {
+            val mathSource = sliceSourceRange(sourceLines, lineIndex, mathBlock.nextLine)
+            val content = extractMathBlockContentSource(mathSource, mathBlock)
+            blocks.add(record(trace, mathBlock.block, mathSource, content?.let(::listOf).orEmpty(), closed = mathBlock.block.isComplete))
+            return mathBlock.nextLine
+        }
+        // `$$` / `\[` 开头但未形成合法公式时必须按段落消费当前行，防止游标停滞。
+        if (!startsMathBlockDelimiter(lines[lineIndex])) return null
+        return consumeParagraphBlock(lines, sourceLines, lineIndex, trace, blocks, consumeFirstLine = true)
+    }
+
+    private fun consumeTableBlock(
+        lines: List<String>,
+        sourceLines: List<MarkdownSourceText>?,
+        start: Int,
+        trace: MarkdownParseTrace?,
+        blocks: MutableList<TimelineBlock>,
+    ): Int? {
+        val line = lines[start]
+        if (!line.contains("|") || start + 1 >= lines.size || !isTableSeparatorRow(lines[start + 1])) return null
+        val headers = parseTableCells(line)
+        val cellSources = sourceLines?.get(start)?.let(::tableCellSources)?.toMutableList()
+        val alignments = parseTableCells(lines[start + 1]).map(::parseTableAlignment)
+        var index = start + 2
+        val rows = mutableListOf<List<String>>()
+        while (index < lines.size && lines[index].isNotBlank() && lines[index].contains("|")) {
+            rows.add(parseTableCells(lines[index]))
+            sourceLines?.get(index)?.let(::tableCellSources)?.let { cellSources?.addAll(it) }
+            index++
+        }
+        blocks.add(record(trace, TimelineBlock.Table(headers, alignments, rows), sliceSourceRange(sourceLines, start, index), cellSources.orEmpty()))
+        return index
+    }
+
+    private fun parseTableAlignment(cell: String): TableAlignment {
+        val trimmed = cell.trim()
+        return when {
+            trimmed.startsWith(":") && trimmed.endsWith(":") -> TableAlignment.CENTER
+            trimmed.endsWith(":") -> TableAlignment.RIGHT
+            else -> TableAlignment.LEFT
+        }
+    }
+
+    private fun consumeBlockquoteBlock(
+        lines: List<String>,
+        sourceLines: List<MarkdownSourceText>?,
+        start: Int,
+        quoteDepth: Int,
+        recognizeToolCalls: Boolean,
+        trace: MarkdownParseTrace?,
+        source: MarkdownSourceText?,
+        blocks: MutableList<TimelineBlock>,
+    ): Int {
+        val quoteLines = mutableListOf<String>()
+        val quoteSources = mutableListOf<MarkdownSourceText>()
+        val atDepthLimit = quoteDepth >= MaxBlockquoteDepth
+        var index = start
+        while (index < lines.size && isBlockquoteLine(lines[index])) {
+            val stripped = if (atDepthLimit) stripAllBlockquoteMarkers(lines[index]) else stripBlockquoteMarker(lines[index])
+            quoteLines.add(stripped)
+            sourceLines?.get(index)?.let { raw -> quoteSources.add(raw.slice(raw.text.length - stripped.length)) }
+            index++
+        }
+        val innerText = quoteLines.joinToString("\n")
+        val innerSource = quoteSources.takeIf { source != null }?.let(MarkdownSourceText::join)
+        if (innerText.isBlank()) return index
+        if (atDepthLimit) {
+            blocks.add(record(trace, TimelineBlock.Paragraph(innerText.trim()), innerSource?.trim()))
+            return index
+        }
+        val innerBlocks = parseContentWithCodeBlocks(innerText, quoteDepth + 1, recognizeToolCalls, trace, innerSource)
+        if (innerBlocks.isNotEmpty()) {
+            blocks.add(record(trace, TimelineBlock.Blockquote(innerBlocks), sliceSourceRange(sourceLines, start, index), emptyList()))
+        }
+        return index
+    }
+
+    private fun consumeParagraphBlock(
+        lines: List<String>,
+        sourceLines: List<MarkdownSourceText>?,
+        start: Int,
+        trace: MarkdownParseTrace?,
+        blocks: MutableList<TimelineBlock>,
+        consumeFirstLine: Boolean,
+    ): Int {
+        val paragraphLines = mutableListOf<String>()
+        var index = start
+        if (consumeFirstLine) {
+            paragraphLines.add(lines[index])
+            index++
+        }
+        while (index < lines.size && lines[index].isNotBlank() && !startsStructuralBlock(lines, index)) {
+            paragraphLines.add(lines[index])
+            index++
+        }
+        if (paragraphLines.isNotEmpty()) {
+            blocks.add(record(trace, TimelineBlock.Paragraph(paragraphLines.joinToString("\n")), sliceSourceRange(sourceLines, start, index)))
+        }
+        return index
     }
 
     /**
@@ -608,7 +630,7 @@ private const val MaxBlockquoteDepth = 8
         if (headingRegex.matches(line)) return true
         if (isBlockquoteLine(line)) return true
         if (listItemRegex.matches(line)) return true
-        if (line.trim().startsWith("$$")) return true
+        if (startsValidMathBlock(lines, index)) return true
         if (line.contains("|") && index + 1 < lines.size && isTableSeparatorRow(lines[index + 1])) return true
         return false
     }
@@ -631,56 +653,6 @@ private const val MaxBlockquoteDepth = 8
         if (!trimmed.startsWith(">")) return line
         val rest = trimmed.substring(1)
         return if (rest.startsWith(" ")) rest.substring(1) else rest
-    }
-
-    private data class ParsedMathBlock(
-        val block: TimelineBlock.MathBlock,
-        val nextLine: Int,
-    )
-
-    /**
-     * 识别 `$$ ... $$` 块级公式：
-     * - 单行 `$$x$$` 直接解析；闭合后还有正文时返回 null，交给行内公式降级处理；
-     * - `$$` 独立成行时收集到下一个以 `$$` 结尾的行；
-     * - 尚未闭合时把已收到的内容当作公式，流式期间不把 `$$` 暴露在正文里；
-     * - 内容为空的 `$$` / `$$$$` 返回 null，由调用方按普通段落消费（保证游标推进）。
-     */
-    private fun parseMathBlock(lines: List<String>, start: Int): ParsedMathBlock? {
-        val trimmed = lines[start].trim()
-        if (!trimmed.startsWith("$$")) return null
-
-        val rest = trimmed.substring(2)
-        val sameLineClose = rest.indexOf("$$")
-        if (sameLineClose >= 0) {
-            val latex = rest.substring(0, sameLineClose).trim()
-            val trailing = rest.substring(sameLineClose + 2).trim()
-            // 闭合后还有正文：整行按行内公式解析，避免吞掉后续内容
-            if (latex.isEmpty() || trailing.isNotEmpty()) return null
-            return ParsedMathBlock(TimelineBlock.MathBlock(latex), start + 1)
-        }
-
-        val body = StringBuilder(rest.trim())
-        var index = start + 1
-        while (index < lines.size) {
-            val currentTrimmed = lines[index].trim()
-            if (currentTrimmed.endsWith("$$")) {
-                val content = currentTrimmed.removeSuffix("$$").trim()
-                if (content.isNotEmpty()) {
-                    if (body.isNotEmpty()) body.append('\n')
-                    body.append(content)
-                }
-                val latex = body.toString().trim()
-                return if (latex.isEmpty()) null else ParsedMathBlock(TimelineBlock.MathBlock(latex), index + 1)
-            }
-            // 行内出现 `$$` 但后面还有文字：说明这一行不是块级闭合，整体降级为段落
-            if (currentTrimmed.contains("$$")) return null
-            if (body.isNotEmpty()) body.append('\n')
-            body.append(lines[index].trimEnd())
-            index++
-        }
-
-        val latex = body.toString().trim()
-        return if (latex.isEmpty()) null else ParsedMathBlock(TimelineBlock.MathBlock(latex), lines.size)
     }
 
     private data class ParsedListBlock(

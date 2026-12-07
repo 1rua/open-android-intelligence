@@ -1,10 +1,16 @@
 package com.openandroidintelligence.conversation.workbench
 
-import android.webkit.WebView
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -12,16 +18,20 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.isSpecified
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.sp
@@ -33,25 +43,12 @@ import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 /**
- * KaTeX 数学公式渲染。
+ * KaTeX 数学公式渲染入口。
  *
- * 设计边界：
- * - 公式由 **本地** KaTeX（MIT，0.16.22，见 `assets/katex/README.md`）在 WebView 里排版，
- *   只在 `file:///android_asset/katex/` 下取资源，禁止任何网络请求；
- * - 颜色与字号来自调用方，
- *   组件内部不写死颜色，背景始终透明，深色模式不需要单独分支；
- * - WebView 只负责「画」，尺寸由 `evaluateJavascript` 读取后回报 Compose，
- *   不注册 `JavascriptInterface`，不暴露任何原生对象给网页；
- * - WebView 或排版不可用时，以原生文字显示原始 LaTeX。
- *
- * 单位约定（重要）：
- * - WebView 必须开启 `useWideViewPort = true`，让页面里的 `initial-scale=1` 生效：
- *   此时 1 CSS px = 1 dp，与 Compose 的 dp 同尺度（关闭时 WebView 会把布局视口当物理像素
- *   再整体缩到 1/density，实测 `visualViewport.scale≈0.381`，公式会比正文小一半以上）。
- * - [buildKaTeXHtml] 的 `fontSizePx` 是 **WebView CSS 像素**，所以调用方传 `fontPx / density`。
- * - [MarkdownMathSizeCache] 与 [InlineMathRender] 使用 **Compose 物理像素**
- *   （= CSS px × density），这样调用方可以直接 `with(LocalDensity.current) { px.toDp() }`
- *   填回 placeholder，不会在 2x/3x 屏上缩成一半。
+ * - 公式由本地 KaTeX（MIT，0.16.22，见 `assets/katex/README.md`）在窗口级单一复用离屏 WebView
+ *   中排版为透明背景轻量图像并缓存，列表视图树不挂载多份独立 WebView；
+ * - 流式未闭合块级公式直接以轻量等宽文本展示，闭合或流式结束后再触发排版；
+ * - 渲染失败、超时或 WebView 不可用时，静默展示完整 LaTeX 原文，不显示任何报错文案。
  */
 
 /** 数学公式渲染缓存键；[fontSizePx] 为 Compose 物理像素。 */
@@ -61,25 +58,17 @@ data class MarkdownMathKey(
     val fontSizePx: Int,
 )
 
-/**
- * 公式尺寸缓存（LRU，最多 256 条）。
- *
- * 缓存只保存测量结果，不保存 WebView：列表滚出屏幕后 WebView 会被销毁，
- * 再滚回来时先用缓存尺寸占位，避免「先塌成 0 高再跳一下」的抖动。
- * 尺寸统一为 Compose 物理像素，非正尺寸（0 或负数）一律拒绝写入。
- */
+/** 公式尺寸缓存（LRU，最多 256 条），单位为 Compose 物理像素。 */
 object MarkdownMathSizeCache {
 
     private const val MAX_ENTRIES = 256
 
-    // accessOrder = true：读取也会刷新顺序，淘汰的才是真正最久未使用的条目
+    // accessOrder = true：读取也会刷新顺序，淘汰最久未使用的条目。
     private val entries = LinkedHashMap<MarkdownMathKey, IntSize>(16, 0.75f, true)
 
-    /** 读取缓存尺寸；未测量过时返回 null。 */
     @Synchronized
     fun size(key: MarkdownMathKey): IntSize? = entries[key]
 
-    /** 记录一次测量结果；非正尺寸直接忽略，防止脏数据把占位压成 0。 */
     @Synchronized
     fun record(key: MarkdownMathKey, size: IntSize) {
         if (size.width <= 0 || size.height <= 0) return
@@ -90,22 +79,12 @@ object MarkdownMathSizeCache {
         }
     }
 
-    /** 清空缓存；用于测试隔离与显式的内存回收。 */
     @Synchronized
     fun clear() {
         entries.clear()
     }
 
-    /**
-     * 行内公式的首帧尺寸估算，仅供 WebView 测出真实尺寸前的 placeholder 使用。
-     *
-     * 纯经验公式：KaTeX 里拉丁字母与运算符的平均字宽约 0.62em；行高按 1.5em 预留——
-     * 实测行内公式（含分式/根号/上下标）的 CSS 高度约 1.39em，取 1.5em 既覆盖常见情况，
-     * 又不会在首帧把 26sp 的行盒撑高再回缩（1.9em 会先撑到 30sp 产生一次可见跳动）。
-     * 它不追求像素级准确，真实尺寸一定由 WebView 测量覆盖；但必须保证为正数，避免占位塌陷。
-     *
-     * @param fontSizePx Compose 物理像素字号，与 [MarkdownMathKey.fontSizePx] 同单位。
-     */
+    /** 行内公式首帧尺寸估算，保证结果为正数且不高于正文行高。 */
     fun estimateInlineSize(latex: String, fontSizePx: Int): IntSize {
         val safeFontPx = fontSizePx.coerceIn(1, 512)
         val glyphCount = latex.count { !it.isWhitespace() }
@@ -116,29 +95,18 @@ object MarkdownMathSizeCache {
 }
 
 internal const val MARKDOWN_MATH_BLOCK_TAG: String = "markdown_math_block"
+internal const val MARKDOWN_MATH_RENDERED_TAG: String = "markdown_math_rendered"
 internal const val MARKDOWN_MATH_INLINE_TAG: String = "markdown_math_inline"
 internal const val MARKDOWN_MATH_FALLBACK_TAG: String = "markdown_math_fallback"
 
-/** 块级公式在测量完成前的占位高度。 */
 private val MARKDOWN_MATH_MIN_HEIGHT = Dimensions.MathPlaceholderHeight
-
-/** 超过该时限仍未拿到尺寸就认为渲染不可用，切到等宽字体兜底。 */
-private const val MATH_RENDER_TIMEOUT_MS = 4_000L
-
+private const val STREAMING_MATH_DEBOUNCE_MS = 120L
 private val DEFAULT_MATH_FONT_SIZE = 16.sp
 
 /**
- * 构建 KaTeX 离线渲染页面（纯函数，可单测）。
+ * 构建单公式 KaTeX 离线页面（保留供契约验证与单测覆盖）。
  *
- * 页面通过 [WebView.loadDataWithBaseURL] 以 `file:///android_asset/katex/` 为 baseURL 加载，
- * 所以 `katex.min.css` / `katex.min.js` 一律写相对路径，绝不出现绝对 file 路径或 http(s) 地址。
- * LaTeX 源码以 JS 字符串字面量注入，`<`、`>`、`&`、引号、反斜杠、换行都会被转义，
- * 因此 `</script>`、`<!--` 之类的注入无法截断脚本标签。
- *
- * @param latex 公式源码（不含 `$` 定界符）。
- * @param displayMode 行间公式（true）或行内公式（false）。
- * @param fontSizePx WebView CSS 像素字号。
- * @param textColorArgb 公式前景色（ARGB，来自 `MaterialTheme.colorScheme.onSurface`）。
+ * 所有资源路径严格使用相对路径，禁止网络加载；LaTeX 源码通过 JS 字符串字面量转义注入。
  */
 fun buildKaTeXHtml(
     latex: String,
@@ -148,9 +116,6 @@ fun buildKaTeXHtml(
 ): String {
     val fontSize = formatCssPx(fontSizePx)
     val textColor = argbToCssColor(textColorArgb)
-    // 行间公式：用 `width:max-content` + `min-width:100%` 同时满足三个目标 ——
-    // 公式比视口窄时盒子撑满一行并居中；比视口宽时盒子等于内容宽度，只向右溢出，
-    // 横向可滚动且不会被 viewport 宽度截断（否则测量会把「视口宽」误当成「内容宽」）。
     val rootStyle = if (displayMode) {
         "#math{display:inline-block;width:max-content;min-width:100%;text-align:center;}"
     } else {
@@ -162,7 +127,6 @@ fun buildKaTeXHtml(
         append("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0, user-scalable=no\">")
         append("<link rel=\"stylesheet\" href=\"katex.min.css\">")
         append("<style>")
-        // 背景透明是硬要求：深色/浅色主题都由外部容器决定颜色。
         append("html,body{margin:0;padding:0;background:transparent;line-height:0;}")
         append("body{-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent;}")
         append("#math{color:").append(textColor).append(";font-size:").append(fontSize)
@@ -190,7 +154,6 @@ private fun StringBuilder.appendKaTeXScript(latex: String, displayMode: Boolean)
     append("try{")
     append("if(typeof katex==='undefined'){fail();}else{")
     append("var rejected=false;")
-    // 拒绝访问外部内容的命令，并将原文交还原生界面排版。
     append("katex.render(").append(escapeJsStringLiteral(latex)).append(",target,{displayMode:").append(displayMode)
     append(",throwOnError:true,strict:false,trust:function(){rejected=true;return false;}});")
     append("if(rejected)fail();")
@@ -208,8 +171,6 @@ private fun StringBuilder.appendKaTeXMeasurement() {
     append("var doc=document.documentElement;")
     append("var body=document.body;")
     append("var rect=target.getBoundingClientRect();")
-    // 块公式的 .katex-html 也是满宽容器；直属 .base 才是公式排版块。
-    // 多段或显式换行取最后一个有效正文块，不能把整行换行盒与右侧编号当作末端。
     append("var glyph=target.querySelector('.katex-html');")
     append("var content=null;")
     append("if(glyph){for(var i=0;i<glyph.children.length;i++){")
@@ -218,7 +179,6 @@ private fun StringBuilder.appendKaTeXMeasurement() {
     append("var base=child.getBoundingClientRect();")
     append("if(base.width>0&&base.height>0){content=base;}")
     append("}}}")
-    // 无正文块时测量实际内容范围。
     append("if(!content){var range=document.createRange();")
     append("range.selectNodeContents(glyph||target);")
     append("content=range.getBoundingClientRect();range.detach();}")
@@ -239,121 +199,216 @@ private fun StringBuilder.appendKaTeXMeasurement() {
 }
 
 /**
- * 块级公式：先按 [Dimensions.MathPlaceholderHeight] 占位，测到高度后精确设置，宽度超出的公式在 WebView 内横向滚动。
- *
- * 颜色取 `MaterialTheme.colorScheme.onSurface`，背景透明。
+ * 块级公式展示组件：
+ * - 流式未闭合（`isStreaming && !isComplete`）时直接轻量展示源码，不创建或调用 WebView；
+ * - 闭合后经窗口级共享离屏渲染器生成轻量图像，窄公式居中、超宽公式支持 Compose 原生横向滚动。
  */
 @Composable
 fun MarkdownMathBlock(
     latex: String,
     modifier: Modifier = Modifier,
     fontSize: TextUnit = 16.sp,
+    isStreaming: Boolean = false,
+    isComplete: Boolean = true,
 ) {
     val density = LocalDensity.current
-    val fontPx = resolveFontSizePx(fontSize, density)
-    val cssFontPx = fontPx / density.density
-    val key = remember(latex, fontPx) {
-        MarkdownMathKey(latex = latex, displayMode = true, fontSizePx = fontPx.roundToInt())
+    val textColor = MaterialTheme.colorScheme.onSurface
+    val shouldRender = !isStreaming || isComplete
+    val request = rememberMathRenderRequest(latex, displayMode = true, fontSize, textColor, density)
+    val legacyKey = remember(request.key.latex, request.key.displayMode, request.key.fontSizePx) {
+        MarkdownMathKey(request.key.latex, request.key.displayMode, request.key.fontSizePx)
     }
-    val html = rememberMathHtml(latex, displayMode = true, cssFontPx)
+    val cachedSize = remember(legacyKey) { MarkdownMathSizeCache.size(legacyKey) }
+    val outcome = rememberRenderedMathOutcome(request, enabled = shouldRender, debounceStreaming = isStreaming)
+    val ready = outcome as? MathRenderOutcome.Ready
+    val scrollState = rememberScrollState()
 
-    val context = LocalContext.current
-    val layout = remember(context, html, key) { MathLayout(MarkdownMathSizeCache.size(key)) }
-    var failed by remember(context, html) { mutableStateOf(false) }
-    var contentBounds by remember(key) { mutableStateOf<Rect?>(null) }
-    val host = rememberKaTeXWebViewSession(html, onUnavailable = { failed = true }, onMeasurement = { measurement ->
-        contentBounds = measurement.contentBounds?.let { bounds -> bounds.scaleToPhysical(density.density) }
-        layout.record(key, measurement.toPhysicalSize(density.density))
-    })
-    MathRenderTimeout(host, layout.rendered) { failed = true }
-    LaunchedEffect(failed) { if (failed) host?.dispose() }
-    val renderHost = host.takeUnless { failed }
-    val unavailable = renderHost == null
-    val height = mathBlockHeight(layout.size, density, unavailable)
-    Box(
-        streamingAtomicModifier(LocalMarkdownLeafSource.current, modifier,
-            measured = layout.rendered || unavailable, contentBounds = contentBounds)
-            .fillMaxWidth()
-            .testTag(MARKDOWN_MATH_BLOCK_TAG)
-            .then(height),
-    ) {
-        if (renderHost == null) MarkdownMathFallback(latex, fontSize) else MathWebView(renderHost, html)
+    // 外层 BoxWithConstraints 先获取有限视口宽度，避免放入 horizontalScroll 内得到 Infinity。
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+        val viewportWidthDp = maxWidth
+        val viewportWidthPx = with(density) { viewportWidthDp.toPx() }
+        val leafSource = LocalMarkdownLeafSource.current
+        val containerModifier = if (ready != null) {
+            val contentBounds = computeBlockMathContentBounds(viewportWidthPx, ready.size, scrollState.value.toFloat())
+            streamingAtomicModifier(leafSource, Modifier, measured = true, contentBounds = contentBounds)
+        } else {
+            Modifier
+        }
+        Box(
+            containerModifier
+                .fillMaxWidth()
+                .testTag(MARKDOWN_MATH_BLOCK_TAG)
+                .then(mathBlockHeightModifier(ready?.size ?: cachedSize, density, exactHeight = ready != null)),
+        ) {
+            if (ready != null) {
+                RenderedBlockMathImage(latex, ready, density, viewportWidthDp, scrollState)
+            } else {
+                MarkdownMathFallback(latex = latex, fontSize = fontSize, source = leafSource)
+            }
+        }
     }
 }
 
-private fun Rect.scaleToPhysical(density: Float): Rect =
-    Rect(left * density, top * density, right * density, bottom * density)
+/** 计算块级公式字形在视口容器中的真实边界，使流式光标贴合居中或滚动后的公式右缘。 */
+internal fun computeBlockMathContentBounds(
+    viewportWidthPx: Float,
+    imageSize: IntSize,
+    scrollOffsetPx: Float,
+): Rect {
+    val width = imageSize.width.toFloat().coerceAtLeast(1f)
+    val height = imageSize.height.toFloat().coerceAtLeast(1f)
+    val left = if (width < viewportWidthPx) {
+        (viewportWidthPx - width) / 2f
+    } else {
+        -scrollOffsetPx
+    }
+    return Rect(left, 0f, left + width, height)
+}
 
-private fun mathBlockHeight(size: IntSize?, density: Density, unavailable: Boolean): Modifier {
-    if (unavailable) return Modifier.heightIn(min = MARKDOWN_MATH_MIN_HEIGHT)
-    val height = size?.height?.let { with(density) { it.toDp() } } ?: MARKDOWN_MATH_MIN_HEIGHT
-    return Modifier.height(height)
+@Composable
+private fun RenderedBlockMathImage(
+    latex: String,
+    ready: MathRenderOutcome.Ready,
+    density: Density,
+    viewportWidth: Dp,
+    scrollState: ScrollState,
+) {
+    val widthDp = with(density) { ready.size.width.toDp() }
+    val heightDp = with(density) { ready.size.height.toDp() }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(scrollState),
+    ) {
+        Box(
+            modifier = Modifier
+                .widthIn(min = viewportWidth)
+                .height(heightDp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Image(
+                bitmap = ready.bitmap,
+                contentDescription = latex,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .size(widthDp, heightDp)
+                    .testTag(MARKDOWN_MATH_RENDERED_TAG),
+            )
+        }
+    }
+}
+
+private fun mathBlockHeightModifier(size: IntSize?, density: Density, exactHeight: Boolean): Modifier {
+    val resolvedHeight = size?.height?.let { with(density) { it.toDp() } }
+    return when {
+        exactHeight && resolvedHeight != null -> Modifier.height(resolvedHeight)
+        resolvedHeight != null -> Modifier.heightIn(min = resolvedHeight.coerceAtLeast(MARKDOWN_MATH_MIN_HEIGHT))
+        else -> Modifier.heightIn(min = MARKDOWN_MATH_MIN_HEIGHT)
+    }
 }
 
 internal class InlineMathRender(val size: IntSize, val content: @Composable (Modifier) -> Unit)
 
-/** 在正文组合中管理测量和超时，确保未能放入一行的占位也能回退为文字。 */
+/**
+ * 在正文中复用共享离屏渲染器获取行内公式图像；等待或失败时返回 null 由正文自然显示等宽源码。
+ * 行内公式只有在收到完整闭合定界符后才由解析器生成 span，不会随未闭合 token 高频变动，
+ * 因此闭合后直接入串行共享队列即可，无需额外防抖延迟。
+ */
 @Composable
-internal fun rememberInlineMath(latex: String, fontSize: TextUnit): InlineMathRender? {
+internal fun rememberInlineMath(
+    latex: String,
+    fontSize: TextUnit,
+    textColor: Color = Color.Unspecified,
+): InlineMathRender? {
     val density = LocalDensity.current
+    val resolvedColor = if (textColor.isSpecified) textColor else MaterialTheme.colorScheme.onSurface
+    val request = rememberMathRenderRequest(latex, displayMode = false, fontSize, resolvedColor, density)
+    val outcome = rememberRenderedMathOutcome(request, enabled = true, debounceStreaming = false)
+    val ready = outcome as? MathRenderOutcome.Ready ?: return null
+    return InlineMathRender(ready.size) { modifier ->
+        Image(
+            bitmap = ready.bitmap,
+            contentDescription = null,
+            contentScale = ContentScale.Fit,
+            modifier = modifier.testTag(MARKDOWN_MATH_INLINE_TAG),
+        )
+    }
+}
+
+@Composable
+private fun rememberMathRenderRequest(
+    latex: String,
+    displayMode: Boolean,
+    fontSize: TextUnit,
+    textColor: Color,
+    density: Density,
+): MathRenderRequest {
     val fontPx = resolveFontSizePx(fontSize, density)
-    val cacheKey = MarkdownMathKey(latex, displayMode = false, fontSizePx = fontPx.roundToInt())
-    val html = rememberMathHtml(latex, displayMode = false, fontPx / density.density)
-    val context = LocalContext.current
-    val layout = remember(context, html, cacheKey) {
-        MathLayout(MarkdownMathSizeCache.size(cacheKey) ?: MarkdownMathSizeCache.estimateInlineSize(latex, cacheKey.fontSizePx))
-    }
-    var failed by remember(context, html) { mutableStateOf(false) }
-    val host = rememberKaTeXWebViewSession(html, onUnavailable = { failed = true }, onMeasurement = { measurement ->
-        layout.record(cacheKey, measurement.toPhysicalSize(density.density))
-    })
-    MathRenderTimeout(host, layout.rendered) { failed = true }
-    LaunchedEffect(failed) { if (failed) host?.dispose() }
-    val renderHost = host.takeUnless { failed } ?: return null
-    return InlineMathRender(requireNotNull(layout.size)) { modifier ->
-        InlineMathWebView(renderHost, html, modifier.testTag(MARKDOWN_MATH_INLINE_TAG))
-    }
-}
-
-private class MathLayout(initialSize: IntSize?) {
-    var size by mutableStateOf(initialSize)
-        private set
-    var rendered by mutableStateOf(false)
-        private set
-
-    fun record(key: MarkdownMathKey, size: IntSize) {
-        if (size.width <= 0 || size.height <= 0) return
-        rendered = true
-        if (size == this.size) return
-        this.size = size
-        MarkdownMathSizeCache.record(key, size)
+    val cssFontPx = fontPx / density.density
+    val colorArgb = textColor.toArgb()
+    val densityPercent = (density.density * 100f).roundToInt().coerceAtLeast(10)
+    return remember(latex, displayMode, fontPx, colorArgb, densityPercent) {
+        MathRenderRequest(
+            key = MarkdownMathRenderKey(
+                latex = latex,
+                displayMode = displayMode,
+                fontSizePx = fontPx.roundToInt(),
+                textColorArgb = colorArgb,
+                densityScalePercent = densityPercent,
+            ),
+            cssFontPx = cssFontPx,
+            density = density.density,
+        )
     }
 }
 
 @Composable
-private fun MathRenderTimeout(host: KaTeXWebViewHost?, rendered: Boolean, onTimeout: () -> Unit) {
-    val currentRendered by rememberUpdatedState(rendered)
-    val currentOnTimeout by rememberUpdatedState(onTimeout)
-    LaunchedEffect(host) {
-        if (host == null || currentRendered) return@LaunchedEffect
-        delay(MATH_RENDER_TIMEOUT_MS)
-        if (!currentRendered) currentOnTimeout()
+private fun rememberRenderedMathOutcome(
+    request: MathRenderRequest,
+    enabled: Boolean,
+    debounceStreaming: Boolean,
+): MathRenderOutcome? {
+    if (!enabled) return null
+    val view = LocalView.current
+    val renderer = LocalMathFormulaRenderer.current ?: remember(view) { SharedKaTeXRendererRegistry.forView(view) }
+    val cached = renderer.cached(request.key)
+    var rendered by remember(renderer, request.key) { mutableStateOf(cached) }
+    LaunchedEffect(renderer, request, debounceStreaming) {
+        val currentCached = renderer.cached(request.key)
+        if (currentCached != null) {
+            rendered = currentCached
+            return@LaunchedEffect
+        }
+        if (debounceStreaming) delay(STREAMING_MATH_DEBOUNCE_MS)
+        val result = renderer.render(request)
+        if (result is MathRenderOutcome.Ready) {
+            MarkdownMathSizeCache.record(
+                MarkdownMathKey(request.key.latex, request.key.displayMode, request.key.fontSizePx),
+                result.size,
+            )
+        }
+        rendered = result
     }
+    return cached ?: rendered
 }
 
 @Composable
-private fun rememberMathHtml(latex: String, displayMode: Boolean, cssFontPx: Float): String {
-    val color = MaterialTheme.colorScheme.onSurface
-    return remember(latex, displayMode, cssFontPx, color) {
-        buildKaTeXHtml(latex, displayMode, cssFontPx, color.toArgb())
-    }
-}
-
-@Composable
-private fun MarkdownMathFallback(latex: String, fontSize: TextUnit) {
+private fun MarkdownMathFallback(
+    latex: String,
+    fontSize: TextUnit,
+    source: MarkdownSourceText? = null,
+) {
+    // 缓存偏移数组实例，避免每次重组新建 IntArray 导致 streamingTextModifier 反复失效重算。
+    val offsets = remember(latex, source) { resolveMathFallbackSourceOffsets(latex, source) }
+    val (decoratedModifier, onTextLayout) = streamingTextModifier(
+        text = latex,
+        sourceOffsets = offsets,
+        modifier = Modifier.fillMaxWidth().testTag(MARKDOWN_MATH_FALLBACK_TAG),
+    )
     Text(
         text = latex,
-        modifier = Modifier.fillMaxWidth().testTag(MARKDOWN_MATH_FALLBACK_TAG),
+        modifier = decoratedModifier,
+        onTextLayout = onTextLayout,
         color = MaterialTheme.colorScheme.onSurface,
         fontFamily = FontFamily.Monospace,
         fontSize = fontSize,
@@ -389,13 +444,7 @@ internal fun formatCssPx(value: Float): String {
     return "$text" + "px"
 }
 
-/**
- * 把任意文本转成安全的 JS 字符串字面量（含外层双引号）。
- *
- * 关键点：`<` / `>` / `&` 也转成 `\uXXXX`，这样 LaTeX 里即使出现 `</script>`、
- * `<!--` 也无法截断 HTML 的脚本标签；反斜杠、引号、换行按 JS 规则转义；
- * U+2028/U+2029 这两个 JS 行分隔符同样显式转义。
- */
+/** 把任意文本转成安全的 JS 字符串字面量（含外层双引号），阻止 `</script>` 等脚本截断注入。 */
 internal fun escapeJsStringLiteral(value: String): String {
     val builder = StringBuilder(value.length + 16)
     builder.append('"')

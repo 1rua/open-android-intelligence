@@ -104,7 +104,7 @@ internal fun MarkdownBlockView(
             is TimelineBlock.Blockquote -> MarkdownBlockquoteView(block, isStreaming, colors)
             is TimelineBlock.ListBlock -> MarkdownListView(block, isStreaming, colors)
             is TimelineBlock.Table -> MarkdownTableView(block, isStreaming, colors)
-            is TimelineBlock.MathBlock -> MarkdownMathBlockView(block)
+            is TimelineBlock.MathBlock -> MarkdownMathBlockView(block, isStreaming = isStreaming)
             is TimelineBlock.ThematicBreak -> MarkdownThematicBreakView()
             is TimelineBlock.ThoughtBlock -> MarkdownThoughtBlockView(block, isStreaming = isStreaming)
             is TimelineBlock.ToolCallBlock -> MarkdownToolCallView(block)
@@ -362,15 +362,12 @@ private fun ListItemMarker(item: MarkdownListItem, height: Dp) {
 fun MarkdownMathBlockView(
     block: TimelineBlock.MathBlock,
     modifier: Modifier = Modifier,
+    isStreaming: Boolean = false,
 ) {
     Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(vertical = Dimensions.SpaceTiny),
+        modifier = modifier.fillMaxWidth().padding(vertical = Dimensions.SpaceTiny),
         contentAlignment = Alignment.Center,
-    ) {
-        MarkdownMathBlock(latex = block.latex)
-    }
+    ) { MarkdownMathBlock(latex = block.latex, isStreaming = isStreaming, isComplete = block.isComplete) }
 }
 
 /**

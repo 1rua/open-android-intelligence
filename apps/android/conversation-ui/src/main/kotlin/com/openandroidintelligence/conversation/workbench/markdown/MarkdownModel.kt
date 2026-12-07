@@ -61,8 +61,11 @@ sealed interface TimelineBlock {
         val rows: List<List<String>>,
     ) : TimelineBlock
 
-    /** 块级数学公式：latex 不含外层的 `$$`。 */
-    data class MathBlock(val latex: String) : TimelineBlock
+    /** 块级数学公式：latex 不含外层的 `$$` 或 `\[`/`\]`；流式未闭合时 [isComplete] 为 false。 */
+    data class MathBlock(
+        val latex: String,
+        val isComplete: Boolean = true,
+    ) : TimelineBlock
 
     data object ThematicBreak : TimelineBlock
 
