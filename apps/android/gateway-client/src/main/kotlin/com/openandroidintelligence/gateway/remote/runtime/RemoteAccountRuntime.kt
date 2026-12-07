@@ -81,38 +81,26 @@ class RemoteAccountRuntime(
     private var pendingConnect: Deferred<RemoteRpcChannel>? = null
     private val peers = ConcurrentHashMap<String, AuthenticatedRemotePeer>()
     private val historyPrefetch = RemoteHistoryPrefetchClient(context, vault, store)
-    @Volatile private var historyPrefetchJob: Job? = null
-    val hasHistoryPrefetchLease: Boolean get() = historyPrefetchJob != null
-    fun cancelHistoryPrefetch() { historyPrefetchJob?.cancel() }
+    private val historyPrefetchLease = RemoteHistoryPrefetchLease(selectionLock)
+    val hasHistoryPrefetchLease: Boolean get() = historyPrefetchLease.isHeld
+    fun cancelHistoryPrefetch() = historyPrefetchLease.cancel()
     fun currentHistoryPrefetchAccount(): RemoteActiveAccount? = vault.activeAccount()
 
     suspend fun withHistoryPrefetchClient(
         active: RemoteActiveAccount, hostId: String, network: RemotePrefetchNetwork,
         stillCurrent: () -> Boolean, read: suspend (RemoteRpcChannel, () -> Boolean) -> Unit,
-    ) = coroutineScope {
-        val task = coroutineContext.job
-        val retired = synchronized(selectionLock) {
-            if (hasHistoryPrefetchLease || pendingConnect?.isCompleted == false || clientControlRestartJob != null || !stillCurrent()) {
-                return@coroutineScope
-            }
-            // 在取消旧连接前占位，普通 Client 启动和临时 Client 建链都遵守同一互斥边界。
-            historyPrefetchJob = task
+    ) = historyPrefetchLease.run(
+        canAcquire = { pendingConnect?.isCompleted != false && clientControlRestartJob == null },
+        stillCurrent = stillCurrent,
+        detach = {
             val closing = client
             closing?.stopTransportCreation()
             client = null
             if (clientAvailable.isCompleted) clientAvailable = CompletableDeferred()
             closing to detachClientControlLocked()
-        }
-        try {
-            retirePrefetchPredecessor(retired.first, retired.second)
-            historyPrefetch.run(active, hostId, network, stillCurrent, read)
-        } finally {
-            synchronized(selectionLock) {
-                historyPrefetchJob = null
-                mutableAccount.value?.takeUnless { it == standbyAwaitingForeground }?.let(::startClientWhenIdle)
-            }
-        }
-    }
+        },
+        onRelease = { mutableAccount.value?.takeUnless { it == standbyAwaitingForeground }?.let(::startClientWhenIdle) },
+    ) { historyPrefetch.run(active, hostId, network, stillCurrent, read) }
 
     suspend fun login(origin: String, email: String, password: String): RemoteLoginResult =
         loginAuthorized(origin, vault.beginLoginAttempt()) { it.login(email, password) }

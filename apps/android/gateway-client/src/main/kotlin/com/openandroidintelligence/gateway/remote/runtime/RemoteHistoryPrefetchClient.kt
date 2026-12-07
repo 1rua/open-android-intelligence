@@ -1,7 +1,9 @@
 package com.openandroidintelligence.gateway.remote.runtime
 
 import android.content.Context
+import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityProtector
 import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityStore
+import com.openandroidintelligence.gateway.remote.authproduction.AndroidRemoteIdentityProtector
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteCredentialVault
 import com.openandroidintelligence.gateway.remote.identity.RemoteDeviceId
@@ -26,12 +28,15 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
-/** 普通 Client 的短时后台连接，只读已授权身份和已固定的 Host 公钥。 */
+/** 普通 Client 的短时后台连接，使用已有身份和已固定的 Host 公钥。 */
 internal class RemoteHistoryPrefetchClient(
     private val context: Context,
     private val vault: RemoteCredentialVault,
-    private val store: RemoteIdentityStore,
+    store: RemoteIdentityStore,
+    protector: RemoteIdentityProtector = AndroidRemoteIdentityProtector(),
 ) {
+    private val credentials = RemoteHistoryPrefetchCredentials(vault, store, protector)
+
     suspend fun run(
         account: RemoteActiveAccount,
         hostId: String,
@@ -44,17 +49,22 @@ internal class RemoteHistoryPrefetchClient(
         val api = RemoteServerApi(account.origin, http)
         val task = requireNotNull(coroutineContext[Job])
         fun current() = task.isActive && stillCurrent()
-        val requireCurrent = {
+        // 前台可以撤销租约，续票和建链都必须及时响应。
+        val requireLease = {
             coroutineContext.ensureActive()
             if (!current()) throw CancellationException("HISTORY_PREFETCH_SUPERSEDED")
-            vault.requireCurrent(account)
+            coroutineContext.ensureActive()
             network.requireAvailable()
+        }
+        val requireCurrent = {
+            requireLease()
+            vault.requireCurrent(account)
         }
         val closing = AtomicBoolean()
         var service: RemoteSignalService? = null
         try {
+            val local = credentials.load(account, api, requireLease)
             requireCurrent()
-            val local = loadCredential(account, identity)
             val peer = resolveHost(api, local, hostId)
             requireCurrent()
             val connectionScope = CoroutineScope(coroutineContext + RemotePrefetchRoute(network))
@@ -76,18 +86,6 @@ internal class RemoteHistoryPrefetchClient(
             }
         }
     }
-
-    private suspend fun loadCredential(account: RemoteActiveAccount, identity: RemoteIdentityScope): RemoteRoleCredential =
-        vault.credentialTransaction {
-            vault.requireCurrent(account)
-            vault.roleFailures(account).clientStop?.let { throw RemoteRpcException(it) }
-            val local = store.load(identity) ?: throw RemoteRpcException("ACCOUNT_AUTH_REQUIRED")
-            // 续票交给正常 Client，避免后台任务改变账号或其他角色生命周期。
-            if (local.tokens.accessTokenExpiresAt <= System.currentTimeMillis() + 180_000L) {
-                throw RemoteRpcException("TOKEN_EXPIRED")
-            }
-            local
-        }
 
     private suspend fun resolveHost(api: RemoteServerApi, local: RemoteRoleCredential, hostId: String): RemoteAuthorizedPeer {
         val token = local.tokens.accessToken
