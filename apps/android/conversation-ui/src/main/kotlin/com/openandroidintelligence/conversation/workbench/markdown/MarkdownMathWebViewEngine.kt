@@ -16,6 +16,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalView
@@ -143,10 +144,14 @@ fun warmUpMarkdownMathDiskCache(context: Context) {
     SharedKaTeXRendererRegistry.warmUp(context)
 }
 
-/** 历史消息首次可见布局前短暂等待磁盘尺寸索引就绪，避免块级高度与行内换行在首帧跳动。 */
+/** 历史含真实公式消息首次可见布局前短暂等待磁盘尺寸索引就绪，不含公式（如普通美元金额）的消息不等待。 */
 @Composable
-internal fun rememberMathDiskSizesReady(isStreaming: Boolean, text: String): Boolean {
-    if (isStreaming || !mayContainMathCandidate(text)) return true
+internal fun rememberMathDiskSizesReady(isStreaming: Boolean, text: String, parsedBlocks: List<TimelineBlock>? = null): Boolean {
+    if (isStreaming) return true
+    val hasMath = remember(text, parsedBlocks) {
+        if (parsedBlocks != null) hasParsedMathInBlocks(parsedBlocks) else hasParsedMathInMarkdown(text)
+    }
+    if (!hasMath) return true
     val view = LocalView.current
     val renderer = LocalMathFormulaRenderer.current ?: remember(view) { SharedKaTeXRendererRegistry.forView(view) }
     if (!renderer.supportsDiskRestore) return true
@@ -161,8 +166,32 @@ internal fun rememberMathDiskSizesReady(isStreaming: Boolean, text: String): Boo
     return indexReady || waitDone
 }
 
-private fun mayContainMathCandidate(text: String): Boolean =
-    text.indexOf('$') >= 0 || text.contains("\\(") || text.contains("\\[")
+private val mathProbeColors = MarkdownColors(
+    textColor = Color.Unspecified, boldColor = Color.Unspecified, italicColor = Color.Unspecified,
+    codeColor = Color.Unspecified, codeBackground = Color.Unspecified, linkColor = Color.Unspecified,
+)
+
+private fun hasParsedMathInMarkdown(text: String): Boolean {
+    if (text.indexOf('$') < 0 && !text.contains("\\(") && !text.contains("\\[")) return false
+    return hasParsedMathInBlocks(MarkdownParser.parse(text))
+}
+
+private fun hasParsedMathInBlocks(blocks: List<TimelineBlock>): Boolean = blocks.any(::blockContainsParsedMath)
+
+private fun blockContainsParsedMath(block: TimelineBlock): Boolean = when (block) {
+    is TimelineBlock.MathBlock -> block.latex.isNotBlank()
+    is TimelineBlock.Paragraph -> hasParsedInlineMath(block.text)
+    is TimelineBlock.Heading -> hasParsedInlineMath(block.text)
+    is TimelineBlock.Blockquote -> hasParsedMathInBlocks(block.blocks)
+    is TimelineBlock.ListBlock -> block.items.any { hasParsedInlineMath(it.text) }
+    is TimelineBlock.Table -> block.headers.any(::hasParsedInlineMath) || block.rows.any { row -> row.any(::hasParsedInlineMath) }
+    else -> false
+}
+
+private fun hasParsedInlineMath(text: String): Boolean {
+    if (text.indexOf('$') < 0 && !text.contains("\\(")) return false
+    return buildMarkdownInline(text, mathProbeColors).inlineMath.isNotEmpty()
+}
 
 /**
  * 单个复用离屏 KaTeX WebView 驱动：

@@ -20,6 +20,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.IntSize
+import com.openandroidintelligence.conversation.state.TimelineEntry
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -271,6 +272,80 @@ class MarkdownMathDiskCacheComposeTest {
         } finally {
             persistScope.cancel()
         }
+    }
+
+    @Test
+    fun plainCurrencyHistoryMessageRemainsVisibleWhileSizeIndexPreloads() {
+        val pendingIndexRenderer = object : MathFormulaRenderer {
+            override fun cached(key: MarkdownMathRenderKey): MathRenderOutcome? = null
+            override val sizeIndexReady: StateFlow<Boolean> = MutableStateFlow(false)
+            override val supportsDiskRestore: Boolean = true
+            override suspend fun render(request: MathRenderRequest): MathRenderOutcome = MathRenderOutcome.Unavailable
+        }
+        val currencyEntry = TimelineEntry(
+            key = "currency-1",
+            sender = "assistant",
+            text = "Total: \$19.99",
+            isUser = false,
+            timestamp = 1_000L,
+            pendingAcceptance = false,
+            batchGroupId = null,
+            isStreaming = false,
+        )
+
+        compose.setContent {
+            MaterialTheme {
+                CompositionLocalProvider(LocalMathFormulaRenderer provides pendingIndexRenderer) {
+                    AssistantMessageContent(entry = currencyEntry)
+                }
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Total: \$19.99", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun inlineMathWaitsForPerKeyHeaderSizeWhenGlobalIndexAlreadyReady() {
+        val headerGate = CompletableDeferred<IntSize?>()
+        val inlineGate = CompletableDeferred<MathRenderOutcome.Ready?>()
+        val expectedInlineSize = IntSize(300, 30)
+        val globalReadyButMissingEntryRenderer = object : MathFormulaRenderer {
+            override fun cached(key: MarkdownMathRenderKey): MathRenderOutcome? = null
+            override fun cachedDisplaySize(key: MarkdownMathRenderKey): IntSize? = null
+            override val sizeIndexReady: StateFlow<Boolean> = MutableStateFlow(true)
+            override val supportsDiskRestore: Boolean = true
+            override suspend fun prepareDisplaySize(key: MarkdownMathRenderKey): IntSize? = headerGate.await()
+            override suspend fun restorePersisted(key: MarkdownMathRenderKey): MathRenderOutcome.Ready? = inlineGate.await()
+            override suspend fun render(request: MathRenderRequest): MathRenderOutcome = MathRenderOutcome.Unavailable
+        }
+
+        compose.setContent {
+            MaterialTheme {
+                CompositionLocalProvider(LocalMathFormulaRenderer provides globalReadyButMissingEntryRenderer) {
+                    MarkdownInlineText("结果 \$E=mc^2\$ 成立", defaultMarkdownColors())
+                }
+            }
+        }
+        compose.waitForIdle()
+        // 全局索引已就绪但当前行内公式缺项，补查返回前不得以错误估算宽度先排版
+        compose.onNodeWithText("结果 E=mc^2 成立", useUnmergedTree = true).assertDoesNotExist()
+
+        headerGate.complete(expectedInlineSize)
+        compose.waitForIdle()
+        val firstVisibleLayouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText("结果 E=mc^2 成立", useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(firstVisibleLayouts) }
+        val firstWidth = firstVisibleLayouts.single().placeholderRects.single()!!.width
+        val firstLines = firstVisibleLayouts.single().lineCount
+
+        inlineGate.complete(MathRenderOutcome.Ready(sampleImageBitmap(expectedInlineSize.width, expectedInlineSize.height), expectedInlineSize))
+        compose.waitForIdle()
+        val finalLayouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText("结果 E=mc^2 成立", useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(finalLayouts) }
+        assertEquals("行内公式从首个可见布局到最终位图的占位宽度必须完全一致", firstWidth, finalLayouts.single().placeholderRects.single()!!.width, 1f)
+        assertEquals("行内公式从首个可见布局到最终位图的行数必须完全一致", firstLines, finalLayouts.single().lineCount)
+        compose.onNodeWithTag(MARKDOWN_MATH_INLINE_TAG, useUnmergedTree = true).assertIsDisplayed()
     }
 
     @Test

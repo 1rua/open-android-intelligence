@@ -96,13 +96,15 @@ internal class FileMathFormulaDiskCache(
         }
     }
 
-    /** 后台预加载轻量 `sizes.idx` 尺寸索引，索引缺项时仅读 24 字节条目头补齐。 */
+    /** 后台预加载轻量 `sizes.idx` 尺寸索引：跳过已无对应 `.omath` 文件的陈旧记录，索引缺项时仅读 24 字节条目头补齐。 */
     fun preloadSizeIndex() {
         try {
             guardDiskIo("DISK_CACHE_PRELOAD_INDEX_FAILED", fallback = Unit) {
                 val dir = directoryProvider()
-                sizeIndex.loadFromDisk(dir, ::tryWithDirectoryMutationLock)
-                backfillMissingEntryHeaders(dir)
+                val liveFiles = listLiveCacheFiles(dir)
+                val liveHashes = liveFiles.mapTo(HashSet(liveFiles.size)) { it.name.removeSuffix(MATH_DISK_CACHE_FILE_EXT) }
+                sizeIndex.loadFromDisk(dir, liveHashes, ::tryWithDirectoryMutationLock)
+                liveFiles.forEach(::backfillSingleEntryHeader)
             }
         } finally {
             _sizeIndexReady.value = true
@@ -154,14 +156,13 @@ internal class FileMathFormulaDiskCache(
         }
     }
 
-    private fun backfillMissingEntryHeaders(dir: File) {
-        if (!dir.isDirectory) return
-        val entries = dir.listFiles() ?: return
-        entries.forEach(::backfillSingleEntryHeader)
+    private fun listLiveCacheFiles(dir: File): List<File> {
+        if (!dir.isDirectory) return emptyList()
+        val entries = dir.listFiles() ?: return emptyList()
+        return entries.filter { it.isFile && it.name.endsWith(MATH_DISK_CACHE_FILE_EXT) }
     }
 
     private fun backfillSingleEntryHeader(file: File) {
-        if (!file.isFile || !file.name.endsWith(MATH_DISK_CACHE_FILE_EXT)) return
         val hash = file.name.removeSuffix(MATH_DISK_CACHE_FILE_EXT)
         if (sizeIndex.get(hash) != null) return
         val headerSize = readMathEntryHeaderDisplaySize(file, maxBytes) ?: return
@@ -181,7 +182,7 @@ internal class FileMathFormulaDiskCache(
                 touchOnRead(file)
                 return parsed
             }
-            val replaced = cleanupCorruptUnderLock(dir, file, beforeId)
+            val replaced = cleanupCorruptUnderLock(dir, file, hash, beforeId)
             if (replaced && attempt == 0) return@repeat
             sizeIndex.remove(hash)
             return null
@@ -190,18 +191,18 @@ internal class FileMathFormulaDiskCache(
         return null
     }
 
-    private fun cleanupCorruptUnderLock(dir: File, file: File, beforeId: DiskFileIdentity?): Boolean {
+    private fun cleanupCorruptUnderLock(dir: File, file: File, hash: String, beforeId: DiskFileIdentity?): Boolean {
         if (!dir.isDirectory) return false
         val lockedResult = tryWithDirectoryMutationLock(dir) {
-            cleanupCorruptWhileLocked(file, beforeId)
+            cleanupCorruptWhileLocked(dir, file, hash, beforeId)
         }
         if (lockedResult != null) return lockedResult
         // 目录锁正被另一进程/线程占用：不阻塞当前恢复读路径，改为后台限时尝试清理坏文件。
-        scheduleDeferredCorruptCleanup(dir, file, beforeId)
+        scheduleDeferredCorruptCleanup(dir, file, hash, beforeId)
         return false
     }
 
-    private fun cleanupCorruptWhileLocked(file: File, beforeId: DiskFileIdentity?): Boolean {
+    private fun cleanupCorruptWhileLocked(dir: File, file: File, hash: String, beforeId: DiskFileIdentity?): Boolean {
         if (!file.isFile) return false
         val lockedId = captureDiskFileIdentity(file, onError) ?: return false
         if (beforeId == null || beforeId != lockedId) {
@@ -209,10 +210,14 @@ internal class FileMathFormulaDiskCache(
             return true
         }
         deleteDiskFileIfExists(file, "DISK_CACHE_CORRUPT_DELETE_FAILED", onError)
+        if (!file.exists()) {
+            sizeIndex.remove(hash)
+            sizeIndex.removePersistedEntryLocked(dir, hash)
+        }
         return false
     }
 
-    private fun scheduleDeferredCorruptCleanup(dir: File, file: File, beforeId: DiskFileIdentity?) {
+    private fun scheduleDeferredCorruptCleanup(dir: File, file: File, hash: String, beforeId: DiskFileIdentity?) {
         val scope = deferredCleanupScope ?: return
         if (beforeId == null) return
         scope.launch(Dispatchers.IO) {
@@ -221,7 +226,7 @@ internal class FileMathFormulaDiskCache(
                 if (!file.isFile) return@launch
                 val handled = guardDiskIo("DISK_CACHE_DEFERRED_CLEANUP_FAILED", fallback = true) {
                     tryWithDirectoryMutationLock(dir) {
-                        cleanupCorruptWhileLocked(file, beforeId)
+                        cleanupCorruptWhileLocked(dir, file, hash, beforeId)
                         true
                     } != null
                 }

@@ -92,6 +92,18 @@ class MarkdownMathDiskCacheResilienceTest {
         assertNull(secondReader.read(key))
         assertFalse("损坏文件应被清理", entryFile.exists())
         assertNull("损坏文件清理后必须清除陈旧占位尺寸", secondReader.cachedDisplaySize(key))
+
+        // 坏文件清理后冷重启新实例预热，绝不得重新载入已失效的 80x2048 尺寸
+        val coldAfterCorrupt = FileMathFormulaDiskCache(cacheDir)
+        coldAfterCorrupt.preloadSizeIndex()
+        assertNull("坏条目清理后冷启预热不应恢复陈旧尺寸", coldAfterCorrupt.cachedDisplaySize(key))
+
+        // 即使 .omath 被外部直接删除未更新 sizes.idx，下次冷启预热也必须跳过无对应文件的失效记录
+        writer.write(key, sampleBitmap(), giantSize)
+        assertTrue(entryFile.delete())
+        val coldAfterExternalDelete = FileMathFormulaDiskCache(cacheDir)
+        coldAfterExternalDelete.preloadSizeIndex()
+        assertNull("外部删除 .omath 后冷启预热必须跳过无对应条目的索引记录", coldAfterExternalDelete.cachedDisplaySize(key))
     }
 
     @Test
@@ -210,6 +222,40 @@ class MarkdownMathDiskCacheResilienceTest {
             if (heldLock.isValid) heldLock.release()
             raf.close()
             persistScope.cancel()
+        }
+    }
+
+    @Test
+    fun blockedHeaderReadStillRespects150msPrepareDisplaySizeTimeout() = runBlocking {
+        val headerStarted = CountDownLatch(1)
+        val releaseHeader = CountDownLatch(1)
+        val blockingHeaderDisk = object : MathFormulaDiskCache {
+            override fun readDisplaySizeHeader(key: MarkdownMathRenderKey): IntSize? {
+                headerStarted.countDown()
+                releaseHeader.await(5, TimeUnit.SECONDS)
+                return IntSize(120, 48)
+            }
+
+            override fun read(key: MarkdownMathRenderKey): PersistedMathBitmap? = null
+            override fun write(key: MarkdownMathRenderKey, bitmap: ImageBitmap, displaySize: IntSize) = Unit
+            override fun clear() = Unit
+        }
+        val renderer = QueuedMathFormulaRenderer(
+            cache = MarkdownMathBitmapCache(),
+            driverFactory = { null },
+            diskCache = blockingHeaderDisk,
+            ioDispatcher = Dispatchers.IO,
+        )
+        try {
+            val startNanos = System.nanoTime()
+            val prepared = withTimeout(500L) { renderer.prepareDisplaySize(testKey("blocked_header")) }
+            val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos)
+            assertTrue("后台读头任务应已启动", headerStarted.await(1, TimeUnit.SECONDS))
+            assertNull("同步文件头读取卡住时应在 150ms 上限内取消等待返回 null", prepared)
+            assertTrue("等待时长不应远超 150ms 上限，实际: ${elapsedMs}ms", elapsedMs < 450L)
+        } finally {
+            releaseHeader.countDown()
+            renderer.dispose()
         }
     }
 }

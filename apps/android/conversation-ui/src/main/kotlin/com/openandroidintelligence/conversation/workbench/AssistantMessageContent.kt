@@ -125,7 +125,7 @@ private fun renderFinalAnswerInBubble(
     presentations: StreamingPresentationRegistry?,
     renderInBubble: @Composable (@Composable ColumnScope.() -> Unit) -> Unit,
 ) {
-    if (!rememberMathDiskSizesReady(entryStreaming, entry.text)) return
+    if (!rememberMathDiskSizesReady(entryStreaming, entry.text, finalBlocks)) return
     renderInBubble {
         if (presentations != null) {
             StreamingReplyBody(entry, presentations, finalOnly = true) { shownBlocks, presenting ->

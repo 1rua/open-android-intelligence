@@ -83,7 +83,11 @@ internal class MathDiskSizeIndex(
         _revision.update { it + 1 }
     }
 
-    fun loadFromDisk(dir: File, tryWithDirectoryLock: (File, () -> Boolean) -> Boolean?) {
+    fun loadFromDisk(
+        dir: File,
+        liveHashes: Set<String>?,
+        tryWithDirectoryLock: (File, () -> Boolean) -> Boolean?,
+    ) {
         guardSizeIndexIo("DISK_SIZE_INDEX_LOAD_FAILED") {
             val file = File(dir, SIZE_INDEX_FILENAME)
             repeat(2) { attempt ->
@@ -91,13 +95,32 @@ internal class MathDiskSizeIndex(
                 val beforeId = captureDiskFileIdentity(file, onError)
                 val parsed = decodeEntries(file.readBytes())
                 if (parsed != null) {
-                    if (mergeLoadedEntries(parsed)) _revision.update { it + 1 }
+                    if (mergeLoadedEntries(parsed, liveHashes)) _revision.update { it + 1 }
                     return@guardSizeIndexIo
                 }
                 val replaced = cleanupCorruptIndexUnderLock(dir, file, beforeId, tryWithDirectoryLock)
                 if (replaced && attempt == 0) return@repeat
                 return@guardSizeIndexIo
             }
+        }
+    }
+
+    fun removePersistedEntryLocked(dir: File, hash: String) {
+        guardSizeIndexIo("DISK_SIZE_INDEX_REMOVE_FAILED") {
+            val target = File(dir, SIZE_INDEX_FILENAME)
+            if (!target.isFile) return@guardSizeIndexIo
+            val existing = decodeEntries(target.readBytes()) ?: return@guardSizeIndexIo
+            if (hash !in existing) return@guardSizeIndexIo
+            val updated = HashMap(existing).apply { remove(hash) }
+            val payload = encodeEntries(updated.entries.take(MAX_SIZE_INDEX_ENTRIES))
+            val temp = writeTempDiskFile(dir, SIZE_INDEX_FILENAME, tempSeq.incrementAndGet(), payload, onError = onError)
+            commitPreparedTempFile(
+                temp = temp,
+                target = target,
+                renameEvent = "DISK_SIZE_INDEX_RENAME_FAILED",
+                tempDeleteEvent = "DISK_SIZE_INDEX_TEMP_DELETE_FAILED",
+                onError = onError,
+            )
         }
     }
 
@@ -125,9 +148,10 @@ internal class MathDiskSizeIndex(
         }
     }
 
-    private fun mergeLoadedEntries(parsed: Map<String, IntSize>): Boolean {
+    private fun mergeLoadedEntries(parsed: Map<String, IntSize>, liveHashes: Set<String>?): Boolean {
         var added = false
         for ((hash, size) in parsed) {
+            if (liveHashes != null && hash !in liveHashes) continue
             if (sizes.putIfAbsent(hash, size) == null) added = true
         }
         return added
@@ -234,6 +258,7 @@ internal class MathDiskCacheBridge(
     private val scope: CoroutineScope = externalScope ?: CoroutineScope(SupervisorJob() + ioDispatcher)
     private val lock = Any()
     private val inFlightReads = HashMap<MarkdownMathRenderKey, CompletableDeferred<PersistedMathBitmap?>>()
+    private val inFlightHeaderReads = HashMap<MarkdownMathRenderKey, CompletableDeferred<IntSize?>>()
     private var closed = false
 
     val sizeIndexRevision: StateFlow<Int>? get() = diskCache.sizeIndexRevision
@@ -243,9 +268,10 @@ internal class MathDiskCacheBridge(
 
     suspend fun prepareDisplaySize(key: MarkdownMathRenderKey, timeoutMs: Long): IntSize? {
         diskCache.cachedDisplaySize(key)?.let { return it }
-        if (synchronized(lock) { closed }) return null
+        val deferred = obtainOrStartHeaderRead(key)
+        // 外层只挂起在可取消的 deferred.await() 上，底层阻塞读头解耦到后台协程，确保严格遵守超时上限。
         return withContext(ioDispatcher) {
-            withTimeoutOrNull(timeoutMs) { diskCache.readDisplaySizeHeader(key) }
+            withTimeoutOrNull(timeoutMs) { deferred.await() }
         }
     }
 
@@ -268,12 +294,37 @@ internal class MathDiskCacheBridge(
     }
 
     fun closeIfOwned() {
-        val pending = synchronized(lock) {
+        val pendingReads: List<CompletableDeferred<PersistedMathBitmap?>>
+        val pendingHeaders: List<CompletableDeferred<IntSize?>>
+        synchronized(lock) {
             closed = true
-            inFlightReads.values.toList().also { inFlightReads.clear() }
+            pendingReads = inFlightReads.values.toList().also { inFlightReads.clear() }
+            pendingHeaders = inFlightHeaderReads.values.toList().also { inFlightHeaderReads.clear() }
         }
-        pending.forEach { it.complete(null) }
+        pendingReads.forEach { it.complete(null) }
+        pendingHeaders.forEach { it.complete(null) }
         if (ownsScope) scope.cancel()
+    }
+
+    private fun obtainOrStartHeaderRead(key: MarkdownMathRenderKey): CompletableDeferred<IntSize?> {
+        var shouldLaunch = false
+        val deferred = synchronized(lock) {
+            if (closed) return CompletableDeferred<IntSize?>().apply { complete(null) }
+            inFlightHeaderReads[key] ?: CompletableDeferred<IntSize?>().also { created ->
+                inFlightHeaderReads[key] = created
+                shouldLaunch = true
+            }
+        }
+        if (shouldLaunch) {
+            val job = scope.launch(ioDispatcher) {
+                deferred.complete(diskCache.readDisplaySizeHeader(key))
+            }
+            job.invokeOnCompletion {
+                synchronized(lock) { inFlightHeaderReads.remove(key, deferred) }
+                if (!deferred.isCompleted) deferred.complete(null)
+            }
+        }
+        return deferred
     }
 
     private fun obtainOrStartRead(key: MarkdownMathRenderKey): CompletableDeferred<PersistedMathBitmap?> {
