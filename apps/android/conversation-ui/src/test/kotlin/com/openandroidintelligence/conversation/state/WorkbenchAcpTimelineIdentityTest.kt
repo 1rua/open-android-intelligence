@@ -9,7 +9,6 @@ import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.EventCommitBarrier
 import com.openandroidintelligence.conversation.ports.GenerationTracker
 import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
-import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -126,7 +125,7 @@ class WorkbenchAcpTimelineIdentityTest {
         GenerationTracker by host, EventCommitBarrier by host {
         var retractions: Map<String, Long> = emptyMap()
 
-        override suspend fun timeline(conversationId: String, page: PageRequest) =
-            host.timeline(conversationId, page).copy(projectionRetractions = retractions)
+        override suspend fun readRecentHistory(conversationId: String) =
+            host.readRecentHistory(conversationId).copy(projectionRetractions = retractions)
     }
 }
