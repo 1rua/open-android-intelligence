@@ -157,6 +157,8 @@ internal class HarnessReplyAttempts(private val enabled: Boolean) {
     private fun knownReplacement(event: TimelineUpsert): TimelineUpsert =
         replaced[event.message.id]?.let { event.copy(projectionRetractions = it) } ?: event
 
+    fun awaitsArchive(sequence: Long): Boolean = awaitingArchive.any { ended[it] == sequence }
+
     fun retractionsFor(ids: Set<String>): Map<String, Long> = buildMap {
         ids.forEach { putAll(replaced[it].orEmpty()) }
     }

@@ -28,6 +28,54 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class HarnessReplyIdentityTest {
+    @Test fun `首屏裁掉无归档的旧轮时仍补回同轮取消回执`() = runTest {
+        withRepository { repository, host, events ->
+            val oldStart = durable(1, "turn/start", obj("turn" to 1))
+            host.emit(oldStart)
+            runCurrent()
+            assertEquals("1", repository.generationSnapshot.value.generationId)
+
+            host.activeTurnId = "2"
+            host.records = listOf(
+                oldStart, userMessage(2, 1, "old-user"),
+                durable(3, "turn/end", obj("turn" to 1, "reason" to obj("kind" to "aborted"))),
+                durable(4, "turn/start", obj("turn" to 2)), userMessage(5, 2, "new-user"),
+            )
+            val recent = repository.readRecentHistory(conversationId)
+
+            assertEquals(listOf("new-user"), recent.messages.map { it.id })
+            assertEquals("new-user", recent.recentTurnStartId)
+            assertTrue(recent.nextCursor != null)
+            assertEquals("2", repository.generationSnapshot.value.generationId)
+            assertEquals(GenerationState.RUNNING, repository.generationSnapshot.value.state)
+            assertEquals("1", events.filterIsInstance<VerifiedConversationEvent.GenerationCancelled>().single().generationId)
+        }
+    }
+
+    @Test fun `首屏隐藏旧轮归档时仍按提交回执替换临时回复`() = runTest {
+        withRepository { repository, host, events ->
+            host.startReply()
+            host.emit(end("attempt-1", 3))
+            runCurrent()
+            val partial = events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message
+            val before = events.size
+            host.records = listOf(
+                answer(3, "old-archive", turn = 1, step = 1), answer(4, "unrelated", turn = 1, step = 1),
+                durable(5, "turn/end", obj("turn" to 1, "reason" to obj("kind" to "aborted"))),
+                durable(6, "turn/start", obj("turn" to 2)), userMessage(7, 2, "new-user"),
+                answer(8, "new-reply", turn = 2, step = 1),
+                durable(9, "turn/end", obj("turn" to 2, "reason" to obj("kind" to "completed"))),
+            )
+            val recent = repository.readRecentHistory(conversationId)
+
+            assertEquals(listOf("new-user", "new-reply"), recent.messages.map { it.id })
+            assertTrue(recent.nextCursor != null)
+            val replaced = events.drop(before).filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single()
+            assertEquals("old-archive", replaced.message.id)
+            assertEquals(setOf(partial.id), replaced.projectionRetractions.keys)
+        }
+    }
+
     @Test fun `取消终态后补读归档只保留原生回复`() = runTest {
         withRepository { repository, host, events ->
             val main = observe(repository)
@@ -239,6 +287,7 @@ class HarnessReplyIdentityTest {
         override val events = MutableSharedFlow<RemoteRpcEvent>()
         private lateinit var followId: String
         var records = emptyList<JsonValue>()
+        var activeTurnId: String? = null
 
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue =
             when (method) {
@@ -249,7 +298,9 @@ class HarnessReplyIdentityTest {
                 "harness.remote.call" -> {
                     assertEquals("session/page", params.text("endpoint"))
                     val cursor = records.mapNotNull { it.at("event")?.number("seq") }.maxOrNull() ?: 0L
-                    obj("ok" to true, "value" to obj("cursor" to cursor, "records" to records))
+                    val fields = mutableListOf<Pair<String, Any?>>("cursor" to cursor, "records" to records)
+                    activeTurnId?.let { fields += "activeTurnId" to it }
+                    obj("ok" to true, "value" to obj(*fields.toTypedArray()))
                 }
                 else -> error("UNEXPECTED_HARNESS_RPC:$method")
             }
@@ -292,6 +343,11 @@ class HarnessReplyIdentityTest {
 
         fun chunk(index: Long, value: JsonValue) = stream(obj("type" to "chunk", "attemptId" to "attempt-1",
             "index" to index, "chunk" to value))
+
+        fun userMessage(seq: Long, turn: Long, id: String) = durable(seq, "user/message", obj(
+            "turn" to turn, "id" to id, "role" to "user", "source" to obj("kind" to "user"),
+            "content" to listOf(obj("type" to "text", "text" to id)),
+        ))
 
         fun answer(seq: Long, id: String, turn: Long, step: Long) = durable(seq, "assistant/message", obj(
             "turn" to turn, "step" to step, "stream" to listOf(obj("type" to "text-chunks", "texts" to listOf("最终正文"))),

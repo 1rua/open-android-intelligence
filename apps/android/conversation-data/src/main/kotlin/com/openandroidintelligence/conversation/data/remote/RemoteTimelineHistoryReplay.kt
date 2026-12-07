@@ -103,6 +103,7 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
     val retractions = linkedMapOf<String, Long>()
     val firstPage = requestCursor == null
     val archiveCompletion = codexArchivePagination.completion(history, requestCursor)
+    val croppedReplacements = replayCroppedHarnessArchives(history, mediaRead)
     val replacements = replayHistoryRecords(history, mediaRead, firstPage, archiveEvidence, archiveCompletion, acceptedPageIds, retractions)
     // 同一次首屏校验约束轮次对账与空闲发布。
     val reconcileActivity = generationRead?.let { applyHistoryActivity(it, history) } == true
@@ -129,8 +130,21 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
         visibleRows,
         recovered,
         history.explicitActiveGenerationId?.takeIf { reconcileActivity && acceptsQuestionTurn(it) },
-        replacements.mapNotNull { it.currentHarnessArchive(rows) },
+        (croppedReplacements + replacements).mapNotNull { it.currentHarnessArchive(rows) },
     )
+}
+
+/** 只回放已有归档回执指向的窗口外正文。替换事件单独发布，首屏仍保留原有边界。 */
+private fun RemoteTimelineProjection.replayCroppedHarnessArchives(
+    history: RemoteHistoryPage, mediaRead: Long?,
+): List<VerifiedConversationEvent.TimelineUpsert> = buildList {
+    for (record in history.windowHarnessEvidence) {
+        val evidence = record.historyEvent()
+        if (evidence.text("type") != "assistant/message") continue
+        if (evidence.number("seq")?.let(harnessReplyAttempts::awaitsArchive) != true) continue
+        val events = accept(record, history = true, historyRead = mediaRead, historyOrigin = history.origin, projectQuickControl = false)
+        addAll(events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().filter { it.projectionRetractions.isNotEmpty() })
+    }
 }
 
 private fun RemoteTimelineProjection.visibleHistoryRows(retractions: MutableMap<String, Long>): List<TimelineMessage> {
@@ -206,10 +220,14 @@ private fun RemoteTimelineProjection.reconcileCodexActivity(
 private fun RemoteTimelineProjection.reconcileHarnessActivity(
     id: String, history: RemoteHistoryPage, historyRead: Long?,
 ): RecoveredGeneration? {
-    val end = history.harnessTurnEnd { resolveGeneration(it) == id }
+    val matches: (String) -> Boolean = { resolveGeneration(it) == id }
+    val visibleEnd = history.records.harnessTurnEnd(matches)
+    val end = visibleEnd ?: history.windowHarnessEvidence.harnessTurnEnd(matches)
     if (!history.canReconcileHarnessTurn(end)) return null
     val recovered = if (end != null) recoverHarnessTurnEnd(id, end, historyRead) else retireHistoryTurn(id, historyRead)
     history.explicitActiveGenerationId?.let(::confirmGeneration)
+    // 窗口外终态只结算原轮次，恢复副作用不作为首屏正文。
+    if (end != null && visibleEnd == null) return recovered.copy(events = emptyList())
     return recovered
 }
 

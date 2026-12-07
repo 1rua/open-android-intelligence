@@ -328,7 +328,7 @@ class RemoteConversationRepository(
     override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage =
         loadTimeline(conversationId, page, notifySnapshot = true).first
     override suspend fun readRecentHistory(conversationId: String): TimelinePage =
-        loadTimeline(conversationId, PageRequest(), notifySnapshot = true, historyWindows::recent).first
+        loadTimeline(conversationId, PageRequest(), notifySnapshot = true) { historyWindows.recent(it, retainHarnessEvidence = true) }.first
     override suspend fun readOlderHistory(conversationId: String, cursor: String): TimelinePage =
         loadTimeline(conversationId, PageRequest(cursor), notifySnapshot = false) { historyWindows.older(it, cursor) }.first
 

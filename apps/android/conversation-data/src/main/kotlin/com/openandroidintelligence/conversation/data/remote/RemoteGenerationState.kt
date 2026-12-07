@@ -98,14 +98,19 @@ internal fun RemoteHistoryPage.canReconcileHarnessTurn(end: JsonValue?): Boolean
     end != null || activeGenerationId == null || explicitActiveGenerationId != null
 
 /** 历史结束记录须和实时投影使用同一轮次身份及可见性规则。 */
-internal fun RemoteHistoryPage.harnessTurnEnd(matches: (String) -> Boolean): JsonValue? =
-    records.asReversed().firstNotNullOfOrNull { record ->
-        val event = record.at("event") ?: record
-        if (event.text("type") != "turn/end") return@firstNotNullOfOrNull null
+internal fun List<JsonValue>.harnessTurnEnd(matches: (String) -> Boolean): JsonValue? =
+    asReversed().firstNotNullOfOrNull { record ->
+        val event = record.visibleHarnessTurnEnd() ?: return@firstNotNullOfOrNull null
         val data = event.at("data") ?: return@firstNotNullOfOrNull null
         val id = data.text("turnId") ?: data.number("turn")?.toString() ?: return@firstNotNullOfOrNull null
-        event.takeIf { matches(id) && !RemoteBodyVisibility.isHidden(record) && !RemoteBodyVisibility.isHidden(event) }
+        event.takeIf { matches(id) }
     }
+
+internal fun JsonValue.visibleHarnessTurnEnd(): JsonValue? {
+    val event = at("event") ?: this
+    if (event.text("type") != "turn/end" || RemoteBodyVisibility.isHidden(this) || RemoteBodyVisibility.isHidden(event)) return null
+    return event
+}
 
 /** 宿主的 aborted 与 cancelled 使用同一个取消回执。 */
 internal fun JsonValue.normalizedTurnEndKind(): String? =
