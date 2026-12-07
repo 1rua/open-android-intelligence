@@ -52,6 +52,19 @@ sealed interface TimelineBlock {
     /** 引用块：children 是去掉一层 `>` 后递归解析出的块，嵌套引用表现为 children 中的另一个 Blockquote。 */
     data class Blockquote(val blocks: List<TimelineBlock>) : TimelineBlock
 
+    /**
+     * Markdown 折叠块（`<details>` / `<summary>`）：
+     * [summary] 为 null 表示省略 `<summary>` 或标题为空白，渲染层展示资源默认标题；
+     * [blocks] 为递归解析出的内部 Markdown 块；[isOpen] 对应 `open` 属性；
+     * [isComplete] 在流式输出尚未收到闭合 `</details>` 时为 false。
+     */
+    data class DetailsBlock(
+        val summary: String?,
+        val blocks: List<TimelineBlock>,
+        val isOpen: Boolean = false,
+        val isComplete: Boolean = true,
+    ) : TimelineBlock
+
     /** 有序 / 无序 / 任务 / 嵌套统一为一种列表块，逐项携带层级与标记。 */
     data class ListBlock(val items: List<MarkdownListItem>) : TimelineBlock
 

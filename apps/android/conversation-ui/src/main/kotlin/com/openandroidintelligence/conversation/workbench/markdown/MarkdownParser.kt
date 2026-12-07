@@ -201,7 +201,13 @@ private const val MaxBlockquoteDepth = 8
         recognizeToolCalls: Boolean = true,
         trace: MarkdownParseTrace? = null,
         source: MarkdownSourceText? = null,
+        detailsDepth: Int = 0,
     ): List<TimelineBlock> {
+        parseDetailsBlocksIfPresent(
+            text = text, detailsDepth = detailsDepth, trace = trace, source = source,
+            parseRaw = { raw, rawSource -> parseContentWithCodeBlocks(raw, quoteDepth, recognizeToolCalls, trace, rawSource, MaxDetailsDepth) },
+            parseBody = { body, bodySource -> parseContentWithCodeBlocks(body, quoteDepth, false, trace, bodySource, detailsDepth + 1) },
+        )?.let { return it }
         if (!text.contains("```")) {
             return parseNonCodeText(text, quoteDepth, recognizeToolCalls, trace, source)
         }
@@ -230,18 +236,8 @@ private const val MaxBlockquoteDepth = 8
             }
             val remaining = text.substring(lastIndex).trim()
             if (remaining.isNotEmpty()) {
-                // 剩余文本可能包含尚未闭合的下一个围栏（流式工具调用/代码块）。
-                // 继续走同一入口，才能把它识别成 CodeBlock/ToolCall，而不是把
-                // "```tool_call" 原样当最终回答渲染。
-                blocks.addAll(
-                    parseContentWithCodeBlocks(
-                        remaining,
-                        quoteDepth = quoteDepth,
-                        recognizeToolCalls = recognizeToolCalls,
-                        trace = trace,
-                        source = source?.slice(lastIndex)?.trim(),
-                    ),
-                )
+                // 剩余文本可能包含尚未闭合的下一个围栏（流式工具调用/代码块），继续走同一入口。
+                blocks.addAll(parseContentWithCodeBlocks(remaining, quoteDepth, recognizeToolCalls, trace, source?.slice(lastIndex)?.trim(), detailsDepth))
             }
             return blocks
         }

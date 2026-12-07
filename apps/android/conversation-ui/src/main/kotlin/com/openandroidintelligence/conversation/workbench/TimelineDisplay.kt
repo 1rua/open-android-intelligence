@@ -1333,7 +1333,7 @@ internal fun hasVisibleMarkdownContent(blocks: List<TimelineBlock>): Boolean = b
         is TimelineBlock.ListBlock -> block.items.any { it.text.isNotBlank() }
         is TimelineBlock.Table ->
             block.headers.any { it.isNotBlank() } || block.rows.any { row -> row.any { it.isNotBlank() } }
-
+        is TimelineBlock.DetailsBlock -> !block.summary.isNullOrBlank() || hasVisibleMarkdownContent(block.blocks) || block.isComplete
         is TimelineBlock.MathBlock -> block.latex.isNotBlank()
         is TimelineBlock.Blockquote -> hasVisibleMarkdownContent(block.blocks)
         is TimelineBlock.ThematicBreak -> false

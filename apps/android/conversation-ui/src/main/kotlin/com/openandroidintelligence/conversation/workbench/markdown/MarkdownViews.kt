@@ -71,16 +71,15 @@ fun MarkdownDocumentView(
         blocks.filterNot { it is TimelineBlock.Paragraph && it.text.isBlank() }
     }
 
-    Column(
-        modifier = modifier,
-        // 块间距走间距令牌：普通正文 8dp；紧凑上下文收到 4dp，思维链读起来才连贯。
-        verticalArrangement = Arrangement.spacedBy(
-            if (compact) Dimensions.SpaceTiny else Dimensions.SpaceSmall,
-        ),
-    ) {
-        visibleBlocks.forEachIndexed { index, block ->
-            val isLast = isStreaming && index == visibleBlocks.lastIndex
-            MarkdownBlockView(block, isLast, colors)
+    ProvideMarkdownDetailsState {
+        Column(
+            modifier = modifier,
+            verticalArrangement = Arrangement.spacedBy(if (compact) Dimensions.SpaceTiny else Dimensions.SpaceSmall),
+        ) {
+            visibleBlocks.forEachIndexed { index, block ->
+                val isLast = isStreaming && index == visibleBlocks.lastIndex
+                CompositionLocalProvider(LocalMarkdownBlockPath provides "b$index") { MarkdownBlockView(block, isLast, colors) }
+            }
         }
     }
 }
@@ -102,6 +101,7 @@ internal fun MarkdownBlockView(
             is TimelineBlock.Paragraph -> MarkdownParagraphView(block, isStreaming, colors)
             is TimelineBlock.CodeBlock -> MarkdownCodeBlock(block, isStreaming = isStreaming)
             is TimelineBlock.Blockquote -> MarkdownBlockquoteView(block, isStreaming, colors)
+            is TimelineBlock.DetailsBlock -> MarkdownDetailsBlockView(block, isStreaming, colors)
             is TimelineBlock.ListBlock -> MarkdownListView(block, isStreaming, colors)
             is TimelineBlock.Table -> MarkdownTableView(block, isStreaming, colors)
             is TimelineBlock.MathBlock -> MarkdownMathBlockView(block, isStreaming = isStreaming)
@@ -138,13 +138,7 @@ fun MarkdownHeadingView(
         }
     }
 
-    Column(
-        modifier = modifier
-            .padding(
-                top = if (compact) Dimensions.SpaceTiny else 4.dp,
-                bottom = 2.dp,
-            ),
-    ) {
+    Column(modifier = modifier.padding(top = if (compact) Dimensions.SpaceTiny else 4.dp, bottom = 2.dp)) {
         MarkdownInlineText(
             text = block.text,
             colors = colors,
@@ -233,9 +227,11 @@ fun MarkdownBlockquoteView(
                 modifier = Modifier.weight(1f, fill = false),
                 verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
             ) {
+                val parentPath = LocalMarkdownBlockPath.current
                 block.blocks.forEachIndexed { index, child ->
-                    val isLast = isStreaming && index == block.blocks.lastIndex
-                    MarkdownBlockView(child, isLast, colors)
+                    CompositionLocalProvider(LocalMarkdownBlockPath provides "$parentPath/q$index") {
+                        MarkdownBlockView(child, isStreaming && index == block.blocks.lastIndex, colors)
+                    }
                 }
             }
         }

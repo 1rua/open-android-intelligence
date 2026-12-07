@@ -136,7 +136,10 @@ class StreamingMarkdownCache {
         // 否则完整解析会去掉的尾空格会在增量路径重新出现。
         val suffix = MarkdownSourceText.original(text.substring(prefixEnd), prefixEnd)
         val tailSource = if (prefix.any {
-            it is TimelineBlock.CodeBlock || it is TimelineBlock.ThoughtBlock || it is TimelineBlock.ToolCallBlock
+            it is TimelineBlock.CodeBlock ||
+                it is TimelineBlock.ThoughtBlock ||
+                it is TimelineBlock.ToolCallBlock ||
+                it is TimelineBlock.DetailsBlock
         }) suffix.trim() else suffix
         val tail = if (tailSource.text.isEmpty() && prefix.isNotEmpty()) emptyList()
         else MarkdownParser.parseTraced(tailSource.text, trace, tailSource.start, narrative, allowEmpty = prefix.isNotEmpty())
@@ -159,7 +162,11 @@ class StreamingMarkdownCache {
 
     private fun copyTrace(block: TimelineBlock, from: MarkdownParseTrace, to: MarkdownParseTrace) {
         from.blocks[block]?.let { to.blocks[block] = it }
-        if (block is TimelineBlock.Blockquote) block.blocks.forEach { copyTrace(it, from, to) }
+        when (block) {
+            is TimelineBlock.Blockquote -> block.blocks.forEach { copyTrace(it, from, to) }
+            is TimelineBlock.DetailsBlock -> block.blocks.forEach { copyTrace(it, from, to) }
+            else -> Unit
+        }
     }
 }
 

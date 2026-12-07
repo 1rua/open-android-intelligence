@@ -1,0 +1,247 @@
+package com.openandroidintelligence.conversation.workbench
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.SnapshotStateMap
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import com.openandroidintelligence.conversation.components.M3ExpandableExpressiveCard
+import com.openandroidintelligence.conversation.components.rememberExpandChevronRotation
+import com.openandroidintelligence.conversation.theme.AppRadius
+import com.openandroidintelligence.conversation.theme.AppTextStyles
+import com.openandroidintelligence.conversation.theme.Dimensions
+import com.openandroidintelligence.ui.design.LocalMotionPolicy
+import com.openandroidintelligence.ui.design.isReduced
+import com.openandroidintelligence.ui.resources.R as UiR
+
+/** 当前折叠块嵌套深度，用于区分嵌套折叠卡片的层级表面色。 */
+internal val LocalMarkdownDetailsDepth = compositionLocalOf { 0 }
+
+/** 当前块在所属文档内的结构路径，确保同消息内多个或嵌套折叠块独立维护展开态。 */
+internal val LocalMarkdownBlockPath = compositionLocalOf { "" }
+
+/** 文档级折叠展开态覆盖表：外层收起再展开时仍保留内层折叠块的展开选择。 */
+internal val LocalDetailsExpansionStore = compositionLocalOf<SnapshotStateMap<String, Boolean>?> { null }
+
+private val DetailsExpansionMapSaver = listSaver<SnapshotStateMap<String, Boolean>, Any>(
+    save = { map ->
+        buildList(map.size * 2) {
+            map.forEach { (key, value) ->
+                add(key)
+                add(value)
+            }
+        }
+    },
+    restore = { flat ->
+        mutableStateMapOf<String, Boolean>().apply {
+            var index = 0
+            while (index + 1 < flat.size) {
+                val key = flat[index] as? String
+                val value = flat[index + 1] as? Boolean
+                if (key != null && value != null) put(key, value)
+                index += 2
+            }
+        }
+    },
+)
+
+/** 为单篇 Markdown 文档提供独立的折叠展开态作用域。 */
+@Composable
+internal fun ProvideMarkdownDetailsState(content: @Composable () -> Unit) {
+    val store = rememberSaveable(saver = DetailsExpansionMapSaver) {
+        mutableStateMapOf()
+    }
+    CompositionLocalProvider(
+        LocalDetailsExpansionStore provides store,
+        LocalMarkdownBlockPath provides "",
+        content = content,
+    )
+}
+
+/**
+ * Markdown `<details>` / `<summary>` 折叠卡片视图：
+ * 复用 [M3ExpandableExpressiveCard]（内部消费 [ExpandableRegion]）与 [LocalMotionPolicy] 动效策略，
+ * 保持与思维链卡、工具卡一致的 MD3 视觉体系。
+ */
+@Composable
+fun MarkdownDetailsBlockView(
+    block: TimelineBlock.DetailsBlock,
+    isStreaming: Boolean,
+    colors: MarkdownColors,
+    modifier: Modifier = Modifier,
+) {
+    val reduced = LocalMotionPolicy.current.isReduced
+    val compact = LocalMarkdownCompact.current
+    val depth = LocalMarkdownDetailsDepth.current
+    val path = LocalMarkdownBlockPath.current
+    val store = LocalDetailsExpansionStore.current
+
+    var fallbackExpanded by rememberSaveable(path, block.isOpen) { mutableStateOf(block.isOpen) }
+    val expanded = if (store != null) store[path] ?: block.isOpen else fallbackExpanded
+    val onExpandedChange: (Boolean) -> Unit = { next ->
+        if (store != null) store[path] = next else fallbackExpanded = next
+    }
+
+    val chevronRotation = rememberExpandChevronRotation(
+        expanded = expanded,
+        reduced = reduced,
+        label = "details-chevron",
+    )
+    // 嵌套折叠卡按奇偶层交替容器色，避免多层折叠卡片视觉上融成一片
+    val containerColor = if (depth % 2 == 0) {
+        MaterialTheme.colorScheme.surfaceContainerHigh
+    } else {
+        MaterialTheme.colorScheme.surfaceContainer
+    }
+
+    M3ExpandableExpressiveCard(
+        expanded = expanded,
+        onExpandedChange = onExpandedChange,
+        modifier = modifier.fillMaxWidth(),
+        containerColor = containerColor,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
+        collapsedCornerRadius = AppRadius.Card,
+        expandedCornerRadius = AppRadius.Card,
+        pressedCornerRadius = AppRadius.Large,
+        toggleClickLabel = stringResource(
+            if (expanded) UiR.string.conv_md_details_action_collapse else UiR.string.conv_md_details_action_expand,
+        ),
+        toggleStateDescription = stringResource(
+            if (expanded) UiR.string.conv_assistant_state_expanded else UiR.string.conv_assistant_state_collapsed,
+        ),
+        header = {
+            DetailsHeader(
+                summary = block.summary,
+                colors = colors,
+                streamingHeader = isStreaming && !expanded,
+                compact = compact,
+                chevronRotation = chevronRotation,
+            )
+        },
+        expandedContent = {
+            DetailsBody(
+                blocks = block.blocks,
+                isStreaming = isStreaming,
+                colors = colors,
+                compact = compact,
+                depth = depth,
+                parentPath = path,
+            )
+        },
+    )
+}
+
+@Composable
+private fun DetailsHeader(
+    summary: String?,
+    colors: MarkdownColors,
+    streamingHeader: Boolean,
+    compact: Boolean,
+    chevronRotation: Float,
+) {
+    val headerStyle = if (compact) {
+        AppTextStyles.Thought.copy(fontWeight = FontWeight.Medium)
+    } else {
+        MaterialTheme.typography.titleSmall
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceSmall),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+    ) {
+        if (!summary.isNullOrBlank()) {
+            MarkdownInlineText(
+                text = summary,
+                colors = colors,
+                isStreaming = streamingHeader,
+                selectable = false,
+                style = headerStyle,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f),
+            )
+        } else {
+            Text(
+                text = stringResource(UiR.string.conv_md_details_default_summary),
+                style = headerStyle,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        Icon(
+            imageVector = Icons.Default.ExpandMore,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier
+                .size(Dimensions.SmallIcon)
+                .rotate(chevronRotation),
+        )
+    }
+}
+
+@Composable
+private fun DetailsBody(
+    blocks: List<TimelineBlock>,
+    isStreaming: Boolean,
+    colors: MarkdownColors,
+    compact: Boolean,
+    depth: Int,
+    parentPath: String,
+) {
+    val visibleBlocks = remember(blocks) {
+        blocks.filterNot { it is TimelineBlock.Paragraph && it.text.isBlank() }
+    }
+    if (visibleBlocks.isEmpty()) return
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(Dimensions.StrokeHairline)
+            .background(MaterialTheme.colorScheme.outlineVariant),
+    )
+    CompositionLocalProvider(LocalMarkdownDetailsDepth provides depth + 1) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceSmall),
+            verticalArrangement = Arrangement.spacedBy(
+                if (compact) Dimensions.SpaceTiny else Dimensions.SpaceSmall,
+            ),
+        ) {
+            visibleBlocks.forEachIndexed { index, child ->
+                val isLast = isStreaming && index == visibleBlocks.lastIndex
+                CompositionLocalProvider(LocalMarkdownBlockPath provides "$parentPath/d$index") {
+                    MarkdownBlockView(child, isLast, colors)
+                }
+            }
+        }
+    }
+}
