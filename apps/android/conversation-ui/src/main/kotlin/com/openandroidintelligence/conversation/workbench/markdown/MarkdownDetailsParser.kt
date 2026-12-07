@@ -60,7 +60,7 @@ internal fun parseDetailsBlocksIfPresent(
     parseRaw: (String, MarkdownSourceText?) -> List<TimelineBlock>,
     parseBody: (String, MarkdownSourceText?) -> List<TimelineBlock>,
 ): List<TimelineBlock>? {
-    if (!allowDetails || detailsDepth >= MAX_DETAILS_DEPTH || !text.contains("<details", ignoreCase = true)) return null
+    if (!allowDetails || detailsDepth >= MAX_DETAILS_DEPTH || !mayContainDetailsCandidate(text)) return null
     val segments = splitTopLevelDetails(text, source, allowDeepIndent = detailsDepth > 0) ?: return null
     return buildList {
         for (segment in segments) {
@@ -78,8 +78,9 @@ private fun appendDetailsSegment(
 ) {
     when (segment) {
         is DetailsTopSegment.Raw -> {
-            val trimmed = segment.text.trim()
-            if (trimmed.isNotEmpty()) output.addAll(parseRaw(trimmed, segment.source?.trim()))
+            // 仅剥离首尾空行，保留首行水平缩进，防止折叠块前同级缩进列表变为父子嵌套或 4 空格尾段失真
+            val (trimmed, trimmedSource) = trimBlankEdgesWithSource(segment.text, segment.source)
+            if (trimmed.isNotEmpty()) output.addAll(parseRaw(trimmed, trimmedSource))
         }
         is DetailsTopSegment.Details -> {
             // 仅剥离首尾空行并按公共缩进 dedent，避免 trim() 只去掉首行缩进导致列表层级错乱或代码围栏失配
@@ -100,38 +101,59 @@ internal fun splitTopLevelDetails(
     val segments = mutableListOf<DetailsTopSegment>()
     var cursor = 0
     var rawStart = 0
-    var activeFenceLen = 0
+    var activeFence: DetailsFenceState? = null
     var foundDetails = false
 
     while (cursor < text.length) {
         val lineEnd = findDetailsLineEnd(text, cursor)
-        val updatedFence = updateDetailsFenceState(text, cursor, lineEnd, activeFenceLen, allowDeepIndent)
-        if (updatedFence != null) {
-            activeFenceLen = updatedFence
+        val (inFence, nextFence) = stepDetailsFenceState(text, cursor, lineEnd, activeFence, allowDeepIndent)
+        if (inFence) {
+            activeFence = nextFence
             cursor = skipDetailsLineBreak(text, lineEnd)
             continue
         }
-        val openTag = matchDetailsOpenAtLineStart(text, cursor, lineEnd, allowDeepIndent)
-            ?: matchIncompleteDetailsOpenAtEof(text, cursor, lineEnd, allowDeepIndent)
+        val openTag = if (isDetailsBlockquoteLine(text, cursor, lineEnd)) null else matchTopLevelDetailsOpen(text, cursor, lineEnd, allowDeepIndent)
         if (openTag == null) {
-            cursor = advanceRawLineSkippingCodeSpans(text, cursor, lineEnd, allowDeepIndent)
+            cursor = advanceNonDetailsLine(text, cursor, lineEnd, allowDeepIndent)
             continue
         }
         foundDetails = true
-        if (cursor > rawStart) {
-            segments.add(DetailsTopSegment.Raw(text.substring(rawStart, cursor), source?.slice(rawStart, cursor)))
-        }
+        appendRawRangeIfNonEmpty(segments, text, source, rawStart, cursor)
         val match = findMatchingDetailsClose(text, openTag.end)
         segments.add(buildDetailsSegment(text, source, openTag, match))
         cursor = match.closeEnd
         rawStart = cursor
     }
     if (!foundDetails) return null
-    if (rawStart < text.length) {
-        segments.add(DetailsTopSegment.Raw(text.substring(rawStart), source?.slice(rawStart)))
-    }
+    appendRawRangeIfNonEmpty(segments, text, source, rawStart, text.length)
     return segments
 }
+
+private fun advanceNonDetailsLine(text: String, lineStart: Int, lineEnd: Int, allowDeepIndent: Boolean): Int =
+    if (isDetailsBlockquoteLine(text, lineStart, lineEnd)) {
+        skipDetailsLineBreak(text, lineEnd)
+    } else {
+        advanceRawLineSkippingCodeSpans(text, lineStart, lineEnd, allowDeepIndent)
+    }
+
+private fun appendRawRangeIfNonEmpty(
+    segments: MutableList<DetailsTopSegment>,
+    text: String,
+    source: MarkdownSourceText?,
+    start: Int,
+    end: Int,
+) {
+    if (end > start) segments.add(DetailsTopSegment.Raw(text.substring(start, end), source?.slice(start, end)))
+}
+
+private fun matchTopLevelDetailsOpen(
+    text: String,
+    lineStart: Int,
+    lineEnd: Int,
+    allowDeepIndent: Boolean,
+): DetailsOpenTag? =
+    matchDetailsOpenAtLineStart(text, lineStart, lineEnd, allowDeepIndent)
+        ?: matchIncompleteDetailsOpenAtEof(text, lineStart, lineEnd, allowDeepIndent)
 
 /** 扫描普通段落行并跳过可能跨行的闭合反引号代码段，避免代码段内行首 `<details>` 被误解析。 */
 private fun advanceRawLineSkippingCodeSpans(
@@ -154,19 +176,20 @@ private fun advanceRawLineSkippingCodeSpans(
     return skipDetailsLineBreak(text, lineEnd)
 }
 
-/** 维护围栏代码状态：处于围栏内或本行开启/关闭围栏时返回新围栏长度，否则返回 null 交给正常扫描。 */
-private fun updateDetailsFenceState(
+/** 维护围栏代码状态：返回 Pair(本行是否由围栏接管跳过, 更新后的围栏状态)。 */
+private fun stepDetailsFenceState(
     text: String,
     lineStart: Int,
     lineEnd: Int,
-    activeFenceLen: Int,
+    activeFence: DetailsFenceState?,
     allowDeepIndent: Boolean,
-): Int? {
-    if (activeFenceLen > 0) {
-        return if (isClosingDetailsCodeFence(text, lineStart, lineEnd, activeFenceLen, allowDeepIndent)) 0 else activeFenceLen
+): Pair<Boolean, DetailsFenceState?> {
+    if (activeFence != null) {
+        val closed = isClosingDetailsCodeFence(text, lineStart, lineEnd, activeFence, allowDeepIndent)
+        return true to if (closed) null else activeFence
     }
     val opened = matchOpeningDetailsCodeFence(text, lineStart, lineEnd, allowDeepIndent)
-    return if (opened > 0) opened else null
+    return (opened != null) to opened
 }
 
 private fun buildDetailsSegment(
@@ -197,19 +220,27 @@ private fun buildDetailsSegment(
 private fun findMatchingDetailsClose(text: String, start: Int): DetailsBodyMatch {
     var depth = 1
     var pos = start
-    var activeFenceLen = 0
+    var activeFence: DetailsFenceState? = null
     var atLineStart = false
     var allowOpenHere = true
 
     while (pos < text.length) {
         val lineEnd = findDetailsLineEnd(text, pos)
         val nextLineStart = skipDetailsLineBreak(text, lineEnd)
-        // 折叠体内部经 dedent 后可包含 4 空格缩进围栏，这里同步放开围栏缩进检测以保护围栏内标签
-        val updatedFence = if (atLineStart) updateDetailsFenceState(text, pos, lineEnd, activeFenceLen, allowDeepIndent = true) else null
-        if (updatedFence != null) {
-            activeFenceLen = updatedFence
-            pos = nextLineStart
-            continue
+        if (atLineStart) {
+            // 折叠体内部经 dedent 后可包含 4 空格缩进围栏，这里同步放开围栏缩进检测以保护围栏内标签
+            val (inFence, nextFence) = stepDetailsFenceState(text, pos, lineEnd, activeFence, allowDeepIndent = true)
+            if (inFence) {
+                activeFence = nextFence
+                pos = nextLineStart
+                continue
+            }
+            // 引用块属于内部独立容器：引用行内的 `</details>` 或未闭合围栏不得提前闭合外层 `<details>`
+            if (isDetailsBlockquoteLine(text, pos, lineEnd)) {
+                pos = nextLineStart
+                allowOpenHere = false
+                continue
+            }
         }
         val scanned = scanDetailsLineTags(text, pos, lineEnd, atLineStart || allowOpenHere, depth)
         val close = scanned.matchedClose
@@ -221,7 +252,7 @@ private fun findMatchingDetailsClose(text: String, start: Int): DetailsBodyMatch
         atLineStart = scanned.atLineStart
         allowOpenHere = false
     }
-    return DetailsBodyMatch(text.length, text.length, isComplete = false, endedInsideFence = activeFenceLen > 0)
+    return DetailsBodyMatch(text.length, text.length, isComplete = false, endedInsideFence = activeFence != null)
 }
 
 private fun scanDetailsLineTags(

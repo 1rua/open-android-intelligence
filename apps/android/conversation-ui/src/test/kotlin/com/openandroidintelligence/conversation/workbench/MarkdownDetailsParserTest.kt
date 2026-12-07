@@ -65,24 +65,32 @@ class MarkdownDetailsParserTest {
             内容二
             </DETAILS>
 
-            <details data-open="true" open="false">
+            <details data-open="true" title="open">
             <summary>仍应折叠</summary>
             内容三
+            </details>
+
+            <details open="false">
+            <summary>HTML布尔属性存在即展开</summary>
+            内容四
             </details>
         """.trimIndent()
 
         val blocks = MarkdownParser.parse(input)
 
-        assertEquals(3, blocks.size)
+        assertEquals(4, blocks.size)
         val first = blocks[0] as TimelineBlock.DetailsBlock
         val second = blocks[1] as TimelineBlock.DetailsBlock
         val third = blocks[2] as TimelineBlock.DetailsBlock
+        val fourth = blocks[3] as TimelineBlock.DetailsBlock
         assertTrue(first.isOpen)
         assertTrue(second.isOpen)
         assertFalse(third.isOpen)
+        assertTrue(fourth.isOpen)
         assertEquals("默认展开一", first.summary)
         assertEquals("默认展开二", second.summary)
         assertEquals("仍应折叠", third.summary)
+        assertEquals("HTML布尔属性存在即展开", fourth.summary)
     }
 
     @Test

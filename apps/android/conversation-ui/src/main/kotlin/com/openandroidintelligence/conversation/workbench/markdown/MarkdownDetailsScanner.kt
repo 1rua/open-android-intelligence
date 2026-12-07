@@ -1,10 +1,15 @@
 package com.openandroidintelligence.conversation.workbench
 
 private const val MAX_DETAILS_TAG_LENGTH = 256
-private const val MAX_DETAILS_CODE_SPAN_LOOKAHEAD = 4096
 private const val DETAILS_OPEN_PREFIX = "<details"
 private const val SUMMARY_OPEN_PREFIX = "<summary"
 private const val SUMMARY_OPEN_TAG = "<summary>"
+
+/** 代码围栏状态：同时记录围栏字符（`` ` `` 或 `~`）与长度，遵循 CommonMark 同字符闭合规则。 */
+internal data class DetailsFenceState(
+    val marker: Char,
+    val length: Int,
+)
 
 /** 文本中的半开区间 `[start, end)`，替代闭区间 `IntRange` 与无语义 `Pair`。 */
 internal data class DetailsTextSpan(
@@ -18,31 +23,41 @@ internal data class DetailsOpenTag(
     val isOpen: Boolean,
 )
 
-/** 跳过闭合的行内反引号代码段（允许同一段落内跨行，遇空行或代码围栏起始行立即停止）。 */
+/** 快路径判定：全文含 `<details` 或末尾行出现至少 2 字符的 `<details` 前缀（如流式 `<deta`）时才进入扫描。 */
+internal fun mayContainDetailsCandidate(text: String): Boolean {
+    if (text.contains(DETAILS_OPEN_PREFIX, ignoreCase = true)) return true
+    val lastBreak = maxOf(text.lastIndexOf('\n'), text.lastIndexOf('\r'))
+    val lineStart = if (lastBreak >= 0) lastBreak + 1 else 0
+    val openStart = skipHorizontalWhitespace(text, lineStart, text.length)
+    val tailLen = text.length - openStart
+    return tailLen in 2 until DETAILS_OPEN_PREFIX.length &&
+        DETAILS_OPEN_PREFIX.regionMatches(0, text, openStart, tailLen, ignoreCase = true)
+}
+
+/** 跳过闭合的行内反引号代码段（允许同一段落内任意长度跨行，遇空行或代码围栏起始行立即停止）。 */
 internal fun skipBoundedDetailsCodeSpan(
     text: String,
     tickStart: Int,
     allowDeepFenceIndent: Boolean = false,
 ): Int {
-    val ticks = countBacktickRun(text, tickStart, text.length)
-    val limit = minOf(text.length, tickStart + MAX_DETAILS_CODE_SPAN_LOOKAHEAD)
+    val ticks = countCharRun(text, tickStart, text.length, '`')
     var index = tickStart + ticks
-    while (index < limit) {
+    while (index < text.length) {
         if (stopsDetailsCodeSpanAt(text, index, allowDeepFenceIndent)) return tickStart + ticks
         if (text[index] != '`') {
             index++
             continue
         }
-        val run = countBacktickRun(text, index, limit)
+        val run = countCharRun(text, index, text.length, '`')
         if (run == ticks) return index + run
         index += run
     }
     return tickStart + ticks
 }
 
-private fun countBacktickRun(text: String, start: Int, limit: Int): Int {
+private fun countCharRun(text: String, start: Int, limit: Int, target: Char): Int {
     var count = 0
-    while (start + count < limit && text[start + count] == '`') count++
+    while (start + count < limit && text[start + count] == target) count++
     return count
 }
 
@@ -53,7 +68,7 @@ private fun stopsDetailsCodeSpanAt(text: String, index: Int, allowDeepFenceInden
     val nextLineEnd = findDetailsLineEnd(text, nextLineStart)
     // 空行或新代码围栏起行均结束当前段落，防止未闭合反引号跨过开围栏导致围栏内标签失护
     return isLineBlank(text, nextLineStart, nextLineEnd) ||
-        matchOpeningDetailsCodeFence(text, nextLineStart, nextLineEnd, allowDeepFenceIndent) > 0
+        matchOpeningDetailsCodeFence(text, nextLineStart, nextLineEnd, allowDeepFenceIndent) != null
 }
 
 private fun isLineBlank(text: String, start: Int, end: Int): Boolean {
@@ -73,7 +88,7 @@ internal fun matchDetailsOpenAtLineStart(
     return matchDetailsOpenTagAt(text, index, lineEnd)
 }
 
-/** 识别流式输出末尾尚未闭合 `>` 的行首半截 `<details` / `<details open` 开标签，避免首帧闪现原标签。 */
+/** 识别流式输出末尾尚未闭合 `>` 的行首半截开标签（如 `<deta`、`<details`、`<details open`），避免外露原标签。 */
 internal fun matchIncompleteDetailsOpenAtEof(
     text: String,
     lineStart: Int,
@@ -82,6 +97,12 @@ internal fun matchIncompleteDetailsOpenAtEof(
 ): DetailsOpenTag? {
     if (lineEnd != text.length) return null
     val openStart = skipDetailsIndent(text, lineStart, lineEnd, allowDeepIndent)
+    val tailLen = lineEnd - openStart
+    if (tailLen in 2 until DETAILS_OPEN_PREFIX.length &&
+        DETAILS_OPEN_PREFIX.regionMatches(0, text, openStart, tailLen, ignoreCase = true)
+    ) {
+        return DetailsOpenTag(openStart, lineEnd, isOpen = false)
+    }
     val nameEnd = openStart + DETAILS_OPEN_PREFIX.length
     if (nameEnd > lineEnd || !text.regionMatches(openStart, DETAILS_OPEN_PREFIX, 0, DETAILS_OPEN_PREFIX.length, ignoreCase = true)) {
         return null
@@ -139,7 +160,7 @@ private fun findDetailsTagCloseBracket(text: String, start: Int, limit: Int): In
     return -1
 }
 
-/** 仅解析布尔属性 `open`（忽略其他属性，不引入任意 HTML/脚本执行面）。 */
+/** 遵循 HTML 布尔属性标准解析 `open`（属性存在即为展开；忽略其他属性，不引入任意 HTML/脚本执行面）。 */
 private fun hasDetailsOpenAttribute(rawAttributes: String): Boolean {
     var index = 0
     while (index < rawAttributes.length) {
@@ -147,11 +168,9 @@ private fun hasDetailsOpenAttribute(rawAttributes: String): Boolean {
         if (index >= rawAttributes.length) break
         val nameEnd = findAttributeNameEnd(rawAttributes, index)
         val attrName = rawAttributes.substring(index, nameEnd)
-        val (attrValue, nextIndex) = readOptionalAttributeValue(rawAttributes, nameEnd)
+        val (_, nextIndex) = readOptionalAttributeValue(rawAttributes, nameEnd)
         index = nextIndex
-        if (attrName.equals("open", ignoreCase = true)) {
-            return attrValue == null || !attrValue.equals("false", ignoreCase = true)
-        }
+        if (attrName.equals("open", ignoreCase = true)) return true
     }
     return false
 }
@@ -199,33 +218,43 @@ internal fun matchDetailsTagCloseAt(text: String, start: Int, end: Int, tagName:
     return if (cursor < end && text[cursor] == '>') cursor + 1 else -1
 }
 
+internal fun isDetailsBlockquoteLine(text: String, lineStart: Int, lineEnd: Int): Boolean {
+    val index = skipHorizontalWhitespace(text, lineStart, lineEnd)
+    return index < lineEnd && text[index] == '>'
+}
+
 internal fun matchOpeningDetailsCodeFence(
     text: String,
     lineStart: Int,
     lineEnd: Int,
     allowDeepIndent: Boolean = false,
-): Int {
+): DetailsFenceState? {
     val index = skipDetailsIndent(text, lineStart, lineEnd, allowDeepIndent)
-    val ticks = countBacktickRun(text, index, lineEnd)
-    if (ticks < 3) return 0
+    if (index >= lineEnd) return null
+    val marker = text[index]
+    if (marker != '`' && marker != '~') return null
+    val run = countCharRun(text, index, lineEnd, marker)
+    if (run < 3) return null
     // CommonMark：反引号围栏的 info 字符串不得含反引号，避免把行内代码误判为围栏
-    for (cursor in (index + ticks) until lineEnd) {
-        if (text[cursor] == '`') return 0
+    if (marker == '`') {
+        for (cursor in (index + run) until lineEnd) {
+            if (text[cursor] == '`') return null
+        }
     }
-    return ticks
+    return DetailsFenceState(marker, run)
 }
 
 internal fun isClosingDetailsCodeFence(
     text: String,
     lineStart: Int,
     lineEnd: Int,
-    requiredTicks: Int,
+    activeFence: DetailsFenceState,
     allowDeepIndent: Boolean = false,
 ): Boolean {
     val index = skipDetailsIndent(text, lineStart, lineEnd, allowDeepIndent)
-    val ticks = countBacktickRun(text, index, lineEnd)
-    if (ticks < requiredTicks) return false
-    for (cursor in (index + ticks) until lineEnd) {
+    val run = countCharRun(text, index, lineEnd, activeFence.marker)
+    if (run < activeFence.length) return false
+    for (cursor in (index + run) until lineEnd) {
         if (text[cursor] != ' ' && text[cursor] != '\t') return false
     }
     return true
@@ -304,6 +333,20 @@ internal fun normalizeSummaryWithSource(
     val text = out.toString()
     val mapped = source?.let { MarkdownSourceText(text, offsets.toIntArray(), it.offsets[first]) }
     return text to mapped
+}
+
+/** 仅剥离首尾空行，完整保留非空行的前导水平缩进与原文偏移映射（避免同级缩进列表或 4 空格文本失真）。 */
+internal fun trimBlankEdgesWithSource(
+    raw: String,
+    source: MarkdownSourceText?,
+): Pair<String, MarkdownSourceText?> {
+    val lines = raw.lines()
+    val first = lines.indexOfFirst { it.isNotBlank() }
+    if (first < 0) return "" to null
+    val last = lines.indexOfLast { it.isNotBlank() }
+    val keptLines = lines.subList(first, last + 1)
+    val keptSources = source?.lines()?.subList(first, last + 1)
+    return keptLines.joinToString("\n") to keptSources?.let { MarkdownSourceText.join(it, "\n") }
 }
 
 /** 剥离折叠体首尾空行并按非空行公共缩进统一 dedent，保留相对缩进与原文偏移映射。 */
