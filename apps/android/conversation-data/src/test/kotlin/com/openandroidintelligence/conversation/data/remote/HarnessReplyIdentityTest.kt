@@ -30,16 +30,18 @@ import org.junit.Test
 class HarnessReplyIdentityTest {
     @Test fun `首屏裁掉无归档的旧轮时仍补回同轮取消回执`() = runTest {
         withRepository { repository, host, events ->
-            val oldStart = durable(1, "turn/start", obj("turn" to 1))
-            host.emit(oldStart)
+            host.startReply()
             runCurrent()
             assertEquals("1", repository.generationSnapshot.value.generationId)
+            val partial = events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message
+            assertEquals("STREAMING", partial.state)
+            val before = events.size
 
             host.activeTurnId = "2"
             host.records = listOf(
-                oldStart, userMessage(2, 1, "old-user"),
-                durable(3, "turn/end", obj("turn" to 1, "reason" to obj("kind" to "aborted"))),
-                durable(4, "turn/start", obj("turn" to 2)), userMessage(5, 2, "new-user"),
+                durable(1, "turn/start", obj("turn" to 1)), userMessage(3, 1, "old-user"),
+                durable(4, "turn/end", obj("turn" to 1, "reason" to obj("kind" to "aborted"))),
+                durable(5, "turn/start", obj("turn" to 2)), userMessage(6, 2, "new-user"),
             )
             val recent = repository.readRecentHistory(conversationId)
 
@@ -49,6 +51,10 @@ class HarnessReplyIdentityTest {
             assertEquals("2", repository.generationSnapshot.value.generationId)
             assertEquals(GenerationState.RUNNING, repository.generationSnapshot.value.state)
             assertEquals("1", events.filterIsInstance<VerifiedConversationEvent.GenerationCancelled>().single().generationId)
+            val finished = events.drop(before).filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single().message
+            assertEquals(partial.id, finished.id)
+            assertEquals("CONFIRMED", finished.state)
+            assertEquals(partial.parts, finished.parts)
         }
     }
 

@@ -20,7 +20,10 @@ internal data class ReplayedRemoteTimeline(
     val page: TimelinePage, val messages: List<TimelineMessage>, val recovered: RecoveredGeneration? = null,
     val harnessQuestionTurn: String? = null,
     val replyReplacements: List<VerifiedConversationEvent.TimelineUpsert> = emptyList(),
-)
+) {
+    fun eventsForPublication(): List<VerifiedConversationEvent> =
+        replyReplacements + recovered?.takeIf { it.outsideRecentWindow }?.events.orEmpty()
+}
 
 internal data class FinishedHistoricalReplay(
     val events: List<VerifiedConversationEvent>, val ended: RemoteFollowTurnEnd?, val codexActive: String?,
@@ -67,6 +70,7 @@ internal class HistoricalNumberedTurnEnds {
 
 internal data class RecoveredGeneration(
     val generationId: String, val ended: RemoteFollowTurnEnd?, val events: List<VerifiedConversationEvent>,
+    val outsideRecentWindow: Boolean = false,
 )
 
 internal fun historyNotifiesSnapshot(enabled: Boolean, page: PageRequest, backend: String): Boolean =
@@ -115,7 +119,7 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
     )
     finished.events.forEach { recordPageVisibility(it, acceptedPageIds, retractions) }
     val recovered = if (reconcileActivity) recoverReplayedGeneration(history, mediaRead, finished) else null
-    recovered?.events?.forEach { recordPageVisibility(it, acceptedPageIds, retractions) }
+    recovered?.pageEvents().orEmpty().forEach { recordPageVisibility(it, acceptedPageIds, retractions) }
 
     val pageIds = acceptedPageIds + history.records.flatMap { durableMessageIds(it) }
     harnessReplyAttempts.observeCursor(history.revision)
@@ -133,6 +137,9 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
         (croppedReplacements + replacements).mapNotNull { it.currentHarnessArchive(rows) },
     )
 }
+
+private fun RecoveredGeneration.pageEvents(): List<VerifiedConversationEvent> =
+    events.takeUnless { outsideRecentWindow }.orEmpty()
 
 /** 只回放已有归档回执指向的窗口外正文。替换事件单独发布，首屏仍保留原有边界。 */
 private fun RemoteTimelineProjection.replayCroppedHarnessArchives(
@@ -226,8 +233,8 @@ private fun RemoteTimelineProjection.reconcileHarnessActivity(
     if (!history.canReconcileHarnessTurn(end)) return null
     val recovered = if (end != null) recoverHarnessTurnEnd(id, end, historyRead) else retireHistoryTurn(id, historyRead)
     history.explicitActiveGenerationId?.let(::confirmGeneration)
-    // 窗口外终态只结算原轮次，恢复副作用不作为首屏正文。
-    if (end != null && visibleEnd == null) return recovered.copy(events = emptyList())
+    // 窗口外终态单独更新已经显示的旧流式行。
+    if (end != null && visibleEnd == null) return recovered.copy(outsideRecentWindow = true)
     return recovered
 }
 

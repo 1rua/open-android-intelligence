@@ -374,7 +374,7 @@ class RemoteConversationRepository(
     }
 
     private suspend fun reconcileHistoryTurn(id: String, target: RemoteTimelineProjection, replay: ReplayedRemoteTimeline) {
-        replay.replyReplacements.forEach { publish(id, it) }
+        replay.eventsForPublication().forEach { publish(id, it) }
         val recovered = replay.recovered ?: return
         val ended = recovered.ended
         if (ended != null) {
