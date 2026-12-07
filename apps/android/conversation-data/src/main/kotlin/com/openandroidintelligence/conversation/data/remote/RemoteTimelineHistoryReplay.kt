@@ -116,7 +116,10 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
     val visibleRows = rows.values.filterNot { it.id in retractions || hiddenCodexItems.hidesArchiveRow(it) }
     return ReplayedRemoteTimeline(
         TimelinePage(visibleRows.filter { it.id in pageIds }, history.nextCursor, history.revision,
-            projectionRetractions = retractions, turnFileChanges = authoritativeTurnFileChanges()),
+            projectionRetractions = retractions, turnFileChanges = authoritativeTurnFileChanges(),
+            hasCompleteHistory = history.windowStartReached ?: true, hasRecentHistory = true,
+            recentTurnStartId = history.windowRecentTurnStartId?.takeIf(pageIds::contains),
+            earlierTurnStartIds = history.windowEarlierTurnStartIds.filter(pageIds::contains)),
         visibleRows,
         recovered,
         history.explicitActiveGenerationId?.takeIf { reconcileActivity && acceptsQuestionTurn(it) },

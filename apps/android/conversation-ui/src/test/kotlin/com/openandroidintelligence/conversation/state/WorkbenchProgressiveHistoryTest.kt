@@ -1,0 +1,168 @@
+package com.openandroidintelligence.conversation.state
+
+import com.openandroidintelligence.conversation.model.CatalogVersion
+import com.openandroidintelligence.conversation.model.ConversationId
+import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.model.MessagePart
+import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
+import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
+import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
+import com.openandroidintelligence.conversation.ports.ConversationRepository
+import com.openandroidintelligence.conversation.ports.ConversationScope
+import com.openandroidintelligence.conversation.ports.TimelineMessage
+import com.openandroidintelligence.conversation.ports.TimelinePage
+import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
+import com.openandroidintelligence.conversation.state.WorkbenchLocalFirstTest.Host
+import com.openandroidintelligence.conversation.state.WorkbenchLocalFirstTest.MemoryStore
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class WorkbenchProgressiveHistoryTest {
+    @Test fun `离线先展示部分镜像并从镜像边界继续向前读`() = runTest {
+        val repo = ProgressiveRepository()
+        val disk = object : AwaitableWorkbenchPersistence by MemoryStore(null) {
+            override suspend fun loadTimeline(conversationId: String): TimelinePage? = error("应走最近窗口的镜像入口")
+            override suspend fun loadRecentTimeline(conversationId: String) = recent(thread, "cached-boundary")
+        }
+        repo.older = { _, _ -> TimelinePage(listOf(message("old", 10)), null) }
+        val workbench = controller(repo, disk)
+        try {
+            workbench.setRemoteConversationOnline(false)
+            workbench.openThread(thread.value)
+            runCurrent()
+            assertEquals("local", workbench.state.value.timelineDataSource)
+            assertEquals(listOf("recent"), workbench.keys())
+            assertEquals(0, repo.recentReads)
+            workbench.loadOlderHistory()
+            runCurrent()
+            assertEquals(listOf("cached-boundary"), repo.cursors)
+            assertEquals(listOf("old", "recent"), workbench.keys())
+            assertFalse(workbench.state.value.historyWindow.canLoadOlder)
+        } finally { workbench.close() }
+    }
+
+    @Test fun `部分首屏继续实时流式输出且迟到旧页不改写本轮`() = runTest {
+        val repo = ProgressiveRepository()
+        val returnOlder = CompletableDeferred<TimelinePage>()
+        repo.older = { _, _ -> returnOlder.await() }
+        val workbench = controller(repo)
+        try {
+            workbench.openThread(thread.value)
+            runCurrent()
+            assertEquals(listOf("recent"), workbench.keys())
+            assertTrue(repo.cursors.isEmpty())
+            workbench.loadOlderHistory()
+            val live = message("live", 30, sender = "assistant", state = "STREAMING", text = "实时正文")
+            repo.host.events.emit(VerifiedConversationEvent.TimelineUpsert("live", 30, 3, live, StreamPresentationOrigin.LIVE))
+            runCurrent()
+            val overlap = live.copy(parts = listOf(MessagePart.Text("旧快照")), state = "CONFIRMED", contentRevision = 4)
+            returnOlder.complete(TimelinePage(listOf(message("old", 10), overlap), null))
+            runCurrent()
+            assertEquals(GenerationState.RUNNING, workbench.state.value.generation)
+            val reply = workbench.entries().single { it.key == "live" }
+            assertEquals("实时正文", reply.text)
+            assertEquals(StreamPresentationOrigin.LIVE, reply.presentation?.origin)
+            assertTrue(reply.isStreaming)
+            repo.host.events.emit(VerifiedConversationEvent.GenerationCancelled("cancel", 31, "live-turn", thread))
+            runCurrent()
+            assertEquals(GenerationState.CANCELLED, workbench.state.value.generation)
+            assertFalse(workbench.entries().single { it.key == "live" }.isStreaming)
+        } finally { workbench.close() }
+    }
+
+    @Test fun `过期游标仅结束旧页加载且再次下拉仍可重试同一边界`() = runTest {
+        val repo = ProgressiveRepository()
+        repo.older = { _, _ -> error("CURSOR_EXPIRED") }
+        val workbench = controller(repo)
+        try {
+            workbench.openThread(thread.value)
+            runCurrent()
+            workbench.loadOlderHistory()
+            runCurrent()
+            val failed = workbench.state.value.historyWindow
+            assertFalse(failed.loadingOlder)
+            assertTrue(failed.canLoadOlder && failed.olderFailureId != null)
+            assertEquals(listOf("recent"), workbench.keys())
+            assertNull(workbench.state.value.notice)
+            repo.older = { _, _ -> TimelinePage(emptyList(), null) }
+            workbench.loadOlderHistory()
+            runCurrent()
+            assertEquals(listOf("boundary", "boundary"), repo.cursors)
+            assertNull(workbench.state.value.historyWindow.olderFailureId)
+            assertFalse(workbench.state.value.historyWindow.canLoadOlder)
+        } finally { workbench.close() }
+    }
+
+    @Test fun `切到另一个会话再切回时丢弃上次打开的旧页`() = runTest {
+        val repo = ProgressiveRepository()
+        var firstRead: Continuation<TimelinePage>? = null
+        repo.older = { _, _ -> suspendCoroutine { firstRead = it } }
+        val workbench = controller(repo)
+        try {
+            workbench.openThread(thread.value)
+            runCurrent()
+            workbench.loadOlderHistory()
+            runCurrent()
+            workbench.openThread("other")
+            runCurrent()
+            workbench.openThread(thread.value)
+            runCurrent()
+            requireNotNull(firstRead).resume(TimelinePage(listOf(message("stale", 1)), null))
+            runCurrent()
+            assertEquals(listOf("recent"), workbench.keys())
+            assertTrue(workbench.state.value.historyWindow.canLoadOlder)
+            assertFalse(workbench.state.value.historyWindow.loadingOlder)
+        } finally { workbench.close() }
+    }
+
+    private fun TestScope.controller(repo: ConversationRepository, disk: AwaitableWorkbenchPersistence? = null) =
+        WorkbenchController(backgroundScope, repo, Catalog, { ConversationScope("profile", "host", "account", "device") },
+            persistence = disk, persistenceDispatcher = StandardTestDispatcher(testScheduler), restoreLastThread = false)
+
+    private fun WorkbenchController.entries() = (state.value.displayedTimeline as Loadable.Ready).value
+    private fun WorkbenchController.keys() = entries().map { it.key }
+
+    private class ProgressiveRepository(val host: Host = Host()) : ConversationRepository by host {
+        var recentReads = 0
+        val cursors = mutableListOf<String>()
+        var older: suspend (String, String) -> TimelinePage = { _, _ -> error("未安排旧页读取") }
+        override suspend fun readRecentHistory(conversationId: String): TimelinePage {
+            recentReads++
+            return recent(ConversationId(conversationId), "boundary")
+        }
+        override suspend fun readOlderHistory(conversationId: String, cursor: String): TimelinePage {
+            cursors += cursor
+            return older(conversationId, cursor)
+        }
+    }
+
+    private companion object {
+        val thread = ConversationId("target")
+        val Catalog = object : AgentCommandCatalogRepository {
+            override suspend fun get(gatewayId: String, languageCode: String) =
+                AgentCommandCatalog(CatalogVersion("test"), emptyList())
+        }
+
+        fun recent(conversation: ConversationId, cursor: String) = TimelinePage(
+            listOf(message("recent", 20).copy(conversationId = conversation)), cursor,
+            hasCompleteHistory = false, hasRecentHistory = true, recentTurnStartId = "recent",
+        )
+
+        fun message(key: String, timestamp: Long, sender: String = "user", state: String = "CONFIRMED", text: String = key) =
+            TimelineMessage(key, sender, listOf(MessagePart.Text(text)), timestamp, state, thread,
+                generationId = "live-turn".takeIf { key == "live" })
+    }
+}

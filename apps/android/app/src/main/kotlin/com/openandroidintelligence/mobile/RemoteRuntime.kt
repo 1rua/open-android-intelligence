@@ -27,12 +27,12 @@ import com.openandroidintelligence.gateway.remote.facade.PhoneRemoteRpcHostHandl
 import com.openandroidintelligence.gateway.remote.identity.RemoteRole
 import com.openandroidintelligence.gateway.remote.network.AuthenticatedRemotePeer
 import com.openandroidintelligence.gateway.remote.network.RemoteHostDevice
+import com.openandroidintelligence.gateway.remote.network.RemotePrefetchNetwork
 import com.openandroidintelligence.gateway.remote.rpc.*
 import com.openandroidintelligence.gateway.remote.runtime.RemoteClientFailure
 import com.openandroidintelligence.gateway.remote.runtime.RemoteDataConnectionClosure
 import com.openandroidintelligence.gateway.remote.runtime.RemoteReconnectPolicy
 import com.openandroidintelligence.gateway.schema.Json
-import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
 import com.openandroidintelligence.kernel.PairingGrantStateHolder
 import com.openandroidintelligence.mobile.assistant.*
@@ -162,6 +162,11 @@ class RemoteRuntime(
     }
 
     val accountRuntime = accountFactory(handler)
+    private val historyPrefetch by lazy { (accountRuntime as? ProductionRemoteAccountConnection)?.let { account ->
+        RemoteHistoryPrefetch(context, account, ::prefetchCarriers, ::allowsHistoryPrefetch, ::openPrefetchMirror,
+            RemoteHistoryPrefetchBatch(clock, delayFn))
+    } }
+    private val historyPrefetchLease get() = (accountRuntime as? ProductionRemoteAccountConnection)?.hasHistoryPrefetchLease == true
     private val mainSessionDiagnostics = diagnostics?.let { sink ->
         RemoteMainSessionDiagnostics(sink) { owner ->
             val account = accountRuntime.account.value ?: agentConnection.value.account
@@ -750,6 +755,11 @@ class RemoteRuntime(
         if (foregrounded) keepAlive.onForegrounded(work) else keepAlive.update(work, foreground)
     }
 
+    private fun onConversationWorkChanged() {
+        if (historyPrefetchLease && hasForegroundConversationWork()) historyPrefetch?.yieldToForeground()
+        refreshBackgroundWork()
+    }
+
     private fun observeBackgroundWork() {
         workObserver?.cancel()
         reconcileObserver?.cancel()
@@ -757,7 +767,7 @@ class RemoteRuntime(
         workObserver = scope.launch {
             val main = controller.value ?: return@launch
             val assistant = assistantWorkspace?.hasActiveWork ?: MutableStateFlow(false)
-            combine(main.hasActiveWork, assistant) { _, _ -> Unit }.collect { refreshBackgroundWork() }
+            combine(main.hasActiveWork, assistant) { _, _ -> Unit }.collect { onConversationWorkChanged() }
         }
         val activeRepo = repository
         val selectedKey = activeRepo?.workspace?.endpoint?.key ?: workspaceContext.value.activeWorkspace
@@ -1383,6 +1393,7 @@ class RemoteRuntime(
 
     /** 先登记用户选择，再启动协程，避免控制面恢复抢占刚发起的切换。 */
     private fun launchWorkspaceSelection(operation: suspend (Long, Long) -> Unit): Job = synchronized(selectionRequestLock) {
+        if (historyPrefetchLease) historyPrefetch?.yieldToForeground()
         val ticket = switchGeneration.incrementAndGet()
         val lossEpochAtStart = networkLossEpoch.get()
         val previousLoop = reconnectLoopJob
@@ -1549,6 +1560,7 @@ class RemoteRuntime(
                 )
             },
         )
+        historyPrefetch?.confirm(account, agent)
         preferences.edit().putString(lastHostBackendKey(account, agent.hostId), agent.backendId.value).apply()
         quickControl.refreshQuickControlBinding(activeThreadRef?.get())
         mutableController.value?.state?.value?.activeThreadId?.let { refreshModels(it) }
@@ -1799,9 +1811,15 @@ class RemoteRuntime(
         }
     }.also { it.start() }
 
+    private fun dataRecoveryAvailable() = networkConnected && !historyPrefetchLease
+
+    private fun reconnectAfterNetworkEvent(generation: Long) {
+        if (!historyPrefetchLease) reconnectInPlaceInternal(forceClientControl = false, automaticGeneration = generation)
+    }
+
     /** Presence、控制面代际或前台恢复只触发一次即时恢复；连接健康时保持幂等。 */
     private fun requestImmediateDataReconnect() {
-        if (!networkConnected) return
+        if (!dataRecoveryAvailable()) return
         val generation = switchGeneration.get()
         val state = agentConnection.value
         if (state.phase == AgentConnectionPhase.AUTH_REVOKED || state.phase == AgentConnectionPhase.DISCONNECTED) return
@@ -1811,7 +1829,7 @@ class RemoteRuntime(
         ) return
         if (state.phase == AgentConnectionPhase.CONNECTED && hotRepository?.isOnline == true) return
         if (state.reconnectingInPlace && activeOperationJob?.isActive == true) return
-        reconnectInPlaceInternal(forceClientControl = false, automaticGeneration = generation)
+        reconnectAfterNetworkEvent(generation)
     }
 
     /** 只处理当前数据通道的终止；迟到旧连接或主动拆线不得覆盖新工作区。 */
@@ -1837,7 +1855,7 @@ class RemoteRuntime(
             it.copy(phase = AgentConnectionPhase.OFFLINE, offlineConfirmed = true,
                 errorCode = if (closure.code == "CONNECTION_REPLACED") it.errorCode ?: closure.code else closure.code)
         })
-        if (networkConnected) startBackgroundReconnectLoop(target, ticket)
+        if (dataRecoveryAvailable()) startBackgroundReconnectLoop(target, ticket)
     }
 
     private suspend fun launchInPlaceReconnectUnderLock(
@@ -2097,7 +2115,7 @@ class RemoteRuntime(
                 }
             },
             prepareTimelineSnapshot = { key, conversationId ->
-                prepareTimelineSnapshotReconciliation(local.scope, key, conversationId)
+                nativeConversationNotifications.prepareTimelineSnapshotReconciliation(local.scope, endpointId(key), conversationId)
             },
             allocateProjectionRevision = local.mirror.openRemoteProjectionSource(),
         ).apply { bindCodexArchiveEvidence(local.mirror::readCodexArchiveEvidence) }
@@ -2220,6 +2238,7 @@ class RemoteRuntime(
                 )
             },
         )
+        historyPrefetch?.confirm(target.account, agent)
         observeChannelTransport(target.channel)
         quickControl.refreshQuickControlBinding(activeThreadRef?.get())
     }
@@ -2393,6 +2412,7 @@ class RemoteRuntime(
         publishOfflineWorkspaceHandle(handle, initialThreadId)
         workspaceCatalogCache.saveSelection(workspace)
         val agentKey = AgentKey.fromEndpointKey(workspace.endpoint.key)
+        agentConnection.value.account?.let { historyPrefetch?.offlineSelection(it, agentKey) }
         updateLayerStates(
             workspaceTransform = { current ->
                 current.copy(
@@ -2523,6 +2543,7 @@ class RemoteRuntime(
     fun closeSubagentPreview() = quickControl.closeSubagentPreview()
 
     fun logout() = scope.launch {
+        historyPrefetch?.clear()
         mainSessionDiagnostics?.retire(clearSelection = true)
         quickControl.clearQuickControlBinding()
         switchGeneration.incrementAndGet()
@@ -2856,28 +2877,8 @@ class RemoteRuntime(
         updateLayerStates(agentTransform = { it.copy(errorCode = code) })
     }
 
-    private fun backendDisplayName(backend: String): String = when (backend) {
-        "harness" -> "DSH"
-        "codex" -> "Codex"
-        else -> backend.replaceFirstChar { it.uppercaseChar() }
-    }
-
     private fun lastHostBackendKey(account: RemoteActiveAccount, hostId: String): String =
         "last-host-backend:${profileId(account.origin)}:${account.accountId}:$hostId"
-
-    private fun buildHostDiscoveredAgents(
-        account: RemoteActiveAccount,
-        hostId: String,
-        hostName: String,
-        carriers: List<RemoteSessionCarrier>,
-    ): List<DiscoveredAgent> {
-        val origin = RemoteServiceOrigin.fromCanonicalOrigin(account.origin)
-        return carriers.map { carrier ->
-            val name = backendDisplayName(carrier.backend)
-            DiscoveredAgent(AgentKey(origin, account.accountId, hostId, BackendId(carrier.backend)),
-                hostName, name, "$hostName · $name", availability = EndpointAvailability.AVAILABLE)
-        }
-    }
 
     private fun mergeHostAgents(
         current: AgentConnectionState,
@@ -2890,23 +2891,7 @@ class RemoteRuntime(
         workspaceCatalogCache.saveDiscoveredAgents(account, merged)
         return current.copy(agents = merged)
     }
-    private fun carriers(channel: RemoteRpcChannel): List<RemoteSessionCarrier> = buildList {
-        fun ready(backend: String, capability: String): Boolean {
-            if (capability !in channel.capabilities) return false
-            if (channel.workspaceTypes.isEmpty()) return true
-            return channel.workspaceTypes.firstOrNull { JsonFields.string(it, "id") == backend }?.let {
-                JsonFields.bool(it, "available") == true && JsonFields.string(it, "capability") in channel.capabilities
-            } == true
-        }
-        // 官方类型清单只细化 Codex/ACP，Harness 由独立的 Session V3 能力声明。
-        if ("harness.remote.v3" in channel.capabilities) add(HarnessSessionCarrier(channel))
-        if (ready("codex", "codex.appserver.v1")) add(CodexSessionCarrier(channel))
-        if ("agent.acp.v1" in channel.capabilities) {
-            setOf("cursor", "antigravity", "pi", "opencode", "claude", "hermes")
-                .filter { ready(it, "agent.acp.$it.v1") }
-                .forEach { add(acpCarrierFactory.create(channel, it)) }
-        }
-    }
+    private fun carriers(channel: RemoteRpcChannel) = remoteSessionCarriers(channel, acpCarrierFactory::create)
 
     private fun conversationScope(key: EndpointKey) =
         ConversationScope(profileId(key.origin.value), endpointId(key), key.accountId, installationId())
@@ -3008,6 +2993,7 @@ class RemoteRuntime(
 
     internal fun setAssistantPresence(clientToken: String, sessionToken: String?, visible: Boolean) {
         assistantPresence[clientToken] = sessionToken to visible
+        if (visible && historyPrefetchLease) historyPrefetch?.yieldToForeground()
     }
 
     internal fun releaseAssistantClient(token: String) {
@@ -3206,7 +3192,31 @@ class RemoteRuntime(
         return true
     }
 
+    internal fun onAppStarting() {
+        historyPrefetch?.appVisible = true
+        historyPrefetch?.yieldToForeground()
+    }
+
+    internal suspend fun runHistoryPrefetch(version: String, network: RemotePrefetchNetwork, conditions: () -> Boolean) =
+        historyPrefetch?.run(version, network, conditions)
+
+    private fun allowsHistoryPrefetch(target: RemotePrefetchTarget): Boolean {
+        val userWork = foreground || hasForegroundConversationWork() || hasForegroundSelectionWork()
+        return !userWork && permitsHistoryPrefetchTarget(agentConnection.value, target)
+    }
+
+    private fun hasForegroundSelectionWork() = activeOperationJob?.isActive == true ||
+        startupRecoveryJob?.isActive == true || reconnectLoopJob?.isActive == true
+
+    private fun hasForegroundConversationWork() = assistantPresence.values.any { it.second } ||
+        controller.value?.hasActiveWork?.value == true || assistantWorkspace?.hasActiveWork?.value == true ||
+        nativeConversationNotifications.sessions.value.any { it.status in prefetchBlockingSessionStates }
+
+    private fun openPrefetchMirror(workspace: RemoteWorkspace) =
+        EncryptedConversationMirror(context, conversationScope(workspace.endpoint.key), localDocumentKeyProvider)
+
     fun onAppForegrounded() {
+        onAppStarting()
         // 系统待命可在后台创建本运行时；只有真正进入前台后才允许执行通用冷启动恢复。
         prepareForUi()
         accountRuntime.refreshControlConnection()
@@ -3223,6 +3233,7 @@ class RemoteRuntime(
     }
 
     fun onAppBackgrounded() {
+        historyPrefetch?.appVisible = false
         refreshBackgroundWork()
         synchronized(backgroundOwnership) { foreground = false }
         replyNotifications.refreshPermission()
@@ -3370,24 +3381,6 @@ class RemoteRuntime(
         controller.value?.updateDebouncePolicy(policy)
         assistantControllers.values.forEach { it.updateDebouncePolicy(policy) }
     }
-    /** 发起时间线远端快照读取前捕获通知围栏，防止旧在途快照晚于新事件或主动对账请求返回时误消费配额。 */
-    private fun prepareTimelineSnapshotReconciliation(
-        local: ConversationScope,
-        key: EndpointKey,
-        conversationId: String,
-    ): ((RemoteReconciliationSnapshot) -> Unit)? {
-        val target = ReplyNotificationTarget(local.profileId, local.accountId, conversationId, endpointId(key))
-        val fence = nativeConversationNotifications.captureTimelineReconciliationFence(target) ?: return null
-        return { snapshot ->
-            nativeConversationNotifications.reconcileWithFence(
-                fence,
-                snapshot.activeGenerationId?.let { it to "running" },
-                snapshot.messages,
-                activityKnown = snapshot.activityKnown,
-            )
-        }
-    }
-
     fun onNetworkAvailable(@Suppress("UNUSED_PARAMETER") routeChanged: Boolean = false) {
         pushDirectoryNetwork.update { it.copy(online = true) }
         networkConnected = true
@@ -3407,7 +3400,7 @@ class RemoteRuntime(
             AgentConnectionPhase.AUTH_REVOKED, AgentConnectionPhase.DISCONNECTED -> false
         }
         if (needReconnect) {
-            reconnectInPlaceInternal(forceClientControl = false, automaticGeneration = generation)
+            reconnectAfterNetworkEvent(generation)
         } else {
             refreshBackgroundWork()
             if (nativeConversationNotifications.hasPendingReconciliation()) {
@@ -3448,7 +3441,7 @@ class RemoteRuntime(
         // 排队或关闭句柄期间若网络已恢复，立即补发就地重连。
         if (networkConnected) {
             if (switchGeneration.get() == ticket && (target != null || agentConnection.value.phase == AgentConnectionPhase.OFFLINE)) {
-                reconnectInPlaceInternal(forceClientControl = false, automaticGeneration = ticket)
+                reconnectAfterNetworkEvent(ticket)
             }
             return
         }
@@ -3490,6 +3483,4 @@ class RemoteRuntime(
         disconnectWorkbenchForNetworkLoss()
     }
 
-    private companion object {
-    }
 }

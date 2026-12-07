@@ -361,7 +361,7 @@ class WorkbenchNativeHistoryUiTest {
 
     private fun assertColdCacheRetry(failure: Result<TimelinePage>, expected: String) {
         val full = historyPage()
-        disk.page = full.copy(messages = full.messages.take(1), hasCompleteHistory = false)
+        disk.page = full.copy(messages = full.messages.take(1), hasCompleteHistory = false, hasRecentHistory = false)
         val firstRead = CompletableDeferred<Unit>()
         repository.readGate = firstRead
         repository.replies[HISTORY] = failure

@@ -1,0 +1,141 @@
+package com.openandroidintelligence.mobile.conversations
+
+import com.openandroidintelligence.conversation.model.*
+import com.openandroidintelligence.conversation.ports.ConversationFolder
+import com.openandroidintelligence.conversation.ports.ConversationOrganization
+import com.openandroidintelligence.conversation.ports.ConversationSortMode
+import com.openandroidintelligence.conversation.ports.ConversationSummary
+import com.openandroidintelligence.conversation.ports.MessageBodyOrigin
+import com.openandroidintelligence.conversation.ports.TimelineMessage
+import com.openandroidintelligence.conversation.ports.TimelinePage
+import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.gateway.schema.JsonFields
+import com.openandroidintelligence.gateway.schema.JsonValue
+
+private fun str(o: JsonValue.JObject, key: String) = JsonFields.string(o,key) ?: error("MIRROR_CORRUPTED")
+
+internal fun bodyOrigin(o: JsonValue.JObject): MessageBodyOrigin =
+    JsonFields.string(o,"bodyOrigin")?.let { name -> MessageBodyOrigin.entries.firstOrNull { it.name == name } }
+        ?: MessageBodyOrigin.UNVERIFIED
+
+internal fun parts(value: List<MessagePart>) = value.map { p -> when(p) {
+    is MessagePart.Text -> mapOf("type" to "text","text" to p.value)
+    is MessagePart.Attachment -> mapOf("type" to "attachment","id" to p.draftId.value,"name" to p.filename,"mediaType" to p.mediaType,
+        "sizeBytes" to p.sizeBytes,"sha256" to p.sha256)
+    is MessagePart.Command -> mapOf("type" to "command","text" to p.rawText,"catalogVersion" to p.catalogVersion?.value)
+} }
+internal fun decodeParts(o: JsonValue.JObject, key: String = "parts") = JsonFields.objects(o, key).map { p -> when(str(p,"type")) {
+    "text" -> MessagePart.Text(str(p,"text"))
+    "attachment" -> MessagePart.Attachment(AttachmentDraftId(str(p,"id")),str(p,"name"),str(p,"mediaType"),
+        JsonFields.long(p,"sizeBytes"),JsonFields.string(p,"sha256"))
+    "command" -> MessagePart.Command(str(p,"text"),JsonFields.string(p,"catalogVersion")?.let(::CatalogVersion))
+    else -> error("MIRROR_CORRUPTED")
+} }
+private fun encodeExecutionStep(step: com.openandroidintelligence.conversation.model.NativeExecutionStep): Map<String, Any?> = mapOf(
+    "stepId" to step.stepId, "eventId" to step.eventId, "toolName" to step.toolName,
+    "arguments" to step.arguments, "output" to step.output, "status" to step.status.name,
+    "revision" to step.revision, "sourceMessageId" to step.sourceMessageId,
+    "occurredAt" to step.occurredAt, "orderSequence" to step.orderSequence,
+    "fileChanges" to step.fileChanges.map(::encodeFileChange),
+)
+private fun decodeExecutionStep(step: JsonValue.JObject) = com.openandroidintelligence.conversation.model.NativeExecutionStep(
+    str(step, "stepId"), str(step, "eventId"), str(step, "toolName"), str(step, "arguments"),
+    JsonFields.string(step, "output"),
+    com.openandroidintelligence.conversation.model.NativeExecutionStatus.valueOf(str(step, "status")),
+    JsonFields.long(step, "revision") ?: 0L,
+    JsonFields.string(step, "sourceMessageId"),
+    JsonFields.long(step, "occurredAt"),
+    JsonFields.long(step, "orderSequence"),
+    fileChanges = JsonFields.objects(step, "fileChanges").map(::decodeFileChange),
+)
+internal fun message(m: TimelineMessage): Map<String,Any?> = mapOf("id" to m.id,"sender" to m.sender,"parts" to parts(m.parts),
+    "timestamp" to m.timestamp,"state" to m.state,"conversationId" to m.conversationId?.value,"errorCode" to m.errorCode,
+    "batchId" to m.batchId,"clientMessageId" to m.clientMessageId?.value,"localSubmissionFailure" to m.localSubmissionFailure,
+    "contentRevision" to m.contentRevision,"generationId" to m.generationId,"localPlaceholder" to m.localPlaceholder,
+    "isMeta" to m.isMeta,"visibility" to m.visibility,"messageType" to m.messageType,
+    "rawParts" to m.rawParts?.let(::parts),
+    "reasoning" to m.reasoning.map { mapOf("id" to it.id, "text" to it.text, "bodyOffset" to it.bodyOffset, "complete" to it.complete) },
+    "executionSteps" to m.executionSteps.map(::encodeExecutionStep),
+    "timelineSteps" to m.timelineSteps.map { step -> when (step) {
+        is com.openandroidintelligence.conversation.model.ExecutionTimelineStep.ThinkingStep -> mapOf(
+            "kind" to "thinking", "stepId" to step.stepId, "text" to step.text,
+            "bodyOffset" to step.bodyOffset, "complete" to step.complete, "orderIndex" to step.orderIndex,
+        )
+        is com.openandroidintelligence.conversation.model.ExecutionTimelineStep.ToolCallStep -> mapOf(
+            "kind" to "tool_call", "bodyOffset" to step.bodyOffset, "orderIndex" to step.orderIndex,
+            "step" to encodeExecutionStep(step.step),
+        )
+    } },
+    "orderSequence" to m.orderSequence,"bodyOrigin" to m.bodyOrigin.name,"hasUnverifiedBody" to m.hasUnverifiedBody,
+    "verifiedBodyRevision" to m.verifiedBodyRevision,"failure" to m.failure?.let(::encodeFailure))
+internal fun decodeMessage(o: JsonValue.JObject) = TimelineMessage(str(o,"id"),str(o,"sender"),decodeParts(o),
+    JsonFields.long(o,"timestamp") ?: 0L,str(o,"state"),JsonFields.string(o,"conversationId")?.let(::ConversationId),
+    JsonFields.string(o,"errorCode"),JsonFields.string(o,"batchId"),JsonFields.string(o,"clientMessageId")?.let(::ClientMessageId),
+    JsonFields.string(o,"localSubmissionFailure"),JsonFields.long(o,"contentRevision"),JsonFields.string(o,"generationId"),
+    localPlaceholder=JsonFields.bool(o,"localPlaceholder") ?: false,
+    reasoning=JsonFields.objects(o,"reasoning").map(::decodeReasoning),
+    isMeta=JsonFields.bool(o,"isMeta") ?: false,
+    visibility=JsonFields.string(o,"visibility"),
+    messageType=JsonFields.string(o,"messageType"),
+    rawParts=(JsonFields.field(o, "rawParts") as? JsonValue.JArray)?.let { decodeParts(o, "rawParts") },
+    executionSteps=JsonFields.objects(o,"executionSteps").map(::decodeExecutionStep),
+    timelineSteps=JsonFields.objects(o,"timelineSteps").mapNotNull(::decodeTimelineStep),
+    orderSequence=JsonFields.long(o,"orderSequence"),bodyOrigin=bodyOrigin(o),
+    hasUnverifiedBody=JsonFields.bool(o,"hasUnverifiedBody") == true,
+    verifiedBodyRevision=JsonFields.long(o,"verifiedBodyRevision"),failure=decodeFailure(o))
+
+private fun decodeReasoning(block: JsonValue.JObject) = MessageReasoning(
+    str(block,"id"), str(block,"text"), JsonFields.int(block,"bodyOffset") ?: error("MIRROR_CORRUPTED"),
+    JsonFields.bool(block,"complete") ?: error("MIRROR_CORRUPTED"),
+)
+
+private fun decodeTimelineStep(item: JsonValue.JObject): ExecutionTimelineStep? = when (JsonFields.string(item,"kind")) {
+        "thinking" -> com.openandroidintelligence.conversation.model.ExecutionTimelineStep.ThinkingStep(
+            stepId = str(item,"stepId"),
+            text = str(item,"text"),
+            bodyOffset = JsonFields.int(item,"bodyOffset") ?: 0,
+            complete = JsonFields.bool(item,"complete") ?: true,
+            orderIndex = JsonFields.int(item,"orderIndex") ?: 0,
+        )
+        "tool_call" -> (JsonFields.field(item,"step") as? JsonValue.JObject)?.let { step ->
+            com.openandroidintelligence.conversation.model.ExecutionTimelineStep.ToolCallStep(
+                step = decodeExecutionStep(step),
+                bodyOffset = JsonFields.int(item,"bodyOffset") ?: 0,
+                orderIndex = JsonFields.int(item,"orderIndex") ?: 0,
+            )
+        }
+        else -> null
+}
+
+internal fun encodeThread(t: ConversationSummary) = mapOf("id" to t.id.value,"title" to t.title,"updatedAt" to t.updatedAt,"archived" to t.archived)
+internal fun decodeThread(o: JsonValue.JObject) = ConversationSummary(ConversationId(str(o,"id")),str(o,"title"),JsonFields.long(o,"updatedAt") ?: 0L,JsonFields.bool(o,"archived") ?: false)
+internal fun encodeOrganization(value: ConversationOrganization) = mapOf("revision" to value.revision,"sortMode" to value.sortMode.wireValue,
+    "customOrder" to value.customOrder,"folders" to value.folders.map { mapOf("folderId" to it.folderId,"name" to it.name) },"assignments" to value.assignments)
+internal fun decodeOrganization(value: JsonValue.JObject) = ConversationOrganization(
+    JsonFields.long(value,"revision") ?: 0L,
+    ConversationSortMode.entries.firstOrNull { it.wireValue == JsonFields.string(value,"sortMode") } ?: error("MIRROR_CORRUPTED"),
+    JsonFields.strings(value,"customOrder"),JsonFields.objects(value,"folders").map { ConversationFolder(str(it,"folderId"),str(it,"name")) },
+    JsonFields.obj(JsonFields.field(value,"assignments"))?.fields.orEmpty().associate { (id,folder) -> id to ((folder as? JsonValue.JString)?.value ?: error("MIRROR_CORRUPTED")) })
+
+internal fun SqliteConversationRecords.readTimelineRow(id: String, messageId: String): TimelineMessage? =
+    readTimelineMessageRecord(id, messageId)?.let { bytes ->
+        try {
+            val row = decodeTimelineRow(bytes)
+            check(row.id == messageId && row.conversationId?.value?.let { it == id } != false) { "MIRROR_SCOPE_MISMATCH" }
+            row
+        } finally {
+            bytes.fill(0)
+        }
+    }
+
+internal fun SqliteConversationRecords.liveRowsAfter(id: String, liveIds: List<String>, page: TimelinePage): List<String> {
+    val included = page.messages.mapTo(hashSetOf()) { it.id }
+    val tail = page.messages.maxWithOrNull(timelineOrderComparator)
+    return liveIds.filterNot(included::contains).filter { messageId ->
+        val row = readTimelineRow(id, messageId) ?: return@filter false
+        tail == null || timelineOrderComparator.compare(row, tail) > 0
+    }
+}
+
+private fun decodeTimelineRow(bytes: ByteArray): TimelineMessage =
+    decodeMessage(JsonFields.obj(Json.parse(bytes.decodeToString())) ?: throw MirrorRecordCorruptionException())

@@ -8,6 +8,7 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteTransportType
 import com.openandroidintelligence.gateway.remote.runtime.*
 import com.openandroidintelligence.gateway.remote.transport.*
 import com.openandroidintelligence.gateway.schema.JsonValue
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.*
@@ -53,6 +54,8 @@ internal class RemoteRtcPeer(
     override val observedTransport: StateFlow<RemoteTransportType?> = transportObserver.observedTransport
     private lateinit var factory: PeerConnectionFactory
     private lateinit var peer: PeerConnection
+    private val prefetchNetwork = scope.coroutineContext[RemotePrefetchRoute]?.network?.rtcNetwork()
+    private val observedQualifiedRoute = AtomicBoolean()
     init {
         try {
         synchronized(factoryLock) {
@@ -61,7 +64,7 @@ internal class RemoteRtcPeer(
                 initialized = true
             }
         }
-        factory = PeerConnectionFactory.builder().createPeerConnectionFactory()
+        factory = createPeerFactory(prefetchNetwork)
         val config = PeerConnection.RTCConfiguration(iceServers.map { row ->
             PeerConnection.IceServer.builder(row.urls).apply { row.username?.let(::setUsername); row.credential?.let(::setPassword) }.createIceServer()
         }).apply {
@@ -139,7 +142,13 @@ internal class RemoteRtcPeer(
                 }
             }
         }
-        return readSelectedIceTransport(report)
+        return readSelectedIceTransport(report) { local ->
+            if (prefetchNetwork?.accepts(local) == false) {
+                if (observedQualifiedRoute.get()) close()
+                throw RemoteRpcException("HISTORY_PREFETCH_RTC_WIFI_UNAVAILABLE")
+            }
+            observedQualifiedRoute.set(true)
+        }
     }
 
     override suspend fun awaitOpen(): RtcDataChannelTransport = withTimeout(15_000) {
@@ -263,16 +272,17 @@ internal class RemoteRtcPeer(
 }
 
 /** 从统计快照读取已选候选对，无法确认实际路由时沿用选路未就绪的错误码。 */
-internal fun readSelectedIceTransport(report: RTCStatsReport): String {
+internal fun readSelectedIceTransport(report: RTCStatsReport, validateLocal: (RTCStats?) -> Unit = {}): String {
     val statsById = report.statsMap
     val stats = statsById.values
     val selectedId = stats.firstOrNull { it.type == "transport" }?.members?.get("selectedCandidatePairId") as? String
     val pair = selectedId?.let(statsById::get) ?: stats.firstOrNull {
         it.type == "candidate-pair" && it.members["state"] == "succeeded" && it.members["nominated"] == true
     } ?: throw RemoteRpcException("RTC_SELECTED_PAIR_UNAVAILABLE")
-    fun candidateType(idField: String): Any? = (pair.members[idField] as? String)
-        ?.let(statsById::get)?.members?.get("candidateType")
-    return classifyIceCandidatePairTransport(candidateType("localCandidateId"), candidateType("remoteCandidateId"))
+    fun candidate(idField: String): RTCStats? = (pair.members[idField] as? String)?.let(statsById::get)
+    val local = candidate("localCandidateId")
+    validateLocal(local)
+    return classifyIceCandidatePairTransport(local?.members?.get("candidateType"), candidate("remoteCandidateId")?.members?.get("candidateType"))
         ?: throw RemoteRpcException("RTC_SELECTED_PAIR_UNAVAILABLE")
 }
 

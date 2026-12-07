@@ -1,5 +1,6 @@
 package com.openandroidintelligence.mobile.conversations
 
+import com.openandroidintelligence.conversation.data.remote.RemoteConversationRepository
 import com.openandroidintelligence.conversation.model.*
 import com.openandroidintelligence.conversation.ports.*
 import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
@@ -83,8 +84,52 @@ class MirroredConversationRepository(private val delegate: ConversationRepositor
         if (!managementCommittedByDelegate) mirror.deleteConversationDurably(conversationId)
         if (media != null) mirror.applyPendingMediaTransitions(media)
     }
-    override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage =
-        mirror.readRemoteTimeline(delegate, conversationId, page, media)
+    override suspend fun timeline(
+        conversationId: String,
+        page: PageRequest,
+    ): TimelinePage = try {
+        if (page.cursor == null) {
+            val turnFileChangeReadVersion = withContext(Dispatchers.IO) { mirror.beginTurnFileChangeRead() }
+            val remote = delegate.completeTimeline(conversationId)
+            val codex = (delegate as? RemoteConversationRepository)?.carrier?.backend == "codex"
+            mirror.commitTimeline(conversationId, remote, media, turnFileChangeReadVersion, allowCodexMirrorRecovery = codex)
+        } else {
+            mirror.projectHistoricalPage(conversationId, delegate.timeline(conversationId, page))
+        }
+    } catch (e: java.io.IOException) {
+        if (page.cursor != null) throw e
+        mirror.loadTimeline(conversationId) ?: throw e
+    }
+
+    override suspend fun readRecentHistory(conversationId: String): TimelinePage = readRecentWhile(conversationId) { true }
+
+    override suspend fun readOlderHistory(conversationId: String, cursor: String): TimelinePage =
+        readOlderWhile(conversationId, cursor) { true }
+
+    internal suspend fun readRecentWhile(id: String, stillCurrent: () -> Boolean): TimelinePage {
+        val read = mirror.progressiveHistory.beginRecentWindow(id, stillCurrent)
+        val remote = try {
+            delegate.readRecentHistory(id)
+        } catch (failure: java.io.IOException) {
+            if (!stillCurrent()) throw MirrorHistoryWriteAborted()
+            return mirror.progressiveHistory.loadRecentWindow(id, online = true) ?: throw failure
+        }
+        val codex = (delegate as? RemoteConversationRepository)?.carrier?.backend == "codex"
+        val (page, written) = mirror.progressiveHistory.commitRecentWindow(id, read, remote, codex, stillCurrent)
+        if (written && media != null) mirror.applyPendingMediaTransitions(media)
+        return page
+    }
+
+    internal suspend fun readOlderWhile(id: String, cursor: String, stillCurrent: () -> Boolean): TimelinePage {
+        if (cursor.startsWith(MIRROR_HISTORY_CURSOR_PREFIX)) {
+            return mirror.progressiveHistory.loadOlderWindow(id, cursor, online = true) ?: throw java.io.IOException("LOCAL_HISTORY_UNAVAILABLE")
+        }
+        val read = mirror.progressiveHistory.beginRecentWindow(id, stillCurrent)
+        val remote = delegate.readOlderHistory(id, cursor)
+        val page = mirror.progressiveHistory.commitOlderWindow(id, cursor, remote, read.version, stillCurrent)
+        if (media != null) mirror.applyPendingMediaTransitions(media)
+        return page
+    }
     override fun observeEvents(scope: ConversationScope) = flow {
         if (media != null) mirror.applyPendingMediaTransitions(media)
         delegate.observeEvents(scope).collect { event ->

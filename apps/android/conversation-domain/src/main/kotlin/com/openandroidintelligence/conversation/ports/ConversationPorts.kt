@@ -25,20 +25,6 @@ data class ConversationPage(val conversations: List<ConversationSummary>, val ne
     val authoritative: Boolean = true)
 data class ConversationSummary(val id: ConversationId, val title: String, val updatedAt: Long, val archived: Boolean = false)
 data class Conversation(val id: ConversationId, val title: String, val createdAt: Long)
-data class TimelinePage(
-    val messages: List<TimelineMessage>, val nextCursor: String?, val snapshotRevision: Long? = null,
-    /** 内部删除身份来自明确的宿主行；正文合并后仍需通知已显示的时间线。 */
-    val deletedMessageIds: Set<String> = emptySet(),
-    /** Local fence for a verified idle-generation receipt; distinct from the Gateway history revision. */
-    val idleGenerationRevision: Long? = null,
-    /** 已确认不应展示的行，保留原档和附件。 */
-    val projectionRetractions: Map<String, Long> = emptyMap(),
-    /** 仅由本地镜像标记为 false，表示返回的缓存缺少一次完整的历史读取。 */
-    val hasCompleteHistory: Boolean = true,
-    /** 轮次级文件变动权威快照（键为 generationId），供冷启动、离线镜像与历史同步回填。 */
-    val turnFileChanges: Map<String, TurnFileChangeSummary> = emptyMap(),
-)
-
 /** 正文来源由 Android 的构造入口或加密镜像确定，与消息身份和修订号独立。 */
 enum class MessageBodyOrigin {
     LOCAL_SUBMISSION,
@@ -585,6 +571,9 @@ interface ConversationRepository {
     suspend fun listConversations(scope: ConversationScope, page: PageRequest): ConversationPage
     suspend fun createConversation(scope: ConversationScope, clientConversationId: String): Conversation
     suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage
+    suspend fun readRecentHistory(conversationId: String): TimelinePage = timeline(conversationId, PageRequest())
+    suspend fun readOlderHistory(conversationId: String, cursor: String): TimelinePage =
+        timeline(conversationId, PageRequest(cursor))
     /** Only the repository which verified the idle receipt may validate its local fact revision. */
     fun isIdleGenerationReceiptCurrent(conversationId: String, revision: Long): Boolean = false
     suspend fun submitBatch(batch: MessageBatch): BatchAcceptance
@@ -693,20 +682,6 @@ suspend fun ConversationRepository.completeConversations(scope: ConversationScop
         }
     }
     error("CONVERSATIONS_RESYNC_FAILED")
-}
-
-/** 顺序读取完整时间轴，分页快照失效时从首页重读。 */
-suspend fun ConversationRepository.completeTimeline(conversationId: String): TimelinePage {
-    repeat(3) { attempt ->
-        val snapshot = runCatching { readTimelineSnapshot(conversationId) }
-        val cause = snapshot.exceptionOrNull() ?: return snapshot.getOrThrow()
-        if (cause is kotlinx.coroutines.CancellationException || cause !is Exception ||
-            attempt == 2 || !cause.isExpiredTimelineCursor()
-        ) {
-            throw cause
-        }
-    }
-    error("TIMELINE_RESYNC_FAILED")
 }
 
 interface AgentCommandCatalogRepository {

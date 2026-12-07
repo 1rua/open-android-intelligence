@@ -213,6 +213,7 @@ private fun RemoteWorkbenchScreenMount(
         quickControlState = rememberQuickControlUiState(quickControl),
         quickControlCallbacks = rememberQuickControlCallbacks(runtime),
         organizationStoredLocally = true,
+        olderHistoryNotice = { text, dismiss -> OperationNoticeBanner(text, dismiss) },
         header = {
             RemoteWorkbenchNotices(
                 offline = bannerState.offlineBannerVisible,

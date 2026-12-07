@@ -74,6 +74,9 @@ interface AwaitableWorkbenchPersistence : WorkbenchPersistence {
     /** null 为尚无列表镜像；非 null 的空页仍是已保存的真实快照。 */
     suspend fun loadConversations(): com.openandroidintelligence.conversation.ports.ConversationPage? = null
     suspend fun loadTimeline(conversationId: String): com.openandroidintelligence.conversation.ports.TimelinePage?
+    /** 支持按窗口读取的持久化实现可直接定位最近的历史记录。 */
+    suspend fun loadRecentTimeline(conversationId: String): com.openandroidintelligence.conversation.ports.TimelinePage? =
+        loadTimeline(conversationId)
     suspend fun loadKnownMediaMessages(): List<TimelineMessage>
     suspend fun saveCheckpoint(checkpoint: WorkbenchCheckpoint)
     suspend fun saveSendAtomsDurably(conversationId: String, atoms: List<LocalSendAtom>)

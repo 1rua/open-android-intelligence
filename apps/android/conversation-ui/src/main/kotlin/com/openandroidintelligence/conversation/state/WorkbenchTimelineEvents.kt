@@ -165,3 +165,40 @@ private fun completesLegacyReply(reply: LiveTimelineMessage, match: LiveReplyMat
 
 internal fun GenerationState.isTurnProgress(): Boolean =
     this == GenerationState.QUEUED || this == GenerationState.RUNNING
+
+/**
+ * 同一回合（相同 generationId）内相邻的非用户条目若全部携带协议/投影单调顺序号 [TimelineEntry.orderSequence]，
+ * 严格按顺序号重排，防止服务端秒级时间戳或时钟抖动打乱思考与工具的真实先后顺序。
+ */
+internal fun stabilizeTurnOrder(entries: List<TimelineEntry>): List<TimelineEntry> {
+    if (entries.size <= 1) return entries
+    val out = entries.toMutableList()
+    var i = 0
+    while (i < out.size) {
+        val first = out[i]
+        val gen = first.generationId?.takeIf { it.isNotBlank() }
+        if (first.isUser || gen == null || first.orderSequence == null) {
+            i++
+            continue
+        }
+        val j = endOfSequencedTurn(out, i + 1, gen)
+        if (j - i > 1) {
+            val sortedSlice = out.subList(i, j).sortedBy { requireNotNull(it.orderSequence) }
+            for (k in sortedSlice.indices) {
+                out[i + k] = sortedSlice[k]
+            }
+        }
+        i = j
+    }
+    return out
+}
+
+private fun endOfSequencedTurn(rows: List<TimelineEntry>, first: Int, generationId: String): Int {
+    var end = first
+    while (end < rows.size) {
+        val next = rows[end]
+        if (next.isUser || next.generationId != generationId || next.orderSequence == null) break
+        end++
+    }
+    return end
+}

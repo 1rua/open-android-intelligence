@@ -1,0 +1,219 @@
+package com.openandroidintelligence.conversation.state
+
+import com.openandroidintelligence.conversation.model.MessagePart
+import com.openandroidintelligence.conversation.ports.ConversationScope
+import com.openandroidintelligence.conversation.ports.TimelineMessage
+import com.openandroidintelligence.conversation.ports.TimelinePage
+import kotlinx.coroutines.Job
+
+/** 工作台首屏和向上续读的状态。 */
+data class WorkbenchHistoryWindowState(
+    val canLoadOlder: Boolean = false,
+    val loadingOlder: Boolean = false,
+    val samePageTurnStartId: String? = null,
+    val prependVersion: Long = 0L,
+    val olderFailureId: Long? = null,
+)
+
+/** 未展开的同页消息保持原始形态，直到界面确实需要投影它们。 */
+internal class WorkbenchHistoryWindow {
+    var initialized = false
+        private set
+    var isWindowed = false
+        private set
+    private var deferred: HistoryBatch? = null
+    private var recentIds: Set<String> = emptySet()
+    private var nextCursor: String? = null
+    private var advanced = false
+    private val consumedCursors = hashSetOf<String>()
+    private var prependVersion = 0L
+    private var requestVersion = 0L
+    private var request: OlderHistoryRead? = null
+    private var job: Job? = null
+    private var failureId: Long? = null
+
+    fun uiState(visible: Boolean): WorkbenchHistoryWindowState = if (!visible) WorkbenchHistoryWindowState() else
+        WorkbenchHistoryWindowState(
+            canLoadOlder = deferred != null || nextCursor != null,
+            loadingOlder = request != null,
+            samePageTurnStartId = deferred?.page?.earlierTurnStartIds?.lastOrNull(),
+            prependVersion = prependVersion,
+            olderFailureId = failureId,
+        )
+
+    fun selectRecent(page: TimelinePage, visibleIds: Set<String>, diffVersion: Long, replaceBoundary: Boolean): TimelinePage {
+        val start = page.messages.indexOfFirst { it.id == page.recentTurnStartId }.coerceAtLeast(0)
+        val hidden = page.messages.take(start).filterNot { it.isDeleted || it.id in visibleIds }
+        val hiddenIds = hidden.mapTo(hashSetOf()) { it.id }
+        val visible = page.messages.filterNot { it.id in hiddenIds }
+        if (replaceBoundary) installBoundary(page, hidden, diffVersion)
+        return page.withHistoryRows(visible, hidden)
+    }
+
+    private fun installBoundary(page: TimelinePage, hidden: List<TimelineMessage>, diffVersion: Long) {
+        initialized = true
+        isWindowed = page.recentTurnStartId != null || page.nextCursor != null || !page.hasCompleteHistory
+        // 相交的首屏刷新保留用户已经向上推进的边界。没有交集时回到新首页的游标，由仓储续读中间缺口。
+        val reuseDepth = advanced && page.messages.any { it.id in recentIds }
+        if (!reuseDepth) {
+            nextCursor = page.nextCursor
+            advanced = false
+            consumedCursors.clear()
+        }
+        val previous = deferred?.takeIf { reuseDepth }
+        deferred = deferredHistory(page, hidden, previous, diffVersion)
+        recentIds = page.messages.mapTo(hashSetOf()) { it.id }
+    }
+
+    fun beginOlder(): OlderHistoryRead? {
+        if (request != null || deferred == null && nextCursor == null) return null
+        val slice = deferred?.let { batch ->
+            batch.page.earlierTurnStartIds.lastOrNull()?.let { splitDeferred(batch, it) } ?: DeferredHistorySlice(batch, null)
+        }
+        val read = OlderHistoryRead(++requestVersion, slice, nextCursor.takeIf { slice == null })
+        request = read
+        failureId = null
+        return read
+    }
+
+    fun owns(read: OlderHistoryRead): Boolean = request === read
+
+    fun track(read: OlderHistoryRead, pendingJob: Job) {
+        if (owns(read)) job = pendingJob
+    }
+
+    fun verifyNext(read: OlderHistoryRead, page: TimelinePage) {
+        val next = page.nextCursor ?: return
+        check(next != read.cursor && next !in consumedCursors) { "TIMELINE_CURSOR_CYCLE" }
+    }
+
+    fun finishOlder(read: OlderHistoryRead, page: TimelinePage) {
+        if (read.slice != null) deferred = read.slice.remaining
+        else {
+            read.cursor?.let(consumedCursors::add)
+            nextCursor = page.nextCursor
+            advanced = true
+        }
+        prependVersion++
+        request = null
+    }
+
+    fun abandonOlder(read: OlderHistoryRead): Boolean {
+        if (!owns(read)) return false
+        request = null
+        return true
+    }
+
+    fun failOlder(read: OlderHistoryRead) {
+        request = null
+        failureId = read.id
+    }
+
+    fun dismissFailure(id: Long): Boolean {
+        if (failureId != id) return false
+        failureId = null
+        return true
+    }
+
+    fun cancelOlder() {
+        job?.cancel()
+        job = null
+        request = null
+    }
+
+    fun invalidateBoundary() {
+        cancelOlder()
+        initialized = false
+        deferred = null
+        recentIds = emptySet()
+        nextCursor = null
+        advanced = false
+        consumedCursors.clear()
+    }
+
+    fun reset() {
+        invalidateBoundary()
+        isWindowed = false
+        prependVersion = 0L
+        failureId = null
+    }
+
+    fun takeSamePageTurn(startId: String): HistoryBatch? {
+        if (request != null) return null
+        val batch = deferred ?: return null
+        if (batch.page.earlierTurnStartIds.lastOrNull() != startId) return null
+        val slice = splitDeferred(batch, startId) ?: return null
+        deferred = slice.remaining
+        return slice.visible
+    }
+}
+
+private fun splitDeferred(batch: HistoryBatch, startId: String): DeferredHistorySlice? {
+    val index = batch.page.messages.indexOfFirst { it.id == startId }
+    if (index < 0) return null
+    val earlier = batch.page.messages.take(index)
+    val turn = batch.page.messages.drop(index)
+    val remaining = deferredHistory(batch.page, earlier, null, batch.diffVersion)
+    return DeferredHistorySlice(HistoryBatch(batch.page.withHistoryRows(turn, earlier), batch.diffVersion), remaining)
+}
+
+internal data class HistoryBatch(val page: TimelinePage, val diffVersion: Long)
+
+internal data class DeferredHistorySlice(val visible: HistoryBatch, val remaining: HistoryBatch?)
+
+internal data class OlderHistoryRead(val id: Long, val slice: DeferredHistorySlice?, val cursor: String?)
+
+private fun deferredHistory(
+    page: TimelinePage,
+    hidden: List<TimelineMessage>,
+    previous: HistoryBatch?,
+    diffVersion: Long,
+): HistoryBatch? {
+    val pageIds = page.messages.mapTo(hashSetOf()) { it.id }
+    val preserved = previous?.page?.messages.orEmpty().filterNot { it.id in pageIds || it.id in page.deletedMessageIds }
+    val messages = preserved + hidden
+    if (messages.isEmpty()) return null
+    val starts = hidden.mapTo(hashSetOf()) { it.id }
+    val generations = messages.mapNotNullTo(hashSetOf()) { it.generationId }
+    val diffs = previous?.page?.turnFileChanges.orEmpty() + page.turnFileChanges
+    val history = TimelinePage(messages, null, turnFileChanges = diffs.filterKeys { it in generations },
+        earlierTurnStartIds = page.earlierTurnStartIds.filter { it in starts })
+    return HistoryBatch(history, minOf(diffVersion, previous?.diffVersion ?: diffVersion))
+}
+
+private fun TimelinePage.withHistoryRows(visible: List<TimelineMessage>, hidden: List<TimelineMessage>): TimelinePage {
+    if (hidden.isEmpty()) return copy(messages = visible)
+    val hiddenGenerations = hidden.mapNotNullTo(hashSetOf()) { it.generationId }
+    val visibleGenerations = visible.mapNotNullTo(hashSetOf()) { it.generationId }
+    return copy(messages = visible, turnFileChanges = turnFileChanges.filterKeys { it !in hiddenGenerations || it in visibleGenerations })
+}
+
+
+internal data class CachedTimeline(
+    val messages: List<TimelineMessage>,
+    val revisions: Map<String, Long>,
+    val statusRevisions: Map<String, Long>,
+    val statusesById: Map<String, MessageStatusReceipt>,
+    val statusesByClient: Map<String, MessageStatusReceipt>,
+    val hydrated: Boolean,
+    val arrivalOrders: Map<String, Long> = emptyMap(),
+) {
+    val weight: Long get() = 256L + messages.sumOf { row ->
+        256L + row.executionSteps.sumOf { step -> step.arguments.length * 2L + (step.output?.length ?: 0) * 2L + 128L } + row.parts.sumOf { part -> when (part) {
+            is MessagePart.Text -> part.value.length * 2L
+            is MessagePart.Command -> part.rawText.length * 2L
+            is MessagePart.Attachment -> 256L
+        } }
+    }
+}
+
+internal data class RecentHistoryRead(
+    val epoch: Long, val diffVersion: Long, val generationRevision: Long, val firstOpen: Boolean,
+)
+
+internal data class OlderHistoryTarget(val threadId: String, val epoch: Long, val scope: ConversationScope)
+
+internal val timelineMessageOrderComparator = compareBy<TimelineMessage>(
+    { if (it.timestamp > 0L) it.timestamp else Long.MAX_VALUE },
+    { it.orderSequence ?: Long.MAX_VALUE },
+)

@@ -12,7 +12,6 @@ import com.openandroidintelligence.gateway.remote.runtime.*
 import com.openandroidintelligence.gateway.remote.transport.RtcDataChannelTransport
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.io.IOException
-import java.net.URI
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -45,6 +44,7 @@ internal class RemoteSignalService(
 ) {
     private val lifetime = SupervisorJob(parentScope.coroutineContext[Job])
     private val worker = CoroutineScope(parentScope.coroutineContext + lifetime)
+    private val prefetchNetwork = worker.coroutineContext[RemotePrefetchRoute]?.network
     private val tunnels = ConcurrentHashMap<String, Tunnel>()
     private val ready = CompletableDeferred<Unit>()
     @Volatile private var target: RemoteAuthorizedPeer? = null
@@ -364,7 +364,7 @@ internal class RemoteSignalService(
             val owner = rtcState.ensurePeer() ?: throw RemoteRpcException("RTC_UNAVAILABLE")
             val (generation, peerRtc) = owner
             val carrier = peerRtc.initiate()
-            val measured = peerRtc.readInitialRtcTransport()
+            val measured = peerRtc.readInitialRtcTransport().also { prefetchNetwork?.requireMeasuredRtc(it) }
             // 统计未就绪时，控制帧仍需要一个已协商的 RTC 值。
             val wire = if (measured == null) choices.first()
                 else negotiatedRtcWireValue(measured, choices) ?: throw RemoteRpcException("TRANSPORT_NOT_NEGOTIATED")
@@ -539,9 +539,7 @@ internal class RemoteSignalService(
         private suspend fun attachRelay() {
             val endpoint = assignment.optionalText("relayEndpoint") ?: return
             val ticket = assignment.requiredText("relayTicket")
-            val uri = URI(endpoint)
-            if (uri.scheme !in setOf("wss", "ws") || uri.host == null || uri.userInfo != null || uri.fragment != null || uri.query != null ||
-                api.origin.startsWith("https:") && uri.scheme != "wss") throw RemoteRpcException("RELAY_ENDPOINT_INVALID")
+            validateRelayEndpoint(endpoint, api.origin)
             currentCoroutineContext().ensureActive()
             val data = synchronized(callbacksLock) {
                 requireCurrentSelection()
@@ -557,13 +555,7 @@ internal class RemoteSignalService(
             // relay.attach/ready 是独立 Relay 线格式，不把控制帧 parser 限定的类型伪装成 control。
             data.send(relayFrame("relay.attach", obj("connectionId" to id, "deviceId" to credential.identity.deviceId.value,
                 "peerDeviceId" to peer.device.deviceId, "ticket" to ticket)))
-            withTimeout(15_000) {
-                val readyFrame = data.frames.receive()
-                if (readyFrame.type != "relay.ready" || readyFrame.payload.requiredText("connectionId") != id ||
-                    assignment.fields.firstOrNull { it.first == "relayEpoch" }?.second?.let { expected -> readyFrame.payload.value("epoch") != expected } == true) {
-                    throw RemoteRpcException("RELAY_BINDING_MISMATCH")
-                }
-            }
+            withTimeout(15_000) { validateRelayReady(data.frames.receive(), id, assignment) }
             worker.launch {
                 try { for (incoming in data.frames) when (incoming.type) {
                     "relay" -> receiveRelay(incoming.payload)
@@ -640,7 +632,7 @@ internal class RemoteSignalService(
             requireCurrent(); terminal?.let { throw RemoteRpcException(it) }
             try { for (cipher in secure.encryptMessage(bytes)) {
                 val carrier = synchronized(rtcStateLock) { rtc }
-                if (carrier != null) carrier.sendCiphertext(cipher)
+                if (carrier != null) carrier.sendQualifiedCiphertext(cipher, prefetchNetwork)
                 else {
                     val payload = obj("connectionId" to id, "targetDeviceId" to peer.device.deviceId,
                         "counter" to outgoingCounter++, "ciphertext" to RemoteBase64Url.encode(cipher))

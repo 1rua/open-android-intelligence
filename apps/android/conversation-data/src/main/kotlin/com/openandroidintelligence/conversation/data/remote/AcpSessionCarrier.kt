@@ -175,7 +175,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
             origin = RemoteHistoryOrigin.ACP_SESSION_HISTORY,
         )
         result.nonBlankText("permissionPreset")?.let { recordPermissionPreset(sessionId, it, readOrder) }
-        return history
+        return history.copy(windowActivity = result.flag("running"))
     }
 
     override suspend fun readQuickControlSnapshot(sessionId: String): SessionQuickControlSnapshot =

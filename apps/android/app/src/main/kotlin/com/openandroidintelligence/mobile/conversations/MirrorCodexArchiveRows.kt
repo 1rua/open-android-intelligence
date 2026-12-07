@@ -71,7 +71,7 @@ internal fun SqliteConversationRecords.commitTimelineWithRecovery(
     }
 }
 
-private fun SqliteConversationRecords.recoverCodexTimeline(
+internal fun SqliteConversationRecords.recoverCodexTimeline(
     conversationId: String,
     page: TimelinePage,
     failure: MirrorRecordCorruptionException,

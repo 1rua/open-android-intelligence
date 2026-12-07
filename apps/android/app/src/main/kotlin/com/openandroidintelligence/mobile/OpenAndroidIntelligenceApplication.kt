@@ -252,6 +252,7 @@ class OpenAndroidIntelligenceApplication : Application(), RemoteStandbyOwner, Ph
         ProcessLifecycleOwner.get().lifecycle.addObserver(
             object : DefaultLifecycleObserver {
                 override fun onStart(owner: LifecycleOwner) {
+                    backgroundRemoteRuntime.onAppStarting()
                     gatewayNetworkMonitor.start()
                     devicePush?.onVisibilityChanged(true)
                     remoteScope.launch(Dispatchers.IO) {

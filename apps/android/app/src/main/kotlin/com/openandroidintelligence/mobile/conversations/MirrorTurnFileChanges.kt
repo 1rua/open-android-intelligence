@@ -26,15 +26,21 @@ internal class MirrorTurnFileChanges(private val documents: SqliteConversationRe
     }
 
     /** 空补丁也是有效快照。 */
-    fun read(conversationId: String): Map<String, TurnFileChangeSummary> = generationIds(conversationId).associateWith { generationId ->
-        val value = readDocument(entryKey(conversationId, generationId)) ?: error("MIRROR_CORRUPTED")
-        TurnFileChangeSummary(
+    fun read(conversationId: String, requested: Set<String>? = null): Map<String, TurnFileChangeSummary> {
+        val ids = requested ?: generationIds(conversationId)
+        return ids.mapNotNull { id ->
+            val value = readDocument(entryKey(conversationId, id))
+            if (requested == null) checkNotNull(value) { "MIRROR_CORRUPTED" }
+            value?.let { id to decodeSummary(it) }
+        }.toMap()
+    }
+
+    private fun decodeSummary(value: JsonValue.JObject) = TurnFileChangeSummary(
             files = JsonFields.objects(value, "files").map(::decodeFileChange),
             totalAddedLines = JsonFields.int(value, "totalAddedLines"),
             totalRemovedLines = JsonFields.int(value, "totalRemovedLines"),
             authoritativeTurnDiff = true,
-        )
-    }
+    )
 
     fun saveLive(event: VerifiedConversationEvent.TurnFileChangesUpdated) =
         save(event.conversationId.value, event.generationId, event.summary, Source.LIVE, readVersion = null)
@@ -42,6 +48,9 @@ internal class MirrorTurnFileChanges(private val documents: SqliteConversationRe
     fun saveHistory(conversationId: String, changes: Map<String, TurnFileChangeSummary>, readVersion: Long?) {
         changes.forEach { (generationId, summary) -> save(conversationId, generationId, summary, Source.HISTORY, readVersion) }
     }
+
+    fun onlyUnknown(conversationId: String, changes: Map<String, TurnFileChangeSummary>): Map<String, TurnFileChangeSummary> =
+        if (changes.isEmpty()) changes else changes - generationIds(conversationId).toSet()
 
     fun delete(conversationId: String) {
         generationIds(conversationId).forEach { generationId -> documents.delete(entryKey(conversationId, generationId)) }

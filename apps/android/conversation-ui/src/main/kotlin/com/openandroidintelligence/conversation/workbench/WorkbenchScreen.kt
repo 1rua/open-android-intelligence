@@ -132,6 +132,9 @@ internal class TimelineReadingPosition {
     val listState = LazyListState()
     val followLatest = mutableStateOf(true)
     var anchor: TimelineReadingAnchor? = null
+    var appliedPrependVersion = 0L
+    var keepHistoricalPosition = false
+    var hasBrowsedHistory = false
     var opened = false
 }
 
@@ -175,6 +178,9 @@ fun WorkbenchScreen(
     quickControlState: SessionQuickControlUiState? = null,
     quickControlCallbacks: SessionQuickControlCallbacks = SessionQuickControlCallbacks(),
     organizationStoredLocally: Boolean = false,
+    olderHistoryNotice: @Composable (String, () -> Unit) -> Unit = { text, dismiss ->
+        WorkbenchHistoryNotice(text, dismiss)
+    },
 ) {
     LocalWorkbenchCompositionObserver.current?.invoke("workbench")
     val state by controller.state.collectAsState()
@@ -197,12 +203,12 @@ fun WorkbenchScreen(
         onOpenSettings = onOpenSettings, onPickCamera = onPickCamera, onPickGallery = onPickGallery,
         onPickDocument = onPickDocument, onVoiceInput = onVoiceInput, onCancelRecording = onCancelRecording,
         onFinishRecording = onFinishRecording, onLogout = onLogout, onPasteImages = onPasteImages,
-        pluginCards = pluginCards, header = header, emptyTimelineMessage = "发送消息开始对话",
+        pluginCards = pluginCards, header = header, olderHistoryNotice = olderHistoryNotice, emptyTimelineMessage = "发送消息开始对话",
     )
     WorkbenchResponsiveHost(hostParams, availableWidthOverride, modifier)
 }
 
-private data class WorkbenchHostParams(
+internal data class WorkbenchHostParams(
     val controller: WorkbenchController,
     val state: WorkbenchUiState,
     val handles: WorkbenchTimelineHandles,
@@ -239,6 +245,7 @@ private data class WorkbenchHostParams(
     val onPasteImages: ((PastedImageContent) -> Unit)?,
     val pluginCards: @Composable () -> Unit,
     val header: @Composable () -> Unit,
+    val olderHistoryNotice: @Composable (String, () -> Unit) -> Unit,
     val emptyTimelineMessage: String,
 )
 
@@ -309,22 +316,10 @@ private fun WorkbenchResponsiveBody(
     val sidebarPanel = if (params.settingsOpen) SidebarPanel.SETTINGS else SidebarPanel.CONVERSATIONS
     ObserveDrawerAndSettingsSync(params, expanded, onSettingsFromConversationsChange)
 
-    val allAttachments = remember(params.handles.entries) { params.handles.entries.flatMap { it.attachments } }
-    val mainConfig = WorkbenchMainPaneConfig(
-        controller = params.controller, state = params.state, handles = params.handles,
-        allAttachments = allAttachments, gatewayLabel = params.gatewayLabel,
-        displayStreamHealth = params.displayStreamHealth, transportRoute = params.transportRoute,
-        expanded = expanded, sidebarPanel = sidebarPanel, drawer = params.drawer, snackbar = params.snackbar,
-        bottomDockHeightPx = params.bottomDockHeightPx, reduceMotion = params.reduceMotion,
-        emptyTimelineMessage = params.emptyTimelineMessage, recording = params.recording,
-        modelSelector = params.modelSelector, quickControlState = params.quickControlState,
-        quickControlCallbacks = params.quickControlCallbacks, onPickCamera = params.onPickCamera,
-        onPickGallery = params.onPickGallery, onPickDocument = params.onPickDocument,
-        onVoiceInput = params.onVoiceInput, onCancelRecording = params.onCancelRecording,
-        onFinishRecording = params.onFinishRecording, onPasteImages = params.onPasteImages,
-        onOpenSettingsFromTopBar = { onSettingsFromConversationsChange(false); params.onOpenSettings() },
+    val mainConfig = rememberWorkbenchMainPaneConfig(
+        params, expanded, sidebarPanel, onRequestRename,
+        onOpenSettings = { onSettingsFromConversationsChange(false); params.onOpenSettings() },
         onOpenAttachments = { onShowAttachmentLibraryChange(true) },
-        onRequestRename = onRequestRename, header = params.header, pluginCards = params.pluginCards,
     )
 
     WorkbenchResponsiveShell(

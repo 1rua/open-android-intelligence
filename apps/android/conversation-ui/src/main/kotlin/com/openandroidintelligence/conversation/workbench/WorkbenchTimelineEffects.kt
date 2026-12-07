@@ -177,6 +177,7 @@ internal fun ObserveWorkbenchTimelineEffects(
 ) {
     ObserveTimelineLayoutEvidence(state.activeThreadId, handles.displayItems, handles.listState)
     ObserveReadingAnchor(handles.readingPosition, handles.displayItems)
+    ObserveHistoryWindow(controller, state, handles)
     ObserveWorkbenchNoticeSnackbar(controller, state, snackbar)
     ObserveTimelineFollowState(state, handles, bottomDockHeightPx, reduceMotion)
 }
@@ -298,11 +299,19 @@ private fun ObserveTimelineFollowState(
     val listState = handles.listState
     var followLatest by handles.followLatestState
     val dragged = handles.timelineDragged.value
-    LaunchedEffect(dragged) { if (dragged) followLatest = false }
+    LaunchedEffect(dragged) {
+        if (dragged) {
+            handles.readingPosition.hasBrowsedHistory = true
+            handles.readingPosition.keepHistoricalPosition = false
+            followLatest = false
+        }
+    }
     LaunchedEffect(state.activeThreadId, listState) {
         snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }
             .distinctUntilChanged()
-            .collect { (scrolling, below) -> if (!scrolling && !below) followLatest = true }
+            .collect { (scrolling, below) ->
+                if (!scrolling && !below && !handles.readingPosition.keepHistoricalPosition) followLatest = true
+            }
     }
     ApplyInitialReadingPosition(state, handles)
     ObserveTailGrowthFollow(state, handles, reduceMotion)

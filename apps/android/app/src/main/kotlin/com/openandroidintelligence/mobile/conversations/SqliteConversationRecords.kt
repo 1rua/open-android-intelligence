@@ -135,24 +135,74 @@ internal class SqliteConversationRecords(
         }
     }
 
-    fun read(key: String): ByteArray? = transaction {
+    fun read(key: String): ByteArray? = readAggregate(key)
+
+    fun readWorkbenchCheckpoint(select: (JsonValue.JObject, List<String>) -> List<String>): ByteArray? =
+        readAggregate("workbench", select)
+
+    private fun readAggregate(key: String, select: ((JsonValue.JObject, List<String>) -> List<String>)? = null): ByteArray? = transaction {
         val stored=readRecord(key) ?: return@transaction null
         try {
             val shape=aggregateShape(key) ?: return@transaction stored.copyOf()
             val doc=JsonFields.obj(Json.parse(stored.decodeToString())) ?: error("MIRROR_CORRUPTED")
             val index=JsonFields.strings(doc,"recordIndex")
-            val bodies=index.map { id ->
+            val selected = select?.invoke(doc, index) ?: index
+            val bodies=selected.map { id ->
                 val bytes=readRecord(shape.prefix+id) ?: error("MIRROR_CORRUPTED")
                 try { Json.parse(bytes.decodeToString()) } finally { bytes.fill(0) }
             }
-            Json.canonical(doc.copy(fields=doc.fields.filterNot { it.first=="recordIndex" }+
+            val fields = if (selected.size == index.size) doc.fields else trimCheckpointRevisions(doc, index.toSet() - selected.toSet())
+            Json.canonical(doc.copy(fields=fields.filterNot { it.first=="recordIndex" }+
                 (shape.field to JsonValue.JArray(bodies)))).toByteArray()
         } finally { stored.fill(0) }
     }
 
+    private fun trimCheckpointRevisions(doc: JsonValue.JObject, skipped: Set<String>): List<Pair<String, JsonValue>> =
+        doc.fields.map { (key, value) ->
+            val revisions = if (key == "revisions") JsonFields.obj(value) else null
+            key to (revisions?.copy(fields = revisions.fields.filterNot { it.first in skipped }) ?: value)
+        }
+
     /** 按消息身份读单行明文，调用方负责解码和清零。 */
     fun readTimelineMessageRecord(conversationId: String, messageId: String): ByteArray? = transaction {
         readRecord(timelineMessagePrefix(conversationId) + messageId)
+    }
+
+    fun readThreadRecord(conversationId: String): ByteArray? = transaction { readRecord("thread-record:$conversationId") }
+
+    /** 只解密索引与覆盖信息，不展开索引指向的消息正文。 */
+    fun readTimelineIndex(conversationId: String): JsonValue.JObject? = transaction {
+        readRecord("timeline:$conversationId")?.let { bytes ->
+            try { JsonFields.obj(Json.parse(bytes.decodeToString())) ?: throw MirrorRecordCorruptionException() }
+            finally { bytes.fill(0) }
+        }
+    }
+
+    /** 增量更新已认证的消息记录和索引，未涉及的旧记录继续保留。 */
+    fun patchTimeline(
+        conversationId: String,
+        fields: Map<String, Any?>,
+        rows: Map<String, Any?>,
+        deletedIds: Set<String>,
+    ): Unit = transaction {
+        val previous = readTimelineIndex(conversationId)
+        val index = JsonFields.strings(previous, "recordIndex").toMutableSet()
+        val prefix = timelineMessagePrefix(conversationId)
+        rows.forEach { (id, row) ->
+            if (id !in deletedIds) {
+                writeJsonRecord(prefix + id, row)
+                index.add(id)
+            }
+        }
+        deletedIds.forEach { id -> if (index.remove(id)) deleteRecord(prefix + id) }
+        val updated = previous?.fields.orEmpty().filterNot { (key, _) -> key in fields || key == "recordIndex" } +
+            fields.map { (key, value) -> key to Json.of(value) } + ("recordIndex" to Json.of(index.toList()))
+        writeJsonRecord("timeline:$conversationId", JsonValue.JObject(updated))
+    }
+
+    private fun writeJsonRecord(key: String, value: Any?) {
+        val bytes = Json.canonical(Json.of(value)).toByteArray()
+        try { writeRecord(key, bytes) } finally { bytes.fill(0) }
     }
 
     private fun readRecord(key: String): ByteArray? {
