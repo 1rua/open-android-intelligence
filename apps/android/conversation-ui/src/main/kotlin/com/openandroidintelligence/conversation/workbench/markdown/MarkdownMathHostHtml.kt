@@ -2,13 +2,23 @@ package com.openandroidintelligence.conversation.workbench
 
 import androidx.compose.ui.unit.IntSize
 
+/** 常驻壳页面返回的错误语义，区分公式自身失败（可缓存）与引擎未就绪（暂态可重试）。 */
+internal enum class MathHostErrorKind {
+    NONE,
+    SYNTAX_OR_POLICY,
+    ENGINE_UNREADY,
+}
+
 /** 共享离屏 KaTeX 壳页面的单次测量状态（CSS 像素）。 */
 internal data class MathHostMeasurement(
     val natural: IntSize,
     val document: IntSize,
-    val failed: Boolean,
+    val errorKind: MathHostErrorKind,
     val fontsReady: Boolean,
-)
+) {
+    val failed: Boolean get() = errorKind != MathHostErrorKind.NONE
+    val isPermanentFailure: Boolean get() = errorKind == MathHostErrorKind.SYNTAX_OR_POLICY
+}
 
 /**
  * 构建仅加载一次的 KaTeX 离线常驻壳页面。
@@ -27,6 +37,8 @@ fun buildKaTeXHostHtml(): String = buildString(2560) {
     // 保留极小内边距防止斜体字符或大型积分号边缘抗锯齿被位图边界裁切。
     append("#math{display:inline-block;width:max-content;padding:2px 3px;box-sizing:content-box;")
     append("line-height:1.2;white-space:nowrap;text-align:left;}")
+    // 覆写 KaTeX 默认 .katex { font-size: 1.21em }，使公式字号与正文保持 1:1 比例。
+    append("#math .katex{color:inherit;font-size:inherit;}")
     append("#math .katex-display{margin:0;}")
     append("#math .katex-html{white-space:nowrap;}")
     append("::-webkit-scrollbar{width:0;height:0;display:none;}")
@@ -40,9 +52,10 @@ fun buildKaTeXHostHtml(): String = buildString(2560) {
 private fun StringBuilder.appendKaTeXHostScript() {
     append("<script>(function(){")
     append("var target=document.getElementById('math');")
-    append("var state={nw:0,nh:0,sw:0,sh:0,failed:false,fontsReady:true,token:0};")
+    // errorCode: 0=成功, 1=公式语法或策略拒绝（永久）, 2=KaTeX 脚本未就绪（暂态）。
+    append("var state={nw:0,nh:0,sw:0,sh:0,errorCode:0,fontsReady:true,token:0};")
     append("function readState(){")
-    append("return state.nw+','+state.nh+','+state.sw+','+state.sh+','+(state.failed?1:0)+','+(state.fontsReady?1:0);")
+    append("return state.nw+','+state.nh+','+state.sw+','+state.sh+','+state.errorCode+','+(state.fontsReady?1:0);")
     append("}")
     append("function measure(){")
     append("var rect=target.getBoundingClientRect();")
@@ -50,17 +63,17 @@ private fun StringBuilder.appendKaTeXHostScript() {
     append("state.sw=Math.ceil(Math.max(target.scrollWidth,rect.width));")
     append("state.sh=Math.ceil(Math.max(target.scrollHeight,rect.height));")
     append("}")
-    append("window.__oaiMathHostState=function(){if(!state.failed){measure();}return readState();};")
+    append("window.__oaiMathHostState=function(){if(state.errorCode===0){measure();}return readState();};")
     append("window.__oaiRenderMath=function(latex,displayMode,fontSizeCss,colorCss){")
     append("state.token++;var currentToken=state.token;")
-    append("state.nw=0;state.nh=0;state.sw=0;state.sh=0;state.failed=false;")
+    append("state.nw=0;state.nh=0;state.sw=0;state.sh=0;state.errorCode=0;")
     append("target.textContent='';target.style.color=colorCss;target.style.fontSize=fontSizeCss;")
-    append("if(typeof katex==='undefined'){state.failed=true;state.fontsReady=true;return readState();}")
+    append("if(typeof katex==='undefined'){state.errorCode=2;state.fontsReady=true;return readState();}")
     append("try{var rejected=false;")
     append("katex.render(latex,target,{displayMode:displayMode,throwOnError:true,strict:false,")
     append("trust:function(){rejected=true;return false;}});")
-    append("if(rejected){state.failed=true;target.textContent='';state.fontsReady=true;return readState();}")
-    append("}catch(e){state.failed=true;target.textContent='';state.fontsReady=true;return readState();}")
+    append("if(rejected){state.errorCode=1;target.textContent='';state.fontsReady=true;return readState();}")
+    append("}catch(e){state.errorCode=1;target.textContent='';state.fontsReady=true;return readState();}")
     append("measure();")
     append("var ready=!document.fonts||document.fonts.status==='loaded';")
     append("state.fontsReady=ready;")
@@ -86,7 +99,7 @@ fun buildKaTeXRenderScript(
 internal const val KATEX_HOST_STATE_SCRIPT: String =
     "window.__oaiMathHostState ? window.__oaiMathHostState() : ''"
 
-/** 解析常驻壳页面返回的 `"nw,nh,sw,sh,failed,fontsReady"` 字符串。 */
+/** 解析常驻壳页面返回的 `"nw,nh,sw,sh,errorCode,fontsReady"` 字符串。 */
 internal fun parseMathHostMeasurement(raw: String?): MathHostMeasurement? {
     val parts = raw?.trim()?.removeSurrounding("\"")?.split(',') ?: return null
     if (parts.size < 6) return null
@@ -94,12 +107,20 @@ internal fun parseMathHostMeasurement(raw: String?): MathHostMeasurement? {
     val naturalHeight = parts[1].trim().toIntOrNull() ?: return null
     val documentWidth = parts[2].trim().toIntOrNull() ?: return null
     val documentHeight = parts[3].trim().toIntOrNull() ?: return null
+    val errorKind = parseHostErrorKind(parts[4].trim()) ?: return null
     return MathHostMeasurement(
         natural = IntSize(naturalWidth, naturalHeight),
         document = IntSize(documentWidth, documentHeight),
-        failed = parts[4].trim() == "1",
+        errorKind = errorKind,
         fontsReady = parts[5].trim() == "1",
     )
+}
+
+private fun parseHostErrorKind(code: String): MathHostErrorKind? = when (code) {
+    "0" -> MathHostErrorKind.NONE
+    "1" -> MathHostErrorKind.SYNTAX_OR_POLICY
+    "2" -> MathHostErrorKind.ENGINE_UNREADY
+    else -> null
 }
 
 /** 将常驻壳页面测得的 CSS 像素尺寸换算为 Compose 物理像素尺寸。 */

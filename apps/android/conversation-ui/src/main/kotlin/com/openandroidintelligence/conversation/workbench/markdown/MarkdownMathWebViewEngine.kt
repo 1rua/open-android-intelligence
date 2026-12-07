@@ -38,7 +38,7 @@ internal object SharedKaTeXRendererRegistry {
             byRoot[root]?.let { return it }
             val renderer = QueuedMathFormulaRenderer(
                 cache = processCache,
-                driverFactory = { createAndroidOffscreenDriver(root) },
+                driverFactory = { onInvalidated -> createAndroidOffscreenDriver(root, onInvalidated) },
                 onError = { event, failure ->
                     Log.w(KATEX_LOG_TAG, "$event:${failure.javaClass.simpleName}")
                 },
@@ -60,7 +60,10 @@ internal object SharedKaTeXRendererRegistry {
         renderers.forEach { it.dispose() }
     }
 
-    private fun createAndroidOffscreenDriver(root: ViewGroup): KaTeXOffscreenDriver? {
+    private fun createAndroidOffscreenDriver(
+        root: ViewGroup,
+        onInvalidated: () -> Unit,
+    ): KaTeXOffscreenDriver? {
         // 本应用仅数学公式使用 WebView；启用整页绘制确保 1×1 离屏宿主内超宽公式不被视口裁剪。
         if (wholeDocumentDrawEnabled.compareAndSet(false, true)) {
             guardWebViewPlatformCall("WHOLE_DOCUMENT_DRAW_ENABLE_FAILED", fallback = Unit) {
@@ -68,7 +71,7 @@ internal object SharedKaTeXRendererRegistry {
             }
         }
         return guardWebViewPlatformCall("OFFSCREEN_WEBVIEW_CREATE_FAILED", fallback = null) {
-            AndroidKaTeXWebViewDriver(root)
+            AndroidKaTeXWebViewDriver(root, onInvalidated)
         }
     }
 
@@ -100,6 +103,7 @@ private object UnavailableMathRenderer : MathFormulaRenderer {
  */
 internal class AndroidKaTeXWebViewDriver(
     private val rootContainer: ViewGroup,
+    private val onInvalidated: () -> Unit = {},
 ) : KaTeXOffscreenDriver {
 
     private data class ActiveJob(
@@ -107,7 +111,6 @@ internal class AndroidKaTeXWebViewDriver(
         val request: MathRenderRequest,
         val onSuccess: (ImageBitmap, IntSize) -> Unit,
         val onFailure: (Boolean) -> Unit,
-        val onFatalCrash: () -> Unit,
         var cancelled: Boolean = false,
         var fontPolls: Int = 0,
         var blankRetries: Int = 0,
@@ -142,9 +145,8 @@ internal class AndroidKaTeXWebViewDriver(
         request: MathRenderRequest,
         onSuccess: (bitmap: ImageBitmap, size: IntSize) -> Unit,
         onFailure: (permanent: Boolean) -> Unit,
-        onFatalCrash: () -> Unit,
     ): () -> Unit {
-        val job = ActiveJob(nextJobId++, request, onSuccess, onFailure, onFatalCrash)
+        val job = ActiveJob(nextJobId++, request, onSuccess, onFailure)
         if (disposed) {
             onFailure(false)
             return {}
@@ -169,11 +171,9 @@ internal class AndroidKaTeXWebViewDriver(
 
     private fun handleRenderProcessGone(detail: RenderProcessGoneDetail): Boolean {
         Log.w(KATEX_LOG_TAG, "OFFSCREEN_RENDER_PROCESS_GONE:didCrash=${detail.didCrash()}")
-        val crashedJob = activeJob
         dispose()
-        if (crashedJob != null && !crashedJob.cancelled) {
-            crashedJob.onFatalCrash()
-        }
+        // 无论忙碌或空闲态渲染进程退出，都必须通知上层清空失效驱动以便按需重建。
+        onInvalidated()
         // 返回 true 阻止系统因离屏 WebView 渲染进程回收而杀死宿主 App 或数字助手进程。
         return true
     }
@@ -205,7 +205,8 @@ internal class AndroidKaTeXWebViewDriver(
             return
         }
         if (measurement.failed) {
-            failJob(job, permanent = true)
+            // 仅公式语法错误或 trust 拒绝记为永久失败；KaTeX 未就绪属于暂态错误，不得污染缓存。
+            failJob(job, permanent = measurement.isPermanentFailure)
             return
         }
         if (!measurement.fontsReady && job.fontPolls < MAX_FONT_POLL_ATTEMPTS) {

@@ -9,7 +9,7 @@ internal data class ParsedInlineMath(
 /**
  * 在 [start, end) 位置尝试解析一段闭合的行内数学公式：
  * 支持 `\(...\)`、行内 `\[...\]`、`$$...$$` 与 `$...$`。
- * 未闭合、空体、跨越行内代码或货币写法返回 null，由调用方按普通转义或正文处理。
+ * 未闭合、空体、跨越行内代码段或货币写法返回 null，由调用方按普通转义或正文处理。
  */
 internal fun parseInlineMathSpan(
     input: String,
@@ -50,8 +50,10 @@ private fun findBackslashMathCloser(
     var cursor = from
     while (cursor < limit) {
         val current = input[cursor]
+        // 遇到闭合反引号代码段时直接中止公式匹配，防止外层定界符吞并代码段或偷取代码内的定界符。
         if (current == '`') {
-            cursor = skipClosedCodeSpan(input, cursor, limit) ?: (cursor + 1)
+            if (skipClosedCodeSpan(input, cursor, limit) != null) return -1
+            cursor++
             continue
         }
         if (current != '\\' || cursor + 1 >= limit) {
@@ -98,7 +100,8 @@ private fun parseDoubleDollarInlineMath(
         val current = input[cursor]
         if (current == '\n') return null
         if (current == '`') {
-            cursor = skipClosedCodeSpan(input, cursor, searchLimit) ?: (cursor + 1)
+            if (skipClosedCodeSpan(input, cursor, searchLimit) != null) return null
+            cursor++
             continue
         }
         if (current == '$' && input[cursor + 1] == '$') {
@@ -128,7 +131,10 @@ private fun findSingleDollarCloser(input: String, start: Int, end: Int): Int {
     while (index < end) {
         when (input[index]) {
             '\\' -> index += 2
-            '`' -> index = skipClosedCodeSpan(input, index, end) ?: (index + 1)
+            '`' -> {
+                if (skipClosedCodeSpan(input, index, end) != null) return -1
+                index++
+            }
             '$' -> {
                 val content = input.substring(start + 1, index)
                 if (isValidSingleDollarMath(input, start, index, content)) return index
@@ -140,8 +146,8 @@ private fun findSingleDollarCloser(input: String, start: Int, end: Int): Int {
     return -1
 }
 
-/** 若 [start] 是闭合反引号代码段，返回闭合后的下标，避免公式偷取代码内的定界符。 */
-private fun skipClosedCodeSpan(input: String, start: Int, end: Int): Int? {
+/** 若 [start] 是闭合反引号代码段，返回闭合后的下标；未闭合返回 null。 */
+internal fun skipClosedCodeSpan(input: String, start: Int, end: Int): Int? {
     var runEnd = start
     while (runEnd < end && input[runEnd] == '`') runEnd++
     val tickCount = runEnd - start

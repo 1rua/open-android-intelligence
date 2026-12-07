@@ -327,4 +327,42 @@ class MarkdownLatexDelimiterTest {
         assertEquals(listOf("x"), result.inlineMath.map { it.latex })
         assertEquals("(孤立 x 结束", result.annotated.text)
     }
+
+    @Test
+    fun parseEscapedBracketLinkFollowedByHeadingAndLaterCloseDoesNotSwallowHeading() {
+        val input = "\\[链接](https://example.com)\n# 章节标题\n后文 \\]"
+
+        val blocks = MarkdownParser.parse(input)
+
+        assertTrue("转义链接遇后文 \\] 不得吞掉中间标题", blocks.any { it == TimelineBlock.Heading(1, "章节标题") })
+        assertTrue(blocks.none { it is TimelineBlock.MathBlock })
+    }
+
+    @Test
+    fun parseUnclosedBracketMathDoesNotSwallowFollowingTaskList() {
+        val input = "\\[\n未闭合说明\n- [ ] 待办任务\n- [x] 已完成"
+
+        val blocks = MarkdownParser.parse(input)
+
+        val list = blocks.filterIsInstance<TimelineBlock.ListBlock>().singleOrNull()
+        assertTrue("未闭合 \\[ 后紧跟的任务列表必须完整保留", list != null && list.items.size == 2)
+        assertTrue(blocks.none { it is TimelineBlock.MathBlock })
+    }
+
+    @Test
+    fun parseClosedMultiLineBracketMathStillAllowsLeadingMinusLine() {
+        val input = "\\[\na\n- b\n\\]"
+
+        val blocks = MarkdownParser.parse(input)
+
+        assertEquals(listOf(TimelineBlock.MathBlock("a\n- b", isComplete = true)), blocks)
+    }
+
+    @Test
+    fun inlineBackslashMathDoesNotSwallowClosedInlineCodeSpan() {
+        val result = buildMarkdownInline("\\(前缀 `code` 后文 \\)", colors)
+
+        assertTrue("行内公式定界符不得跨越并吞并反引号代码段", result.inlineMath.isEmpty())
+        assertEquals("(前缀 code 后文 )", result.annotated.text)
+    }
 }

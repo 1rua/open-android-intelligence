@@ -29,6 +29,7 @@ private val BracketMathBlockDelimiter = MathBlockDelimiter(
 
 private val MathBlockHeadingBoundary = Regex("^#{1,6}\\s+.*$")
 private val MathBlockBreakBoundary = Regex("^\\s*(?:-{3,}|\\*{3,}|_{3,})\\s*$")
+private val MathBlockListBoundary = Regex("^\\s*(?:[-*+]|\\d+[.)])\\s+.*$")
 
 /** 判断当前行是否以块级数学公式开启定界符（`$$` 或 `\[`）开头。 */
 internal fun startsMathBlockDelimiter(line: String): Boolean {
@@ -84,6 +85,7 @@ private fun buildSingleLineMathBlock(
     val trailing = rest.substring(closeIndex + delimiter.close.length).trim()
     if (latex.isEmpty() || trailing.isNotEmpty()) return null
     if (delimiter.rejectInnerOpen && containsUnescapedSequence(latex, delimiter.open)) return null
+    if (delimiter.protectUnmatchedBracket && hasEscapedLinkTail(latex)) return null
     return ParsedMathBlock(
         block = TimelineBlock.MathBlock(latex = latex, isComplete = true),
         nextLine = start + 1,
@@ -94,7 +96,8 @@ private fun buildSingleLineMathBlock(
 private class MultiLineMathScanState(firstLineRest: String) {
     val body = StringBuilder(firstLineRest.trim())
     var sawBlankLine = false
-    var sawStructuralBoundary = false
+    var sawHardBoundary = false
+    var sawListBoundary = false
     var sawInlineTrailingClose = false
     var sawInnerOpen = false
 }
@@ -105,6 +108,7 @@ private fun parseMultiLineMathBlock(
     firstLineRest: String,
     delimiter: MathBlockDelimiter,
 ): ParsedMathBlock? {
+    if (delimiter.protectUnmatchedBracket && hasEscapedLinkTail(firstLineRest)) return null
     val scan = MultiLineMathScanState(firstLineRest)
     if (delimiter.rejectInnerOpen && containsUnescapedSequence(firstLineRest, delimiter.open)) {
         scan.sawInnerOpen = true
@@ -132,7 +136,8 @@ private fun tryCloseMultiLineMath(
         scan.sawInlineTrailingClose = true
         return null
     }
-    if (scan.sawInnerOpen) return null
+    // `\[` 绝不能跨越 Markdown 标题/围栏/引用或另一个 `\[` 与远处的 `\]` 合并闭合。
+    if (scan.sawInnerOpen || (delimiter.rejectInnerOpen && scan.sawHardBoundary)) return null
     val content = currentTrimmed.substring(0, closeIndex).trim()
     if (delimiter.rejectInnerOpen && containsUnescapedSequence(content, delimiter.open)) return null
     if (content.isNotEmpty()) appendMathLine(scan.body, content)
@@ -151,10 +156,10 @@ private fun recordMultiLineContent(
     currentTrimmed: String,
     delimiter: MathBlockDelimiter,
 ) {
-    if (currentTrimmed.isEmpty()) {
-        scan.sawBlankLine = true
-    } else if (isUnclosedMathBoundary(currentTrimmed)) {
-        scan.sawStructuralBoundary = true
+    when {
+        currentTrimmed.isEmpty() -> scan.sawBlankLine = true
+        isHardMarkdownBoundary(currentTrimmed) -> scan.sawHardBoundary = true
+        MathBlockListBoundary.matches(rawLine) -> scan.sawListBoundary = true
     }
     if (delimiter.rejectInnerOpen && containsUnescapedSequence(currentTrimmed, delimiter.open)) {
         scan.sawInnerOpen = true
@@ -167,9 +172,9 @@ private fun finishUnclosedMultiLineMath(
     endLine: Int,
     delimiter: MathBlockDelimiter,
 ): ParsedMathBlock? {
-    if (scan.sawBlankLine || scan.sawStructuralBoundary || scan.sawInlineTrailingClose || scan.sawInnerOpen) {
-        return null
-    }
+    val crossedBoundary = scan.sawBlankLine || scan.sawHardBoundary || scan.sawListBoundary ||
+        scan.sawInlineTrailingClose || scan.sawInnerOpen
+    if (crossedBoundary) return null
     val latex = scan.body.toString().trim()
     if (latex.isEmpty()) return null
     if (delimiter.protectUnmatchedBracket && hasUnmatchedRightBracket(latex)) return null
@@ -180,7 +185,7 @@ private fun finishUnclosedMultiLineMath(
     )
 }
 
-private fun isUnclosedMathBoundary(trimmedLine: String): Boolean =
+private fun isHardMarkdownBoundary(trimmedLine: String): Boolean =
     MathBlockHeadingBoundary.matches(trimmedLine) ||
         MathBlockBreakBoundary.matches(trimmedLine) ||
         trimmedLine.startsWith(">") ||
@@ -220,6 +225,28 @@ private fun countPrecedingBackslashes(text: String, index: Int): Int {
         cursor--
     }
     return count
+}
+
+/** 识别行首转义 Markdown 链接（如 `\[链接](url)`），防止与后文远处 `\]` 合并吞掉中间块。 */
+private fun hasEscapedLinkTail(text: String): Boolean {
+    var depth = 0
+    var index = 0
+    while (index < text.length) {
+        when (text[index]) {
+            '\\' -> index += 2
+            '[' -> {
+                depth++
+                index++
+            }
+            ']' -> {
+                if (depth == 0) return index + 1 < text.length && text[index + 1] == '('
+                depth--
+                index++
+            }
+            else -> index++
+        }
+    }
+    return false
 }
 
 /** 防止未闭合的 Markdown 转义方括号（如 `\[链接](url)`）吞掉后续正文。 */

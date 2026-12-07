@@ -227,16 +227,15 @@ fun MarkdownMathBlock(
     BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
         val viewportWidthDp = maxWidth
         val viewportWidthPx = with(density) { viewportWidthDp.toPx() }
-        val contentBounds = ready?.let {
-            computeBlockMathContentBounds(viewportWidthPx, it.size, scrollState.value.toFloat())
+        val leafSource = LocalMarkdownLeafSource.current
+        val containerModifier = if (ready != null) {
+            val contentBounds = computeBlockMathContentBounds(viewportWidthPx, ready.size, scrollState.value.toFloat())
+            streamingAtomicModifier(leafSource, Modifier, measured = true, contentBounds = contentBounds)
+        } else {
+            Modifier
         }
         Box(
-            streamingAtomicModifier(
-                LocalMarkdownLeafSource.current,
-                Modifier,
-                measured = true,
-                contentBounds = contentBounds,
-            )
+            containerModifier
                 .fillMaxWidth()
                 .testTag(MARKDOWN_MATH_BLOCK_TAG)
                 .then(mathBlockHeightModifier(ready?.size ?: cachedSize, density, exactHeight = ready != null)),
@@ -244,7 +243,7 @@ fun MarkdownMathBlock(
             if (ready != null) {
                 RenderedBlockMathImage(latex, ready, density, viewportWidthDp, scrollState)
             } else {
-                MarkdownMathFallback(latex = latex, fontSize = fontSize)
+                MarkdownMathFallback(latex = latex, fontSize = fontSize, source = leafSource)
             }
         }
     }
@@ -394,10 +393,21 @@ private fun rememberRenderedMathOutcome(
 }
 
 @Composable
-private fun MarkdownMathFallback(latex: String, fontSize: TextUnit) {
+private fun MarkdownMathFallback(
+    latex: String,
+    fontSize: TextUnit,
+    source: MarkdownSourceText? = null,
+) {
+    val offsets = source?.offsets?.takeIf { it.size == latex.length } ?: IntArray(latex.length) { it }
+    val (decoratedModifier, onTextLayout) = streamingTextModifier(
+        text = latex,
+        sourceOffsets = offsets,
+        modifier = Modifier.fillMaxWidth().testTag(MARKDOWN_MATH_FALLBACK_TAG),
+    )
     Text(
         text = latex,
-        modifier = Modifier.fillMaxWidth().testTag(MARKDOWN_MATH_FALLBACK_TAG),
+        modifier = decoratedModifier,
+        onTextLayout = onTextLayout,
         color = MaterialTheme.colorScheme.onSurface,
         fontFamily = FontFamily.Monospace,
         fontSize = fontSize,

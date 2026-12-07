@@ -34,7 +34,13 @@ class MarkdownMathRendererTest {
         assertFalse("不得硬编码绝对 file 路径", html.contains("file:///"))
         assertTrue("必须声明透明背景", html.contains("background:transparent"))
         assertTrue("壳页面必须提供离线公式排版脚本", html.contains("katex.render("))
+        assertTrue("必须覆写 KaTeX 默认 1.21em 以保持正文 1:1 字号", html.contains("#math .katex{color:inherit;font-size:inherit;}"))
         assertTrue("必须拒绝不受信任的外部命令", html.contains("trust:function(){rejected=true;return false;}"))
+
+        val syntaxErr = requireNotNull(parseMathHostMeasurement("\"0,0,0,0,1,1\""))
+        assertTrue(syntaxErr.failed && syntaxErr.isPermanentFailure)
+        val engineUnready = requireNotNull(parseMathHostMeasurement("\"0,0,0,0,2,1\""))
+        assertTrue("KaTeX 引擎未就绪必须标记为暂态非永久失败", engineUnready.failed && !engineUnready.isPermanentFailure)
 
         val script = buildKaTeXRenderScript(
             latex = "\\frac{1}{2}</script>",
@@ -82,7 +88,7 @@ class MarkdownMathRendererTest {
         var driverCreations = 0
         val renderer = QueuedMathFormulaRenderer(
             cache = MarkdownMathBitmapCache(),
-            driverFactory = {
+            driverFactory = { _ ->
                 driverCreations++
                 driver
             },
@@ -124,7 +130,7 @@ class MarkdownMathRendererTest {
         val driver = FakeOffscreenDriver()
         val renderer = QueuedMathFormulaRenderer(
             cache = MarkdownMathBitmapCache(),
-            driverFactory = { driver },
+            driverFactory = { _ -> driver },
             timeoutMs = 4_000L,
         )
 
@@ -149,7 +155,7 @@ class MarkdownMathRendererTest {
         val driver = FakeOffscreenDriver()
         val renderer = QueuedMathFormulaRenderer(
             cache = MarkdownMathBitmapCache(),
-            driverFactory = { driver },
+            driverFactory = { _ -> driver },
             timeoutMs = 4_000L,
         )
 
@@ -178,7 +184,7 @@ class MarkdownMathRendererTest {
         var attempts = 0
         val renderer = QueuedMathFormulaRenderer(
             cache = MarkdownMathBitmapCache(),
-            driverFactory = {
+            driverFactory = { _ ->
                 attempts++
                 null
             },
@@ -195,7 +201,7 @@ class MarkdownMathRendererTest {
         val driver = FakeOffscreenDriver()
         val renderer = QueuedMathFormulaRenderer(
             cache = MarkdownMathBitmapCache(),
-            driverFactory = { driver },
+            driverFactory = { _ -> driver },
             timeoutMs = 4_000L,
         )
         val req = MathRenderRequest(key("x+y"), 16f, 2f)
@@ -216,27 +222,46 @@ class MarkdownMathRendererTest {
     }
 
     @Test
-    fun renderProcessCrashDisposesBrokenDriverAndRecoversOnNextRequest() = runTest {
+    fun renderProcessExitDuringActiveOrIdleStateDisposesBrokenDriverAndRecovers() = runTest {
         val drivers = mutableListOf<FakeOffscreenDriver>()
+        val invalidators = mutableListOf<() -> Unit>()
         val renderer = QueuedMathFormulaRenderer(
             cache = MarkdownMathBitmapCache(),
-            driverFactory = { FakeOffscreenDriver().also { drivers += it } },
+            driverFactory = { onInvalidated ->
+                invalidators += onInvalidated
+                FakeOffscreenDriver().also { drivers += it }
+            },
             timeoutMs = 4_000L,
         )
 
+        // 忙碌态渲染进程退出：销毁旧驱动、不污染缓存并可重建
         val crashed = async { renderer.render(MathRenderRequest(key("a"), 16f, 2f)) }
         runCurrent()
-        drivers[0].crashNext()
+        invalidators[0]()
         runCurrent()
         assertEquals(MathRenderOutcome.Unavailable, crashed.await())
         assertTrue("渲染进程异常退出后必须销毁旧驱动", drivers[0].disposed)
+        assertNull("渲染进程异常退出不得污染跨窗口失败缓存", renderer.cached(key("a")))
 
-        val next = async { renderer.render(MathRenderRequest(key("b"), 16f, 2f)) }
+        // 重建后的第 2 个驱动正常渲染一次
+        val second = async { renderer.render(MathRenderRequest(key("b"), 16f, 2f)) }
         runCurrent()
-        assertEquals("后续请求应按需重建健康驱动", 2, drivers.size)
+        assertEquals(2, drivers.size)
         drivers[1].completeNext(32, 20)
         runCurrent()
-        assertTrue(next.await() is MathRenderOutcome.Ready)
+        assertTrue(second.await() is MathRenderOutcome.Ready)
+
+        // 空闲态渲染进程被系统回收：释放旧驱动并在下次请求按需重建第 3 个驱动
+        invalidators[1]()
+        runCurrent()
+        assertTrue("空闲态退出后也必须销毁旧驱动", drivers[1].disposed)
+
+        val afterIdleExit = async { renderer.render(MathRenderRequest(key("c"), 16f, 2f)) }
+        runCurrent()
+        assertEquals("空闲退出后后续请求应按需重建健康驱动", 3, drivers.size)
+        drivers[2].completeNext(28, 18)
+        runCurrent()
+        assertTrue(afterIdleExit.await() is MathRenderOutcome.Ready)
     }
 
     @Test
@@ -289,7 +314,6 @@ class MarkdownMathRendererTest {
             val request: MathRenderRequest,
             val onSuccess: (ImageBitmap, IntSize) -> Unit,
             val onFailure: (Boolean) -> Unit,
-            val onFatalCrash: () -> Unit,
             var cancelled: Boolean = false,
         )
 
@@ -304,11 +328,10 @@ class MarkdownMathRendererTest {
             request: MathRenderRequest,
             onSuccess: (ImageBitmap, IntSize) -> Unit,
             onFailure: (Boolean) -> Unit,
-            onFatalCrash: () -> Unit,
         ): () -> Unit {
             totalRenderCount++
             renderedLatexHistory += request.key.latex
-            val task = PendingTask(request, onSuccess, onFailure, onFatalCrash)
+            val task = PendingTask(request, onSuccess, onFailure)
             activeTasks.addLast(task)
             return {
                 task.cancelled = true
@@ -342,11 +365,6 @@ class MarkdownMathRendererTest {
         fun failNext(permanent: Boolean = true) {
             val task = activeTasks.removeFirst()
             if (!task.cancelled) task.onFailure(permanent)
-        }
-
-        fun crashNext() {
-            val task = activeTasks.removeFirst()
-            if (!task.cancelled) task.onFatalCrash()
         }
 
         override fun dispose() {

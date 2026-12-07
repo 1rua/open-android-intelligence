@@ -1,6 +1,8 @@
 package com.openandroidintelligence.conversation.workbench
 
 import android.view.View
+import android.view.ViewGroup
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebView
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
@@ -25,12 +27,14 @@ import androidx.core.view.allViews
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -63,7 +67,7 @@ class MarkdownMathStreamingComposeTest {
         var driverCreations = 0
         val renderer = QueuedMathFormulaRenderer(
             cache = MarkdownMathBitmapCache(),
-            driverFactory = {
+            driverFactory = { _ ->
                 driverCreations++
                 driver
             },
@@ -117,7 +121,7 @@ class MarkdownMathStreamingComposeTest {
         var driverCreations = 0
         val renderer = QueuedMathFormulaRenderer(
             cache = MarkdownMathBitmapCache(),
-            driverFactory = {
+            driverFactory = { _ ->
                 driverCreations++
                 driver
             },
@@ -158,7 +162,7 @@ class MarkdownMathStreamingComposeTest {
         var driverCreations = 0
         val renderer = QueuedMathFormulaRenderer(
             cache = MarkdownMathBitmapCache(),
-            driverFactory = {
+            driverFactory = { _ ->
                 driverCreations++
                 driver
             },
@@ -214,7 +218,7 @@ class MarkdownMathStreamingComposeTest {
         val driver = RecordingOffscreenDriver(widthPx = 60, heightPx = 30)
         val renderer = QueuedMathFormulaRenderer(
             cache = MarkdownMathBitmapCache(),
-            driverFactory = { driver },
+            driverFactory = { _ -> driver },
         )
         compose.setContent {
             MaterialTheme {
@@ -247,11 +251,84 @@ class MarkdownMathStreamingComposeTest {
 
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun unclosedStreamingBlockMathCursorTracksFallbackTextEndInsteadOfContainerRightEdge() {
+        val markdown = "推导：\n\\[\nx+1"
+        val document = StreamingMarkdownCache().parse(markdown)
+        val presentation = StreamingTextPresentation(
+            batchId = 1L,
+            sourceRevealStart = 0,
+            sourceRevealEnd = markdown.length,
+            active = true,
+            reduceMotion = true,
+        )
+        lateinit var decoration: StreamingDecorationState
+        compose.setContent {
+            MaterialTheme {
+                StreamingMarkdownContainer(
+                    sourceText = markdown,
+                    presentation = presentation,
+                    modifier = Modifier.width(320.dp),
+                    document = document,
+                ) {
+                    decoration = requireNotNull(LocalStreamingDecoration.current)
+                    MarkdownDocumentView(blocks = document.blocks, isStreaming = true)
+                }
+            }
+        }
+        compose.waitForIdle()
+
+        val blockBounds = compose.onNodeWithTag(MARKDOWN_MATH_BLOCK_TAG).fetchSemanticsNode().boundsInRoot
+        val cursorTarget = requireNotNull(decoration.target())
+        assertTrue(
+            "未闭合块级公式光标应紧跟短文本末尾而非容器右缘：cursorX=${cursorTarget.first.x}, blockWidth=${blockBounds.width}",
+            cursorTarget.first.x > 0f && cursorTarget.first.x < blockBounds.width * 0.5f,
+        )
+    }
+
+    @Test
+    fun realAndroidDriverRenderProcessGoneReturnsTrueDisposesWebViewAndNotifiesInvalidation() {
+        lateinit var root: ViewGroup
+        compose.setContent {
+            root = LocalView.current.rootView as ViewGroup
+            MaterialTheme {}
+        }
+        compose.waitForIdle()
+
+        var invalidated = 0
+        val driver = compose.runOnIdle { AndroidKaTeXWebViewDriver(root) { invalidated++ } }
+        val webView = compose.runOnIdle { root.allViews.filterIsInstance<WebView>().single() }
+        val request = MathRenderRequest(
+            key = MarkdownMathRenderKey("x^2", displayMode = false, fontSizePx = 32, textColorArgb = 0xFF000000.toInt(), densityScalePercent = 200),
+            cssFontPx = 16f,
+            density = 2f,
+        )
+        compose.runOnIdle {
+            driver.render(request, onSuccess = { _, _ -> }, onFailure = { _ -> })
+        }
+
+        val handled = compose.runOnIdle {
+            val detail = object : RenderProcessGoneDetail() {
+                override fun didCrash(): Boolean = true
+                override fun rendererPriorityAtExit(): Int = 0
+            }
+            webView.webViewClient.onRenderProcessGone(webView, detail)
+        }
+        assertTrue("onRenderProcessGone 必须返回 true 避免宿主进程被系统终止", handled)
+        assertEquals("忙碌态渲染进程退出必须触发 onInvalidated 以便上层重建驱动", 1, invalidated)
+        compose.runOnIdle {
+            assertTrue("崩溃后的旧 WebView 必须已销毁", shadowOf(webView).wasDestroyCalled())
+            assertEquals("旧离屏宿主必须从窗口移除", 0, root.allViews.filterIsInstance<WebView>().count())
+        }
+        assertNotNull(driver)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun firstInlineFormulaFailureFallsBackSilentlyWhileSecondFormulaRendersNormally() {
         val driver = RecordingOffscreenDriver(failingLatex = setOf("\\bad"))
         val renderer = QueuedMathFormulaRenderer(
             cache = MarkdownMathBitmapCache(),
-            driverFactory = { driver },
+            driverFactory = { _ -> driver },
         )
         val markdown = "正文 \\(\\bad\\) 和 \\(y^2\\) 结尾"
         val expectedText = "正文 \\bad 和 y^2 结尾"
@@ -289,7 +366,6 @@ class MarkdownMathStreamingComposeTest {
             request: MathRenderRequest,
             onSuccess: (ImageBitmap, IntSize) -> Unit,
             onFailure: (Boolean) -> Unit,
-            onFatalCrash: () -> Unit,
         ): () -> Unit {
             renderedLatex += request.key.latex
             if (request.key.latex in failingLatex) {

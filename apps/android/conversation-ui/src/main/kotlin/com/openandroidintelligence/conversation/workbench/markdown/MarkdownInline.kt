@@ -648,23 +648,7 @@ private class InlineRenderer(
     }
 
     /** 若 [start] 是反引号 run，返回与之配对的代码段之后的下标；未闭合返回 null。 */
-    private fun skipCodeSpan(start: Int, end: Int): Int? {
-        var runEnd = start
-        while (runEnd < end && input[runEnd] == '`') runEnd++
-        val tickCount = runEnd - start
-        var index = runEnd
-        while (index < end) {
-            if (input[index] == '`') {
-                var closingEnd = index
-                while (closingEnd < end && input[closingEnd] == '`') closingEnd++
-                if (closingEnd - index == tickCount) return closingEnd
-                index = closingEnd
-            } else {
-                index++
-            }
-        }
-        return null
-    }
+    private fun skipCodeSpan(start: Int, end: Int): Int? = skipClosedCodeSpan(input, start, end)
 
     /** 跳过强调扫描时不可穿透的行内原子（反斜杠转义、行内公式、行内代码）。 */
     private fun skipEmphasisAtom(index: Int, end: Int): Int? {

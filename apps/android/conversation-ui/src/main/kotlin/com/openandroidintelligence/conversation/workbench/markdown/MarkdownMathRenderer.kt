@@ -43,7 +43,6 @@ internal interface KaTeXOffscreenDriver {
         request: MathRenderRequest,
         onSuccess: (bitmap: ImageBitmap, size: IntSize) -> Unit,
         onFailure: (permanent: Boolean) -> Unit,
-        onFatalCrash: () -> Unit,
     ): () -> Unit
 
     fun dispose()
@@ -119,12 +118,12 @@ class MarkdownMathBitmapCache(
  * 窗口级串行共享公式渲染器：
  * - 懒创建并复用至多 1 个 [KaTeXOffscreenDriver]；
  * - 合并同 key 并发请求，避免重复排版；
- * - 仅缓存明确语法/策略失败，暂态抓图空白与渲染进程崩溃不污染跨窗口缓存并支持自愈；
- * - 单任务超时从真正进入驱动执行时起算，防止排队误杀且避免坏公式卡死队列。
+ * - 驱动在忙碌或空闲态发生渲染进程退出时统一通过 `onInvalidated` 清空并按需重建；
+ * - 仅缓存明确语法/策略失败，暂态抓图空白、引擎未就绪与进程退出均不污染跨窗口缓存。
  */
 internal class QueuedMathFormulaRenderer(
     private val cache: MarkdownMathBitmapCache,
-    private val driverFactory: () -> KaTeXOffscreenDriver?,
+    private val driverFactory: (onInvalidated: () -> Unit) -> KaTeXOffscreenDriver?,
     private val timeoutMs: Long = DEFAULT_MATH_RENDER_TIMEOUT_MS,
     private val onError: (String, Throwable) -> Unit = { _, _ -> },
 ) : MathFormulaRenderer {
@@ -142,6 +141,7 @@ internal class QueuedMathFormulaRenderer(
     private val entries = LinkedHashMap<MarkdownMathRenderKey, PendingEntry>()
     private var activeEntry: PendingEntry? = null
     private var driver: KaTeXOffscreenDriver? = null
+    private var driverGeneration = 0L
     private var driverUnavailable = false
     private var consecutiveCrashes = 0
     private var disposed = false
@@ -236,7 +236,6 @@ internal class QueuedMathFormulaRenderer(
                 if (permanent) cache.putUnavailable(entry.request.key)
                 completeActive(entry, MathRenderOutcome.Unavailable)
             },
-            onFatalCrash = { handleDriverCrash(activeDriver, entry) },
         )
     }
 
@@ -254,23 +253,29 @@ internal class QueuedMathFormulaRenderer(
         if (cancelledBeforeAssign) cancel()
     }
 
-    private fun handleDriverCrash(crashedDriver: KaTeXOffscreenDriver, entry: PendingEntry) {
+    /** 统一处理渲染进程在忙碌态或空闲态异常退出：释放旧驱动并按需重建。 */
+    private fun handleDriverInvalidated(generation: Long) {
+        var invalidatedDriver: KaTeXOffscreenDriver? = null
+        var crashedEntry: PendingEntry? = null
         var shouldPump = false
         synchronized(lock) {
-            if (driver === crashedDriver) driver = null
-            consecutiveCrashes++
-            if (consecutiveCrashes >= MAX_CONSECUTIVE_RENDER_PROCESS_CRASHES) {
-                driverUnavailable = true
-            }
-            if (activeEntry === entry) {
+            if (disposed || driverGeneration != generation) return
+            invalidatedDriver = driver
+            driver = null
+            crashedEntry = activeEntry
+            if (crashedEntry != null) {
+                consecutiveCrashes++
+                if (consecutiveCrashes >= MAX_CONSECUTIVE_RENDER_PROCESS_CRASHES) {
+                    driverUnavailable = true
+                }
+                crashedEntry!!.cancelDriver = null
                 activeEntry = null
-                entry.cancelDriver = null
-                entries.remove(entry.request.key)
+                entries.remove(crashedEntry!!.request.key)
                 shouldPump = !disposed
             }
         }
-        disposeDriverSafely(crashedDriver, "CRASHED_DRIVER_DISPOSE_FAILED")
-        entry.result.complete(MathRenderOutcome.Unavailable)
+        disposeDriverSafely(invalidatedDriver, "INVALIDATED_DRIVER_DISPOSE_FAILED")
+        crashedEntry?.result?.complete(MathRenderOutcome.Unavailable)
         if (shouldPump) pumpNext()
     }
 
@@ -290,16 +295,17 @@ internal class QueuedMathFormulaRenderer(
     }
 
     private fun ensureDriver(): KaTeXOffscreenDriver? {
-        synchronized(lock) {
+        val generation = synchronized(lock) {
             if (disposed || driverUnavailable) return null
             driver?.let { return it }
+            ++driverGeneration
         }
         val created = guardDriverAction("DRIVER_FACTORY_FAILED", fallback = null) {
-            driverFactory()
+            driverFactory { handleDriverInvalidated(generation) }
         }
         var shouldDisposeEarly = false
         val resolved = synchronized(lock) {
-            if (disposed) {
+            if (disposed || driverGeneration != generation) {
                 shouldDisposeEarly = created != null
                 null
             } else if (created == null) {
