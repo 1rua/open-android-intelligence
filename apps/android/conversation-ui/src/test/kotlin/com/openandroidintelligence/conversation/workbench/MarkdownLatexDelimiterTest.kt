@@ -365,4 +365,78 @@ class MarkdownLatexDelimiterTest {
         assertTrue("行内公式定界符不得跨越并吞并反引号代码段", result.inlineMath.isEmpty())
         assertEquals("(前缀 code 后文 )", result.annotated.text)
     }
+
+    @Test
+    fun parseMultiLineDollarMathAllowsTrailingCloseAfterInnerDoubleDollar() {
+        val input = "$$\n\\verb|$$|$$"
+
+        val blocks = MarkdownParser.parse(input)
+
+        assertEquals(
+            listOf(TimelineBlock.MathBlock("\\verb|$$|", isComplete = true)),
+            blocks,
+        )
+    }
+
+    @Test
+    fun parseBracketMathDoesNotTruncateMultiLineOrSameLineInlineCodeSpan() {
+        val multiLineCode = "\\[普通文字 `示例 \\]\n下一行`"
+        val multiBlocks = MarkdownParser.parse(multiLineCode)
+        assertTrue("跨行行内代码内的 \\] 不得被误判为块级公式闭合符", multiBlocks.none { it is TimelineBlock.MathBlock })
+        val multiPara = multiBlocks.single() as TimelineBlock.Paragraph
+        assertEquals(multiLineCode, multiPara.text)
+        val multiInline = buildMarkdownInline(multiPara.text, colors)
+        assertTrue(multiInline.inlineMath.isEmpty())
+        assertEquals("[普通文字 示例 \\]\n下一行", multiInline.annotated.text)
+
+        val sameLineCode = "\\[x `a` y\\]"
+        val sameBlocks = MarkdownParser.parse(sameLineCode)
+        assertTrue("包含闭合反引号代码段的 \\[...\\] 不得吞并代码段", sameBlocks.none { it is TimelineBlock.MathBlock })
+    }
+
+    @Test
+    fun boldCurrencyIsNotBrokenAcrossEmphasisBoundaryByLaterDollar() {
+        val result = buildMarkdownInline("**\$5** 和\$10", colors)
+
+        assertTrue("粗体货币文本不得被跨粗体边界误判为行内公式", result.inlineMath.isEmpty())
+        assertEquals("\$5 和\$10", result.annotated.text)
+        assertTrue(
+            "粗体样式必须完整包裹 \$5",
+            result.annotated.spanStyles.any {
+                it.item.fontWeight == FontWeight.Bold && it.start == 0 && it.end == 2
+            },
+        )
+    }
+
+    @Test
+    fun escapedBracketLinkInListContinuationStaysInsideListItem() {
+        val input = "- 安装说明\n  \\[链接](https://example.com)\n- 下一项"
+
+        val blocks = MarkdownParser.parse(input)
+
+        val list = blocks.single() as TimelineBlock.ListBlock
+        assertEquals(2, list.items.size)
+        assertTrue("列表缩进续行里的转义链接必须保留在同一列表项中", list.items[0].text.contains("\\[链接](https://example.com)"))
+        val cache = StreamingMarkdownCache()
+        for (offset in 0..input.length) {
+            val prefix = input.substring(0, offset)
+            assertEquals("列表续行流式偏移 $offset", MarkdownParser.parse(prefix), cache.parse(prefix).blocks)
+        }
+    }
+
+    @Test
+    fun resolveMathFallbackSourceOffsetsAlignsMultiLineTrailingSpaces() {
+        val text = "这里是一段比公式更长的前置正文\n\n\\[\nx = 1  \ny = 2"
+        val document = StreamingMarkdownCache().parse(text)
+        val paragraph = document.blocks[0] as TimelineBlock.Paragraph
+        val math = document.blocks[1] as TimelineBlock.MathBlock
+        val paraEnd = document.trace.blocks[paragraph]!!.leaves.single().end
+        val mathLeaf = document.trace.blocks[math]!!.leaves.single()
+
+        val offsets = resolveMathFallbackSourceOffsets(math.latex, mathLeaf)
+
+        assertEquals(math.latex.length, offsets.size)
+        assertTrue("对齐后的公式末尾偏移必须大于前文段落末尾：$offsets vs $paraEnd", (offsets.maxOrNull() ?: -1) > paraEnd)
+        assertEquals(text.lastIndex, offsets.last())
+    }
 }

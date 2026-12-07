@@ -52,6 +52,7 @@ private const val DEFAULT_MAX_BITMAP_ENTRIES = 128
 private const val DEFAULT_MAX_BITMAP_BYTES = 12L * 1024L * 1024L
 private const val DEFAULT_MAX_UNAVAILABLE_ENTRIES = 64
 private const val MAX_CONSECUTIVE_RENDER_PROCESS_CRASHES = 3
+internal const val RENDER_PROCESS_CRASH_COOLDOWN_MS = 15_000L
 internal const val DEFAULT_MATH_RENDER_TIMEOUT_MS = 4_000L
 
 /**
@@ -123,9 +124,10 @@ class MarkdownMathBitmapCache(
  */
 internal class QueuedMathFormulaRenderer(
     private val cache: MarkdownMathBitmapCache,
-    private val driverFactory: (onInvalidated: () -> Unit) -> KaTeXOffscreenDriver?,
+    private val driverFactory: (onInvalidated: (didCrash: Boolean) -> Unit) -> KaTeXOffscreenDriver?,
     private val timeoutMs: Long = DEFAULT_MATH_RENDER_TIMEOUT_MS,
     private val onError: (String, Throwable) -> Unit = { _, _ -> },
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) : MathFormulaRenderer {
 
     private class PendingEntry(
@@ -144,6 +146,7 @@ internal class QueuedMathFormulaRenderer(
     private var driverGeneration = 0L
     private var driverUnavailable = false
     private var consecutiveCrashes = 0
+    private var crashCooldownUntilMs = 0L
     private var disposed = false
 
     override fun cached(key: MarkdownMathRenderKey): MathRenderOutcome? = cache.get(key)
@@ -190,7 +193,7 @@ internal class QueuedMathFormulaRenderer(
         var shouldStart = false
         val entry: PendingEntry
         synchronized(lock) {
-            if (disposed || driverUnavailable) return null
+            if (disposed || driverUnavailable || isInCrashCooldownLocked(clockMs())) return null
             val existing = entries[request.key]
             if (existing != null) {
                 existing.waiters++
@@ -253,30 +256,55 @@ internal class QueuedMathFormulaRenderer(
         if (cancelledBeforeAssign) cancel()
     }
 
-    /** 统一处理渲染进程在忙碌态或空闲态异常退出：释放旧驱动并按需重建。 */
-    private fun handleDriverInvalidated(generation: Long) {
+    /**
+     * 统一处理渲染进程在忙碌态或空闲态退出：
+     * - 系统低内存回收（`didCrash == false`）只释放旧驱动并按需重建，不计入崩溃熔断；
+     * - 真实崩溃（`didCrash == true`）连续达到上限后进入短暂冷却避免死循环，冷却结束后自动恢复。
+     */
+    private fun handleDriverInvalidated(generation: Long, didCrash: Boolean) {
         var invalidatedDriver: KaTeXOffscreenDriver? = null
-        var crashedEntry: PendingEntry? = null
+        var interruptedEntry: PendingEntry? = null
+        var cooldownAborted: List<PendingEntry> = emptyList()
         var shouldPump = false
         synchronized(lock) {
             if (disposed || driverGeneration != generation) return
             invalidatedDriver = driver
             driver = null
-            crashedEntry = activeEntry
-            if (crashedEntry != null) {
-                consecutiveCrashes++
-                if (consecutiveCrashes >= MAX_CONSECUTIVE_RENDER_PROCESS_CRASHES) {
-                    driverUnavailable = true
-                }
-                crashedEntry!!.cancelDriver = null
+            interruptedEntry = activeEntry
+            if (interruptedEntry != null) {
+                interruptedEntry!!.cancelDriver = null
                 activeEntry = null
-                entries.remove(crashedEntry!!.request.key)
-                shouldPump = !disposed
+                entries.remove(interruptedEntry!!.request.key)
+                if (didCrash && ++consecutiveCrashes >= MAX_CONSECUTIVE_RENDER_PROCESS_CRASHES) {
+                    crashCooldownUntilMs = clockMs() + RENDER_PROCESS_CRASH_COOLDOWN_MS
+                    cooldownAborted = drainPendingLocked()
+                } else {
+                    shouldPump = !disposed
+                }
             }
         }
         disposeDriverSafely(invalidatedDriver, "INVALIDATED_DRIVER_DISPOSE_FAILED")
-        crashedEntry?.result?.complete(MathRenderOutcome.Unavailable)
+        interruptedEntry?.result?.complete(MathRenderOutcome.Unavailable)
+        cooldownAborted.forEach { entry ->
+            entry.started.complete(Unit)
+            entry.result.complete(MathRenderOutcome.Unavailable)
+        }
         if (shouldPump) pumpNext()
+    }
+
+    private fun isInCrashCooldownLocked(nowMs: Long): Boolean {
+        if (crashCooldownUntilMs <= 0L) return false
+        if (nowMs < crashCooldownUntilMs) return true
+        crashCooldownUntilMs = 0L
+        consecutiveCrashes = 0
+        return false
+    }
+
+    private fun drainPendingLocked(): List<PendingEntry> {
+        val pending = entries.values.toList()
+        entries.clear()
+        queue.clear()
+        return pending
     }
 
     private fun pollNextEntry(): PendingEntry? = synchronized(lock) {
@@ -296,12 +324,12 @@ internal class QueuedMathFormulaRenderer(
 
     private fun ensureDriver(): KaTeXOffscreenDriver? {
         val generation = synchronized(lock) {
-            if (disposed || driverUnavailable) return null
+            if (disposed || driverUnavailable || isInCrashCooldownLocked(clockMs())) return null
             driver?.let { return it }
             ++driverGeneration
         }
         val created = guardDriverAction("DRIVER_FACTORY_FAILED", fallback = null) {
-            driverFactory { handleDriverInvalidated(generation) }
+            driverFactory { didCrash -> handleDriverInvalidated(generation, didCrash) }
         }
         var shouldDisposeEarly = false
         val resolved = synchronized(lock) {

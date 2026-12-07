@@ -62,7 +62,7 @@ internal object SharedKaTeXRendererRegistry {
 
     private fun createAndroidOffscreenDriver(
         root: ViewGroup,
-        onInvalidated: () -> Unit,
+        onInvalidated: (didCrash: Boolean) -> Unit,
     ): KaTeXOffscreenDriver? {
         // 本应用仅数学公式使用 WebView；启用整页绘制确保 1×1 离屏宿主内超宽公式不被视口裁剪。
         if (wholeDocumentDrawEnabled.compareAndSet(false, true)) {
@@ -103,7 +103,7 @@ private object UnavailableMathRenderer : MathFormulaRenderer {
  */
 internal class AndroidKaTeXWebViewDriver(
     private val rootContainer: ViewGroup,
-    private val onInvalidated: () -> Unit = {},
+    private val onInvalidated: (didCrash: Boolean) -> Unit = {},
 ) : KaTeXOffscreenDriver {
 
     private data class ActiveJob(
@@ -170,10 +170,11 @@ internal class AndroidKaTeXWebViewDriver(
     }
 
     private fun handleRenderProcessGone(detail: RenderProcessGoneDetail): Boolean {
-        Log.w(KATEX_LOG_TAG, "OFFSCREEN_RENDER_PROCESS_GONE:didCrash=${detail.didCrash()}")
+        val didCrash = detail.didCrash()
+        Log.w(KATEX_LOG_TAG, "OFFSCREEN_RENDER_PROCESS_GONE:didCrash=$didCrash")
         dispose()
-        // 无论忙碌或空闲态渲染进程退出，都必须通知上层清空失效驱动以便按需重建。
-        onInvalidated()
+        // 无论忙碌或空闲态渲染进程退出，都必须通知上层清空失效驱动并区分系统回收与真实崩溃。
+        onInvalidated(didCrash)
         // 返回 true 阻止系统因离屏 WebView 渲染进程回收而杀死宿主 App 或数字助手进程。
         return true
     }

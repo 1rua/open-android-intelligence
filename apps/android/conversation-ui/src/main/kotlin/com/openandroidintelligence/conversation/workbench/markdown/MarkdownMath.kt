@@ -398,7 +398,8 @@ private fun MarkdownMathFallback(
     fontSize: TextUnit,
     source: MarkdownSourceText? = null,
 ) {
-    val offsets = source?.offsets?.takeIf { it.size == latex.length } ?: IntArray(latex.length) { it }
+    // 缓存偏移数组实例，避免每次重组新建 IntArray 导致 streamingTextModifier 反复失效重算。
+    val offsets = remember(latex, source) { resolveMathFallbackSourceOffsets(latex, source) }
     val (decoratedModifier, onTextLayout) = streamingTextModifier(
         text = latex,
         sourceOffsets = offsets,

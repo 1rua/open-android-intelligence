@@ -630,7 +630,7 @@ private const val MaxBlockquoteDepth = 8
         if (headingRegex.matches(line)) return true
         if (isBlockquoteLine(line)) return true
         if (listItemRegex.matches(line)) return true
-        if (startsMathBlockDelimiter(line)) return true
+        if (startsValidMathBlock(lines, index)) return true
         if (line.contains("|") && index + 1 < lines.size && isTableSeparatorRow(lines[index + 1])) return true
         return false
     }

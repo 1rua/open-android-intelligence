@@ -286,6 +286,42 @@ class MarkdownMathStreamingComposeTest {
     }
 
     @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun multiLineUnclosedMathWithTrailingSpacesKeepsStreamingCursorOnMathNotEarlierParagraph() {
+        val markdown = "这里是一段比公式更长的前置正文内容\n\n\\[\nx = 1  \ny = 2"
+        val document = StreamingMarkdownCache().parse(markdown)
+        val presentation = StreamingTextPresentation(
+            batchId = 1L,
+            sourceRevealStart = 0,
+            sourceRevealEnd = markdown.length,
+            active = true,
+            reduceMotion = true,
+        )
+        lateinit var decoration: StreamingDecorationState
+        compose.setContent {
+            MaterialTheme {
+                StreamingMarkdownContainer(
+                    sourceText = markdown,
+                    presentation = presentation,
+                    modifier = Modifier.width(320.dp),
+                    document = document,
+                ) {
+                    decoration = requireNotNull(LocalStreamingDecoration.current)
+                    MarkdownDocumentView(blocks = document.blocks, isStreaming = true)
+                }
+            }
+        }
+        compose.waitForIdle()
+
+        val mathBounds = compose.onNodeWithTag(MARKDOWN_MATH_BLOCK_TAG).fetchSemanticsNode().boundsInRoot
+        val cursorTarget = requireNotNull(decoration.target())
+        assertTrue(
+            "含行尾空格的多行公式回退光标必须停留在公式块纵坐标内：cursorY=${cursorTarget.first.y}, mathTop=${mathBounds.top}",
+            cursorTarget.first.y >= mathBounds.top - 2f,
+        )
+    }
+
+    @Test
     fun realAndroidDriverRenderProcessGoneReturnsTrueDisposesWebViewAndNotifiesInvalidation() {
         lateinit var root: ViewGroup
         compose.setContent {
@@ -295,7 +331,13 @@ class MarkdownMathStreamingComposeTest {
         compose.waitForIdle()
 
         var invalidated = 0
-        val driver = compose.runOnIdle { AndroidKaTeXWebViewDriver(root) { invalidated++ } }
+        var lastDidCrash = false
+        val driver = compose.runOnIdle {
+            AndroidKaTeXWebViewDriver(root) { didCrash ->
+                invalidated++
+                lastDidCrash = didCrash
+            }
+        }
         val webView = compose.runOnIdle { root.allViews.filterIsInstance<WebView>().single() }
         val request = MathRenderRequest(
             key = MarkdownMathRenderKey("x^2", displayMode = false, fontSizePx = 32, textColorArgb = 0xFF000000.toInt(), densityScalePercent = 200),
@@ -315,6 +357,7 @@ class MarkdownMathStreamingComposeTest {
         }
         assertTrue("onRenderProcessGone 必须返回 true 避免宿主进程被系统终止", handled)
         assertEquals("忙碌态渲染进程退出必须触发 onInvalidated 以便上层重建驱动", 1, invalidated)
+        assertTrue("应透传 RenderProcessGoneDetail.didCrash 标志", lastDidCrash)
         compose.runOnIdle {
             assertTrue("崩溃后的旧 WebView 必须已销毁", shadowOf(webView).wasDestroyCalled())
             assertEquals("旧离屏宿主必须从窗口移除", 0, root.allViews.filterIsInstance<WebView>().count())

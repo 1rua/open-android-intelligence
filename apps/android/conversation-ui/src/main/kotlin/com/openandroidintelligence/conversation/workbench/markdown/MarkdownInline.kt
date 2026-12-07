@@ -650,15 +650,11 @@ private class InlineRenderer(
     /** 若 [start] 是反引号 run，返回与之配对的代码段之后的下标；未闭合返回 null。 */
     private fun skipCodeSpan(start: Int, end: Int): Int? = skipClosedCodeSpan(input, start, end)
 
-    /** 跳过强调扫描时不可穿透的行内原子（反斜杠转义、行内公式、行内代码）。 */
-    private fun skipEmphasisAtom(index: Int, end: Int): Int? {
-        val current = input[index]
-        if (current == '\\' || current == '$') {
-            parseInlineMathSpan(input, index, end, MaxAutolinkLength)?.let { return it.nextIndex }
-        }
-        if (current == '\\') return index + 2
-        if (current == '`') return skipCodeSpan(index, end)
-        return null
+    /** 跳过强调扫描时不可穿透的行内原子（反斜杠转义、反斜杠定界公式、行内代码）；不跳过 `$` 以避免破坏粗体货币文本。 */
+    private fun skipEmphasisAtom(index: Int, end: Int): Int? = when (input[index]) {
+        '\\' -> parseInlineMathSpan(input, index, end, MaxAutolinkLength)?.nextIndex ?: (index + 2)
+        '`' -> skipCodeSpan(index, end)
+        else -> null
     }
 
     /**

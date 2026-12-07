@@ -43,12 +43,13 @@ class MarkdownMathRendererTest {
         assertTrue("KaTeX 引擎未就绪必须标记为暂态非永久失败", engineUnready.failed && !engineUnready.isPermanentFailure)
 
         val script = buildKaTeXRenderScript(
-            latex = "\\frac{1}{2}</script>",
+            latex = "\\frac{1}{2}</script>\"a\"\n\\\\",
             displayMode = true,
             cssFontPx = 16f,
             textColorArgb = 0xFF112233.toInt(),
         )
         assertTrue("注入的脚本标签必须转义", script.contains("\\u003c/script\\u003e"))
+        assertTrue("引号与换行必须转义为安全 JS 字符串", script.contains("\\\"a\\\"") && script.contains("\\n"))
         assertTrue(script.contains("#112233"))
         assertTrue(script.contains("16px"))
         assertTrue(script.contains(",true,"))
@@ -224,7 +225,7 @@ class MarkdownMathRendererTest {
     @Test
     fun renderProcessExitDuringActiveOrIdleStateDisposesBrokenDriverAndRecovers() = runTest {
         val drivers = mutableListOf<FakeOffscreenDriver>()
-        val invalidators = mutableListOf<() -> Unit>()
+        val invalidators = mutableListOf<(Boolean) -> Unit>()
         val renderer = QueuedMathFormulaRenderer(
             cache = MarkdownMathBitmapCache(),
             driverFactory = { onInvalidated ->
@@ -237,7 +238,7 @@ class MarkdownMathRendererTest {
         // 忙碌态渲染进程退出：销毁旧驱动、不污染缓存并可重建
         val crashed = async { renderer.render(MathRenderRequest(key("a"), 16f, 2f)) }
         runCurrent()
-        invalidators[0]()
+        invalidators[0](true)
         runCurrent()
         assertEquals(MathRenderOutcome.Unavailable, crashed.await())
         assertTrue("渲染进程异常退出后必须销毁旧驱动", drivers[0].disposed)
@@ -252,7 +253,7 @@ class MarkdownMathRendererTest {
         assertTrue(second.await() is MathRenderOutcome.Ready)
 
         // 空闲态渲染进程被系统回收：释放旧驱动并在下次请求按需重建第 3 个驱动
-        invalidators[1]()
+        invalidators[1](false)
         runCurrent()
         assertTrue("空闲态退出后也必须销毁旧驱动", drivers[1].disposed)
 
@@ -262,6 +263,61 @@ class MarkdownMathRendererTest {
         drivers[2].completeNext(28, 18)
         runCurrent()
         assertTrue(afterIdleExit.await() is MathRenderOutcome.Ready)
+    }
+
+    @Test
+    fun repeatedOsMemoryReclaimNeverTripsCrashCooldownWhileCrashStormRecoversAfterCooldown() = runTest {
+        var nowMs = 1_000L
+        val drivers = mutableListOf<FakeOffscreenDriver>()
+        val invalidators = mutableListOf<(Boolean) -> Unit>()
+        val renderer = QueuedMathFormulaRenderer(
+            cache = MarkdownMathBitmapCache(),
+            driverFactory = { onInvalidated ->
+                invalidators += onInvalidated
+                FakeOffscreenDriver().also { drivers += it }
+            },
+            timeoutMs = 4_000L,
+            clockMs = { nowMs },
+        )
+
+        // 连续 4 次系统低内存回收（didCrash = false）不得永久停用渲染器
+        repeat(4) { idx ->
+            val job = async { renderer.render(MathRenderRequest(key("reclaim_$idx"), 16f, 2f)) }
+            runCurrent()
+            invalidators.last()(false)
+            runCurrent()
+            assertEquals(MathRenderOutcome.Unavailable, job.await())
+        }
+        val afterReclaim = async { renderer.render(MathRenderRequest(key("reclaim_ok"), 16f, 2f)) }
+        runCurrent()
+        assertEquals("系统回收后仍可创建第 5 个驱动继续渲染", 5, drivers.size)
+        drivers.last().completeNext(30, 20)
+        runCurrent()
+        assertTrue(afterReclaim.await() is MathRenderOutcome.Ready)
+
+        // 连续 3 次真实崩溃（didCrash = true）进入冷却期，避免死循环；冷却结束后自动恢复
+        repeat(3) { idx ->
+            val job = async { renderer.render(MathRenderRequest(key("crash_$idx"), 16f, 2f)) }
+            runCurrent()
+            invalidators.last()(true)
+            runCurrent()
+            assertEquals(MathRenderOutcome.Unavailable, job.await())
+        }
+        val countAtCooldown = drivers.size
+        assertEquals(
+            "冷却期内新请求应立即静默回退而不重复拉起 WebView",
+            MathRenderOutcome.Unavailable,
+            renderer.render(MathRenderRequest(key("during_cooldown"), 16f, 2f)),
+        )
+        assertEquals(countAtCooldown, drivers.size)
+
+        nowMs += RENDER_PROCESS_CRASH_COOLDOWN_MS + 1L
+        val recovered = async { renderer.render(MathRenderRequest(key("after_cooldown"), 16f, 2f)) }
+        runCurrent()
+        assertEquals("冷却期结束后窗口应自动恢复公式渲染", countAtCooldown + 1, drivers.size)
+        drivers.last().completeNext(40, 24)
+        runCurrent()
+        assertTrue(recovered.await() is MathRenderOutcome.Ready)
     }
 
     @Test

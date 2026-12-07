@@ -30,6 +30,7 @@ private val BracketMathBlockDelimiter = MathBlockDelimiter(
 private val MathBlockHeadingBoundary = Regex("^#{1,6}\\s+.*$")
 private val MathBlockBreakBoundary = Regex("^\\s*(?:-{3,}|\\*{3,}|_{3,})\\s*$")
 private val MathBlockListBoundary = Regex("^\\s*(?:[-*+]|\\d+[.)])\\s+.*$")
+private const val MAX_CODE_SPAN_LOOKAHEAD_CHARS = 4096
 
 /** 判断当前行是否以块级数学公式开启定界符（`$$` 或 `\[`）开头。 */
 internal fun startsMathBlockDelimiter(line: String): Boolean {
@@ -37,6 +38,10 @@ internal fun startsMathBlockDelimiter(line: String): Boolean {
     return trimmed.startsWith(DollarMathBlockDelimiter.open) ||
         trimmed.startsWith(BracketMathBlockDelimiter.open)
 }
+
+/** 判断从当前行起是否真正形成块级数学公式，供段落/列表续行结构中断判定使用。 */
+internal fun startsValidMathBlock(lines: List<String>, index: Int): Boolean =
+    startsMathBlockDelimiter(lines[index]) && parseMathBlock(lines, index) != null
 
 /**
  * 识别 `$$ ... $$` 与 `\[ ... \]` 块级公式（含单行、多行及流式未闭合态）。
@@ -48,6 +53,8 @@ internal fun parseMathBlock(lines: List<String>, start: Int): ParsedMathBlock? {
     val rest = trimmed.substring(delimiter.open.length)
     val sameLineClose = findMathBlockClosingDelimiter(rest, delimiter.close)
     if (sameLineClose >= 0) {
+        val rawClose = rawSameLineCloseOffset(lines[start], delimiter, sameLineClose)
+        if (hasProtectedInlineCode(delimiter, lines, start, rawClose)) return null
         return buildSingleLineMathBlock(rest, sameLineClose, start, delimiter)
     }
     return parseMultiLineMathBlock(lines, start, rest, delimiter)
@@ -67,6 +74,42 @@ internal fun extractMathBlockContentSource(
         raw.text.length
     }
     return if (end >= openLen) raw.slice(openLen, end).trim() else null
+}
+
+/**
+ * 将块级公式回退文本映射回原消息偏移：
+ * 多行解析会裁掉中间行尾空格，使 `latex` 短于原始切片 `source`；按顺序对齐原字符偏移，
+ * 避免失配回退到 `0..length` 导致流式光标跳回前文段落。
+ */
+internal fun resolveMathFallbackSourceOffsets(
+    latex: String,
+    source: MarkdownSourceText?,
+): IntArray {
+    if (latex.isEmpty()) return IntArray(0)
+    if (source == null) return IntArray(latex.length) { it }
+    if (source.offsets.size == latex.length) return source.offsets
+    val lastOffset = (source.end - 1).coerceAtLeast(source.start)
+    val aligned = IntArray(latex.length)
+    var sourceIndex = 0
+    for (i in latex.indices) {
+        val match = findNextChar(source.text, sourceIndex, latex[i])
+        if (match >= 0) {
+            aligned[i] = source.offsets[match]
+            sourceIndex = match + 1
+        } else {
+            aligned[i] = if (i == latex.lastIndex) lastOffset else source.offsets.getOrElse(sourceIndex) { lastOffset }
+        }
+    }
+    return aligned
+}
+
+private fun findNextChar(text: String, fromIndex: Int, target: Char): Int {
+    var cursor = fromIndex
+    while (cursor < text.length) {
+        if (text[cursor] == target) return cursor
+        cursor++
+    }
+    return -1
 }
 
 private fun matchMathBlockDelimiter(trimmed: String): MathBlockDelimiter? = when {
@@ -100,6 +143,7 @@ private class MultiLineMathScanState(firstLineRest: String) {
     var sawListBoundary = false
     var sawInlineTrailingClose = false
     var sawInnerOpen = false
+    var sawClosedCodeSpan = false
 }
 
 private fun parseMultiLineMathBlock(
@@ -108,7 +152,7 @@ private fun parseMultiLineMathBlock(
     firstLineRest: String,
     delimiter: MathBlockDelimiter,
 ): ParsedMathBlock? {
-    if (delimiter.protectUnmatchedBracket && hasEscapedLinkTail(firstLineRest)) return null
+    if (shouldRejectMultiLineStart(delimiter, lines, start, firstLineRest)) return null
     val scan = MultiLineMathScanState(firstLineRest)
     if (delimiter.rejectInnerOpen && containsUnescapedSequence(firstLineRest, delimiter.open)) {
         scan.sawInnerOpen = true
@@ -116,30 +160,44 @@ private fun parseMultiLineMathBlock(
     var index = start + 1
     while (index < lines.size) {
         val currentTrimmed = lines[index].trim()
-        val closed = tryCloseMultiLineMath(scan, currentTrimmed, index, delimiter)
+        val closed = tryCloseMultiLineMath(lines, scan, currentTrimmed, index, delimiter)
         if (closed != null) return closed
+        if (scan.sawClosedCodeSpan || hasProtectedInlineCode(delimiter, lines, index)) return null
         recordMultiLineContent(scan, lines[index], currentTrimmed, delimiter)
         index++
     }
     return finishUnclosedMultiLineMath(scan, lines.size, delimiter)
 }
 
+private fun shouldRejectMultiLineStart(
+    delimiter: MathBlockDelimiter,
+    lines: List<String>,
+    start: Int,
+    firstLineRest: String,
+): Boolean = (delimiter.protectUnmatchedBracket && hasEscapedLinkTail(firstLineRest)) ||
+    hasProtectedInlineCode(delimiter, lines, start)
+
 private fun tryCloseMultiLineMath(
+    lines: List<String>,
     scan: MultiLineMathScanState,
     currentTrimmed: String,
     lineIndex: Int,
     delimiter: MathBlockDelimiter,
 ): ParsedMathBlock? {
-    val closeIndex = findMathBlockClosingDelimiter(currentTrimmed, delimiter.close)
-    if (closeIndex < 0) return null
-    if (closeIndex + delimiter.close.length < currentTrimmed.length) {
-        scan.sawInlineTrailingClose = true
+    val closeIndex = findTrailingMathBlockClosingDelimiter(currentTrimmed, delimiter.close)
+    if (closeIndex < 0) {
+        if (findMathBlockClosingDelimiter(currentTrimmed, delimiter.close) >= 0) {
+            scan.sawInlineTrailingClose = true
+        }
         return null
     }
-    // `\[` 绝不能跨越 Markdown 标题/围栏/引用或另一个 `\[` 与远处的 `\]` 合并闭合。
-    if (scan.sawInnerOpen || (delimiter.rejectInnerOpen && scan.sawHardBoundary)) return null
+    val rawClose = rawTrailingCloseOffset(lines[lineIndex], delimiter.close)
+    if (hasProtectedInlineCode(delimiter, lines, lineIndex, rawClose)) {
+        scan.sawClosedCodeSpan = true
+        return null
+    }
     val content = currentTrimmed.substring(0, closeIndex).trim()
-    if (delimiter.rejectInnerOpen && containsUnescapedSequence(content, delimiter.open)) return null
+    if (!canCloseMultiLineMath(scan, content, delimiter)) return null
     if (content.isNotEmpty()) appendMathLine(scan.body, content)
     val latex = scan.body.toString().trim()
     if (latex.isEmpty()) return null
@@ -148,6 +206,17 @@ private fun tryCloseMultiLineMath(
         nextLine = lineIndex + 1,
         delimiter = delimiter,
     )
+}
+
+private fun canCloseMultiLineMath(
+    scan: MultiLineMathScanState,
+    content: String,
+    delimiter: MathBlockDelimiter,
+): Boolean {
+    // `\[` 绝不能跨越 Markdown 标题/围栏/引用或另一个 `\[` 与远处的 `\]` 合并闭合。
+    if (scan.sawInnerOpen || scan.sawClosedCodeSpan) return false
+    if (!delimiter.rejectInnerOpen) return true
+    return !scan.sawHardBoundary && !containsUnescapedSequence(content, delimiter.open)
 }
 
 private fun recordMultiLineContent(
@@ -201,6 +270,78 @@ private fun appendMathLine(body: StringBuilder, line: String) {
 internal fun findMathBlockClosingDelimiter(text: String, close: String): Int {
     if (close != "\\]") return text.indexOf(close)
     return findUnescapedSequence(text, "\\]")
+}
+
+/** 仅匹配行尾的未转义闭合定界符，兼容如 `\verb|$$|$$` 一类行内含同类符号的多行公式闭合。 */
+private fun findTrailingMathBlockClosingDelimiter(text: String, close: String): Int {
+    if (!text.endsWith(close)) return -1
+    val candidate = text.length - close.length
+    if (close == "\\]" && countPrecedingBackslashes(text, candidate) % 2 != 0) return -1
+    return candidate
+}
+
+private fun hasProtectedInlineCode(
+    delimiter: MathBlockDelimiter,
+    lines: List<String>,
+    lineIndex: Int,
+    limit: Int = lines[lineIndex].length,
+): Boolean = delimiter.protectUnmatchedBracket && containsClosedCodeSpanBefore(lines, lineIndex, limit)
+
+private fun rawSameLineCloseOffset(rawLine: String, delimiter: MathBlockDelimiter, sameLineClose: Int): Int {
+    val leading = rawLine.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
+    return (leading + delimiter.open.length + sameLineClose).coerceIn(0, rawLine.length)
+}
+
+private fun rawTrailingCloseOffset(rawLine: String, close: String): Int {
+    val trimmedEnd = rawLine.indexOfLast { !it.isWhitespace() } + 1
+    return (trimmedEnd - close.length).coerceAtLeast(0)
+}
+
+/** 检查 [lineIndex] 行 [prefixLimit] 之前是否存在于当前连续段落内闭合的反引号代码段。 */
+private fun containsClosedCodeSpanBefore(
+    lines: List<String>,
+    lineIndex: Int,
+    prefixLimit: Int,
+): Boolean {
+    val line = lines[lineIndex]
+    val limit = prefixLimit.coerceIn(0, line.length)
+    val firstTick = line.indexOf('`')
+    if (firstTick < 0 || firstTick >= limit) return false
+    val paragraph = joinContiguousNonBlankLines(lines, lineIndex)
+    var cursor = 0
+    while (cursor < limit) {
+        when (line[cursor]) {
+            '\\' -> cursor += 2
+            '`' -> {
+                if (skipClosedCodeSpan(paragraph, cursor, paragraph.length) != null) return true
+                while (cursor < limit && line[cursor] == '`') cursor++
+            }
+            else -> cursor++
+        }
+    }
+    return false
+}
+
+private fun joinContiguousNonBlankLines(lines: List<String>, startLine: Int): String {
+    val builder = StringBuilder()
+    var index = startLine
+    while (index < lines.size && builder.length < MAX_CODE_SPAN_LOOKAHEAD_CHARS) {
+        val line = lines[index]
+        if (index > startLine && isCodeSpanParagraphBreak(line)) break
+        if (index > startLine) builder.append('\n')
+        builder.append(line)
+        index++
+    }
+    return builder.toString()
+}
+
+private fun isCodeSpanParagraphBreak(line: String): Boolean {
+    val trimmed = line.trim()
+    return trimmed.isEmpty() ||
+        MathBlockHeadingBoundary.matches(trimmed) ||
+        MathBlockBreakBoundary.matches(trimmed) ||
+        trimmed.startsWith(">") ||
+        trimmed.startsWith("```")
 }
 
 private fun containsUnescapedSequence(text: String, sequence: String): Boolean =
