@@ -223,6 +223,43 @@ class ProgressiveHistoryMirrorTest {
         }
     }
 
+    @Test fun `更早的归档只替换有效撤回指向的最近回复并保留离线续页`() = runBlocking {
+        val partial = row("remote-stream:attempt", 10).copy(state = "STREAMING", localPlaceholder = true)
+        val archived = row("archived-reply", 8)
+        var olderCursor = ""
+        withMirror("archive-replaces-recent") { mirror ->
+            cacheHistoryFromStart(mirror)
+            val offline = OfflineMirrorRepository(mirror)
+            mirror.applyAndCommit(VerifiedConversationEvent.TimelineUpsert("partial", 10, 30, partial))
+            val before = offline.readRecentHistory(SESSION)
+            assertEquals(listOf("recent-question", "recent-reply", partial.id), before.ids())
+            olderCursor = requireNotNull(before.nextCursor)
+
+            // 过时的撤回与只指向旧页的撤回，都不能让归档进入最近窗口。
+            mirror.applyAndCommit(VerifiedConversationEvent.TimelineUpsert("unrelated", 11, 31, row("unrelated-reply", 7),
+                projectionRetractions = mapOf(partial.id to 29L, "older-reply" to 31L)))
+            assertEquals(before.ids(), offline.readRecentHistory(SESSION).ids())
+
+            mirror.applyAndCommit(VerifiedConversationEvent.TimelineUpsert("archive", 12, 32, archived,
+                projectionRetractions = mapOf(partial.id to 32L)))
+            // 归档排序更早，不能顺带降低普通实时尾行的纳入门槛。
+            mirror.applyAndCommit(VerifiedConversationEvent.TimelineUpsert("backfill", 13, 33, row("backfill-reply", 9)))
+        }
+        withMirror("archive-replaces-recent") { mirror ->
+            val offline = OfflineMirrorRepository(mirror)
+            val after = offline.readRecentHistory(SESSION)
+            assertEquals(listOf("recent-question", "recent-reply", archived.id), after.ids())
+            assertEquals(archived.parts, after.messages.last().parts)
+            assertEquals(mapOf(partial.id to 32L), after.projectionRetractions)
+            assertEquals(olderCursor, after.nextCursor)
+            assertFalse(after.hasCompleteHistory)
+            val older = offline.readOlderHistory(SESSION, olderCursor)
+            assertEquals(listOf("older-question"), older.ids())
+            assertTrue(older.hasCompleteHistory)
+            assertEquals(partial.parts, mirror.timeline(SESSION)?.messages?.single { it.id == partial.id }?.parts)
+        }
+    }
+
     @Test fun olderHistoryKeepsLiveBodyAndHonorsDeletionAndRetraction() = runBlocking {
         val candidate = row("recent-reply", 4).copy(state = "STREAMING", contentRevision = 100)
         val older = earlierPage().copy(messages = earlierPage().messages + candidate + row("hidden-reply", 2))
