@@ -3,10 +3,7 @@ package com.openandroidintelligence.conversation.workbench
 /** 折叠块最大嵌套递归深度，超出后保留正文避免异常输入打爆调用栈。 */
 internal const val MaxDetailsDepth = 8
 
-private const val MAX_DETAILS_TAG_LENGTH = 256
-private const val MAX_DETAILS_CODE_SPAN_LOOKAHEAD = 4096
 private const val DETAILS_CLOSE_TAG = "</details>"
-private const val SUMMARY_OPEN_TAG = "<summary>"
 private const val SUMMARY_CLOSE_TAG = "</summary>"
 
 internal sealed interface DetailsTopSegment {
@@ -21,12 +18,6 @@ internal sealed interface DetailsTopSegment {
         val isComplete: Boolean,
     ) : DetailsTopSegment
 }
-
-private data class DetailsOpenTag(
-    val start: Int,
-    val end: Int,
-    val isOpen: Boolean,
-)
 
 private data class DetailsBodyMatch(
     val innerEnd: Int,
@@ -64,34 +55,33 @@ internal fun parseDetailsBlocksIfPresent(
 ): List<TimelineBlock>? {
     if (detailsDepth >= MaxDetailsDepth || !text.contains("<details", ignoreCase = true)) return null
     val segments = splitTopLevelDetails(text, source) ?: return null
-    val blocks = mutableListOf<TimelineBlock>()
-    for (segment in segments) {
-        when (segment) {
-            is DetailsTopSegment.Raw -> {
-                val trimmedText = segment.text.trim()
-                if (trimmedText.isNotEmpty()) {
-                    blocks.addAll(parseRaw(trimmedText, segment.source?.trim()))
-                }
-            }
-            is DetailsTopSegment.Details -> {
-                val trimmedBody = segment.body.trim()
-                val childBlocks = if (trimmedBody.isEmpty()) {
-                    emptyList()
-                } else {
-                    parseBody(trimmedBody, segment.bodySource?.trim())
-                }
-                val block = TimelineBlock.DetailsBlock(
-                    summary = segment.summary,
-                    blocks = childBlocks,
-                    isOpen = segment.isOpen,
-                    isComplete = segment.isComplete,
-                )
-                val leaves = segment.summarySource?.let(::listOf).orEmpty()
-                blocks.add(trace?.record(block, segment.blockSource, leaves, closed = segment.isComplete) ?: block)
-            }
+    return buildList {
+        for (segment in segments) {
+            appendDetailsSegment(segment, trace, parseRaw, parseBody, this)
         }
     }
-    return blocks
+}
+
+private fun appendDetailsSegment(
+    segment: DetailsTopSegment,
+    trace: MarkdownParseTrace?,
+    parseRaw: (String, MarkdownSourceText?) -> List<TimelineBlock>,
+    parseBody: (String, MarkdownSourceText?) -> List<TimelineBlock>,
+    output: MutableList<TimelineBlock>,
+) {
+    when (segment) {
+        is DetailsTopSegment.Raw -> {
+            val trimmed = segment.text.trim()
+            if (trimmed.isNotEmpty()) output.addAll(parseRaw(trimmed, segment.source?.trim()))
+        }
+        is DetailsTopSegment.Details -> {
+            val trimmedBody = segment.body.trim()
+            val children = if (trimmedBody.isEmpty()) emptyList() else parseBody(trimmedBody, segment.bodySource?.trim())
+            val block = TimelineBlock.DetailsBlock(segment.summary, children, segment.isOpen, segment.isComplete)
+            val leaves = segment.summarySource?.let(::listOf).orEmpty()
+            output.add(trace?.record(block, segment.blockSource, leaves, closed = segment.isComplete) ?: block)
+        }
+    }
 }
 
 internal fun splitTopLevelDetails(
@@ -105,16 +95,11 @@ internal fun splitTopLevelDetails(
     var foundDetails = false
 
     while (cursor < text.length) {
-        val lineEnd = findLineEnd(text, cursor)
-        val nextLineStart = skipLineBreak(text, lineEnd)
-        if (activeFenceLen > 0) {
-            if (isClosingCodeFence(text, cursor, lineEnd, activeFenceLen)) activeFenceLen = 0
-            cursor = nextLineStart
-            continue
-        }
-        val openedFence = matchOpeningCodeFence(text, cursor, lineEnd)
-        if (openedFence > 0) {
-            activeFenceLen = openedFence
+        val lineEnd = findDetailsLineEnd(text, cursor)
+        val nextLineStart = skipDetailsLineBreak(text, lineEnd)
+        val updatedFence = updateDetailsFenceState(text, cursor, lineEnd, activeFenceLen)
+        if (updatedFence != null) {
+            activeFenceLen = updatedFence
             cursor = nextLineStart
             continue
         }
@@ -137,6 +122,20 @@ internal fun splitTopLevelDetails(
         segments.add(DetailsTopSegment.Raw(text.substring(rawStart), source?.slice(rawStart)))
     }
     return segments
+}
+
+/** 维护围栏代码状态：处于围栏内或本行开启/关闭围栏时返回新围栏长度，否则返回 null 交给正常扫描。 */
+private fun updateDetailsFenceState(
+    text: String,
+    lineStart: Int,
+    lineEnd: Int,
+    activeFenceLen: Int,
+): Int? {
+    if (activeFenceLen > 0) {
+        return if (isClosingDetailsCodeFence(text, lineStart, lineEnd, activeFenceLen)) 0 else activeFenceLen
+    }
+    val opened = matchOpeningDetailsCodeFence(text, lineStart, lineEnd)
+    return if (opened > 0) opened else null
 }
 
 private fun buildDetailsSegment(
@@ -172,20 +171,13 @@ private fun findMatchingDetailsClose(text: String, start: Int): DetailsBodyMatch
     var allowOpenHere = true
 
     while (pos < text.length) {
-        val lineEnd = findLineEnd(text, pos)
-        val nextLineStart = skipLineBreak(text, lineEnd)
-        if (atLineStart && activeFenceLen > 0) {
-            if (isClosingCodeFence(text, pos, lineEnd, activeFenceLen)) activeFenceLen = 0
+        val lineEnd = findDetailsLineEnd(text, pos)
+        val nextLineStart = skipDetailsLineBreak(text, lineEnd)
+        val updatedFence = if (atLineStart) updateDetailsFenceState(text, pos, lineEnd, activeFenceLen) else null
+        if (updatedFence != null) {
+            activeFenceLen = updatedFence
             pos = nextLineStart
             continue
-        }
-        if (atLineStart) {
-            val openedFence = matchOpeningCodeFence(text, pos, lineEnd)
-            if (openedFence > 0) {
-                activeFenceLen = openedFence
-                pos = nextLineStart
-                continue
-            }
         }
         val scanned = scanDetailsLineTags(text, pos, lineEnd, atLineStart || allowOpenHere, depth)
         if (scanned.matchedCloseStart >= 0) {
@@ -199,6 +191,13 @@ private fun findMatchingDetailsClose(text: String, start: Int): DetailsBodyMatch
     return DetailsBodyMatch(text.length, text.length, isComplete = false, endedInsideFence = activeFenceLen > 0)
 }
 
+private data class AngleTagStep(
+    val nextIndex: Int,
+    val nextDepth: Int,
+    val matchedCloseStart: Int = -1,
+    val matchedCloseEnd: Int = -1,
+)
+
 private fun scanDetailsLineTags(
     text: String,
     start: Int,
@@ -207,209 +206,55 @@ private fun scanDetailsLineTags(
     initialDepth: Int,
 ): DetailsLineScanResult {
     var depth = initialDepth
-    var index = start
     var allowOpen = allowOpenAtStart
-    var leadingSpaces = 0
+    var index = if (allowOpen) skipLeadingThreeSpaces(text, start, lineEnd) else start
 
     while (index < lineEnd) {
         val ch = text[index]
-        if (ch == ' ' && allowOpen && leadingSpaces < 3) {
-            leadingSpaces++
-            index++
-            continue
-        }
         if (ch == '`') {
-            val afterSpan = skipBoundedCodeSpan(text, index)
+            val afterSpan = skipBoundedDetailsCodeSpan(text, index)
             if (afterSpan > lineEnd) {
-                return DetailsLineScanResult(afterSpan, atLineStart = afterSpan > 0 && text[afterSpan - 1] == '\n', depth = depth)
+                return DetailsLineScanResult(afterSpan, atLineStart = text[afterSpan - 1] == '\n', depth = depth)
             }
             index = afterSpan
             allowOpen = false
             continue
         }
-        if (ch == '<') {
-            val closeEnd = matchTagCloseAt(text, index, lineEnd, "details")
-            if (closeEnd >= 0) {
-                depth--
-                if (depth == 0) {
-                    return DetailsLineScanResult(closeEnd, atLineStart = false, depth = 0, matchedCloseStart = index, matchedCloseEnd = closeEnd)
-                }
-                index = closeEnd
-                allowOpen = true
-                leadingSpaces = 0
-                continue
+        val tagStep = if (ch == '<') tryStepDetailsAngleTag(text, index, lineEnd, allowOpen, depth) else null
+        if (tagStep != null) {
+            if (tagStep.matchedCloseStart >= 0) {
+                return DetailsLineScanResult(tagStep.matchedCloseEnd, false, 0, tagStep.matchedCloseStart, tagStep.matchedCloseEnd)
             }
-            if (allowOpen) {
-                val nestedOpen = matchDetailsOpenTagAt(text, index, lineEnd)
-                if (nestedOpen != null) {
-                    depth++
-                    index = nestedOpen.end
-                    allowOpen = true
-                    leadingSpaces = 0
-                    continue
-                }
-            }
+            depth = tagStep.nextDepth
+            allowOpen = true
+            index = skipLeadingThreeSpaces(text, tagStep.nextIndex, lineEnd)
+            continue
         }
         allowOpen = false
         index++
     }
-    return DetailsLineScanResult(skipLineBreak(text, lineEnd), atLineStart = true, depth = depth)
+    return DetailsLineScanResult(skipDetailsLineBreak(text, lineEnd), atLineStart = true, depth = depth)
 }
 
-/** 跳过闭合的行内反引号代码段（允许同一段落内跨行，上限 4096 字符）；未闭合时仅跳过当前反引号串。 */
-private fun skipBoundedCodeSpan(text: String, tickStart: Int): Int {
-    var ticks = 0
-    while (tickStart + ticks < text.length && text[tickStart + ticks] == '`') ticks++
-    val limit = minOf(text.length, tickStart + MAX_DETAILS_CODE_SPAN_LOOKAHEAD)
-    var index = tickStart + ticks
-    while (index < limit) {
-        if (isBlankLineBreakAt(text, index)) return tickStart + ticks
-        if (text[index] != '`') {
-            index++
-            continue
-        }
-        var run = 0
-        while (index + run < limit && text[index + run] == '`') run++
-        if (run == ticks) return index + run
-        index += run
-    }
-    return tickStart + ticks
-}
-
-private fun isBlankLineBreakAt(text: String, index: Int): Boolean {
-    if (text[index] != '\n' && text[index] != '\r') return false
-    var cursor = skipLineBreak(text, index)
-    while (cursor < text.length && (text[cursor] == ' ' || text[cursor] == '\t')) cursor++
-    return cursor < text.length && (text[cursor] == '\n' || text[cursor] == '\r')
-}
-
-private fun matchDetailsOpenAtLineStart(text: String, lineStart: Int, lineEnd: Int): DetailsOpenTag? {
-    var index = lineStart
-    var spaces = 0
-    while (index < lineEnd && text[index] == ' ' && spaces < 3) {
-        spaces++
-        index++
-    }
-    return matchDetailsOpenTagAt(text, index, lineEnd)
-}
-
-private fun matchDetailsOpenTagAt(text: String, openStart: Int, lineEnd: Int): DetailsOpenTag? {
-    val nameEnd = matchOpenTagNameEnd(text, openStart, lineEnd, "details") ?: return null
-    val closeBracket = findTagCloseBracket(text, nameEnd, minOf(lineEnd, openStart + MAX_DETAILS_TAG_LENGTH))
-    if (closeBracket < 0) return null
-    val rawAttrs = text.substring(nameEnd, closeBracket)
-    // 忽略自闭合 `<details/>`，避免产生无意义的空折叠节点
-    if (rawAttrs.trimEnd().endsWith("/")) return null
-    return DetailsOpenTag(openStart, closeBracket + 1, hasOpenBooleanAttribute(rawAttrs))
-}
-
-private fun matchOpenTagNameEnd(text: String, start: Int, end: Int, tagName: String): Int? {
-    val nameEnd = start + 1 + tagName.length
-    if (start >= end || text[start] != '<' || nameEnd > end) return null
-    if (!text.regionMatches(start + 1, tagName, 0, tagName.length, ignoreCase = true)) return null
-    if (nameEnd < end) {
-        val boundary = text[nameEnd]
-        if (boundary != '>' && boundary != '/' && !boundary.isWhitespace()) return null
-    }
-    return nameEnd
-}
-
-private fun findTagCloseBracket(text: String, start: Int, limit: Int): Int {
-    var quote: Char? = null
-    var index = start
-    while (index < limit) {
-        val ch = text[index]
-        if (quote != null) {
-            if (ch == quote) quote = null
-        } else if (ch == '"' || ch == '\'') {
-            quote = ch
-        } else if (ch == '>') {
-            return index
-        }
-        index++
-    }
-    return -1
-}
-
-/** 仅解析布尔属性 `open`（忽略其他属性，不引入任意 HTML/脚本执行面）。 */
-private fun hasOpenBooleanAttribute(rawAttributes: String): Boolean {
-    var index = 0
-    val len = rawAttributes.length
-    while (index < len) {
-        while (index < len && (rawAttributes[index].isWhitespace() || rawAttributes[index] == '/')) index++
-        if (index >= len) break
-        val nameStart = index
-        while (index < len && !rawAttributes[index].isWhitespace() && rawAttributes[index] != '=' && rawAttributes[index] != '/') index++
-        val attrName = rawAttributes.substring(nameStart, index)
-        while (index < len && rawAttributes[index].isWhitespace()) index++
-        var attrValue: String? = null
-        if (index < len && rawAttributes[index] == '=') {
-            index++
-            while (index < len && rawAttributes[index].isWhitespace()) index++
-            val parsedValue = readAttributeValue(rawAttributes, index)
-            attrValue = parsedValue.first
-            index = parsedValue.second
-        }
-        if (attrName.equals("open", ignoreCase = true)) {
-            return attrValue == null || !attrValue.equals("false", ignoreCase = true)
+private fun tryStepDetailsAngleTag(
+    text: String,
+    index: Int,
+    lineEnd: Int,
+    allowOpen: Boolean,
+    depth: Int,
+): AngleTagStep? {
+    val closeEnd = matchDetailsTagCloseAt(text, index, lineEnd, "details")
+    if (closeEnd >= 0) {
+        val nextDepth = depth - 1
+        return if (nextDepth == 0) {
+            AngleTagStep(closeEnd, 0, matchedCloseStart = index, matchedCloseEnd = closeEnd)
+        } else {
+            AngleTagStep(closeEnd, nextDepth)
         }
     }
-    return false
-}
-
-private fun readAttributeValue(raw: String, start: Int): Pair<String, Int> {
-    if (start >= raw.length) return "" to start
-    val first = raw[start]
-    if (first == '"' || first == '\'') {
-        val end = raw.indexOf(first, start + 1)
-        return if (end >= 0) raw.substring(start + 1, end) to (end + 1) else raw.substring(start + 1) to raw.length
-    }
-    var end = start
-    while (end < raw.length && !raw[end].isWhitespace() && raw[end] != '/') end++
-    return raw.substring(start, end) to end
-}
-
-private fun matchTagCloseAt(text: String, start: Int, end: Int, tagName: String): Int {
-    val nameStart = start + 2
-    val nameEnd = nameStart + tagName.length
-    if (start + 2 >= end || text[start] != '<' || text[start + 1] != '/' || nameEnd > end) return -1
-    if (!text.regionMatches(nameStart, tagName, 0, tagName.length, ignoreCase = true)) return -1
-    var cursor = nameEnd
-    while (cursor < end && text[cursor].isWhitespace()) cursor++
-    return if (cursor < end && text[cursor] == '>') cursor + 1 else -1
-}
-
-private fun matchOpeningCodeFence(text: String, lineStart: Int, lineEnd: Int): Int {
-    var index = lineStart
-    var spaces = 0
-    while (index < lineEnd && text[index] == ' ' && spaces < 3) {
-        spaces++
-        index++
-    }
-    var ticks = 0
-    while (index + ticks < lineEnd && text[index + ticks] == '`') ticks++
-    if (ticks < 3) return 0
-    // CommonMark：反引号围栏的 info 字符串不得含反引号，避免把行内代码误判为围栏
-    for (cursor in (index + ticks) until lineEnd) {
-        if (text[cursor] == '`') return 0
-    }
-    return ticks
-}
-
-private fun isClosingCodeFence(text: String, lineStart: Int, lineEnd: Int, requiredTicks: Int): Boolean {
-    var index = lineStart
-    var spaces = 0
-    while (index < lineEnd && text[index] == ' ' && spaces < 3) {
-        spaces++
-        index++
-    }
-    var ticks = 0
-    while (index + ticks < lineEnd && text[index + ticks] == '`') ticks++
-    if (ticks < requiredTicks) return false
-    for (cursor in (index + ticks) until lineEnd) {
-        if (text[cursor] != ' ' && text[cursor] != '\t') return false
-    }
-    return true
+    if (!allowOpen) return null
+    val nestedOpen = matchDetailsOpenTagAt(text, index, lineEnd) ?: return null
+    return AngleTagStep(nestedOpen.end, depth + 1)
 }
 
 private fun extractDetailsSummaryAndBody(
@@ -449,111 +294,21 @@ private fun handleUnclosedSummary(
     isComplete: Boolean,
 ): ExtractedSummaryBody {
     if (!isComplete) {
-        val rawSummary = rawInner.substring(openEnd)
-        val rawSummarySource = rawSource?.slice(openEnd)
-        val cleaned = stripTrailingPartialTag(rawSummary, rawSummarySource, SUMMARY_CLOSE_TAG, allowSingleAngleOnOwnLine = false)
+        val cleaned = stripTrailingPartialTag(
+            rawInner.substring(openEnd),
+            rawSource?.slice(openEnd),
+            SUMMARY_CLOSE_TAG,
+            allowSingleAngleOnOwnLine = false,
+        )
         val normalized = normalizeSummaryWithSource(cleaned.first, cleaned.second)
         return ExtractedSummaryBody(normalized.first, normalized.second, "", null)
     }
     // 闭合了 `</details>` 但漏写 `</summary>`：首行作为标题，剩余作为折叠正文
-    val lineEnd = findLineEnd(rawInner, openEnd)
+    val lineEnd = findDetailsLineEnd(rawInner, openEnd)
     val normalized = normalizeSummaryWithSource(
         rawInner.substring(openEnd, lineEnd),
         rawSource?.slice(openEnd, lineEnd),
     )
-    val bodyStart = skipLineBreak(rawInner, lineEnd)
+    val bodyStart = skipDetailsLineBreak(rawInner, lineEnd)
     return ExtractedSummaryBody(normalized.first, normalized.second, rawInner.substring(bodyStart), rawSource?.slice(bodyStart))
-}
-
-private fun matchSummaryOpenTagEnd(text: String, start: Int): Int {
-    val nameEnd = matchOpenTagNameEnd(text, start, text.length, "summary") ?: return -1
-    val closeBracket = findTagCloseBracket(text, nameEnd, minOf(text.length, start + MAX_DETAILS_TAG_LENGTH))
-    return if (closeBracket >= 0) closeBracket + 1 else -1
-}
-
-private fun isIncompleteSummaryOpenAtEof(text: String, start: Int): Boolean {
-    val tail = text.substring(start).trimEnd()
-    if (tail.isEmpty() || tail[0] != '<' || tail.contains('>')) return false
-    if (SUMMARY_OPEN_TAG.startsWith(tail, ignoreCase = true)) return true
-    return tail.length > 8 &&
-        tail.regionMatches(0, "<summary", 0, 8, ignoreCase = true) &&
-        tail[8].isWhitespace()
-}
-
-private fun findSummaryCloseRange(text: String, start: Int): Pair<Int, Int>? {
-    var index = start
-    while (index < text.length) {
-        if (text[index] == '`') {
-            index = skipBoundedCodeSpan(text, index)
-            continue
-        }
-        if (text[index] == '<') {
-            val closeEnd = matchTagCloseAt(text, index, text.length, "summary")
-            if (closeEnd >= 0) return index to closeEnd
-        }
-        index++
-    }
-    return null
-}
-
-/** 折叠标题归一化：裁去首尾空白，内部连续换行/空格合为单个空格并保留原文字符偏移映射。 */
-private fun normalizeSummaryWithSource(
-    raw: String,
-    source: MarkdownSourceText?,
-): Pair<String?, MarkdownSourceText?> {
-    val first = raw.indexOfFirst { !it.isWhitespace() }
-    if (first < 0) return null to null
-    val last = raw.indexOfLast { !it.isWhitespace() }
-    val out = StringBuilder(last - first + 1)
-    val offsets = ArrayList<Int>(last - first + 1)
-    var inSpace = false
-    for (index in first..last) {
-        val ch = raw[index]
-        if (ch.isWhitespace()) {
-            if (!inSpace) {
-                out.append(' ')
-                if (source != null) offsets.add(source.offsets[index])
-                inSpace = true
-            }
-        } else {
-            out.append(ch)
-            if (source != null) offsets.add(source.offsets[index])
-            inSpace = false
-        }
-    }
-    val text = out.toString()
-    val mapped = source?.let { MarkdownSourceText(text, offsets.toIntArray(), it.offsets[first]) }
-    return text to mapped
-}
-
-/** 流式未闭合期间剥离末尾半截闭合标签前缀（如 `</det`、`</sum`），避免界面闪现残缺标签。 */
-private fun stripTrailingPartialTag(
-    text: String,
-    source: MarkdownSourceText?,
-    closingTag: String,
-    allowSingleAngleOnOwnLine: Boolean,
-): Pair<String, MarkdownSourceText?> {
-    val trimmedEnd = text.trimEnd(' ', '\t')
-    val openIdx = trimmedEnd.lastIndexOf('<')
-    if (openIdx < 0) return text to source
-    val suffix = trimmedEnd.substring(openIdx)
-    if (suffix.contains('\n') || suffix.contains('\r') || suffix.length >= closingTag.length) return text to source
-    if (!closingTag.startsWith(suffix, ignoreCase = true)) return text to source
-    if (suffix.length == 1) {
-        val ownLine = openIdx == 0 || trimmedEnd.substring(trimmedEnd.lastIndexOf('\n', openIdx - 1) + 1, openIdx).isBlank()
-        if (!allowSingleAngleOnOwnLine || !ownLine) return text to source
-    }
-    return text.substring(0, openIdx) to source?.slice(0, openIdx)
-}
-
-private fun findLineEnd(text: String, start: Int): Int {
-    var index = start
-    while (index < text.length && text[index] != '\n' && text[index] != '\r') index++
-    return index
-}
-
-private fun skipLineBreak(text: String, index: Int): Int {
-    if (index >= text.length) return index
-    if (text[index] == '\r' && index + 1 < text.length && text[index + 1] == '\n') return index + 2
-    return if (text[index] == '\n' || text[index] == '\r') index + 1 else index
 }

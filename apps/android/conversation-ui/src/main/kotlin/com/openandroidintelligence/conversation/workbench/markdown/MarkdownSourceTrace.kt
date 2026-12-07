@@ -124,27 +124,61 @@ class StreamingMarkdownCache {
     fun parse(text: String, narrative: Boolean = false): StreamingMarkdownDocument {
         val old = previous
         if (old != null && old.sourceText == text && previousNarrative == narrative) return old
-        val prefixEnd = old?.closedThroughOffset?.takeIf {
+        val prefixEnd = reusablePrefixEnd(old, text, narrative)
+        val trace = MarkdownParseTrace()
+        val prefix = collectReusablePrefix(old, prefixEnd, trace)
+        val tail = parseStreamingTail(text, prefixEnd, prefix, narrative, trace)
+        val blocks = prefix + tail
+        val closedThrough = computeClosedThroughOffset(text, blocks, trace, prefixEnd)
+        return StreamingMarkdownDocument(text, blocks, trace, closedThrough).also {
+            previous = it
+            previousNarrative = narrative
+        }
+    }
+
+    private fun reusablePrefixEnd(old: StreamingMarkdownDocument?, text: String, narrative: Boolean): Int =
+        old?.closedThroughOffset?.takeIf {
             previousNarrative == narrative && it > 0 && text.startsWith(old.sourceText.substring(0, it))
         } ?: 0
-        val trace = MarkdownParseTrace()
-        val prefix = if (prefixEnd > 0) old!!.blocks.takeWhile { block ->
-            (old.trace.blocks[block]?.source?.end ?: Int.MAX_VALUE) <= prefixEnd
-        } else emptyList()
-        prefix.forEach { block -> copyTrace(block, old!!.trace, trace) }
-        // 原解析器在围栏/执行块之后 trim 剩余原文；复用前置块时必须保留这个上下文，
-        // 否则完整解析会去掉的尾空格会在增量路径重新出现。
+
+    private fun collectReusablePrefix(
+        old: StreamingMarkdownDocument?,
+        prefixEnd: Int,
+        trace: MarkdownParseTrace,
+    ): List<TimelineBlock> {
+        if (prefixEnd <= 0 || old == null) return emptyList()
+        val prefix = old.blocks.takeWhile { (old.trace.blocks[it]?.source?.end ?: Int.MAX_VALUE) <= prefixEnd }
+        prefix.forEach { copyTrace(it, old.trace, trace) }
+        return prefix
+    }
+
+    private fun parseStreamingTail(
+        text: String,
+        prefixEnd: Int,
+        prefix: List<TimelineBlock>,
+        narrative: Boolean,
+        trace: MarkdownParseTrace,
+    ): List<TimelineBlock> {
+        // 原解析器在围栏/执行块/折叠块之后 trim 剩余原文；复用前置块时必须保留这个上下文。
         val suffix = MarkdownSourceText.original(text.substring(prefixEnd), prefixEnd)
-        val tailSource = if (prefix.any {
-            it is TimelineBlock.CodeBlock ||
-                it is TimelineBlock.ThoughtBlock ||
-                it is TimelineBlock.ToolCallBlock ||
-                it is TimelineBlock.DetailsBlock
-        }) suffix.trim() else suffix
-        val tail = if (tailSource.text.isEmpty() && prefix.isNotEmpty()) emptyList()
-        else MarkdownParser.parseTraced(tailSource.text, trace, tailSource.start, narrative, allowEmpty = prefix.isNotEmpty())
-        val blocks = prefix + tail
-        var closedThrough = prefixEnd
+        val tailSource = if (prefix.any(::trimsFollowingText)) suffix.trim() else suffix
+        if (tailSource.text.isEmpty() && prefix.isNotEmpty()) return emptyList()
+        return MarkdownParser.parseTraced(tailSource.text, trace, tailSource.start, narrative, allowEmpty = prefix.isNotEmpty())
+    }
+
+    private fun trimsFollowingText(block: TimelineBlock): Boolean =
+        block is TimelineBlock.CodeBlock ||
+            block is TimelineBlock.ThoughtBlock ||
+            block is TimelineBlock.ToolCallBlock ||
+            block is TimelineBlock.DetailsBlock
+
+    private fun computeClosedThroughOffset(
+        text: String,
+        blocks: List<TimelineBlock>,
+        trace: MarkdownParseTrace,
+        initialOffset: Int,
+    ): Int {
+        var closedThrough = initialOffset
         for (block in blocks) {
             // 分隔线是共享 data object，没有唯一的实例位置，因此不跨它缓存。
             if (block is TimelineBlock.ThematicBreak) break
@@ -154,10 +188,7 @@ class StreamingMarkdownCache {
             val separator = ClosedBlockSeparatorRegex.find(following)
             if (separator != null) closedThrough = source.source.end + separator.value.length
         }
-        return StreamingMarkdownDocument(text, blocks, trace, closedThrough).also {
-            previous = it
-            previousNarrative = narrative
-        }
+        return closedThrough
     }
 
     private fun copyTrace(block: TimelineBlock, from: MarkdownParseTrace, to: MarkdownParseTrace) {

@@ -100,19 +100,8 @@ fun MarkdownDetailsBlockView(
     val compact = LocalMarkdownCompact.current
     val depth = LocalMarkdownDetailsDepth.current
     val path = LocalMarkdownBlockPath.current
-    val store = LocalDetailsExpansionStore.current
-
-    var fallbackExpanded by rememberSaveable(path, block.isOpen) { mutableStateOf(block.isOpen) }
-    val expanded = if (store != null) store[path] ?: block.isOpen else fallbackExpanded
-    val onExpandedChange: (Boolean) -> Unit = { next ->
-        if (store != null) store[path] = next else fallbackExpanded = next
-    }
-
-    val chevronRotation = rememberExpandChevronRotation(
-        expanded = expanded,
-        reduced = reduced,
-        label = "details-chevron",
-    )
+    val (expanded, onExpandedChange) = rememberDetailsExpansion(path, block.isOpen)
+    val chevronRotation = rememberExpandChevronRotation(expanded = expanded, reduced = reduced, label = "details-chevron")
     // 嵌套折叠卡按奇偶层交替容器色，避免多层折叠卡片视觉上融成一片
     val containerColor = if (depth % 2 == 0) {
         MaterialTheme.colorScheme.surfaceContainerHigh
@@ -136,26 +125,20 @@ fun MarkdownDetailsBlockView(
         toggleStateDescription = stringResource(
             if (expanded) UiR.string.conv_assistant_state_expanded else UiR.string.conv_assistant_state_collapsed,
         ),
-        header = {
-            DetailsHeader(
-                summary = block.summary,
-                colors = colors,
-                streamingHeader = isStreaming && !expanded,
-                compact = compact,
-                chevronRotation = chevronRotation,
-            )
-        },
-        expandedContent = {
-            DetailsBody(
-                blocks = block.blocks,
-                isStreaming = isStreaming,
-                colors = colors,
-                compact = compact,
-                depth = depth,
-                parentPath = path,
-            )
-        },
+        header = { DetailsHeader(block.summary, colors, isStreaming && !expanded, compact, chevronRotation) },
+        expandedContent = { DetailsBody(block.blocks, isStreaming, colors, compact, depth, path) },
     )
+}
+
+@Composable
+private fun rememberDetailsExpansion(path: String, defaultOpen: Boolean): Pair<Boolean, (Boolean) -> Unit> {
+    val store = LocalDetailsExpansionStore.current
+    var fallbackExpanded by rememberSaveable(path, defaultOpen) { mutableStateOf(defaultOpen) }
+    val expanded = if (store != null) store[path] ?: defaultOpen else fallbackExpanded
+    val onExpandedChange: (Boolean) -> Unit = { next ->
+        if (store != null) store[path] = next else fallbackExpanded = next
+    }
+    return expanded to onExpandedChange
 }
 
 @Composable

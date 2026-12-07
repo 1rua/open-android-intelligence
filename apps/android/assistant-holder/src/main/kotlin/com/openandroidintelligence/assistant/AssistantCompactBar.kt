@@ -117,6 +117,9 @@ internal fun AssistantCompactBar(
                 alpha = entranceProgress.coerceIn(0f, 1f)
             },
     ) {
+        val stripSlot: @Composable () -> Unit = {
+            CompactAttachmentStripSlot(attachments, reduceMotion, onRemoveAttachment, embedAttachmentsInCard)
+        }
         UnifiedComposer(
             state = composerState,
             callbacks = UnifiedComposerCallbacks(
@@ -129,25 +132,10 @@ internal fun AssistantCompactBar(
                 onFinishRecording = onFinishRecording,
             ),
             appearance = rememberAssistantComposerAppearance(cardShape),
-            topSlot = if (embedAttachmentsInCard) {
-                null
-            } else {
-                { CompactAttachmentStripSlot(attachments, reduceMotion, onRemoveAttachment, embeddedInCard = false) }
-            },
-            cardTopSlot = if (embedAttachmentsInCard) {
-                { CompactAttachmentStripSlot(attachments, reduceMotion, onRemoveAttachment, embeddedInCard = true) }
-            } else {
-                null
-            },
+            topSlot = if (embedAttachmentsInCard) null else stripSlot,
+            cardTopSlot = if (embedAttachmentsInCard) stripSlot else null,
             extraLeadingActions = onStartScreenSelection?.let { startCrop ->
-                {
-                    ComposerCircleIconAction(
-                        icon = Icons.Outlined.CropFree,
-                        contentDescription = screenCropDesc,
-                        enabled = enabled,
-                        onClick = startCrop,
-                    )
-                }
+                { ComposerCircleIconAction(Icons.Outlined.CropFree, screenCropDesc, startCrop, enabled = enabled) }
             },
         )
     }

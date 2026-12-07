@@ -100,15 +100,23 @@ internal fun MarkdownBlockView(
             is TimelineBlock.Heading -> MarkdownHeadingView(block, isStreaming, colors)
             is TimelineBlock.Paragraph -> MarkdownParagraphView(block, isStreaming, colors)
             is TimelineBlock.CodeBlock -> MarkdownCodeBlock(block, isStreaming = isStreaming)
-            is TimelineBlock.Blockquote -> MarkdownBlockquoteView(block, isStreaming, colors)
-            is TimelineBlock.DetailsBlock -> MarkdownDetailsBlockView(block, isStreaming, colors)
-            is TimelineBlock.ListBlock -> MarkdownListView(block, isStreaming, colors)
-            is TimelineBlock.Table -> MarkdownTableView(block, isStreaming, colors)
-            is TimelineBlock.MathBlock -> MarkdownMathBlockView(block, isStreaming = isStreaming)
             is TimelineBlock.ThematicBreak -> MarkdownThematicBreakView()
             is TimelineBlock.ThoughtBlock -> MarkdownThoughtBlockView(block, isStreaming = isStreaming)
             is TimelineBlock.ToolCallBlock -> MarkdownToolCallView(block)
+            else -> MarkdownStructuredBlockView(block, isStreaming, colors)
         }
+    }
+}
+
+@Composable
+private fun MarkdownStructuredBlockView(block: TimelineBlock, isStreaming: Boolean, colors: MarkdownColors) {
+    when (block) {
+        is TimelineBlock.Blockquote -> MarkdownBlockquoteView(block, isStreaming, colors)
+        is TimelineBlock.DetailsBlock -> MarkdownDetailsBlockView(block, isStreaming, colors)
+        is TimelineBlock.ListBlock -> MarkdownListView(block, isStreaming, colors)
+        is TimelineBlock.Table -> MarkdownTableView(block, isStreaming, colors)
+        is TimelineBlock.MathBlock -> MarkdownMathBlockView(block, isStreaming = isStreaming)
+        else -> Unit
     }
 }
 
@@ -258,16 +266,9 @@ fun MarkdownListView(
     }
     val listLeaves = LocalStreamingMarkdownDocument.current?.trace?.blocks?.get(block)?.leaves.orEmpty()
 
-    Column(
-        modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
-    ) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny)) {
         // 标记只在首行居中：多行列表项保持圆点/复选框贴首行，而不是浮在整段中间
-        val baseLineHeight = if (compact) {
-            AppTextStyles.Thought.lineHeight
-        } else {
-            MaterialTheme.typography.bodyLarge.lineHeight
-        }
+        val baseLineHeight = if (compact) AppTextStyles.Thought.lineHeight else MaterialTheme.typography.bodyLarge.lineHeight
         val markerHeight = with(LocalDensity.current) {
             (if (baseLineHeight.isSpecified) baseLineHeight else 24.sp).toDp()
         }
@@ -597,9 +598,7 @@ fun MarkdownCodeBlock(
         shape = RoundedCornerShape(if (compact) AppRadius.Small else AppRadius.Medium),
         color = containerBg,
         border = BorderStroke(1.dp, borderColor),
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(vertical = 4.dp),
+        modifier = modifier.fillMaxWidth().padding(vertical = 4.dp),
     ) {
         Column {
             Row(
@@ -648,9 +647,7 @@ fun MarkdownCodeBlock(
             }
 
             Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
                     .padding(if (compact) Dimensions.SpaceSmall else 12.dp),
             ) {
                 // 流式光标由正文容器的独立 Overlay 绘制；代码文本不能追加占位字符，

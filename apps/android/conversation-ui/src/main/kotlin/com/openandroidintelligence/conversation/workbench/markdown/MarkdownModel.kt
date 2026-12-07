@@ -113,3 +113,28 @@ sealed interface TimelineBlock {
 }
 
 typealias MarkdownBlock = TimelineBlock
+
+/** 判断单个 Markdown 块是否包含对用户可见的内容（空段落、纯分割线与空容器不算最终回答）。 */
+internal fun TimelineBlock.hasVisibleContent(): Boolean = when (this) {
+    is TimelineBlock.Blockquote -> blocks.any(TimelineBlock::hasVisibleContent)
+    is TimelineBlock.DetailsBlock -> !summary.isNullOrBlank() || blocks.any(TimelineBlock::hasVisibleContent) || isComplete
+    is TimelineBlock.ListBlock -> items.any { it.text.isNotBlank() }
+    is TimelineBlock.Table -> hasVisibleTableCells()
+    is TimelineBlock.ToolCallBlock -> hasVisibleToolCallFields()
+    else -> hasVisibleLeafContent()
+}
+
+private fun TimelineBlock.Table.hasVisibleTableCells(): Boolean =
+    headers.any { it.isNotBlank() } || rows.any { row -> row.any { it.isNotBlank() } }
+
+private fun TimelineBlock.ToolCallBlock.hasVisibleToolCallFields(): Boolean =
+    command.isNotBlank() || !output.isNullOrBlank() || !summary.isNullOrBlank()
+
+private fun TimelineBlock.hasVisibleLeafContent(): Boolean = when (this) {
+    is TimelineBlock.Paragraph -> text.isNotBlank()
+    is TimelineBlock.CodeBlock -> code.isNotBlank()
+    is TimelineBlock.Heading -> text.isNotBlank()
+    is TimelineBlock.MathBlock -> latex.isNotBlank()
+    is TimelineBlock.ThoughtBlock -> thought.isNotBlank()
+    else -> false
+}
