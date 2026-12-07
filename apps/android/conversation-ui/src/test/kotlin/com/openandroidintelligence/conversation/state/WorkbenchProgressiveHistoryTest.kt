@@ -54,6 +54,95 @@ class WorkbenchProgressiveHistoryTest {
         } finally { workbench.close() }
     }
 
+    @Test fun `离线读完部分缓存后重连可经相同镜像边界继续读取远端`() = runTest {
+        val repo = ProgressiveRepository()
+        val disk = cachedRecent("cached-boundary")
+        var connected = false
+        repo.recentPage = { recent(it, "cached-boundary") }
+        repo.older = { _, cursor ->
+            when (cursor) {
+                "cached-boundary" -> TimelinePage(listOf(message("cached-old", 10)),
+                    "remote-boundary".takeIf { connected }, hasCompleteHistory = false)
+                "remote-boundary" -> TimelinePage(listOf(message("first", 5)), null)
+                else -> error("未安排旧页读取")
+            }
+        }
+        val workbench = controller(repo, disk)
+        try {
+            workbench.setRemoteConversationOnline(false)
+            workbench.openThread(thread.value)
+            runCurrent()
+            workbench.loadOlderHistory()
+            runCurrent()
+            assertEquals(listOf("cached-old", "recent"), workbench.keys())
+            assertFalse(workbench.state.value.historyWindow.canLoadOlder)
+
+            connected = true
+            workbench.reconnect()
+            runCurrent()
+            assertEquals(1, repo.recentReads)
+            assertEquals(listOf("cached-boundary"), repo.cursors)
+            assertEquals(listOf("cached-old", "recent"), workbench.keys())
+            assertTrue(workbench.state.value.historyWindow.canLoadOlder)
+            workbench.loadOlderHistory()
+            runCurrent()
+            assertEquals(listOf("cached-old", "recent"), workbench.keys())
+            workbench.loadOlderHistory()
+            runCurrent()
+            assertEquals(listOf("cached-boundary", "cached-boundary", "remote-boundary"), repo.cursors)
+            assertEquals(listOf("first", "cached-old", "recent"), workbench.keys())
+            assertFalse(workbench.state.value.historyWindow.canLoadOlder)
+        } finally { workbench.close() }
+    }
+
+    @Test fun `刷新相交首屏保留已推进的游标且到达历史起点后停止`() = runTest {
+        val repo = ProgressiveRepository()
+        repo.older = { _, cursor ->
+            when (cursor) {
+                "boundary" -> TimelinePage(listOf(message("old", 10)), "earlier", hasCompleteHistory = false)
+                "earlier" -> TimelinePage(listOf(message("first", 5)), null)
+                else -> error("未安排旧页读取")
+            }
+        }
+        val workbench = controller(repo)
+        try {
+            workbench.openThread(thread.value)
+            runCurrent()
+            workbench.loadOlderHistory()
+            runCurrent()
+            workbench.retryTimeline()
+            runCurrent()
+            workbench.loadOlderHistory()
+            runCurrent()
+            workbench.retryTimeline()
+            runCurrent()
+            assertFalse(workbench.state.value.historyWindow.canLoadOlder)
+            workbench.loadOlderHistory()
+            runCurrent()
+            assertEquals(listOf("boundary", "earlier"), repo.cursors)
+            assertEquals(listOf("first", "old", "recent"), workbench.keys())
+        } finally { workbench.close() }
+    }
+
+    @Test fun `在线部分旧页读尽后重获相同远端游标不会回退重读`() = runTest {
+        val repo = ProgressiveRepository()
+        repo.older = { _, _ -> TimelinePage(listOf(message("old", 10)), null, hasCompleteHistory = false) }
+        val workbench = controller(repo)
+        try {
+            workbench.openThread(thread.value)
+            runCurrent()
+            workbench.loadOlderHistory()
+            runCurrent()
+            workbench.retryTimeline()
+            runCurrent()
+            assertFalse(workbench.state.value.historyWindow.canLoadOlder)
+            workbench.loadOlderHistory()
+            runCurrent()
+            assertEquals(listOf("boundary"), repo.cursors)
+            assertEquals(listOf("old", "recent"), workbench.keys())
+        } finally { workbench.close() }
+    }
+
     @Test fun `部分首屏继续实时流式输出且迟到旧页不改写本轮`() = runTest {
         val repo = ProgressiveRepository()
         val returnOlder = CompletableDeferred<TimelinePage>()
@@ -132,16 +221,25 @@ class WorkbenchProgressiveHistoryTest {
         WorkbenchController(backgroundScope, repo, Catalog, { ConversationScope("profile", "host", "account", "device") },
             persistence = disk, persistenceDispatcher = StandardTestDispatcher(testScheduler), restoreLastThread = false)
 
+    private fun cachedRecent(cursor: String) = object : AwaitableWorkbenchPersistence by MemoryStore(null) {
+        override suspend fun loadRecentTimeline(conversationId: String) = recent(ConversationId(conversationId), cursor)
+    }
+
+    private fun WorkbenchController.reconnect() = updateRemoteCapabilities(
+        online = true, send = true, delete = false, archive = false, rename = false, approvals = false,
+    )
+
     private fun WorkbenchController.entries() = (state.value.displayedTimeline as Loadable.Ready).value
     private fun WorkbenchController.keys() = entries().map { it.key }
 
     private class ProgressiveRepository(val host: Host = Host()) : ConversationRepository by host {
         var recentReads = 0
+        var recentPage: (ConversationId) -> TimelinePage = { recent(it, "boundary") }
         val cursors = mutableListOf<String>()
         var older: suspend (String, String) -> TimelinePage = { _, _ -> error("未安排旧页读取") }
         override suspend fun readRecentHistory(conversationId: String): TimelinePage {
             recentReads++
-            return recent(ConversationId(conversationId), "boundary")
+            return recentPage(ConversationId(conversationId))
         }
         override suspend fun readOlderHistory(conversationId: String, cursor: String): TimelinePage {
             cursors += cursor

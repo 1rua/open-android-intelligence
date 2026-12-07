@@ -32,7 +32,7 @@ internal class RemoteHistoryTurns(records: List<JsonValue>) {
             "user/message", "user_message_chunk" -> event.historyUser()?.let { appendUser(index, event.historyTurnIdentity(), it) }
             "turn/end" -> lastOrNull()?.ended = true
             "assistant/message", "agent_message_chunk", "agent_message" -> {
-                if (event.historyMessage()?.let(RemoteBodyVisibility::allowsAssistantBody) != false) lastOrNull()?.hasAnswer = true
+                if (event.hasVisibleAnswer()) lastOrNull()?.hasAnswer = true
             }
         }
     }
@@ -43,10 +43,9 @@ internal class RemoteHistoryTurns(records: List<JsonValue>) {
         if (turn.userId == null) turn.userId = user.id
     }
 
-    fun required(active: Boolean): Turn? {
+    fun required(includePrevious: Boolean): Turn? {
         val last = turns.lastOrNull()
-        val confirmed = turns.lastOrNull { it.hasQuestionAndAnswer && (!active || it != last || it.ended) }
-        return confirmed ?: last?.takeIf { !active && it.hasUser }
+        return turns.lastOrNull { it.hasQuestionAndAnswer && (!includePrevious || it != last) }
     }
 }
 
@@ -71,6 +70,21 @@ private fun JsonValue.historyUser(): RemoteHistoryTurns.HistoryUser? {
     val user = source == "user" || source == null && blocks.any { RemoteBodyVisibility.allowsUserBlock(it, false) }
     if (!user || blocks.any { it.text("type") in toolResults }) return null
     return RemoteHistoryTurns.HistoryUser(message.nonBlankText("id"))
+}
+
+private fun JsonValue.hasVisibleAnswer(): Boolean {
+    val message = historyMessage() ?: return historyUpdate()?.at("content")?.isAnswerBlock() == true
+    if (!RemoteBodyVisibility.allowsAssistantBody(message)) return false
+    return message.array("content")?.any { it.isAnswerBlock() } ?: (message.nonBlankText("text") != null)
+}
+
+private fun JsonValue.isAnswerBlock(): Boolean {
+    if (!RemoteBodyVisibility.allowsAssistantBody(this)) return false
+    return when (text("type")) {
+        "text" -> nonBlankText("text") != null
+        "image", "attachment", "resource_link" -> true
+        else -> false
+    }
 }
 
 private val toolResults = setOf("tool-result", "tool_result", "function_result", "function_call_output")

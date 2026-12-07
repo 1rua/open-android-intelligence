@@ -25,7 +25,9 @@ internal class WorkbenchHistoryWindow {
     private var recentIds: Set<String> = emptySet()
     private var nextCursor: String? = null
     private var advanced = false
-    private val consumedCursors = hashSetOf<String>()
+    private var reachedStart = false
+    private val offlineCursors = hashSetOf<String>()
+    private val onlineCursors = hashSetOf<String>()
     private var prependVersion = 0L
     private var requestVersion = 0L
     private var request: OlderHistoryRead? = null
@@ -41,36 +43,40 @@ internal class WorkbenchHistoryWindow {
             olderFailureId = failureId,
         )
 
-    fun selectRecent(page: TimelinePage, visibleIds: Set<String>, diffVersion: Long, replaceBoundary: Boolean): TimelinePage {
+    fun selectRecent(page: TimelinePage, visibleIds: Set<String>, diffVersion: Long, online: Boolean): TimelinePage {
         val start = page.messages.indexOfFirst { it.id == page.recentTurnStartId }.coerceAtLeast(0)
         val hidden = page.messages.take(start).filterNot { it.isDeleted || it.id in visibleIds }
         val hiddenIds = hidden.mapTo(hashSetOf()) { it.id }
         val visible = page.messages.filterNot { it.id in hiddenIds }
-        if (replaceBoundary) installBoundary(page, hidden, diffVersion)
+        if (online || !initialized) installBoundary(page, hidden, diffVersion, online)
         return page.withHistoryRows(visible, hidden)
     }
 
-    private fun installBoundary(page: TimelinePage, hidden: List<TimelineMessage>, diffVersion: Long) {
+    private fun installBoundary(page: TimelinePage, hidden: List<TimelineMessage>, diffVersion: Long, online: Boolean) {
         initialized = true
         isWindowed = page.recentTurnStartId != null || page.nextCursor != null || !page.hasCompleteHistory
         // 相交的首屏刷新保留用户已经向上推进的边界。没有交集时回到新首页的游标，由仓储续读中间缺口。
         val reuseDepth = advanced && page.messages.any { it.id in recentIds }
         if (!reuseDepth) {
-            nextCursor = page.nextCursor
             advanced = false
-            consumedCursors.clear()
+            clearConsumedCursors()
+        }
+        // 缓存读尽仍可恢复在线续读。联网后的镜像游标可以通往远端，不沿用离线去重记录。
+        if (!reuseDepth || online && nextCursor == null && !reachedStart) {
+            nextCursor = page.nextCursor?.takeUnless { it in consumedCursors(online) }
+            reachedStart = page.reachesHistoryStart()
         }
         val previous = deferred?.takeIf { reuseDepth }
         deferred = deferredHistory(page, hidden, previous, diffVersion)
         recentIds = page.messages.mapTo(hashSetOf()) { it.id }
     }
 
-    fun beginOlder(): OlderHistoryRead? {
+    fun beginOlder(online: Boolean): OlderHistoryRead? {
         if (request != null || deferred == null && nextCursor == null) return null
         val slice = deferred?.let { batch ->
             batch.page.earlierTurnStartIds.lastOrNull()?.let { splitDeferred(batch, it) } ?: DeferredHistorySlice(batch, null)
         }
-        val read = OlderHistoryRead(++requestVersion, slice, nextCursor.takeIf { slice == null })
+        val read = OlderHistoryRead(++requestVersion, slice, nextCursor.takeIf { slice == null }, online)
         request = read
         failureId = null
         return read
@@ -84,14 +90,15 @@ internal class WorkbenchHistoryWindow {
 
     fun verifyNext(read: OlderHistoryRead, page: TimelinePage) {
         val next = page.nextCursor ?: return
-        check(next != read.cursor && next !in consumedCursors) { "TIMELINE_CURSOR_CYCLE" }
+        check(next != read.cursor && next !in consumedCursors(read.online)) { "TIMELINE_CURSOR_CYCLE" }
     }
 
     fun finishOlder(read: OlderHistoryRead, page: TimelinePage) {
         if (read.slice != null) deferred = read.slice.remaining
         else {
-            read.cursor?.let(consumedCursors::add)
+            read.cursor?.let(consumedCursors(read.online)::add)
             nextCursor = page.nextCursor
+            reachedStart = page.reachesHistoryStart()
             advanced = true
         }
         prependVersion++
@@ -128,7 +135,15 @@ internal class WorkbenchHistoryWindow {
         recentIds = emptySet()
         nextCursor = null
         advanced = false
-        consumedCursors.clear()
+        reachedStart = false
+        clearConsumedCursors()
+    }
+
+    private fun consumedCursors(online: Boolean) = if (online) onlineCursors else offlineCursors
+
+    private fun clearConsumedCursors() {
+        offlineCursors.clear()
+        onlineCursors.clear()
     }
 
     fun reset() {
@@ -161,7 +176,9 @@ internal data class HistoryBatch(val page: TimelinePage, val diffVersion: Long)
 
 internal data class DeferredHistorySlice(val visible: HistoryBatch, val remaining: HistoryBatch?)
 
-internal data class OlderHistoryRead(val id: Long, val slice: DeferredHistorySlice?, val cursor: String?)
+internal data class OlderHistoryRead(val id: Long, val slice: DeferredHistorySlice?, val cursor: String?, val online: Boolean)
+
+private fun TimelinePage.reachesHistoryStart() = nextCursor == null && hasCompleteHistory
 
 private fun deferredHistory(
     page: TimelinePage,

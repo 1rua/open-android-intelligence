@@ -2257,7 +2257,7 @@ class WorkbenchController(
         if (closed || retiring || !_state.value.historyWindow.canLoadOlder) return
         val thread = activeThreadId ?: return
         val target = OlderHistoryTarget(thread, threadEpoch, scopeFactory())
-        val read = historyWindow.beginOlder() ?: return
+        val read = historyWindow.beginOlder(canReadRemoteHistory()) ?: return
         update { it }
         historyWindow.track(read, workScope.launch { readOlderHistory(target, read) })
     }
@@ -5892,7 +5892,7 @@ class WorkbenchController(
                     val deletedIds = prepareReloadDeletions(threadId, page)
                     if (!isCurrentTimelineRequest(threadId, remoteEpoch)) return@fold
                     historyWindow.cancelOlder()
-                    val window = historyWindow.selectRecent(page, mirrored.keys, snapshotBaseVersion, replaceBoundary = true)
+                    val window = historyWindow.selectRecent(page, mirrored.keys, snapshotBaseVersion, online = true)
                     val before = RecentHistoryRead(remoteEpoch, snapshotBaseVersion, turnRevision, firstOpen)
                     applyReloadedHistory(threadId, window, deletedIds, before)
                 },
@@ -6098,7 +6098,7 @@ class WorkbenchController(
                 currentCoroutineContext().ensureActive()
                 if (closed || activeThreadId != threadId || threadEpoch != expectedEpoch) return@withHistoryRead false
                 cached?.let { page ->
-                    val recent = historyWindow.selectRecent(page, mirrored.keys, snapshotBaseVersion, !historyWindow.initialized)
+                    val recent = historyWindow.selectRecent(page, mirrored.keys, snapshotBaseVersion, online = false)
                     applyLocalHistory(threadId, recent, snapshotBaseVersion)
                 }
                 publishLocalHistory(threadId, expectedEpoch, cached)

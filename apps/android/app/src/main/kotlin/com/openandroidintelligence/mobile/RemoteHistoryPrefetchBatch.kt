@@ -2,8 +2,10 @@ package com.openandroidintelligence.mobile
 
 import android.util.Log
 import com.openandroidintelligence.conversation.data.remote.RemoteSessionException
+import com.openandroidintelligence.conversation.model.ConversationHistoryFailureException
 import com.openandroidintelligence.conversation.ports.ConversationSummary
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -115,6 +117,10 @@ internal class RemoteHistoryPrefetchBatch(
             Log.i(TAG, "HISTORY_PREFETCH_SESSION_READ_FAILED:${failure.javaClass.simpleName}")
         } catch (failure: RemoteRpcException) {
             Log.i(TAG, "HISTORY_PREFETCH_SESSION_RPC_FAILED:${failure.javaClass.simpleName}")
+        } catch (failure: ConversationHistoryFailureException) {
+            Log.i(TAG, "HISTORY_PREFETCH_SESSION_HISTORY_FAILED:${failure.javaClass.simpleName}")
+        } catch (failure: IOException) {
+            Log.w(TAG, "HISTORY_PREFETCH_SESSION_IO_FAILED:${failure.javaClass.simpleName}")
         }
     }
 

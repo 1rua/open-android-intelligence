@@ -50,6 +50,24 @@ class RemoteHistoryWindowTest {
         }
     }
 
+    @Test fun `首批只有提问和思考时补拉最近完整问答`() = runTest {
+        val latest = turn(12, 3).take(2) + event(14, "assistant/message", obj("turn" to 3,
+            "message" to obj("id" to "thought-3", "role" to "assistant", "source" to obj("kind" to "model"),
+                "content" to listOf(obj("type" to "reasoning", "text" to "Working")))))
+        val previous = turn(8, 2)
+        val reads = mutableListOf<Long?>()
+        withCodexRepository({ request ->
+            val before = request.number("beforeSeq").also { reads += it }
+            if (before == null) response(latest, 14, true)
+            else response(previous + latest.first(), 14, false)
+        }) { repository ->
+            val page = repository.readRecentHistory(localId)
+            assertEquals(listOf(null, 13L), reads)
+            assertEquals("user-2", page.recentTurnStartId)
+            assertTrue(page.messages.map { it.id }.containsAll(listOf("user-2", "answer-2", "user-3")))
+        }
+    }
+
     @Test fun `同一页的相邻完整轮次成为首屏补足候选`() = runTest {
         val records = turn(4, 1) + turn(8, 2)
         withCodexRepository({ response(records, 11, false) }) { repository ->

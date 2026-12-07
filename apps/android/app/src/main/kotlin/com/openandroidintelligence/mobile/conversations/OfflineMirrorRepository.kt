@@ -16,7 +16,7 @@ class OfflineMirrorRepository(private val mirror:EncryptedConversationMirror) : 
         mirror.progressiveHistory.loadRecentWindow(conversationId, online = false) ?: throw java.io.IOException("LOCAL_HISTORY_UNAVAILABLE")
     override suspend fun readOlderHistory(conversationId: String, cursor: String): TimelinePage {
         if (!cursor.startsWith(MIRROR_HISTORY_CURSOR_PREFIX)) unavailable()
-        return mirror.progressiveHistory.loadOlderWindow(conversationId, cursor, online = false) ?: throw java.io.IOException("LOCAL_HISTORY_UNAVAILABLE")
+        return mirror.progressiveHistory.loadOlderWindow(conversationId, cursor) ?: throw java.io.IOException("LOCAL_HISTORY_UNAVAILABLE")
     }
     override fun observeEvents(scope:ConversationScope)=emptyFlow<VerifiedConversationEvent>()
     override suspend fun createConversation(scope:ConversationScope,clientConversationId:String):Conversation=unavailable()

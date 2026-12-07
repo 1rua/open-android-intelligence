@@ -49,30 +49,30 @@ internal class RemoteHistoryWindows(
     @Volatile private var expired: String? = null
     private val paged get() = carrier.backend == "harness" || carrier.backend == "codex"
 
-    suspend fun recent(sessionId: String): RemoteHistoryPage {
+    suspend fun recent(sessionId: String): RemoteHistoryPage = withContext(Dispatchers.Default) {
         val first = read(sessionId)
-        if (!paged) return indexLocal(sessionId, first).let { history ->
+        if (!paged) return@withContext indexLocal(sessionId, first).let { history ->
             history.page.recentSlice(sessionId, history.turns, history.page.records.size.coerceAtMost(HISTORY_PAGE_SIZE))
         }
         var accepted = first
-        var indexed = index(accepted)
-        val active = first.isHistoryRunning()
+        var indexed = RemoteHistoryTurns(accepted.records)
+        val includePrevious = first.needsPreviousTurn()
         withTimeoutOrNull(HISTORY_SUPPLEMENT_BUDGET_MS) {
             repeat(HISTORY_MAX_PAGES - 1) {
-                if (indexed.required(active) != null || accepted.nextCursor == null) return@withTimeoutOrNull
+                if (indexed.required(includePrevious) != null || accepted.nextCursor == null) return@withTimeoutOrNull
                 val bound = boundary(sessionId, accepted, 0) ?: return@withTimeoutOrNull
                 val previous = readSupplement(sessionId, bound) ?: return@withTimeoutOrNull
                 accepted = accepted.prepend(previous)
                 indexed = RemoteHistoryTurns(accepted.records)
             }
         }
-        return accepted.recentSlice(sessionId, indexed, first.records.size)
+        accepted.recentSlice(sessionId, indexed, first.records.size)
     }
 
-    suspend fun older(sessionId: String, token: String): RemoteHistoryPage {
+    suspend fun older(sessionId: String, token: String): RemoteHistoryPage = withContext(Dispatchers.Default) {
         val expected = parseWindowCursor(token, scopeId(sessionId))
-        if (!paged) return olderLocal(sessionId, expected)
-        return try {
+        if (!paged) return@withContext olderLocal(sessionId, expected)
+        try {
             val page = if (expired == token) recoverRemoteOlder(sessionId, expected) else readOlderWindow(sessionId, expected)
             if (expired == token) expired = null
             page
@@ -121,12 +121,9 @@ internal class RemoteHistoryWindows(
             windowStartReached = start == 0 && stored.page.provesHistoryStart(sessionId))
     }
 
-    private suspend fun indexLocal(sessionId: String, page: RemoteHistoryPage): LocalHistory =
-        LocalHistory(sessionId, page, index(page)).also { localHistory = it }
+    private fun indexLocal(sessionId: String, page: RemoteHistoryPage): LocalHistory =
+        LocalHistory(sessionId, page, RemoteHistoryTurns(page.records)).also { localHistory = it }
 
-    private suspend fun index(page: RemoteHistoryPage): RemoteHistoryTurns = withContext(Dispatchers.Default) {
-        RemoteHistoryTurns(page.records)
-    }
 
     private suspend fun read(sessionId: String, cursor: String? = null): RemoteHistoryPage =
         carrier.readTimelineHistory(sessionId, PageRequest(cursor, HISTORY_PAGE_SIZE)).also {
@@ -161,10 +158,11 @@ internal class RemoteHistoryWindows(
     }
 
     private fun RemoteHistoryPage.recentSlice(sessionId: String, indexed: RemoteHistoryTurns, firstSize: Int): RemoteHistoryPage {
-        val required = indexed.required(isHistoryRunning()) ?: indexed.turns.lastOrNull { it.hasUser }
+        val complete = indexed.required(needsPreviousTurn())
+        val required = complete ?: indexed.turns.lastOrNull { it.hasUser }
         val first = records.size - firstSize
         val candidates = indexed.turns.filter { it.start >= first && it.start < (required?.start ?: 0) && it.hasQuestionAndAnswer }
-        val start = if (indexed.required(isHistoryRunning()) == null && nextCursor != null) 0
+        val start = if (complete == null && nextCursor != null) 0
         else candidates.firstOrNull()?.start ?: required?.start ?: 0
         return window(sessionId, start).copy(
             windowRecentTurnStartId = required?.userId,
@@ -233,7 +231,9 @@ private fun JsonValue.safeSequence(name: String): Long? = try {
     expiredCursor(failure)
 }
 
-private fun RemoteHistoryPage.isHistoryRunning() = windowActivity ?: (activeGenerationId != null)
+// 旧 ACP Host 会为当前快照合成结束记录，但不报告实际是否生成中。保留上一轮覆盖这种情况。
+private fun RemoteHistoryPage.needsPreviousTurn() = windowActivity ?:
+    (activeGenerationId != null || origin == RemoteHistoryOrigin.ACP_SESSION_HISTORY && !activityKnown)
 
 private fun RemoteHistoryPage.slice(start: Int, end: Int): RemoteHistoryPage = copy(
     records = records.subList(start, end),

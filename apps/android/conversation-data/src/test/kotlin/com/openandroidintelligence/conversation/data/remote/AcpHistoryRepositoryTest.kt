@@ -105,6 +105,18 @@ class AcpHistoryRepositoryTest {
         }
     }
 
+    @Test fun `活动状态缺失或正在生成时保留上一轮而不相信历史合成的结束事件`() = runTest {
+        val response = hostHistory("opencode")
+        for (running in listOf(null, JsonValue.JBool(true))) {
+            withRepository("opencode", response.replacing("running", running)) { repo ->
+                val page = repo.readRecentHistory(local)
+                assertEquals("opencode-history:$native:2", page.recentTurnStartId)
+                assertEquals(fullTranscript, page.messages.transcript())
+                assertEquals(emptyList<String>(), page.earlierTurnStartIds)
+            }
+        }
+    }
+
     private suspend fun TestScope.assertArchiveReplay(backend: String) =
         withRepository(backend, hostHistory(backend)) { repo ->
             val first = repo.timeline(local, PageRequest()).messages

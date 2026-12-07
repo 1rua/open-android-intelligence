@@ -2,7 +2,11 @@ package com.openandroidintelligence.mobile
 
 import android.app.Application
 import com.openandroidintelligence.conversation.model.ConversationId
+import com.openandroidintelligence.conversation.model.ConversationFailure
+import com.openandroidintelligence.conversation.model.ConversationFailureOrigin
+import com.openandroidintelligence.conversation.model.ConversationHistoryFailureException
 import com.openandroidintelligence.conversation.ports.ConversationSummary
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -56,6 +60,33 @@ class RemoteHistoryPrefetchBatchTest {
 
         assertTrue(result.exceptionOrNull() is CancellationException)
         assertEquals(listOf("a" to "first"), source.writes)
+    }
+
+    @Test fun 一个会话的镜像写入失败后仍为后续会话保留配额() = runTest {
+        val directory = Directory(mapOf("a" to listOf(row("disk-failure", NOW), row("second", NOW))))
+        val source = object : RemoteHistoryPrefetchBatch.Source by directory {
+            override suspend fun cache(workspaceId: String, summary: ConversationSummary) {
+                if (summary.id.value == "disk-failure") throw IOException("MIRROR_COMMIT_FAILED")
+                directory.cache(workspaceId, summary)
+            }
+        }
+        val intervals = mutableListOf<Long>()
+        RemoteHistoryPrefetchBatch(now = { NOW }, wait = { intervals += it }).run(source, null, { true }, {})
+        assertEquals(listOf("a" to "second"), directory.writes)
+        assertEquals(listOf(3_000L), intervals)
+    }
+
+    @Test fun 包装后的历史错误不影响下一工作区() = runTest {
+        val directory = Directory(mapOf("a" to listOf(row("broken", NOW)), "b" to listOf(row("healthy", NOW))))
+        val source = object : RemoteHistoryPrefetchBatch.Source by directory {
+            override suspend fun cache(workspaceId: String, summary: ConversationSummary) {
+                if (summary.id.value == "broken") throw ConversationHistoryFailureException(
+                    ConversationFailure(ConversationFailureOrigin.REMOTE, "REMOTE_ACP_HISTORY_FAILED"))
+                directory.cache(workspaceId, summary)
+            }
+        }
+        RemoteHistoryPrefetchBatch(now = { NOW }, wait = {}).run(source, null, { true }, {})
+        assertEquals(listOf("b" to "healthy"), directory.writes)
     }
 
     private class Directory(private val rows: Map<String, List<ConversationSummary>>) : RemoteHistoryPrefetchBatch.Source {

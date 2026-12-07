@@ -121,12 +121,16 @@ class MirroredConversationRepository(private val delegate: ConversationRepositor
     }
 
     internal suspend fun readOlderWhile(id: String, cursor: String, stillCurrent: () -> Boolean): TimelinePage {
-        if (cursor.startsWith(MIRROR_HISTORY_CURSOR_PREFIX)) {
-            return mirror.progressiveHistory.loadOlderWindow(id, cursor, online = true) ?: throw java.io.IOException("LOCAL_HISTORY_UNAVAILABLE")
-        }
+        val remoteCursor = if (cursor.startsWith(MIRROR_HISTORY_CURSOR_PREFIX)) {
+            when (val boundary = mirror.progressiveHistory.resolveOnlineOlderWindow(id, cursor)) {
+                is MirrorOlderRead.Cached -> return boundary.page
+                is MirrorOlderRead.Remote -> boundary.cursor
+                null -> throw java.io.IOException("LOCAL_HISTORY_UNAVAILABLE")
+            }
+        } else cursor
         val read = mirror.progressiveHistory.beginRecentWindow(id, stillCurrent)
-        val remote = delegate.readOlderHistory(id, cursor)
-        val page = mirror.progressiveHistory.commitOlderWindow(id, cursor, remote, read.version, stillCurrent)
+        val remote = delegate.readOlderHistory(id, remoteCursor)
+        val page = mirror.progressiveHistory.commitOlderWindow(id, remoteCursor, remote, read.version, stillCurrent)
         if (media != null) mirror.applyPendingMediaTransitions(media)
         return page
     }

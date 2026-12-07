@@ -13,6 +13,11 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
+internal sealed interface MirrorOlderRead {
+    data class Cached(val page: TimelinePage) : MirrorOlderRead
+    data class Remote(val cursor: String) : MirrorOlderRead
+}
+
 /** 围住历史读取的提交阶段，在同一个事务内记录分页边界和预缓存新鲜度。 */
 internal class MirrorProgressiveHistory(
     private val mirror: EncryptedConversationMirror,
@@ -30,10 +35,21 @@ internal class MirrorProgressiveHistory(
         }
     }
 
-    suspend fun loadOlderWindow(id: String, cursor: String, online: Boolean): TimelinePage? = withContext(ioDispatcher) {
+    suspend fun loadOlderWindow(id: String, cursor: String): TimelinePage? = readOlderWindow(id) { window ->
+        mirror.projectHistorySlice(id, windows.olderSlice(id, window, cursor, online = false), recent = false)
+    }
+
+    suspend fun resolveOnlineOlderWindow(id: String, cursor: String): MirrorOlderRead? = readOlderWindow(id) { window ->
+        val remote = windows.remoteCursorAtGap(id, window, cursor)
+        if (remote != null) return@readOlderWindow MirrorOlderRead.Remote(remote)
+        val slice = windows.olderSlice(id, window, cursor, online = true)
+        MirrorOlderRead.Cached(mirror.projectHistorySlice(id, slice, recent = false))
+    }
+
+    private suspend fun <T> readOlderWindow(id: String, read: (MirrorHistoryWindow) -> T): T? = withContext(ioDispatcher) {
         mirror.readWindow(id) {
             val window = readLocalTimelineRecord(true) { windows.load(id) } ?: return@readWindow null
-            mirror.projectHistorySlice(id, windows.olderSlice(id, window, cursor, online), recent = false)
+            read(window)
         }
     }
 

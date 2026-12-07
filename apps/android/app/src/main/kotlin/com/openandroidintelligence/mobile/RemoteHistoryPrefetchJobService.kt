@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.database.sqlite.SQLiteException
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -17,6 +18,8 @@ import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityLockedExcep
 import com.openandroidintelligence.gateway.remote.network.RemotePrefetchNetwork
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.conversation.data.remote.RemoteSessionException
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -62,6 +65,8 @@ class RemoteHistoryPrefetchJobService : JobService() {
                     app.backgroundRemoteRuntime.runHistoryPrefetch(version, conditions.wifi, conditions::isAvailable)
                 }
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (failure: RemoteRpcException) {
             Log.i(TAG, "HISTORY_PREFETCH_CONNECTION_UNAVAILABLE:${failure.javaClass.simpleName}")
         } catch (failure: RemoteSessionException) {
@@ -70,6 +75,10 @@ class RemoteHistoryPrefetchJobService : JobService() {
             Log.i(TAG, "HISTORY_PREFETCH_IDENTITY_LOCKED:${failure.javaClass.simpleName}")
         } catch (failure: RemoteIdentityCorruptedException) {
             Log.w(TAG, "HISTORY_PREFETCH_IDENTITY_CORRUPTED:${failure.javaClass.simpleName}")
+        } catch (failure: IOException) {
+            Log.w(TAG, "HISTORY_PREFETCH_IO_UNAVAILABLE:${failure.javaClass.simpleName}")
+        } catch (failure: SQLiteException) {
+            Log.w(TAG, "HISTORY_PREFETCH_MIRROR_UNAVAILABLE:${failure.javaClass.simpleName}")
         } catch (failure: SecurityException) {
             Log.w(TAG, "HISTORY_PREFETCH_NETWORK_PERMISSION_UNAVAILABLE:${failure.javaClass.simpleName}")
         } catch (failure: IllegalStateException) {

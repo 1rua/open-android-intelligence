@@ -3,7 +3,7 @@ package com.openandroidintelligence.conversation.ports
 import com.openandroidintelligence.conversation.model.ConversationHistoryFailureException
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 
-internal suspend fun ConversationRepository.readTimelineSnapshot(conversationId: String): TimelinePage {
+private suspend fun ConversationRepository.readFullTimelineSnapshot(conversationId: String): TimelinePage {
     val snapshot = TimelineSnapshot()
     val cursors = mutableSetOf<String>()
     var cursor: String? = null
@@ -82,7 +82,7 @@ private class TimelineSnapshot {
 /** 顺序读取完整时间轴，分页快照失效时从首页重读。 */
 suspend fun ConversationRepository.completeTimeline(conversationId: String): TimelinePage {
     repeat(3) { attempt ->
-        val snapshot = runCatching { readTimelineSnapshot(conversationId) }
+        val snapshot = runCatching { readFullTimelineSnapshot(conversationId) }
         val cause = snapshot.exceptionOrNull() ?: return snapshot.getOrThrow()
         if (cause is kotlinx.coroutines.CancellationException || cause !is Exception ||
             attempt == 2 || !cause.isExpiredTimelineCursor()

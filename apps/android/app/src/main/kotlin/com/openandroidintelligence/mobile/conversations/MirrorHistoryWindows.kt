@@ -8,7 +8,7 @@ import com.openandroidintelligence.gateway.schema.JsonValue
 internal const val MIRROR_HISTORY_WINDOW_SIZE = 50
 internal const val MIRROR_HISTORY_CURSOR_PREFIX = "mirror-history:"
 
-/** 已缓存的连续历史与首屏候选均按宿主消息顺序记录。正文仍使用原有的分条记录。 */
+/** 当前连续覆盖与首屏候选均按宿主消息顺序记录。正文仍使用原有的分条记录。 */
 internal data class MirrorHistoryWindow(
     val coveredIds: List<String>,
     val recentIds: List<String>,
@@ -20,7 +20,8 @@ internal data class MirrorHistoryWindow(
     val earlierTurnStartIds: List<String> = emptyList(),
     val lastRecentReadVersion: Long = 0,
     val cachedUpdatedAt: Long? = null,
-    val offlineIds: List<String> = coveredIds,
+    /** 独立保存的旧区段，按从旧到新排列；区段之间的连续性尚未核验。 */
+    val cachedOlderSegments: List<List<String>> = emptyList(),
     val liveIds: List<String> = emptyList(),
     val prefetchedIds: Set<String> = emptySet(),
 ) {
@@ -36,19 +37,32 @@ internal data class MirrorHistoryWindow(
         return (recentIds.drop(start) + liveIds).distinct()
     }
 
-    fun withOlder(page: TimelinePage): MirrorHistoryWindow = copy(
-        coveredIds = (page.messageIds() + coveredIds).distinct(),
-        offlineIds = mergeOfflineOlder(page.messageIds()),
-        remoteCursor = page.nextCursor,
-        snapshotRevision = page.snapshotRevision ?: snapshotRevision,
-        hasCompleteHistory = page.reachesStart(),
-    )
+    fun withOlder(page: TimelinePage): MirrorHistoryWindow {
+        val covered = (page.messageIds() + coveredIds).distinct()
+        val complete = page.reachesStart()
+        return copy(
+            coveredIds = covered,
+            cachedOlderSegments = if (complete) emptyList() else cachedBefore(covered),
+            remoteCursor = page.nextCursor,
+            snapshotRevision = page.snapshotRevision ?: snapshotRevision,
+            hasCompleteHistory = complete,
+        )
+    }
 
-    private fun mergeOfflineOlder(older: List<String>): List<String> {
-        val bound = coveredIds.firstOrNull()
-        val cachedPrefix = offlineIds.takeWhile { it != bound }
-        val overlap = older.firstOrNull()?.let(cachedPrefix::indexOf) ?: -1
-        return (cachedPrefix.take(overlap.coerceAtLeast(0)) + older + coveredIds).distinct()
+    fun cachedSegments(): List<List<String>> = (cachedOlderSegments + listOf(coveredIds)).filter { it.isNotEmpty() }
+
+    /** 保留当前覆盖之前的缓存。没有共同锚点时，原有区段保持独立。 */
+    fun cachedBefore(covered: List<String>): List<List<String>> = buildList {
+        val coveredSet = covered.toHashSet()
+        for (segment in cachedSegments()) {
+            val overlap = segment.indexOfFirst(coveredSet::contains)
+            if (overlap < 0) {
+                add(segment)
+                continue
+            }
+            if (overlap > 0) add(segment.take(overlap))
+            break
+        }
     }
 }
 
@@ -70,7 +84,7 @@ internal class MirrorHistoryWindows(private val documents: SqliteConversationRec
             "earlierTurnStartIds" to window.earlierTurnStartIds,
             "lastRecentReadVersion" to window.lastRecentReadVersion,
             "cachedUpdatedAt" to window.cachedUpdatedAt,
-            "offlineIds" to window.offlineIds,
+            "cachedOlderSegments" to window.cachedOlderSegments,
             "liveIds" to window.liveIds,
             "prefetchedIds" to window.prefetchedIds.toList(),
         ))).toByteArray()
@@ -90,29 +104,56 @@ internal class MirrorHistoryWindows(private val documents: SqliteConversationRec
     }
 
     fun recentSlice(id: String, window: MirrorHistoryWindow, online: Boolean): MirrorHistorySlice {
-        val ids = if (online) window.coveredIds else window.offlineIds
+        val ids = window.coveredIds
         val start = (ids.size - window.recentIds.size).coerceAtLeast(0)
-        val next = nextCursor(id, window, ids, start, online)
+        val boundary = if (online) window.remoteCursor else cachedBoundary(id, window)
+        val next = if (start > 0) localCursor(id, ids.getOrNull(start)) else boundary
         val rows = (window.recentIds + window.liveIds).distinct()
-        return MirrorHistorySlice(rows, window.metadata(rows, next, start == 0))
+        return MirrorHistorySlice(rows, window.metadata(rows, next, next == null))
     }
 
     fun olderSlice(id: String, window: MirrorHistoryWindow, cursor: String, online: Boolean): MirrorHistorySlice {
         val anchor = cursorAnchor(id, cursor)
-        val connectedEnd = if (online) indexBefore(window.coveredIds, anchor) else -1
-        val continuesConnected = connectedEnd > 0
-        val ids = if (continuesConnected) window.coveredIds else window.offlineIds
-        val end = if (continuesConnected) connectedEnd else indexBefore(ids, anchor)
-        check(end > 0) { "CURSOR_EXPIRED" }
+        val end = if (online) indexBefore(window.coveredIds, anchor) else -1
+        if (end > 0) return sliceBefore(id, window, window.coveredIds, end, window.remoteCursor, connected = true)
+        return cachedOlderSlice(id, window, anchor)
+    }
+
+    /** 从离线恢复时，跨区段的本地游标应先走当前远端边界。 */
+    fun remoteCursorAtGap(id: String, window: MirrorHistoryWindow, cursor: String): String? {
+        val remote = window.remoteCursor ?: return null
+        val anchor = cursorAnchor(id, cursor)
+        val end = indexBefore(window.coveredIds, anchor)
+        if (end > 0) return null
+        return remote.takeIf { end == 0 || window.cachedOlderSegments.any { indexBefore(it, anchor) >= 0 } }
+    }
+
+    private fun cachedOlderSlice(id: String, window: MirrorHistoryWindow, anchor: String): MirrorHistorySlice {
+        val segments = window.cachedSegments()
+        val anchored = segments.indexOfLast { indexBefore(it, anchor) >= 0 }
+        check(anchored >= 0) { "CURSOR_EXPIRED" }
+        val offset = indexBefore(segments[anchored], anchor)
+        // 到达区段起点后，下一页从前一个区段的末尾读取。
+        val index = if (offset > 0) anchored else anchored - 1
+        check(index >= 0) { "CURSOR_EXPIRED" }
+        val rows = segments[index]
+        val end = if (index == anchored) offset else rows.size
+        val boundary = if (index > 0) localCursor(id, rows.first()) else null
+        return sliceBefore(id, window, rows, end, boundary, connected = index == 0 && rows == window.coveredIds)
+    }
+
+    private fun sliceBefore(
+        id: String, window: MirrorHistoryWindow, ids: List<String>, end: Int, boundary: String?, connected: Boolean,
+    ): MirrorHistorySlice {
         var start = (end - MIRROR_HISTORY_WINDOW_SIZE).coerceAtLeast(0)
         if (start > 0) {
             val candidates = window.earlierTurnStartIds.toSet()
-            val boundary = (start until end).firstOrNull { ids[it] in candidates }
-            if (boundary != null) start = boundary
+            val turnStart = (start until end).firstOrNull { ids[it] in candidates }
+            if (turnStart != null) start = turnStart
         }
-        val next = nextCursor(id, window, ids, start, continuesConnected)
         val rows = ids.subList(start, end)
-        return MirrorHistorySlice(rows, window.metadata(rows, next, start == 0 && ids == window.coveredIds))
+        val next = if (start > 0) localCursor(id, rows.first()) else boundary
+        return MirrorHistorySlice(rows, window.metadata(rows, next, start == 0 && connected))
     }
 
     /** 旧记录只有完整性字段与消息索引，按相同的分条读取路径惰性打开。 */
@@ -123,11 +164,10 @@ internal class MirrorHistoryWindows(private val documents: SqliteConversationRec
             hasCompleteHistory = complete, hasRecentHistory = complete)
     }
 
-    private fun nextCursor(id: String, window: MirrorHistoryWindow, ids: List<String>, start: Int, online: Boolean): String? = when {
-        start > 0 -> localPrefix(id) + (ids.getOrNull(start)?.let { "row:$it" } ?: "end")
-        online -> window.remoteCursor
-        else -> null
-    }
+    private fun cachedBoundary(id: String, window: MirrorHistoryWindow): String? =
+        if (window.cachedOlderSegments.isEmpty()) null else localCursor(id, window.coveredIds.firstOrNull())
+
+    private fun localCursor(id: String, anchor: String?): String = localPrefix(id) + (anchor?.let { "row:$it" } ?: "end")
 
     private fun cursorAnchor(id: String, cursor: String): String {
         val prefix = localPrefix(id)
@@ -151,10 +191,22 @@ internal class MirrorHistoryWindows(private val documents: SqliteConversationRec
         earlierTurnStartIds = JsonFields.strings(doc, "earlierTurnStartIds"),
         lastRecentReadVersion = JsonFields.long(doc, "lastRecentReadVersion") ?: 0,
         cachedUpdatedAt = JsonFields.long(doc, "cachedUpdatedAt"),
-        offlineIds = JsonFields.strings(doc, "offlineIds").ifEmpty { JsonFields.strings(doc, "coveredIds") },
+        cachedOlderSegments = decodeCachedOlderSegments(doc),
         liveIds = JsonFields.strings(doc, "liveIds"),
         prefetchedIds = JsonFields.strings(doc, "prefetchedIds").toSet(),
     )
+
+    private fun decodeCachedOlderSegments(doc: JsonValue.JObject): List<List<String>> {
+        val saved = JsonFields.array(JsonFields.field(doc, "cachedOlderSegments"))
+        if (saved != null) return saved.items.mapNotNull(JsonFields::array).map { segment ->
+            segment.items.mapNotNull { (it as? JsonValue.JString)?.value }
+        }.filter { it.isNotEmpty() }
+
+        // 旧索引中，当前连续区段之前的行只用于离线阅读。
+        val firstCovered = JsonFields.strings(doc, "coveredIds").firstOrNull()
+        val prior = JsonFields.strings(doc, "offlineIds").takeWhile { it != firstCovered }
+        return listOf(prior).filter { it.isNotEmpty() }
+    }
 }
 
 internal data class MirrorHistorySlice(val ids: List<String>, val metadata: TimelinePage)
@@ -177,13 +229,14 @@ internal class MirrorHistoryWriteAborted : kotlinx.coroutines.CancellationExcept
 internal fun MirrorHistoryWindow?.replaceRecent(page: TimelinePage, readVersion: Long, updatedAt: Long?): MirrorHistoryWindow {
     val recent = page.messageIds()
     val continuation = this?.continuationFor(page, recent.firstOrNull())
-    val prefix = continuation?.coveredIds.orEmpty()
+    val covered = (continuation?.coveredIds.orEmpty() + recent).distinct()
+    val complete = page.reachesStart() || continuation?.hasCompleteHistory == true
     return MirrorHistoryWindow(
-        coveredIds = (prefix + recent).distinct(), recentIds = recent,
-        offlineIds = if (page.reachesStart()) recent else (this?.offlinePrefix(recent.firstOrNull()).orEmpty() + recent).distinct(),
+        coveredIds = covered, recentIds = recent,
+        cachedOlderSegments = if (complete) emptyList() else this?.cachedBefore(covered).orEmpty(),
         remoteCursor = if (continuation != null) continuation.remoteCursor else page.nextCursor,
         snapshotRevision = page.snapshotRevision,
-        hasCompleteHistory = page.reachesStart() || continuation?.hasCompleteHistory == true,
+        hasCompleteHistory = complete,
         hasRecentHistory = page.hasRecentHistory,
         recentTurnStartId = page.recentTurnStartId, earlierTurnStartIds = page.earlierTurnStartIds,
         lastRecentReadVersion = readVersion, cachedUpdatedAt = updatedAt.takeIf { page.hasRecentHistory },
@@ -196,11 +249,6 @@ private fun MirrorHistoryWindow.continuationFor(page: TimelinePage, firstId: Str
     val overlap = coveredIds.indexOf(firstId ?: return null)
     if (overlap < 0) return null
     return copy(coveredIds = coveredIds.take(overlap))
-}
-
-private fun MirrorHistoryWindow.offlinePrefix(firstId: String?): List<String> {
-    val overlap = offlineIds.indexOf(firstId ?: return emptyList())
-    return offlineIds.take(overlap.coerceAtLeast(0))
 }
 
 private fun TimelinePage.reachesStart() = hasCompleteHistory && nextCursor == null
