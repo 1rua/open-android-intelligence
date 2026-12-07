@@ -1,5 +1,6 @@
 package com.openandroidintelligence.mobile.conversations
 
+import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
@@ -93,14 +94,27 @@ internal class MirrorHistoryWindows(private val documents: SqliteConversationRec
 
     fun load(id: String): MirrorHistoryWindow? = read(id) ?: legacy(id)
 
-    fun includeLive(id: String, messageId: String, isNewTail: (String?) -> Boolean) {
+    fun includeLive(id: String, row: TimelineMessage, wasStored: Boolean, replacedIds: Set<String>) {
         val window = read(id) ?: return
-        val known = messageId in window.coveredIds || messageId in window.liveIds
-        if (!known && !isNewTail(window.liveIds.lastOrNull() ?: window.recentIds.lastOrNull())) return
-        if (known && window.cachedUpdatedAt == null) return
-        val liveIds = if (known) window.liveIds else (window.liveIds + messageId).takeLast(MIRROR_HISTORY_WINDOW_SIZE)
-        // 新行可在离线重开时恢复，已存在的行只刷新缓存命中状态。
+        val liveIds = window.updatedLiveIds(row.id, replacedIds) { tailId ->
+            val tail = tailId?.let { documents.readTimelineRow(id, it) }
+            tail == null || (!wasStored && timelineOrderComparator.compare(row, tail) >= 0)
+        } ?: return
+        if (liveIds == window.liveIds && window.cachedUpdatedAt == null) return
         save(id, window.copy(liveIds = liveIds, cachedUpdatedAt = null))
+    }
+
+    private fun MirrorHistoryWindow.updatedLiveIds(
+        messageId: String, replacedIds: Set<String>, isNewTail: (String?) -> Boolean,
+    ): List<String>? {
+        if (messageId in liveIds || messageId in recentIds) return liveIds
+        val replacesRecent = replacedIds.any { it in liveIds || it in recentIds }
+        if (!replacesRecent && messageId in coveredIds) return liveIds
+        if (isNewTail(liveIds.lastOrNull()) && isNewTail(recentIds.lastOrNull())) {
+            return (liveIds + messageId).takeLast(MIRROR_HISTORY_WINDOW_SIZE)
+        }
+        // 保留撤回行的索引和原有尾行边界，避免无关旧消息进入首屏。
+        return if (replacesRecent) listOf(messageId) + liveIds.takeLast(MIRROR_HISTORY_WINDOW_SIZE - 1) else null
     }
 
     fun recentSlice(id: String, window: MirrorHistoryWindow, online: Boolean): MirrorHistorySlice {

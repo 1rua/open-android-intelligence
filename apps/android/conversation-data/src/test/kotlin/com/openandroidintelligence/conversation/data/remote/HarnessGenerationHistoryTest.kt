@@ -449,7 +449,7 @@ class HarnessGenerationHistoryTest {
                 "session/cancel" -> {
                     assertEquals(sessionId, request.text("sessionId"))
                     cancelCalls++
-                    obj()
+                    obj("accepted" to true)
                 }
                 else -> error("UNEXPECTED_HARNESS_ENDPOINT:$endpoint")
             }

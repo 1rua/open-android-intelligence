@@ -40,6 +40,7 @@ internal class PendingCancellation(val factRevision: Long) {
         terminalReceipt?.status == AgentMessageStatus.COMPLETED -> GenerationState.COMPLETED
         trackerTerminal != null -> requireNotNull(trackerTerminal)
         outcome == CancelGenerationOutcome.ALREADY_COMPLETED -> GenerationState.COMPLETED
+        outcome == CancelGenerationOutcome.REQUESTED -> GenerationState.CANCEL_REQUESTED
         outcome == CancelGenerationOutcome.UNSUPPORTED -> GenerationState.UNSUPPORTED
         else -> GenerationState.OUTCOME_UNKNOWN
     }
@@ -106,6 +107,12 @@ internal data class CancellationTarget(val threadId: String, val generationId: S
         return id == null || id == generationId
     }
 
+    fun ownsResult(
+        closed: Boolean, activeThreadId: String?, threadEpoch: Long, revision: Long,
+        tracker: GenerationTracker?, pending: PendingCancellation,
+    ): Boolean = !closed && activeThreadId == threadId && threadEpoch == epoch &&
+        revision == pending.factRevision && stillTrackedBy(tracker)
+
     suspend fun request(repository: ConversationRepository): CancelGenerationResult = runCatching {
         val requestId = "req_" + UUID.randomUUID().toString().replace("-", "")
         repository.cancelGeneration(threadId, generationId, requestId)
@@ -132,7 +139,8 @@ internal fun CancelGenerationResult.noticeAfter(
         ?.let(resolveText)
     GenerationState.COMPLETED -> null
     GenerationState.UNSUPPORTED -> resolveText(UiR.string.conv_composer_generation_stop_unsupported)
-    GenerationState.OUTCOME_UNKNOWN -> resolveText(UiR.string.conv_state_outcome_unknown)
+    GenerationState.OUTCOME_UNKNOWN -> if (lostTargetIdentity || outcome == CancelGenerationOutcome.REQUESTED) previous
+        else resolveText(UiR.string.conv_state_outcome_unknown)
     else -> previous
 }
 
@@ -149,10 +157,15 @@ internal class InactiveGenerationProgress {
     @Synchronized fun contains(threadId: String, generationId: String?): Boolean = generationId != null && threadId to generationId in ids
 }
 
-internal fun GenerationSnapshot.observedState(pending: PendingCancellation?, cancelled: Boolean): GenerationState = when {
+internal fun GenerationSnapshot.observedState(
+    pending: PendingCancellation?, cancelled: Boolean, authoritative: Boolean,
+): GenerationState = when {
     cancelled -> GenerationState.CANCELLED
-    pending != null && state != GenerationState.COMPLETED && state != GenerationState.CANCELLED -> GenerationState.CANCEL_REQUESTED
-    else -> state
+    pending == null -> state
+    // 旧端口分别发布 ID 与状态，失败信号仍需等同轮回执核实。
+    state == GenerationState.FAILED && !authoritative -> GenerationState.CANCEL_REQUESTED
+    state.isTurnTerminal() -> state
+    else -> GenerationState.CANCEL_REQUESTED
 }
 
 internal fun GenerationSnapshot.isIdleOrTerminal(): Boolean = state == GenerationState.IDLE || state.isTurnTerminal()
@@ -164,7 +177,9 @@ internal fun GenerationSnapshot.isIdleFor(threadId: String): Boolean =
 internal fun GenerationSnapshot.confirmsGenerationChange(threadId: String): Boolean =
     conversationId == threadId && (isIdleFor(threadId) || generationId != null && state.confirmsTurnIdentity())
 
-private fun GenerationState.confirmsTurnIdentity(): Boolean = isTurnProgress() || isTurnTerminal()
+private fun GenerationState.confirmsTurnIdentity(): Boolean = isActiveTrackedTurn() || isTurnTerminal()
+
+internal fun GenerationState.isActiveTrackedTurn(): Boolean = isTurnProgress() || this == GenerationState.CANCEL_REQUESTED
 
 /** 没有快照流的旧仓储仍可用已经核对身份的历史终态收尾。 */
 internal fun GenerationSnapshot.isStillPublishable(latest: GenerationSnapshot?): Boolean = when {
@@ -177,7 +192,7 @@ internal fun GenerationSnapshot.isStillPublishable(latest: GenerationSnapshot?):
 internal fun TimelineMessage.canAdvanceGeneration(snapshot: GenerationSnapshot?, threadId: String): Boolean {
     val current = snapshot?.takeIf { it.conversationId == threadId } ?: return true
     if (isAssistantStream() && current.isIdleFor(threadId)) return false
-    val activeId = current.generationId.takeIf { current.state.isTurnProgress() }
+    val activeId = current.generationId.takeIf { current.state.isActiveTrackedTurn() }
     return generationId == null || activeId == null || activeId == generationId
 }
 
@@ -206,7 +221,7 @@ internal fun selectHistoryGeneration(
 
 /** 本地历史仍可读到停止前的同轮状态，等待宿主补回结果。 */
 private fun GenerationState.keepsUnconfirmedStop(sameTurn: Boolean, tracked: GenerationState?): Boolean =
-    this == GenerationState.OUTCOME_UNKNOWN && sameTurn && tracked?.isTurnProgress() == true
+    this == GenerationState.OUTCOME_UNKNOWN && sameTurn && tracked?.isActiveTrackedTurn() == true
 
 private fun GenerationState.isIdleOrTerminal(): Boolean = this == GenerationState.IDLE || isTurnTerminal()
 
@@ -247,3 +262,13 @@ internal suspend fun ConversationRepository.readPendingDeliveries(threadId: Stri
 internal fun GenerationTracker.observations(): Flow<GenerationSnapshot>? = generationSnapshot ?: generationState?.map {
     GenerationSnapshot(generationId.value, it)
 }
+
+/** 断开期间取消结果只能由原回执或重连后的宿主事实确认。 */
+internal fun GenerationState.withStopConnection(online: Boolean): GenerationState =
+    if (!online && this == GenerationState.CANCEL_REQUESTED) GenerationState.OUTCOME_UNKNOWN else this
+
+internal fun WorkbenchUiState.withStopConnection(online: Boolean): WorkbenchUiState =
+    copy(generation = generation.withStopConnection(online))
+
+internal fun GenerationTracker?.capturedStopId(snapshot: GenerationSnapshot?): String? =
+    if (snapshot == null) this?.generationId?.value else snapshot.generationId

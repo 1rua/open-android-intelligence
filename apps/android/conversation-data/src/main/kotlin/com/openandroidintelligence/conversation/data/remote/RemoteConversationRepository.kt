@@ -36,6 +36,7 @@ class RemoteConversationRepository(
     private val lifetime = SupervisorJob(parentScope.coroutineContext[Job])
     private val scope = CoroutineScope(parentScope.coroutineContext + lifetime)
     private val projections = ConcurrentHashMap<String, RemoteTimelineProjection>()
+    private val stopRequests = RemoteStopRequests(carrier, scope, ::isCurrent, ::activeConversationChanged) { fetchReconciliationSnapshot(it) }
     private var codexArchiveEvidence: (suspend (String, Set<String>) -> CodexArchiveEvidence)? = null
     private val follows = RemoteFollowBindings(scope)
     private val pending = ConcurrentHashMap<String, LinkedHashMap<String, PendingTurn>>()
@@ -190,7 +191,7 @@ class RemoteConversationRepository(
 
     private fun snapshotFor(id: String?): GenerationSnapshot {
         val projection = projections[id ?: return GenerationSnapshot(null, GenerationState.IDLE)]
-        return projection?.let { synchronized(it) { it.generationSnapshot(id) } } ?: GenerationSnapshot(null, GenerationState.IDLE, id)
+        return projection?.let { synchronized(it) { stopRequests.snapshot(id, it) } } ?: GenerationSnapshot(null, GenerationState.IDLE, id)
     }
 
     private fun streamFailureFor(id: String): ConversationStreamFailure? {
@@ -323,12 +324,11 @@ class RemoteConversationRepository(
     }
     override suspend fun readConversation(conversationId: String): Conversation? =
         rows[conversationId]?.let { Conversation(ConversationId(conversationId), ContextInjectionFilter.sanitizeTitleText(it.title), it.createdAt) }
+    private val historyWindows by lazy { RemoteHistoryWindows(carrier, workspace.endpoint.key.workspaceId) }
     override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage =
         loadTimeline(conversationId, page, notifySnapshot = true).first
-
-    private val historyWindows by lazy { RemoteHistoryWindows(carrier, workspace.endpoint.key.workspaceId) }
     override suspend fun readRecentHistory(conversationId: String): TimelinePage =
-        loadTimeline(conversationId, PageRequest(), notifySnapshot = true, historyWindows::recent).first
+        loadTimeline(conversationId, PageRequest(), notifySnapshot = true) { historyWindows.recent(it, retainHarnessEvidence = true) }.first
     override suspend fun readOlderHistory(conversationId: String, cursor: String): TimelinePage =
         loadTimeline(conversationId, PageRequest(cursor), notifySnapshot = false) { historyWindows.older(it, cursor) }.first
 
@@ -344,7 +344,7 @@ class RemoteConversationRepository(
     ): Pair<TimelinePage, RemoteReconciliationSnapshot> {
         current()
         ensureHistoryFollow(conversationId, page.cursor, notifySnapshot)
-        val shouldNotify = notifySnapshot && page.cursor == null && carrier.backend in setOf("harness", "codex")
+        val shouldNotify = historyNotifiesSnapshot(notifySnapshot, page, carrier.backend)
         // 身份围栏必须在远端历史读取前捕获，防止在途的旧快照覆盖更新的状态。
         val prepared = if (shouldNotify) prepareTimelineSnapshot?.invoke(workspace.endpoint.key, conversationId) else null
         val mediaRead = mediaSource?.beginHistoryRead()
@@ -357,11 +357,10 @@ class RemoteConversationRepository(
         val replay = withSessionLock(conversationId) {
             val evidence = codexArchiveEvidence?.takeIf { candidates.isNotEmpty() }?.invoke(conversationId, candidates)?.also { current() }
             val result = synchronized(target) {
-                val merged = target.replayTimelinePage(history, mediaRead, page.cursor, carrier.backend != "codex", evidence, idleRead)
-                merged.bindHarnessQuestions(conversationId, target, questions)
-                merged
+                target.replayTimelinePage(history, mediaRead, page.cursor, carrier.backend != "codex", evidence, idleRead)
+                    .also { it.bindHarnessQuestions(conversationId, target, questions) }
             }
-            result.recovered?.let { reconcileHistoryTurn(conversationId, target, it) }
+            reconcileHistoryTurn(conversationId, target, result)
             activeConversationChanged()
             result
         }
@@ -374,7 +373,9 @@ class RemoteConversationRepository(
         return replay.page to snapshot
     }
 
-    private suspend fun reconcileHistoryTurn(id: String, target: RemoteTimelineProjection, recovered: RecoveredGeneration) {
+    private suspend fun reconcileHistoryTurn(id: String, target: RemoteTimelineProjection, replay: ReplayedRemoteTimeline) {
+        replay.eventsForPublication().forEach { publish(id, it) }
+        val recovered = replay.recovered ?: return
         val ended = recovered.ended
         if (ended != null) {
             recordTurnEnd(id, target, ended, recovered = true)
@@ -858,36 +859,23 @@ class RemoteConversationRepository(
             scope.launch { retryPendingDeliveries(conversationId) }
             return CancelGenerationResult(CancelGenerationOutcome.CANCELLED)
         }
-        val identity = synchronized(target) {
-            // Codex 的 start 通知不含 clientRequestId，只有本次 prompt 回执可以绑定临时身份。
-            // 允许已显示真实 turn 的同轮临时请求继续等待，但绝不借用该 turn 发中断。
-            val unresolved = target.isUnconfirmedGeneration(generationId)
-            if (!unresolved || carrier.backend != "codex") {
-                target.cancellationGeneration(generationId) ?: throw RemoteSessionException("STALE_GENERATION")
-            } else if (target.generationState !in setOf(GenerationState.QUEUED, GenerationState.RUNNING, GenerationState.OUTCOME_UNKNOWN)) {
+        if (carrier.backend == "codex") awaitNativeCancellationIdentity(conversationId, generationId, target)
+        return stopRequests.interrupt(conversationId, generationId, target)
+    }
+
+    private suspend fun awaitNativeCancellationIdentity(id: String, generationId: String, target: RemoteTimelineProjection) {
+        // Codex 的 start 通知不携带本地请求 ID，临时身份只等待本次 prompt 回执。
+        synchronized(target) {
+            if (!target.isUnconfirmedGeneration(generationId)) return
+            if (target.generationState !in setOf(GenerationState.QUEUED, GenerationState.RUNNING, GenerationState.OUTCOME_UNKNOWN)) {
                 throw RemoteSessionException("STALE_GENERATION")
             }
-            unresolved
         }
-        if (carrier.backend == "codex" && identity) {
-            val turns = pending[conversationId] ?: throw RemoteSessionException("STALE_GENERATION")
-            val request = synchronized(turns) { turns.values.firstOrNull { it.requestGeneration == generationId } }
-                ?: throw RemoteSessionException("STALE_GENERATION")
-            if (request.identityReady.await() == IdentityResolution.TURN_ENDED) throw RemoteSessionException("STALE_GENERATION")
-            current()
-        }
-        val nativeGeneration = synchronized(target) {
-            if (carrier.backend == "codex" && target.isUnconfirmedGeneration(generationId)) {
-                if (target.generationState !in setOf(GenerationState.QUEUED, GenerationState.RUNNING, GenerationState.OUTCOME_UNKNOWN))
-                    throw RemoteSessionException("STALE_GENERATION")
-                return CancelGenerationResult(CancelGenerationOutcome.OUTCOME_UNKNOWN, "REMOTE_GENERATION_UNCONFIRMED")
-            }
-            target.cancellationGeneration(generationId) ?: throw RemoteSessionException("STALE_GENERATION")
-        }
-        // 此处到载体调用之间没有挂起；仅 session/cancel 的后端不提供服务端原子轮次比较。
-        carrier.interrupt(RemoteLocalIds.decode(conversationId), nativeGeneration)
+        val turns = pending[id] ?: throw RemoteSessionException("STALE_GENERATION")
+        val request = synchronized(turns) { turns.values.firstOrNull { it.requestGeneration == generationId } }
+            ?: throw RemoteSessionException("STALE_GENERATION")
+        if (request.identityReady.await() == IdentityResolution.TURN_ENDED) throw RemoteSessionException("STALE_GENERATION")
         current()
-        return CancelGenerationResult(CancelGenerationOutcome.OUTCOME_UNKNOWN)
     }
     private suspend fun cancelUndispatchedTurn(id: String, generationId: String, target: RemoteTimelineProjection): Boolean =
         withSessionLock(id) {

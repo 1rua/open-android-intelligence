@@ -2,6 +2,7 @@ package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ConversationFailure
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
@@ -18,7 +19,11 @@ data class RemoteReconciliationSnapshot(
 internal data class ReplayedRemoteTimeline(
     val page: TimelinePage, val messages: List<TimelineMessage>, val recovered: RecoveredGeneration? = null,
     val harnessQuestionTurn: String? = null,
-)
+    val replyReplacements: List<VerifiedConversationEvent.TimelineUpsert> = emptyList(),
+) {
+    fun eventsForPublication(): List<VerifiedConversationEvent> =
+        replyReplacements + recovered?.takeIf { it.outsideRecentWindow }?.events.orEmpty()
+}
 
 internal data class FinishedHistoricalReplay(
     val events: List<VerifiedConversationEvent>, val ended: RemoteFollowTurnEnd?, val codexActive: String?,
@@ -65,7 +70,11 @@ internal class HistoricalNumberedTurnEnds {
 
 internal data class RecoveredGeneration(
     val generationId: String, val ended: RemoteFollowTurnEnd?, val events: List<VerifiedConversationEvent>,
+    val outsideRecentWindow: Boolean = false,
 )
+
+internal fun historyNotifiesSnapshot(enabled: Boolean, page: PageRequest, backend: String): Boolean =
+    enabled && page.cursor == null && backend in setOf("harness", "codex")
 
 internal fun RemoteHistoryPage.publishReconciledSnapshot(
     enabled: Boolean, hasPending: () -> Boolean, target: RemoteTimelineProjection, publish: () -> Unit,
@@ -98,7 +107,8 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
     val retractions = linkedMapOf<String, Long>()
     val firstPage = requestCursor == null
     val archiveCompletion = codexArchivePagination.completion(history, requestCursor)
-    replayHistoryRecords(history, mediaRead, firstPage, archiveEvidence, archiveCompletion, acceptedPageIds, retractions)
+    val croppedReplacements = replayCroppedHarnessArchives(history, mediaRead)
+    val replacements = replayHistoryRecords(history, mediaRead, firstPage, archiveEvidence, archiveCompletion, acceptedPageIds, retractions)
     // 同一次首屏校验约束轮次对账与空闲发布。
     val reconcileActivity = generationRead?.let { applyHistoryActivity(it, history) } == true
     val finished = finishHistoricalReplay(
@@ -109,11 +119,12 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
     )
     finished.events.forEach { recordPageVisibility(it, acceptedPageIds, retractions) }
     val recovered = if (reconcileActivity) recoverReplayedGeneration(history, mediaRead, finished) else null
-    recovered?.events?.forEach { recordPageVisibility(it, acceptedPageIds, retractions) }
+    recovered?.pageEvents().orEmpty().forEach { recordPageVisibility(it, acceptedPageIds, retractions) }
 
     val pageIds = acceptedPageIds + history.records.flatMap { durableMessageIds(it) }
-    retractions.entries.removeAll { (id, revision) -> rows[id]?.let { it.bodyVisibilityRevision > revision } == true }
-    val visibleRows = rows.values.filterNot { it.id in retractions || hiddenCodexItems.hidesArchiveRow(it) }
+    harnessReplyAttempts.observeCursor(history.revision)
+    retractions.putAll(harnessReplyAttempts.retractionsFor(pageIds))
+    val visibleRows = visibleHistoryRows(retractions)
     return ReplayedRemoteTimeline(
         TimelinePage(visibleRows.filter { it.id in pageIds }, history.nextCursor, history.revision,
             projectionRetractions = retractions, turnFileChanges = authoritativeTurnFileChanges(),
@@ -123,7 +134,30 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
         visibleRows,
         recovered,
         history.explicitActiveGenerationId?.takeIf { reconcileActivity && acceptsQuestionTurn(it) },
+        (croppedReplacements + replacements).mapNotNull { it.currentHarnessArchive(rows) },
     )
+}
+
+private fun RecoveredGeneration.pageEvents(): List<VerifiedConversationEvent> =
+    events.takeUnless { outsideRecentWindow }.orEmpty()
+
+/** 只回放已有归档回执指向的窗口外正文。替换事件单独发布，首屏仍保留原有边界。 */
+private fun RemoteTimelineProjection.replayCroppedHarnessArchives(
+    history: RemoteHistoryPage, mediaRead: Long?,
+): List<VerifiedConversationEvent.TimelineUpsert> = buildList {
+    for (record in history.windowHarnessEvidence) {
+        val evidence = record.historyEvent()
+        if (evidence.text("type") != "assistant/message") continue
+        if (evidence.number("seq")?.let(harnessReplyAttempts::awaitsArchive) != true) continue
+        val events = accept(record, history = true, historyRead = mediaRead, historyOrigin = history.origin, projectQuickControl = false)
+        addAll(events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().filter { it.projectionRetractions.isNotEmpty() })
+    }
+}
+
+private fun RemoteTimelineProjection.visibleHistoryRows(retractions: MutableMap<String, Long>): List<TimelineMessage> {
+    retractions.entries.removeAll { (id, revision) -> rows[id]?.let { it.bodyVisibilityRevision > revision } == true }
+    val waiting = harnessReplyAttempts.waitingArchiveIds()
+    return rows.values.filterNot { it.id in retractions || it.id in waiting || hiddenCodexItems.hidesArchiveRow(it) }
 }
 
 private fun RemoteTimelineProjection.recoverReplayedGeneration(
@@ -137,7 +171,7 @@ private fun RemoteTimelineProjection.recoverReplayedGeneration(
 private fun RemoteTimelineProjection.replayHistoryRecords(
     history: RemoteHistoryPage, mediaRead: Long?, firstPage: Boolean, archiveEvidence: CodexArchiveEvidence?,
     archiveCompletion: CodexArchiveCompletion?, acceptedPageIds: MutableSet<String>, retractions: MutableMap<String, Long>,
-) {
+): List<VerifiedConversationEvent.TimelineUpsert> = buildList {
     hiddenCodexItems.rememberArchiveEvidence(archiveEvidence)
     history.records.forEachIndexed { index, record ->
         val id = history.codexArchiveFallbackMessageId(index)
@@ -150,6 +184,7 @@ private fun RemoteTimelineProjection.replayHistoryRecords(
             )
         }
         events.forEach { event -> recordPageVisibility(event, acceptedPageIds, retractions) }
+        addAll(events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().filter { it.projectionRetractions.isNotEmpty() })
     }
 }
 
@@ -192,10 +227,14 @@ private fun RemoteTimelineProjection.reconcileCodexActivity(
 private fun RemoteTimelineProjection.reconcileHarnessActivity(
     id: String, history: RemoteHistoryPage, historyRead: Long?,
 ): RecoveredGeneration? {
-    val end = history.harnessTurnEnd { resolveGeneration(it) == id }
+    val matches: (String) -> Boolean = { resolveGeneration(it) == id }
+    val visibleEnd = history.records.harnessTurnEnd(matches)
+    val end = visibleEnd ?: history.windowHarnessEvidence.harnessTurnEnd(matches)
     if (!history.canReconcileHarnessTurn(end)) return null
     val recovered = if (end != null) recoverHarnessTurnEnd(id, end, historyRead) else retireHistoryTurn(id, historyRead)
     history.explicitActiveGenerationId?.let(::confirmGeneration)
+    // 窗口外终态单独更新已经显示的旧流式行。
+    if (end != null && visibleEnd == null) return recovered.copy(outsideRecentWindow = true)
     return recovered
 }
 

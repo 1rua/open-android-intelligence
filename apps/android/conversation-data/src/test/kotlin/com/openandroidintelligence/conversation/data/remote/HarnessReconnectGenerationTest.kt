@@ -20,6 +20,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
@@ -38,9 +39,41 @@ class HarnessReconnectGenerationTest {
             assertEquals("host-turn", running.generationId)
             assertEquals(GenerationState.RUNNING, running.state)
             assertFalse(running.idleConfirmed)
-            val cancelled = repository.cancelGeneration(conversationId, "host-turn", "stop-host-turn")
-            assertEquals(CancelGenerationOutcome.OUTCOME_UNKNOWN, cancelled.outcome)
+            val receipt = repository.cancelGeneration(conversationId, "host-turn", "stop-host-turn")
+            assertEquals(CancelGenerationOutcome.REQUESTED, receipt.outcome)
+            assertEquals(GenerationState.CANCEL_REQUESTED, repository.generationSnapshot.value.state)
             assertEquals(listOf(sessionId), host.cancelledSessions)
+        }
+    }
+
+    @Test fun `过期的停止对账不能提前解除同轮的等待`() = runTest {
+        val staleRequested = CompletableDeferred<Unit>()
+        val stalePage = CompletableDeferred<JsonValue>()
+        var history: suspend () -> JsonValue = { page(5, "host-turn") }
+        val host = Host { history() }
+        withRepository(host) { repository ->
+            repository.timeline(conversationId, PageRequest())
+            val receipt = repository.cancelGeneration(conversationId, "host-turn", "stop-host-turn")
+            assertEquals(CancelGenerationOutcome.REQUESTED, receipt.outcome)
+
+            history = {
+                staleRequested.complete(Unit)
+                stalePage.await()
+            }
+            advanceTimeBy(30_000L)
+            runCurrent()
+            assertTrue(staleRequested.isCompleted)
+            history = { page(7, "host-turn") }
+            repository.timeline(conversationId, PageRequest())
+            stalePage.complete(page(6, "host-turn"))
+            runCurrent()
+
+            assertEquals(GenerationState.OUTCOME_UNKNOWN, repository.generationSnapshot.value.state)
+            repository.cancelGeneration(conversationId, "host-turn", "duplicate-stop")
+            assertEquals(listOf(sessionId), host.cancelledSessions)
+            host.emit(8, "turn/end", obj("turnId" to "host-turn", "reason" to obj("kind" to "aborted")))
+            runCurrent()
+            assertEquals(GenerationState.CANCELLED, repository.generationSnapshot.value.state)
         }
     }
 
@@ -240,7 +273,7 @@ class HarnessReconnectGenerationTest {
                     pageRequested.complete(Unit)
                     history()
                 }
-                "session/cancel" -> obj().also { cancelledSessions += request.requiredText("sessionId") }
+                "session/cancel" -> obj("accepted" to true).also { cancelledSessions += request.requiredText("sessionId") }
                 else -> error("未预期的 Harness 入口 $endpoint")
             }
         }

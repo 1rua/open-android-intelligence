@@ -3,12 +3,16 @@ package com.openandroidintelligence.gateway.remote.rpc
 import com.openandroidintelligence.gateway.remote.runtime.*
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.test.*
 import org.junit.Assert.*
@@ -268,6 +272,86 @@ class RemoteRpcSessionTest {
         runCurrent()
         assertEquals(1, wire.writes.size)
         session.close()
+    }
+
+    @Test fun 受保护请求等待发送权时可超时和取消且均未发送() = runTest {
+        val wire = Wire()
+        val unlockSend = CompletableDeferred<Unit>()
+        val transport = object : RemoteMessageTransport by wire {
+            override suspend fun send(bytes: ByteArray, canSend: () -> Boolean) {
+                unlockSend.await()
+                if (canSend()) wire.send(bytes)
+            }
+        }
+        val session = RemoteRpcSession(identity, emptySet(), transport, backgroundScope)
+        val evidence = RemoteRpcCancellationEvidence(identity, "cancelled")
+        val targetLock = Any()
+        try {
+            val timeout = async {
+                runCatching {
+                    withContext(RemoteRpcSendGuard(targetLock) { true }) { session.invoke("stop", obj(), "timeout", 10) }
+                }.exceptionOrNull() as RemoteRpcException
+            }
+            val cancelled = async {
+                withTimeoutOrNull(10) {
+                    withContext(evidence + RemoteRpcSendGuard(targetLock) { true }) { session.invoke("stop", obj(), "cancelled") }
+                }
+            }
+            runCurrent()
+            advanceTimeBy(11)
+            assertEquals("RPC_TIMEOUT", timeout.await().code)
+            assertEquals(RemoteDeliveryOutcome.NOT_SENT, timeout.await().deliveryOutcome)
+            assertNull(cancelled.await())
+            assertTrue(evidence.retiredBeforeSend)
+
+            unlockSend.complete(Unit)
+            runCurrent()
+            assertTrue(wire.writes.isEmpty())
+            assertEquals(0, wire.closes)
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test fun 发送身份检查与认领都持有目标锁() {
+        val targetLock = Any()
+        val boundary = mutableListOf<String>()
+        val guard = RemoteRpcSendGuard(targetLock) {
+            assertTrue(Thread.holdsLock(targetLock))
+            boundary += "check"
+            true
+        }
+        val claimed = guard.claimIfCurrent {
+            assertTrue(Thread.holdsLock(targetLock))
+            boundary += "claim"
+            true
+        }
+        assertTrue(claimed.getOrThrow())
+        assertEquals(listOf("check", "claim"), boundary)
+        assertFalse(Thread.holdsLock(targetLock))
+    }
+
+    @Test fun 同步事件回调执行时其他线程可登记RPC() = runTest {
+        val wire = Wire()
+        val session = RemoteRpcSession(identity, emptySet(), wire, backgroundScope)
+        try {
+            val registration = FutureTask {
+                runBlocking {
+                    launch(start = CoroutineStart.UNDISPATCHED) { session.invoke("next", obj()) }.cancelAndJoin()
+                }
+            }
+            val observed = async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                val event = session.events.first()
+                // 订阅者可能在投递线程直接执行。另一线程的登记必须能在回调返回前完成。
+                thread(isDaemon = true, block = registration::run)
+                registration.get(5, TimeUnit.SECONDS)
+                event.event
+            }
+            wire.respond("event", obj("event" to "session.changed", "data" to obj(), "seq" to 1))
+            assertEquals("session.changed", observed.await())
+        } finally {
+            session.close()
+        }
     }
 
     @Test fun 关闭结束旧事件且迟到帧不能投给新连接() = runTest {

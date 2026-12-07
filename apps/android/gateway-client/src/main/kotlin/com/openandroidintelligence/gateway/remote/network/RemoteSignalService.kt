@@ -553,22 +553,19 @@ internal class RemoteSignalService(
             data.awaitOpen()
             requireCurrentSelection()
             // relay.attach/ready 是独立 Relay 线格式，不把控制帧 parser 限定的类型伪装成 control。
-            data.send(relayFrame("relay.attach", obj("connectionId" to id, "deviceId" to credential.identity.deviceId.value,
+            data.send(limits.relayFrame("relay.attach", obj("connectionId" to id, "deviceId" to credential.identity.deviceId.value,
                 "peerDeviceId" to peer.device.deviceId, "ticket" to ticket)))
             withTimeout(15_000) { validateRelayReady(data.frames.receive(), id, assignment) }
             worker.launch {
                 try { for (incoming in data.frames) when (incoming.type) {
                     "relay" -> receiveRelay(incoming.payload)
                     "secure.handshake" -> receiveHandshake(incoming)
-                    "ping" -> data.send(relayFrame("pong", incoming.payload))
+                    "ping" -> data.send(limits.relayFrame("pong", incoming.payload))
                     "relay.detach" -> fail("TRANSPORT_CLOSED")
                     else -> throw RemoteRpcException("INVALID_MESSAGE")
                 } } catch (_: Exception) { fail("TRANSPORT_CLOSED") }
             }
         }
-        private fun relayFrame(type: String, payload: JsonValue.JObject): RemoteControlFrame = RemoteControlCodec.decodeRelayData(
-            com.openandroidintelligence.gateway.schema.Json.canonical(obj("v" to 1, "id" to UUID.randomUUID().toString(), "type" to type,
-                "timestamp" to System.currentTimeMillis(), "payload" to payload)).encodeToByteArray(), limits)
         fun sendHandshake() { sendControlFrame(secure.writeHandshakeFrame(UUID.randomUUID().toString(), System.currentTimeMillis())) }
         private fun sendControlFrame(frame: RemoteControlFrame) { requireCurrent(); socket?.send(frame) ?: throw RemoteRpcException("TRANSPORT_CLOSED") }
         suspend fun receiveHandshake(frame: RemoteControlFrame) = handshake.withLock {
@@ -628,18 +625,20 @@ internal class RemoteSignalService(
             val targets = synchronized(callbacksLock) { messages.toList() }
             targets.forEach { if (terminal == null) it(plain.copyOf()) }
         }
-        override suspend fun send(bytes: ByteArray) = sent.withLock {
+        override suspend fun send(bytes: ByteArray) = send(bytes) { true }
+        override suspend fun send(bytes: ByteArray, canSend: () -> Boolean) = sent.withLock {
             requireCurrent(); terminal?.let { throw RemoteRpcException(it) }
-            try { for (cipher in secure.encryptMessage(bytes)) {
+            if (!canSend()) return@withLock
+            runCatching { for (cipher in secure.encryptMessage(bytes)) {
                 val carrier = synchronized(rtcStateLock) { rtc }
                 if (carrier != null) rtcState.sendCiphertext(carrier, cipher, prefetchNetwork != null)
                 else {
                     val payload = obj("connectionId" to id, "targetDeviceId" to peer.device.deviceId,
                         "counter" to outgoingCounter++, "ciphertext" to RemoteBase64Url.encode(cipher))
                     val data = relaySocket
-                    if (data != null) data.send(relayFrame("relay", payload)) else sendControl("relay", payload)
+                    if (data != null) data.send(limits.relayFrame("relay", payload)) else sendControl("relay", payload)
                 }
-            } } catch (failure: Exception) { fail("TRANSPORT_CLOSED"); throw failure }
+            } }.onFailure { if (it is Exception) fail("TRANSPORT_CLOSED") }.getOrThrow()
         }
         override fun onMessage(handler: (ByteArray) -> Unit): AutoCloseable {
             synchronized(callbacksLock) { terminal?.let { throw RemoteRpcException(it) }; messages += handler }

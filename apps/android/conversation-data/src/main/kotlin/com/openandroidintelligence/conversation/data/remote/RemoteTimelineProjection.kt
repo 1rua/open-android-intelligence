@@ -7,6 +7,8 @@ import com.openandroidintelligence.conversation.sanitizer.ContextInjectionFilter
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.UUID
+import com.openandroidintelligence.conversation.data.remote.AssistantContentBlock as ContentBlock
+import com.openandroidintelligence.conversation.data.remote.RemoteTimelineSource as Source
 
 /** 每个仓储实例只持有一个 Endpoint，原生消息 ID 无需通过字符串猜测后端。 */
 internal class RemoteTimelineProjection(private val sessionId: String, private val nativeSessionId: String = RemoteLocalIds.decode(sessionId),
@@ -87,36 +89,6 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         }
     }
     fun terminal(id: String): TerminalReceipt? = terminals[id] ?: terminals[resolveGeneration(id)]
-    private data class Source(
-        val historical: Boolean,
-        val time: Long,
-        val historyRead: Long? = null,
-        val catchUpReplay: Boolean = false,
-        val projectQuickControl: Boolean = true,
-    ) {
-        val quickControlReplay: Boolean get() = historical || catchUpReplay
-        val presentationOrigin: StreamPresentationOrigin =
-            if (historical || catchUpReplay) StreamPresentationOrigin.SNAPSHOT else StreamPresentationOrigin.LIVE
-
-        fun id(value: String) = if (historical) "history:$value" else value
-    }
-    private sealed class ContentBlock {
-        abstract val kind: String
-        class Text(val text: StringBuilder = StringBuilder(), var complete: Boolean = false) : ContentBlock() {
-            override val kind: String = "text"
-        }
-        class Reasoning(val text: StringBuilder = StringBuilder(), var complete: Boolean = false) : ContentBlock() {
-            override val kind: String = "reasoning"
-        }
-        class Tool(var step: NativeExecutionStep, var complete: Boolean = false) : ContentBlock() {
-            override val kind: String = "tool_call"
-        }
-        class PendingTool(val orderSequence: Long) : ContentBlock() {
-            override val kind: String = "tool_call"
-            var name: String? = null
-            val arguments = StringBuilder()
-        }
-    }
     private class AssistantContent {
         private val blocks = linkedMapOf<String, ContentBlock>()
         private val toolIdsByIndex = mutableMapOf<String, String>()
@@ -402,6 +374,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     private val attemptNextIndices = mutableMapOf<String, Long>()
     private val attemptTurns = mutableMapOf<String, String>()
     private val hiddenAttempts = mutableSetOf<String>()
+    internal val harnessReplyAttempts = HarnessReplyAttempts(enabled = backend == "harness")
     private val liveContent = mutableMapOf<String, AssistantContent>()
     private val codexContent = mutableMapOf<String, AssistantContent>()
     private val codexAgentMessages = mutableMapOf<String, StringBuilder>()
@@ -901,17 +874,24 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
 
     private fun acceptSnapshot(value: JsonValue, receivedAt: Long, source: Source): List<VerifiedConversationEvent> {
         projectHarnessSnapshotControls(value, source)
-        val events = value.array("records").orEmpty().flatMap { record ->
-            accept(record, history = true, receivedAt, source.historyRead, projectQuickControl = source.projectQuickControl)
-        }.toMutableList()
         val stream = RemoteTimelineStreamSnapshot(value)
-        val activeTurn = stream.activeTurn(historicalTurnId)
-        events += finishHistoricalReplay(historyRead = source.historyRead, activeGenerationId = activeTurn).events
-        value.number("cursor")?.let { cursor ->
-            if (lastSeq?.let { cursor > it } != false) lastSeq = cursor
+        val fresh = harnessReplyAttempts.acceptsSnapshot(stream.cursor)
+        val replay = value.array("records").orEmpty().flatMap { record ->
+            accept(record, history = true, receivedAt, source.historyRead, projectQuickControl = source.projectQuickControl)
         }
-        events += projectStreamSnapshot(stream, activeTurn, source)
-        return events
+        val activeTurn = stream.activeTurn(historicalTurnId).takeIf { fresh }
+        val events = replay + finishHistoricalReplay(historyRead = source.historyRead, activeGenerationId = activeTurn).events
+        stream.cursor?.let { lastSeq = maxOf(lastSeq ?: it, it) }
+        harnessReplyAttempts.observeCursor(stream.cursor)
+        return if (fresh) projectFreshStreamSnapshot(stream, activeTurn, source, events) else events
+    }
+
+    private fun projectFreshStreamSnapshot(stream: RemoteTimelineStreamSnapshot, activeTurn: String?, source: Source,
+        history: List<VerifiedConversationEvent>): List<VerifiedConversationEvent> {
+        val removed = harnessReplyAttempts.retireMissing(stream).map { retractAssistantAttempt(it, source) }
+        val archives = harnessReplyAttempts.releaseWaitingArchives().currentHarnessArchives(rows)
+        val settled = (history + archives).withHarnessBaselineRetractions(removed, harnessReplyAttempts::rememberReplacement)
+        return settled + projectStreamSnapshot(stream, activeTurn, source)
     }
 
     private fun projectHarnessSnapshotControls(value: JsonValue, source: Source) {
@@ -927,11 +907,11 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
     ): List<VerifiedConversationEvent> = buildList {
         val replay = Source(true, 0, source.historyRead, projectQuickControl = source.projectQuickControl)
         val allowed = stream.allowsEnvelope
-        for (entry in stream.entries) {
+        for (entry in stream.entries.filter { harnessReplyAttempts.acceptSnapshot(it, allowed) }) {
             addAll(inToolTurn(explicitTurn(entry) ?: activeTurn) { assistantSnapshot(entry, replay, allowed) })
         }
         stream.message?.let { addAll(projectSnapshotMessage(it, activeTurn, replay, allowed)) }
-        stream.activeAttempt?.let { attempt ->
+        stream.activeAttempt?.takeIf { harnessReplyAttempts.acceptSnapshot(it, allowed) }?.let { attempt ->
             addAll(inToolTurn(stream.activeAttemptTurn ?: activeTurn) {
                 assistantActiveAttempt(attempt, source, fallbackTurn = activeTurn, allowsEnvelope = allowed)
             })
@@ -948,6 +928,7 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
             val id = message.nonBlankText("id") ?: return emptyList()
             return hideTimelineRow(id, source)
         }
+        if (backend == "harness" && rows[message.nonBlankText("id")]?.state == "CONFIRMED") return emptyList()
         return inToolTurn(explicitTurn(message) ?: activeTurn) {
             upsert(message, "assistant", true, null, source, toolTurn)
         }
@@ -955,8 +936,12 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
 
     private fun acceptAssistantStream(value: JsonValue, source: Source): List<VerifiedConversationEvent> {
         val frame = value.at("frame") ?: return emptyList()
+        harnessReplyAttempts.end(frame, { listOf(retractAssistantAttempt(it, source)) }, { attempt, archive ->
+            replaceHarnessAttempt(attempt, archive, source)
+        })?.let { return it.currentHarnessArchives(rows) }
         val turn = explicitTurn(frame) ?: attemptTurns[frame.text("attemptId")] ?: generationId
         if (!source.historical && turn?.let(::terminal)?.state == GenerationState.FAILED) return emptyList()
+        if (!harnessReplyAttempts.acceptLive(frame, value)) return emptyList()
         return inToolTurn(turn) { assistantStream(frame, source, value) }
     }
 
@@ -979,7 +964,9 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         val acpArchive = isAcpArchivedTimelineEvent(envelope, wrappedEvent, event, seq, source.historical, historyOrigin)
         val events = inToolTurn(turn) { durable(event, durableSource, acpArchive) }
         if (!source.historical && event.text("type") == "turn/start") idleHistory.confirmQuestionTurn(generationId)
-        return events
+        return harnessReplyAttempts.reconcile(event, events) { attempt, archive ->
+            replaceHarnessAttempt(attempt, archive, durableSource)
+        }
     }
 
     private fun acceptDurableSequence(seq: Long?, historical: Boolean): Boolean {
@@ -1544,21 +1531,44 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
                 if (!handled && ownerUpdates.isEmpty()) return emptyList()
                 return ownerUpdates + upsertContent(rowId, content, source, explicitGeneration = activeGen)
             }
-            "end" -> {
-                attempts.remove(attempt)
-                attemptTurns.remove(attempt)
-                attemptNextIndices.remove(attempt)
-                liveContent.remove(rowId)
-                rowHistorical.remove(rowId)
-                rows.remove(rowId)
-                // 清理指向已墓碑化流式草稿行的 owner 映射，避免后续 tool/result 命中已删除行而落入孤立分支。
-                toolOwnerMessageId.removeValues(rowId)
-                return listOf(VerifiedConversationEvent.TimelineTombstoned(source.id("stream-end:${nextRevision()}"), source.time,
-                    rowId, revision, ConversationId(sessionId), projectionOnly = true))
-            }
+            "end" -> return listOf(retractAssistantAttempt(attempt, source))
         }
         return emptyList()
     }
+
+    private fun retractAssistantAttempt(attempt: String, source: Source): VerifiedConversationEvent.TimelineTombstoned {
+        val rowId = "remote-stream:$attempt"
+        attempts.remove(attempt)
+        attemptTurns.remove(attempt)
+        attemptNextIndices.remove(attempt)
+        liveContent.remove(rowId)
+        rowHistorical.remove(rowId)
+        rows.remove(rowId)
+        // 归档已接管的工具继续指向持久行，仅清理仍指向临时行的所有者记录。
+        toolOwnerMessageId.removeValues(rowId)
+        return VerifiedConversationEvent.TimelineTombstoned(source.id("stream-end:${nextRevision()}"), source.time,
+            rowId, revision, ConversationId(sessionId), projectionOnly = true)
+    }
+
+    private fun replaceHarnessAttempt(attempt: String, archive: VerifiedConversationEvent.TimelineUpsert, source: Source): List<VerifiedConversationEvent> {
+        val current = archive.currentHarnessArchive(rows) ?: return emptyList()
+        val kept = rows["remote-stream:$attempt"]?.let { previous ->
+            transferHarnessReplyTools(previous, current.message)
+        } ?: current.message
+        val retraction = retractAssistantAttempt(attempt, source)
+        return listOf(harnessReplyAttempts.rememberReplacement(current.replacingHarnessAttempt(kept, retraction)
+            .also { rows[it.message.id] = it.message }))
+    }
+
+    private fun transferHarnessReplyTools(previous: TimelineMessage, target: TimelineMessage): TimelineMessage =
+        inToolTurn(previous.generationId ?: target.generationId) {
+            val owned = previous.executionSteps.map { it.stepId }.filter { toolOwnerMessageId[it] == previous.id }.toSet()
+            owned.forEach { id ->
+                toolOwnerMessageId[id] = target.id
+                knownTools[id]?.let { knownTools[id] = it.copy(sourceMessageId = target.id) }
+            }
+            target.mergeHarnessReplyTools(previous, owned)
+        }
 
     private val nativeFrames = RemoteTimelineNativeFrameProjection(
         nativeSessionId = nativeSessionId,
@@ -3187,22 +3197,6 @@ internal class RemoteTimelineProjection(private val sessionId: String, private v
         )
         return events
     }
-
-    private fun firstPresentText(vararg candidates: String?): String? {
-        for (candidate in candidates) {
-            if (candidate != null) return candidate.trim()
-        }
-        return null
-    }
-
-    private fun firstNonBlankText(vararg candidates: String?): String? {
-        for (candidate in candidates) {
-            val trimmed = candidate?.trim()
-            if (!trimmed.isNullOrEmpty()) return trimmed
-        }
-        return null
-    }
-
 }
 
 private val ACP_CONTENT_AFTER_FAILURE_KINDS = setOf(

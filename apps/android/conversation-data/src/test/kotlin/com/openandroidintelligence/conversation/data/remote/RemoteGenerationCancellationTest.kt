@@ -21,6 +21,7 @@ class RemoteGenerationCancellationTest {
         override val events = MutableSharedFlow<RemoteRpcEvent>()
         val calls = mutableListOf<Pair<String, JsonValue.JObject>>()
         var prompt: suspend () -> JsonValue = { obj("turn" to obj("id" to "G1")) }
+        var interrupt: suspend () -> JsonValue = { obj() }
         var streamId = ""
         val streamIds = mutableMapOf<String, String>()
         override suspend fun invoke(method: String, params: JsonValue.JObject, requestId: String, timeoutMs: Long): JsonValue {
@@ -30,7 +31,12 @@ class RemoteGenerationCancellationTest {
                 streamIds[method.removeSuffix(".stream.open")] = params.requiredText("streamId")
                 if (method == "codex.app.stream.open") streamId = params.requiredText("streamId")
             }
-            return if (params.text("method") == "turn/start") prompt() else obj()
+            return when {
+                params.text("method") == "turn/start" -> prompt()
+                params.text("method") == "turn/interrupt" -> interrupt()
+                params.text("endpoint") == "session/cancel" -> obj("accepted" to true)
+                else -> obj()
+            }
         }
         override suspend fun close() = Unit
         fun interrupts() = calls.filter { it.second.text("method") == "turn/interrupt" }
@@ -161,6 +167,100 @@ class RemoteGenerationCancellationTest {
         repo.close()
     }
 
+    @Test fun `中断回执后共享仓储保持正在停止直到收到同轮终态`() = runTest {
+        val channel = Channel()
+        val repo = repository(channel)
+        val assistant = repo.openSurface { local }
+        try {
+            repo.submitMessage(local, OutgoingMessage(ClientMessageId("first"), "一"))
+            runCurrent()
+            val result = repo.cancelGeneration(local, "G1", "cancel")
+
+            assertEquals(CancelGenerationOutcome.REQUESTED, result.outcome)
+            assertEquals(GenerationState.CANCEL_REQUESTED, repo.generationState.value)
+            assertEquals(GenerationState.CANCEL_REQUESTED, assistant.generationSnapshot.value.state)
+            repo.cancelGeneration(local, "G1", "duplicate")
+            assertEquals(1, channel.interrupts().size)
+
+            frame(channel, "turn/completed", "G1", "interrupted")
+            assertEquals(GenerationState.CANCELLED, repo.generationState.value)
+            assertEquals(GenerationState.CANCELLED, assistant.generationSnapshot.value.state)
+        } finally {
+            assistant.close()
+            repo.close()
+        }
+    }
+
+    @Test fun `主应用与数字助手并发停止只派发一次并共享拒绝结果`() = runTest {
+        val receipt = CompletableDeferred<JsonValue>()
+        val channel = Channel().apply { interrupt = { receipt.await() } }
+        val repo = repository(channel)
+        val assistant = repo.openSurface { local }
+        try {
+            repo.submitMessage(local, OutgoingMessage(ClientMessageId("first"), "一"))
+            runCurrent()
+            val first = async { runCatching { repo.cancelGeneration(local, "G1", "first-stop") } }
+            val second = async { runCatching { assistant.cancelGeneration("G1", "second-stop") } }
+            runCurrent()
+            assertFalse(first.isCompleted)
+            assertFalse(second.isCompleted)
+            assertEquals(1, channel.interrupts().size)
+
+            val rejection = RemoteRpcException("CODEX_TURN_OWNED", RemoteDeliveryOutcome.REJECTED)
+            receipt.completeExceptionally(rejection)
+            assertSame(rejection, first.await().exceptionOrNull())
+            assertSame(rejection, second.await().exceptionOrNull())
+            assertEquals(GenerationState.RUNNING, repo.generationState.value)
+            assertEquals(GenerationState.RUNNING, assistant.generationSnapshot.value.state)
+        } finally {
+            assistant.close()
+            repo.close()
+        }
+    }
+
+    @Test fun `终态先到时迟到的中断回执不恢复正在停止`() = runTest {
+        val receipt = CompletableDeferred<JsonValue>()
+        val channel = Channel().apply { interrupt = { receipt.await() } }
+        val repo = repository(channel)
+        try {
+            repo.submitMessage(local, OutgoingMessage(ClientMessageId("first"), "一"))
+            runCurrent()
+            val stop = async { repo.cancelGeneration(local, "G1", "cancel") }
+            runCurrent()
+            assertEquals(GenerationState.CANCEL_REQUESTED, repo.generationState.value)
+
+            frame(channel, "turn/completed", "G1", "completed")
+            assertEquals(GenerationState.COMPLETED, repo.generationState.value)
+            receipt.complete(obj())
+            assertEquals(CancelGenerationOutcome.REQUESTED, stop.await().outcome)
+            assertEquals(GenerationState.COMPLETED, repo.generationState.value)
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test fun `终态未到且读回没有证据时只查询一次且不重发中断`() = runTest {
+        val channel = Channel()
+        val repo = repository(channel)
+        try {
+            repo.submitMessage(local, OutgoingMessage(ClientMessageId("first"), "一"))
+            runCurrent()
+            repo.cancelGeneration(local, "G1", "cancel")
+            val beforeProbe = channel.calls.size
+            advanceTimeBy(30_000L)
+            runCurrent()
+
+            assertEquals(GenerationState.OUTCOME_UNKNOWN, repo.generationState.value)
+            assertEquals("G1", repo.generationId.value)
+            assertEquals(1, channel.interrupts().size)
+            assertEquals(1, channel.calls.drop(beforeProbe).count { it.first == "codex.app.transfer.open" })
+            frame(channel, "turn/completed", "G1", "interrupted")
+            assertEquals(GenerationState.CANCELLED, repo.generationState.value)
+        } finally {
+            repo.close()
+        }
+    }
+
     @Test fun `终态和空闲会话取消均不发送远端中断`() = runTest {
         val channel = Channel()
         val repo = repository(channel)
@@ -245,7 +345,7 @@ class RemoteGenerationCancellationTest {
         assertEquals("G2", channel.interrupts().single().second.at("params")!!.text("turnId"))
         firstReply.complete(obj("turn" to obj("id" to "G1"))); runCurrent()
         assertEquals("G2", repo.generationId.value)
-        assertEquals(GenerationState.RUNNING, repo.generationState.value)
+        assertEquals(GenerationState.CANCEL_REQUESTED, repo.generationState.value)
         repo.close()
     }
 

@@ -318,8 +318,14 @@ class HarnessSessionCarrier(override val channel: RemoteRpcChannel) : RemoteSess
             "mode" to "steer", "content" to listOf(obj("type" to "text", "text" to text)))))
     }
 
-    override suspend fun interrupt(sessionId: String, generationId: String): JsonValue =
-        invoke("session/cancel", obj("request" to obj("sessionId" to sessionId)))
+    override suspend fun interrupt(sessionId: String, generationId: String): JsonValue {
+        val receipt = invoke("session/cancel", obj("request" to obj("sessionId" to sessionId)))
+        // 固定上游用布尔真确认收到停止请求，终态由会话事件确认。
+        if (receipt.flag("accepted") != true) {
+            throw RemoteSessionException("REMOTE_INVALID_RESPONSE", deliveryOutcome = RemoteDeliveryOutcome.UNKNOWN)
+        }
+        return receipt
+    }
 
     override suspend fun respond(sessionId: String, handle: String, allow: Boolean): JsonValue =
         throw RemoteSessionException("REMOTE_APPROVAL_SOURCE_REQUIRED")

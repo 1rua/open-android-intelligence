@@ -20,6 +20,12 @@ interface RemoteMessageTransport {
     val activeTransport: StateFlow<RemoteTransportType?> get() = EmptyActiveTransport
 
     suspend fun send(bytes: ByteArray)
+
+    /** 有发送队列的传输须在取得发送权后、修改加密状态前执行检查。 */
+    suspend fun send(bytes: ByteArray, canSend: () -> Boolean) {
+        if (canSend()) send(bytes)
+    }
+
     fun onMessage(handler: (ByteArray) -> Unit): AutoCloseable
     fun onClose(handler: (String) -> Unit): AutoCloseable
     suspend fun close()
@@ -131,17 +137,38 @@ class RemoteRpcSession(
             if (requestId in sendingIds || pending.putIfAbsent(requestId, call) != null) throw RemoteRpcException("RPC_REQUEST_CONFLICT")
             sendingIds += requestId
         }
-        val sending = worker.launch(start = CoroutineStart.LAZY) {
-            synchronized(lock) {
-                if (closedCode != null || pending[requestId] !== call) return@launch
-                // 一旦进入发送，由隧道完成该帧的写入，调用方超时只结束等待。
-                call.sent = true
-            }
-            sendFrame(bytes)
-        }
+        // 只把本次检查交给发送任务，发送任务仍由连接持有。
+        val guard = currentCoroutineContext()[RemoteRpcSendGuard]
+        val sending = worker.launch(start = CoroutineStart.LAZY) { sendRequest(bytes, requestId, call, guard) }
         sending.invokeOnCompletion { synchronized(lock) { sendingIds -= requestId } }
         sending.start()
         return awaitResponse(requestId, call, sending, timeoutMs)
+    }
+
+    private suspend fun sendRequest(bytes: ByteArray, requestId: String, call: Pending, guard: RemoteRpcSendGuard?) {
+        if (guard == null) {
+            if (claimSend(requestId, call)) sendFrame(bytes)
+            return
+        }
+        var rejection: Throwable? = null
+        withOpenTransport {
+            transport.send(bytes) {
+                // 发送锁内先取目标锁，再取 RPC 登记锁。登记锁内不调用守卫。
+                guard.claimIfCurrent { claimSend(requestId, call) }.getOrElse {
+                    rejection = it
+                    false
+                }
+            }
+        }
+        // 解开发送锁后再唤醒调用方，拒绝仅结束当前 RPC。
+        rejection?.let(call.result::completeExceptionally)
+    }
+
+    private fun claimSend(requestId: String, call: Pending): Boolean = synchronized(lock) {
+        if (closedCode != null || pending[requestId] !== call) return false
+        // 已交给传输的帧由连接负责写完，调用方超时只结束等待。
+        call.sent = true
+        true
     }
 
     private suspend fun awaitResponse(requestId: String, call: Pending, sending: Job, timeoutMs: Long): JsonValue {
@@ -162,54 +189,62 @@ class RemoteRpcSession(
     }
 
     private fun retireWaiter(requestId: String, call: Pending, sending: Job): RemoteDeliveryOutcome {
-        // 先在发送锁内撤销。迟到的 worker 只有仍持有原登记项才能开始发送。
+        // 先在登记锁内撤销。迟到的发送任务须仍持有原登记项才能开始发送。
         val sent = synchronized(lock) { pending.remove(requestId, call); call.sent }
         if (sent) return RemoteDeliveryOutcome.UNKNOWN
         sending.cancel()
         return RemoteDeliveryOutcome.NOT_SENT
     }
-    private suspend fun handle(bytes: ByteArray) {
+    private fun handle(bytes: ByteArray) {
         val message = RemoteWireJson.decode(bytes).objectValue()
         if (message.longValue("v") != 1L || message.longValue("timestamp") <= 0) throw RemoteRpcException("INVALID_MESSAGE")
         val payload = message.value("payload").objectValue()
         when (message.requiredText("type")) {
             "rpc.response" -> synchronized(lock) { pending.remove(payload.requiredText("requestId")) }?.result?.complete(payload.value("result"))
-            "rpc.error" -> {
-                val wireCode = payload.requiredText("code")
-                val code = wireCode.takeIf { errorCodePattern.matches(it) } ?: "RPC_FAILED"
-                val result = synchronized(lock) { pending.remove(payload.requiredText("requestId")) }?.result
-                if (result != null) {
-                    val fields = JsonValue.JObject(payload.fields.filter { it.first != "requestId" })
-                    result.completeExceptionally(RemoteRpcException(
-                        code, RemoteDeliveryOutcome.REJECTED, RemoteRpcFailureOrigin.REMOTE,
-                        RemoteRpcDiagnostic(wireCode, fields),
-                    ))
-                }
-            }
-            "event" -> {
-                val seq = (payload.fields.firstOrNull { it.first == "seq" }?.second as? JsonValue.JNumber)?.raw?.toLongOrNull()
-                synchronized(lock) {
-                    if (closedCode != null) return
-                    if (seq != null) {
-                        if (seq < 0 || lastEventSeq?.let { seq <= it } == true) throw RemoteRpcException("EVENT_SEQUENCE_INVALID")
-                        lastEventSeq = seq
-                    }
-                    val event = RemoteRpcEvent(payload.requiredText("event"), payload.value("data"))
-                    subscribers.forEach { if (!it.trySend(event).isSuccess) throw RemoteRpcException("EVENT_DELIVERY_FAILED") }
-                }
-            }
-            "rpc.request" -> {
-                val id = message.requiredText("id")
-                synchronized(lock) {
-                    if (closedCode != null) return
-                    if (requests.size >= 128) throw RemoteRpcException("RATE_LIMITED")
-                    if (!requests.add(id)) throw RemoteRpcException("RPC_REQUEST_REPLAYED")
-                }
-                launchHostRequest(id, payload)
-            }
+            "rpc.error" -> receiveRpcError(payload)
+            "event" -> fanOutEvent(payload)
+            "rpc.request" -> acceptHostRequest(message.requiredText("id"), payload)
             else -> throw RemoteRpcException("INVALID_MESSAGE")
         }
     }
+    private fun receiveRpcError(payload: JsonValue.JObject) {
+        val wireCode = payload.requiredText("code")
+        val code = wireCode.takeIf { errorCodePattern.matches(it) } ?: "RPC_FAILED"
+        val result = synchronized(lock) { pending.remove(payload.requiredText("requestId")) }?.result ?: return
+        val fields = JsonValue.JObject(payload.fields.filter { it.first != "requestId" })
+        result.completeExceptionally(RemoteRpcException(
+            code, RemoteDeliveryOutcome.REJECTED, RemoteRpcFailureOrigin.REMOTE,
+            RemoteRpcDiagnostic(wireCode, fields),
+        ))
+    }
+
+    private fun acceptHostRequest(id: String, payload: JsonValue.JObject) {
+        synchronized(lock) {
+            if (closedCode != null) return
+            if (requests.size >= 128) throw RemoteRpcException("RATE_LIMITED")
+            if (!requests.add(id)) throw RemoteRpcException("RPC_REQUEST_REPLAYED")
+        }
+        launchHostRequest(id, payload)
+    }
+
+    private fun fanOutEvent(payload: JsonValue.JObject) {
+        val seq = (payload.fields.firstOrNull { it.first == "seq" }?.second as? JsonValue.JNumber)?.raw?.toLongOrNull()
+        val recipients = synchronized(lock) {
+            if (closedCode != null) return
+            if (seq != null) {
+                if (seq < 0 || lastEventSeq?.let { seq <= it } == true) throw RemoteRpcException("EVENT_SEQUENCE_INVALID")
+                lastEventSeq = seq
+            }
+            subscribers.toList()
+        }
+        val event = RemoteRpcEvent(payload.requiredText("event"), payload.value("data"))
+        // 订阅者可能在投递线程直接运行并更新会话投影，不能持有 RPC 锁唤醒它。
+        recipients.forEach { recipient ->
+            val result = recipient.trySend(event)
+            if (result.isFailure && !result.isClosed) throw RemoteRpcException("EVENT_DELIVERY_FAILED")
+        }
+    }
+
     private fun launchHostRequest(id: String, payload: JsonValue.JObject) {
         val requestLifetime = SupervisorJob(lifetime)
         val request = CoroutineScope(worker.coroutineContext + requestLifetime).launch(start = CoroutineStart.LAZY) {
@@ -237,10 +272,12 @@ class RemoteRpcSession(
         Json.canonical(obj("v" to 1, "id" to id, "type" to type,
             "timestamp" to System.currentTimeMillis(), "payload" to payload)).encodeToByteArray()
 
-    private suspend fun sendFrame(bytes: ByteArray) {
+    private suspend fun sendFrame(bytes: ByteArray) = withOpenTransport { transport.send(bytes) }
+
+    private inline fun withOpenTransport(send: () -> Unit) {
         if (synchronized(lock) { closedCode != null }) return
-        try { transport.send(bytes) }
-        catch (failure: Exception) {
+        runCatching(send).onFailure { failure ->
+            if (failure !is Exception) throw failure
             failure.rethrowRemoteFatalOrCancellation()
             runCatching { terminate("TRANSPORT_CLOSED") }.onFailure {
                 it.rethrowRemoteFatalOrCancellation()

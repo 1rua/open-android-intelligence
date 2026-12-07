@@ -49,7 +49,7 @@ internal class RemoteHistoryWindows(
     @Volatile private var expired: String? = null
     private val paged get() = carrier.backend == "harness" || carrier.backend == "codex"
 
-    suspend fun recent(sessionId: String): RemoteHistoryPage = withContext(Dispatchers.Default) {
+    suspend fun recent(sessionId: String, retainHarnessEvidence: Boolean = false): RemoteHistoryPage = withContext(Dispatchers.Default) {
         val first = read(sessionId)
         if (!paged) return@withContext indexLocal(sessionId, first).let { history ->
             history.page.recentSlice(sessionId, history.turns, history.page.records.size.coerceAtMost(HISTORY_PAGE_SIZE))
@@ -66,7 +66,7 @@ internal class RemoteHistoryWindows(
                 indexed = RemoteHistoryTurns(accepted.records)
             }
         }
-        accepted.recentSlice(sessionId, indexed, first.records.size)
+        accepted.recentSlice(sessionId, indexed, first.records.size, retainHarnessEvidence)
     }
 
     suspend fun older(sessionId: String, token: String): RemoteHistoryPage = withContext(Dispatchers.Default) {
@@ -157,7 +157,9 @@ internal class RemoteHistoryWindows(
         return older.copy(revision = through, activeGenerationId = null, activityKnown = false)
     }
 
-    private fun RemoteHistoryPage.recentSlice(sessionId: String, indexed: RemoteHistoryTurns, firstSize: Int): RemoteHistoryPage {
+    private fun RemoteHistoryPage.recentSlice(
+        sessionId: String, indexed: RemoteHistoryTurns, firstSize: Int, retainHarnessEvidence: Boolean = false,
+    ): RemoteHistoryPage {
         val complete = indexed.required(needsPreviousTurn())
         val required = complete ?: indexed.turns.lastOrNull { it.hasUser }
         val first = records.size - firstSize
@@ -167,7 +169,15 @@ internal class RemoteHistoryWindows(
         return window(sessionId, start).copy(
             windowRecentTurnStartId = required?.userId,
             windowEarlierTurnStartIds = candidates.mapNotNull { it.userId },
+            windowHarnessEvidence = croppedHarnessEvidence(start, retainHarnessEvidence),
         )
+    }
+
+    private fun RemoteHistoryPage.croppedHarnessEvidence(start: Int, retain: Boolean): List<JsonValue> {
+        if (!retain || carrier.backend != "harness" || !activityKnown || start == 0) return emptyList()
+        return records.subList(0, start).filter { record ->
+            record.historyEvent().text("type") in harnessEvidenceKinds
+        }
     }
 
     private fun RemoteHistoryPage.window(sessionId: String, start: Int): RemoteHistoryPage {
@@ -200,6 +210,7 @@ internal class RemoteHistoryWindows(
     }
 
     private companion object {
+        val harnessEvidenceKinds = setOf("turn/end", "assistant/message")
         val recoverableSupplementFailures = setOf("CURSOR_EXPIRED", "RPC_TIMEOUT", "TRANSPORT_CLOSED", "REMOTE_CHANNEL_CLOSED")
     }
 }

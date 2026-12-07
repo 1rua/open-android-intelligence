@@ -254,9 +254,7 @@ class WorkbenchController(
     fun setRemoteConversationOnline(online: Boolean) {
         if (closed || retiring || remoteConversationOnline == online) return
         remoteConversationOnline = online
-        update { it }
-        onCommandCatalogConnectivityChanged(online)
-        if (!online) showLocalHistoryOnDisconnect()
+        refreshAfterConnectivityChange(online)
     }
     fun updateRemoteCapabilities(online: Boolean, send: Boolean, delete: Boolean, archive: Boolean,
         rename: Boolean, approvals: Boolean, unarchive: Boolean = false) {
@@ -273,13 +271,7 @@ class WorkbenchController(
         supportsConversationRename = rename
         supportsConversationUnarchive = unarchive
         supportsApprovalCards = approvals
-        update { it }
-        if (wasOnline != online) onCommandCatalogConnectivityChanged(online)
-        if (wasOnline && !online) showLocalHistoryOnDisconnect()
-        if (!wasOnline && online) {
-            onForegrounded()
-            recoverKnownMedia()
-        }
+        refreshAfterConnectivityChange(online, wasOnline, recoverOnConnect = true)
     }
     private val activeWork = WorkbenchActiveWork()
     /** Live sends across every conversation, including work not yet acknowledged by the Gateway. */
@@ -2055,7 +2047,8 @@ class WorkbenchController(
 
     private fun canPublishGeneration(threadId: String, id: String?, snapshot: GenerationSnapshot, authoritative: Boolean): Boolean = when {
         isPreviousTurn(threadId, id) -> false
-        snapshot.state.isTurnProgress() -> !isRetiredProgress(threadId, id)
+        snapshot.state.isActiveTrackedTurn() -> !isRetiredProgress(threadId, id) &&
+            snapshot.state.withStopConnection(remoteConversationOnline) == snapshot.state
         snapshot.state == GenerationState.IDLE && authoritative ->
             snapshot.isIdleFor(threadId) && snapshot != _state.value.generationSnapshot && !keepStateOnIdleSnapshot(threadId)
         else -> true
@@ -2091,7 +2084,9 @@ class WorkbenchController(
         val pending = requestedCancellations[threadId to (id ?: observedTurn(threadId))]
             ?.takeIf { it.factRevision == generationFactRevision }
         pending?.observe(snapshot)
-        val generation = snapshot.observedState(pending, threadId to id in cancelledGenerations)
+        val generation = snapshot.observedState(pending, threadId to id in cancelledGenerations, authoritative).withStopConnection(remoteConversationOnline)
+        if (_state.value.generation == GenerationState.CANCEL_REQUESTED && generation == GenerationState.OUTCOME_UNKNOWN)
+            unconfirmedCancellationRevision = generationFactRevision
         val clients = if (generation.isTurnTerminal()) {
             settleObservedGeneration(threadId, id, generation, snapshot.failure)
         } else emptySet()
@@ -4856,10 +4851,9 @@ class WorkbenchController(
         if (closed) return
         val threadId = activeThreadId ?: return
         val tracker = repository as? GenerationTracker
-        val source = tracker?.generationSnapshot
-        val captured = source?.value
+        val captured = tracker?.generationSnapshot?.value
         if (captured != null && captured.conversationId != threadId) return
-        val id = if (source == null) tracker?.generationId?.value else captured?.generationId
+        val id = tracker.capturedStopId(captured)
         if (id == null || captured?.isIdleOrTerminal() == true) {
             reconcileStopWithoutActiveIdentity(tracker, captured, threadId)
         } else if (canCancelGeneration(threadId, id)) {
@@ -4897,7 +4891,7 @@ class WorkbenchController(
                 }
             } finally {
                 requestedCancellations.remove(key)
-                if (ownsCancellation(target, tracker, pending)) {
+                if (target.ownsResult(closed, activeThreadId, threadEpoch, generationFactRevision, tracker, pending)) {
                     applyCancelResult(target, pending, result ?: CancelGenerationResult(CancelGenerationOutcome.OUTCOME_UNKNOWN),
                         tracker?.generationSnapshot?.value)
                 } else if (activeThreadId == target.threadId) update { it.copy(timeline = Loadable.Ready(renderTimeline(it.pendingBatch))) }
@@ -4905,19 +4899,15 @@ class WorkbenchController(
         }
     }
 
-    private fun ownsCancellation(target: CancellationTarget, tracker: GenerationTracker?, pending: PendingCancellation): Boolean =
-        !closed && activeThreadId == target.threadId && threadEpoch == target.epoch &&
-            generationFactRevision == pending.factRevision && target.stillTrackedBy(tracker)
-
     private fun applyCancelResult(
         target: CancellationTarget, pending: PendingCancellation, result: CancelGenerationResult, snapshot: GenerationSnapshot?,
     ) {
         val threadId = target.threadId
         val id = target.generationId
         val confirmed = threadId to id in cancelledGenerations
-        val outcome = pending.resolve(result.outcome, confirmed)
+        val outcome = pending.resolve(result.outcome, confirmed).withStopConnection(remoteConversationOnline)
         val idle = snapshot.takeIf { remoteConversationOnline && it?.isIdleFor(threadId) == true }
-            .takeIf { outcome == GenerationState.OUTCOME_UNKNOWN }
+            .takeIf { outcome == GenerationState.OUTCOME_UNKNOWN || outcome == GenerationState.CANCEL_REQUESTED }
         val generation = if (idle != null) GenerationState.IDLE else outcome
         unconfirmedCancellationRevision = generationFactRevision.takeIf { outcome == GenerationState.OUTCOME_UNKNOWN }
         val receipt = pending.terminalReceipt
@@ -5583,14 +5573,13 @@ class WorkbenchController(
         val threadId = route.threadId
         if (ignoreRetiredStream(threadId, event.message)) return false
         val rawMessage = withLatestMessageStatus(event.message)
-        val eventThreadId = rawMessage.conversationId?.value
-        if (eventThreadId != null && eventThreadId != threadId) {
+        if (rawMessage.conversationId?.value?.let { it != threadId } == true) {
             refreshThreads()
             return false
         }
         val message = projectLiveUpsert(event, route, rawMessage) ?: return false
         val reply = LiveTimelineMessage(message, message.isFailureDiagnostic())
-        if (!reply.failureDiagnostic) maybeArmCreationGrace(eventThreadId, message)
+        if (!reply.failureDiagnostic) maybeArmCreationGrace(message.conversationId?.value, message)
         if (reply.isUser && startsLegacyTurn(threadId, message)) beginLegacyTurn(threadId)
         val canAdvance = canAdvanceLiveTurn(route, message)
         val match = prepareLiveReply(reply, threadId, canAdvance)
@@ -5677,11 +5666,11 @@ class WorkbenchController(
         if (!reply.isUser && !reply.isAssistant) return
         val message = reply.message
         if (reply.isUser) timelineEvents.removeLocalEchoes(message, authoritativeMessageIds)
-        val ingested = ingestMirroredMessage(route.threadId, message, event.revision, event.presentationOrigin)
+        val ingested = ingestMirroredMessage(route.threadId, message, event.revision, event.presentationOrigin) ?: return
+        event.projectionRetractions.forEach { (id, revision) -> retractMirroredProjection(id, revision) }
         // 首屏动画会按快照处理，失败来源仍以原事件为准。
-        if (openingHistoryEpoch == route.epoch && event.presentationOrigin == StreamPresentationOrigin.LIVE &&
-            ingested != null && ingested.isFailureDiagnostic()
-        ) openingLiveFailureMessageIds += ingested.id
+        val openingLive = openingHistoryEpoch == route.epoch && event.presentationOrigin == StreamPresentationOrigin.LIVE
+        if (openingLive && ingested.isFailureDiagnostic()) openingLiveFailureMessageIds += ingested.id
     }
 
     private suspend fun settleLiveUpsert(
@@ -5832,13 +5821,23 @@ class WorkbenchController(
 
     private fun canReadRemoteHistory(): Boolean = remoteConversationOnline && canReadConversations()
 
-    private fun showLocalHistoryOnDisconnect() {
-        val thread = activeThreadId ?: return
-        if (openingHistoryEpoch != threadEpoch && !historyWindow.initialized) return
-        // 远端游标与仅从磁盘向前读取的边界不同。切到本地时重读边界，正文保留原位置。
-        historyWindow.invalidateBoundary()
-        update { it }
-        reloadTimeline(thread)
+    private fun hasOpenHistoryWindow(): Boolean = openingHistoryEpoch == threadEpoch || historyWindow.initialized
+
+    private fun refreshAfterConnectivityChange(online: Boolean, wasOnline: Boolean = !online, recoverOnConnect: Boolean = false) {
+        val disconnected = wasOnline && !online
+        if (disconnected && _state.value.generation == GenerationState.CANCEL_REQUESTED)
+            unconfirmedCancellationRevision = generationFactRevision
+        // 切换到离线历史时重读镜像边界，保留已展示的正文。
+        val localThread = activeThreadId?.takeIf { disconnected && hasOpenHistoryWindow() }
+        if (localThread != null) historyWindow.invalidateBoundary()
+        update { it.withStopConnection(online) }
+        if (wasOnline == online) return
+        onCommandCatalogConnectivityChanged(online)
+        localThread?.let(::reloadTimeline)
+        if (online && recoverOnConnect) {
+            onForegrounded()
+            recoverKnownMedia()
+        }
     }
 
     private suspend fun readLoggedRemoteHistory(threadId: String, epoch: Long): Result<TimelinePage> {

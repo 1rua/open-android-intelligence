@@ -139,6 +139,8 @@ data class RemoteHistoryPage(
     internal val windowStartReached: Boolean? = null,
     internal val windowRecentTurnStartId: String? = null,
     internal val windowEarlierTurnStartIds: List<String> = emptyList(),
+    /** 前台首屏裁掉的终态和归档候选，仅用于核对已有轮次或流式回复。 */
+    internal val windowHarnessEvidence: List<JsonValue> = emptyList(),
 )
 data class RemoteModelSelection(val key: ModelKey, val effortId: String? = null)
 data class RemoteModelCatalog(val models: List<SessionModelOption>,
