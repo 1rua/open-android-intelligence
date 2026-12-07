@@ -5,6 +5,9 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.unit.IntSize
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** 完整渲染结果缓存键，区分公式、显示模式、字号、前景色与屏幕密度。 */
@@ -32,6 +35,7 @@ sealed interface MathRenderOutcome {
 /** 数学公式渲染边界：默认由窗口级单一复用离屏 WebView 实现，测试可按边界注入替身。 */
 interface MathFormulaRenderer {
     fun cached(key: MarkdownMathRenderKey): MathRenderOutcome?
+    fun isPersisted(key: MarkdownMathRenderKey): Boolean = false
     suspend fun render(request: MathRenderRequest): MathRenderOutcome
 }
 
@@ -48,8 +52,8 @@ internal interface KaTeXOffscreenDriver {
     fun dispose()
 }
 
-private const val DEFAULT_MAX_BITMAP_ENTRIES = 128
-private const val DEFAULT_MAX_BITMAP_BYTES = 12L * 1024L * 1024L
+private const val DEFAULT_MAX_BITMAP_ENTRIES = 256
+private const val DEFAULT_MAX_BITMAP_BYTES = 24L * 1024L * 1024L
 private const val DEFAULT_MAX_UNAVAILABLE_ENTRIES = 64
 private const val MAX_CONSECUTIVE_RENDER_PROCESS_CRASHES = 3
 internal const val RENDER_PROCESS_CRASH_COOLDOWN_MS = 15_000L
@@ -128,6 +132,9 @@ internal class QueuedMathFormulaRenderer(
     private val timeoutMs: Long = DEFAULT_MATH_RENDER_TIMEOUT_MS,
     private val onError: (String, Throwable) -> Unit = { _, _ -> },
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    diskCache: MathFormulaDiskCache? = null,
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    persistScope: CoroutineScope? = null,
 ) : MathFormulaRenderer {
 
     private class PendingEntry(
@@ -138,6 +145,8 @@ internal class QueuedMathFormulaRenderer(
         var cancelDriver: (() -> Unit)? = null,
     )
 
+    private val diskBridge: MathDiskCacheBridge? =
+        diskCache?.let { MathDiskCacheBridge(it, ioDispatcher, persistScope) }
     private val lock = Any()
     private val queue = ArrayDeque<MarkdownMathRenderKey>()
     private val entries = LinkedHashMap<MarkdownMathRenderKey, PendingEntry>()
@@ -151,8 +160,11 @@ internal class QueuedMathFormulaRenderer(
 
     override fun cached(key: MarkdownMathRenderKey): MathRenderOutcome? = cache.get(key)
 
+    override fun isPersisted(key: MarkdownMathRenderKey): Boolean = diskBridge?.isPersisted(key) == true
+
     override suspend fun render(request: MathRenderRequest): MathRenderOutcome {
         cache.get(request.key)?.let { return it }
+        restoreFromDisk(request.key)?.let { return it }
         val entry = enqueueOrJoin(request) ?: return MathRenderOutcome.Unavailable
         return try {
             entry.started.await()
@@ -166,6 +178,12 @@ internal class QueuedMathFormulaRenderer(
         } finally {
             releaseWaiter(entry)
         }
+    }
+
+    private suspend fun restoreFromDisk(key: MarkdownMathRenderKey): MathRenderOutcome.Ready? {
+        val persisted = diskBridge?.readDedup(key) ?: return null
+        cache.putReady(key, persisted.bitmap, persisted.displaySize)
+        return MathRenderOutcome.Ready(persisted.bitmap, persisted.displaySize)
     }
 
     fun dispose() {
@@ -187,6 +205,7 @@ internal class QueuedMathFormulaRenderer(
             entry.result.complete(MathRenderOutcome.Unavailable)
         }
         disposeDriverSafely(driverToDispose, "DRIVER_DISPOSE_FAILED")
+        diskBridge?.closeIfOwned()
     }
 
     private fun enqueueOrJoin(request: MathRenderRequest): PendingEntry? {
@@ -233,6 +252,7 @@ internal class QueuedMathFormulaRenderer(
             onSuccess = { bitmap, size ->
                 synchronized(lock) { consecutiveCrashes = 0 }
                 cache.putReady(entry.request.key, bitmap, size)
+                diskBridge?.persistAsync(entry.request.key, bitmap, size)
                 completeActive(entry, MathRenderOutcome.Ready(bitmap, size))
             },
             onFailure = { permanent ->

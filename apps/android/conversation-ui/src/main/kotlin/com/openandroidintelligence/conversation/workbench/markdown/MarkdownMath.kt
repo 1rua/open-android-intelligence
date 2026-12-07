@@ -219,8 +219,10 @@ fun MarkdownMathBlock(
         MarkdownMathKey(request.key.latex, request.key.displayMode, request.key.fontSizePx)
     }
     val cachedSize = remember(legacyKey) { MarkdownMathSizeCache.size(legacyKey) }
-    val outcome = rememberRenderedMathOutcome(request, enabled = shouldRender, debounceStreaming = isStreaming)
+    val renderer = rememberMathFormulaRenderer()
+    val outcome = rememberRenderedMathOutcome(renderer, request, enabled = shouldRender, debounceStreaming = isStreaming)
     val ready = outcome as? MathRenderOutcome.Ready
+    val restoringFromDisk = shouldRender && outcome == null && renderer.isPersisted(request.key)
     val scrollState = rememberScrollState()
 
     // 外层 BoxWithConstraints 先获取有限视口宽度，避免放入 horizontalScroll 内得到 Infinity。
@@ -242,7 +244,7 @@ fun MarkdownMathBlock(
         ) {
             if (ready != null) {
                 RenderedBlockMathImage(latex, ready, density, viewportWidthDp, scrollState)
-            } else {
+            } else if (!restoringFromDisk) {
                 MarkdownMathFallback(latex = latex, fontSize = fontSize, source = leafSource)
             }
         }
@@ -323,7 +325,8 @@ internal fun rememberInlineMath(
     val density = LocalDensity.current
     val resolvedColor = if (textColor.isSpecified) textColor else MaterialTheme.colorScheme.onSurface
     val request = rememberMathRenderRequest(latex, displayMode = false, fontSize, resolvedColor, density)
-    val outcome = rememberRenderedMathOutcome(request, enabled = true, debounceStreaming = false)
+    val renderer = rememberMathFormulaRenderer()
+    val outcome = rememberRenderedMathOutcome(renderer, request, enabled = true, debounceStreaming = false)
     val ready = outcome as? MathRenderOutcome.Ready ?: return null
     return InlineMathRender(ready.size) { modifier ->
         Image(
@@ -363,14 +366,19 @@ private fun rememberMathRenderRequest(
 }
 
 @Composable
+private fun rememberMathFormulaRenderer(): MathFormulaRenderer {
+    val view = LocalView.current
+    return LocalMathFormulaRenderer.current ?: remember(view) { SharedKaTeXRendererRegistry.forView(view) }
+}
+
+@Composable
 private fun rememberRenderedMathOutcome(
+    renderer: MathFormulaRenderer,
     request: MathRenderRequest,
     enabled: Boolean,
     debounceStreaming: Boolean,
 ): MathRenderOutcome? {
     if (!enabled) return null
-    val view = LocalView.current
-    val renderer = LocalMathFormulaRenderer.current ?: remember(view) { SharedKaTeXRendererRegistry.forView(view) }
     val cached = renderer.cached(request.key)
     var rendered by remember(renderer, request.key) { mutableStateOf(cached) }
     LaunchedEffect(renderer, request, debounceStreaming) {
@@ -379,7 +387,7 @@ private fun rememberRenderedMathOutcome(
             rendered = currentCached
             return@LaunchedEffect
         }
-        if (debounceStreaming) delay(STREAMING_MATH_DEBOUNCE_MS)
+        if (debounceStreaming && !renderer.isPersisted(request.key)) delay(STREAMING_MATH_DEBOUNCE_MS)
         val result = renderer.render(request)
         if (result is MathRenderOutcome.Ready) {
             MarkdownMathSizeCache.record(

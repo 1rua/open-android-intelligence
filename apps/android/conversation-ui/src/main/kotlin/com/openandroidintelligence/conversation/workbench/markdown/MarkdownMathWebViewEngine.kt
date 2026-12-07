@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.workbench
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.util.Log
@@ -11,10 +12,16 @@ import android.widget.FrameLayout
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.IntSize
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import java.io.File
 import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 private const val KATEX_OFFSCREEN_ASSET_BASE = "file:///android_asset/katex/"
+private const val MATH_DISK_CACHE_SUBDIR = "markdown_math_cache/v1"
 private const val FONT_POLL_DELAY_MS = 24L
 private const val MAX_FONT_POLL_ATTEMPTS = 14
 private const val BLANK_RETRY_DELAY_MS = 32L
@@ -28,20 +35,27 @@ private const val MAX_BLANK_CAPTURE_RETRIES = 2
 internal object SharedKaTeXRendererRegistry {
 
     private val processCache = MarkdownMathBitmapCache()
+    private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val byRoot = WeakHashMap<ViewGroup, QueuedMathFormulaRenderer>()
     private val wholeDocumentDrawEnabled = AtomicBoolean(false)
+
+    @Volatile
+    private var diskCache: FileMathFormulaDiskCache? = null
 
     fun forView(view: View): MathFormulaRenderer {
         val root = view.rootView as? ViewGroup
             ?: return UnavailableMathRenderer
         synchronized(byRoot) {
             byRoot[root]?.let { return it }
+            val disk = ensureDiskCacheLocked(root.context)
             val renderer = QueuedMathFormulaRenderer(
                 cache = processCache,
                 driverFactory = { onInvalidated -> createAndroidOffscreenDriver(root, onInvalidated) },
                 onError = { event, failure ->
                     Log.w(KATEX_LOG_TAG, "$event:${failure.javaClass.simpleName}")
                 },
+                diskCache = disk,
+                persistScope = persistScope,
             )
             byRoot[root] = renderer
             attachDisposeOnDetach(root, renderer)
@@ -51,6 +65,23 @@ internal object SharedKaTeXRendererRegistry {
 
     fun clearCache() {
         processCache.clear()
+        diskCache?.clear()
+    }
+
+    private fun ensureDiskCacheLocked(context: Context): FileMathFormulaDiskCache {
+        val existing = diskCache
+        if (existing != null) {
+            if (existing.invalidateIndexIfDirectoryChanged()) {
+                persistScope.launch { existing.warmIndex() }
+            }
+            return existing
+        }
+        val appContext = context.applicationContext ?: context
+        val cacheDir = File(appContext.cacheDir, MATH_DISK_CACHE_SUBDIR)
+        return FileMathFormulaDiskCache(cacheDir).also { created ->
+            diskCache = created
+            persistScope.launch { created.warmIndex() }
+        }
     }
 
     fun disposeAll() {
