@@ -4,6 +4,9 @@ private const val MAX_DETAILS_TAG_LENGTH = 256
 private const val DETAILS_OPEN_PREFIX = "<details"
 private const val SUMMARY_OPEN_PREFIX = "<summary"
 private const val SUMMARY_OPEN_TAG = "<summary>"
+private val DetailsHeadingInterruptRegex = Regex("^#{1,6}\\s+.*")
+private val DetailsThematicBreakInterruptRegex = Regex("^\\s*(?:-{3,}|\\*{3,}|_{3,})\\s*$")
+private val DetailsListInterruptRegex = Regex("^\\s*(?:[-*+]|\\d+[.)])\\s+.*")
 
 /** 文本中的半开区间 `[start, end)`，替代闭区间 `IntRange` 与无语义 `Pair`。 */
 internal data class DetailsTextSpan(
@@ -17,6 +20,39 @@ internal data class DetailsOpenTag(
     val isOpen: Boolean,
 )
 
+/** 惰性共享行索引：在单次折叠扫描内只切分一次行列表，避免多块公式重复复制剩余文本导致 O(N²) 分配。 */
+internal class DetailsLineIndex(text: String) {
+    val lines: List<String>
+    val lineStarts: IntArray
+    val nextLineStarts: IntArray
+
+    init {
+        val lineList = ArrayList<String>()
+        val starts = ArrayList<Int>()
+        val nextStarts = ArrayList<Int>()
+        var cursor = 0
+        while (cursor < text.length) {
+            val end = findDetailsLineEnd(text, cursor)
+            val next = skipDetailsLineBreak(text, end)
+            lineList.add(text.substring(cursor, end))
+            starts.add(cursor)
+            nextStarts.add(next)
+            cursor = next
+        }
+        lines = lineList
+        lineStarts = starts.toIntArray()
+        nextLineStarts = nextStarts.toIntArray()
+    }
+
+    fun matchMathBlockEnd(lineStart: Int, textLength: Int): Int {
+        val lineIdx = java.util.Arrays.binarySearch(lineStarts, lineStart)
+        if (lineIdx < 0 || !startsMathBlockDelimiter(lines[lineIdx])) return -1
+        val parsed = parseMathBlock(lines, lineIdx) ?: return -1
+        val lastConsumed = (parsed.nextLine - 1).coerceAtLeast(lineIdx)
+        return if (lastConsumed < nextLineStarts.size) nextLineStarts[lastConsumed] else textLength
+    }
+}
+
 /** 与行内渲染一致的反斜杠转义判断：连续奇数个 `\` 修饰的字符（如 `` \` ``）按字面字符处理。 */
 internal fun isEscapedByBackslash(text: String, index: Int): Boolean {
     var backslashes = 0
@@ -28,17 +64,15 @@ internal fun isEscapedByBackslash(text: String, index: Int): Boolean {
     return backslashes % 2 == 1
 }
 
-/** 复用 `parseMathBlock` 识别块级公式（`$$...$$` / `\[...\]`）边界，防止公式内标签被折叠扫描截断。 */
-internal fun matchDetailsMathBlockEnd(text: String, lineStart: Int, lineEnd: Int): Int {
+/** 复用惰性行索引与 `parseMathBlock` 识别块级公式边界，防止公式内标签被折叠扫描截断。 */
+internal fun matchDetailsMathBlockEnd(
+    text: String,
+    lineStart: Int,
+    lineEnd: Int,
+    lineIndexProvider: () -> DetailsLineIndex,
+): Int {
     if (!startsMathBlockDelimiter(text.substring(lineStart, lineEnd))) return -1
-    val remainingLines = text.substring(lineStart).lines()
-    val parsed = parseMathBlock(remainingLines, 0) ?: return -1
-    var pos = lineStart
-    repeat(parsed.nextLine) {
-        if (pos >= text.length) return text.length
-        pos = skipDetailsLineBreak(text, findDetailsLineEnd(text, pos))
-    }
-    return pos
+    return lineIndexProvider().matchMathBlockEnd(lineStart, text.length)
 }
 
 /** 快路径判定：全文含 `<details` 或末尾行出现至少 2 字符的 `<details` 前缀（如流式 `<deta`）时才进入扫描。 */
@@ -78,9 +112,19 @@ private fun stopsDetailsCodeSpanAt(text: String, index: Int, allowDeepFenceInden
     val nextLineStart = skipDetailsLineBreak(text, index)
     if (nextLineStart >= text.length) return false
     val nextLineEnd = findDetailsLineEnd(text, nextLineStart)
-    // 空行或新代码围栏起行均结束当前段落，防止未闭合反引号跨过开围栏导致围栏内标签失护
+    // 空行、代码围栏及真正的 Markdown 块级结构中断点均结束当前段落，避免未闭合反引号跨块吞并后续折叠标签
     return isLineBlank(text, nextLineStart, nextLineEnd) ||
-        matchOpeningDetailsCodeFence(text, nextLineStart, nextLineEnd, allowDeepFenceIndent) != null
+        matchOpeningDetailsCodeFence(text, nextLineStart, nextLineEnd, allowDeepFenceIndent) != null ||
+        startsDetailsBlockBoundary(text, nextLineStart, nextLineEnd)
+}
+
+private fun startsDetailsBlockBoundary(text: String, lineStart: Int, lineEnd: Int): Boolean {
+    if (isDetailsBlockquoteLine(text, lineStart, lineEnd)) return true
+    val line = text.substring(lineStart, lineEnd)
+    return DetailsHeadingInterruptRegex.matches(line) ||
+        DetailsThematicBreakInterruptRegex.matches(line) ||
+        DetailsListInterruptRegex.matches(line) ||
+        startsMathBlockDelimiter(line)
 }
 
 private fun isLineBlank(text: String, start: Int, end: Int): Boolean {
@@ -216,7 +260,7 @@ private fun readAttributeValue(raw: String, start: Int): Pair<String, Int> {
         return if (end >= 0) raw.substring(start + 1, end) to (end + 1) else raw.substring(start + 1) to raw.length
     }
     var end = start
-    while (end < raw.length && !raw[end].isWhitespace() && raw[end] != '/') end++
+    while (end < raw.length && !raw[end].isWhitespace()) end++
     return raw.substring(start, end) to end
 }
 
@@ -233,6 +277,15 @@ internal fun matchDetailsTagCloseAt(text: String, start: Int, end: Int, tagName:
 internal fun isDetailsBlockquoteLine(text: String, lineStart: Int, lineEnd: Int): Boolean {
     val index = skipHorizontalWhitespace(text, lineStart, lineEnd)
     return index < lineEnd && text[index] == '>'
+}
+
+/** 判断文本最后一行是否为引用块行（`>`），避免流式剥离误删引用块围栏代码内的半截标签。 */
+internal fun endsOnDetailsBlockquoteLine(text: String): Boolean {
+    val trimmedEnd = text.trimEnd(' ', '\t')
+    if (trimmedEnd.isEmpty()) return false
+    val lastBreak = maxOf(trimmedEnd.lastIndexOf('\n'), trimmedEnd.lastIndexOf('\r'))
+    val lineStart = if (lastBreak >= 0) lastBreak + 1 else 0
+    return isDetailsBlockquoteLine(trimmedEnd, lineStart, trimmedEnd.length)
 }
 
 internal fun skipDetailsIndent(text: String, lineStart: Int, lineEnd: Int, allowDeepIndent: Boolean): Int =

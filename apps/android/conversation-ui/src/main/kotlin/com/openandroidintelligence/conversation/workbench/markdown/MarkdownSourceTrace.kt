@@ -74,6 +74,7 @@ internal data class MarkdownBlockSource(
     val source: MarkdownSourceText,
     val leaves: List<MarkdownSourceText>,
     val closed: Boolean = true,
+    val trimsFollowingText: Boolean = false,
 )
 
 internal class MarkdownParseTrace {
@@ -84,8 +85,9 @@ internal class MarkdownParseTrace {
         source: MarkdownSourceText?,
         leaves: List<MarkdownSourceText> = source?.let(::listOf).orEmpty(),
         closed: Boolean = true,
+        trimsFollowingText: Boolean = false,
     ): TimelineBlock {
-        if (source != null) blocks[block] = MarkdownBlockSource(source, leaves, closed)
+        if (source != null) blocks[block] = MarkdownBlockSource(source, leaves, closed, trimsFollowingText)
         return block
     }
 }
@@ -159,15 +161,13 @@ class StreamingMarkdownCache {
         narrative: Boolean,
         trace: MarkdownParseTrace,
     ): List<TimelineBlock> {
-        // 仅当紧邻尾段的前置块（Thought/ToolCall）在原解析器中对剩余文本执行 trim 时才沿用，避免更早代码块抹掉尾段缩进。
+        // 仅当紧邻尾段的前置块在来源路径中显式对后续原文执行过 trim（如 XML <think>/<tool_call>）时沿用，避免围栏工具块抹掉缩进。
         val suffix = MarkdownSourceText.original(text.substring(prefixEnd), prefixEnd)
-        val tailSource = if (prefix.lastOrNull()?.let(::trimsFollowingText) == true) suffix.trim() else suffix
+        val trimsTail = prefix.lastOrNull()?.let { trace.blocks[it]?.trimsFollowingText } == true
+        val tailSource = if (trimsTail) suffix.trim() else suffix
         if (tailSource.text.isEmpty() && prefix.isNotEmpty()) return emptyList()
         return MarkdownParser.parseTraced(tailSource.text, trace, tailSource.start, narrative, allowEmpty = prefix.isNotEmpty())
     }
-
-    private fun trimsFollowingText(block: TimelineBlock): Boolean =
-        block is TimelineBlock.ThoughtBlock || block is TimelineBlock.ToolCallBlock
 
     private fun computeClosedThroughOffset(
         text: String,

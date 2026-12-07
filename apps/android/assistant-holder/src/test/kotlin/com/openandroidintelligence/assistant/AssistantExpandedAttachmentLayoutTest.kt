@@ -11,11 +11,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.composer.UnifiedComposerTags
 import com.openandroidintelligence.conversation.voice.ActiveVoiceRecording
@@ -276,5 +278,46 @@ class AssistantExpandedAttachmentLayoutTest {
         compose.onNodeWithText("voice_doc.png").assertIsDisplayed()
         compose.onNodeWithContentDescription("移除附件：voice_doc.png").performClick()
         assertEquals(listOf("rec-att"), removed)
+    }
+
+    @Test
+    fun expandedPanelPreservesAttachmentStripHorizontalScrollWhenEnteringRecording() {
+        val manyAttachments = (1..12).map { sampleAttachment("att-$it", "doc_$it.png") }
+        var recording by mutableStateOf<ActiveVoiceRecording?>(null)
+        val controller = AssistantSessionUiController()
+        compose.setContent {
+            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = true)) {
+                MaterialTheme {
+                    Box(Modifier.size(360.dp, 640.dp)) {
+                        AssistantSessionRoot(
+                            draft = "",
+                            onDraftChange = {},
+                            enabled = true,
+                            isGenerating = false,
+                            isStopping = false,
+                            hasUnknownOutcome = false,
+                            onSend = { true },
+                            onStop = {},
+                            onExit = {},
+                            controller = controller,
+                            timeline = listOf(assistantUserEntry("u1", "多附件滚动测试")),
+                            attachments = manyAttachments,
+                            recording = recording,
+                        )
+                    }
+                }
+            }
+        }
+        compose.runOnIdle { controller.dispatch(AssistantUiEvent.SendRequested(accepted = true)) }
+        compose.waitForIdle()
+
+        // 横向滚动到最后一个附件，再切入录音模式：最后一份附件必须仍在可视区内而非跳回开头
+        compose.onNodeWithTag(AssistantCompactBarTags.ATTACHMENTS).performScrollToNode(hasText("doc_12.png"))
+        compose.waitForIdle()
+        compose.onNodeWithText("doc_12.png").assertIsDisplayed()
+
+        compose.runOnIdle { recording = ActiveVoiceRecording(elapsedMs = 1_000L, level = 0.5f) }
+        compose.waitForIdle()
+        compose.onNodeWithText("doc_12.png").assertIsDisplayed()
     }
 }

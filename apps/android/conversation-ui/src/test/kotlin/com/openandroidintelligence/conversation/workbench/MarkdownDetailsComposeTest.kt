@@ -335,4 +335,61 @@ class MarkdownDetailsComposeTest {
         compose.onNodeWithText("乙正文").assertIsDisplayed()
         compose.onNodeWithText("甲正文").assertDoesNotExist()
     }
+
+    @Test
+    fun nestedPathEncodingAndBlockquoteDetailsKeepIndependentStateAcrossPrefaceEdits() {
+        var markdown by mutableStateOf(
+            """
+            <details open>
+            <summary>A</summary>
+            <details>
+            <summary>B</summary>
+            子卡B正文
+            </details>
+            </details>
+
+            <details>
+            <summary>A#0/d/s:B</summary>
+            伪冲突顶层卡正文
+            </details>
+
+            > <details>
+            > <summary>引用甲</summary>
+            > 引用甲正文
+            > </details>
+            >
+            > <details>
+            > <summary>引用乙</summary>
+            > 引用乙正文
+            > </details>
+            """.trimIndent(),
+        )
+        compose.setContent {
+            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(reduceMotion = true)) {
+                MaterialTheme {
+                    MarkdownDocumentView(blocks = MarkdownParser.parse(markdown), isStreaming = false)
+                }
+            }
+        }
+
+        // 点击 A 下的子卡 B，不得误展开标题含路径分隔符的顶层卡 A#0/d/s:B
+        compose.onNodeWithText("B").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("子卡B正文").assertIsDisplayed()
+        compose.onNodeWithText("伪冲突顶层卡正文").assertDoesNotExist()
+
+        // 在引用内仅展开「引用乙」，随后在引用开头补入前言，状态不得串位到「引用甲」
+        compose.onNodeWithText("引用乙").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("引用乙正文").assertIsDisplayed()
+        compose.onNodeWithText("引用甲正文").assertDoesNotExist()
+
+        compose.runOnIdle {
+            markdown = markdown.replace("> <details>\n> <summary>引用甲</summary>", "> 引用前言\n>\n> <details>\n> <summary>引用甲</summary>")
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("引用前言").assertIsDisplayed()
+        compose.onNodeWithText("引用乙正文").assertIsDisplayed()
+        compose.onNodeWithText("引用甲正文").assertDoesNotExist()
+    }
 }

@@ -5,10 +5,13 @@ internal const val MAX_DETAILS_DEPTH = 8
 
 private const val DETAILS_CLOSE_TAG = "</details>"
 private const val SUMMARY_CLOSE_TAG = "</summary>"
+private const val MAX_DETAILS_INLINE_MATH_LENGTH = 2048
 
 internal sealed interface DetailsTopSegment {
     data class Raw(val text: String, val source: MarkdownSourceText?) : DetailsTopSegment
     data class Details(
+        val rawStart: Int,
+        val rawEnd: Int,
         val summary: String?,
         val summarySource: MarkdownSourceText?,
         val body: String,
@@ -103,6 +106,7 @@ internal fun splitTopLevelDetails(
     var rawStart = 0
     var activeFence: DetailsFenceState? = null
     var foundDetails = false
+    val lazyLineIndex = lazy(LazyThreadSafetyMode.NONE) { DetailsLineIndex(text) }
 
     while (cursor < text.length) {
         val lineEnd = findDetailsLineEnd(text, cursor)
@@ -112,7 +116,7 @@ internal fun splitTopLevelDetails(
             cursor = skipDetailsLineBreak(text, lineEnd)
             continue
         }
-        val mathEnd = matchDetailsMathBlockEnd(text, cursor, lineEnd)
+        val mathEnd = matchDetailsMathBlockEnd(text, cursor, lineEnd) { lazyLineIndex.value }
         if (mathEnd >= 0) {
             cursor = mathEnd
             continue
@@ -124,7 +128,7 @@ internal fun splitTopLevelDetails(
         }
         foundDetails = true
         appendRawRangeIfNonEmpty(segments, text, source, rawStart, cursor)
-        val match = findMatchingDetailsClose(text, openTag.end)
+        val match = findMatchingDetailsClose(text, openTag.end) { lazyLineIndex.value }
         segments.add(buildDetailsSegment(text, source, openTag, match))
         cursor = match.closeEnd
         rawStart = cursor
@@ -208,13 +212,15 @@ private fun buildDetailsSegment(
 ): DetailsTopSegment.Details {
     var innerText = text.substring(openTag.end, match.innerEnd)
     var innerSource = source?.slice(openTag.end, match.innerEnd)
-    if (!match.isComplete && !match.endedInsideFence) {
+    if (!match.isComplete && !match.endedInsideFence && !endsOnDetailsBlockquoteLine(innerText)) {
         val cleaned = stripTrailingPartialTag(innerText, innerSource, DETAILS_CLOSE_TAG, allowSingleAngleOnOwnLine = true)
         innerText = cleaned.first
         innerSource = cleaned.second
     }
     val extracted = extractDetailsSummaryAndBody(innerText, innerSource, match.isComplete)
     return DetailsTopSegment.Details(
+        rawStart = openTag.start,
+        rawEnd = match.closeEnd,
         summary = extracted.summary,
         summarySource = extracted.summarySource,
         body = extracted.body,
@@ -225,7 +231,11 @@ private fun buildDetailsSegment(
     )
 }
 
-private fun findMatchingDetailsClose(text: String, start: Int): DetailsBodyMatch {
+private fun findMatchingDetailsClose(
+    text: String,
+    start: Int,
+    lineIndexProvider: () -> DetailsLineIndex,
+): DetailsBodyMatch {
     var depth = 1
     var pos = start
     var activeFence: DetailsFenceState? = null
@@ -243,7 +253,7 @@ private fun findMatchingDetailsClose(text: String, start: Int): DetailsBodyMatch
                 pos = nextLineStart
                 continue
             }
-            val skippedContainerEnd = skipDetailsProtectedContainerLine(text, pos, lineEnd, nextLineStart)
+            val skippedContainerEnd = skipDetailsProtectedContainerLine(text, pos, lineEnd, nextLineStart, lineIndexProvider)
             if (skippedContainerEnd >= 0) {
                 pos = skippedContainerEnd
                 allowOpenHere = false
@@ -276,17 +286,16 @@ private fun scanDetailsLineTags(
     var index = nextDetailsScanIndex(text, start, lineEnd, allowOpen)
 
     while (index < lineEnd) {
-        val ch = text[index]
-        if (ch == '`' && !isEscapedByBackslash(text, index)) {
-            val afterSpan = skipBoundedDetailsCodeSpan(text, index, allowDeepFenceIndent = true)
-            if (afterSpan > lineEnd) {
-                return DetailsLineScanResult(afterSpan, atLineStart = text[afterSpan - 1] == '\n', depth = depth)
+        val skipped = skipDetailsNonTagSpan(text, index, lineEnd)
+        if (skipped > index) {
+            if (skipped > lineEnd) {
+                return DetailsLineScanResult(skipped, atLineStart = text[skipped - 1] == '\n', depth = depth)
             }
-            index = afterSpan
+            index = skipped
             allowOpen = false
             continue
         }
-        val tagStep = if (ch == '<') tryStepDetailsAngleTag(text, index, lineEnd, allowOpen, depth) else null
+        val tagStep = if (text[index] == '<') tryStepDetailsAngleTag(text, index, lineEnd, allowOpen, depth) else null
         if (tagStep != null) {
             tagStep.matchedClose?.let { close ->
                 return DetailsLineScanResult(close.end, atLineStart = false, depth = 0, matchedClose = close)
@@ -302,9 +311,28 @@ private fun scanDetailsLineTags(
     return DetailsLineScanResult(skipDetailsLineBreak(text, lineEnd), atLineStart = true, depth = depth)
 }
 
-private fun skipDetailsProtectedContainerLine(text: String, pos: Int, lineEnd: Int, nextLineStart: Int): Int {
+private fun skipDetailsNonTagSpan(text: String, index: Int, lineEnd: Int): Int {
+    if (text[index] == '`' && !isEscapedByBackslash(text, index)) {
+        return skipBoundedDetailsCodeSpan(text, index, allowDeepFenceIndent = true)
+    }
+    return skipDetailsInlineMath(text, index, lineEnd)
+}
+
+private fun skipDetailsInlineMath(text: String, index: Int, lineEnd: Int): Int {
+    val ch = text[index]
+    if ((ch != '\\' && ch != '$') || isEscapedByBackslash(text, index)) return index
+    return parseInlineMathSpan(text, index, lineEnd, MAX_DETAILS_INLINE_MATH_LENGTH)?.nextIndex ?: index
+}
+
+private fun skipDetailsProtectedContainerLine(
+    text: String,
+    pos: Int,
+    lineEnd: Int,
+    nextLineStart: Int,
+    lineIndexProvider: () -> DetailsLineIndex,
+): Int {
     // 块级公式与引用块属于内部独立容器，其内部的 `</details>` 不得提前闭合外层折叠卡
-    val mathEnd = matchDetailsMathBlockEnd(text, pos, lineEnd)
+    val mathEnd = matchDetailsMathBlockEnd(text, pos, lineEnd, lineIndexProvider)
     if (mathEnd >= 0) return mathEnd
     return if (isDetailsBlockquoteLine(text, pos, lineEnd)) nextLineStart else -1
 }

@@ -220,17 +220,14 @@ fun MarkdownBlockquoteView(
             LocalMarkdownQuoteDepth provides depth + 1,
             LocalContentColor provides MaterialTheme.colorScheme.onSurfaceVariant,
         ) {
-            Column(
+            MarkdownBlockColumn(
+                blocks = block.blocks,
+                isStreaming = isStreaming,
+                colors = colors,
+                pathPrefix = "${LocalMarkdownBlockPath.current}/q",
+                compact = true,
                 modifier = Modifier.weight(1f, fill = false),
-                verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
-            ) {
-                val parentPath = LocalMarkdownBlockPath.current
-                block.blocks.forEachIndexed { index, child ->
-                    CompositionLocalProvider(LocalMarkdownBlockPath provides "$parentPath/q$index") {
-                        MarkdownBlockView(child, isStreaming && index == block.blocks.lastIndex, colors)
-                    }
-                }
-            }
+            )
         }
     }
 }

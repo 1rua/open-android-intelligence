@@ -1,9 +1,10 @@
 package com.openandroidintelligence.conversation.workbench
 
-/** CommonMark 代码围栏状态：同时记录围栏字符（`` ` `` 或 `~`）与长度，闭合须同字符且不少于开围栏长度。 */
+/** CommonMark 代码围栏状态：同时记录围栏字符（`` ` `` 或 `~`）、长度与开围栏缩进，闭合须同字符且缩进不超过开围栏 + 3。 */
 internal data class DetailsFenceState(
     val marker: Char,
     val length: Int,
+    val openIndent: Int = 0,
 )
 
 /** 统一围栏代码块扫描结果，供折叠块预扫描与代码块 AST 构造共用同一套围栏规则。 */
@@ -34,10 +35,10 @@ internal fun matchOpeningDetailsCodeFence(
             if (text[cursor] == '`') return null
         }
     }
-    return DetailsFenceState(marker, run)
+    return DetailsFenceState(marker, run, openIndent = index - lineStart)
 }
 
-/** 判断当前行是否为与 [activeFence] 匹配的闭合围栏行（同字符、长度不少于开围栏、尾随仅空白）。 */
+/** 判断当前行是否为与 [activeFence] 匹配的闭合围栏行（同字符、缩进不超过开围栏 + 3、长度不少于开围栏、尾随仅空白）。 */
 internal fun isClosingDetailsCodeFence(
     text: String,
     lineStart: Int,
@@ -45,7 +46,10 @@ internal fun isClosingDetailsCodeFence(
     activeFence: DetailsFenceState,
     allowDeepIndent: Boolean = false,
 ): Boolean {
-    val index = skipDetailsIndent(text, lineStart, lineEnd, allowDeepIndent)
+    val index = skipHorizontalWhitespace(text, lineStart, lineEnd)
+    val closeIndent = index - lineStart
+    val maxAllowedIndent = if (allowDeepIndent) activeFence.openIndent + 3 else 3
+    if (closeIndent > maxAllowedIndent) return false
     val run = countCharRun(text, index, lineEnd, activeFence.marker)
     if (run < activeFence.length) return false
     for (cursor in (index + run) until lineEnd) {
@@ -110,4 +114,46 @@ internal fun countCharRun(text: String, start: Int, limit: Int, target: Char): I
     var count = 0
     while (start + count < limit && text[start + count] == target) count++
     return count
+}
+
+/**
+ * 收集顶层受保护的围栏代码块与 `<details>` 区间，防止 `<think>` / `<tool_call>` 正则
+ * 提前切碎代码块或折叠区内部的示例代码。
+ */
+internal fun findProtectedExecutionRanges(text: String): List<DetailsTextSpan> {
+    val hasFence = text.contains("```") || text.contains("~~~")
+    val hasDetails = mayContainDetailsCandidate(text)
+    if (!hasFence && !hasDetails) return emptyList()
+    val ranges = mutableListOf<DetailsTextSpan>()
+    if (hasFence) {
+        findSharedFencedCodeBlocks(text).forEach { fence ->
+            ranges.add(DetailsTextSpan(fence.blockStart, fence.blockEnd))
+        }
+    }
+    if (hasDetails) {
+        splitTopLevelDetails(text, source = null, allowDeepIndent = false)?.forEach { segment ->
+            if (segment is DetailsTopSegment.Details) {
+                ranges.add(DetailsTextSpan(segment.rawStart, segment.rawEnd))
+            }
+        }
+    }
+    return ranges
+}
+
+internal fun isOffsetInProtectedRanges(offset: Int, ranges: List<DetailsTextSpan>): Boolean =
+    ranges.any { offset >= it.start && offset < it.end }
+
+internal fun findUnprotectedMatch(
+    regex: Regex,
+    text: String,
+    startIndex: Int,
+    protectedRanges: List<DetailsTextSpan>,
+): MatchResult? {
+    var cursor = startIndex
+    while (cursor < text.length) {
+        val match = regex.find(text, startIndex = cursor) ?: return null
+        if (!isOffsetInProtectedRanges(match.range.first, protectedRanges)) return match
+        cursor = match.range.first + 1
+    }
+    return null
 }

@@ -247,12 +247,28 @@ private fun resolveStableBlockPaths(blocks: List<TimelineBlock>, pathPrefix: Str
                 val summary = child.summary?.trim().orEmpty()
                 val occurrence = summaryCounts.getOrDefault(summary, 0)
                 summaryCounts[summary] = occurrence + 1
-                "$pathPrefix/s:$summary#$occurrence"
+                "$pathPrefix/s:${encodeDetailsPathSegment(summary)}#$occurrence"
             }
             is TimelineBlock.Blockquote -> "$pathPrefix/q${quoteCount++}"
             else -> "$pathPrefix/$index"
         }
     }
+}
+
+/** 对折叠标题片段做可逆百分号编码，保证任意含 `/`、`#`、`:`、`%` 的标题均无法与嵌套路径冲突。 */
+private fun encodeDetailsPathSegment(segment: String): String {
+    if (segment.isEmpty()) return ""
+    val out = StringBuilder(segment.length + 8)
+    for (ch in segment) {
+        when (ch) {
+            '%' -> out.append("%25")
+            '/' -> out.append("%2F")
+            '#' -> out.append("%23")
+            ':' -> out.append("%3A")
+            else -> out.append(ch)
+        }
+    }
+    return out.toString()
 }
 
 private fun reconcileStreamingDetailsSlots(

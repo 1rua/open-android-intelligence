@@ -87,6 +87,7 @@ internal fun UnifiedComposerInputCard(
     containerShape: Shape,
     containerColor: Color,
     modifier: Modifier = Modifier,
+    wrapInSurface: Boolean = true,
 ) {
     val reduced = LocalMotionPolicy.current.isReduced
     val borderColorState = animateColorAsState(
@@ -95,18 +96,12 @@ internal fun UnifiedComposerInputCard(
         label = "unified-composer-focus-border",
     )
     val sizeSpec = if (expanded) MotionSpecs.expand<IntSize>(reduced) else MotionSpecs.collapse<IntSize>(reduced)
+    val cardModifier = modifier
+        .animateContentSize(sizeSpec)
+        .composerFocusBorder(appearance.showFocusBorder, borderColorState)
+        .semantics { if (expanded) stateDescription = labels.expandedDesc }
 
-    Surface(
-        shape = containerShape,
-        color = containerColor,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        border = appearance.borderStroke,
-        modifier = modifier
-            .animateContentSize(sizeSpec)
-            .composerFocusBorder(appearance.showFocusBorder, borderColorState)
-            .semantics { if (expanded) stateDescription = labels.expandedDesc }
-            .testTag(UnifiedComposerTags.CONTAINER),
-    ) {
+    val innerContent: @Composable () -> Unit = {
         Column(modifier = Modifier.fillMaxWidth()) {
             cardTopSlot?.invoke()
             UnifiedComposerCardLayout(
@@ -125,6 +120,19 @@ internal fun UnifiedComposerInputCard(
                 onSubmitDraft = onSubmitDraft,
             )
         }
+    }
+
+    if (wrapInSurface) {
+        Surface(
+            shape = containerShape,
+            color = containerColor,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            border = appearance.borderStroke,
+            modifier = cardModifier.testTag(UnifiedComposerTags.CONTAINER),
+            content = innerContent,
+        )
+    } else {
+        Box(modifier = cardModifier) { innerContent() }
     }
 }
 

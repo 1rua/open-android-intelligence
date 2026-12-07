@@ -82,35 +82,119 @@ fun UnifiedComposer(
 
     Column(modifier = modifier.fillMaxWidth().then(composerInsetModifier(appearance))) {
         topSlot?.invoke()
-        AnimatedContent(
-            targetState = state.recording,
-            contentKey = { it != null },
-            contentAlignment = Alignment.BottomCenter,
-            transitionSpec = { fadeIn(MotionSpecs.fade(reduced)) togetherWith fadeOut(MotionSpecs.fade(reduced)) },
-            label = "unified-composer-recording-mode",
-        ) { activeRecording ->
-            ProvideSharedVisibilityScope {
-                val sharedBounds = if (appearance.useSharedBounds) {
-                    Modifier.m3SharedBounds(SharedTransitionKeys.composerContainer(), clipShape = containerShape)
-                } else {
-                    Modifier
-                }
+        if (cardTopSlot != null) {
+            val sharedBounds = composerSharedBoundsModifier(appearance, containerShape)
+            UnifiedComposerEmbeddedCardHost(
+                state, callbacks, appearance, editorBinding, labels, expanded, focused,
+                { focused = it }, actionState, cardTopSlot, extraLeadingActions,
+                { selectorMenuOpen = it }, containerShape, containerColor, reduced, sharedBounds,
+            )
+        } else {
+            UnifiedComposerStandardHost(
+                state, callbacks, appearance, editorBinding, labels, expanded, focused,
+                { focused = it }, actionState, extraLeadingActions, { selectorMenuOpen = it },
+                containerShape, containerColor, reduced,
+            )
+        }
+        if (appearance.showGenerationStatus) bottomSlot?.invoke()
+    }
+}
+
+@OptIn(ExperimentalSharedTransitionApi::class)
+@Composable
+private fun composerSharedBoundsModifier(appearance: UnifiedComposerAppearance, containerShape: Shape): Modifier =
+    if (appearance.useSharedBounds) {
+        Modifier.m3SharedBounds(SharedTransitionKeys.composerContainer(), clipShape = containerShape)
+    } else {
+        Modifier
+    }
+
+@OptIn(ExperimentalFoundationApi::class, ExperimentalSharedTransitionApi::class)
+@Composable
+private fun UnifiedComposerStandardHost(
+    state: UnifiedComposerState, callbacks: UnifiedComposerCallbacks, appearance: UnifiedComposerAppearance,
+    editorBinding: SyncedComposerEditor, labels: ComposerResolvedLabels, expanded: Boolean, focused: Boolean,
+    onFocusChange: (Boolean) -> Unit, actionState: ComposerActionState,
+    extraLeadingActions: (@Composable RowScope.() -> Unit)?, onSelectorMenuVisibilityChanged: (Boolean) -> Unit,
+    containerShape: Shape, containerColor: Color, reduced: Boolean,
+) {
+    AnimatedContent(
+        targetState = state.recording,
+        contentKey = { it != null },
+        contentAlignment = Alignment.BottomCenter,
+        transitionSpec = { fadeIn(MotionSpecs.fade(reduced)) togetherWith fadeOut(MotionSpecs.fade(reduced)) },
+        label = "unified-composer-recording-mode",
+    ) { activeRecording ->
+        ProvideSharedVisibilityScope {
+            val sharedBounds = composerSharedBoundsModifier(appearance, containerShape)
+            if (activeRecording != null) {
+                UnifiedComposerRecordingControls(
+                    activeRecording, state.enabled, appearance, labels.attachDesc, callbacks, sharedBounds,
+                )
+            } else {
+                UnifiedComposerInputCard(
+                    editorBinding.editor, state.editorKey, editorBinding.inputTransformation, labels, expanded,
+                    focused, onFocusChange, state, callbacks, appearance, actionState, cardTopSlot = null,
+                    extraLeadingActions, onSelectorMenuVisibilityChanged, editorBinding.submitDraft, containerShape,
+                    containerColor, Modifier.fillMaxWidth().then(sharedBounds),
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun UnifiedComposerEmbeddedCardHost(
+    state: UnifiedComposerState,
+    callbacks: UnifiedComposerCallbacks,
+    appearance: UnifiedComposerAppearance,
+    editorBinding: SyncedComposerEditor,
+    labels: ComposerResolvedLabels,
+    expanded: Boolean,
+    focused: Boolean,
+    onFocusChange: (Boolean) -> Unit,
+    actionState: ComposerActionState,
+    cardTopSlot: @Composable () -> Unit,
+    extraLeadingActions: (@Composable RowScope.() -> Unit)?,
+    onSelectorMenuVisibilityChanged: (Boolean) -> Unit,
+    containerShape: Shape,
+    containerColor: Color,
+    reduced: Boolean,
+    sharedBounds: Modifier,
+) {
+    // 展开态下将卡片容器与顶部附件槽提升到录音/文本切换之外，既保持零缝隙连续背景，也完整保留附件条横向滚动位置。
+    Surface(
+        shape = containerShape,
+        color = containerColor,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = appearance.borderStroke,
+        modifier = Modifier.fillMaxWidth().then(sharedBounds).testTag(UnifiedComposerTags.CONTAINER),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            cardTopSlot()
+            AnimatedContent(
+                targetState = state.recording,
+                contentKey = { it != null },
+                contentAlignment = Alignment.BottomCenter,
+                transitionSpec = { fadeIn(MotionSpecs.fade(reduced)) togetherWith fadeOut(MotionSpecs.fade(reduced)) },
+                label = "unified-composer-embedded-recording-mode",
+            ) { activeRecording ->
                 if (activeRecording != null) {
-                    UnifiedComposerRecordingHost(
+                    UnifiedComposerRecordingControls(
                         activeRecording, state.enabled, appearance, labels.attachDesc, callbacks,
-                        cardTopSlot, containerShape, containerColor, sharedBounds,
+                        Modifier.fillMaxWidth().padding(horizontal = Dimensions.SpaceSmall, vertical = Dimensions.SpaceTiny),
                     )
                 } else {
                     UnifiedComposerInputCard(
                         editorBinding.editor, state.editorKey, editorBinding.inputTransformation, labels, expanded,
-                        focused, { focused = it }, state, callbacks, appearance, actionState, cardTopSlot,
-                        extraLeadingActions, { selectorMenuOpen = it }, editorBinding.submitDraft, containerShape,
-                        containerColor, Modifier.fillMaxWidth().then(sharedBounds),
+                        focused, onFocusChange, state, callbacks, appearance, actionState, cardTopSlot = null,
+                        extraLeadingActions, onSelectorMenuVisibilityChanged, editorBinding.submitDraft, containerShape,
+                        containerColor, Modifier.fillMaxWidth(), wrapInSurface = false,
                     )
                 }
             }
         }
-        if (appearance.showGenerationStatus) bottomSlot?.invoke()
     }
 }
 
@@ -310,40 +394,6 @@ private fun rememberComposerLabels(
     inputDesc = state.inputContentDescription ?: stringResource(UiR.string.composer_input_cd),
     expandedDesc = state.expandedStateDescription ?: stringResource(UiR.string.composer_expanded_state_desc),
 )
-
-@Composable
-private fun UnifiedComposerRecordingHost(
-    recording: ActiveVoiceRecording,
-    enabled: Boolean,
-    appearance: UnifiedComposerAppearance,
-    attachDesc: String,
-    callbacks: UnifiedComposerCallbacks,
-    cardTopSlot: (@Composable () -> Unit)?,
-    containerShape: Shape,
-    containerColor: Color,
-    sharedBounds: Modifier,
-) {
-    if (cardTopSlot != null) {
-        // 展开态录音分支与文本分支共享输入栏卡片表面与顶部附件槽，确保录音期间仍可查看/移除待发附件且无缝衔接。
-        Surface(
-            shape = containerShape,
-            color = containerColor,
-            contentColor = MaterialTheme.colorScheme.onSurface,
-            border = appearance.borderStroke,
-            modifier = Modifier.fillMaxWidth().then(sharedBounds).testTag(UnifiedComposerTags.CONTAINER),
-        ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                cardTopSlot()
-                UnifiedComposerRecordingControls(
-                    recording, enabled, appearance, attachDesc, callbacks,
-                    Modifier.fillMaxWidth().padding(horizontal = Dimensions.SpaceSmall, vertical = Dimensions.SpaceTiny),
-                )
-            }
-        }
-    } else {
-        UnifiedComposerRecordingControls(recording, enabled, appearance, attachDesc, callbacks, sharedBounds)
-    }
-}
 
 @Composable
 private fun UnifiedComposerRecordingControls(

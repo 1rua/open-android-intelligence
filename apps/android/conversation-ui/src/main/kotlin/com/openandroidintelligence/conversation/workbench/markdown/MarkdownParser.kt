@@ -79,55 +79,54 @@ private const val MaxBlockquoteDepth = 8
     }
 
     private fun parseThoughtBlocks(
-        text: String,
-        trace: MarkdownParseTrace? = null,
-        source: MarkdownSourceText? = null,
-        allowEmpty: Boolean = false,
+        text: String, trace: MarkdownParseTrace? = null, source: MarkdownSourceText? = null, allowEmpty: Boolean = false,
     ): List<TimelineBlock> {
         if (!text.contains("<think", ignoreCase = true)) {
             return parseContentWithXmlToolCalls(text, trace, source).ifEmpty {
-                if (allowEmpty) emptyList() else listOf(record(trace, TimelineBlock.Paragraph(text), source))
+                fallbackBlocks(text, trace, source, allowEmpty)
             }
         }
-
+        val protectedRanges = findProtectedExecutionRanges(text)
         val blocks = mutableListOf<TimelineBlock>()
         var currentIndex = 0
-
         while (currentIndex < text.length) {
-            val startMatch = thinkStartRegex.find(text, startIndex = currentIndex)
+            val startMatch = findUnprotectedMatch(thinkStartRegex, text, currentIndex, protectedRanges)
             if (startMatch == null) {
-                val remaining = text.substring(currentIndex).trim()
-                if (remaining.isNotEmpty()) {
-                    blocks.addAll(parseContentWithXmlToolCalls(remaining, trace, source?.slice(currentIndex)?.trim()))
-                }
+                appendNonThoughtSegment(blocks, text, currentIndex, text.length, trace, source)
                 break
             }
-
             if (startMatch.range.first > currentIndex) {
-                val before = text.substring(currentIndex, startMatch.range.first).trim()
-                if (before.isNotEmpty()) {
-                    blocks.addAll(parseContentWithXmlToolCalls(before, trace, source?.slice(currentIndex, startMatch.range.first)?.trim()))
-                }
+                appendNonThoughtSegment(blocks, text, currentIndex, startMatch.range.first, trace, source)
             }
-
-            val endMatch = thinkEndRegex.find(text, startIndex = startMatch.range.last + 1)
-            if (endMatch != null) {
-                val thought = text.substring(startMatch.range.last + 1, endMatch.range.first).trim()
-                blocks.add(record(trace, TimelineBlock.ThoughtBlock(thought = thought, isComplete = true),
-                    source?.slice(startMatch.range.first, endMatch.range.last + 1),
-                    source?.slice(startMatch.range.last + 1, endMatch.range.first)?.trim()?.let(::listOf).orEmpty()))
-                currentIndex = endMatch.range.last + 1
-            } else {
-                val thought = text.substring(startMatch.range.last + 1).trim()
-                blocks.add(record(trace, TimelineBlock.ThoughtBlock(thought = thought, isComplete = false),
-                    source?.slice(startMatch.range.first),
-                    source?.slice(startMatch.range.last + 1)?.trim()?.let(::listOf).orEmpty(), closed = false))
-                currentIndex = text.length
-            }
+            currentIndex = appendMatchedThoughtBlock(blocks, text, startMatch, trace, source)
         }
-
-        return blocks.ifEmpty { if (allowEmpty) emptyList() else listOf(record(trace, TimelineBlock.Paragraph(text), source)) }
+        return blocks.ifEmpty { fallbackBlocks(text, trace, source, allowEmpty) }
     }
+
+    private fun appendNonThoughtSegment(
+        blocks: MutableList<TimelineBlock>, text: String, start: Int, end: Int, trace: MarkdownParseTrace?, source: MarkdownSourceText?,
+    ) {
+        val raw = if (start == 0 && end == text.length) text else text.substring(start, end).trim()
+        val segSource = if (start == 0 && end == text.length) source else source?.slice(start, end)?.trim()
+        if (raw.isNotEmpty()) blocks.addAll(parseContentWithXmlToolCalls(raw, trace, segSource))
+    }
+
+    private fun appendMatchedThoughtBlock(
+        blocks: MutableList<TimelineBlock>, text: String, startMatch: MatchResult, trace: MarkdownParseTrace?, source: MarkdownSourceText?,
+    ): Int {
+        val bodyStart = startMatch.range.last + 1
+        val endMatch = thinkEndRegex.find(text, startIndex = bodyStart)
+        val bodyEnd = endMatch?.range?.first ?: text.length
+        val blockEnd = endMatch?.let { it.range.last + 1 } ?: text.length
+        val thought = text.substring(bodyStart, bodyEnd).trim()
+        val leaves = source?.slice(bodyStart, bodyEnd)?.trim()?.let(::listOf).orEmpty()
+        blocks.add(record(trace, TimelineBlock.ThoughtBlock(thought, isComplete = endMatch != null),
+            source?.slice(startMatch.range.first, blockEnd), leaves, closed = endMatch != null, trimsFollowingText = true))
+        return blockEnd
+    }
+
+    private fun fallbackBlocks(text: String, trace: MarkdownParseTrace?, source: MarkdownSourceText?, allowEmpty: Boolean): List<TimelineBlock> =
+        if (allowEmpty) emptyList() else listOf(record(trace, TimelineBlock.Paragraph(text), source))
 
     private fun parseContentWithXmlToolCalls(
         text: String,
@@ -138,8 +137,9 @@ private const val MaxBlockquoteDepth = 8
             return parseContentWithCodeBlocks(text, trace = trace, source = source)
         }
 
+        val protectedRanges = findProtectedExecutionRanges(text)
         val blocks = mutableListOf<TimelineBlock>()
-        val matches = toolCallXmlRegex.findAll(text).toList()
+        val matches = toolCallXmlRegex.findAll(text).filterNot { isOffsetInProtectedRanges(it.range.first, protectedRanges) }.toList()
 
         if (matches.isNotEmpty()) {
             var lastIndex = 0
@@ -150,20 +150,18 @@ private const val MaxBlockquoteDepth = 8
                 }
                 val toolNameAttr = match.groups[1]?.value?.trim()?.ifBlank { null } ?: "执行命令"
                 val content = match.groupValues[2]
-                blocks.add(record(trace, parseXmlToolCallContent(toolNameAttr, content), source?.slice(match.range.first, match.range.last + 1), emptyList()))
+                blocks.add(record(trace, parseXmlToolCallContent(toolNameAttr, content), source?.slice(match.range.first, match.range.last + 1), emptyList(), trimsFollowingText = true))
                 lastIndex = match.range.last + 1
             }
             val remaining = text.substring(lastIndex).trim()
             if (remaining.isNotEmpty()) {
-                // 剩余文本里可能还有尚未闭合的 <tool_call>（流式下一段工具调用）。
-                // 继续走同一入口，才能把它标成 isRunning，而不是当成普通段落。
                 blocks.addAll(parseContentWithXmlToolCalls(remaining, trace, source?.slice(lastIndex)?.trim()))
             }
             return blocks
         }
 
-        // 容错流式未闭合 <tool_call>：闭合标签还没写成，标记为仍在执行（isRunning = true）。
-        val unclosedMatch = unclosedToolCallXmlRegex.find(text)
+        // 容错流式未闭合 <tool_call>：跳过受围栏/折叠保护的示例代码后再识别。
+        val unclosedMatch = findUnprotectedMatch(unclosedToolCallXmlRegex, text, 0, protectedRanges)
         if (unclosedMatch != null) {
             val before = text.substring(0, unclosedMatch.range.first).trim()
             if (before.isNotEmpty()) {
@@ -171,7 +169,7 @@ private const val MaxBlockquoteDepth = 8
             }
             val toolNameAttr = unclosedMatch.groups[1]?.value?.trim()?.ifBlank { null } ?: "执行命令"
             val content = unclosedMatch.groupValues[2]
-            blocks.add(record(trace, parseXmlToolCallContent(toolNameAttr, content).copy(isRunning = true), source?.slice(unclosedMatch.range.first), emptyList(), closed = false))
+            blocks.add(record(trace, parseXmlToolCallContent(toolNameAttr, content).copy(isRunning = true), source?.slice(unclosedMatch.range.first), emptyList(), closed = false, trimsFollowingText = true))
             return blocks
         }
 
@@ -753,12 +751,9 @@ private const val MaxBlockquoteDepth = 8
         return trimmed.split("|").map { it.trim() }
     }
     private fun record(
-        trace: MarkdownParseTrace?,
-        block: TimelineBlock,
-        source: MarkdownSourceText?,
-        leaves: List<MarkdownSourceText> = source?.let(::listOf).orEmpty(),
-        closed: Boolean = true,
-    ): TimelineBlock = trace?.record(block, source, leaves, closed) ?: block
+        trace: MarkdownParseTrace?, block: TimelineBlock, source: MarkdownSourceText?,
+        leaves: List<MarkdownSourceText> = source?.let(::listOf).orEmpty(), closed: Boolean = true, trimsFollowingText: Boolean = false,
+    ): TimelineBlock = trace?.record(block, source, leaves, closed, trimsFollowingText) ?: block
 
     private fun tableCellSources(line: MarkdownSourceText): List<MarkdownSourceText> {
         var trimmed = line.trim()
