@@ -129,7 +129,9 @@ class RemoteGenerationHistoryTest {
             assertTrue(interrupts.isEmpty())
 
             prompt.complete(obj("turn" to obj("id" to "actual-turn")))
-            assertEquals(CancelGenerationOutcome.OUTCOME_UNKNOWN, stopping.await().outcome)
+            assertEquals(CancelGenerationOutcome.REQUESTED, stopping.await().outcome)
+            assertEquals("actual-turn", repository.generationSnapshot.value.generationId)
+            assertEquals(GenerationState.CANCEL_REQUESTED, repository.generationSnapshot.value.state)
             assertEquals(listOf("actual-turn"), interrupts)
         } finally {
             repository.close()

@@ -40,6 +40,7 @@ internal class PendingCancellation(val factRevision: Long) {
         terminalReceipt?.status == AgentMessageStatus.COMPLETED -> GenerationState.COMPLETED
         trackerTerminal != null -> requireNotNull(trackerTerminal)
         outcome == CancelGenerationOutcome.ALREADY_COMPLETED -> GenerationState.COMPLETED
+        outcome == CancelGenerationOutcome.REQUESTED -> GenerationState.CANCEL_REQUESTED
         outcome == CancelGenerationOutcome.UNSUPPORTED -> GenerationState.UNSUPPORTED
         else -> GenerationState.OUTCOME_UNKNOWN
     }
@@ -132,7 +133,7 @@ internal fun CancelGenerationResult.noticeAfter(
         ?.let(resolveText)
     GenerationState.COMPLETED -> null
     GenerationState.UNSUPPORTED -> resolveText(UiR.string.conv_composer_generation_stop_unsupported)
-    GenerationState.OUTCOME_UNKNOWN -> resolveText(UiR.string.conv_state_outcome_unknown)
+    GenerationState.OUTCOME_UNKNOWN -> if (lostTargetIdentity) previous else resolveText(UiR.string.conv_state_outcome_unknown)
     else -> previous
 }
 
@@ -164,7 +165,9 @@ internal fun GenerationSnapshot.isIdleFor(threadId: String): Boolean =
 internal fun GenerationSnapshot.confirmsGenerationChange(threadId: String): Boolean =
     conversationId == threadId && (isIdleFor(threadId) || generationId != null && state.confirmsTurnIdentity())
 
-private fun GenerationState.confirmsTurnIdentity(): Boolean = isTurnProgress() || isTurnTerminal()
+private fun GenerationState.confirmsTurnIdentity(): Boolean = isActiveTrackedTurn() || isTurnTerminal()
+
+internal fun GenerationState.isActiveTrackedTurn(): Boolean = isTurnProgress() || this == GenerationState.CANCEL_REQUESTED
 
 /** 没有快照流的旧仓储仍可用已经核对身份的历史终态收尾。 */
 internal fun GenerationSnapshot.isStillPublishable(latest: GenerationSnapshot?): Boolean = when {
@@ -177,7 +180,7 @@ internal fun GenerationSnapshot.isStillPublishable(latest: GenerationSnapshot?):
 internal fun TimelineMessage.canAdvanceGeneration(snapshot: GenerationSnapshot?, threadId: String): Boolean {
     val current = snapshot?.takeIf { it.conversationId == threadId } ?: return true
     if (isAssistantStream() && current.isIdleFor(threadId)) return false
-    val activeId = current.generationId.takeIf { current.state.isTurnProgress() }
+    val activeId = current.generationId.takeIf { current.state.isActiveTrackedTurn() }
     return generationId == null || activeId == null || activeId == generationId
 }
 

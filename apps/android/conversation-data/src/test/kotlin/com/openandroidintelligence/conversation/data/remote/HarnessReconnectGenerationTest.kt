@@ -38,8 +38,9 @@ class HarnessReconnectGenerationTest {
             assertEquals("host-turn", running.generationId)
             assertEquals(GenerationState.RUNNING, running.state)
             assertFalse(running.idleConfirmed)
-            val cancelled = repository.cancelGeneration(conversationId, "host-turn", "stop-host-turn")
-            assertEquals(CancelGenerationOutcome.OUTCOME_UNKNOWN, cancelled.outcome)
+            val receipt = repository.cancelGeneration(conversationId, "host-turn", "stop-host-turn")
+            assertEquals(CancelGenerationOutcome.REQUESTED, receipt.outcome)
+            assertEquals(GenerationState.CANCEL_REQUESTED, repository.generationSnapshot.value.state)
             assertEquals(listOf(sessionId), host.cancelledSessions)
         }
     }
@@ -240,7 +241,7 @@ class HarnessReconnectGenerationTest {
                     pageRequested.complete(Unit)
                     history()
                 }
-                "session/cancel" -> obj().also { cancelledSessions += request.requiredText("sessionId") }
+                "session/cancel" -> obj("accepted" to true).also { cancelledSessions += request.requiredText("sessionId") }
                 else -> error("未预期的 Harness 入口 $endpoint")
             }
         }

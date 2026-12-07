@@ -36,6 +36,7 @@ class RemoteConversationRepository(
     private val lifetime = SupervisorJob(parentScope.coroutineContext[Job])
     private val scope = CoroutineScope(parentScope.coroutineContext + lifetime)
     private val projections = ConcurrentHashMap<String, RemoteTimelineProjection>()
+    private val stopRequests = RemoteStopRequests(carrier, scope, ::current, ::activeConversationChanged)
     private var codexArchiveEvidence: (suspend (String, Set<String>) -> CodexArchiveEvidence)? = null
     private val follows = RemoteFollowBindings(scope)
     private val pending = ConcurrentHashMap<String, LinkedHashMap<String, PendingTurn>>()
@@ -190,7 +191,7 @@ class RemoteConversationRepository(
 
     private fun snapshotFor(id: String?): GenerationSnapshot {
         val projection = projections[id ?: return GenerationSnapshot(null, GenerationState.IDLE)]
-        return projection?.let { synchronized(it) { it.generationSnapshot(id) } } ?: GenerationSnapshot(null, GenerationState.IDLE, id)
+        return projection?.let { synchronized(it) { stopRequests.snapshot(id, it) } } ?: GenerationSnapshot(null, GenerationState.IDLE, id)
     }
 
     private fun streamFailureFor(id: String): ConversationStreamFailure? {
@@ -858,36 +859,23 @@ class RemoteConversationRepository(
             scope.launch { retryPendingDeliveries(conversationId) }
             return CancelGenerationResult(CancelGenerationOutcome.CANCELLED)
         }
-        val identity = synchronized(target) {
-            // Codex 的 start 通知不含 clientRequestId，只有本次 prompt 回执可以绑定临时身份。
-            // 允许已显示真实 turn 的同轮临时请求继续等待，但绝不借用该 turn 发中断。
-            val unresolved = target.isUnconfirmedGeneration(generationId)
-            if (!unresolved || carrier.backend != "codex") {
-                target.cancellationGeneration(generationId) ?: throw RemoteSessionException("STALE_GENERATION")
-            } else if (target.generationState !in setOf(GenerationState.QUEUED, GenerationState.RUNNING, GenerationState.OUTCOME_UNKNOWN)) {
+        if (carrier.backend == "codex") awaitNativeCancellationIdentity(conversationId, generationId, target)
+        return stopRequests.interrupt(conversationId, generationId, target)
+    }
+
+    private suspend fun awaitNativeCancellationIdentity(id: String, generationId: String, target: RemoteTimelineProjection) {
+        // Codex 的 start 通知不携带本地请求 ID，临时身份只等待本次 prompt 回执。
+        synchronized(target) {
+            if (!target.isUnconfirmedGeneration(generationId)) return
+            if (target.generationState !in setOf(GenerationState.QUEUED, GenerationState.RUNNING, GenerationState.OUTCOME_UNKNOWN)) {
                 throw RemoteSessionException("STALE_GENERATION")
             }
-            unresolved
         }
-        if (carrier.backend == "codex" && identity) {
-            val turns = pending[conversationId] ?: throw RemoteSessionException("STALE_GENERATION")
-            val request = synchronized(turns) { turns.values.firstOrNull { it.requestGeneration == generationId } }
-                ?: throw RemoteSessionException("STALE_GENERATION")
-            if (request.identityReady.await() == IdentityResolution.TURN_ENDED) throw RemoteSessionException("STALE_GENERATION")
-            current()
-        }
-        val nativeGeneration = synchronized(target) {
-            if (carrier.backend == "codex" && target.isUnconfirmedGeneration(generationId)) {
-                if (target.generationState !in setOf(GenerationState.QUEUED, GenerationState.RUNNING, GenerationState.OUTCOME_UNKNOWN))
-                    throw RemoteSessionException("STALE_GENERATION")
-                return CancelGenerationResult(CancelGenerationOutcome.OUTCOME_UNKNOWN, "REMOTE_GENERATION_UNCONFIRMED")
-            }
-            target.cancellationGeneration(generationId) ?: throw RemoteSessionException("STALE_GENERATION")
-        }
-        // 此处到载体调用之间没有挂起；仅 session/cancel 的后端不提供服务端原子轮次比较。
-        carrier.interrupt(RemoteLocalIds.decode(conversationId), nativeGeneration)
+        val turns = pending[id] ?: throw RemoteSessionException("STALE_GENERATION")
+        val request = synchronized(turns) { turns.values.firstOrNull { it.requestGeneration == generationId } }
+            ?: throw RemoteSessionException("STALE_GENERATION")
+        if (request.identityReady.await() == IdentityResolution.TURN_ENDED) throw RemoteSessionException("STALE_GENERATION")
         current()
-        return CancelGenerationResult(CancelGenerationOutcome.OUTCOME_UNKNOWN)
     }
     private suspend fun cancelUndispatchedTurn(id: String, generationId: String, target: RemoteTimelineProjection): Boolean =
         withSessionLock(id) {

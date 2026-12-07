@@ -389,6 +389,7 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         }
     }
 
+    // 宿主按会话绑定选择后端，固定协议的停止参数只接收原生会话 ID。
     override suspend fun interrupt(sessionId: String, generationId: String): JsonValue =
         call("session/cancel", obj("sessionId" to sessionId))
 

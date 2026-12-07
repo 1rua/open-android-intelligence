@@ -216,15 +216,6 @@ data class MessageAcceptance(
     val authoritative: Boolean = true,
 )
 
-enum class CancelGenerationOutcome {
-    CANCELLED,
-    ALREADY_COMPLETED,
-    UNSUPPORTED,
-    OUTCOME_UNKNOWN,
-}
-
-data class CancelGenerationResult(val outcome: CancelGenerationOutcome, val message: String? = null)
-
 /**
  * The closed set an Agent-side command may answer with (contract §7.1).
  *

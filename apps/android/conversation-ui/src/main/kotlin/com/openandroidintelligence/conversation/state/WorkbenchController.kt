@@ -2055,7 +2055,7 @@ class WorkbenchController(
 
     private fun canPublishGeneration(threadId: String, id: String?, snapshot: GenerationSnapshot, authoritative: Boolean): Boolean = when {
         isPreviousTurn(threadId, id) -> false
-        snapshot.state.isTurnProgress() -> !isRetiredProgress(threadId, id)
+        snapshot.state.isActiveTrackedTurn() -> !isRetiredProgress(threadId, id)
         snapshot.state == GenerationState.IDLE && authoritative ->
             snapshot.isIdleFor(threadId) && snapshot != _state.value.generationSnapshot && !keepStateOnIdleSnapshot(threadId)
         else -> true
@@ -4917,7 +4917,7 @@ class WorkbenchController(
         val confirmed = threadId to id in cancelledGenerations
         val outcome = pending.resolve(result.outcome, confirmed)
         val idle = snapshot.takeIf { remoteConversationOnline && it?.isIdleFor(threadId) == true }
-            .takeIf { outcome == GenerationState.OUTCOME_UNKNOWN }
+            .takeIf { outcome == GenerationState.OUTCOME_UNKNOWN || outcome == GenerationState.CANCEL_REQUESTED }
         val generation = if (idle != null) GenerationState.IDLE else outcome
         unconfirmedCancellationRevision = generationFactRevision.takeIf { outcome == GenerationState.OUTCOME_UNKNOWN }
         val receipt = pending.terminalReceipt

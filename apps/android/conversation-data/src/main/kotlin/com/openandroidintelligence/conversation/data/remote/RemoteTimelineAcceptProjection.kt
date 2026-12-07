@@ -1,6 +1,22 @@
 package com.openandroidintelligence.conversation.data.remote
 
+import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.gateway.schema.JsonValue
+
+/** 实时、历史和补帧共用的投影来源与事件标识。 */
+internal data class RemoteTimelineSource(
+    val historical: Boolean,
+    val time: Long,
+    val historyRead: Long? = null,
+    val catchUpReplay: Boolean = false,
+    val projectQuickControl: Boolean = true,
+) {
+    val quickControlReplay: Boolean get() = historical || catchUpReplay
+    val presentationOrigin: StreamPresentationOrigin =
+        if (historical || catchUpReplay) StreamPresentationOrigin.SNAPSHOT else StreamPresentationOrigin.LIVE
+
+    fun id(value: String) = if (historical) "history:$value" else value
+}
 
 /** 读取助手流快照中的可见性与轮次线索。 */
 internal class RemoteTimelineStreamSnapshot(val envelope: JsonValue) {
