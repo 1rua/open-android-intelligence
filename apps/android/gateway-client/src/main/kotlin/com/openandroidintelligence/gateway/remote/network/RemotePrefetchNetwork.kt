@@ -7,7 +7,6 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.rpc.RemoteTransportType
-import com.openandroidintelligence.gateway.remote.transport.RtcDataChannelTransport
 import java.net.InetAddress
 import java.net.Proxy
 import kotlin.coroutines.AbstractCoroutineContextElement
@@ -48,14 +47,19 @@ class RemotePrefetchNetwork(private val connectivity: ConnectivityManager, val n
         if (!canUseRtc()) throw RemoteRpcException("HISTORY_PREFETCH_RTC_WIFI_UNAVAILABLE")
     }
 
-    private fun canUseRtc(): Boolean = isAvailable() &&
-        isEligible(connectivity.activeNetwork?.let(connectivity::getNetworkCapabilities))
+    private fun canUseRtc(): Boolean {
+        if (!isAvailable() || connectivity.activeNetwork != network) return false
+        // 原生 ICE 会枚举 Wi-Fi 接口，计量网络也在候选范围内时改用已绑定的后备连接。
+        return visibleWifi().all { isEligible(connectivity.getNetworkCapabilities(it)) }
+    }
 
     @Suppress("DEPRECATION") // 同步取得设备当前可见的 Wi-Fi 列表，核对候选的网络归属。
+    private fun visibleWifi(): List<Network> = connectivity.allNetworks.filter {
+        connectivity.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+    }
+
     private fun wifiAddresses(): PrefetchWifiAddresses {
-        val wifi = connectivity.allNetworks.filter {
-            connectivity.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-        }
+        val wifi = visibleWifi()
         return PrefetchWifiAddresses(addressesOf(network), wifi.filterNot { it == network }.flatMap(::addressesOf).toSet(),
             wifi.singleOrNull() == network)
     }
@@ -68,10 +72,12 @@ class RemotePrefetchNetwork(private val connectivity: ConnectivityManager, val n
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
 
         fun isEligible(capabilities: NetworkCapabilities?): Boolean = capabilities != null &&
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+            !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
             capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
     }
 }
@@ -88,6 +94,10 @@ internal class RemotePrefetchRtcNetwork(
 ) {
     val options: PeerConnectionFactory.Options get() = PeerConnectionFactory.Options().apply {
         networkIgnoreMask = PeerConnectionFactory.Options.ADAPTER_TYPE_WIFI.inv()
+    }
+
+    fun requireAvailable() {
+        if (!isAvailable()) throw RemoteRpcException("HISTORY_PREFETCH_RTC_WIFI_UNAVAILABLE")
     }
 
     fun accepts(candidate: RTCStats?): Boolean {
@@ -123,11 +133,6 @@ internal fun createPeerFactory(prefetch: RemotePrefetchRtcNetwork?): PeerConnect
 
 internal fun RemotePrefetchNetwork.requireMeasuredRtc(transport: RemoteTransportType?) {
     if (transport == null) throw RemoteRpcException("HISTORY_PREFETCH_RTC_WIFI_UNAVAILABLE")
-}
-
-internal suspend fun RtcDataChannelTransport.sendQualifiedCiphertext(bytes: ByteArray, network: RemotePrefetchNetwork?) {
-    network?.requireRtcAvailable()
-    sendCiphertext(bytes)
 }
 
 /** 策略随临时 Client 的协程作用域传递，普通 Client 与 Host 沿用默认选路。 */

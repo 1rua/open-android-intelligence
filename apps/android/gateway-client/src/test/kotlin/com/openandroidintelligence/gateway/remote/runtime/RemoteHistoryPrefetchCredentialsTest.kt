@@ -14,6 +14,7 @@ import com.openandroidintelligence.gateway.remote.identity.RemoteTokenPair
 import com.openandroidintelligence.gateway.remote.network.RemoteServerApi
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.schema.Json
+import java.net.InetAddress
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -39,7 +40,8 @@ import org.robolectric.annotation.Config
 class RemoteHistoryPrefetchCredentialsTest {
     @Test fun `冷启动用原有普通客户端续票并保留固定公钥与主机凭据`() = runBlocking {
         MockWebServer().use { server ->
-            val origin = server.url("/").toString().trimEnd('/')
+            server.start(InetAddress.getByName("127.0.0.1"), 0)
+            val origin = "http://127.0.0.1:${server.port}"
             val fixture = Fixture(origin)
             val resumedVault = fixture.openVault()
             val fresh = tokens("renewed", NOW + 3_600_000L)
@@ -164,8 +166,8 @@ class RemoteHistoryPrefetchCredentialsTest {
         private val store = RemoteIdentityStore(vault, protector)
         private val clientScope = RemoteIdentityScope(origin, "owner", RemoteRole.CLIENT)
         private val hostScope = clientScope.copy(role = RemoteRole.HOST)
-        val host = store.save(hostScope, RemoteRoleCredential(identity("host"), tokens("host", NOW + 3_600_000L)))
-        val client = store.save(clientScope, RemoteRoleCredential(identity("client"), clientTokens,
+        val host = store.save(hostScope, RemoteRoleCredential(identity("00000000-0000-4000-8000-000000000001"), tokens("host", NOW + 3_600_000L)))
+        val client = store.save(clientScope, RemoteRoleCredential(identity("00000000-0000-4000-8000-000000000002"), clientTokens,
             listOf(RemotePeerPin(RemoteRole.HOST, host.identity.deviceId, host.identity.publicKey))))
         val account = vault.activate(origin, clientScope.accountId, vault.revokeActive())
 

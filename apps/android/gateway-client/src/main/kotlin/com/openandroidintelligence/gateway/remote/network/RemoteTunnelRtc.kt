@@ -45,6 +45,15 @@ internal class RemoteTunnelRtc(
 
     fun activeGeneration(): Long? = synchronized(stateLock) { generation.takeIf(::isActive) }
 
+    suspend fun sendCiphertext(carrier: RtcDataChannelTransport, bytes: ByteArray, prefetch: Boolean) {
+        if (!prefetch) {
+            carrier.sendCiphertext(bytes)
+            return
+        }
+        val owner = synchronized(stateLock) { peer } ?: throw RemoteRpcException("RTC_CLOSED")
+        owner.sendPrefetchCiphertext(carrier, bytes)
+    }
+
     suspend fun peerForSignal(type: String): Pair<Long, RemoteRtcPeerSession>? = when (type) {
         // Offer 和 ICE 共享初始化任务，等待 TURN 凭据时不持有状态锁。
         "signal.offer", "signal.ice" -> ensurePeer()

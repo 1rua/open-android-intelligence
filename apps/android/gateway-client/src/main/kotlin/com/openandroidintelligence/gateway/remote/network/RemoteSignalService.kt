@@ -495,7 +495,7 @@ internal class RemoteSignalService(
             }
             fun buildPeer(): RemoteRtcPeerSession =
                 rtcPeerFactory?.invoke(binding, connectionScope.generation, servers, false, signalCallback)
-                    ?: RemoteRtcPeer(context, binding, connectionScope.generation, worker, servers, false, signalCallback)
+                    ?: RemoteRtcPeer(context, binding, connectionScope.generation, worker, servers, false, signalCallback, requireCurrent)
             return try {
                 if (identityScope.role == RemoteRole.CLIENT) createTransport(::buildPeer) else buildPeer()
             } catch (failure: LinkageError) {
@@ -632,7 +632,7 @@ internal class RemoteSignalService(
             requireCurrent(); terminal?.let { throw RemoteRpcException(it) }
             try { for (cipher in secure.encryptMessage(bytes)) {
                 val carrier = synchronized(rtcStateLock) { rtc }
-                if (carrier != null) carrier.sendQualifiedCiphertext(cipher, prefetchNetwork)
+                if (carrier != null) rtcState.sendCiphertext(carrier, cipher, prefetchNetwork != null)
                 else {
                     val payload = obj("connectionId" to id, "targetDeviceId" to peer.device.deviceId,
                         "counter" to outgoingCounter++, "ciphertext" to RemoteBase64Url.encode(cipher))
