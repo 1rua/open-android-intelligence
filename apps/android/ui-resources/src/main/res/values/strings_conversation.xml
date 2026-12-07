@@ -319,6 +319,9 @@
     <string name="conv_md_code_default_language">代码</string>
     <string name="conv_md_exec_success">执行成功</string>
     <string name="conv_md_exec_failed">执行失败</string>
+    <string name="conv_md_details_default_summary">详情</string>
+    <string name="conv_md_details_action_expand">展开折叠内容</string>
+    <string name="conv_md_details_action_collapse">收起折叠内容</string>
     <string name="conv_thought_action_click_collapse"> · 点击收起</string>
     <string name="conv_thought_action_click_expand"> · 点击展开</string>
     <string name="conv_thought_live_expanded">正在思考</string>

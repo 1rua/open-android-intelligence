@@ -1320,25 +1320,6 @@ internal fun mayContainExecutionMarkup(text: String): Boolean =
 internal fun isExecutionBlock(block: TimelineBlock): Boolean =
     block is TimelineBlock.ThoughtBlock || block is TimelineBlock.ToolCallBlock
 
-/**
- * 块列表里是否存在「真正看得见的内容」。
- *
- * 用于判断尾部是否已经有最终正文：空段落、纯分割线、空列表都不算回答。
- */
-internal fun hasVisibleMarkdownContent(blocks: List<TimelineBlock>): Boolean = blocks.any { block ->
-    when (block) {
-        is TimelineBlock.Paragraph -> block.text.isNotBlank()
-        is TimelineBlock.CodeBlock -> block.code.isNotBlank()
-        is TimelineBlock.Heading -> block.text.isNotBlank()
-        is TimelineBlock.ListBlock -> block.items.any { it.text.isNotBlank() }
-        is TimelineBlock.Table ->
-            block.headers.any { it.isNotBlank() } || block.rows.any { row -> row.any { it.isNotBlank() } }
-
-        is TimelineBlock.MathBlock -> block.latex.isNotBlank()
-        is TimelineBlock.Blockquote -> hasVisibleMarkdownContent(block.blocks)
-        is TimelineBlock.ThematicBreak -> false
-        is TimelineBlock.ThoughtBlock -> block.thought.isNotBlank()
-        is TimelineBlock.ToolCallBlock ->
-            block.command.isNotBlank() || !block.output.isNullOrBlank() || !block.summary.isNullOrBlank()
-    }
-}
+/** 块列表里是否存在「真正看得见的内容」（空段落、纯分割线、空列表都不算最终回答）。 */
+internal fun hasVisibleMarkdownContent(blocks: List<TimelineBlock>): Boolean =
+    blocks.any(TimelineBlock::hasVisibleContent)

@@ -49,6 +49,7 @@ fun MarkdownInlineText(
     textAlign: TextAlign? = null,
     maxLines: Int = Int.MAX_VALUE,
     overflow: TextOverflow = TextOverflow.Clip,
+    selectable: Boolean = true,
     onLinkClick: ((String) -> Unit)? = null,
 ) {
     // 正文以当前叶节点为准；来源图只能定位相同文字，不能把补齐的空单元格替换成整块原文。
@@ -80,7 +81,7 @@ fun MarkdownInlineText(
         modifier = modifier,
     )
 
-    SelectionContainer {
+    val textContent: @Composable () -> Unit = {
         Text(
             text = annotated,
             inlineContent = inlineContent,
@@ -96,6 +97,7 @@ fun MarkdownInlineText(
             overflow = overflow,
         )
     }
+    if (selectable) SelectionContainer { textContent() } else textContent()
 }
 
 

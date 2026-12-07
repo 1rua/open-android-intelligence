@@ -8,6 +8,9 @@
     <string name="conv_md_default_tool_name">Run command</string>
     <string name="conv_md_exec_success">Succeeded</string>
     <string name="conv_md_exec_failed">Failed</string>
+    <string name="conv_md_details_default_summary">Details</string>
+    <string name="conv_md_details_action_expand">Expand details</string>
+    <string name="conv_md_details_action_collapse">Collapse details</string>
     <string name="conv_tool_status_running">Running</string>
     <string name="conv_tool_status_interrupted">Interrupted</string>
     <string name="conv_tool_status_no_result">No result returned</string>

@@ -45,34 +45,74 @@ data class MarkdownListItem(
  * 这样多级引用、子列表缩进与任务复选框都不再依赖字符串前缀。
  */
 sealed interface TimelineBlock {
-    data class Paragraph(val text: String) : TimelineBlock
-    data class CodeBlock(val language: String, val code: String) : TimelineBlock
-    data class Heading(val level: Int, val text: String) : TimelineBlock
+    /** 判断当前块是否包含对用户可见的内容（空段落、纯分割线与空容器不算最终回答）。 */
+    fun hasVisibleContent(): Boolean
+
+    data class Paragraph(val text: String) : TimelineBlock {
+        override fun hasVisibleContent(): Boolean = text.isNotBlank()
+    }
+
+    data class CodeBlock(val language: String, val code: String) : TimelineBlock {
+        override fun hasVisibleContent(): Boolean = code.isNotBlank()
+    }
+
+    data class Heading(val level: Int, val text: String) : TimelineBlock {
+        override fun hasVisibleContent(): Boolean = text.isNotBlank()
+    }
 
     /** 引用块：children 是去掉一层 `>` 后递归解析出的块，嵌套引用表现为 children 中的另一个 Blockquote。 */
-    data class Blockquote(val blocks: List<TimelineBlock>) : TimelineBlock
+    data class Blockquote(val blocks: List<TimelineBlock>) : TimelineBlock {
+        override fun hasVisibleContent(): Boolean = blocks.any(TimelineBlock::hasVisibleContent)
+    }
+
+    /**
+     * Markdown 折叠块（`<details>` / `<summary>`）：
+     * [summary] 为 null 表示省略 `<summary>` 或标题为空白，渲染层展示资源默认标题；
+     * [blocks] 为递归解析出的内部 Markdown 块；[isOpen] 对应 `open` 属性；
+     * [isComplete] 在流式输出尚未收到闭合 `</details>` 时为 false。
+     */
+    data class DetailsBlock(
+        val summary: String?,
+        val blocks: List<TimelineBlock>,
+        val isOpen: Boolean = false,
+        val isComplete: Boolean = true,
+    ) : TimelineBlock {
+        override fun hasVisibleContent(): Boolean =
+            !summary.isNullOrBlank() || blocks.any(TimelineBlock::hasVisibleContent) || isComplete
+    }
 
     /** 有序 / 无序 / 任务 / 嵌套统一为一种列表块，逐项携带层级与标记。 */
-    data class ListBlock(val items: List<MarkdownListItem>) : TimelineBlock
+    data class ListBlock(val items: List<MarkdownListItem>) : TimelineBlock {
+        override fun hasVisibleContent(): Boolean = items.any { it.text.isNotBlank() }
+    }
 
     data class Table(
         val headers: List<String>,
         val alignments: List<TableAlignment>,
         val rows: List<List<String>>,
-    ) : TimelineBlock
+    ) : TimelineBlock {
+        override fun hasVisibleContent(): Boolean =
+            headers.any { it.isNotBlank() } || rows.any { row -> row.any { it.isNotBlank() } }
+    }
 
     /** 块级数学公式：latex 不含外层的 `$$` 或 `\[`/`\]`；流式未闭合时 [isComplete] 为 false。 */
     data class MathBlock(
         val latex: String,
         val isComplete: Boolean = true,
-    ) : TimelineBlock
+    ) : TimelineBlock {
+        override fun hasVisibleContent(): Boolean = latex.isNotBlank()
+    }
 
-    data object ThematicBreak : TimelineBlock
+    data object ThematicBreak : TimelineBlock {
+        override fun hasVisibleContent(): Boolean = false
+    }
 
     data class ThoughtBlock(
         val thought: String,
         val isComplete: Boolean = true,
-    ) : TimelineBlock
+    ) : TimelineBlock {
+        override fun hasVisibleContent(): Boolean = thought.isNotBlank()
+    }
 
     /**
      * 一次工具调用。
@@ -96,7 +136,10 @@ sealed interface TimelineBlock {
         val invocationOnly: Boolean = false,
         /** 原生工具的明确状态优先于旧文本标记是否闭合。 */
         val executionStatus: com.openandroidintelligence.conversation.model.NativeExecutionStatus? = null,
-    ) : TimelineBlock
+    ) : TimelineBlock {
+        override fun hasVisibleContent(): Boolean =
+            command.isNotBlank() || !output.isNullOrBlank() || !summary.isNullOrBlank()
+    }
 }
 
 typealias MarkdownBlock = TimelineBlock
