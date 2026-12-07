@@ -1,6 +1,5 @@
 package com.openandroidintelligence.conversation.state
 
-import com.openandroidintelligence.conversation.model.ClientMessageId
 import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 
@@ -37,24 +36,16 @@ internal class WorkbenchTimelineReplies(
     }
 
     fun haveDistinctNativeAssistantIds(first: TimelineMessage, second: TimelineMessage): Boolean =
-        distinctReplyIds(first.id, first.clientMessageId, first.localPlaceholder, second.id, second.clientMessageId, second.localPlaceholder)
+        distinctAssistantIdentity(
+            authoritativeMessageIds, first.id, first.clientMessageId, first.localPlaceholder,
+            second.id, second.clientMessageId, second.localPlaceholder,
+        )
 
     fun haveDistinctNativeAssistantIds(first: TimelineEntry, second: TimelineEntry): Boolean =
-        distinctReplyIds(first.key, first.clientMessageId, first.localPlaceholder, second.key, second.clientMessageId, second.localPlaceholder)
-
-    private fun distinctReplyIds(
-        firstId: String,
-        firstClientId: ClientMessageId?,
-        firstLocal: Boolean,
-        secondId: String,
-        secondClientId: ClientMessageId?,
-        secondLocal: Boolean,
-    ): Boolean {
-        if (firstId == secondId || firstLocal || secondLocal) return false
-        if (authoritativeMessageIds) return true
-        // 只有旧网关依靠前缀识别临时行。
-        return (firstClientId != null || secondClientId != null) && !temporaryReplyId(firstId) && !temporaryReplyId(secondId)
-    }
+        distinctAssistantIdentity(
+            authoritativeMessageIds, first.key, first.clientMessageId, first.localPlaceholder,
+            second.key, second.clientMessageId, second.localPlaceholder,
+        )
 
     private fun hasUserMessageBetween(first: TimelineMessage, second: TimelineMessage): Boolean {
         val minT = minOf(first.timestamp, second.timestamp)
@@ -132,8 +123,6 @@ private fun sameNormalizedReplyId(first: String, second: String): Boolean {
     val normalized = normalizeEntryKey(first)
     return normalized.isNotBlank() && normalized == normalizeEntryKey(second)
 }
-
-private fun temporaryReplyId(id: String): Boolean = id.startsWith("local_") || id.startsWith("stream_") || id.startsWith("asst_")
 
 private fun compatibleClients(first: TimelineMessage, second: TimelineMessage): Boolean =
     first.clientMessageId == null || second.clientMessageId == null || first.clientMessageId == second.clientMessageId

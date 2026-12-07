@@ -410,14 +410,7 @@ sealed interface VerifiedConversationEvent {
         override val eventId: String,
         override val occurredAt: Long,
         val command: String,
-        /**
-         * The Gateway's closed answer for one command.
-         *
-         * Only [CommandOutcome.CREATED_CONVERSATION] together with a non-null
-         * [conversationId] is permission to switch: the others are facts about
-         * what the Agent refused or could not do, and the caller has to say so
-         * rather than degrade into a locally invented conversation.
-         */
+        /** 只有 [CommandOutcome.CREATED_CONVERSATION] 与有效 [conversationId] 同时出现才可切换会话。 */
         val outcome: CommandOutcome = CommandOutcome.OUTCOME_UNKNOWN,
         val sourceConversationId: ConversationId? = null,
         val sourceMessageId: String? = null,
@@ -446,6 +439,8 @@ sealed interface VerifiedConversationEvent {
         val message: TimelineMessage,
         /** 仅供临时呈现区分实时正文与历史同步，不进入消息持久化。 */
         val presentationOrigin: StreamPresentationOrigin = StreamPresentationOrigin.SNAPSHOT,
+        /** 与持久回复一同生效的临时投影撤回。 */
+        val projectionRetractions: Map<String, Long> = emptyMap(),
     ) : VerifiedConversationEvent
 
     /** Native execution facts have their own revision domain, separate from message content. */

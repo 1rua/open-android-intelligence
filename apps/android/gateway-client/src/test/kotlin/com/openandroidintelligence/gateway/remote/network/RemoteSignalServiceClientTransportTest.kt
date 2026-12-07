@@ -14,8 +14,10 @@ import com.openandroidintelligence.gateway.remote.network.RemoteSignalTestFrames
 import com.openandroidintelligence.gateway.remote.network.RemoteSignalTestFrames.token
 import com.openandroidintelligence.gateway.remote.protocol.RemoteConnectionBinding
 import com.openandroidintelligence.gateway.remote.protocol.RemoteControlCodec
+import com.openandroidintelligence.gateway.remote.rpc.RemoteDeliveryOutcome
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
+import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcSendGuard
 import com.openandroidintelligence.gateway.remote.rpc.RemoteTransportType
 import com.openandroidintelligence.gateway.remote.runtime.obj
 import com.openandroidintelligence.gateway.remote.runtime.objectValue
@@ -24,17 +26,27 @@ import com.openandroidintelligence.gateway.remote.runtime.value
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonValue
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.WebSocket
@@ -54,6 +66,66 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [35])
 class RemoteSignalServiceClientTransportTest {
+    // 先挡住前一条 RPC 的真实密文写入，让后一条 RPC 停在同一隧道的发送锁上。
+    @Test fun 排队的过期停止不出线且后续RPC可正常解密() = runBlocking {
+        Executors.newFixedThreadPool(2).asCoroutineDispatcher().use { dispatcher ->
+            val wire = BlockingRtcWrite()
+            val fixture = ClientRouteFixture("lan", dispatcher = dispatcher, onRtcPacket = wire::send)
+            try {
+                val (channel, _) = fixture.connect()
+                withTimeout(5_000) { assertStaleStopDoesNotWrite(channel, fixture, wire, dispatcher) }
+            } finally {
+                fixture.shutdown()
+            }
+        }
+    }
+
+    private suspend fun assertStaleStopDoesNotWrite(
+        channel: RemoteRpcChannel, fixture: ClientRouteFixture, wire: BlockingRtcWrite, dispatcher: CoroutineDispatcher,
+    ) = coroutineScope {
+        val first = launch { channel.invoke("first", obj()) }
+        try {
+            wire.entered.await()
+            val current = AtomicBoolean(true)
+            val stop = async(start = CoroutineStart.UNDISPATCHED) {
+                runCatching {
+                    withContext(RemoteRpcSendGuard(current::get)) {
+                        channel.invoke("harness.remote.call", obj("endpoint" to "session/cancel"), timeoutMs = 1_000)
+                    }
+                }
+            }
+            // 前一条占用一个线程，另一个线程处理完已排队的停止任务后才能越过此处。
+            withContext(dispatcher) { assertTrue(stop.isActive) }
+            current.set(false)
+            wire.release.countDown()
+            val failure = stop.await().exceptionOrNull() as RemoteRpcException
+            assertEquals("STALE_GENERATION", failure.code)
+            assertEquals(RemoteDeliveryOutcome.NOT_SENT, failure.deliveryOutcome)
+
+            val next = launch { channel.invoke("next", obj()) }
+            try {
+                assertEquals("first", fixture.decryptRpcMethod(wire.packets.receive()))
+                assertEquals("next", fixture.decryptRpcMethod(wire.packets.receive()))
+            } finally {
+                next.cancelAndJoin()
+            }
+        } finally {
+            wire.release.countDown()
+            first.cancelAndJoin()
+        }
+    }
+
+    private class BlockingRtcWrite {
+        val entered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val packets = Channel<ByteArray>(Channel.UNLIMITED)
+
+        fun send(bytes: ByteArray): Boolean {
+            if (entered.complete(Unit)) check(release.await(5, TimeUnit.SECONDS))
+            return packets.trySend(bytes.copyOf()).isSuccess
+        }
+    }
+
     @Test fun 控制握手后发现Host已失去推送资格时阻止连接请求() = runBlocking {
         val client = RemoteStaticIdentityFactory.generate(RemoteDeviceId(UUID.randomUUID().toString()))
         val host = RemoteStaticIdentityFactory.generate(RemoteDeviceId(UUID.randomUUID().toString()))
@@ -219,6 +291,8 @@ class RemoteSignalServiceClientTransportTest {
         private val openFailure: TestRtcFailure? = null,
         val webRtcTransport: String = selectedPath ?: "p2p",
         private val relayNegotiated: Boolean = true,
+        dispatcher: CoroutineDispatcher = Dispatchers.Default,
+        private val onRtcPacket: ((ByteArray) -> Boolean)? = null,
     ) {
         private val host = RemoteStaticIdentityFactory.generate(RemoteDeviceId(UUID.randomUUID().toString()))
         private val client = RemoteStaticIdentityFactory.generate(RemoteDeviceId(UUID.randomUUID().toString()))
@@ -231,7 +305,7 @@ class RemoteSignalServiceClientTransportTest {
         val selectedOnWire = CompletableDeferred<String>()
         val preferredOnWire = CompletableDeferred<List<String>>()
         private val server = MockWebServer()
-        private val parent = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        private val parent = CoroutineScope(SupervisorJob() + dispatcher)
         private val authorizedHost = RemoteAuthorizedPeer(
             RemoteHostDevice(host.deviceId.value, "电脑", "linux", "member", true),
             RemoteRole.HOST,
@@ -253,9 +327,8 @@ class RemoteSignalServiceClientTransportTest {
                 iceServers = { emptyList() },
                 rtcPeerFactory = { rtcBinding, generation, _, _, _ ->
                     ControllableRtcPeer(
-                        carrier = testRtcCarrier(rtcBinding, generation, parent, opened = openFailure == null) {
-                            rtcPacket.complete(it.copyOf())
-                        },
+                        carrier = testRtcCarrier(rtcBinding, generation, parent, opened = openFailure == null,
+                            onBinary = onRtcPacket ?: { rtcPacket.complete(it.copyOf()) }),
                         selectedPath = selectedPath,
                         statsFailure = statsFailure,
                         openFailure = openFailure,
@@ -299,14 +372,17 @@ class RemoteSignalServiceClientTransportTest {
             val method = "harness.describe"
             val request = launch { channel.invoke(method, obj()) }
             try {
-                val packet = withTimeout(5_000) { rtcPacket.await() }
-                val plain = checkNotNull(hostSecure.decryptMessage(packet))
-                val rpc = Json.parse(plain.decodeToString()).objectValue()
-                assertEquals("rpc.request", rpc.requiredText("type"))
-                assertEquals(method, rpc.value("payload").objectValue().requiredText("method"))
+                assertEquals(method, decryptRpcMethod(withTimeout(5_000) { rtcPacket.await() }))
             } finally {
                 request.cancelAndJoin()
             }
+        }
+
+        fun decryptRpcMethod(packet: ByteArray): String {
+            val plain = checkNotNull(hostSecure.decryptMessage(packet))
+            val rpc = Json.parse(plain.decodeToString()).objectValue()
+            assertEquals("rpc.request", rpc.requiredText("type"))
+            return rpc.value("payload").objectValue().requiredText("method")
         }
 
         fun shutdown() {

@@ -36,7 +36,7 @@ class RemoteConversationRepository(
     private val lifetime = SupervisorJob(parentScope.coroutineContext[Job])
     private val scope = CoroutineScope(parentScope.coroutineContext + lifetime)
     private val projections = ConcurrentHashMap<String, RemoteTimelineProjection>()
-    private val stopRequests = RemoteStopRequests(carrier, scope, ::current, ::activeConversationChanged)
+    private val stopRequests = RemoteStopRequests(carrier, scope, ::isCurrent, ::activeConversationChanged, ::fetchReconciliationSnapshot)
     private var codexArchiveEvidence: (suspend (String, Set<String>) -> CodexArchiveEvidence)? = null
     private val follows = RemoteFollowBindings(scope)
     private val pending = ConcurrentHashMap<String, LinkedHashMap<String, PendingTurn>>()
@@ -324,10 +324,9 @@ class RemoteConversationRepository(
     }
     override suspend fun readConversation(conversationId: String): Conversation? =
         rows[conversationId]?.let { Conversation(ConversationId(conversationId), ContextInjectionFilter.sanitizeTitleText(it.title), it.createdAt) }
+    private val historyWindows by lazy { RemoteHistoryWindows(carrier, workspace.endpoint.key.workspaceId) }
     override suspend fun timeline(conversationId: String, page: PageRequest): TimelinePage =
         loadTimeline(conversationId, page, notifySnapshot = true).first
-
-    private val historyWindows by lazy { RemoteHistoryWindows(carrier, workspace.endpoint.key.workspaceId) }
     override suspend fun readRecentHistory(conversationId: String): TimelinePage =
         loadTimeline(conversationId, PageRequest(), notifySnapshot = true, historyWindows::recent).first
     override suspend fun readOlderHistory(conversationId: String, cursor: String): TimelinePage =
@@ -345,7 +344,7 @@ class RemoteConversationRepository(
     ): Pair<TimelinePage, RemoteReconciliationSnapshot> {
         current()
         ensureHistoryFollow(conversationId, page.cursor, notifySnapshot)
-        val shouldNotify = notifySnapshot && page.cursor == null && carrier.backend in setOf("harness", "codex")
+        val shouldNotify = historyNotifiesSnapshot(notifySnapshot, page, carrier.backend)
         // 身份围栏必须在远端历史读取前捕获，防止在途的旧快照覆盖更新的状态。
         val prepared = if (shouldNotify) prepareTimelineSnapshot?.invoke(workspace.endpoint.key, conversationId) else null
         val mediaRead = mediaSource?.beginHistoryRead()
@@ -358,11 +357,10 @@ class RemoteConversationRepository(
         val replay = withSessionLock(conversationId) {
             val evidence = codexArchiveEvidence?.takeIf { candidates.isNotEmpty() }?.invoke(conversationId, candidates)?.also { current() }
             val result = synchronized(target) {
-                val merged = target.replayTimelinePage(history, mediaRead, page.cursor, carrier.backend != "codex", evidence, idleRead)
-                merged.bindHarnessQuestions(conversationId, target, questions)
-                merged
+                target.replayTimelinePage(history, mediaRead, page.cursor, carrier.backend != "codex", evidence, idleRead)
+                    .also { it.bindHarnessQuestions(conversationId, target, questions) }
             }
-            result.recovered?.let { reconcileHistoryTurn(conversationId, target, it) }
+            reconcileHistoryTurn(conversationId, target, result)
             activeConversationChanged()
             result
         }
@@ -375,7 +373,9 @@ class RemoteConversationRepository(
         return replay.page to snapshot
     }
 
-    private suspend fun reconcileHistoryTurn(id: String, target: RemoteTimelineProjection, recovered: RecoveredGeneration) {
+    private suspend fun reconcileHistoryTurn(id: String, target: RemoteTimelineProjection, replay: ReplayedRemoteTimeline) {
+        replay.replyReplacements.forEach { publish(id, it) }
+        val recovered = replay.recovered ?: return
         val ended = recovered.ended
         if (ended != null) {
             recordTurnEnd(id, target, ended, recovered = true)

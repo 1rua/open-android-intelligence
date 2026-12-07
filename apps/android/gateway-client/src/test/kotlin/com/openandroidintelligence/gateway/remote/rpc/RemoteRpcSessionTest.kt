@@ -270,6 +270,44 @@ class RemoteRpcSessionTest {
         session.close()
     }
 
+    @Test fun 受保护请求等待发送权时可超时和取消且均未发送() = runTest {
+        val wire = Wire()
+        val unlockSend = CompletableDeferred<Unit>()
+        val transport = object : RemoteMessageTransport by wire {
+            override suspend fun send(bytes: ByteArray, canSend: () -> Boolean) {
+                unlockSend.await()
+                if (canSend()) wire.send(bytes)
+            }
+        }
+        val session = RemoteRpcSession(identity, emptySet(), transport, backgroundScope)
+        val evidence = RemoteRpcCancellationEvidence(identity, "cancelled")
+        try {
+            val timeout = async {
+                runCatching {
+                    withContext(RemoteRpcSendGuard { true }) { session.invoke("stop", obj(), "timeout", 10) }
+                }.exceptionOrNull() as RemoteRpcException
+            }
+            val cancelled = async {
+                withTimeoutOrNull(10) {
+                    withContext(evidence + RemoteRpcSendGuard { true }) { session.invoke("stop", obj(), "cancelled") }
+                }
+            }
+            runCurrent()
+            advanceTimeBy(11)
+            assertEquals("RPC_TIMEOUT", timeout.await().code)
+            assertEquals(RemoteDeliveryOutcome.NOT_SENT, timeout.await().deliveryOutcome)
+            assertNull(cancelled.await())
+            assertTrue(evidence.retiredBeforeSend)
+
+            unlockSend.complete(Unit)
+            runCurrent()
+            assertTrue(wire.writes.isEmpty())
+            assertEquals(0, wire.closes)
+        } finally {
+            session.close()
+        }
+    }
+
     @Test fun 关闭结束旧事件且迟到帧不能投给新连接() = runTest {
         val wire = Wire(); val old = RemoteRpcSession(identity, emptySet(), wire, backgroundScope)
         val observed = mutableListOf<RemoteRpcEvent>()

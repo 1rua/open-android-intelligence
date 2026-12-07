@@ -7,8 +7,11 @@ import com.openandroidintelligence.conversation.model.MessagePart
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalog
 import com.openandroidintelligence.conversation.ports.AgentCommandCatalogRepository
+import com.openandroidintelligence.conversation.ports.CancelGenerationOutcome
+import com.openandroidintelligence.conversation.ports.CancelGenerationResult
 import com.openandroidintelligence.conversation.ports.ConversationRepository
 import com.openandroidintelligence.conversation.ports.ConversationScope
+import com.openandroidintelligence.conversation.ports.GenerationTracker
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
@@ -92,6 +95,43 @@ class WorkbenchProgressiveHistoryTest {
             assertEquals(listOf("cached-boundary", "cached-boundary", "remote-boundary"), repo.cursors)
             assertEquals(listOf("first", "cached-old", "recent"), workbench.keys())
             assertFalse(workbench.state.value.historyWindow.canLoadOlder)
+        } finally { workbench.close() }
+    }
+
+    @Test fun `停止等待中断线后改从离线边界读取且不弹横幅`() = runTest {
+        val history = ProgressiveRepository().apply {
+            older = { _, cursor ->
+                assertEquals("cached-boundary", cursor)
+                TimelinePage(listOf(message("cached-old", 10)), null)
+            }
+        }
+        val host = WorkbenchGenerationHost().apply {
+            cancelReply = CompletableDeferred(CancelGenerationResult(CancelGenerationOutcome.REQUESTED))
+        }
+        val repository = object : ConversationRepository by history, GenerationTracker by host {
+            override suspend fun cancelGeneration(conversationId: String, generationId: String, requestId: String) =
+                host.cancelGeneration(generationId, requestId)
+        }
+        val workbench = controller(repository, cachedRecent("cached-boundary"))
+        try {
+            workbench.openThread(thread.value)
+            runCurrent()
+            assertEquals(1, history.recentReads)
+            host.setGeneration("live-turn", GenerationState.RUNNING, thread.value)
+            runCurrent()
+            workbench.stopGeneration()
+            runCurrent()
+            assertEquals(GenerationState.CANCEL_REQUESTED, workbench.state.value.generation)
+
+            workbench.setRemoteConversationOnline(false)
+            runCurrent()
+            assertEquals(GenerationState.OUTCOME_UNKNOWN, workbench.state.value.generation)
+            assertNull(workbench.state.value.notice)
+            workbench.loadOlderHistory()
+            runCurrent()
+            assertEquals(listOf("cached-boundary"), history.cursors)
+            assertEquals(listOf("cached-old", "recent"), workbench.keys())
+            assertEquals(listOf("live-turn"), host.cancellations)
         } finally { workbench.close() }
     }
 

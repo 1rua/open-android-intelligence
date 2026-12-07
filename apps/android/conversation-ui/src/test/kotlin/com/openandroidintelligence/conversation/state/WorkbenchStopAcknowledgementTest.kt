@@ -61,6 +61,32 @@ class WorkbenchStopAcknowledgementTest {
         }
     }
 
+    @Test fun `受理后断连时退出停止等待且重连后仍认可同轮终态`() = runTest {
+        val receipt = CompletableDeferred<CancelGenerationResult>()
+        val host = WorkbenchGenerationHost().apply { cancelReply = receipt }
+        val controller = openGenerationWorkbench(host)
+        try {
+            host.setGeneration("turn-a", GenerationState.RUNNING)
+            runCurrent()
+            controller.stopGeneration()
+            runCurrent()
+            receipt.complete(CancelGenerationResult(CancelGenerationOutcome.REQUESTED))
+            runCurrent()
+            controller.setRemoteConversationOnline(false)
+            host.setGeneration(null, GenerationState.IDLE, conversationId = null)
+            runCurrent()
+
+            assertEquals(GenerationState.OUTCOME_UNKNOWN, controller.state.value.generation)
+            assertNull(controller.state.value.notice)
+            controller.setRemoteConversationOnline(true)
+            host.setGeneration("turn-a", GenerationState.CANCELLED)
+            runCurrent()
+            assertEquals(GenerationState.CANCELLED, controller.state.value.generation)
+        } finally {
+            controller.close()
+        }
+    }
+
     @Test fun `回执前收到同会话已确认空闲时停止状态收敛`() = runTest {
         val receipt = CompletableDeferred<CancelGenerationResult>()
         val host = WorkbenchGenerationHost().apply { cancelReply = receipt }

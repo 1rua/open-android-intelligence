@@ -107,6 +107,12 @@ internal data class CancellationTarget(val threadId: String, val generationId: S
         return id == null || id == generationId
     }
 
+    fun ownsResult(
+        closed: Boolean, activeThreadId: String?, threadEpoch: Long, revision: Long,
+        tracker: GenerationTracker?, pending: PendingCancellation,
+    ): Boolean = !closed && activeThreadId == threadId && threadEpoch == epoch &&
+        revision == pending.factRevision && stillTrackedBy(tracker)
+
     suspend fun request(repository: ConversationRepository): CancelGenerationResult = runCatching {
         val requestId = "req_" + UUID.randomUUID().toString().replace("-", "")
         repository.cancelGeneration(threadId, generationId, requestId)
@@ -133,7 +139,8 @@ internal fun CancelGenerationResult.noticeAfter(
         ?.let(resolveText)
     GenerationState.COMPLETED -> null
     GenerationState.UNSUPPORTED -> resolveText(UiR.string.conv_composer_generation_stop_unsupported)
-    GenerationState.OUTCOME_UNKNOWN -> if (lostTargetIdentity) previous else resolveText(UiR.string.conv_state_outcome_unknown)
+    GenerationState.OUTCOME_UNKNOWN -> if (lostTargetIdentity || outcome == CancelGenerationOutcome.REQUESTED) previous
+        else resolveText(UiR.string.conv_state_outcome_unknown)
     else -> previous
 }
 
@@ -209,7 +216,7 @@ internal fun selectHistoryGeneration(
 
 /** 本地历史仍可读到停止前的同轮状态，等待宿主补回结果。 */
 private fun GenerationState.keepsUnconfirmedStop(sameTurn: Boolean, tracked: GenerationState?): Boolean =
-    this == GenerationState.OUTCOME_UNKNOWN && sameTurn && tracked?.isTurnProgress() == true
+    this == GenerationState.OUTCOME_UNKNOWN && sameTurn && tracked?.isActiveTrackedTurn() == true
 
 private fun GenerationState.isIdleOrTerminal(): Boolean = this == GenerationState.IDLE || isTurnTerminal()
 
@@ -250,3 +257,13 @@ internal suspend fun ConversationRepository.readPendingDeliveries(threadId: Stri
 internal fun GenerationTracker.observations(): Flow<GenerationSnapshot>? = generationSnapshot ?: generationState?.map {
     GenerationSnapshot(generationId.value, it)
 }
+
+/** 断开期间取消结果只能由原回执或重连后的宿主事实确认。 */
+internal fun GenerationState.withStopConnection(online: Boolean): GenerationState =
+    if (!online && this == GenerationState.CANCEL_REQUESTED) GenerationState.OUTCOME_UNKNOWN else this
+
+internal fun WorkbenchUiState.withStopConnection(online: Boolean): WorkbenchUiState =
+    copy(generation = generation.withStopConnection(online))
+
+internal fun GenerationTracker?.capturedStopId(snapshot: GenerationSnapshot?): String? =
+    if (snapshot == null) this?.generationId?.value else snapshot.generationId

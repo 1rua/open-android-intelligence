@@ -2,6 +2,7 @@ package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.ConversationFailure
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.TimelineMessage
 import com.openandroidintelligence.conversation.ports.TimelinePage
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
@@ -18,6 +19,7 @@ data class RemoteReconciliationSnapshot(
 internal data class ReplayedRemoteTimeline(
     val page: TimelinePage, val messages: List<TimelineMessage>, val recovered: RecoveredGeneration? = null,
     val harnessQuestionTurn: String? = null,
+    val replyReplacements: List<VerifiedConversationEvent.TimelineUpsert> = emptyList(),
 )
 
 internal data class FinishedHistoricalReplay(
@@ -67,6 +69,9 @@ internal data class RecoveredGeneration(
     val generationId: String, val ended: RemoteFollowTurnEnd?, val events: List<VerifiedConversationEvent>,
 )
 
+internal fun historyNotifiesSnapshot(enabled: Boolean, page: PageRequest, backend: String): Boolean =
+    enabled && page.cursor == null && backend in setOf("harness", "codex")
+
 internal fun RemoteHistoryPage.publishReconciledSnapshot(
     enabled: Boolean, hasPending: () -> Boolean, target: RemoteTimelineProjection, publish: () -> Unit,
 ) {
@@ -98,7 +103,7 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
     val retractions = linkedMapOf<String, Long>()
     val firstPage = requestCursor == null
     val archiveCompletion = codexArchivePagination.completion(history, requestCursor)
-    replayHistoryRecords(history, mediaRead, firstPage, archiveEvidence, archiveCompletion, acceptedPageIds, retractions)
+    val replacements = replayHistoryRecords(history, mediaRead, firstPage, archiveEvidence, archiveCompletion, acceptedPageIds, retractions)
     // 同一次首屏校验约束轮次对账与空闲发布。
     val reconcileActivity = generationRead?.let { applyHistoryActivity(it, history) } == true
     val finished = finishHistoricalReplay(
@@ -112,8 +117,9 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
     recovered?.events?.forEach { recordPageVisibility(it, acceptedPageIds, retractions) }
 
     val pageIds = acceptedPageIds + history.records.flatMap { durableMessageIds(it) }
-    retractions.entries.removeAll { (id, revision) -> rows[id]?.let { it.bodyVisibilityRevision > revision } == true }
-    val visibleRows = rows.values.filterNot { it.id in retractions || hiddenCodexItems.hidesArchiveRow(it) }
+    harnessReplyAttempts.observeCursor(history.revision)
+    retractions.putAll(harnessReplyAttempts.retractionsFor(pageIds))
+    val visibleRows = visibleHistoryRows(retractions)
     return ReplayedRemoteTimeline(
         TimelinePage(visibleRows.filter { it.id in pageIds }, history.nextCursor, history.revision,
             projectionRetractions = retractions, turnFileChanges = authoritativeTurnFileChanges(),
@@ -123,7 +129,14 @@ internal fun RemoteTimelineProjection.replayTimelinePage(
         visibleRows,
         recovered,
         history.explicitActiveGenerationId?.takeIf { reconcileActivity && acceptsQuestionTurn(it) },
+        replacements.mapNotNull { it.currentHarnessArchive(rows) },
     )
+}
+
+private fun RemoteTimelineProjection.visibleHistoryRows(retractions: MutableMap<String, Long>): List<TimelineMessage> {
+    retractions.entries.removeAll { (id, revision) -> rows[id]?.let { it.bodyVisibilityRevision > revision } == true }
+    val waiting = harnessReplyAttempts.waitingArchiveIds()
+    return rows.values.filterNot { it.id in retractions || it.id in waiting || hiddenCodexItems.hidesArchiveRow(it) }
 }
 
 private fun RemoteTimelineProjection.recoverReplayedGeneration(
@@ -137,7 +150,7 @@ private fun RemoteTimelineProjection.recoverReplayedGeneration(
 private fun RemoteTimelineProjection.replayHistoryRecords(
     history: RemoteHistoryPage, mediaRead: Long?, firstPage: Boolean, archiveEvidence: CodexArchiveEvidence?,
     archiveCompletion: CodexArchiveCompletion?, acceptedPageIds: MutableSet<String>, retractions: MutableMap<String, Long>,
-) {
+): List<VerifiedConversationEvent.TimelineUpsert> = buildList {
     hiddenCodexItems.rememberArchiveEvidence(archiveEvidence)
     history.records.forEachIndexed { index, record ->
         val id = history.codexArchiveFallbackMessageId(index)
@@ -150,6 +163,7 @@ private fun RemoteTimelineProjection.replayHistoryRecords(
             )
         }
         events.forEach { event -> recordPageVisibility(event, acceptedPageIds, retractions) }
+        addAll(events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().filter { it.projectionRetractions.isNotEmpty() })
     }
 }
 

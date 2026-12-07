@@ -1331,10 +1331,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
 
     private fun applyTimelineUpsert(event: VerifiedConversationEvent.TimelineUpsert) {
         val id = event.message.conversationId?.value ?: return
-        if (event.message.isDeleted) {
-            applyDeletedUpsert(id, event)
-            return
-        }
+        if (event.message.isDeleted) return applyDeletedUpsert(id, event)
         val atoms = loadSendAtoms(id)
         val incoming = alignedUserUpsert(event.message, atoms) ?: return
         if (isLateFailedStreaming(id, incoming)) return
@@ -1342,7 +1339,7 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         if (blocksUpsert(id, incoming, revision, event.revision)) return
         val previous = documents.readTimelineRow(id, incoming.id)
         val upsert = prepareUpsert(id, incoming, previous, revision, event.revision) ?: return
-        commitTimelineUpsert(id, upsert, previous, atoms, revision, event.revision)
+        commitTimelineUpsert(id, upsert, previous, atoms, revision, event)
     }
 
     private fun applyDeletedUpsert(id: String, event: VerifiedConversationEvent.TimelineUpsert) {
@@ -1373,8 +1370,9 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
 
     private fun commitTimelineUpsert(
         id: String, upsert: TimelineMessage, previous: TimelineMessage?,
-        atoms: List<LocalSendAtom>, revision: ContentRevision, eventRevision: Long,
+        atoms: List<LocalSendAtom>, revision: ContentRevision, event: VerifiedConversationEvent.TimelineUpsert,
     ) {
+        val eventRevision = event.revision
         val versioned = upsert.copy(contentRevision = upsert.contentRevision ?: eventRevision)
         val existing = atoms.singleOrNull { it.matchesTimelineIdentity(versioned) }
         val projected = ContextInjectionFilter.projectMessage(versioned)
@@ -1386,6 +1384,8 @@ class EncryptedConversationMirror(context: Context, private val scope: Conversat
         val validated = projected != null && verifiedBody
         if (validated) reconcileUpsertMedia(id, upsert, previous, existing, legacy, revision, eventRevision)
         writeUpsertTimeline(id, upsert, previous, eventRevision, validated)
+        // 归档回复通过校验后，在同一事务里记录临时投影的撤回。
+        if (validated) retractProjection(id, event.projectionRetractions)
     }
 
     private fun reconcileUpsertAtom(

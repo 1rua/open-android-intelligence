@@ -2,6 +2,7 @@ package com.openandroidintelligence.conversation.data.remote
 
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.MessagePart
+import com.openandroidintelligence.conversation.ports.ConversationScope
 import com.openandroidintelligence.conversation.ports.PageRequest
 import com.openandroidintelligence.conversation.ports.VerifiedConversationEvent
 import com.openandroidintelligence.conversation.remote.AgentEndpoint
@@ -13,8 +14,10 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcChannel
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcConnectionScope
 import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcEvent
 import com.openandroidintelligence.gateway.schema.JsonValue
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -27,10 +30,16 @@ import org.junit.Test
 class HarnessReplyIdentityTest {
     @Test fun `取消终态后补读归档只保留原生回复`() = runTest {
         withRepository { repository, host, events ->
+            val main = observe(repository)
+            val assistant = observe(repository)
             host.startReply()
             runCurrent()
             val partial = events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().last().message
             assertEquals("STREAMING", partial.state)
+            val firstBatch = events.size
+            host.emit(end("attempt-1", 3))
+            runCurrent()
+            assertEquals("持久回复未到时仍须保留旧行", firstBatch, events.size)
 
             // 首屏先确认旧轮已停止，重读时补回未读到的持久回复。
             val ended = durable(4, "turn/end", obj("turn" to 1, "reason" to obj("kind" to "aborted")))
@@ -43,7 +52,10 @@ class HarnessReplyIdentityTest {
             assertTrue("应撤下停止前保留的流式行", partial.id in page.projectionRetractions)
             assertEquals(listOf("host-reply"), page.messages.filter { it.sender == "assistant" }.map { it.id })
             assertEquals(listOf(MessagePart.Text("最终正文")), page.messages.single().parts)
-            assertTrue(partial.id in repository.timeline(conversationId, PageRequest()).projectionRetractions)
+            runCurrent()
+            val update = main.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().single { it.message.id == "host-reply" }
+            assertEquals(page.projectionRetractions, update.projectionRetractions)
+            assertEquals(main, assistant)
         }
     }
 
@@ -57,12 +69,16 @@ class HarnessReplyIdentityTest {
             assertEquals("read-call", partial.executionSteps.single().stepId)
             val beforeCommit = events.size
 
-            host.emit(answer(3, "host-reply", turn = 1, step = 1, blocks = listOf(toolBlock)))
+            host.emit(answer(3, "host-reply", turn = 1, step = 1))
+            runCurrent()
+            assertEquals("持久事件和回执应一起结算", beforeCommit, events.size)
+            host.emit(end("attempt-1", 3))
             runCurrent()
             val commit = events.drop(beforeCommit)
-            assertEquals(partial.id, commit.filterIsInstance<VerifiedConversationEvent.TimelineTombstoned>().single().messageId)
-            assertEquals(listOf("host-reply"), commit.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().map { it.message.id })
-            assertTrue(commit.first() is VerifiedConversationEvent.TimelineTombstoned)
+            val replacement = commit.single() as VerifiedConversationEvent.TimelineUpsert
+            assertEquals("host-reply", replacement.message.id)
+            assertEquals(setOf(partial.id), replacement.projectionRetractions.keys)
+            assertEquals("host-reply", replacement.message.executionSteps.single().sourceMessageId)
 
             host.emit(chunk(2, obj("type" to "text-delta", "index" to 0, "text" to "迟到分片")))
             host.emit(durable(4, "tool/result", obj("turn" to 1, "callId" to "read-call", "output" to "read ok")))
@@ -71,6 +87,78 @@ class HarnessReplyIdentityTest {
             assertEquals(listOf("host-reply"), updates.map { it.message.id })
             assertEquals("read ok", updates.single().message.executionSteps.single().output)
         }
+    }
+
+    @Test fun `同轮同一步的另一条归档无法提前撤掉当前尝试`() = runTest {
+        withRepository { _, host, events ->
+            host.startReply()
+            runCurrent()
+            val afterStart = events.size
+            host.emit(answer(3, "independent", turn = 1, step = 1))
+            host.emit(chunk(1, obj("type" to "text-delta", "index" to 0, "text" to "继续")))
+            runCurrent()
+            val updates = events.drop(afterStart)
+            assertTrue(updates.none { it is VerifiedConversationEvent.TimelineTombstoned })
+            assertTrue(updates.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>()
+                .any { it.message.id == "remote-stream:attempt-1" && it.message.state == "STREAMING" })
+
+            host.emit(answer(4, "actual-reply", turn = 1, step = 1))
+            host.emit(end("attempt-1", 4))
+            runCurrent()
+            val archives = events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().filter { !it.message.localPlaceholder }
+            assertEquals(setOf("independent", "actual-reply"), archives.map { it.message.id }.toSet())
+        }
+    }
+
+    @Test fun `已观察持久游标后旧快照无法复活尝试`() = runTest {
+        withRepository { _, host, events ->
+            host.emit(answer(3, "host-reply", turn = 1, step = 1))
+            runCurrent()
+            host.emit(snapshot(2, activeAttempt("attempt-1", 2)))
+            runCurrent()
+            assertEquals(listOf("host-reply"), events.filterIsInstance<VerifiedConversationEvent.TimelineUpsert>().map { it.message.id })
+        }
+    }
+
+    @Test fun `重连快照恢复新尝试并撤下漏收结束帧的旧尝试`() = runTest {
+        withRepository { _, host, events ->
+            host.startReply()
+            runCurrent()
+            val afterStart = events.size
+            host.emit(snapshot(3, activeAttempt("attempt-2", 3), answer(3, "first-reply", turn = 1, step = 1)))
+            runCurrent()
+            val restored = events.drop(afterStart).filterIsInstance<VerifiedConversationEvent.TimelineUpsert>()
+            assertEquals(listOf("first-reply", "remote-stream:attempt-2"), restored.map { it.message.id })
+            assertEquals(setOf("remote-stream:attempt-1"), restored.first().projectionRetractions.keys)
+            assertTrue(restored.last().projectionRetractions.isEmpty())
+            val afterRestore = events.size
+            host.emit(snapshot(2, activeAttempt("attempt-1", 2)))
+            runCurrent()
+            assertTrue(events.drop(afterRestore).filterIsInstance<VerifiedConversationEvent.TimelineUpsert>()
+                .none { it.message.id == "remote-stream:attempt-1" })
+        }
+    }
+
+    @Test fun `重连同游标的早期空快照保留之后启动的尝试`() = runTest {
+        withRepository { _, host, events ->
+            host.startReply()
+            runCurrent()
+            val afterStart = events.size
+            host.emit(snapshot(2, null))
+            host.emit(chunk(1, obj("type" to "text-delta", "index" to 0, "text" to "续传")))
+            runCurrent()
+            val updates = events.drop(afterStart).filterIsInstance<VerifiedConversationEvent.TimelineUpsert>()
+            assertEquals(listOf("remote-stream:attempt-1"), updates.map { it.message.id })
+            assertEquals(listOf(MessagePart.Text("临时正文续传")), updates.single().message.parts)
+        }
+    }
+
+    private fun TestScope.observe(repository: RemoteConversationRepository): List<VerifiedConversationEvent> {
+        val events = mutableListOf<VerifiedConversationEvent>()
+        backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            repository.observeEvents(ConversationScope("profile", "host", "account", "install")).collect { events += it }
+        }
+        return events
     }
 
     @Test fun `同文归档在不同轮次步骤和更早游标上互不替换`() = runTest {
@@ -124,7 +212,8 @@ class HarnessReplyIdentityTest {
                 "harness.remote.stream.close" -> obj("ok" to true)
                 "harness.remote.call" -> {
                     assertEquals("session/page", params.text("endpoint"))
-                    obj("ok" to true, "value" to obj("cursor" to 4, "records" to records))
+                    val cursor = records.mapNotNull { it.at("event")?.number("seq") }.maxOrNull() ?: 0L
+                    obj("ok" to true, "value" to obj("cursor" to cursor, "records" to records))
                 }
                 else -> error("UNEXPECTED_HARNESS_RPC:$method")
             }
@@ -152,15 +241,26 @@ class HarnessReplyIdentityTest {
 
         fun stream(frame: JsonValue) = obj("type" to "assistant-stream", "frame" to frame)
 
+        fun end(attempt: String, seq: Long) = stream(obj("type" to "end", "attemptId" to attempt, "revision" to 6,
+            "index" to 2, "outcome" to obj("kind" to "committed", "eventType" to "assistant/message", "seq" to seq)))
+
+        fun snapshot(cursor: Long, active: JsonValue?, vararg history: JsonValue) = obj(
+            "type" to "snapshot", "cursor" to cursor, "records" to history.toList(),
+            "assistantStream" to if (active == null) obj("revision" to 2) else obj("revision" to 2, "activeAttempt" to active),
+        )
+
+        fun activeAttempt(id: String, startedAfterSeq: Long) = obj(
+            "attemptId" to id, "turn" to 1, "step" to 1, "startedAfterSeq" to startedAfterSeq, "nextIndex" to 1,
+            "stream" to listOf(obj("type" to "text-chunks", "index" to 0, "texts" to listOf("快照正文"))),
+        )
+
         fun chunk(index: Long, value: JsonValue) = stream(obj("type" to "chunk", "attemptId" to "attempt-1",
             "index" to index, "chunk" to value))
 
-        val toolBlock = obj("type" to "tool_use", "id" to "read-call", "name" to "read_file", "input" to obj())
-
-        fun answer(seq: Long, id: String, turn: Long, step: Long, blocks: List<JsonValue> = emptyList()) = durable(seq, "assistant/message", obj(
+        fun answer(seq: Long, id: String, turn: Long, step: Long) = durable(seq, "assistant/message", obj(
             "turn" to turn, "step" to step, "stream" to listOf(obj("type" to "text-chunks", "texts" to listOf("最终正文"))),
             "message" to obj("id" to id, "role" to "assistant", "source" to obj("kind" to "model"),
-                "content" to listOf(obj("type" to "text", "text" to "最终正文")) + blocks),
+                "content" to listOf(obj("type" to "text", "text" to "最终正文"))),
         ))
     }
 }

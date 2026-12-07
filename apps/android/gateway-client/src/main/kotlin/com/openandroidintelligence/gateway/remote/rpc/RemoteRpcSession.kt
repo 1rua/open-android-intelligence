@@ -20,6 +20,12 @@ interface RemoteMessageTransport {
     val activeTransport: StateFlow<RemoteTransportType?> get() = EmptyActiveTransport
 
     suspend fun send(bytes: ByteArray)
+
+    /** 有发送队列的传输须在取得发送权后、修改加密状态前执行检查。 */
+    suspend fun send(bytes: ByteArray, canSend: () -> Boolean) {
+        if (canSend()) send(bytes)
+    }
+
     fun onMessage(handler: (ByteArray) -> Unit): AutoCloseable
     fun onClose(handler: (String) -> Unit): AutoCloseable
     suspend fun close()
@@ -131,17 +137,35 @@ class RemoteRpcSession(
             if (requestId in sendingIds || pending.putIfAbsent(requestId, call) != null) throw RemoteRpcException("RPC_REQUEST_CONFLICT")
             sendingIds += requestId
         }
-        val sending = worker.launch(start = CoroutineStart.LAZY) {
-            synchronized(lock) {
-                if (closedCode != null || pending[requestId] !== call) return@launch
-                // 一旦进入发送，由隧道完成该帧的写入，调用方超时只结束等待。
-                call.sent = true
-            }
-            sendFrame(bytes)
-        }
+        // 只把本次检查交给发送任务，发送任务仍由连接持有。
+        val guard = currentCoroutineContext()[RemoteRpcSendGuard]
+        val sending = worker.launch(start = CoroutineStart.LAZY) { sendRequest(bytes, requestId, call, guard) }
         sending.invokeOnCompletion { synchronized(lock) { sendingIds -= requestId } }
         sending.start()
         return awaitResponse(requestId, call, sending, timeoutMs)
+    }
+
+    private suspend fun sendRequest(bytes: ByteArray, requestId: String, call: Pending, guard: RemoteRpcSendGuard?) {
+        if (guard == null) {
+            if (claimSend(requestId, call)) sendFrame(bytes)
+            return
+        }
+        var rejection: Exception? = null
+        withOpenTransport {
+            transport.send(bytes) {
+                rejection = guard.rejection()
+                rejection == null && claimSend(requestId, call)
+            }
+        }
+        // 解开发送锁后再唤醒调用方，拒绝仅结束当前 RPC。
+        rejection?.let(call.result::completeExceptionally)
+    }
+
+    private fun claimSend(requestId: String, call: Pending): Boolean = synchronized(lock) {
+        if (closedCode != null || pending[requestId] !== call) return false
+        // 已交给传输的帧由连接负责写完，调用方超时只结束等待。
+        call.sent = true
+        true
     }
 
     private suspend fun awaitResponse(requestId: String, call: Pending, sending: Job, timeoutMs: Long): JsonValue {
@@ -162,7 +186,7 @@ class RemoteRpcSession(
     }
 
     private fun retireWaiter(requestId: String, call: Pending, sending: Job): RemoteDeliveryOutcome {
-        // 先在发送锁内撤销。迟到的 worker 只有仍持有原登记项才能开始发送。
+        // 先在登记锁内撤销。迟到的发送任务须仍持有原登记项才能开始发送。
         val sent = synchronized(lock) { pending.remove(requestId, call); call.sent }
         if (sent) return RemoteDeliveryOutcome.UNKNOWN
         sending.cancel()
@@ -237,10 +261,12 @@ class RemoteRpcSession(
         Json.canonical(obj("v" to 1, "id" to id, "type" to type,
             "timestamp" to System.currentTimeMillis(), "payload" to payload)).encodeToByteArray()
 
-    private suspend fun sendFrame(bytes: ByteArray) {
+    private suspend fun sendFrame(bytes: ByteArray) = withOpenTransport { transport.send(bytes) }
+
+    private inline fun withOpenTransport(send: () -> Unit) {
         if (synchronized(lock) { closedCode != null }) return
-        try { transport.send(bytes) }
-        catch (failure: Exception) {
+        runCatching(send).onFailure { failure ->
+            if (failure !is Exception) throw failure
             failure.rethrowRemoteFatalOrCancellation()
             runCatching { terminate("TRANSPORT_CLOSED") }.onFailure {
                 it.rethrowRemoteFatalOrCancellation()

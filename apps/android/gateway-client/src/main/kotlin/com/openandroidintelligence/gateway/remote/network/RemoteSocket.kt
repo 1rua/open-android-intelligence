@@ -4,6 +4,10 @@ import com.openandroidintelligence.gateway.remote.rpc.RemoteRpcException
 import com.openandroidintelligence.gateway.remote.protocol.RemoteControlFrame
 import com.openandroidintelligence.gateway.remote.protocol.RemoteControlCodec
 import com.openandroidintelligence.gateway.remote.protocol.RemoteFrameLimits
+import com.openandroidintelligence.gateway.remote.runtime.obj
+import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.gateway.schema.JsonValue
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
@@ -69,6 +73,13 @@ internal class RemoteSocket(
         try { closeTransport() } finally { onFailure(code) }
     }
 }
+
+/** 按独立 Relay 数据通道的线格式和大小限制编码。 */
+internal fun RemoteFrameLimits.relayFrame(type: String, payload: JsonValue.JObject): RemoteControlFrame =
+    RemoteControlCodec.decodeRelayData(
+        Json.canonical(obj("v" to 1, "id" to UUID.randomUUID().toString(), "type" to type,
+            "timestamp" to System.currentTimeMillis(), "payload" to payload)).encodeToByteArray(), this,
+    )
 
 /** 固定上游 close-semantics.ts 同时检查关闭码和原因，未知原因文本不进入日志。 */
 internal fun remoteSocketCloseCode(code: Int, reason: String): String = when {

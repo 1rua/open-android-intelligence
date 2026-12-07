@@ -21,12 +21,18 @@ internal fun distinctAssistantIdentity(
     secondClientId: ClientMessageId?,
     secondLocal: Boolean,
 ): Boolean {
-    if (firstId == secondId || firstLocal || secondLocal) return false
+    if (firstId == secondId) return false
+    // ACP 实时与归档分别编号，不同消息键缺少可供正文折叠的关联。
+    if (isLocalAcpReply(firstId, firstLocal) || isLocalAcpReply(secondId, secondLocal)) return true
+    if (firstLocal || secondLocal) return false
     if (authoritativeMessageIds) return true
     // 旧 Gateway 的无身份行仍按占位前缀识别。原生行仅按真实 ID 区分。
     return (firstClientId != null || secondClientId != null) &&
         !isTemporaryAssistantId(firstId) && !isTemporaryAssistantId(secondId)
 }
+
+private fun isLocalAcpReply(id: String, local: Boolean): Boolean =
+    local && id.startsWith("remote-acp-stream:")
 
 private fun isTemporaryAssistantId(id: String): Boolean =
     id.startsWith("local_") || id.startsWith("stream_") || id.startsWith("asst_")

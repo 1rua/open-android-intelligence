@@ -65,6 +65,26 @@ class MirrorStreamingPersistenceTest {
         mirror.wipe()
     }
 
+    @Test fun `持久回复及其临时行撤回一起保存在离线镜像`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val mirror = EncryptedConversationMirror(context, scope, key, dispatcher)
+        try {
+            val partial = upsert("partial", "已经生成的正文", 1, "STREAMING")
+            mirror.commitNativeEvents(listOf(partial))
+            val archive = upsert("committed", "最终正文", 3, "CONFIRMED").let {
+                it.copy(message = it.message.copy(id = "host-reply", bodyOrigin = MessageBodyOrigin.REMOTE_VISIBLE),
+                    projectionRetractions = mapOf(partial.message.id to 3L))
+            }
+            mirror.commitNativeEvents(listOf(archive))
+            val restored = EncryptedConversationMirror(context, scope, key, dispatcher)
+            val visible = restored.timeline("conv_a")?.messages.orEmpty()
+            assertEquals(listOf("host-reply"), visible.map { it.id })
+            assertEquals(listOf(MessagePart.Text("最终正文")), visible.single().parts)
+        } finally {
+            mirror.wipe()
+        }
+    }
+
     private fun assistantText(mirror:EncryptedConversationMirror):String =
         mirror.timeline("conv_a")?.messages?.firstOrNull { it.sender=="assistant" }?.parts
             ?.filterIsInstance<MessagePart.Text>()?.joinToString("") { it.value }.orEmpty()
