@@ -185,89 +185,54 @@ private class InlineRenderer(
     private fun parseRange(start: Int, end: Int) {
         val htmlStack = ArrayList<HtmlOpenTag>()
         var index = start
-
         while (index < end) {
-            val character = input[index]
-
-            // 1. 反斜杠转义
-            if (character == '\\' && index + 1 < end) {
-                val next = input[index + 1]
-                if (next in EscapableCharacters) {
-                    appendMapped(next.toString(), index + 1)
-                    index += 2
-                    continue
-                }
+            val nextIndex = tryConsumeInlineToken(index, start, end, htmlStack)
+            if (nextIndex != null) {
+                index = nextIndex
+            } else {
+                appendMapped(input[index].toString(), index)
+                index++
             }
-
-            // 2. 行内代码
-            if (character == '`') {
-                index = appendCodeSpan(index, end)
-                continue
-            }
-
-            // 3. 行内数学公式（必须在代码之后，避免 `$` 在代码里被当公式）
-            if (character == '$') {
-                val nextIndex = tryInlineMath(index, end)
-                if (nextIndex != null) {
-                    index = nextIndex
-                    continue
-                }
-                // `$$` 不构成合法公式时整体按字面量消费，避免第二个 `$` 被当成单美元开头
-                if (input.startsWith("$$", index)) {
-                    appendMapped("$$", index)
-                    index += 2
-                    continue
-                }
-            }
-
-            // 4. 自动链接 / HTML 标签
-            if (character == '<') {
-                val nextIndex = tryAngleConstruct(index, end, htmlStack)
-                if (nextIndex != null) {
-                    index = nextIndex
-                    continue
-                }
-            }
-
-            // 5. Markdown 链接 [文本](url)
-            if (character == '[') {
-                val nextIndex = tryMarkdownLink(index, end)
-                if (nextIndex != null) {
-                    index = nextIndex
-                    continue
-                }
-            }
-
-            // 6. 粗体 / 斜体 / 删除线
-            if (character == '*' || character == '_' || character == '~') {
-                val nextIndex = tryEmphasis(index, end)
-                if (nextIndex != null) {
-                    index = nextIndex
-                    continue
-                }
-            }
-
-            // 7. HTML 实体
-            if (character == '&') {
-                val nextIndex = tryAppendEntity(index, end)
-                if (nextIndex != null) {
-                    index = nextIndex
-                    continue
-                }
-            }
-
-            // 8. 裸 URL 自动链接
-            if ((character == 'h' || character == 'H') && isBareLinkStart(index, start)) {
-                val nextIndex = tryBareUrl(index, end)
-                if (nextIndex != null) {
-                    index = nextIndex
-                    continue
-                }
-            }
-
-            appendMapped(character.toString(), index)
-            index++
         }
+    }
+
+    private fun tryConsumeInlineToken(
+        index: Int,
+        rangeStart: Int,
+        end: Int,
+        htmlStack: MutableList<HtmlOpenTag>,
+    ): Int? = when (input[index]) {
+        '\\' -> tryBackslashOrMath(index, end)
+        '`' -> appendCodeSpan(index, end)
+        '$' -> tryDollarOrLiteral(index, end)
+        '<' -> tryAngleConstruct(index, end, htmlStack)
+        else -> tryTextMarkupToken(index, rangeStart, end)
+    }
+
+    private fun tryTextMarkupToken(index: Int, rangeStart: Int, end: Int): Int? = when (input[index]) {
+        '[' -> tryMarkdownLink(index, end)
+        '*', '_', '~' -> tryEmphasis(index, end)
+        '&' -> tryAppendEntity(index, end)
+        'h', 'H' -> if (isBareLinkStart(index, rangeStart)) tryBareUrl(index, end) else null
+        else -> null
+    }
+
+    private fun tryBackslashOrMath(index: Int, end: Int): Int? {
+        if (index + 1 >= end) return null
+        // 反斜杠数学定界符 \(...\) / \[...\] 优先于转义；未闭合再按普通转义处理。
+        tryInlineMath(index, end)?.let { return it }
+        val next = input[index + 1]
+        if (next !in EscapableCharacters) return null
+        appendMapped(next.toString(), index + 1)
+        return index + 2
+    }
+
+    private fun tryDollarOrLiteral(index: Int, end: Int): Int? {
+        tryInlineMath(index, end)?.let { return it }
+        // `$$` 不构成合法公式时整体按字面量消费，避免第二个 `$` 被当成单美元开头。
+        if (!input.startsWith("$$", index)) return null
+        appendMapped("$$", index)
+        return index + 2
     }
 
     private fun appendCodeSpan(start: Int, end: Int): Int {
@@ -321,45 +286,9 @@ private class InlineRenderer(
     }
 
     private fun tryInlineMath(start: Int, end: Int): Int? {
-        // $$...$$ 出现在正文行内时同样按公式处理（块级由 MarkdownParser 先消费）
-        if (input.startsWith("$$", start)) {
-            val searchLimit = minOf(end, start + MaxAutolinkLength)
-            val closing = input.indexOf("$$", start + 2)
-            if (closing in (start + 2) until searchLimit) {
-                val latex = input.substring(start + 2, closing).trim()
-                if (latex.isNotEmpty() && !latex.contains('\n')) {
-                    appendMath(latex, start + 2 + input.substring(start + 2, closing).indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0))
-                    return closing + 2
-                }
-            }
-            return null
-        }
-
-        val next = input.getOrNull(start + 1) ?: return null
-        if (next.isWhitespace() || next == '$') return null
-
-        var index = start + 1
-        while (index < end) {
-            val character = input[index]
-            if (character == '\\') {
-                index += 2
-                continue
-            }
-            if (character == '$') {
-                val content = input.substring(start + 1, index)
-                val valid = index > start + 1 &&
-                    !input[index - 1].isWhitespace() &&
-                    content.isNotBlank() &&
-                    !content.contains('\n') &&
-                    !content.contains('$')
-                if (valid) {
-                    appendMath(content, start + 1 + input.substring(start + 1, index).indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0))
-                    return index + 1
-                }
-            }
-            index++
-        }
-        return null
+        val parsed = parseInlineMathSpan(input, start, end, MaxAutolinkLength) ?: return null
+        appendMath(parsed.latex, parsed.sourceStart)
+        return parsed.nextIndex
     }
 
     private fun appendMath(latex: String, sourceStart: Int) {
@@ -737,6 +666,17 @@ private class InlineRenderer(
         return null
     }
 
+    /** 跳过强调扫描时不可穿透的行内原子（反斜杠转义、行内公式、行内代码）。 */
+    private fun skipEmphasisAtom(index: Int, end: Int): Int? {
+        val current = input[index]
+        if (current == '\\' || current == '$') {
+            parseInlineMathSpan(input, index, end, MaxAutolinkLength)?.let { return it.nextIndex }
+        }
+        if (current == '\\') return index + 2
+        if (current == '`') return skipCodeSpan(index, end)
+        return null
+    }
+
     /**
      * 查找与开启标记配对的收尾标记。
      * 返回收尾 run 中「最后一个标记」的起点：这样 `***x***` 这类多重标记
@@ -745,17 +685,10 @@ private class InlineRenderer(
     private fun findClosingMarker(character: Char, from: Int, end: Int, markerLength: Int): Int {
         var index = from
         while (index < end) {
-            if (input[index] == '\\') {
-                index += 2
+            val skipped = skipEmphasisAtom(index, end)
+            if (skipped != null) {
+                index = skipped
                 continue
-            }
-            // 行内代码是不可穿透的原子：`*a `b*c` d*` 不能在代码段内部收尾
-            if (input[index] == '`') {
-                val afterCode = skipCodeSpan(index, end)
-                if (afterCode != null) {
-                    index = afterCode
-                    continue
-                }
             }
             if (input[index] == character) {
                 var runEnd = index

@@ -1,0 +1,249 @@
+package com.openandroidintelligence.conversation.workbench
+
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * LaTeX 标准定界符（`\[...\]` 与 `\(...\)`）的块级与行内解析契约测试。
+ * 覆盖代码块隔离、转义保护、嵌套括号、流式未闭合与增量来源一致性。
+ */
+class MarkdownLatexDelimiterTest {
+
+    private val colors = MarkdownColors(
+        textColor = Color.White,
+        boldColor = Color.White,
+        italicColor = Color.Gray,
+        codeColor = Color.Green,
+        codeBackground = Color.Black,
+        linkColor = Color.Blue,
+    )
+
+    @Test
+    fun parseSingleLineBracketMathBlockExtractsLatexAndMarksComplete() {
+        val input = """
+            由拉格朗日中值定理：
+            \[ f'(\xi)=\frac{f(b)-f(a)}{b-a}. \]
+            证毕。
+        """.trimIndent()
+
+        val blocks = MarkdownParser.parse(input)
+
+        assertEquals(
+            listOf(
+                TimelineBlock.Paragraph("由拉格朗日中值定理："),
+                TimelineBlock.MathBlock("f'(\\xi)=\\frac{f(b)-f(a)}{b-a}.", isComplete = true),
+                TimelineBlock.Paragraph("证毕。"),
+            ),
+            blocks,
+        )
+    }
+
+    @Test
+    fun parseMultiLineBracketMathBlockPreservesInnerLines() {
+        val input = """
+            \[
+            f'(\xi) = \frac{f(b) - f(a)}{b - a}
+            \]
+        """.trimIndent()
+
+        val blocks = MarkdownParser.parse(input)
+
+        assertEquals(
+            listOf(TimelineBlock.MathBlock("f'(\\xi) = \\frac{f(b) - f(a)}{b - a}", isComplete = true)),
+            blocks,
+        )
+    }
+
+    @Test
+    fun parseUnclosedStreamingMathBlocksMarkIncomplete() {
+        val bracketBlocks = MarkdownParser.parse("推导如下：\n\\[\n\\frac{f(b)-f(a)}{b-a}")
+        val dollarBlocks = MarkdownParser.parse("推导如下：\n$$\n\\int_0^1 x^2 dx")
+
+        val bracketMath = bracketBlocks[1] as TimelineBlock.MathBlock
+        val dollarMath = dollarBlocks[1] as TimelineBlock.MathBlock
+        assertEquals("\\frac{f(b)-f(a)}{b-a}", bracketMath.latex)
+        assertFalse("流式未闭合的 \\[ 块级公式必须标记为未完成", bracketMath.isComplete)
+        assertEquals("\\int_0^1 x^2 dx", dollarMath.latex)
+        assertFalse("流式未闭合的 $$ 块级公式必须标记为未完成", dollarMath.isComplete)
+    }
+
+    @Test
+    fun parseBracketMathInsideFencedCodeBlockRemainsCode() {
+        val input = """
+            ```tex
+            \[
+            E = mc^2
+            \]
+            \(f(x)\)
+            ```
+        """.trimIndent()
+
+        val blocks = MarkdownParser.parse(input)
+
+        val code = blocks.single() as TimelineBlock.CodeBlock
+        assertEquals("tex", code.language)
+        assertTrue(code.code.contains("\\["))
+        assertTrue(code.code.contains("\\(f(x)\\)"))
+    }
+
+    @Test
+    fun parseEscapedBracketMarkdownLinkIsNotSwallowedAsMathBlock() {
+        val input = "\\[官网](https://example.com)\n下一段普通文字"
+
+        val blocks = MarkdownParser.parse(input)
+
+        assertTrue("转义方括号链接不能被误判为块级公式", blocks.none { it is TimelineBlock.MathBlock })
+        assertEquals(TimelineBlock.Paragraph(input), blocks.single())
+    }
+
+    @Test
+    fun parseBracketMathDoesNotCloseOnLatexLinebreakFollowedByRightBracket() {
+        val input = """
+            \[
+            a \\] + b
+            \]
+        """.trimIndent()
+
+        val blocks = MarkdownParser.parse(input)
+
+        assertEquals(
+            listOf(TimelineBlock.MathBlock("a \\\\] + b", isComplete = true)),
+            blocks,
+        )
+    }
+
+    @Test(timeout = 2_000)
+    fun parseEmptyBracketMathDelimitersNeverHang() {
+        listOf("\\[", "\\[\n", "\\[\n\n", "\\[\n\\]", "\\[\\]", "\\[   \\]").forEach { input ->
+            val blocks = MarkdownParser.parse(input)
+            assertTrue("空定界符必须安全推进游标：$input", blocks.isNotEmpty())
+        }
+    }
+
+    @Test
+    fun parseBracketMathWithTrailingTextFallsBackToParagraphWithoutSwallowingNextBlock() {
+        val blocks = MarkdownParser.parse("\\[x^2\\] 结论\n# 标题")
+
+        val paragraph = blocks.firstOrNull() as? TimelineBlock.Paragraph
+        assertEquals("\\[x^2\\] 结论", paragraph?.text)
+        assertTrue(blocks.any { it is TimelineBlock.Heading })
+    }
+
+    @Test
+    fun parseBracketMathInsideBlockquoteAndStreamingCachePrefixesMatchFullParse() {
+        val text = """
+            > 引用中的公式：
+            > \[
+            > \xi \in (a, b)
+            > \]
+
+            \[
+            f'(\xi) = \frac{f(b)-f(a)}{b-a}
+            \]
+
+            后续正文。
+        """.trimIndent()
+
+        val full = MarkdownParser.parse(text)
+        val quote = full[0] as TimelineBlock.Blockquote
+        assertEquals(TimelineBlock.MathBlock("\\xi \\in (a, b)", isComplete = true), quote.blocks[1])
+        assertEquals(TimelineBlock.MathBlock("f'(\\xi) = \\frac{f(b)-f(a)}{b-a}", isComplete = true), full[1])
+
+        val cache = StreamingMarkdownCache()
+        for (offset in 0..text.length) {
+            val prefix = text.substring(0, offset)
+            assertEquals("原文偏移 $offset", MarkdownParser.parse(prefix), cache.parse(prefix).blocks)
+        }
+    }
+
+    @Test
+    fun inlineParenthesisMathSupportsNestedParensAndTrimmedSpaces() {
+        val raw = "满足 \\(f(x)\\) 在 \\([a, b]\\) 连续，则存在 \\( \\xi \\in (a, b) \\)"
+
+        val result = buildMarkdownInline(raw, colors)
+
+        assertEquals(listOf("f(x)", "[a, b]", "\\xi \\in (a, b)"), result.inlineMath.map { it.latex })
+        assertEquals("满足 f(x) 在 [a, b] 连续，则存在 \\xi \\in (a, b)", result.annotated.text)
+    }
+
+    @Test
+    fun inlineBracketMathIsRecognizedWhenClosedOnSameParagraph() {
+        val result = buildMarkdownInline("结论 \\[ f'(\\xi)=\\frac{f(b)-f(a)}{b-a}. \\] 成立", colors)
+
+        assertEquals(listOf("f'(\\xi)=\\frac{f(b)-f(a)}{b-a}."), result.inlineMath.map { it.latex })
+        assertEquals("结论 f'(\\xi)=\\frac{f(b)-f(a)}{b-a}. 成立", result.annotated.text)
+    }
+
+    @Test
+    fun inlineBackslashMathDoesNotCloseOnDoubleBackslashBeforeParenOrBracket() {
+        val parenResult = buildMarkdownInline("矩阵 \\(a \\\\) + b\\) 结束", colors)
+        val bracketResult = buildMarkdownInline("矩阵 \\[a \\\\] + b\\] 结束", colors)
+
+        assertEquals(listOf("a \\\\) + b"), parenResult.inlineMath.map { it.latex })
+        assertEquals(listOf("a \\\\] + b"), bracketResult.inlineMath.map { it.latex })
+    }
+
+    @Test
+    fun inlineCodeIsolatesBackslashMathDelimiters() {
+        val result = buildMarkdownInline("示例 `\\(f(x)\\)` 与 `\\[a+b\\]` 保持代码", colors)
+
+        assertTrue("行内代码里的 \\(...\\) 与 \\[...\\] 不得解析为公式", result.inlineMath.isEmpty())
+        assertEquals("示例 \\(f(x)\\) 与 \\[a+b\\] 保持代码", result.annotated.text)
+    }
+
+    @Test
+    fun ordinaryParensEscapesAndDoubleBackslashStayUnaffected() {
+        val ordinary = buildMarkdownInline("普通括号 (f(x)) 和（中文括号）与 [a, b]", colors)
+        assertTrue(ordinary.inlineMath.isEmpty())
+        assertEquals("普通括号 (f(x)) 和（中文括号）与 [a, b]", ordinary.annotated.text)
+
+        val unclosedOpen = buildMarkdownInline("孤立转义 \\(未闭合 以及 \\[未闭合", colors)
+        assertTrue(unclosedOpen.inlineMath.isEmpty())
+        assertEquals("孤立转义 (未闭合 以及 [未闭合", unclosedOpen.annotated.text)
+
+        val strayClose = buildMarkdownInline("孤立右括号 \\) 与 \\]", colors)
+        assertTrue(strayClose.inlineMath.isEmpty())
+        assertEquals("孤立右括号 ) 与 ]", strayClose.annotated.text)
+
+        val escapedBackslash = buildMarkdownInline("字面 \\\\(x\\\\) 与 \\\\[y\\\\]", colors)
+        assertTrue("双反斜杠转义不得触发公式", escapedBackslash.inlineMath.isEmpty())
+        assertEquals("字面 \\(x\\) 与 \\[y\\]", escapedBackslash.annotated.text)
+
+        val empty = buildMarkdownInline("空公式 \\(\\) 与 \\(   \\) 与 \\[\\]", colors)
+        assertTrue("空定界符不得产生公式", empty.inlineMath.isEmpty())
+    }
+
+    @Test
+    fun emphasisSurroundingInlineMathIsNotBrokenByMultiplicationStar() {
+        val result = buildMarkdownInline("这是 **核心结论 \\(a*b = c\\) 成立** 的证明", colors)
+
+        assertEquals(listOf("a*b = c"), result.inlineMath.map { it.latex })
+        assertEquals("这是 核心结论 a*b = c 成立 的证明", result.annotated.text)
+        val boldStart = result.annotated.text.indexOf("核心结论")
+        val boldEnd = result.annotated.text.indexOf("成立") + 2
+        assertTrue(
+            "粗体样式应完整包裹公式与后续文字",
+            result.annotated.spanStyles.any {
+                it.item.fontWeight == FontWeight.Bold && it.start == boldStart && it.end == boldEnd
+            },
+        )
+    }
+
+    @Test
+    fun inlineBackslashMathMaintainsExactSourceOffsetsForFollowingText() {
+        val text = "前 \\( f(x) \\) 后 **新字**"
+
+        val inline = buildMarkdownInline(text, colors)
+
+        assertEquals(inline.annotated.length, inline.sourceOffsets.size)
+        val span = inline.inlineMath.single()
+        assertEquals("f(x)", inline.annotated.substring(span.start, span.end))
+        assertEquals(text.indexOf("f(x)"), inline.sourceOffsets[span.start])
+        assertEquals(text.indexOf('后'), inline.sourceOffsets[inline.annotated.text.indexOf('后')])
+        assertEquals(text.indexOf('新'), inline.sourceOffsets[inline.annotated.text.indexOf('新')])
+    }
+}
