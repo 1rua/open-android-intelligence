@@ -48,7 +48,7 @@ authorization: 2026-10-21 用户直接要求修复移动端对话 Markdown 渲�
   列表、代码块，从而支持任意层级递归。
 - `MarkdownListItem` 增加 `level`、`taskState`、`number`；`taskState = NONE/UNCHECKED/CHECKED`，
   有序列表的 `number` 由解析器按层级计数，不在视图层猜。
-- 新增 `TimelineBlock.MathBlock(latex, isComplete)`；`TableAlignment` 独立成枚举。
+- 新增 `TimelineBlock.MathBlock(latex, isComplete)` 与 `TimelineBlock.DetailsBlock(summary, blocks, isOpen, isComplete)`；`TableAlignment` 独立成枚举。
 
 ### 3.2 列表与引用（`markdown/MarkdownParser.kt`）
 
@@ -63,6 +63,7 @@ authorization: 2026-10-21 用户直接要求修复移动端对话 Markdown 渲�
 - **深度预算**：引用递归最多 8 层，超出部分去掉剩余 `>` 后扁平化为段落，避免超长 `>>>>…`
   打爆调用栈；Compose 视图递归因此也有上界。
 - 流式输出时未闭合的 `$$` / `\[` 标记为 `MathBlock(latex, isComplete = false)`：保留块级结构且不暴露原始定界符，但在流式未闭合期间仅轻量展示等宽原文，闭合或流式结束后才提交 KaTeX 渲染；围栏代码与引用同理，不会吞掉整段正文。
+- **折叠块（`markdown/MarkdownDetailsParser.kt`）**：仅识别块级 `<details>` / `<details open>` 与内部首段 `<summary>...</summary>`（单行/跨行、带或不带前置空行、省略 `<summary>` 时使用资源默认标题），忽略其他属性且不引入任意 HTML/脚本执行面；支持完整嵌套 Markdown 与嵌套 `<details>`（深度上限 8 层）、流式未闭合平滑展示不暴露原始标签，并严格隔离围栏代码块与行内代码中的标签。
 
 ### 3.3 行内解析（`markdown/MarkdownInline.kt`）
 
@@ -98,10 +99,12 @@ authorization: 2026-10-21 用户直接要求修复移动端对话 Markdown 渲�
 - 每级缩进 `Dimensions.ListIndent`（16dp），标记列宽 `Dimensions.ListMarkerWidth`（20dp），
   不再用魔法数字；一级实心点、更深层级空心点，有序项显示解析出的序号。
 
-### 4.3 多级引用
+### 4.3 多级引用与折叠块
 
 `MarkdownBlockquoteView` 递归渲染，左侧竖线透明度随层级 `0.85 - depth*0.18` 递减，内容逐级内缩；
 引用内段落使用 `onSurfaceVariant` + 斜体，和正文区分但不抢注意力。
+
+`MarkdownDetailsBlockView`（`markdown/MarkdownDetailsView.kt`）复用 `M3ExpandableExpressiveCard`、`ExpandableRegion`、`rememberExpandChevronRotation` 与 `LocalMotionPolicy` 动效策略呈现 `<details>` / `<summary>` 折叠卡片：默认按 `isOpen` 初始化展开态，缺省 `<summary>` 消费 `ui-resources` 字符串资源，同条消息内多个或嵌套折叠块各自独立维护展开状态，主 App 会话与数字助手浮层共用同一渲染路径。
 
 ### 4.4 数学公式（`markdown/MarkdownMath*.kt` + `assets/katex/`）
 
