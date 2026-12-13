@@ -31,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -52,6 +53,7 @@ import com.openandroidintelligence.conversation.workbench.rememberExecutionTimin
 import com.openandroidintelligence.conversation.workbench.rememberFileDiffSheetState
 import com.openandroidintelligence.conversation.workbench.rememberStreamingPresentations
 import com.openandroidintelligence.conversation.workbench.rememberToolCardRevealTracker
+import com.openandroidintelligence.conversation.workbench.warmUpMarkdownMathDiskCache
 import com.openandroidintelligence.ui.resources.R as UiR
 import kotlin.math.roundToInt
 
@@ -152,6 +154,8 @@ internal fun AssistantSessionRoot(
     onContentHeightChanged: (Int) -> Unit = {},
     resetOnEntry: Boolean = true,
 ) {
+    val context = LocalContext.current
+    LaunchedEffect(context) { warmUpMarkdownMathDiskCache(context) }
     LaunchedEffect(controller, resetOnEntry) {
         if (resetOnEntry) controller.dispatch(AssistantUiEvent.SessionShown)
     }

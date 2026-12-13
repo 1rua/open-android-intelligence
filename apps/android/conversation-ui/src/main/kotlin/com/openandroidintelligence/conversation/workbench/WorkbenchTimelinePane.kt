@@ -39,7 +39,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -127,6 +129,8 @@ internal fun rememberWorkbenchMainPaneConfig(
 
 @Composable
 internal fun WorkbenchMainScaffold(config: WorkbenchMainPaneConfig) {
+    val context = LocalContext.current
+    LaunchedEffect(context) { warmUpMarkdownMathDiskCache(context) }
     val scope = rememberCoroutineScope()
     var overflowExpanded by remember { mutableStateOf(false) }
     var commandPopupDismissed by remember(config.state.activeThreadId) { mutableStateOf(false) }
