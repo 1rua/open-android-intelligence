@@ -65,6 +65,43 @@ class MaterialTokenGuardTest {
         )
     }
 
+    @Test fun acceptsOnlyCentralTypographyTokensAndStillChecksComponentsAndOtherRules() {
+        val source = """
+            import androidx.compose.ui.unit.sp as unit
+            val AppTypography = Typography(
+                bodyLarge = TextStyle(fontSize = 16.unit, lineHeight = 24.unit, letterSpacing = 0.2.unit),
+            )
+            object AppTextStyles {
+                val Mono = TextStyle(fontSize = 12.unit, color = Color(0xff123456))
+                fun Preview() = Text("Preview", fontSize = 17.unit)
+            }
+            val other = TextStyle(fontSize = 14.unit)
+            fun Screen() {
+                val AppTypography = Typography(bodySmall = TextStyle(fontSize = 10.unit))
+            }
+        """.trimIndent()
+        val themes = listOf(
+            "conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppTypography.kt",
+            "design-system/src/main/kotlin/com/openandroidintelligence/design/theme/AppTypography.kt",
+        )
+        MaterialTokenSourceGuard().use { guard ->
+            for (path in themes) {
+                val findings = guard.inspect(path, source)
+                assertEquals(path, listOf(7, 9, 11), findings.filter { it.rule == "HARDCODED_FONT_SIZE" }.map { it.line })
+                assertEquals(path, listOf(6), findings.filter { it.rule == "HARDCODED_COLOR" }.map { it.line })
+            }
+            val outside = listOf(
+                "app/src/main/kotlin/com/openandroidintelligence/mobile/theme/AppTypography.kt",
+                "design-system/src/main/kotlin/com/openandroidintelligence/design/components/AppTypography.kt",
+            )
+            for (path in outside) {
+                val findings = guard.inspect(path, source)
+                val fontLines = findings.filter { it.rule == "HARDCODED_FONT_SIZE" }.map { it.line }
+                assertEquals(path, listOf(3, 3, 3, 6, 7, 9, 11), fontLines)
+            }
+        }
+    }
+
     @Test fun detectsLegacyControlsAndComposedUsedThroughImports() {
         assertEquals(
             listOf("COMPOSED_MODIFIER", "LEGACY_COMPONENT", "LEGACY_COMPONENT"),
@@ -97,6 +134,91 @@ class MaterialTokenGuardTest {
                     val b = policy.reduceMotion
                     val c = external.reduceMotion
                     val reduced = policy.isReduced
+                }
+                """,
+            ),
+        )
+    }
+
+    @Test fun flagsMotionPolicyReadsInsideScopeFunctionsWithoutConfusingNestedPreferences() {
+        assertEquals(
+            (4..7).map { "RAW_MOTION_PREFERENCE" to it },
+            findingsIn(
+                """
+                import com.openandroidintelligence.ui.design.LocalMotionPolicy
+                fun render(settings: AppearanceSettings) {
+                    val policy = LocalMotionPolicy.current
+                    val immediate = LocalMotionPolicy.current.let { it.reduceMotion }
+                    val named = policy.let { current -> current.reduceMotion }
+                    val withReceiver = with(policy) { reduceMotion }
+                    val withThis = policy.run { this.reduceMotion }
+                    val preferred = settings.let { it.reduceMotion }
+                    val shadowed = policy.let { listOf(settings).any { it.reduceMotion } }
+                    val saved = policy.run { val reduceMotion = settings.reduceMotion; reduceMotion }
+                    val resolved = policy.also { update(it.isReduced) }
+                    policy.apply { save(reduceMotion = settings.reduceMotion) }
+                    settings.run { save(reduceMotion) }
+                }
+                """,
+            ).map { it.rule to it.line },
+        )
+    }
+
+    @Test fun flagsDelayedSyntheticPressEventsWithoutBlockingNormalBusinessDelays() {
+        assertEquals(
+            listOf("deferFeedback", "stretchFeedback").map { "DELAYED_PRESS_FEEDBACK" to it },
+            findingsIn(
+                """
+                import androidx.compose.foundation.interaction.PressInteraction as PointerPress
+                import kotlinx.coroutines.delay as waitFor
+                suspend fun deferFeedback(ripple: MutableInteractionSource) {
+                    val pressed = PointerPress.Press(Offset.Zero)
+                    waitFor(80)
+                    ripple.emit(pressed)
+                }
+                suspend fun stretchFeedback(ripple: MutableInteractionSource, pressed: PointerPress.Press) {
+                    fun emitRelease() { ripple.tryEmit(PointerPress.Release(pressed)) }
+                    waitFor(80)
+                    emitRelease()
+                }
+                suspend fun businessWait(events: MutableSharedFlow<PointerPress.Press>, pressed: PointerPress.Press) {
+                    waitFor(80)
+                    events.emit(pressed)
+                }
+                suspend fun immediateFeedback(ripple: MutableInteractionSource, pressed: PointerPress.Press) {
+                    ripple.emit(pressed)
+                    waitFor(80)
+                    savePreferences()
+                }
+                fun independentEffects(ripple: MutableInteractionSource, pressed: PointerPress.Press) {
+                    launch { waitFor(80); savePreferences() }
+                    launch { ripple.emit(pressed) }
+                }
+                """,
+            ).map { it.rule to it.declaration.substringBefore('/') },
+        )
+    }
+
+    @Test fun detectsDelayedReplayOfAnIncomingPressWithAnIndependentSource() {
+        assertEquals(
+            listOf("DELAYED_PRESS_FEEDBACK"),
+            rulesIn(
+                """
+                import kotlinx.coroutines.delay
+                fun replay(clicks: InteractionSource) {
+                    val visual = remember { MutableInteractionSource() }
+                    clicks.interactions.collect { event ->
+                        when (event) {
+                            is PressInteraction.Press -> launch {
+                                delay(timeout)
+                                if (stillPressed) visual.emit(event)
+                            }
+                            is HoverInteraction.Enter -> launch {
+                                delay(timeout)
+                                visual.emit(event)
+                            }
+                        }
+                    }
                 }
                 """,
             ),
@@ -139,8 +261,8 @@ class MaterialTokenGuardTest {
 
     @Test fun flagsNullClickIndicationButAcceptsNullClickLabel() {
         assertEquals(
-            List(3) { "MISSING_INDICATION" },
-            rulesIn(
+            listOf(3, 4, 5).map { Triple("MISSING_INDICATION", "controls", it) },
+            findingsIn(
                 """
                 fun controls(source: MutableInteractionSource) {
                     val noRipple = null
@@ -154,7 +276,7 @@ class MaterialTokenGuardTest {
                             onClickLabel = dismissLabel, onClick = onDismiss))
                 }
                 """,
-            ),
+            ).map { Triple(it.rule, it.declaration, it.line) },
         )
     }
 
@@ -177,8 +299,10 @@ class MaterialTokenGuardTest {
         )
     }
 
-    private fun rulesIn(source: String): List<String> = MaterialTokenSourceGuard().use { guard ->
-        guard.inspect("app/src/main/kotlin/Sample.kt", source.trimIndent()).map { it.rule }
+    private fun rulesIn(source: String): List<String> = findingsIn(source).map { it.rule }
+
+    private fun findingsIn(source: String) = MaterialTokenSourceGuard().use { guard ->
+        guard.inspect("app/src/main/kotlin/Sample.kt", source.trimIndent())
     }
 
     @Test fun materialSourcesDoNotAddOrKeepStaleExceptions() {

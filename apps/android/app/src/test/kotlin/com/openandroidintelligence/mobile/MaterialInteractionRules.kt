@@ -1,11 +1,14 @@
 package com.openandroidintelligence.mobile
 
+import org.jetbrains.kotlin.psi.KtBlockExpression
 import org.jetbrains.kotlin.psi.KtCallExpression
 import org.jetbrains.kotlin.psi.KtConstantExpression
 import org.jetbrains.kotlin.psi.KtExpression
+import org.jetbrains.kotlin.psi.KtIfExpression
 import org.jetbrains.kotlin.psi.KtNameReferenceExpression
 import org.jetbrains.kotlin.psi.KtPsiUtil
 import org.jetbrains.kotlin.psi.KtQualifiedExpression
+import org.jetbrains.kotlin.psi.KtWhenExpression
 
 internal fun findHandDrawnControls(source: MaterialSourceFile): List<MaterialViolation> =
     source.calls.filter { source.callName(it) in LAYOUTS }.mapNotNull { layout ->
@@ -37,7 +40,7 @@ private fun MaterialSourceFile.buildsControlFromLayout(
 internal fun findMissingIndications(source: MaterialSourceFile): List<MaterialViolation> =
     source.calls.filter { source.callName(it) in CLICK_MODIFIERS }.mapNotNull { click ->
         val indication = source.indicationOf(click) ?: return@mapNotNull null
-        if (!source.isNull(indication)) return@mapNotNull null
+        if (!source.canBeNull(indication) || source.isDismissScrim(click)) return@mapNotNull null
         val action = click.calleeExpression ?: return@mapNotNull null
         source.finding("MISSING_INDICATION", action, click.summary())
     }
@@ -62,27 +65,59 @@ private fun interactionSourcePosition(name: String): Int? = when (name) {
     else -> null
 }
 
-private fun MaterialSourceFile.isInteractionSource(expression: KtExpression): Boolean {
+internal fun MaterialSourceFile.isInteractionSource(expression: KtExpression): Boolean {
     if (isNull(expression)) return true
     val reference = expression as? KtNameReferenceExpression
     val type = reference?.let(::declarationOf)?.typeReference?.text.orEmpty()
-    if (type.endsWith("InteractionSource") || type.endsWith("InteractionSource?")) return true
+    if (canonical(type.trimEnd('?')).endsWith("InteractionSource")) return true
     if (type.isNotEmpty()) return false
     return references(expression) { it is KtCallExpression && callName(it).endsWith("InteractionSource") }
 }
 
 internal fun MaterialSourceFile.isNull(expression: KtExpression): Boolean =
-    isNull(expression, mutableSetOf())
+    isNull(expression, mutableSetOf(), allowSomeBranches = false)
 
-private fun MaterialSourceFile.isNull(expression: KtExpression?, visited: MutableSet<KtExpression>): Boolean {
+private fun MaterialSourceFile.canBeNull(expression: KtExpression): Boolean =
+    isNull(expression, mutableSetOf(), allowSomeBranches = true)
+
+private fun MaterialSourceFile.isNull(
+    expression: KtExpression?, visited: MutableSet<KtExpression>, allowSomeBranches: Boolean,
+): Boolean {
     val current = KtPsiUtil.deparenthesize(expression) ?: return false
     if (!visited.add(current)) return false
     return when (current) {
         is KtConstantExpression -> current.text == "null"
-        is KtNameReferenceExpression -> isNull(initializerOf(current), visited)
+        is KtNameReferenceExpression -> isNull(initializerOf(current), visited, allowSomeBranches)
+        is KtBlockExpression -> isNull(current.statements.lastOrNull(), visited, allowSomeBranches)
+        is KtIfExpression, is KtWhenExpression -> allowSomeBranches && current.branches().any {
+            isNull(it, visited, allowSomeBranches)
+        }
         else -> false
     }
 }
+
+private fun KtExpression.branches(): List<KtExpression> = when (this) {
+    is KtIfExpression -> listOfNotNull(then, `else`)
+    is KtWhenExpression -> entries.mapNotNull { it.expression }
+    else -> emptyList()
+}
+
+private fun MaterialSourceFile.isDismissScrim(click: KtCallExpression): Boolean {
+    if (callName(click) != "clickable" || click.namedArgument("onClickLabel") == null) return false
+    val modifiers = click.modifierChain()
+    if (modifiers.none { callName(it) == "fillMaxSize" }) return false
+    return modifiers.filter { callName(it) == "background" }.any { background ->
+        val color = background.namedArgument("color") ?: background.positionalArgument(0)
+        references(color) {
+            it is KtQualifiedExpression && nameOf(it.selectorExpression) == "scrim" &&
+                it.receiverExpression.text == "MaterialTheme.colorScheme"
+        }
+    }
+}
+
+internal fun KtCallExpression.modifierChain(): List<KtCallExpression> =
+    generateSequence(qualifier()) { (it as? KtQualifiedExpression)?.receiverExpression }
+        .mapNotNull { (it as? KtQualifiedExpression)?.selectorExpression as? KtCallExpression }.toList()
 
 internal fun KtCallExpression.positionalArgument(index: Int): KtExpression? =
     valueArguments.getOrNull(index)?.takeIf { it.argumentName() == null }?.getArgumentExpression()

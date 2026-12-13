@@ -1,0 +1,9 @@
+main
+debug
+release
+full
+play
+fullDebug
+playDebug
+fullRelease
+playRelease

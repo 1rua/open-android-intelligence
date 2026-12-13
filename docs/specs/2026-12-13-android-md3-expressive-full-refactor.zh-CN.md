@@ -10,7 +10,7 @@ related_adr:
 
 # Android 前端 UI 全面重构至官方最新 Material Design 3 Expressive 规格与路线图
 
-> **状态声明**：本文档记录已完成对齐的重构目标规格、源码级现状审计与分阶段实施蓝图（`status: proposed`），**尚未进入源码修改阶段**。所有现状数据与行号均来自 2026-12-13 对 `dev` 分支的直接源码核查。
+> **实施状态**　Phase 0 已在 [PR #337](https://github.com/1rua/open-android-intelligence/pull/337) 开始验证。第 1 节是迁移前审计，后续章节为目标，最终状态以阶段验收和实际合入记录为准。
 
 ---
 
@@ -84,6 +84,20 @@ related_adr:
   - 引入 `androidx.compose.ui:ui-test-junit4-accessibility` 并封装 `enableAccessibilityChecks()` 测试辅助；
   - 引入 **Roborazzi**（配置适配现有 JVM `forkEvery = 1` 与测试基线目录，验证静息态 + `performTouchInput { down(...) }` 按下态截屏链路跑通）；
   - 扩展 `MaterialTokenGuardTest` 为覆盖全 UI 模块的静态架构守卫（在过渡期通过显式“存量清零白名单”逐阶段收紧，禁止任何**新增** `bouncyClickable`、`M3Morphing*`、`M3ExpressiveCard`、`SettingsItemMorph`、`Modifier.composed`、硬编码 `Color(0x...)`/`tween`/`sp` 与 `.reduceMotion` 误读）。
+
+#### Phase 0 实验记录与回归边界
+
+- 以 `43ac649c` 为基线，仅切换 BOM 后 Full 依赖检查报 26 项不兼容。采用 Gradle 9.6.0、AGP 9.5.3、内建 Kotlin 与 Compose 编译插件 2.2.10、编译 SDK 37.1、JDK 21 后，Full 和 Play 依赖检查、Kotlin 编译及设备测试编译通过。安装下限仍为 31，目标版本仍为 35。
+- [稳定 BOM 2026.12.00](https://developer.android.com/develop/ui/compose/bom/bom-mapping) 对应 UI 1.13.1、Material 3 1.5.0、Adaptive 1.3.0。临时加入 Adaptive、Adaptive Layout 与 MDC Android 1.14.0 的测试依赖后，转场、设置、折叠及工具卡共 52 项通过。五档窗口使用 [currentWindowAdaptiveInfoV2](https://developer.android.com/reference/kotlin/androidx/compose/material3/adaptive/package-summary)，旧入口默认不含最大两档。
+- 官方 [Material Color Utilities](https://github.com/material-foundation/material-color-utilities) 的 Android 发布入口为 MDC。用其 1.14.0 发布包验证色相调和、HCT 和深浅 12 个固定角色。公开的 MaterialColors.harmonize 可用于运行时调和，完整色板工具类限制库内使用。固定预设应由官方实现生成，避免 App 直接调用受限接口。
+- [Compose 无障碍检查](https://developer.android.com/reference/kotlin/androidx/compose/ui/test/junit4/accessibility/package-summary) 要求 API 34 以上且不支持 Robolectric，独立设备任务使用 API 35。截图使用固定 API 34 的原生渲染，缺图和错图均须失败。仅显式录制使用 `-Poai.recordScreenshots=true`。
+
+| 迁移前测试 | 保留的用户行为 | 对应组件迁移通过后退役的断言 |
+| --- | --- | --- |
+| SettingsItemMorphTest | 按住取消、拖动、禁用和仅回调一次 | 100ms 延迟、胶囊像素与假波纹 |
+| M3ExpressiveComponentsTest | 热区、只读语义、展开和独立操作 | 手工缩放、固定圆角和旧阴影 |
+| M3ExpressiveCardRadiusTest | 新卡片的视觉与裁切回归 | 20dp 私有常数 |
+| MotionPhysicsTest | 减少动态和布局稳定性 | 私有弹簧排序及按压缩放常数 |
 
 ### Phase 1：抽出独立 `:design-system` 模块与官方令牌基线
 - 在 [apps/android/settings.gradle.kts](../../apps/android/settings.gradle.kts) 与 [apps/android/build.gradle.kts](../../apps/android/build.gradle.kts) 注册 `:design-system` 并加入 `appAndroid12RuntimeLibraries`（保持 `minSdk = 31`）。

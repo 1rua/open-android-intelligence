@@ -8,6 +8,7 @@ import org.jetbrains.kotlin.psi.KtCallExpression
 import org.jetbrains.kotlin.psi.KtConstantExpression
 import org.jetbrains.kotlin.psi.KtExpression
 import org.jetbrains.kotlin.psi.KtImportDirective
+import org.jetbrains.kotlin.psi.KtObjectDeclaration
 import org.jetbrains.kotlin.psi.KtProperty
 import org.jetbrains.kotlin.psi.KtQualifiedExpression
 import org.jetbrains.kotlin.psi.KtSimpleNameExpression
@@ -50,12 +51,36 @@ private fun isColorRole(name: String) = name.endsWith("Color", ignoreCase = true
 
 internal fun findLiteralTypographyAndMotion(source: MaterialSourceFile): List<MaterialViolation> {
     val fonts = source.qualified.filter {
-        source.nameOf(it.selectorExpression) == "sp" && it.receiverExpression.isNumber()
+        source.nameOf(it.selectorExpression) == "sp" && it.receiverExpression.isNumber() &&
+            !source.isThemeTypographyToken(it)
     }.map { source.finding("HARDCODED_FONT_SIZE", it) }
     val motion = source.calls.filter {
         source.callName(it) in MOTION_FACTORIES && source.isUiQualifier(it.qualifier())
     }.map { source.finding("HARDCODED_MOTION", it) }
     return fonts + motion
+}
+
+private fun MaterialSourceFile.isThemeTypographyToken(size: KtQualifiedExpression): Boolean {
+    if (path.substringBefore('/') !in THEME_MODULES || !path.substringBeforeLast('/').endsWith("/theme")) return false
+    val argument = size.parent as? KtValueArgument ?: return false
+    if (argument.argumentName() !in TEXT_METRICS) return false
+    val style = argument.parent.parent as? KtCallExpression ?: return false
+    if (callName(style) != "TextStyle") return false
+    // 仅认可直接声明的主题样式，组件、局部变量和同文件的其他规则仍须检查。
+    return isAppTypographyStyle(style) || isAppTextStylesMember(style)
+}
+
+private fun MaterialSourceFile.isAppTypographyStyle(style: KtCallExpression): Boolean {
+    val slot = style.parent as? KtValueArgument ?: return false
+    val typography = slot.parent.parent as? KtCallExpression ?: return false
+    val token = typography.parent as? KtProperty ?: return false
+    return callName(typography) == "Typography" && token.isTopLevel && !token.isVar && token.name == "AppTypography"
+}
+
+private fun MaterialSourceFile.isAppTextStylesMember(style: KtCallExpression): Boolean {
+    val token = style.parent as? KtProperty ?: return false
+    val styles = token.parent.parent as? KtObjectDeclaration ?: return false
+    return !token.isVar && styles.parent == file && styles.name == "AppTextStyles"
 }
 
 internal fun findLegacyComponents(source: MaterialSourceFile): List<MaterialViolation> {
@@ -127,6 +152,8 @@ internal fun KtCallExpression.summary(): String =
 
 internal fun PsiElement.ancestors(): Sequence<PsiElement> = generateSequence(parent) { it.parent }
 
+private val THEME_MODULES = setOf("conversation-ui", "design-system")
+private val TEXT_METRICS = setOf("fontSize", "lineHeight", "letterSpacing")
 private val MOTION_FACTORIES = setOf("tween", "keyframes", "keyframesWithSpline")
 private val ARGB = Regex("""0[xX](?:[0-9a-fA-F]_*){8}[uUlL]*""")
 private val NATIVE_COLOR_FACTORIES = setOf("setBackgroundColor", "setTextColor", "android.graphics.drawable.ColorDrawable")

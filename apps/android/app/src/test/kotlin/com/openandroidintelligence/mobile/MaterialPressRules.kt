@@ -1,11 +1,17 @@
 package com.openandroidintelligence.mobile
 
+import org.jetbrains.kotlin.com.intellij.psi.PsiElement
 import org.jetbrains.kotlin.lexer.KtTokens
 import org.jetbrains.kotlin.psi.KtBinaryExpression
+import org.jetbrains.kotlin.psi.KtBlockExpression
 import org.jetbrains.kotlin.psi.KtCallExpression
 import org.jetbrains.kotlin.psi.KtExpression
+import org.jetbrains.kotlin.psi.KtLambdaExpression
 import org.jetbrains.kotlin.psi.KtNameReferenceExpression
-import org.jetbrains.kotlin.psi.KtQualifiedExpression
+import org.jetbrains.kotlin.psi.KtNamedFunction
+import org.jetbrains.kotlin.psi.KtWhenConditionIsPattern
+import org.jetbrains.kotlin.psi.KtWhenEntry
+import org.jetbrains.kotlin.psi.KtWhenExpression
 
 internal fun findPressScales(source: MaterialSourceFile): List<MaterialViolation> =
     source.calls.filter { source.callName(it) in SCALES }.mapNotNull { transform ->
@@ -48,7 +54,7 @@ private fun MaterialSourceFile.duplicatePressColor(click: KtCallExpression): KtE
         if (isNull(onClick)) return null
     }
     return colorArguments(click).firstOrNull { color ->
-        references(color) { pressed ->
+        references(color, followPropertyReceivers = false) { pressed ->
             pressed is KtCallExpression && callName(pressed) == "collectIsPressedAsState" &&
                 interactionOrigin(pressed.qualifier()) == interactionOrigin(interaction)
         }
@@ -62,10 +68,6 @@ private fun MaterialSourceFile.colorArguments(click: KtCallExpression): List<KtE
     return named + backgrounds
 }
 
-private fun KtCallExpression.modifierChain(): List<KtCallExpression> =
-    generateSequence(qualifier()) { (it as? KtQualifiedExpression)?.receiverExpression }
-        .mapNotNull { (it as? KtQualifiedExpression)?.selectorExpression as? KtCallExpression }.toList()
-
 private fun MaterialSourceFile.interactionOrigin(expression: KtExpression?): Any? {
     val reference = expression as? KtNameReferenceExpression ?: return expression?.text
     val declaration = declarationOf(reference) ?: return reference.getReferencedName()
@@ -73,6 +75,64 @@ private fun MaterialSourceFile.interactionOrigin(expression: KtExpression?): Any
     return if (alias == null) declaration else interactionOrigin(alias)
 }
 
+internal fun findDelayedPressFeedback(source: MaterialSourceFile): List<MaterialViolation> =
+    source.calls.filter { source.callName(it) in DELAYS }.mapNotNull { delay ->
+        val statement = if (delay.qualifier()?.text == "kotlinx.coroutines") delay.parent else delay
+        val block = statement.parent as? KtBlockExpression ?: return@mapNotNull null
+        val visited = mutableSetOf<PsiElement>()
+        val emission = block.statements.asSequence().dropWhile { it != statement }.drop(1)
+            .firstNotNullOfOrNull { source.pressEmission(it, visited) } ?: return@mapNotNull null
+        source.finding("DELAYED_PRESS_FEEDBACK", delay, "${delay.summary()} -> ${emission.summary()}")
+    }
+
+private fun MaterialSourceFile.pressEmission(element: PsiElement, visited: MutableSet<PsiElement>): KtCallExpression? {
+    // 跳过独立回调和未调用的局部函数，只沿延时后的实际调用查找交互事件。
+    if (!visited.add(element) || element is KtNamedFunction || element is KtLambdaExpression) return null
+    if (element is KtCallExpression) {
+        if (isPressEmission(element)) return element
+        val body = calledFunctionBody(element)
+        if (body != null) pressEmission(body, visited)?.let { return it }
+    }
+    return element.children.firstNotNullOfOrNull { pressEmission(it, visited) }
+}
+
+private fun MaterialSourceFile.calledFunctionBody(call: KtCallExpression): KtExpression? {
+    if (call.qualifier() != null) return null
+    val name = call.calleeExpression as? KtNameReferenceExpression ?: return null
+    return (declarationOf(name) as? KtNamedFunction)?.bodyExpression
+}
+
+private fun MaterialSourceFile.isPressEmission(call: KtCallExpression): Boolean {
+    if (callName(call) !in EMISSIONS || !isInteractionSource(call.qualifier() ?: return false)) return false
+    val event = call.namedArgument("interaction") ?: call.positionalArgument(0)
+    return references(event) { candidate ->
+        when (candidate) {
+            is KtCallExpression -> callName(candidate) in PRESS_EVENTS &&
+                canonical(candidate.qualifier()?.text.orEmpty().substringAfterLast('.')) == "PressInteraction"
+            is KtNameReferenceExpression -> isPressType(declarationOf(candidate)?.typeReference?.text) ||
+                isPressBranch(candidate)
+            else -> false
+        }
+    }
+}
+
+private fun MaterialSourceFile.isPressBranch(reference: KtNameReferenceExpression): Boolean =
+    reference.ancestors().filterIsInstance<KtWhenEntry>().any { branch ->
+        val subject = (branch.parent as? KtWhenExpression)?.subjectExpression
+        subject?.text == reference.text && branch.conditions.filterIsInstance<KtWhenConditionIsPattern>().any {
+            !it.isNegated && isPressType(it.typeReference?.text)
+        }
+    }
+
+private fun MaterialSourceFile.isPressType(type: String?): Boolean {
+    val name = type?.trimEnd('?') ?: return false
+    val owner = name.substringBeforeLast('.').substringAfterLast('.')
+    return canonical(owner) == "PressInteraction" && name.substringAfterLast('.') in PRESS_EVENTS
+}
+
+private val DELAYS = setOf("delay", "kotlinx.coroutines.delay")
+private val EMISSIONS = setOf("emit", "tryEmit")
+private val PRESS_EVENTS = setOf("Press", "Release", "Cancel")
 private val SCALES = setOf("scale", "graphicsLayer")
 private val SCALE_AXES = setOf("scaleX", "scaleY")
 private val PRESS_NAMES = setOf("pressed", "isPressed", "pressScale", "pressedScale", "PressScaleCompact", "PressScaleDefault")

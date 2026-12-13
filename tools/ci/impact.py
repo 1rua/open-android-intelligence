@@ -78,6 +78,7 @@ SECURITY_OR_CONTRACT_PATHS = {
     ".github/actions/android-lane/action.yml",
     ".github/actions/android-sdk/action.yml",
     "apps/android/ci/material-token-baseline.txt",
+    "apps/android/ci/ui-source-sets.txt",
     "tools/ci/android_ui_checks.py",
     "tools/test_android_ui_checks.py",
     "apps/android/ci/app-regression.txt",

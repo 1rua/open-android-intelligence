@@ -19,7 +19,8 @@ internal fun inspectMaterialSources(root: File): List<MaterialViolation> =
 private fun materialSourceFiles(root: File): Sequence<File> = UI_MODULES.asSequence().flatMap { module ->
     val sourceRoot = root.resolve("$module/src")
     check(module == "design-system" || sourceRoot.isDirectory) { "缺少 UI 模块源码目录：$module/src" }
-    PRODUCTION_SOURCE_SETS.asSequence().map(sourceRoot::resolve).filter(File::isDirectory).flatMap { directory ->
+    val sets = root.resolve("ci/ui-source-sets.txt").readLines().filter(String::isNotBlank)
+    sets.asSequence().map(sourceRoot::resolve).filter(File::isDirectory).flatMap { directory ->
         directory.walkTopDown().filter { it.isFile && it.extension == "kt" }
     }
 }
@@ -58,4 +59,3 @@ private fun readBaseline(lines: List<String>): Set<String> {
 }
 
 private val UI_MODULES = listOf("app", "conversation-ui", "plugin-ui", "assistant-holder", "screen-control", "design-system")
-private val PRODUCTION_SOURCE_SETS = listOf("main", "debug", "release", "full", "play")

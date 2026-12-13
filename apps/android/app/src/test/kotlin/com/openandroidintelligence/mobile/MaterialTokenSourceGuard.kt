@@ -16,7 +16,6 @@ import org.jetbrains.kotlin.psi.KtNameReferenceExpression
 import org.jetbrains.kotlin.psi.KtParameter
 import org.jetbrains.kotlin.psi.KtProperty
 import org.jetbrains.kotlin.psi.KtPsiFactory
-import org.jetbrains.kotlin.psi.KtPsiUtil
 import org.jetbrains.kotlin.psi.KtQualifiedExpression
 import org.jetbrains.kotlin.psi.KtSimpleNameExpression
 
@@ -37,7 +36,7 @@ internal class MaterialTokenSourceGuard : AutoCloseable {
         return findLiteralColors(model) + findLiteralTypographyAndMotion(model) +
             findLegacyComponents(model) + findRawMotionPreferences(model) +
             findHandDrawnControls(model) + findMissingIndications(model) +
-            findPressScales(model) + findDuplicatePressFeedback(model)
+            findPressScales(model) + findDuplicatePressFeedback(model) + findDelayedPressFeedback(model)
     }
 
     override fun close() = Disposer.dispose(disposable)
@@ -92,22 +91,22 @@ internal class MaterialSourceFile(val path: String, val file: KtFile) {
     fun initializerOf(reference: KtNameReferenceExpression): KtExpression? =
         (declarationOf(reference) as? KtProperty)?.delegateExpressionOrInitializer
 
-    fun references(expression: KtExpression?, matches: (KtExpression) -> Boolean): Boolean =
-        references(expression, matches, mutableSetOf())
-
-    private fun references(
-        expression: KtExpression?, matches: (KtExpression) -> Boolean, visited: MutableSet<PsiElement>,
+    fun references(
+        expression: KtExpression?, followPropertyReceivers: Boolean = true, matches: (KtExpression) -> Boolean,
     ): Boolean {
-        val current = KtPsiUtil.deparenthesize(expression) ?: return false
-        if (!visited.add(current)) return false
-        if (matches(current)) return true
-        if (current is KtNameReferenceExpression) {
-            val qualifier = current.parent as? KtQualifiedExpression
-            if (qualifier?.selectorExpression == current) return false
-            return references(initializerOf(current), matches, visited)
+        val visited = mutableSetOf<PsiElement>()
+        fun visit(element: PsiElement): Boolean {
+            if (!visited.add(element)) return false
+            if (element is KtExpression && matches(element)) return true
+            if (!followPropertyReceivers && element.isUnknownPropertyAccess()) return false
+            if (referencedInitializer(element)?.let(::visit) == true) return true
+            return element.children.any(::visit)
         }
-        return current.elements<KtExpression>().any { it != current && references(it, matches, visited) }
+        return expression?.let(::visit) == true
     }
+
+    private fun referencedInitializer(element: PsiElement): KtExpression? =
+        (element as? KtNameReferenceExpression)?.takeUnless { it.isSelector() }?.let(::initializerOf)
 
     fun lineOf(element: PsiElement): Int = file.viewProvider.document
         ?.getLineNumber(element.textOffset)?.plus(1) ?: error("无法定位源码行：$path")
@@ -127,6 +126,14 @@ internal class MaterialSourceFile(val path: String, val file: KtFile) {
         val WHITESPACE = Regex("""\s+""")
     }
 }
+
+private fun PsiElement.isUnknownPropertyAccess(): Boolean {
+    val selection = (this as? KtQualifiedExpression)?.selectorExpression as? KtNameReferenceExpression
+    return selection != null && selection.getReferencedName() != "value"
+}
+
+private fun KtNameReferenceExpression.isSelector(): Boolean =
+    (parent as? KtQualifiedExpression)?.selectorExpression == this
 
 internal inline fun <reified T : PsiElement> PsiElement.elements(): Collection<T> =
     PsiTreeUtil.collectElementsOfType(this, T::class.java)

@@ -60,3 +60,12 @@ def test_ui_exceptions_can_only_shrink(tmp_path):
         path.write_text(contents, encoding="utf-8")
         result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
         assert (result.returncode == 0) == success, result
+
+
+def test_channel_specific_ui_is_included_in_the_check():
+    sources = (REPO_ROOT / "apps/android/ci/ui-source-sets.txt").read_text(encoding="utf-8").splitlines()
+    for channel in ("full", "play"):
+        assert channel in sources
+        assert all(channel + variant in sources for variant in ("Debug", "Release"))
+    assert {"main", "debug", "release"} <= set(sources)
+    assert "androidTest" not in sources

@@ -55,6 +55,7 @@ import org.robolectric.annotation.GraphicsMode
 
 private const val SCREENSHOT_SURFACE = "conversation-screenshot-surface"
 private const val EXPRESSIVE_ACTION = "expressive-action"
+private const val SETTINGS_NAVIGATION = "settings-navigation"
 private const val COMPOSER_SEND = "chat-composer-send"
 private const val PRESS_SETTLE_MILLIS = 320L
 private val screenshotOptions = RoborazziOptions(
@@ -88,6 +89,22 @@ class ConversationScreenshotTest {
             }
         }
         captureRestingAndPressed("settings-light", EXPRESSIVE_ACTION) { actions }
+    }
+
+    @Test
+    fun lightSettingsNavigationShowsRestingAndPressedRow() {
+        var opens = 0
+        // 单独截取真实导航行，确保按下态差异来自设置控件本身。
+        mountSurface(width = 360.dp) {
+            SettingsSectionCard {
+                SettingsNavigationItem(
+                    headline = stringResource(UiR.string.settings_title_appearance),
+                    onClick = { opens++ },
+                    modifier = Modifier.testTag(SETTINGS_NAVIGATION),
+                )
+            }
+        }
+        captureRestingAndPressed("settings-navigation-light", SETTINGS_NAVIGATION) { opens }
     }
 
     @Test

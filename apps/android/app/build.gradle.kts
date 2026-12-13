@@ -72,9 +72,12 @@ tasks.withType<Test>().configureEach {
     }
     // 源码守卫也读取其他 UI 模块。跨模块新增违规必须使测试缓存失效。
     val uiModules = listOf("app", "conversation-ui", "assistant-holder", "plugin-ui", "screen-control", "design-system")
+    val uiSetFile = rootProject.layout.projectDirectory.file("ci/ui-source-sets.txt")
+    val uiSets = providers.fileContents(uiSetFile).asText.get().lines().filter(String::isNotBlank)
+    inputs.file(uiSetFile).withPathSensitivity(PathSensitivity.RELATIVE)
     val uiSources = uiModules.map { module ->
         rootProject.fileTree("$module/src") {
-            include(listOf("main", "debug", "release", "full", "play").map { "$it/**/*.kt" })
+            include(uiSets.map { "$it/**/*.kt" })
         }
     }
     inputs.files(uiSources).withPropertyName("uiSources").withPathSensitivity(PathSensitivity.RELATIVE)
