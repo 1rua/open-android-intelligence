@@ -71,8 +71,8 @@ class AttachmentPreviewHostModalTest {
         action.assertDoesNotExist()
         compose.runOnIdle {
             val provider = hostView.accessibilityNodeProvider
-            assertNull(provider.createAccessibilityNodeInfo(editorId))
-            assertNull(provider.createAccessibilityNodeInfo(actionId))
+            assertInaccessible(provider.createAccessibilityNodeInfo(editorId))
+            assertInaccessible(provider.createAccessibilityNodeInfo(actionId))
             assertFalse(provider.performAction(actionId, AccessibilityNodeInfo.ACTION_CLICK, null))
         }
 
@@ -98,6 +98,18 @@ class AttachmentPreviewHostModalTest {
         compose.runOnIdle { assertNotNull(hostView.accessibilityNodeProvider.createAccessibilityNodeInfo(actionId)) }
         action.performClick()
         assertEquals(1, activations)
+    }
+
+    // 系统无障碍未启用时，新版 Compose 可能为失效编号返回空节点。
+    private fun assertInaccessible(node: AccessibilityNodeInfo?) {
+        if (node == null) return
+        assertNull(node.text)
+        assertNull(node.contentDescription)
+        assertFalse(node.isVisibleToUser)
+        assertFalse(node.isFocusable)
+        assertFalse(node.isClickable)
+        assertEquals(0, node.childCount)
+        assertEquals(emptyList<AccessibilityNodeInfo.AccessibilityAction>(), node.actionList)
     }
 
     @Test

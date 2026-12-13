@@ -27,6 +27,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.password
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -300,16 +302,18 @@ private fun RemoteLoginInput(
     onTogglePassword: (() -> Unit)? = null,
     fieldTestTag: String? = null,
 ) {
+    // 凭据显隐只切换遮挡状态，保持密码字段身份并让读屏与画面一致。
+    val maskPassword = onTogglePassword != null && !passwordVisible
+    val passwordSemantics = if (onTogglePassword == null) Modifier else Modifier.semantics {
+        password(isPasswordObfuscated = maskPassword)
+    }
     OutlinedTextField(value, onValueChange, enabled = !busy, singleLine = true,
         label = { Text(label, style = MaterialTheme.typography.bodyMedium) },
         isError = isError,
         supportingText = supportingText?.let { { Text(it, style = MaterialTheme.typography.bodySmall) } },
-        visualTransformation = if (onTogglePassword != null && !passwordVisible) PasswordVisualTransformation() else VisualTransformation.None,
+        visualTransformation = if (maskPassword) PasswordVisualTransformation() else VisualTransformation.None,
         trailingIcon = when {
-            onTogglePassword != null -> ({ IconButton(onClick = onTogglePassword) {
-                Icon(if (passwordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                    stringResource(if (passwordVisible) UiR.string.common_accessibility_hide_password else UiR.string.common_accessibility_show_password))
-            } })
+            onTogglePassword != null -> ({ LoginPasswordVisibilityButton(passwordVisible, onTogglePassword) })
             onClear != null && value.isNotEmpty() -> ({ IconButton(onClick = onClear) {
                 Icon(Icons.Default.Close, stringResource(UiR.string.common_accessibility_clear_text))
             } })
@@ -318,7 +322,19 @@ private fun RemoteLoginInput(
         shape = MaterialTheme.shapes.medium, keyboardOptions = keyboardOptions, keyboardActions = keyboardActions,
         modifier = Modifier
             .fillMaxWidth()
+            .then(passwordSemantics)
             .then(if (fieldTestTag != null) Modifier.testTag(fieldTestTag) else Modifier))
+}
+
+/** 密码显隐按钮始终告知用户下一次点击执行的操作。 */
+@Composable
+private fun LoginPasswordVisibilityButton(visible: Boolean, onToggle: () -> Unit) {
+    IconButton(onClick = onToggle) {
+        Icon(
+            if (visible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+            stringResource(if (visible) UiR.string.common_accessibility_hide_password else UiR.string.common_accessibility_show_password),
+        )
+    }
 }
 
 /** 登录页官方/自建共用主操作形变按钮，统一圆角比例、覆盖层层级与加载指示。 */

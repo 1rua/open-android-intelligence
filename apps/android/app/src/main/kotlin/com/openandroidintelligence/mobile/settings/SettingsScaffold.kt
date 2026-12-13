@@ -44,6 +44,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -80,7 +81,11 @@ internal fun SettingsPageScaffold(
             TopAppBar(
                 title = { Text(title) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    // 抽屉打开时优先聚焦返回按钮，避免自动选中表单输入框并滚动到光标。
+                    val focus = if (presentation == SettingsPresentation.SIDEBAR) {
+                        Modifier.focusProperties { canFocus = true }
+                    } else Modifier
+                    IconButton(onClick = onBack, modifier = focus) {
                         if (closeSemantics) Icon(Icons.Default.Close, "关闭设置")
                         else Icon(Icons.AutoMirrored.Filled.ArrowBack, backDescription)
                     }

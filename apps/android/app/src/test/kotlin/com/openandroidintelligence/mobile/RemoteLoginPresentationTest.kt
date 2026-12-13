@@ -16,6 +16,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.text.AnnotatedString
 import androidx.test.core.app.ApplicationProvider
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.kernel.*
@@ -62,16 +63,36 @@ class RemoteLoginPresentationTest {
         compose.onNodeWithTag("remote-self-hosted-login").assertIsDisplayed()
         compose.onNodeWithText("邮箱 / 账号").performTextInput("alice")
         compose.onNodeWithText("访问凭据 / 密码").performTextInput("secret")
-        compose.onNodeWithText("访问凭据 / 密码").assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password))
+        assertPasswordPresentation(obfuscated = true, displayed = "••••••")
         compose.onNodeWithContentDescription("显示密码").performClick()
-        compose.onNodeWithText("访问凭据 / 密码").assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Password))
+        assertPasswordPresentation(obfuscated = false, displayed = "secret")
         compose.onNodeWithContentDescription("隐藏密码").performClick()
+        assertPasswordPresentation(obfuscated = true, displayed = "••••••")
+        switchLoginModeAndAssertPasswordCleared()
+        compose.onNodeWithText("访问凭据 / 密码").performTextInput("secret")
+        compose.onNodeWithContentDescription("显示密码").performClick()
+        assertPasswordPresentation(obfuscated = false, displayed = "secret")
+        switchLoginModeAndAssertPasswordCleared()
+        assertEquals("切换入口与密码显示都不能发起认证", 0, logins)
+    }
+
+    // 无论切换前是否显示密码，返回时均保留账号、清空凭据并恢复遮挡。
+    private fun switchLoginModeAndAssertPasswordCleared() {
         compose.onNodeWithText("使用官方服务").performClick()
         compose.onNodeWithTag("remote-official-login").assertIsDisplayed()
         compose.onNodeWithText("使用自部署服务").performClick()
         compose.onNodeWithText("邮箱 / 账号").assertTextContains("alice")
-        compose.onNodeWithText("访问凭据 / 密码").assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, androidx.compose.ui.text.AnnotatedString("")))
-        assertEquals("切换入口与密码显示都不能发起认证", 0, logins)
+        assertPasswordPresentation(obfuscated = true, displayed = "")
+        compose.onNodeWithText("访问凭据 / 密码")
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.InputText, AnnotatedString("")))
+    }
+
+    // 凭据身份始终保留，读屏报告的遮挡状态必须与实际显示内容一致。
+    private fun assertPasswordPresentation(obfuscated: Boolean, displayed: String) {
+        compose.onNodeWithText("访问凭据 / 密码")
+            .assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password))
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.IsPasswordObfuscated, obfuscated))
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString(displayed)))
     }
 
     @Test fun selfHostedLoginSubmitsTheActualFormOnceAndClearsTheSecret() {
@@ -84,7 +105,7 @@ class RemoteLoginPresentationTest {
         compose.onNodeWithText("登录 Remote 服务器").performScrollTo().performClick()
         assertEquals(listOf(listOf("https://remote.example", "alice", "secret")), submitted)
         compose.onNodeWithText("登录 Remote 服务器").assertIsNotEnabled()
-        compose.onNodeWithText("访问凭据 / 密码").assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, androidx.compose.ui.text.AnnotatedString("")))
+        compose.onNodeWithText("访问凭据 / 密码").assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString("")))
     }
 
     @Test fun busyEntryDisablesAuthenticationAndModeChanges() {

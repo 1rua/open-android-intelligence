@@ -289,7 +289,7 @@ private fun SyncOwnedDraftEpoch(
             val changedEpoch = draftEpoch != editorEpochState.longValue
             editorEpochState.longValue = draftEpoch
             reportedValueState.value = draft
-            if (changedEpoch || activeEditor.text.toString() != draft) activeEditor.edit { replace(0, length, draft) }
+            if (changedEpoch || activeEditor.text.toString() != draft) activeEditor.restoreDraft(draft)
         }
     }
     LaunchedEffect(activeEditor) {
@@ -300,6 +300,12 @@ private fun SyncOwnedDraftEpoch(
                 }
             }
     }
+}
+
+// 外部草稿覆盖和成功提交均开始新的撤销历史，避免撤销时恢复已发送的内容。
+private fun TextFieldState.restoreDraft(draft: String) {
+    edit { replace(0, length, draft) }
+    undoState.clearHistory()
 }
 
 private fun shouldRestoreExternalDraft(
@@ -335,7 +341,7 @@ private fun submitComposerDraft(
         val acceptedEpoch = onSubmitWithEpoch(snapshotText, editorEpochState.longValue) ?: return
         editorEpochState.longValue = acceptedEpoch
         reportedValueState.value = ""
-        activeEditor.edit { replace(0, length, "") }
+        activeEditor.restoreDraft("")
     } else {
         if (!hasExternalEditor && snapshotText != reportedValueState.value) onReportEdit(snapshotText, editorEpochState.longValue)
         onSend()

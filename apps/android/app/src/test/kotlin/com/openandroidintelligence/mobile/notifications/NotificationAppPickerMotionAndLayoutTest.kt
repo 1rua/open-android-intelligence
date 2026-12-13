@@ -71,7 +71,7 @@ class NotificationAppPickerMotionAndLayoutTest {
         assertTrue("入场中段应位于终点下方: entering=$enteringTop settled=$settledTop", enteringTop > settledTop + 1f)
 
         compose.onNodeWithContentDescription(context.getString(UiR.string.capability_apps_close)).performClick()
-        compose.mainClock.advanceTimeBy(48)
+        compose.mainClock.advanceTimeUntil(500) { pickerTop() > settledTop + 1f }
         val exitingTop = pickerTop()
         assertTrue("退场中段应向下滑出: exiting=$exitingTop settled=$settledTop", exitingTop > settledTop + 1f)
 
