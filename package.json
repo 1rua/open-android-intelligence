@@ -27,6 +27,7 @@
     "canonicalize": "3.0.0"
   },
   "devDependencies": {
+    "@material/material-color-utilities": "0.4.0",
     "@types/node": "24.13.3",
     "eslint": "9.39.5",
     "eslint-parser-oxc": "0.1.1",

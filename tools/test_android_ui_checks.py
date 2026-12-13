@@ -80,3 +80,12 @@ def test_isolated_device_exercises_real_end_to_end_scenarios():
     install = next(i for i, command in enumerate(commands) if "adb install" in command)
     run = next(i for i, command in enumerate(commands) if "OAI_E2E_LIVE=1" in command and "tools/e2e" in command)
     assert install < run
+
+
+def test_design_system_rechecks_all_consumers():
+    from ci_planning_test_support import active_lanes, load
+
+    classifier = load("impact")
+    plan = classifier.classify([("M", "apps/android/design-system/src/main/kotlin/Theme.kt")])
+    assert not plan["unknown"]
+    assert {"android-platform", "android-conversation", "android-plugins"} <= set(active_lanes(plan))

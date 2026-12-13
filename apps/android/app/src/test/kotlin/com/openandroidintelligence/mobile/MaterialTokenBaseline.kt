@@ -18,7 +18,7 @@ internal fun inspectMaterialSources(root: File): List<MaterialViolation> =
 
 private fun materialSourceFiles(root: File): Sequence<File> = UI_MODULES.asSequence().flatMap { module ->
     val sourceRoot = root.resolve("$module/src")
-    check(module == "design-system" || sourceRoot.isDirectory) { "缺少 UI 模块源码目录：$module/src" }
+    check(sourceRoot.isDirectory) { "缺少 UI 模块源码目录：$module/src" }
     val sets = root.resolve("ci/ui-source-sets.txt").readLines().filter(String::isNotBlank)
     sets.asSequence().map(sourceRoot::resolve).filter(File::isDirectory).flatMap { directory ->
         directory.walkTopDown().filter { it.isFile && it.extension == "kt" }

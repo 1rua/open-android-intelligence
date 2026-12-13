@@ -18,7 +18,7 @@ import org.jetbrains.kotlin.psi.KtValueArgument
 import org.jetbrains.kotlin.psi.KtPsiUtil
 
 internal fun findLiteralColors(source: MaterialSourceFile): List<MaterialViolation> {
-    val constructors = source.calls.filter { literalColorArgument(source, it) != null }.map { call ->
+    val constructors = source.calls.filter { literalColorArgument(source, it) != null && !source.isGeneratedPalette(it) }.map { call ->
         source.finding("HARDCODED_COLOR", call.calleeExpression ?: call, call.summary())
     }
     val constants = source.qualified.filter { expression ->
@@ -28,6 +28,21 @@ internal fun findLiteralColors(source: MaterialSourceFile): List<MaterialViolati
         source.isNativeColorRole(literal)
     }.map { source.finding("HARDCODED_COLOR", it) }
     return constructors + constants + native
+}
+
+// 生成文件还须通过官方 HCT 生成器的逐字校验。这里仅放行其顶层种子和角色。
+private fun MaterialSourceFile.isGeneratedPalette(color: KtCallExpression): Boolean {
+    if (path != GENERATED_PALETTE || callName(color) != "Color") return false
+    val seed = color.parent as? KtProperty
+    if (seed != null) return seed.isTopLevel && !seed.isVar && seed.name in setOf("SuccessSeed", "WarningSeed")
+    return isSchemeRole(color.parent as? KtValueArgument ?: return false)
+}
+
+private fun MaterialSourceFile.isSchemeRole(role: KtValueArgument): Boolean {
+    val scheme = role.parent.parent as? KtCallExpression ?: return false
+    val owner = scheme.parent as? KtProperty ?: return false
+    return callName(scheme) == "ColorScheme" && owner.isTopLevel && !owner.isVar &&
+        PALETTE_NAME.matches(owner.name.orEmpty()) && role.argumentName() != null
 }
 
 private fun MaterialSourceFile.isColorType(expression: KtExpression?): Boolean =
@@ -74,9 +89,25 @@ private fun MaterialSourceFile.isThemeTypographyToken(size: KtQualifiedExpressio
     val argument = size.parent as? KtValueArgument ?: return false
     if (argument.argumentName() !in TEXT_METRICS) return false
     val style = argument.parent.parent as? KtCallExpression ?: return false
+    if (callName(style) == "copy" && argument.argumentName() == "lineHeight") {
+        return isBodyLeading(style)
+    }
     if (callName(style) != "TextStyle") return false
     // 仅认可直接声明的主题样式，组件、局部变量和同文件的其他规则仍须检查。
     return isAppTypographyStyle(style) || isAppTextStylesMember(style)
+}
+
+private fun MaterialSourceFile.isBodyLeading(style: KtCallExpression): Boolean {
+    val copy = style.parent as? KtQualifiedExpression ?: return false
+    val slot = copy.parent as? KtValueArgument ?: return false
+    val holder = slot.parent.parent as? KtCallExpression ?: return false
+    if (slot.argumentName() !in setOf("bodyLarge", "bodyMedium", "bodySmall")) return false
+    return holder.qualifier()?.text == "systemType" && isAppTypographyCopy(holder)
+}
+
+private fun MaterialSourceFile.isAppTypographyCopy(holder: KtCallExpression): Boolean {
+    val owner = holder.parent.parent as? KtProperty ?: return false
+    return callName(holder) == "copy" && owner.name == "AppTypography" && owner.isTopLevel && !owner.isVar
 }
 
 private fun MaterialSourceFile.isAppTypographyStyle(style: KtCallExpression): Boolean {
@@ -183,3 +214,6 @@ private val LEGACY_COMPONENTS = setOf(
     "bouncyClickable", "M3ExpressiveCard", "M3ExpandableExpressiveCard", "SettingsItemMorph",
     "settingsItemMorphModifier", "rememberSettingsItemPressFeedback", "SettingsItemPressFeedback",
 )
+private const val GENERATED_PALETTE =
+    "design-system/src/main/kotlin/com/openandroidintelligence/conversation/theme/GeneratedPalettes.kt"
+private val PALETTE_NAME = Regex("(Ember|Indigo|Azure|Violet|Coral|Graphite)(Light|Dark)")

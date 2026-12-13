@@ -11,8 +11,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.MaterialExpressiveTheme
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -80,13 +78,11 @@ class ConversationScreenshotTest {
                 SettingsNavigationItem("外观与动效", onClick = {})
                 SettingsSwitchItem("系统动态取色", checked = false, onCheckedChange = {})
             }
-            MaterialExpressiveTheme(colorScheme = MaterialTheme.colorScheme) {
-                Button(
-                    shapes = ButtonDefaults.shapes(),
-                    onClick = { actions++ },
-                    modifier = Modifier.testTag(EXPRESSIVE_ACTION),
-                ) { Text(stringResource(UiR.string.conv_action_send)) }
-            }
+            Button(
+                shapes = ButtonDefaults.shapes(),
+                onClick = { actions++ },
+                modifier = Modifier.testTag(EXPRESSIVE_ACTION),
+            ) { Text(stringResource(UiR.string.conv_action_send)) }
         }
         captureRestingAndPressed("settings-light", EXPRESSIVE_ACTION) { actions }
     }

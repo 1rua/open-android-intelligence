@@ -32,6 +32,7 @@ val appAndroid12RuntimeLibraries = setOf(
     ":conversation-data",
     ":conversation-domain",
     ":conversation-ui",
+    ":design-system",
     ":core-model",
     ":control-ports",
     ":device-primitives",

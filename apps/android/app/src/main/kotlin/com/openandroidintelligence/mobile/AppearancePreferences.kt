@@ -23,8 +23,8 @@ enum class ThemePreference {
 /**
  * 本机外观偏好。
  *
- * 动态取色（Monet）默认关闭，预设色板默认为 EMBER。支持动态取色的系统上，
- * 用户可自行开启跟随系统壁纸取色；关闭后使用选中的预设色板。
+ * 动态取色（Monet）默认开启，预设色板默认为 EMBER。支持动态取色的系统上，
+ * 默认跟随系统壁纸取色；关闭后使用选中的预设色板。
  * 代码不自行计算壁纸色，只调用 Android 官方的 `dynamicLightColorScheme` /
  * `dynamicDarkColorScheme`。
  *
@@ -36,7 +36,7 @@ enum class ThemePreference {
  */
 data class AppearanceSettings(
     val theme: ThemePreference = ThemePreference.SYSTEM,
-    val dynamicColor: Boolean = false,
+    val dynamicColor: Boolean = true,
     val dynamicIconColor: Boolean = false,
     val palette: ThemePalette = ThemePalette.EMBER,
     val reduceMotion: Boolean = false,
@@ -103,8 +103,8 @@ class AppearancePreferences(context: Context) {
         theme = preferences.getString(KEY_THEME, ThemePreference.SYSTEM.name)
             ?.let { value -> runCatching { ThemePreference.valueOf(value) }.getOrNull() }
             ?: ThemePreference.SYSTEM,
-        // 首次启动默认不打开动态取色，默认使用图标同款配色（EMBER）；用户显式更改过则读回配置。
-        dynamicColor = preferences.getBoolean(KEY_DYNAMIC_COLOR, false),
+        // 仅在首次启动且从未保存过偏好时使用系统动态色。
+        dynamicColor = preferences.getBoolean(KEY_DYNAMIC_COLOR, true),
         dynamicIconColor = preferences.getBoolean(KEY_DYNAMIC_ICON_COLOR, false),
         palette = preferences.getString(KEY_PALETTE, ThemePalette.EMBER.name)
             ?.let { value -> runCatching { ThemePalette.valueOf(value) }.getOrNull() }

@@ -105,6 +105,18 @@ class SettingsViewModelTest {
     }
 
     @Test
+    fun freshInstallUsesMonetAndRetainsExplicitOptOutAcrossRestarts() {
+        assertTrue(AppearanceSettings().dynamicColor)
+        assertTrue(appearance.settings.value.dynamicColor)
+        appearance.setDynamicColor(false)
+        val restored = AppearancePreferences(ApplicationProvider.getApplicationContext<Application>())
+        assertFalse(restored.settings.value.dynamicColor)
+        assertEquals("EMBER", restored.settings.value.palette.name)
+        restored.setDynamicColor(true)
+        assertTrue(AppearancePreferences(ApplicationProvider.getApplicationContext<Application>()).settings.value.dynamicColor)
+    }
+
+    @Test
     fun themePreferencesUpdateCleanly() = runBlocking {
         val viewModel = SettingsViewModel(
             environment = environment,

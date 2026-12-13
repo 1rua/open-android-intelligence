@@ -445,8 +445,8 @@ class MaterialTokenGuardTest {
             AppRadius.Small,
             AppRadius.Compact,
             AppRadius.Medium,
-            AppRadius.Bubble,
             AppRadius.Large,
+            AppRadius.Bubble,
             AppRadius.ExtraLarge,
         )
         assertTrue("AppRadius 令牌必须处于合理圆角区间 0.dp..48.dp", radii.all { it in 0.dp..48.dp })
