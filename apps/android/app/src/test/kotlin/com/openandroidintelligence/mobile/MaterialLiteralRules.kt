@@ -1,0 +1,140 @@
+package com.openandroidintelligence.mobile
+
+import org.jetbrains.kotlin.KtNodeTypes
+import org.jetbrains.kotlin.com.intellij.psi.PsiElement
+import org.jetbrains.kotlin.lexer.KtTokens
+import org.jetbrains.kotlin.psi.KtBinaryExpression
+import org.jetbrains.kotlin.psi.KtCallExpression
+import org.jetbrains.kotlin.psi.KtConstantExpression
+import org.jetbrains.kotlin.psi.KtExpression
+import org.jetbrains.kotlin.psi.KtImportDirective
+import org.jetbrains.kotlin.psi.KtProperty
+import org.jetbrains.kotlin.psi.KtQualifiedExpression
+import org.jetbrains.kotlin.psi.KtSimpleNameExpression
+import org.jetbrains.kotlin.psi.KtStringTemplateExpression
+import org.jetbrains.kotlin.psi.KtUnaryExpression
+import org.jetbrains.kotlin.psi.KtValueArgument
+import org.jetbrains.kotlin.psi.KtPsiUtil
+
+internal fun findLiteralColors(source: MaterialSourceFile): List<MaterialViolation> {
+    val constructors = source.calls.filter { literalColorArgument(source, it) != null }.map { call ->
+        source.finding("HARDCODED_COLOR", call.calleeExpression ?: call, call.summary())
+    }
+    val constants = source.qualified.filter { expression ->
+        source.isColorType(expression.receiverExpression) && source.nameOf(expression.selectorExpression) in CONCRETE_COLORS
+    }.map { source.finding("HARDCODED_COLOR", it) }
+    val native = source.file.elements<KtConstantExpression>().filter { literal ->
+        ARGB.matches(literal.text) && source.isNativeColorRole(literal)
+    }.map { source.finding("HARDCODED_COLOR", it) }
+    return constructors + constants + native
+}
+
+private fun MaterialSourceFile.isColorType(expression: KtExpression?): Boolean =
+    canonical(expression?.text.orEmpty().substringAfterLast('.')) == "Color" &&
+        (expression !is KtQualifiedExpression || isUiQualifier(expression.receiverExpression))
+
+private fun MaterialSourceFile.isNativeColorRole(literal: KtConstantExpression): Boolean {
+    for (parent in literal.ancestors()) {
+        when (parent) {
+            is KtBinaryExpression -> return parent.operationToken == KtTokens.EQ && isColorRole(nameOf(parent.left))
+            is KtValueArgument -> return isColorRole(parent.argumentName().orEmpty())
+            is KtProperty -> return isColorRole(parent.name.orEmpty())
+            is KtCallExpression -> if (callName(parent) !in setOf("toInt", "toLong")) return false
+        }
+    }
+    return false
+}
+
+private fun isColorRole(name: String) = name.endsWith("Color", ignoreCase = true) ||
+    name in NATIVE_COLOR_ROLES
+
+internal fun findLiteralTypographyAndMotion(source: MaterialSourceFile): List<MaterialViolation> {
+    val fonts = source.qualified.filter {
+        source.nameOf(it.selectorExpression) == "sp" && it.receiverExpression.isNumber()
+    }.map { source.finding("HARDCODED_FONT_SIZE", it) }
+    val motion = source.calls.filter {
+        source.callName(it) in MOTION_FACTORIES && source.isUiQualifier(it.qualifier())
+    }.map { source.finding("HARDCODED_MOTION", it) }
+    return fonts + motion
+}
+
+internal fun findLegacyComponents(source: MaterialSourceFile): List<MaterialViolation> {
+    val names = source.file.elements<KtSimpleNameExpression>().filter { expression ->
+        val import = expression.ancestors().any { it is KtImportDirective }
+        !import && isLegacyComponent(source.nameOf(expression))
+    }
+    val uses = names.map { source.finding("LEGACY_COMPONENT", it, it.callsiteSnippet()) }
+    val declarations = source.declarations.mapNotNull { declaration ->
+        val identifier = declaration.nameIdentifier ?: return@mapNotNull null
+        identifier.takeIf { isLegacyComponent(it.text) }
+    }.map { source.finding("LEGACY_COMPONENT", it) }
+    val composed = source.calls.filter { source.callName(it) == "composed" }
+        .map { source.finding("COMPOSED_MODIFIER", it.calleeExpression ?: it) }
+    return uses + declarations + composed
+}
+
+private fun isLegacyComponent(name: String): Boolean = name in LEGACY_COMPONENTS || name.startsWith("M3Morphing")
+
+private fun KtSimpleNameExpression.callsiteSnippet(): String {
+    val call = parent as? KtCallExpression ?: return text
+    return if (call.calleeExpression == this) call.summary() else text
+}
+
+private fun literalColorArgument(source: MaterialSourceFile, call: KtCallExpression): KtExpression? {
+    val name = source.callName(call)
+    val receiver = call.qualifier()
+    return when {
+        name == "Color" && source.isUiQualifier(receiver) ->
+            call.valueArguments.mapNotNull { it.getArgumentExpression() }.firstOrNull { it.isNumber() }
+        source.isColorType(receiver) &&
+            name in setOf("rgb", "argb", "parseColor", "valueOf") ->
+            call.valueArguments.mapNotNull { it.getArgumentExpression() }.firstOrNull { it.isColorLiteral() }
+        name in NATIVE_COLOR_FACTORIES ->
+            call.valueArguments.mapNotNull { it.getArgumentExpression() }.firstOrNull { it.isNumber() }
+        else -> null
+    }
+}
+
+private fun KtExpression.isColorLiteral() = isNumber() ||
+    this is KtStringTemplateExpression && !hasInterpolation()
+
+internal fun KtExpression?.isNumber(): Boolean = when (val expression = KtPsiUtil.deparenthesize(this)) {
+    is KtConstantExpression -> expression.node.elementType in setOf(KtNodeTypes.INTEGER_CONSTANT, KtNodeTypes.FLOAT_CONSTANT)
+    is KtUnaryExpression -> expression.operationToken in setOf(KtTokens.PLUS, KtTokens.MINUS) &&
+        expression.baseExpression is KtConstantExpression
+    else -> false
+}
+
+internal fun MaterialSourceFile.callName(call: KtCallExpression): String =
+    nameOf(call.calleeExpression)
+
+internal fun KtCallExpression.qualifier(): KtExpression? =
+    (parent as? KtQualifiedExpression)?.takeIf { it.selectorExpression == this }?.receiverExpression
+
+internal fun MaterialSourceFile.isUiQualifier(receiver: KtExpression?): Boolean {
+    val prefix = receiver?.text ?: return true
+    return prefix.startsWith("androidx.compose.") || prefix == "android.graphics" ||
+        prefix.startsWith("com.openandroidintelligence.")
+}
+
+internal fun KtCallExpression.namedArgument(name: String): KtExpression? =
+    valueArguments.firstOrNull { it.argumentName() == name }?.getArgumentExpression()
+
+internal fun KtValueArgument.argumentName(): String? = getArgumentName()?.asName?.asString()
+
+internal fun KtCallExpression.summary(): String =
+    calleeExpression?.text.orEmpty() + typeArgumentList?.text.orEmpty() + valueArgumentList?.text.orEmpty()
+
+internal fun PsiElement.ancestors(): Sequence<PsiElement> = generateSequence(parent) { it.parent }
+
+private val MOTION_FACTORIES = setOf("tween", "keyframes", "keyframesWithSpline")
+private val ARGB = Regex("""0[xX](?:[0-9a-fA-F]_*){8}[uUlL]*""")
+private val NATIVE_COLOR_FACTORIES = setOf("setBackgroundColor", "setTextColor", "android.graphics.drawable.ColorDrawable")
+private val NATIVE_COLOR_ROLES = setOf("errorContainer", "onErrorContainer")
+private val CONCRETE_COLORS = setOf(
+    "Black", "DarkGray", "Gray", "LightGray", "White", "Red", "Green", "Blue", "Yellow", "Cyan", "Magenta",
+).flatMap { listOf(it, it.uppercase()) }.toSet() + setOf("DKGRAY", "LTGRAY")
+private val LEGACY_COMPONENTS = setOf(
+    "bouncyClickable", "M3ExpressiveCard", "M3ExpandableExpressiveCard", "SettingsItemMorph",
+    "settingsItemMorphModifier", "rememberSettingsItemPressFeedback", "SettingsItemPressFeedback",
+)

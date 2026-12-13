@@ -1,0 +1,97 @@
+package com.openandroidintelligence.mobile
+
+import org.jetbrains.kotlin.psi.KtCallExpression
+import org.jetbrains.kotlin.psi.KtConstantExpression
+import org.jetbrains.kotlin.psi.KtExpression
+import org.jetbrains.kotlin.psi.KtNameReferenceExpression
+import org.jetbrains.kotlin.psi.KtPsiUtil
+import org.jetbrains.kotlin.psi.KtQualifiedExpression
+
+internal fun findHandDrawnControls(source: MaterialSourceFile): List<MaterialViolation> =
+    source.calls.filter { source.callName(it) in LAYOUTS }.mapNotNull { layout ->
+        val modifier = layout.namedArgument("modifier") ?: layout.positionalArgument(0) ?: return@mapNotNull null
+        val action = source.modifierAction(modifier) ?: return@mapNotNull null
+        if (!source.buildsControlFromLayout(layout, modifier, action)) return@mapNotNull null
+        source.finding("HAND_DRAWN_CONTROL", layout, action.summary())
+    }
+
+private fun MaterialSourceFile.modifierAction(modifier: KtExpression): KtCallExpression? {
+    val calls = modifier.elements<KtCallExpression>().toList() + listOfNotNull(modifier as? KtCallExpression)
+    return calls.firstOrNull { callName(it) in CLICK_MODIFIERS } ?: calls.firstOrNull {
+        callName(it) == "detectTapGestures" && it.namedArgument("onTap") != null
+    }
+}
+
+private fun MaterialSourceFile.buildsControlFromLayout(
+    layout: KtCallExpression, modifier: KtExpression, action: KtCallExpression,
+): Boolean {
+    val role = (action.namedArgument("role") as? KtQualifiedExpression)?.selectorExpression
+    if (nameOf(role) in CONTROL_ROLES) return true
+    val modifiers = modifier.elements<KtCallExpression>().map(::callName)
+    if (modifiers.any { it in SHAPE_MODIFIERS } && modifiers.any { it in CONTAINER_STYLE }) return true
+    return layout.lambdaArguments.any { lambda ->
+        lambda.elements<KtCallExpression>().any { callName(it) in CONTROL_CONTENT }
+    }
+}
+
+internal fun findMissingIndications(source: MaterialSourceFile): List<MaterialViolation> =
+    source.calls.filter { source.callName(it) in CLICK_MODIFIERS }.mapNotNull { click ->
+        val indication = source.indicationOf(click) ?: return@mapNotNull null
+        if (!source.isNull(indication)) return@mapNotNull null
+        val action = click.calleeExpression ?: return@mapNotNull null
+        source.finding("MISSING_INDICATION", action, click.summary())
+    }
+
+internal fun MaterialSourceFile.indicationOf(click: KtCallExpression): KtExpression? {
+    click.namedArgument("indication")?.let { return it }
+    val sourcePosition = interactionSourcePosition(callName(click)) ?: return null
+    val interactionSource = click.positionalArgument(sourcePosition) ?: return null
+    if (!isInteractionSource(interactionSource)) return null
+    return click.positionalArgument(sourcePosition + 1)
+}
+
+internal fun MaterialSourceFile.interactionSourceOf(click: KtCallExpression): KtExpression? {
+    click.namedArgument("interactionSource")?.let { return it }
+    val position = interactionSourcePosition(callName(click)) ?: return null
+    return click.positionalArgument(position)?.takeIf(::isInteractionSource)
+}
+
+private fun interactionSourcePosition(name: String): Int? = when (name) {
+    "clickable", "combinedClickable", "bouncyClickable" -> 0
+    "toggleable", "triStateToggleable", "selectable" -> 1
+    else -> null
+}
+
+private fun MaterialSourceFile.isInteractionSource(expression: KtExpression): Boolean {
+    if (isNull(expression)) return true
+    val reference = expression as? KtNameReferenceExpression
+    val type = reference?.let(::declarationOf)?.typeReference?.text.orEmpty()
+    if (type.endsWith("InteractionSource") || type.endsWith("InteractionSource?")) return true
+    if (type.isNotEmpty()) return false
+    return references(expression) { it is KtCallExpression && callName(it).endsWith("InteractionSource") }
+}
+
+internal fun MaterialSourceFile.isNull(expression: KtExpression): Boolean =
+    isNull(expression, mutableSetOf())
+
+private fun MaterialSourceFile.isNull(expression: KtExpression?, visited: MutableSet<KtExpression>): Boolean {
+    val current = KtPsiUtil.deparenthesize(expression) ?: return false
+    if (!visited.add(current)) return false
+    return when (current) {
+        is KtConstantExpression -> current.text == "null"
+        is KtNameReferenceExpression -> isNull(initializerOf(current), visited)
+        else -> false
+    }
+}
+
+internal fun KtCallExpression.positionalArgument(index: Int): KtExpression? =
+    valueArguments.getOrNull(index)?.takeIf { it.argumentName() == null }?.getArgumentExpression()
+
+internal val CLICK_MODIFIERS = setOf(
+    "clickable", "combinedClickable", "bouncyClickable", "selectable", "toggleable", "triStateToggleable",
+)
+private val LAYOUTS = setOf("Box", "BoxWithConstraints", "Row", "Column", "FlowRow", "FlowColumn")
+private val CONTROL_ROLES = setOf("Button", "Tab", "Checkbox", "RadioButton", "Switch", "DropdownList")
+private val SHAPE_MODIFIERS = setOf("clip", "clipToBounds")
+private val CONTAINER_STYLE = setOf("background", "border")
+private val CONTROL_CONTENT = setOf("Text", "Icon")

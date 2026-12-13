@@ -114,3 +114,19 @@ subprojects {
         }
     }
 }
+
+// 每个 Compose 模块都加载 Slack 检查。单独的 UI 门禁只选择本轮要求的规则，普通 lint 保留全部检查。
+subprojects {
+    plugins.withId("org.jetbrains.kotlin.plugin.compose") {
+        dependencies.add("lintChecks", "com.slack.lint.compose:compose-lint-checks:1.6.1")
+        if (providers.gradleProperty("oai.composeChecks").orNull == "true") {
+            val android = extensions.getByType<com.android.build.api.dsl.CommonExtension>()
+            android.lint.apply {
+                val existingIssues = project.file("compose-baseline.xml")
+                if (existingIssues.isFile) baseline = existingIssues
+                checkOnly += setOf("ComposeModifierComposed", "ComposeM2Api")
+                error += checkOnly
+            }
+        }
+    }
+}

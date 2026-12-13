@@ -70,6 +70,16 @@ tasks.withType<Test>().configureEach {
         jvmArgs("-Xlog:gc:file=$performancePath/gc-%p.log:time,uptime")
         doFirst { File(performancePath).mkdirs() }
     }
+    // 源码守卫也读取其他 UI 模块。跨模块新增违规必须使测试缓存失效。
+    val uiModules = listOf("app", "conversation-ui", "assistant-holder", "plugin-ui", "screen-control", "design-system")
+    val uiSources = uiModules.map { module ->
+        rootProject.fileTree("$module/src") {
+            include(listOf("main", "debug", "release", "full", "play").map { "$it/**/*.kt" })
+        }
+    }
+    inputs.files(uiSources).withPropertyName("uiSources").withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.file(rootProject.file("ci/material-token-baseline.txt")).withPropertyName("materialTokenBaseline")
+        .withPathSensitivity(PathSensitivity.RELATIVE)
     // 参考插件的真实编译产物与清单：测试用它们构造与发布同构的签名包，
     // 因此这些输入变动必须让测试失效，不能复用旧结果。
     for (spec in listOf(
@@ -409,6 +419,7 @@ dependencies {
     // 应用更新使用独立客户端；Call.cancel 可立即中止正在读取的响应。
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.jetbrains.kotlin:kotlin-compiler-embeddable:2.2.10")
     // API 36 tests require JDK 21; application bytecode remains Java 17.
     testImplementation("org.robolectric:robolectric:4.16")
     testImplementation("androidx.test:core:1.6.1")
@@ -419,6 +430,8 @@ dependencies {
     testImplementation("androidx.compose.ui:ui-test-manifest")
     androidTestImplementation(platform(libs.compose.bom))
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4-accessibility")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("junit:junit:4.13.2")

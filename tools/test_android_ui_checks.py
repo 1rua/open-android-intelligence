@@ -1,0 +1,62 @@
+"""从 CI 命令入口核对 Android UI 检查是否真正执行。"""
+
+import subprocess
+import sys
+
+from ci_planning_test_support import REPO_ROOT
+
+
+def test_ui_report_requires_a_real_execution(tmp_path):
+    command = [sys.executable, "tools/ci/android_ui_checks.py", "report", str(tmp_path), "example.PageTest"]
+    result = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "没有找到测试 XML" in result.stderr
+
+
+def test_ui_report_rejects_skipped_or_unrelated_execution(tmp_path):
+    command = [sys.executable, "tools/ci/android_ui_checks.py", "report", str(tmp_path), "example.PageTest"]
+    report = tmp_path / "TEST-device.xml"
+    for classname, status, success in [
+        ("example.PageTest", "", True),
+        ("example.OtherTest", "", False),
+        ("example.PageTest", "<skipped/>", False),
+        ("example.PageTest", "<failure/>", False),
+    ]:
+        report.write_text(
+            f'<testsuite><testcase classname="{classname}" name="toggle">{status}</testcase></testsuite>',
+            encoding="utf-8",
+        )
+        result = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, text=True)
+        assert (result.returncode == 0) == success, result
+
+
+def test_ui_checks_are_required_for_android_prs():
+    import yaml
+
+    jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/remote-client.yml").read_text(encoding="utf-8"))["jobs"]
+    for name in ("android-ui", "android-accessibility"):
+        assert name in jobs["gate"]["needs"]
+        assert jobs[name]["if"] == jobs["android-preflight"]["if"]
+    checks = str(jobs["android-ui"]["steps"])
+    assert "MaterialTokenGuardTest" in checks
+    assert "ConversationScreenshotTest" in checks
+    assert "-Poai.composeChecks=true" in checks
+    assert "oai.recordScreenshots" not in checks
+    device = str(jobs["android-accessibility"]["steps"])
+    assert "connectedFullDebugAndroidTest" in device
+    assert "AccessibilityGateInstrumentedTest" in device
+    assert "android_ui_checks.py report" in device
+
+
+def test_ui_exceptions_can_only_shrink(tmp_path):
+    path = tmp_path / "apps/android/ci/material-token-baseline.txt"
+    path.parent.mkdir(parents=True)
+    path.write_text("甲\n乙\n", encoding="utf-8")
+    for args in (["init", "-q"], ["add", "."], ["-c", "user.name=ci", "-c", "user.email=ci@example.org",
+                                       "commit", "-qm", "测试: 建立既有违规基线"]):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True)
+    command = [sys.executable, str(REPO_ROOT / "tools/ci/android_ui_checks.py"), "baseline", "HEAD"]
+    for contents, success in [("乙\n", True), ("乙\n丙\n", False), ("甲\n甲\n", False)]:
+        path.write_text(contents, encoding="utf-8")
+        result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
+        assert (result.returncode == 0) == success, result

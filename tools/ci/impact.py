@@ -76,6 +76,10 @@ SECURITY_OR_CONTRACT_PATHS = {
     ".github/workflows/android-apk.yml",
     ".github/workflows/release-gate.yml",
     ".github/actions/android-lane/action.yml",
+    ".github/actions/android-sdk/action.yml",
+    "apps/android/ci/material-token-baseline.txt",
+    "tools/ci/android_ui_checks.py",
+    "tools/test_android_ui_checks.py",
     "apps/android/ci/app-regression.txt",
     "apps/android/ci/app-jvm-reuse.txt",
 }
