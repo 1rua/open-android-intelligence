@@ -12,6 +12,8 @@ import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.animation.core.SnapSpec
 import androidx.compose.animation.core.SpringSpec
+import androidx.compose.animation.core.TargetBasedAnimation
+import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.VisibilityThreshold
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -31,6 +33,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
@@ -114,18 +117,14 @@ class SharedTransitionsAndPredictiveBackTest {
         val from = Rect(0f, 0f, 100f, 100f)
         val to = Rect(20f, 20f, 220f, 220f)
 
-        val expressive = MotionSpecs.boundsTransform(reduced = false, expressive = true).createAnimationSpec(from, to)
-        assertTrue(expressive is SpringSpec<Rect>)
-        val expressiveSpring = expressive as SpringSpec<Rect>
-        assertEquals(MotionSpecs.ExpressiveSpatialDefaultSpring.dampingRatio, expressiveSpring.dampingRatio, 0.0001f)
-        assertEquals(MotionSpecs.ExpressiveSpatialDefaultSpring.stiffness, expressiveSpring.stiffness, 0.0001f)
-        assertEquals(Rect.VisibilityThreshold, expressiveSpring.visibilityThreshold)
-
-        val standard = MotionSpecs.boundsTransform(reduced = false, expressive = false).createAnimationSpec(from, to)
-        assertTrue(standard is SpringSpec<Rect>)
-        val standardSpring = standard as SpringSpec<Rect>
-        assertEquals(MotionSpecs.SpatialDefaultSpring.dampingRatio, standardSpring.dampingRatio, 0.0001f)
-        assertEquals(MotionSpecs.SpatialDefaultSpring.stiffness, standardSpring.stiffness, 0.0001f)
+        for (expressive in listOf(true, false)) {
+            val scheme = if (expressive) MotionScheme.expressive() else MotionScheme.standard()
+            val bounds = MotionSpecs.boundsTransform(false, expressive).createAnimationSpec(from, to)
+            val expected = TargetBasedAnimation(scheme.defaultSpatialSpec(), Rect.VectorConverter, from, to)
+            val actual = TargetBasedAnimation(bounds, Rect.VectorConverter, from, to)
+            assertEquals(expected.getValueFromNanos(64_000_000L), actual.getValueFromNanos(64_000_000L))
+            assertEquals(Rect.VisibilityThreshold, (bounds as SpringSpec<Rect>).visibilityThreshold)
+        }
 
         val reduced = MotionSpecs.boundsTransform(reduced = true, expressive = true).createAnimationSpec(from, to)
         assertTrue(reduced is SnapSpec<Rect>)

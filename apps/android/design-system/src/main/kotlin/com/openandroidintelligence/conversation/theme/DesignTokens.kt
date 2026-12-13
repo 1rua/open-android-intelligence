@@ -7,32 +7,16 @@ import androidx.compose.ui.unit.dp
 /** 由顶层窗口宿主向下传递的可用最大宽度，避免子宿主重复嵌套 `BoxWithConstraints`。 */
 val LocalWindowMaxWidth = compositionLocalOf<Dp?> { null }
 
-/**
- * 圆角令牌。
- *
- * 一个容器越「大」、越「外层」，圆角越大；小构件（chip、图标底衬）使用小档位。
- * 禁止界面里再手写 `RoundedCornerShape(14.dp)` 之类的散值。
- *
- * - [Compact] 12dp：思考/工具卡片等紧凑卡片；
- * - [Medium] 16dp：次级卡片、输入框、列表容器；
- * - [Bubble] 20dp：消息气泡、撰写栏；
- * - [Large] 24dp：设置分组大卡片、底部弹层卡片；
- * - [ExtraLarge] 28dp：全屏浮层、助理展开态。
- */
+/** 只给需要 Dp 的画布、边缘拼接与原生窗口使用，与官方 Shapes 同源。 */
 object AppRadius {
     val ExtraSmall = 4.dp
     val Small = 8.dp
-    /** 12dp：紧凑卡片、思考/工具卡片。 */
-    val Compact = 12.dp
-    /** 16dp：次级卡片、输入框、列表容器。 */
-    val Medium = 16.dp
-    /** 20dp：聊天/输入类容器（气泡、撰写栏）。 */
+    val Medium = 12.dp
+    val Large = 16.dp
     val Bubble = 20.dp
-    /** 20dp：全局统一主级卡片、输入框与弹窗圆角（与 [Bubble] 同值，保持 7 档单调性不变）。 */
-    val Card: Dp = Bubble
-    /** 24dp：设置分组大卡片。 */
-    val Large = 24.dp
     val ExtraLarge = 28.dp
+    val Compact = Medium
+    val Card = Medium
 }
 
 /**

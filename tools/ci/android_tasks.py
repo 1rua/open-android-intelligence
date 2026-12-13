@@ -70,6 +70,7 @@ MODULE_TASKS = {
         ":artifact-ports:testDebugUnitTest",
         ":assistant-holder:testDebugUnitTest",
         ":ui-resources:testDebugUnitTest",
+        ":design-system:testDebugUnitTest",
     ],
 }
 

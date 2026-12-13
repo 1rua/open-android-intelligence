@@ -155,7 +155,7 @@ class AppTransitionsTest {
             enter = AppTransitions.navEnter(reduced = false),
             exit = AppTransitions.navExit(reduced = false),
             targetZIndex = 1f,
-            frames = 3,
+            frames = 5,
         )
 
         // 前景 navEnter：右侧全宽不缩放滑入
@@ -268,7 +268,7 @@ class AppTransitionsTest {
             enter = EnterTransition.None,
             exit = AppTransitions.exit(reduced = false, forward = true),
             targetZIndex = -1f,
-            frames = 3,
+            frames = 5,
         )
         assertTrue("正向 exit 应向左侧离开: x=${forwardExitFrame.exitingX}", forwardExitFrame.exitingX < -0.5f)
         assertTrue(

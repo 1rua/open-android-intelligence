@@ -26,6 +26,7 @@ android {
 }
 
 dependencies {
+    implementation(project(":design-system"))
     implementation(project(":ui-resources"))
     implementation(project(":conversation-domain"))
     implementation(project(":gateway-client"))

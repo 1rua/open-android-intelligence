@@ -41,6 +41,7 @@ include(
     ":conversation-domain",
     ":conversation-data",
     ":conversation-ui",
+    ":design-system",
     ":policy-engine",
     ":notification-control",
     ":notification-host",

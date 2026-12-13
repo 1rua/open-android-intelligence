@@ -20,6 +20,7 @@ android {
 }
 
 dependencies {
+    implementation(project(":design-system"))
     // 只读复用 conversation-ui 的 SettingsComponents 与 Dimensions/AppRadius 设计令牌。
     implementation(project(":conversation-ui"))
 

@@ -47,32 +47,6 @@ HAND_DRAWN_CONTROL	conversation-ui/src/main/kotlin/com/openandroidintelligence/c
 HAND_DRAWN_CONTROL	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/markdown/MarkdownViews.kt	MarkdownCodeBlock/<anonymous>/<anonymous>/<anonymous>	clickable	1
 HAND_DRAWN_CONTROL	plugin-ui/src/main/kotlin/com/openandroidintelligence/plugin/ui/PluginDeclarativeUi.kt	RenderSelect/<anonymous>/<anonymous>	clickable	1
 HARDCODED_COLOR	assistant-holder/src/main/kotlin/com/openandroidintelligence/assistant/AssistantScreenCrop.kt	cropAssistantFreehand/<anonymous>/<anonymous>	Color.WHITE	1
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt	ThemePalette/Companion/ErrorContainerDark	Color(0xFF8C1D18)	1
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt	ThemePalette/Companion/ErrorContainerLight	Color(0xFFF9DEDC)	1
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt	ThemePalette/Companion/ErrorDark	Color(0xFFF2B8B5)	1
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt	ThemePalette/Companion/ErrorLight	Color(0xFFB3261E)	1
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt	ThemePalette/Companion/ErrorOnContainerDark	Color(0xFFF9DEDC)	1
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt	ThemePalette/Companion/ErrorOnContainerLight	Color(0xFF410E0B)	1
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt	ThemePalette/buildScheme	Color(0xFF000000)	1
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt	ThemePalette/buildScheme	Color(0xFF000000)	2
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt	ThemePalette/buildScheme	Color(0xFF3D0E08)	1
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt	ThemePalette/buildScheme	Color(0xFFFFFFFF)	1
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppStateColors.kt	DarkAppStateColors	Color(0xFF0A2A19)	1
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppStateColors.kt	DarkAppStateColors	Color(0xFF1E3A2C)	1
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppStateColors.kt	DarkAppStateColors	Color(0xFF3B2A08)	1
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppStateColors.kt	DarkAppStateColors	Color(0xFF453314)	1
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppStateColors.kt	DarkAppStateColors	Color(0xFF8FD3AE)	1
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppStateColors.kt	DarkAppStateColors	Color(0xFFC7EBD8)	1
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppStateColors.kt	DarkAppStateColors	Color(0xFFE7BE7E)	1
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppStateColors.kt	DarkAppStateColors	Color(0xFFF7E4C2)	1
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppStateColors.kt	LightAppStateColors	Color(0xFF14361F)	1
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppStateColors.kt	LightAppStateColors	Color(0xFF2E6B4F)	1
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppStateColors.kt	LightAppStateColors	Color(0xFF3B2A08)	1
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppStateColors.kt	LightAppStateColors	Color(0xFF8A5A16)	1
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppStateColors.kt	LightAppStateColors	Color(0xFFD3E7D9)	1
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppStateColors.kt	LightAppStateColors	Color(0xFFF5E3C3)	1
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppStateColors.kt	LightAppStateColors	Color(0xFFFFFFFF)	1
-HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppStateColors.kt	LightAppStateColors	Color(0xFFFFFFFF)	2
 HARDCODED_COLOR	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/StreamingTextDecorations.kt	streamingTextModifier/decorated/<anonymous>/<anonymous>/<anonymous>	Color.Black	1
 HARDCODED_COLOR	screen-control/src/main/kotlin/com/openandroidintelligence/screen/PhoneControlOverlayView.kt	PhoneControlOverlayView/button/<anonymous>	Color.WHITE	1
 HARDCODED_COLOR	screen-control/src/main/kotlin/com/openandroidintelligence/screen/PhoneControlOverlayView.kt	systemPhoneControlOverlayColors	0xff410e0b	1
@@ -160,9 +134,6 @@ HARDCODED_MOTION	app/src/main/kotlin/com/openandroidintelligence/mobile/onboardi
 HARDCODED_MOTION	assistant-holder/src/main/kotlin/com/openandroidintelligence/assistant/AssistantExpandedPanel.kt	ScrollToLatestButton	tween(MotionSpecs.Fast, easing = MotionSpecs.EmphasizedAccelerateEasing)	1
 HARDCODED_MOTION	assistant-holder/src/main/kotlin/com/openandroidintelligence/assistant/AssistantExpandedPanel.kt	ScrollToLatestButton	tween(MotionSpecs.Fast, easing = MotionSpecs.EmphasizedDecelerateEasing)	1
 HARDCODED_MOTION	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/assistant/AssistantView.kt	AssistantSurfaceLayout/<anonymous>/detailAlpha	tween( durationMillis = if (reduceMotion) { MotionSpecs.ReducedMotionCrossfadeDuration } else { MotionSpecs.Fast + ContentStaggerDelayMillis }, delayMillis = if (expanded && !reduceMotion) ContentStaggerDelayMillis else 0, easing = MotionSpecs.LinearOutSlowInEasing, )	1
-HARDCODED_MOTION	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/motion/MotionSpecs.kt	MotionSpecs/ReducedMotionSpec	tween<Float>(Fast, easing = LinearEasing)	1
-HARDCODED_MOTION	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/motion/MotionSpecs.kt	MotionSpecs/reducedFade	tween(ReducedMotionCrossfadeDuration, easing = LinearEasing)	1
-HARDCODED_MOTION	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/motion/MotionSpecs.kt	MotionSpecs/staggerEnter	tween( durationMillis = if (reduced) ReducedMotionCrossfadeDuration else Fast + StaggerStep, delayMillis = staggerDelayMillis(index, reduced), easing = if (reduced) LinearEasing else EmphasizedDecelerateEasing, )	1
 HARDCODED_MOTION	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/MessageTimeline.kt	StreamingCursor/alpha	keyframes { durationMillis = 800 1f at 0 1f at 400 0f at 401 0f at 800 }	1
 HARDCODED_MOTION	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/MessageTimeline.kt	StreamingStatusDot/alpha	tween(1200)	1
 HARDCODED_MOTION	conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/MessageTimeline.kt	TypingDots/progress/<anonymous>	keyframes { durationMillis = TypingDotsCycleMillis val start = index * TypingDotsStaggerMillis 0f at 0 if (start > 0) 0f at start 1f at (start + 300).coerceAtMost(TypingDotsCycleMillis) 0f at (start + 700).coerceAtMost(TypingDotsCycleMillis) 0f at TypingDotsCycleMillis }	1

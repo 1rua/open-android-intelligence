@@ -6,14 +6,15 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.snap
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ColorScheme
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MaterialExpressiveTheme
+import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import com.openandroidintelligence.conversation.motion.MotionSpecs
@@ -54,7 +55,7 @@ fun resolveAppColorScheme(
 @Composable
 fun OpenAndroidIntelligenceTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
-    dynamicColor: Boolean = false,
+    dynamicColor: Boolean = true,
     palette: ThemePalette = ThemePalette.EMBER,
     reduceMotion: Boolean = false,
     streamingHapticFeedback: Boolean = false,
@@ -69,13 +70,14 @@ fun OpenAndroidIntelligenceTheme(
             MotionSpecs.effectsDefault(false)
         }
     val scheme = animatedColorScheme(target, colorSpec)
-    val stateColors = if (darkTheme) DarkAppStateColors else LightAppStateColors
+    val stateColors = remember(target.primary, darkTheme) { appStateColors(target.primary, darkTheme) }
     CompositionLocalProvider(
         LocalMotionPolicy provides policy,
         LocalStreamingHapticFeedbackEnabled provides streamingHapticFeedback,
         LocalAppStateColors provides stateColors,
     ) {
-        MaterialTheme(
+        MaterialExpressiveTheme(
+            motionScheme = if (policy.isReduced) ReducedMotionScheme else MotionScheme.expressive(),
             colorScheme = scheme,
             typography = AppTypography,
             shapes = AppShapes,
@@ -84,14 +86,18 @@ fun OpenAndroidIntelligenceTheme(
     }
 }
 
-/** M3 形状令牌：容器越大圆角越大。 */
-val AppShapes = Shapes(
-    extraSmall = RoundedCornerShape(AppRadius.ExtraSmall),
-    small = RoundedCornerShape(AppRadius.Small),
-    medium = RoundedCornerShape(AppRadius.Medium),
-    large = RoundedCornerShape(AppRadius.Large),
-    extraLarge = RoundedCornerShape(AppRadius.ExtraLarge),
-)
+/** 圆角由当前 Material 组件库的标准槽位决定。 */
+val AppShapes = Shapes()
+
+/** 同时关停官方组件内部的空间和颜色过渡。 */
+private object ReducedMotionScheme : MotionScheme {
+    override fun <T> defaultSpatialSpec() = snap<T>()
+    override fun <T> fastSpatialSpec() = snap<T>()
+    override fun <T> slowSpatialSpec() = snap<T>()
+    override fun <T> defaultEffectsSpec() = snap<T>()
+    override fun <T> fastEffectsSpec() = snap<T>()
+    override fun <T> slowEffectsSpec() = snap<T>()
+}
 
 @Composable
 private fun role(target: Color, spec: AnimationSpec<Color>): Color =
@@ -129,6 +135,18 @@ private fun animatedColorScheme(target: ColorScheme, spec: AnimationSpec<Color>)
         surfaceTint = role(target.surfaceTint, spec),
         inverseSurface = role(target.inverseSurface, spec),
         inverseOnSurface = role(target.inverseOnSurface, spec),
+        primaryFixed = role(target.primaryFixed, spec),
+        primaryFixedDim = role(target.primaryFixedDim, spec),
+        onPrimaryFixed = role(target.onPrimaryFixed, spec),
+        onPrimaryFixedVariant = role(target.onPrimaryFixedVariant, spec),
+        secondaryFixed = role(target.secondaryFixed, spec),
+        secondaryFixedDim = role(target.secondaryFixedDim, spec),
+        onSecondaryFixed = role(target.onSecondaryFixed, spec),
+        onSecondaryFixedVariant = role(target.onSecondaryFixedVariant, spec),
+        tertiaryFixed = role(target.tertiaryFixed, spec),
+        tertiaryFixedDim = role(target.tertiaryFixedDim, spec),
+        onTertiaryFixed = role(target.onTertiaryFixed, spec),
+        onTertiaryFixedVariant = role(target.onTertiaryFixedVariant, spec),
         error = role(target.error, spec),
         onError = role(target.onError, spec),
         errorContainer = role(target.errorContainer, spec),
