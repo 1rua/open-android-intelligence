@@ -1,5 +1,6 @@
 package com.openandroidintelligence.conversation.workbench
 
+import android.content.ClipboardManager
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -11,6 +12,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.openandroidintelligence.conversation.model.GenerationState
@@ -20,10 +22,12 @@ import com.openandroidintelligence.conversation.model.NativeExecutionStep
 import com.openandroidintelligence.conversation.model.StreamPresentationOrigin
 import com.openandroidintelligence.conversation.state.StreamPresentationMetadata
 import com.openandroidintelligence.conversation.state.TimelineEntry
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import kotlin.test.assertTrue
 
@@ -88,6 +92,36 @@ class MessageTimelineExecutionTest {
         compose.onNodeWithText("先确认设备状态", substring = true).assertDoesNotExist()
         compose.onNodeWithText("已思考", substring = true).performClick()
         compose.onNodeWithText("先确认设备状态", substring = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun copyingToolCommandKeepsTheToolAndItsProcessExpanded() {
+        val command = "printf 'tool-command'"
+        val entry = assistant(
+            """
+            <tool_call name="bash">
+              <command>$command</command>
+              <output>命令结果</output>
+            </tool_call>
+            """.trimIndent(),
+            key = "tool-command",
+            timestamp = 2L,
+        )
+        compose.setContent { MaterialTheme { MessageTimeline(listOf(entry)) } }
+
+        val process = compose.onNodeWithText("1 次工具调用")
+        process.performClick()
+        val tool = compose.onNodeWithText("[bash]", substring = true)
+        tool.performClick()
+        compose.onNodeWithContentDescription("复制").assertIsDisplayed().performClick()
+
+        val expanded = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已展开")
+        process.assert(expanded)
+        tool.assert(expanded)
+        compose.onNodeWithText("命令结果", substring = true).assertIsDisplayed()
+        compose.onNodeWithContentDescription("已复制").assertIsDisplayed()
+        val clipboard = RuntimeEnvironment.getApplication().getSystemService(ClipboardManager::class.java)
+        assertEquals(command, clipboard.primaryClip?.getItemAt(0)?.text?.toString())
     }
 
     @Test

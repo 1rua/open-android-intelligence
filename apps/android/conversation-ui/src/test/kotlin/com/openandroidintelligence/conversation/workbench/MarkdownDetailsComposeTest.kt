@@ -13,6 +13,8 @@ import androidx.compose.ui.test.performClick
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.MotionPolicy
 import com.openandroidintelligence.ui.resources.R as UiR
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -36,12 +38,10 @@ class MarkdownDetailsComposeTest {
     private fun mountMarkdown(
         markdown: String,
         isStreaming: Boolean = false,
-        reduceMotion: Boolean = false,
+        motionPolicy: MotionPolicy = MotionPolicy(),
     ) {
         compose.setContent {
-            CompositionLocalProvider(
-                LocalMotionPolicy provides MotionPolicy(reduceMotion = reduceMotion),
-            ) {
+            CompositionLocalProvider(LocalMotionPolicy provides motionPolicy) {
                 MaterialTheme {
                     MarkdownDocumentView(
                         blocks = MarkdownParser.parse(markdown),
@@ -260,24 +260,46 @@ class MarkdownDetailsComposeTest {
     }
 
     @Test
-    fun reducedMotionPolicyExpandsAndCollapsesCleanly() {
+    fun reducedMotionPolicyExpandsAndCollapsesCleanly() =
+        assertDetailsMoveTheFollowingTextDirectly(MotionPolicy(reduceMotion = true))
+
+    @Test
+    fun disabledSystemAnimationsExpandAndCollapseDetailsCleanly() =
+        assertDetailsMoveTheFollowingTextDirectly(MotionPolicy(durationScale = 0f))
+
+    private fun assertDetailsMoveTheFollowingTextDirectly(policy: MotionPolicy) {
         mountMarkdown(
             """
             <details>
             <summary>减弱动效折叠</summary>
             减弱动效正文
             </details>
+
+            后续正文
             """.trimIndent(),
-            reduceMotion = true,
+            motionPolicy = policy,
         )
 
-        compose.onNodeWithText("减弱动效正文").assertDoesNotExist()
-        compose.onNodeWithText("减弱动效折叠").performClick()
-        compose.waitForIdle()
-        compose.onNodeWithText("减弱动效正文").assertIsDisplayed()
-        compose.onNodeWithText("减弱动效折叠").performClick()
-        compose.waitForIdle()
-        compose.onNodeWithText("减弱动效正文").assertDoesNotExist()
+        val body = compose.onNodeWithText("减弱动效正文")
+        val header = compose.onNodeWithText("减弱动效折叠")
+        val followingText = compose.onNodeWithText("后续正文")
+        body.assertDoesNotExist()
+        val collapsedTop = followingText.fetchSemanticsNode().boundsInRoot.top
+        compose.mainClock.autoAdvance = false
+        val openingTop = try {
+            header.performClick()
+            repeat(2) { compose.mainClock.advanceTimeByFrame() }
+            followingText.fetchSemanticsNode().boundsInRoot.top
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+
+        body.assertIsDisplayed()
+        val expandedTop = followingText.fetchSemanticsNode().boundsInRoot.top
+        assertTrue("展开后应为详情正文腾出空间", expandedTop > collapsedTop)
+        assertEquals("减少动态时后续正文应一步到达最终位置", expandedTop, openingTop, 0.5f)
+        header.performClick()
+        body.assertDoesNotExist()
     }
 
     @Test
