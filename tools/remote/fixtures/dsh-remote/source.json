@@ -1,31 +1,55 @@
 {
   "repository": "liguobao/ds-harness-remote",
-  "commit": "ea1c0925f8be825a5f5afac32ad2d0b2c699f7f7",
+  "commit": "fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc",
+  "release": "v0.6.11",
   "files": [
     {
-      "upstreamPath": "LICENSE",
+      "path": "LICENSE",
       "fixture": "LICENSE",
-      "sha256": "6e41a78bbbe0c3ed54d085b661eb5af5a7836f4d40460d54f1469f43b386285d"
+      "sha256": "6e41a78bbbe0c3ed54d085b661eb5af5a7836f4d40460d54f1469f43b386285d",
+      "gitBlob": "d2c3468f3a4e2ffac2a66d07e85fe0f4f6369122"
     },
     {
-      "upstreamPath": "packages/plugin/src/acp/virtual-harness.ts",
-      "fixture": "acp/virtual-harness.ts",
-      "sha256": "17673511033fcf61f042674d04fb48b256f6d9bc65449dd9036ca50a930c95fc"
-    },
-    {
-      "upstreamPath": "packages/plugin/src/acp/virtual-contract.ts",
-      "fixture": "acp/virtual-contract.ts",
-      "sha256": "e3e6649df1b82383fa901abf541da55ef97b25f8151aa5e225fda27363f8346a"
-    },
-    {
-      "upstreamPath": "packages/plugin/src/acp/virtual-event-carrier.ts",
-      "fixture": "acp/virtual-event-carrier.ts",
-      "sha256": "0c3c6338f906ed45ad99f9f2b29840a1499b8b98a4771c601d7a7a3c9b4b9e52"
-    },
-    {
-      "upstreamPath": "packages/plugin/src/acp/virtual-catalog.ts",
+      "path": "packages/plugin/src/acp/virtual-catalog.ts",
       "fixture": "acp/virtual-catalog.ts",
-      "sha256": "ddf3150c1ccf2dc18a8a1678fcd115e0ff46c0dd75d782f6fbf019537f7a2041"
+      "sha256": "e0f59e0b2f61a81c7555901275f50f7e49659c19af21119e8ff8ccb3f0043698",
+      "gitBlob": "80f1f65215be446f11f6e21e85113c972d6fa850"
+    },
+    {
+      "path": "packages/plugin/src/acp/virtual-contract.ts",
+      "fixture": "acp/virtual-contract.ts",
+      "sha256": "743fc851d793cb64f993f145c026aecf7ce25474e200499ccc220e9ae17347d5",
+      "gitBlob": "5765fcd06ef0af4667d5156686746c7a2b4b1a22"
+    },
+    {
+      "path": "packages/plugin/src/acp/virtual-event-carrier.ts",
+      "fixture": "acp/virtual-event-carrier.ts",
+      "sha256": "fee472883ba98b4d823128b01bf2557721d899f677244e825dc610427fdebac3",
+      "gitBlob": "245b93998dae38f4dd072e9d768e6f79a67eadfd"
+    },
+    {
+      "path": "packages/plugin/src/acp/virtual-harness.ts",
+      "fixture": "acp/virtual-harness.ts",
+      "sha256": "7fe9162f05abad2719d9420bcfa40588508b51fa8bfb12042f411ffe4831951a",
+      "gitBlob": "0aa2e0b8860a9a450eb02476ceb3b5fe222fba6e"
+    },
+    {
+      "path": "packages/plugin/src/session-upstream-failure.ts",
+      "fixture": "session-upstream-failure.ts",
+      "sha256": "fa405901cd65369332b3078896fcfa0ce894af1d5a66e55632023e0b25c24257",
+      "gitBlob": "6c1dc81911286f6d23e203f365ba2cac106cd453"
+    },
+    {
+      "path": "packages/plugin/src/virtual-harness-core.ts",
+      "fixture": "virtual-harness-core.ts",
+      "sha256": "349f56e5109acc5c8e5b8f0c66e3b5e6676cdbf511042e65c5afc94567e946ee",
+      "gitBlob": "90b911ece0eb02d0c2b35ea9856f2fcc5c049779"
+    },
+    {
+      "path": "packages/plugin/src/virtual-history-pagination.ts",
+      "fixture": "virtual-history-pagination.ts",
+      "sha256": "1ee0e84f991a24d31d4ac6695750f790c03a291f2cc4a30cbe92bebfb41ceeef",
+      "gitBlob": "fef4de9fdefbe87aa343d87432b0ff1c37f32e62"
     }
   ]
 }

@@ -1,21 +1,42 @@
 {
   "repository": "liguobao/ds-harness-remote",
-  "commit": "ea1c0925f8be825a5f5afac32ad2d0b2c699f7f7",
+  "commit": "fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc",
+  "release": "v0.6.11",
   "files": [
     {
+      "path": "LICENSE",
+      "sha256": "6e41a78bbbe0c3ed54d085b661eb5af5a7836f4d40460d54f1469f43b386285d",
+      "gitBlob": "d2c3468f3a4e2ffac2a66d07e85fe0f4f6369122"
+    },
+    {
       "path": "packages/client-core/src/acp-client.ts",
-      "sha256": "a1a8c53a6f5d0a82c32377d273740e1b5edb7743112c6ecd2891174f91fd241d",
-      "gitBlob": "138c9c8461c6d631d4865537a8729f84bfa47eda"
+      "sha256": "85f5710beb339cb13e27be71e765644abcd7f3dcec5813f747512e40b6b62984",
+      "gitBlob": "24a634cea5fee90cbe4a85534cfd76a7c963cd76"
+    },
+    {
+      "path": "packages/client-core/src/attention-client.ts",
+      "sha256": "8afdcf987a0669afdfb1f1392470d1a89e0a45732b697b27cf637a01c63d119b",
+      "gitBlob": "88dee8e61120259dc16f8982fb33d96c0af728eb"
     },
     {
       "path": "packages/client-core/src/codex-client.ts",
-      "sha256": "edf1e18d213e7a76d5b8cda4108181affed570ba4450d2c11cafdf61693feefa",
-      "gitBlob": "c80a159dcf6f63c1764805dc6d2b21a967451e9e"
+      "sha256": "41e3b754891cbdfee003969109364d4741bd97f70b24ae7112837c4374f8683d",
+      "gitBlob": "15fc02db40ef2c7b9534b40cac0c8753e0977fc1"
+    },
+    {
+      "path": "packages/client-core/src/codex-usage.ts",
+      "sha256": "0336ecc48f4caebafdc437f938e45e6575953b9e7a8837f05c10915bfc96f2db",
+      "gitBlob": "f350232f0401c243d44e11e94e53a4a830c82a77"
+    },
+    {
+      "path": "packages/client-core/src/errors.ts",
+      "sha256": "a73191e18d5827136dce1f920fb4ffb37cafbc0455cc34ee6753fb62107102a0",
+      "gitBlob": "e8e892ebfd23fcb85592974bff72b16d1dc4e786"
     },
     {
       "path": "packages/client-core/src/harness-alpha-client.ts",
-      "sha256": "73962ba2fd09701fb3fac704be591e8dca095d3ac8835fb796840a719ab4d142",
-      "gitBlob": "088cfddc569d0b83520119c7ab410167694f73f4"
+      "sha256": "4e6d84dfe989babca9291a30f3847527aa9cb7d32e14e603740807e49983f380",
+      "gitBlob": "2f1e89e25c0296e788932034263380dca643b010"
     },
     {
       "path": "packages/client-core/src/harness-questions.ts",
@@ -24,118 +45,68 @@
     },
     {
       "path": "packages/client-core/src/index.ts",
-      "sha256": "8c84b9b6322bfdcee3e1c9706539b875e3bf88b78d2ac2083f7f6b4899230763",
-      "gitBlob": "06f9289c3f3191e2c8e6a3761214821c0da51e4a"
+      "sha256": "9b74418423e212ea3330047cf84c4480f175595fdaacad9f956656509e7c3e79",
+      "gitBlob": "39262d7b16c64b4e3b22ef2ff2a517792914c2b2"
+    },
+    {
+      "path": "packages/client-core/src/inline-image.ts",
+      "sha256": "f5da7f838f60894ad19b0215ee3fa6e1f29e4a44d1df3dbe4a9011e69a8847e6",
+      "gitBlob": "633b95b4888b85657682b5b8e5590ca4b5de1e38"
+    },
+    {
+      "path": "packages/client-core/src/push-target-client.ts",
+      "sha256": "07c859dd242037179ee1015ae273206da168af3e1e5e8e20501cd98fdd6eaf49",
+      "gitBlob": "3efb8066ea3d3383b93d2282e55bc43e80f41682"
     },
     {
       "path": "packages/client-core/src/remote-gateway.ts",
-      "sha256": "94ada3483813db96d5d75884a46e0edcb03d79c041a370646f13a8bc796b39ec",
-      "gitBlob": "5587b66b60be8347117845cbe866125b78b4b694"
+      "sha256": "78171d14767e25092b40e5b427af323cfe03f73a5094e4124eee444a355d0b0d",
+      "gitBlob": "6987df53c7d91473984ab42b9fd9da041604bdc9"
+    },
+    {
+      "path": "packages/client-core/src/transport-upgrader.ts",
+      "sha256": "7356abc520d99c346efe0264b98b04d1285c862e815052b78fcf0d7eb96ee150",
+      "gitBlob": "a314f84940ce81d2c0a743c412e408fcbb4c1be6"
+    },
+    {
+      "path": "packages/client-core/src/workspace-download.ts",
+      "sha256": "569199af8a606b9f5add0e09719ba19bf37c02a46d13e58c4dac7b6df8bd9a8c",
+      "gitBlob": "7eb995016e8bd30fd84732819f307ed3563a299d"
     },
     {
       "path": "packages/crypto/src/index.ts",
-      "sha256": "b995849e46beefd224d98076656ac8c2444188c150df0990365b873ade76fcf2",
-      "gitBlob": "3eb93fc7c4ac60845136646484d1f7095aeab099"
+      "sha256": "9f47c7add5dc1f217fe66b8e25bbe18a55ebda05454228dee2761258122df70e",
+      "gitBlob": "bb06661e8b7d3f8c455cec076f48535d3dc5d69c"
+    },
+    {
+      "path": "packages/crypto/src/node-chacha-poly.ts",
+      "sha256": "8d550979bc1bfafe484720c2bc65b9014172bdccaad5c972f0c55281588b7841",
+      "gitBlob": "2de30ffdad01b0ccf58102b69c98c10e224fa30b"
     },
     {
       "path": "packages/crypto/src/noise.ts",
-      "sha256": "bf0849323e6aae8bbbdc59e212e19ec1a9ffdfec2b987d78d0064b48a253a795",
-      "gitBlob": "d6bbc6f5a33654cf0e09468046b1ae8f342efc9f"
-    },
-    {
-      "path": "packages/webrtc/src/adaptive-transport.ts",
-      "sha256": "bb93b9c6d0c1b2d7f3109e5c260b6688315a194cfd1f494a10d2a9b09ca69205",
-      "gitBlob": "abed1944f6f445c301302a6f1a406a83995c27b6"
-    },
-    {
-      "path": "packages/webrtc/src/control-lease.ts",
-      "sha256": "edf102a2ec2f33a5946f0c1fc2b01509acc1b11c9e5a3eb4098757539d943795",
-      "gitBlob": "24991c01b989231a471e4cc2883554129be919f4"
-    },
-    {
-      "path": "packages/webrtc/src/index.ts",
-      "sha256": "ebf5b503f7a6fa09ce99552594f46f3faf3e8cbe857f1d1422b4b16f457c5eec",
-      "gitBlob": "31dd18bafa38e4a6cb88a4190fe69c5522cf6a6c"
-    },
-    {
-      "path": "packages/webrtc/src/rtc-adapter.ts",
-      "sha256": "e99e3f99f82ba04a1f5c28d3c28054e8f078c220a528ae3ea1fc08b632a64aeb",
-      "gitBlob": "fc642329e3b9cc91de1a01f300e1fd6a377824d5"
-    },
-    {
-      "path": "packages/webrtc/src/rtc-chunking.ts",
-      "sha256": "8766f275d1d47a9d97d856b092758bdae8c72de60a37fe5ffc6c97d7e1753870",
-      "gitBlob": "4d1d83fb1bdabf61cd9b0e1f4c53b00529489299"
-    },
-    {
-      "path": "packages/webrtc/src/rtc-data-channel.ts",
-      "sha256": "970088786181d7f7954548099fa1e28784043a709dd5c4754717b8ac2091df3f",
-      "gitBlob": "0c9a7d597028efd36cd3326e366d13369866e2cb"
-    },
-    {
-      "path": "packages/webrtc/src/serial-send.ts",
-      "sha256": "941ee832a8d18b62df0f030d9ee295ff19fc23b45e193383e4bad7430924a5bb",
-      "gitBlob": "d65641578ace38a596ceecc69d3a7e2f3e22a384"
-    },
-    {
-      "path": "packages/webrtc/src/transport.ts",
-      "sha256": "6c747e95addf478d8c5048fa4d8b696af45194896402577e05b7a4678806503b",
-      "gitBlob": "7a81ba9d6bd0e95c59f4e856697f1f446dbcdaf9"
-    },
-    {
-      "path": "packages/webrtc/src/util.ts",
-      "sha256": "f5d7833d727827f2bf11480597bad9ed068cdbec4569ab9f4cda025b45ace6e4",
-      "gitBlob": "1d0b71c837a9be1d6c637c3ff17f22c599b46436"
-    },
-    {
-      "path": "packages/webrtc/src/websocket-backpressure.ts",
-      "sha256": "ff7ee84eb388891788584b2faa2fda4c4dcc695f6f9ea03b848f475382df238e",
-      "gitBlob": "b61d55f6b2bc5e6c07add3541a1cad24a2b83531"
+      "sha256": "79206e6fbcb651387ea03ed5a79fecbeb1d0998e253b418bd8eb2f4be86e8b79",
+      "gitBlob": "3d9dd2eb191b3cf4f26f15f487276ba97f2bdb90"
     },
     {
       "path": "packages/plugin/src/client-secure-transport.ts",
-      "sha256": "6e3c9d4aaf83e849867bc3f5bb14b2654e6c285b610776f5ff91b793d6dbe64d",
-      "gitBlob": "f42d41d515c8045344dd56a7e3544e7a099c30ce"
-    },
-    {
-      "path": "packages/plugin/src/client-capabilities.ts",
-      "sha256": "7f8c248bbab493a8a9227620d4e1efebe5ebb0e9ba9a6e662c3bc196962264ca",
-      "gitBlob": "9c90150c82fbdafbc1ec501186970f866472a892"
-    },
-    {
-      "path": "packages/plugin/src/client-runtime-contract.ts",
-      "sha256": "5f395257f1ee54fdd9a2ad6830805d79b4cad09cff1f49c89693b7f731f5c9ae",
-      "gitBlob": "48666f6cb00b3ba9b845c34b6f2fc4db495bffd2"
-    },
-    {
-      "path": "LICENSE",
-      "sha256": "6e41a78bbbe0c3ed54d085b661eb5af5a7836f4d40460d54f1469f43b386285d",
-      "gitBlob": "d2c3468f3a4e2ffac2a66d07e85fe0f4f6369122"
-    },
-    {
-      "path": "packages/plugin/src/ids.ts",
-      "sha256": "dab5956a569102ac94eb5bdfd846796eaab4ff5374688a6e85deb834f8d9fe89",
-      "gitBlob": "f9d79dabbf9905a8b02c5782eedde916d8054e42"
-    },
-    {
-      "path": "packages/plugin/src/remote-file-upload.ts",
-      "sha256": "9a9053993190f49270571f7bf35c0044f449c0c0af028d61f9c13db2c9490058",
-      "gitBlob": "88cf48d0dbb8b83985b2c2524df0aa65380814c5"
-    },
-    {
-      "path": "packages/plugin/src/workspace-transfer-limits.ts",
-      "sha256": "35bd834d8c23e5890b9a026199d731cf885b43d068c816bacba57b5c3e17bd7e",
-      "gitBlob": "943370a150c01b49f2528a9c3a9a95265b06bd56"
-    },
-    {
-      "path": "packages/plugin/src/remote-tools.ts",
-      "sha256": "e478ae25d41ef78f9aaccfe49095bc4fe66ee59b81a8efff28e25a833c3a8a35",
-      "gitBlob": "c68746cea7df72aa98882b4e4bd2fd1b6b836459"
+      "sha256": "72f44406eb6bbf7dbf15dbe5a2b90a43b0de44055239749d2033b58f0b2032e2",
+      "gitBlob": "8e1d4e8a4036af4aee49991e0bc453cb55da1299"
     },
     {
       "path": "packages/plugin/src/client-workspace-queries.ts",
       "sha256": "d46341c9d8f7574760b37d02f56a528e5c2d0ee71f940910ca87116717eeeeeb",
       "gitBlob": "f9728bdc68ea488b233081c1918eb2d4044e771f"
+    },
+    {
+      "path": "packages/plugin/src/host-mention-text.ts",
+      "sha256": "8364bc05271b088ab3e79bc18c41da99851688b4f6b9db3cc21e18737d9cf0bc",
+      "gitBlob": "7836038d9c4c6d62c4ceaf491ab7ac936b05eebd"
+    },
+    {
+      "path": "packages/plugin/src/remote-tools.ts",
+      "sha256": "39210eac5ec476e9f2c456a47ff942ad571e2d4f3bd7e9f2584c10979e9ef9c6",
+      "gitBlob": "f2301c3fbeb34c8546a309694129f63ff0796cbb"
     }
   ]
 }

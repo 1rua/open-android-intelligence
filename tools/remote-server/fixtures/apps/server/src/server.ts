@@ -5,9 +5,12 @@ import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { isIP } from 'node:net'
 import { z } from 'zod'
-import { deviceRegistrationRequestSchema, deviceRefreshRequestSchema, parseWireJson } from '@dsh-remote/protocol'
-import { ApiError, Store, equal, hash, secret } from './store.js'
+import { MAX_DEVICE_NAME_LENGTH, deviceRegistrationRequestSchema, deviceRefreshRequestSchema, parseWireJson, registerOwnedRoleRequestSchema } from '@ds-harness-remote/protocol'
+import { ApiError, Store, equal, hash, redactPersistError, secret } from './store.js'
 import { Gateway } from './gateway.js'
+import { P2pSignaling } from './p2p.js'
+import { fileP2pHistory, type P2pHistory } from './p2p-history.js'
+import { AttentionWebhookDispatcher, type AttentionWebhookOptions } from './attention-webhook.js'
 import { buildIceServers, parseIceConfig, type IceConfig } from './ice.js'
 import { Logger, type LogLevel } from './logger.js'
 import {
@@ -22,6 +25,7 @@ import {
   normalizeHeartbeatIntervalMs,
   normalizeHelloTimeoutMs,
   normalizeMaxFramesPerSec,
+  parseAttentionWebhookUrl,
 } from './config.js'
 
 export interface Config {
@@ -31,12 +35,16 @@ export interface Config {
   publicUrl: string
   trustedProxyIps?: readonly string[]
   helloTimeoutMs?: number
+  webrtcFallbackTimeoutMs?: number
   heartbeatIntervalMs?: number
   heartbeatDisconnectMs?: number
   forceTerminateGraceMs?: number
   maxFramesPerSec?: number
   logLevel?: LogLevel
   ice?: IceConfig
+  p2p?: { enabled: boolean; history?: P2pHistory }
+  attentionWebhookUrl?: string
+  attentionWebhookOptions?: Omit<AttentionWebhookOptions, 'logger'>
 }
 
 /**
@@ -72,6 +80,7 @@ export {
   normalizeHeartbeatDisconnectMs,
   normalizeForceTerminateGraceMs,
   normalizeMaxFramesPerSec,
+  parseAttentionWebhookUrl,
   HELLO_TIMEOUT_MS_RANGE,
   HEARTBEAT_INTERVAL_MS_RANGE,
   HEARTBEAT_DISCONNECT_MS_MAX,
@@ -166,6 +175,7 @@ export function createRemoteServer(config: Config) {
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.pathname !== '/' || url.search || url.hash) throw new Error('DSH_SERVER_PUBLIC_URL must be an HTTP(S) origin.')
   const trustedProxyIps = normalizeTrustedProxyIps(config.trustedProxyIps)
   const ice = config.ice ?? parseIceConfig({})
+  const attentionWebhookUrl = parseAttentionWebhookUrl(config.attentionWebhookUrl)
   const store = new Store(config.dataFile, config.account.trim(), config.password)
   const assets = readAssets()
   const sessions = new Map<string, number>()
@@ -204,6 +214,13 @@ export function createRemoteServer(config: Config) {
     })
   })
   const logger = new Logger('server', config.logLevel ?? 'info')
+  store.onPersistError = error => logger.error('store_save_failed', redactPersistError(error))
+  const attentionWebhook = attentionWebhookUrl
+    ? new AttentionWebhookDispatcher(attentionWebhookUrl, {
+        ...config.attentionWebhookOptions,
+        logger: logger.child('attention-webhook'),
+      })
+    : undefined
   // Normalize at this boundary as well: a programmatic caller may pass NaN,
   // Infinity or a negative value straight through the Config object.
   const timing = normalizeGatewayOptions({
@@ -212,15 +229,33 @@ export function createRemoteServer(config: Config) {
     heartbeatDisconnectMs: config.heartbeatDisconnectMs,
     forceTerminateGraceMs: config.forceTerminateGraceMs,
   })
+  const p2p = config.p2p?.enabled === true
+    ? new P2pSignaling(ice.stunUrls, config.p2p.history ?? fileP2pHistory(config.dataFile), req => clientAddress(req, trustedProxyIps))
+    : undefined
   const gateway = new Gateway(server, store, url.origin, {
+    p2p,
     ...timing,
+    webrtcFallbackTimeoutMs: config.webrtcFallbackTimeoutMs,
     maxFramesPerSec: normalizeMaxFramesPerSec(config.maxFramesPerSec),
     logLevel: config.logLevel,
     logger: logger.child('gateway'),
     turnEnabled: ice.turnUrls.length > 0,
+    onAttentionSignal: attentionWebhook
+      ? (hostId, hostName, digest) => attentionWebhook.notify(hostId, hostName, digest)
+      : undefined,
+    onAttentionClear: attentionWebhook
+      ? hostId => attentionWebhook.cancel(hostId)
+      : undefined,
   })
   function descriptor(d: ReturnType<Store['get']>) {
-    return { ...d.descriptor, membershipId: `account:${hash(store.account).slice(0, 16)}`, online: gateway.peers.has(d.descriptor.deviceId), lastSeenAt: d.lastSeenAt }
+    const attentionDigest = gateway.attentionDigest(d.descriptor.deviceId)
+    return {
+      ...d.descriptor,
+      membershipId: `account:${hash(store.account).slice(0, 16)}`,
+      online: gateway.peers.has(d.descriptor.deviceId),
+      lastSeenAt: d.lastSeenAt,
+      ...(attentionDigest !== undefined ? { attentionDigest } : {}),
+    }
   }
   async function route(req: IncomingMessage, res: ServerResponse) {
     const requestUrl = new URL(req.url ?? '/', url)
@@ -262,19 +297,58 @@ export function createRemoteServer(config: Config) {
     if (method === 'GET' && path === '/api/v1/account/devices') {
       accountAuth(req); json(res, 200, { items: store.list().map(descriptor), serverUrl: url.origin, transport: 'webrtc' }); return
     }
+    const accountDeviceMatch = /^\/api\/v1\/account\/devices\/([^/]+)$/.exec(path)
+    if (method === 'PATCH' && accountDeviceMatch) {
+      const targetId = accountDeviceMatch[1]!
+      const authorizePatch = () => {
+        if ((sessions.get(hash(token(req))) ?? 0) <= Date.now()) {
+          const source = deviceAuth(req)
+          if (source.descriptor.role !== 'client') throw new ApiError('MEMBERSHIP_REQUIRED', 403)
+        }
+        // All registered devices in this store belong to the configured account.
+        if (store.get(targetId).descriptor.role !== 'host') throw new ApiError('MEMBERSHIP_REQUIRED', 403)
+      }
+      authorizePatch()
+      const { name } = z.object({ name: z.string().trim().min(1)
+        .refine(value => Buffer.byteLength(value) <= MAX_DEVICE_NAME_LENGTH) }).parse(await body(req))
+      await store.rename(targetId, name, { authorize: authorizePatch })
+      json(res, 200, { name }); return
+    }
+    if (method === 'DELETE' && accountDeviceMatch) {
+      accountAuth(req)
+      await store.revoke(accountDeviceMatch[1]!, { authorize: () => accountAuth(req) })
+      json(res, 200, { status: 'revoked' }); return
+    }
     if (method === 'POST' && (path === '/api/v1/devices/register' || path === '/api/v1/devices/register-owned-role')) {
-      const source = path.endsWith('register-owned-role') ? deviceAuth(req) : undefined
-      if (!source) accountAuth(req)
-      const { device } = deviceRegistrationRequestSchema.parse(await body(req))
-      if (source && (source.descriptor.deviceId === device.deviceId || source.descriptor.role === device.role)) throw new ApiError('INVALID_MESSAGE', 409)
-      json(res, 200, store.register(device)); return
+      const isOwnedRole = path === '/api/v1/devices/register-owned-role'
+      if (isOwnedRole) deviceAuth(req)
+      else accountAuth(req)
+      const { device } = (isOwnedRole ? registerOwnedRoleRequestSchema : deviceRegistrationRequestSchema).parse(await body(req))
+      const authorizeRegister = () => {
+        if (isOwnedRole) {
+          const source = deviceAuth(req)
+          if (source.descriptor.deviceId === device.deviceId || source.descriptor.role === device.role || source.descriptor.identityKey === device.identityKey) {
+            throw new ApiError('INVALID_MESSAGE', 409)
+          }
+        } else {
+          accountAuth(req)
+        }
+      }
+      authorizeRegister()
+      json(res, 200, await store.register(device, { allowExisting: !isOwnedRole, authorize: authorizeRegister })); return
     }
     if (method === 'POST' && path === '/api/v1/auth/refresh') {
       const data = deviceRefreshRequestSchema.parse(await body(req))
-      json(res, 200, store.refresh(data.deviceId, data.refreshToken)); return
+      json(res, 200, await store.refresh(data.deviceId, data.refreshToken)); return
     }
     if (method === 'DELETE' && path === '/api/v1/devices/self') {
-      store.revoke(deviceAuth(req).descriptor.deviceId); json(res, 200, { status: 'revoked' }); return
+      const selfId = deviceAuth(req).descriptor.deviceId
+      await store.revoke(selfId, {
+        authorize: () => {
+          if (deviceAuth(req).descriptor.deviceId !== selfId) throw new ApiError('AUTH_INVALID', 401)
+        },
+      })
+      json(res, 200, { status: 'revoked' }); return
     }
     if (method === 'GET' && path === '/api/v1/me') { json(res, 200, descriptor(deviceAuth(req))); return }
     if (method === 'GET' && path === '/api/v1/turn/credentials') {
@@ -297,19 +371,36 @@ export function createRemoteServer(config: Config) {
     if (method === 'POST' && renameMatch) {
       accountAuth(req)
       const { name } = z.object({ name: z.string().trim().min(1).max(80) }).parse(await body(req))
-      store.rename(renameMatch[1]!, name)
-      json(res, 200, descriptor(store.get(renameMatch[1]!))); return
+      const updated = await store.rename(renameMatch[1]!, name, { authorize: () => accountAuth(req) })
+      json(res, 200, descriptor(updated)); return
     }
     const match = /^\/api\/v1\/devices\/([^/]+)(\/presence)?$/.exec(path)
     if (method === 'GET' && match) {
       const source = deviceAuth(req), target = store.get(match[1]!)
       if (source.descriptor.role === target.descriptor.role) throw new ApiError('MEMBERSHIP_REQUIRED', 403)
       const d = descriptor(target)
-      json(res, 200, match[2] ? { deviceId: d.deviceId, online: d.online, lastSeenAt: d.lastSeenAt } : d); return
+      json(res, 200, match[2]
+        ? {
+            deviceId: d.deviceId,
+            online: d.online,
+            lastSeenAt: d.lastSeenAt,
+            ...(d.attentionDigest !== undefined ? { attentionDigest: d.attentionDigest } : {}),
+          }
+        : d); return
     }
     throw new ApiError('METHOD_NOT_FOUND', 404)
   }
-  return { server, store, gateway, logger, close: async () => { gateway.close(); server.closeAllConnections(); await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())) } }
+  return {
+    server, store, gateway, logger,
+    close: async () => {
+      attentionWebhook?.close()
+      gateway.close()
+      const p2pClosed = p2p?.close()
+      server.closeAllConnections()
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
+      await Promise.all([store.flush(), p2pClosed])
+    },
+  }
 }
 function json(res: ServerResponse, status: number, value: unknown): void {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(value))

@@ -1,61 +1,47 @@
 {
   "repository": "liguobao/ds-harness-remote",
-  "commit": "ea1c0925f8be825a5f5afac32ad2d0b2c699f7f7",
+  "commit": "fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc",
+  "release": "v0.6.11",
   "files": [
-    {
-      "path": "packages/plugin/src/workspace-bridge.ts",
-      "sha256": "7be6169d204000aa43a1494dc2494711e9e07a17f9856f1799bdd2d04bec9bea",
-      "gitBlob": "5a9d93d0c714bff222225a3172c4d3179e5a3be9"
-    },
-    {
-      "path": "packages/plugin/src/codex-workspace-bridge.ts",
-      "sha256": "79e3440c4f9bf140a1d1433ce621904e976e332a9e26b30ae1487015bc565015",
-      "gitBlob": "16aed21e9c92c0d62d8871e909b780421501e5a4"
-    },
-    {
-      "path": "packages/plugin/src/acp/workspace-tools.ts",
-      "sha256": "5a75bb2d315c94b8e0be7446bb4bf8b6fe6be375eba73ff6e5e8480d19c67819",
-      "gitBlob": "21616bd4d4925bc6e8d2e524ac07fd1027493521"
-    },
-    {
-      "path": "packages/plugin/src/acp/method-policy.ts",
-      "sha256": "ca357899422fb46faab29861525f120af90d4bcbb46d23621e73f8db0bd999bc",
-      "gitBlob": "3806baeac2ad5e8af447929c468160f7dab2f22e"
-    },
-    {
-      "path": "packages/plugin/src/codex/codex-image-codec.ts",
-      "sha256": "c854714ac9ea706e7005332231053705f8f4d8e79e407c6026476c0550a61c41",
-      "gitBlob": "d5e9e1828bb6475493bfa069f084c95372571888"
-    },
-    {
-      "path": "packages/plugin/src/codex/method-policy.ts",
-      "sha256": "9fa077189104d283562c40e86fbf1c56b2c7ae0103b4f9cbccf6023ab482dd6f",
-      "gitBlob": "5782e02dab84a14a67f6697ea949b3ea7274d528"
-    },
-    {
-      "path": "packages/client-core/src/acp-client.ts",
-      "sha256": "a1a8c53a6f5d0a82c32377d273740e1b5edb7743112c6ecd2891174f91fd241d",
-      "gitBlob": "138c9c8461c6d631d4865537a8729f84bfa47eda"
-    },
-    {
-      "path": "packages/client-core/src/harness-alpha-client.ts",
-      "sha256": "73962ba2fd09701fb3fac704be591e8dca095d3ac8835fb796840a719ab4d142",
-      "gitBlob": "088cfddc569d0b83520119c7ab410167694f73f4"
-    },
-    {
-      "path": "apps/android/src/services/session-tools.ts",
-      "sha256": "4e0788fa49c82ed8a511d626e8bdf58af2b2c5e3417f79e2f80b0eaa1fc2d5fe",
-      "gitBlob": "4d69eea5911223e993769f96bfb6f20e38fed9d3"
-    },
-    {
-      "path": "packages/plugin/src/codex/domain.ts",
-      "sha256": "5bd753f4a51320b703e0fa48a81da1d55d1946132e0e614b801be2943b654fb5",
-      "gitBlob": "295796b385268258e448305fa6a7ad0fb1a427a6"
-    },
     {
       "path": "LICENSE",
       "sha256": "6e41a78bbbe0c3ed54d085b661eb5af5a7836f4d40460d54f1469f43b386285d",
       "gitBlob": "d2c3468f3a4e2ffac2a66d07e85fe0f4f6369122"
+    },
+    {
+      "path": "packages/app-core/src/services/session-tools.ts",
+      "sha256": "487296a4ab740223fac2021fc67283c0541e0aceaa0d33088d19979cdd3c958e",
+      "gitBlob": "2e034972af54eeca4fba4407daa1f12bf716686b"
+    },
+    {
+      "path": "packages/client-core/src/acp-client.ts",
+      "sha256": "85f5710beb339cb13e27be71e765644abcd7f3dcec5813f747512e40b6b62984",
+      "gitBlob": "24a634cea5fee90cbe4a85534cfd76a7c963cd76"
+    },
+    {
+      "path": "packages/client-core/src/harness-alpha-client.ts",
+      "sha256": "4e6d84dfe989babca9291a30f3847527aa9cb7d32e14e603740807e49983f380",
+      "gitBlob": "2f1e89e25c0296e788932034263380dca643b010"
+    },
+    {
+      "path": "packages/client-core/src/inline-image.ts",
+      "sha256": "f5da7f838f60894ad19b0215ee3fa6e1f29e4a44d1df3dbe4a9011e69a8847e6",
+      "gitBlob": "633b95b4888b85657682b5b8e5590ca4b5de1e38"
+    },
+    {
+      "path": "packages/plugin/src/acp/workspace-tools.ts",
+      "sha256": "27e671c1a0010fe67492025589bdd052b6e515c56d399b0ef31020e372ffa9ad",
+      "gitBlob": "60247e5fcdeaa92b2a09abd62dbd22b76c95cd6d"
+    },
+    {
+      "path": "packages/plugin/src/codex-workspace-bridge.ts",
+      "sha256": "0a46be16d29d8a2607bff6594a5ac8749f024645199d0049e8794d0804790889",
+      "gitBlob": "4f479466d1df4486d888c94b752f5721261c758b"
+    },
+    {
+      "path": "packages/plugin/src/codex/codex-image-codec.ts",
+      "sha256": "872c42254d8c5031040e7b760ae76c2d2bdf27a5c4cb318e904bda0a7a8c8570",
+      "gitBlob": "0900d05a59ae013bf9e68c738cdadffe86b2cfa6"
     },
     {
       "path": "packages/plugin/src/codex/session-id.ts",
@@ -64,8 +50,23 @@
     },
     {
       "path": "packages/plugin/src/safe-error.ts",
-      "sha256": "6c48870a91e15810e8ebd1fcb3d440570141b28af9fb94491fd081d6ee73de8c",
-      "gitBlob": "9f0d43d81feb46a78d1ca31da57b99250f11cbd4"
+      "sha256": "2947f3bf46c7617646015d180664c0169b9bba2b17c5d82454936546a399301b",
+      "gitBlob": "7fe3b398f21e31ca37c001d1f31b050e7ca62d65"
+    },
+    {
+      "path": "packages/plugin/src/tmp-file-root.ts",
+      "sha256": "d761081a26e4cf3f59001e794f1a8a06c5919f44f05714e64649e284a783b9df",
+      "gitBlob": "0373f441476f36bf6a3290c5df4a1f403a09cbe6"
+    },
+    {
+      "path": "packages/plugin/src/workspace-bridge.ts",
+      "sha256": "8dc8c2996df3a89fe76bcfce7f41f4f06bcbc3732e818db19e91c0fcfd90c88e",
+      "gitBlob": "17dd0854245d44c8ef15816100fcf98ef3de0b4f"
+    },
+    {
+      "path": "packages/plugin/src/workspace-path-guard.ts",
+      "sha256": "7f7f9c922cd306c1ff1aa3a1e3c39e2bf1735116da9f4624f63fdef2c197c221",
+      "gitBlob": "80593499e4a3ffc996698a37546aedee82b70c34"
     }
   ]
 }

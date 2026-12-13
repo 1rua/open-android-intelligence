@@ -1,14 +1,12 @@
 // 启动本地 E2E 仿真 Host，注册设备并管理控制连接与进程退出。
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { loadRuntimeDependencies } from './sim_remote_crypto.mjs';
 import { SimRemoteHarness } from './sim_remote_harness.mjs';
 import { SimRemoteTunnel, createProtocolFrame } from './sim_remote_tunnel.mjs';
 
-const scriptDir = dirname(fileURLToPath(import.meta.url));
 const harnessVersion = '0.2.2-rc.1';
 const argumentKeys = new Map([
   ['--origin', 'origin'],
@@ -48,21 +46,8 @@ function parseArgs(argv) {
   return opts;
 }
 
-/**
- * 读取 apps/android/app/version.properties 中的客户端版本，确保满足 Gateway 现代版本校验。
- */
-function readClientVersion() {
-  try {
-    const props = readFileSync(resolve(scriptDir, '../../../apps/android/app/version.properties'), 'utf8');
-    const match = /^versionName=(.+)$/m.exec(props);
-    if (match && match[1]) {
-      return `${match[1].trim()}+oai.android`;
-    }
-  } catch {
-    console.warn('[sim_remote_host] 无法读取 Android 客户端版本，使用仿真默认版本。');
-  }
-  return '0.6.5+oai.android';
-}
+// 仿真端与真实手机按相同的 Remote 兼容版本注册、握手。
+const clientCompatibilityVersion = '0.6.11';
 
 async function apiPost(origin, path, body, bearer) {
   const res = await fetch(`${origin}${path}`, {
@@ -253,7 +238,7 @@ async function runSimHost(opts) {
     name: opts.hostName,
     ...deps.generateKeyPair(),
   };
-  const clientVersion = readClientVersion();
+  const clientVersion = clientCompatibilityVersion;
   const tokens = await registerHost(opts, identity, clientVersion);
   const host = new SimRemoteHost({ opts, deps, identity, clientVersion, accessToken: tokens.accessToken });
   host.listen();

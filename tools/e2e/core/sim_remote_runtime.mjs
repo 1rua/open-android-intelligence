@@ -105,10 +105,21 @@ const cryptoSpecifiers = [
   '@noble/hashes/hkdf',
 ];
 
+// clatterjs 仅提供 ESM 导入入口，CommonJS 的 resolve 无法解析。
+async function importClatter() {
+  try {
+    const interop = await import('../../remote-interop/upstream-modules.mjs');
+    return await interop.loadClatter();
+  } catch (error) {
+    if (error?.code !== 'ERR_MODULE_NOT_FOUND') throw error;
+    return tryImportOptionalPackage('@lukeburns/clatterjs');
+  }
+}
+
 async function importCryptoPackages() {
   const packages = new Map();
   for (const specifier of cryptoSpecifiers) {
-    packages.set(specifier, await tryImportOptionalPackage(specifier));
+    packages.set(specifier, specifier === '@lukeburns/clatterjs' ? await importClatter() : await tryImportOptionalPackage(specifier));
   }
   return packages;
 }
@@ -134,10 +145,13 @@ function resolveFixtureImport(compiled, specifier, referencing) {
 async function loadUpstreamCrypto({ SourceTextModule, SyntheticModule }, sources, packages) {
   if ([...packages.values()].some(module => !module)) return null;
   const compiled = compileFixtureModules(SourceTextModule, sources, 'packages/crypto/src/');
+  const base64 = 'packages/protocol/src/base64url.ts';
+  const base64Module = new SourceTextModule(stripTypeScriptTypes(sources.get(base64), { mode: 'transform' }), { identifier: base64 });
   const synths = new Map();
   const entry = compiled.get('packages/crypto/src/index.ts');
   await entry.link((specifier, referencing) => {
     if (specifier.startsWith('.')) return resolveFixtureImport(compiled, specifier, referencing);
+    if (specifier === '@ds-harness-remote/protocol/base64url') return base64Module;
     if (!synths.has(specifier)) {
       const values = packages.get(specifier);
       synths.set(specifier, new SyntheticModule(
@@ -192,7 +206,7 @@ export async function discoverRuntimeDependencies() {
   const hasVmModules = typeof vm.SourceTextModule === 'function' && typeof vm.SyntheticModule === 'function';
   return {
     WebSocket,
-    upstreamCrypto: hasVmModules ? await loadUpstreamCrypto(vm, interopSources, cryptoPackages) : null,
+    upstreamCrypto: hasVmModules ? await loadUpstreamCrypto(vm, new Map([...serverSources, ...interopSources]), cryptoPackages) : null,
     upstreamProtocol: hasVmModules ? await loadUpstreamProtocol(vm, serverSources, zodMod) : null,
   };
 }

@@ -52,6 +52,15 @@ function normalizeMs(value: unknown, range: Range, label: string): number {
   return candidate
 }
 
+export function parseWebrtcFallbackTimeoutMs(value: number | string | undefined): number | undefined {
+  if (value === undefined || (typeof value === 'string' && value.trim() === '')) return undefined
+  const timeoutMs = Number(value)
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) {
+    throw new Error('Invalid DSH_SERVER_WEBRTC_FALLBACK_TIMEOUT_MS: expected an integer between 1 and 2147483647.')
+  }
+  return timeoutMs
+}
+
 export function normalizeHelloTimeoutMs(value: unknown): number {
   return normalizeMs(value, HELLO_TIMEOUT_MS_RANGE, 'DSH_SERVER_HELLO_TIMEOUT_MS')
 }
@@ -109,4 +118,36 @@ export function normalizeGatewayOptions(options?: GatewayTimingOptions | null): 
     heartbeatDisconnectMs: normalizeHeartbeatDisconnectMs(source.heartbeatDisconnectMs, heartbeatIntervalMs),
     forceTerminateGraceMs: normalizeForceTerminateGraceMs(source.forceTerminateGraceMs),
   }
+}
+
+const LOCAL_ATTENTION_WEBHOOK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
+
+/**
+ * Validate the optional `DSH_SERVER_ATTENTION_WEBHOOK_URL` at startup.
+ * Empty/unset disables the webhook. Configured URLs must use `https:`, or
+ * explicitly loopback `http://127.0.0.1`, `http://localhost`, or `http://[::1]`,
+ * and must never carry embedded username/password credentials. Error messages
+ * intentionally omit the offending value so query secrets cannot leak to logs.
+ */
+export function parseAttentionWebhookUrl(value: unknown): URL | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'string') {
+    throw new Error('Invalid DSH_SERVER_ATTENTION_WEBHOOK_URL: expected a URL string.')
+  }
+  const trimmed = value.trim()
+  if (trimmed === '') return undefined
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new Error('Invalid DSH_SERVER_ATTENTION_WEBHOOK_URL: malformed URL.')
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new Error('Invalid DSH_SERVER_ATTENTION_WEBHOOK_URL: embedded credentials are not allowed.')
+  }
+  if (parsed.protocol === 'https:') return parsed
+  if (parsed.protocol === 'http:' && LOCAL_ATTENTION_WEBHOOK_HOSTS.has(parsed.hostname)) return parsed
+  throw new Error(
+    'Invalid DSH_SERVER_ATTENTION_WEBHOOK_URL: must use https: (or http://127.0.0.1, http://localhost, or http://[::1]).',
+  )
 }

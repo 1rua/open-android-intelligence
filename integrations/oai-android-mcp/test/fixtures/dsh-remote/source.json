@@ -1,31 +1,133 @@
 {
-  "commit": "ea1c0925f8be825a5f5afac32ad2d0b2c699f7f7",
   "repository": "liguobao/ds-harness-remote",
+  "commit": "fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc",
+  "release": "v0.6.11",
   "files": [
     {
-      "path": "packages/plugin/src/remote-session-tools.ts",
-      "fixture": "remote-session-tools.ts",
-      "sha256": "4ea859e361893dc1865ca2da3c5ae06a4fc08a72e4a95b7eb68c38f63697fd8a"
+      "path": "LICENSE",
+      "fixture": "LICENSE",
+      "sha256": "6e41a78bbbe0c3ed54d085b661eb5af5a7836f4d40460d54f1469f43b386285d",
+      "gitBlob": "d2c3468f3a4e2ffac2a66d07e85fe0f4f6369122"
+    },
+    {
+      "path": "packages/plugin/src/account-two-factor-required.ts",
+      "fixture": "account-two-factor-required.ts",
+      "sha256": "4cb4c204311b1d80ad16e26414aa9f3d24a6a58fbbbd6d136f7b91b6fac57e0b",
+      "gitBlob": "4139cde1f094611c57ede657e9c7bb56c3942f27"
+    },
+    {
+      "path": "packages/plugin/src/acp/image-content.ts",
+      "fixture": "acp/image-content.ts",
+      "sha256": "0b26fd6851ae62a3fffb9f1ed292fac544358cf2a5ea0f5786c4734c31a38fd4",
+      "gitBlob": "ba876e5255b1e81e2d281a7474de30a6fa043ce6"
+    },
+    {
+      "path": "packages/plugin/src/acp/method-policy.ts",
+      "fixture": "acp/method-policy.ts",
+      "sha256": "feddf3e4b7fc21b5f8c77f5e291e1b19641b14e2b245b88c443e9f320dd39820",
+      "gitBlob": "68a1b0219591a099e17719a368daf402dd6a9038"
+    },
+    {
+      "path": "packages/plugin/src/acp/virtual-catalog.ts",
+      "fixture": "acp/virtual-catalog.ts",
+      "sha256": "e0f59e0b2f61a81c7555901275f50f7e49659c19af21119e8ff8ccb3f0043698",
+      "gitBlob": "80f1f65215be446f11f6e21e85113c972d6fa850"
+    },
+    {
+      "path": "packages/plugin/src/acp/virtual-contract.ts",
+      "fixture": "acp/virtual-contract.ts",
+      "sha256": "743fc851d793cb64f993f145c026aecf7ce25474e200499ccc220e9ae17347d5",
+      "gitBlob": "5765fcd06ef0af4667d5156686746c7a2b4b1a22"
+    },
+    {
+      "path": "packages/plugin/src/client-capabilities.ts",
+      "fixture": "client-capabilities.ts",
+      "sha256": "04ee40a7c269b64076c952eecb31e3e073858ca748149024f5c0b4399a66b7ec",
+      "gitBlob": "d6b1bef56f0dc4036cc906c5db731d1cce3ac709"
+    },
+    {
+      "path": "packages/plugin/src/client-runtime-contract.ts",
+      "fixture": "client-runtime-contract.ts",
+      "sha256": "e319ef5e7182e9c711c4cb6568a05adbda6292810c8bff5330d19bbc8c7cc5e1",
+      "gitBlob": "8c5538b3372e68603ac9f9e8fa83dfcc965309c2"
+    },
+    {
+      "path": "packages/plugin/src/ids.ts",
+      "fixture": "ids.ts",
+      "sha256": "dab5956a569102ac94eb5bdfd846796eaab4ff5374688a6e85deb834f8d9fe89",
+      "gitBlob": "f9d79dabbf9905a8b02c5782eedde916d8054e42"
+    },
+    {
+      "path": "packages/plugin/src/remote-acp-session-tools.ts",
+      "fixture": "remote-acp-session-tools.ts",
+      "sha256": "49f043474105a89521b05c85c8f619aa211a253808968e695a77564c1bede897",
+      "gitBlob": "0531e2633c27daf1f68554202d4db290f79dfb44"
     },
     {
       "path": "packages/plugin/src/remote-file-download.ts",
       "fixture": "remote-file-download.ts",
-      "sha256": "e47afa0e292c8a1d35dbdd43acae2ca9dd2c7226343e6166798c38866c64bb1c"
+      "sha256": "e47afa0e292c8a1d35dbdd43acae2ca9dd2c7226343e6166798c38866c64bb1c",
+      "gitBlob": "fd324a2d16f0dcac6ddad1076a68507e0ed5094a"
+    },
+    {
+      "path": "packages/plugin/src/remote-file-upload.ts",
+      "fixture": "remote-file-upload.ts",
+      "sha256": "c29eaac543c29508befef144d7e488ba2ff98ae02e5028892678ee1f4e1cf8f6",
+      "gitBlob": "d29874d7b4796699db8b1ede873dc5673dca78b2"
+    },
+    {
+      "path": "packages/plugin/src/remote-session-tools.ts",
+      "fixture": "remote-session-tools.ts",
+      "sha256": "4b6b346ace63d0c76b8fa30392a57e62bb09d72afe4eb43eb48d743687951df6",
+      "gitBlob": "dc0034bb7cf1acf059ca7c9805aef8597387c2bb"
     },
     {
       "path": "packages/plugin/src/remote-typert-gateway.ts",
       "fixture": "remote-typert-gateway.ts",
-      "sha256": "a44e099012f7a3f4f8e74b89d3a84c8a27fb504cb231b6afb7fb7ac7a3f40483"
+      "sha256": "ce4c415d0ddeeaa6e0207c3479c451d14892a79af6c084653f3deda7d1f6be8d",
+      "gitBlob": "9694d37a54ceccbfacda3191c71a2d4844dc1171"
     },
     {
-      "path": "packages/plugin/src/session-history-cache.ts",
-      "fixture": "session-history-cache.ts",
-      "sha256": "75cd948aadc21e4772aefd9f9db3c2d492d1ce0a2d7a4aa0fea339e98f792e2b"
+      "path": "packages/plugin/src/safe-error.ts",
+      "fixture": "safe-error.ts",
+      "sha256": "2947f3bf46c7617646015d180664c0169b9bba2b17c5d82454936546a399301b",
+      "gitBlob": "7fe3b398f21e31ca37c001d1f31b050e7ca62d65"
     },
     {
       "path": "packages/plugin/src/session-format-compat.ts",
       "fixture": "session-format-compat.ts",
-      "sha256": "232f7de3151c63caac3a71dc0b2b1e6bcaa5dcd0cd33952fb461eaa03b8a58c6"
+      "sha256": "232f7de3151c63caac3a71dc0b2b1e6bcaa5dcd0cd33952fb461eaa03b8a58c6",
+      "gitBlob": "5f3c93e567e337e695a27d02fcb0c505779b6218"
+    },
+    {
+      "path": "packages/plugin/src/session-history-cache.ts",
+      "fixture": "session-history-cache.ts",
+      "sha256": "132920abb166db56fee3f5548a61244b595fcf3d4d7c16ec7f44484e068640e4",
+      "gitBlob": "cfabb6e41303ebe567f200843e2a0491112c625f"
+    },
+    {
+      "path": "packages/plugin/src/session-upstream-failure.ts",
+      "fixture": "session-upstream-failure.ts",
+      "sha256": "fa405901cd65369332b3078896fcfa0ce894af1d5a66e55632023e0b25c24257",
+      "gitBlob": "6c1dc81911286f6d23e203f365ba2cac106cd453"
+    },
+    {
+      "path": "packages/plugin/src/virtual-harness-core.ts",
+      "fixture": "virtual-harness-core.ts",
+      "sha256": "349f56e5109acc5c8e5b8f0c66e3b5e6676cdbf511042e65c5afc94567e946ee",
+      "gitBlob": "90b911ece0eb02d0c2b35ea9856f2fcc5c049779"
+    },
+    {
+      "path": "packages/plugin/src/workspace-transfer-limits.ts",
+      "fixture": "workspace-transfer-limits.ts",
+      "sha256": "6ee2c71b8ea8898ed97324cd80b69935df9c609d7d98cb9830f0a8503ae44c6a",
+      "gitBlob": "b3cfa1b90cc36f9df81494e0cded27f8698ee2e8"
+    },
+    {
+      "path": "packages/plugin/src/worktree-input.ts",
+      "fixture": "worktree-input.ts",
+      "sha256": "a5d3d9e19cf66c29d1762c22f6539b0fb9971e894b7ce769ed7de38814e385d6",
+      "gitBlob": "a67a50592fc43c131249c9baf72ac3cefc99a2f9"
     }
   ]
 }

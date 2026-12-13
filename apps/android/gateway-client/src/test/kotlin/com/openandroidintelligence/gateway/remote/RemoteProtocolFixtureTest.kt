@@ -35,20 +35,30 @@ class RemoteProtocolFixtureTest(private val name: String, private val row: JsonV
             "encodeControlFrameWithLimits" -> RemoteWireJson.decode(RemoteControlCodec.encode(RemoteControlCodec.parse(JsonFields.field(value, "frame")!!), limits))
             "decodeControlFrameWithLimits" -> RemoteControlCodec.decode(RemoteFixtures.text(value, "data").toByteArray(), limits).toJson()
             "decodeRelayDataFrameWithLimits" -> RemoteControlCodec.decodeRelayData(RemoteFixtures.text(value, "data").toByteArray(), limits).toJson()
+            "parseRpcErrorPayload" -> RemoteControlCodec.parseRpcError(input)
+            else -> executeAccountOrNegotiation(operation, value)
+        }
+    }
+
+    private fun executeAccountOrNegotiation(operation: String, input: JsonValue.JObject): JsonValue =
+        when (operation) {
             "parseDeviceRegistrationRequest" -> RemoteAccountCodec.parseRegistration(input)
             "parseHostRegistrationCodeRequest" -> RemoteAccountCodec.parseHostRegistrationCode(input)
             "parseDeviceRefreshRequest" -> RemoteAccountCodec.parseRefresh(input)
             "parseDeviceTokenPair" -> RemoteAccountCodec.parseTokenPair(input)
             "parseBrowserAuthorizationExchangeRequest" -> RemoteAccountCodec.parseBrowserExchangeRequest(input)
             "parseBrowserAuthorizationExchangeResponse" -> RemoteAccountCodec.parseBrowserExchangeResponse(input)
-            "parseRpcErrorPayload" -> RemoteControlCodec.parseRpcError(input)
+            else -> executeNegotiation(operation, input)
+        }
+
+    private fun executeNegotiation(operation: String, value: JsonValue.JObject): JsonValue =
+        when (operation) {
             "selectProtocolVersion" -> Json.of(RemoteNegotiation.selectProtocolVersion(longs(value, "offered"), longs(value, "supported")))
             "selectCapabilities" -> Json.of(RemoteNegotiation.selectCapabilities(strings(value, "offered"), strings(value, "supported")))
             "acceptNegotiatedCapabilities" -> Json.of(RemoteNegotiation.acceptNegotiatedCapabilities(strings(value, "offered"),
                 JsonFields.field(value, "negotiated")?.let { strings(value, "negotiated") }))
             else -> error("未实现的上游向量操作：$operation")
         }
-    }
 
     private fun strings(value: JsonValue.JObject, key: String): List<String> = RemoteFixtures.list(value, key).map { (it as JsonValue.JString).value }
     private fun longs(value: JsonValue.JObject, key: String): List<Long> = RemoteFixtures.list(value, key).map { (it as JsonValue.JNumber).raw.toLong() }
@@ -61,14 +71,18 @@ class RemoteProtocolFixtureTest(private val name: String, private val row: JsonV
             assertEquals("dsh-remote.protocol-conformance", RemoteFixtures.text(manifest, "fixtureFormat"))
             assertEquals(1, JsonFields.int(manifest, "fixtureFormatVersion"))
             assertEquals(1, JsonFields.int(manifest, "protocolVersion"))
-            return RemoteFixtures.list(manifest, "suites").flatMap { item ->
-                val suite = item as JsonValue.JObject
+            // 这三套额外 RPC 由 tools/remote/upstream-protocol.test.mjs 执行，Android 仅支持控制、账号和协商。
+            val upstreamOnly = setOf("model-share", "transport-upgrade-rpc", "workspace-binary-headers")
+            val suites = RemoteFixtures.list(manifest, "suites").map { it as JsonValue.JObject }
+            val local = suites.filterNot { RemoteFixtures.text(it, "name") in upstreamOnly }
+            assertEquals(13, local.size)
+            return local.flatMap { suite ->
                 val file = RemoteFixtures.json("fixtures/protocol/v1/${RemoteFixtures.text(suite, "path")}")
                 RemoteFixtures.list(file, "cases").map { row ->
                     val test = row as JsonValue.JObject
-                    arrayOf(RemoteFixtures.text(test, "name"), test)
+                    arrayOf<Any>(RemoteFixtures.text(test, "name"), test)
                 }
-            }
+            }.also { assertEquals(136, it.size) }
         }
     }
 }

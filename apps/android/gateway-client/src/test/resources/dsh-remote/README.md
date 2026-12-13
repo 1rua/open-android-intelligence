@@ -1,24 +1,20 @@
 # DSH Remote 固定互操作向量
 
-来源为 `liguobao/ds-harness-remote`，固定提交
-`ea1c0925f8be825a5f5afac32ad2d0b2c699f7f7`，协议版本为 v1。
+来源为 [liguobao/ds-harness-remote v0.6.11](https://github.com/liguobao/ds-harness-remote/tree/fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc/packages/protocol/fixtures)。
+`fixtures/crypto/v1/` 和 `fixtures/protocol/v1/` 对应上游 `packages/protocol/fixtures/` 下的同名目录。
+全部文件逐字节复制，保留上游 README、输入和预期输出。上游根目录的 MIT 许可保存在 `LICENSE.upstream`。
+`SHA256SUMS` 列出上述 26 个文件，`npm run lock:check` 校验清单本身、各文件摘要和目录覆盖。
 
-`fixtures/` 下所有文件均从该提交逐字节复制，不改写输入、预期输出或上游 README。
-`SHA256SUMS` 记录原始文件摘要，测试同时校验摘要、fixture 格式和清单覆盖。
-上游为 MIT 许可，完整版权与许可保存在相邻 `LICENSE.upstream`。
+## 执行范围
 
-向量中的私钥、公钥、token、账号和设备 ID 全部是上游公开的合成测试材料。
-它们只用于确定性互操作测试，严禁作为运行身份使用；不包含用户凭据。
+- `RemoteProtocolFixtureTest` 用 Android 实现执行 v1 清单的 13 套、136 条控制帧、账号及协商用例。
+  包括 `connect.accepted` 的并发标识和超时范围，以及 `host.attention.signal` 的严格摘要格式。
+  仅验证线协议，不对外声明提醒服务。
+- `npm run test:remote` 使用上游原始协议代码执行清单其余 3 套、31 条模型共享、传输升级和二进制工作区用例。
+  清单外另核对网关发现、ACP 图片及重放标记、大消息协商和二进制文件读取。通过只说明上游原文与样本一致。
+- `NoiseIkChannelTest` 通过 `org.signal.forks:noise-java:0.1.1` 验证
+  `Noise_IK_25519_ChaChaPoly_SHA256` 双方握手、prologue 与传输密文。
+  确定性的临时密钥仅供测试入口使用，生产入口使用库生成的随机密钥。
 
-密码执行使用 `org.signal.forks:noise-java:0.1.1`，固定套件
-`Noise_IK_25519_ChaChaPoly_SHA256`。测试专用临时密钥通过内部入口注入，
-生产入口只采用库自身的随机临时密钥。通过向量只证明固定字节互操作，
-不代表真实 Host、Android 真机、四路径或线上部署已经验收。
-
-上游对应路径：
-
-- `fixtures/crypto/v1/noise-ik.json`：双方静态键、临时键、prologue、握手和传输密文。
-- `fixtures/protocol/v1/manifest.json`：协议套件和格式版本。
-- `packages/crypto/src/noise.ts`：固定密码套件、prologue 和对端公钥核对。
-- `packages/protocol/src/index.ts`：控制帧、账号注册、能力协商和 DSHF 分块。
-- `packages/protocol/src/wire-json.ts`：重复键与错误脱敏规则。
+所有密钥、token、账号和设备标识均为上游公开的合成测试材料，禁止用作运行身份。
+本目录测试不覆盖真实手机、远端部署或四条实际网络路径。

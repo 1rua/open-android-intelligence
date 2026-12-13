@@ -416,7 +416,7 @@ internal class RemoteSignalService(
         }
         suspend fun selectHostTransport(transport: String) = transportSelection.withLock {
             if (selectedOnWire != null) {
-                // 固定 v0.6.5 Host 在已认证隧道上忽略迟到重复 transport.selected，不切换数据面也不撕毁连接。
+                // 固定 v0.6.11 Host 在已认证隧道上忽略迟到重复 transport.selected，不切换数据面也不撕毁连接。
                 if (secure.complete) return@withLock
                 throw RemoteRpcException("CONNECTION_REPLACED")
             }
@@ -572,7 +572,7 @@ internal class RemoteSignalService(
             withTimeout(20_000) { carrierReady.await() }; requireCurrent()
             if (terminal != null) throw RemoteRpcException("SECURE_CHANNEL_FAILED")
             if (secure.complete) {
-                // 固定 v0.6.5 Host 只忽略同隧道的重复首帧，不重跑 Noise 或认证。
+                // 固定 v0.6.11 Host 只忽略同隧道的重复首帧，不重跑 Noise 或认证。
                 if (identityScope.role == RemoteRole.HOST &&
                     frame.payload.requiredText("connectionId") == id &&
                     frame.payload.requiredText("targetDeviceId") == credential.identity.deviceId.value &&

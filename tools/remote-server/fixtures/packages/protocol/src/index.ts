@@ -1,6 +1,78 @@
+import type { ImageFragment } from './image-frame.js'
+export { imageFrameReceiver, imageFragmentSchema, MAX_IMAGE_FRAME_LENGTH, MAX_IMAGE_FRAME_PARTS, type ImageFragment } from './image-frame.js'
+export { acpContentBlocks, acpReplyImages, codexImagePath, codexToolImageSources } from './reply-images.js'
+export { LAN_UPLOAD_CAPABILITY, LAN_UPLOAD_MIN_BYTES, LAN_UPLOAD_TICKET_MS, LAN_UPLOAD_CONNECT_MS, lanUploadScopeSchema, lanUploadRequestSchema, lanUploadOfferSchema, isLanUploadAddress, validateLanUploadOffer, createLanUploadPrologue, type LanUploadOffer } from './lan-upload.js'
+import { TRANSPORT_UPGRADE_METHODS } from './transport-upgrade.js'
+export {
+  TRANSPORT_UPGRADE_METHODS,
+  TRANSPORT_UPGRADE_CAPABILITY,
+  UPGRADE_SEQUENCE_HEADER_BYTES,
+  MAX_REORDER_BUFFERED_FRAMES,
+  MAX_REORDER_BUFFERED_BYTES,
+  DEFAULT_REORDER_GAP_TIMEOUT_MS,
+  DEFAULT_PREVIOUS_LEG_DRAIN_MS,
+  transportUpgradeCandidateSchema,
+  transportUpgradeOfferSchema,
+  transportUpgradeIceSchema,
+  transportUpgradeActivateSchema,
+  transportUpgradeDrainSchema,
+  transportUpgradeAbortSchema,
+  transportTierRank,
+  wireFromTransportTier,
+  wrapUpgradedTransportFrame,
+  unwrapUpgradedTransportFrame,
+  SequencedCiphertextReorderBuffer,
+  type TransportTier,
+} from './transport-upgrade.js'
+import { encodeBinaryWorkspaceRead, decodeBinaryWorkspaceRead } from './binary-workspace-read.js'
+export { BINARY_WORKSPACE_READ_CAPABILITY } from './binary-workspace-read.js'
+import { encodeBinaryUpload, decodeBinaryUpload } from './binary-upload.js'
+export { BINARY_UPLOAD_CAPABILITY, BINARY_UPLOAD_CHUNK_BYTES } from './binary-upload.js'
 export * from './loopback.js'
+
+// A device may miss a rediscovery hint while offline. Cache hits never extend this deadline.
+export const GATEWAY_CACHE_MS = 5 * 60_000
+
+export function isGatewayOrigin(server: string, api: unknown): api is string {
+  if (typeof api !== 'string') return false
+  try {
+    const url = new URL(api)
+    return url.origin === api && url.port !== '0'
+      && (url.protocol === 'https:' || (url.protocol === 'http:' && api === server))
+  } catch { return false }
+}
+
+export interface GatewayRoute {
+  lane: 'standard' | 'pro'
+  origin: string
+}
+
+/** Trust only the authenticated Server's complete endpoint pair. IDs are opaque. */
+export function parseGatewayRoute(server: string, value: unknown): GatewayRoute | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const { lane, gatewayId, apiBaseUrl, deviceWsUrl } = value as Record<string, unknown>
+  if (lane !== 'standard' && lane !== 'pro') return undefined
+  if (gatewayId !== undefined && (lane !== 'standard' || typeof gatewayId !== 'string' || !gatewayId.trim())) return undefined
+  // Legacy standard responses may omit endpoints. Never infer a different origin.
+  if (lane === 'standard' && gatewayId === undefined && deviceWsUrl === undefined
+    && (apiBaseUrl === undefined || apiBaseUrl === server)) return { lane, origin: server }
+  if (!isGatewayOrigin(server, apiBaseUrl) || deviceWsUrl !== apiBaseUrl.replace(/^http/, 'ws') + '/ws/v1/connect') return undefined
+  return { lane, origin: apiBaseUrl }
+}
+
 import { parseWireJson } from './wire-json.js'
 export { parseWireJson } from './wire-json.js'
+import {
+  ATTENTION_SIGNAL_CAPABILITY,
+  PUSH_WAKE_CAPABILITY,
+  attentionDigestSchema,
+  attentionRpcMethods,
+  hostAttentionSignalPayloadSchema,
+  type AttentionDigest,
+} from './attention.js'
+export * from './attention.js'
+import { WORKSPACE_GIT_METHODS } from './workspace-git.js'
+import { MODEL_SHARE_METHODS } from './model-share.js'
 import { z } from 'zod'
 
 export const WEBRTC_RESUME_CAPABILITY = 'transport.webrtc.resume.v1'
@@ -36,8 +108,13 @@ export const MAX_CONTROL_FRAME_BYTES = 64 * 1024
 export const MAX_RELAY_FRAME_BYTES = 1024 * 1024
 export const SECURE_FRAGMENT_CHUNK_BYTES = 48 * 1024
 export const MAX_SECURE_MESSAGE_BYTES = 4 * 1024 * 1024
+export const NEGOTIATED_SECURE_MESSAGE_BYTES = 16 * 1024 * 1024
+export const LARGE_SECURE_MESSAGES_CAPABILITY = 'remote.secure.16m.v1' as const
+const MAX_SECURE_REASSEMBLY_BYTES = 32 * 1024 * 1024
 /** Decoded bytes carried by one authenticated Harness business transfer chunk. */
 export const HARNESS_API_TRANSFER_CHUNK_BYTES = 512 * 1024
+/** Complete workspace binary file limit, matching the Harness default. */
+export const MAX_COMPLETE_WORKSPACE_READ_BYTES = 32 * 1024 * 1024
 /** Decoded bytes carried by one authenticated Codex domain transfer chunk. */
 export const CODEX_APP_TRANSFER_CHUNK_BYTES = 512 * 1024
 /** Decoded bytes carried by one authenticated Agent ACP domain transfer chunk. */
@@ -101,6 +178,8 @@ export const ACP_ANTIGRAVITY_MODELS_CAPABILITY = 'agent.acp.antigravity.models.v
 export const ACP_ANTIGRAVITY_MODEL_LOAD_CAPABILITY = 'agent.acp.antigravity.model-load.v1' as const
 export const ACP_OPENCODE_CAPABILITY = 'agent.acp.opencode.v1' as const
 export const ACP_OPENCODE_ARCHIVE_CAPABILITY = 'agent.acp.opencode.archive.v1' as const
+export const ACP_SESSION_TOOLS_CAPABILITY = 'agent.acp.session.tools.v1' as const
+export const ACP_HISTORY_PAGE_CAPABILITY = 'agent.acp.history.page.v1' as const
 export const ACP_TOOL_CALL_ENDPOINTS = ['workspaceFiles/list', 'workspaceFiles/stat', 'workspaceFiles/read', 'workspaceFiles/readBytes', 'workspaceFiles/readAll',
   'terminal/environment', 'terminal/shells', 'terminal/list', 'terminal/create', 'terminal/write', 'terminal/resize', 'terminal/rename', 'terminal/close'] as const
 export const ACP_TOOL_STREAM_ENDPOINTS = ['workspaceFiles/changes', 'terminal/follow', 'terminal/retain'] as const
@@ -109,6 +188,40 @@ export interface AcpSessionModels {
   current: AcpModelSelection; routable: boolean;
   groups: Array<{ id: string; name: string; models: Array<{ id: string; name: string; reasoning?: { efforts: Array<{ id: string; name: string }>; defaultEffort?: string } }> }>;
   failures: Array<{ id: string; name: string; message: string }>;
+}
+export interface AcpModeOption { id: string; name: string; description?: string }
+export interface AcpSessionModes { currentModeId?: string; availableModes: AcpModeOption[] }
+export interface AcpAvailableCommand { name: string; description?: string; input?: { hint?: string } }
+export interface AcpAuthMethod {
+  id: string
+  name: string
+  description?: string
+  type?: 'terminal' | (string & {})
+  args?: string[]
+}
+export interface AcpAuthDiagnostic {
+  authStatus: 'authenticated' | 'auth_required' | 'unknown'
+  errorCode?: string
+  guidance?: string
+  loginCommand?: string
+  loginUrl?: string
+  authMethods?: AcpAuthMethod[]
+}
+export interface AcpUsageSummary {
+  inputTokens?: number
+  outputTokens?: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
+  reasoningTokens?: number
+  totalTokens?: number
+}
+export interface AcpContextUsage { used: number; size: number }
+export interface AcpWorkspaceRecord {
+  path: string
+  title?: string
+  sessionCount?: number
+  order?: number
+  updatedAt?: string
 }
 export const MAX_ACP_PROMPT_BYTES = 64 * 1024
 export const MAX_ACP_UPDATE_BYTES = 512 * 1024
@@ -141,17 +254,41 @@ export const controlFrameTypes = [
   'connection.lease.request',
   'connection.lease.ack',
   'connection.lease.close',
+  'host.attention.signal',
   'ping',
   'pong',
   'error',
 ] as const
 
+export const sessionTransferMethods = [
+  'session.transfer.export.open',
+  'session.transfer.export.read',
+  'session.transfer.export.close',
+  'session.transfer.import.open',
+  'session.transfer.import.chunk',
+  'session.transfer.import.commit',
+  'session.transfer.import.status',
+  'session.transfer.import.abort',
+] as const
+
 export const rpcMethods = [
+  ...TRANSPORT_UPGRADE_METHODS,
+  ...sessionTransferMethods,
+  ...attentionRpcMethods,
+  ...WORKSPACE_GIT_METHODS,
+  ...MODEL_SHARE_METHODS,
+  'workspace.upload.lan.open',
   'workspace.upload.open',
   'workspace.upload.chunk',
+  'workspace.upload.chunk.binary',
   'workspace.upload.commit',
   'workspace.upload.abort',
   'harness.transport.describe',
+  'remote.secure.negotiate',
+  'dsh.web.open',
+  'dsh.web.close',
+  'dsh.web.lan.direct.open',
+  'dsh.web.lan.direct.close',
   'remote.history.configure',
   'harness.api.call',
   'harness.api.transfer.open',
@@ -167,6 +304,11 @@ export const rpcMethods = [
   'harness.remote.transfer.chunk',
   'harness.remote.transfer.commit',
   'harness.remote.transfer.read',
+  'workspace.read.binary.open',
+  'workspace.read.binary.chunk',
+  'workspace.download.open',
+  'workspace.download.chunk',
+  'workspace.download.close',
   'harness.remote.transfer.close',
   'harness.remote.stream.open',
   'harness.remote.stream.close',
@@ -174,7 +316,6 @@ export const rpcMethods = [
   'harness.remote.compaction.status',
   'harness.remote.compaction.cancel',
   'loopback.call',
-  'fileviewer.call',
   'codex.app.call',
   'codex.app.respond',
   'codex.app.stream.open',
@@ -216,6 +357,8 @@ export const remoteEvents = [
   'acp.session.update',
   'acp.session.request_permission',
   'acp.session.closed',
+  'remote.transport.upgrade.ice',
+  'attention.follow.event',
 ] as const
 
 export const errorCodes = [
@@ -270,7 +413,7 @@ export const errorCodes = [
  *
  * This is the authoritative reference set; callers should prefer these codes but
  * the wire format accepts any string to allow subsystem-specific extensions
- * (e.g. CODEX_*, FILE_VIEWER_*) without a protocol version bump.
+ * (e.g. CODEX_*, UPLOAD_*) without a protocol version bump.
  */
 export type ErrorCode = typeof errorCodes[number]
 
@@ -387,6 +530,7 @@ export interface ConnectRequestPayload {
 }
 
 export interface ConnectIncomingPayload {
+  memberUploadExpiresAt?: number
   relayRecoveryTicket?: string
   recoveryTicket?: string
   connectionId: string
@@ -402,6 +546,8 @@ export interface ConnectIncomingPayload {
 }
 
 export interface ConnectAcceptedPayload {
+  webrtcFallbackTimeoutMs?: number
+  parallelConnections?: boolean
   relayRecoveryTicket?: string
   recoveryTicket?: string
   connectionId: string
@@ -426,7 +572,7 @@ export interface SecureHandshakePayload {
 }
 
 export interface ControlErrorPayload {
-  /** §23 defines standard codes. Subsystems can add names such as CODEX_* and FILE_VIEWER_*. */
+  /** §23 defines standard codes. Subsystems can add names such as CODEX_* and UPLOAD_*. */
   code: ErrorCode | (string & {})
   message: string
   retryable?: boolean
@@ -486,31 +632,79 @@ export const transportCapabilities = [
   'transport.relay',
 ] as const
 
+/** Known control-channel capabilities negotiated in ``hello`` / ``hello.ack``. */
+export const controlCapabilities = [
+  ...transportCapabilities,
+  WEBRTC_RESUME_CAPABILITY,
+  RELAY_RESUME_CAPABILITY,
+  ATTENTION_SIGNAL_CAPABILITY,
+  PUSH_WAKE_CAPABILITY,
+] as const
+
 /**
- * Universe of known harness/transfer/file-viewer/codex capability values (§17).
+ * Universe of known harness/transfer/codex capability values (§17).
  *
  * This is a reference set for type checking and validation, NOT a capability
  * set that a Host may advertise wholesale.  A Typert Host must advertise only
  * the capability matching its Session generation (harness.remote.v1 XOR
  * harness.remote.v3); advertising both is a protocol violation.
  */
+export const WORKSPACE_DOWNLOAD_CAPABILITY = 'workspace.download.binary.v1' as const
+export const WORKSPACE_OFFICE_DOWNLOAD_CAPABILITY = 'workspace.download.office.v1' as const
+export const WORKSPACE_DOWNLOAD_LARGE_CHUNK_CAPABILITY = 'workspace.download.chunk.1m.v1' as const
+export const WORKSPACE_DOWNLOAD_LARGE_CHUNK_BYTES = 1024 * 1024
+
+export const workspaceDownloadFileSchema = z.object({
+  sessionId: z.string().min(1).max(512),
+  path: z.string().min(1).max(4096).refine(path => !path.includes('\0')),
+}).strict()
+
+export const workspaceDownloadOpenSchema = workspaceDownloadFileSchema.extend({
+  chunkBytes: z.literal(WORKSPACE_DOWNLOAD_LARGE_CHUNK_BYTES).optional(),
+  office: z.enum(['officeKit', 'officeToPdf']).optional(),
+})
+
+export const workspaceOfficeMetadataSchema = z.object({
+  absolutePath: z.string().min(1),
+  version: z.string().min(1),
+  generation: z.string().min(1),
+  missingFonts: z.array(z.string().min(1).max(256)).max(32),
+})
+
+export const workspaceDownloadDescriptorSchema = z.object({
+  transferId: z.string().uuid(),
+  totalBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  chunkBytes: z.literal(WORKSPACE_DOWNLOAD_LARGE_CHUNK_BYTES).optional(),
+  office: workspaceOfficeMetadataSchema.strict().optional(),
+}).strict()
+
 export const harnessCapabilityValues = [
+  'session.transfer.export.v1',
+  'session.transfer.import.v1',
   'remote.history.compact.v1',
   'remote.compaction.async.v1',
+  'remote.session.events.v1',
+  'remote.session.list.archive-filter.v1',
   'workspace.upload.v1',
+  'workspace.upload.binary.v1',
   'harness.api.v1',
   'harness.api.transfer.v1',
   'harness.remote.v1',
   'harness.remote.v3',
   'harness.remote.transfer.v1',
   'harness.remote.stream.transfer.v1',
-  'fileviewer.read.v1',
+  WORKSPACE_DOWNLOAD_CAPABILITY,
+  WORKSPACE_OFFICE_DOWNLOAD_CAPABILITY,
+  WORKSPACE_DOWNLOAD_LARGE_CHUNK_CAPABILITY,
+  'workspace.read.binary.v1',
   'codex.appserver.v1',
   'codex.appserver.transfer.v1',
+  'codex.project.manage.v1',
   'plugin.route.v1',
 ] as const
 
 export type TransportCapability = typeof transportCapabilities[number]
+export type ControlCapability = typeof controlCapabilities[number]
 export type HarnessCapabilityValue = typeof harnessCapabilityValues[number]
 
 export function selectProtocolVersion(
@@ -555,7 +749,7 @@ export interface RpcRequestPayload<TParams = unknown> {
   params: TParams
 }
 
-export type AcpBackend = 'cursor' | 'claude' | 'opencode' | 'pi' | 'hermes' | 'antigravity' | (string & {})
+export type AcpBackend = 'cursor' | 'claude' | 'opencode' | 'pi' | 'hermes' | 'kimi' | 'antigravity' | (string & {})
 export interface AcpInitializeParams { protocolVersion: 1; backend?: AcpBackend }
 export interface AcpInitializeResult { protocolVersion: 1; capability: typeof ACP_CAPABILITY; backend: AcpBackend; capabilities: string[]; availableBackends?: AcpBackend[] }
 export interface AcpSessionParams { sessionId?: string; cwd?: string; mode?: string; backend?: AcpBackend }
@@ -572,7 +766,7 @@ export interface RpcResponsePayload<TResult = unknown> {
 
 export interface RpcErrorPayload {
   requestId: string
-  /** §23 defines standard codes. Subsystems can add names such as CODEX_* and FILE_VIEWER_*. */
+  /** §23 defines standard codes. Subsystems can add names such as CODEX_* and UPLOAD_*. */
   code: ErrorCode | (string & {})
   message: string
   retryable?: boolean
@@ -594,9 +788,24 @@ export interface DeviceDescriptor {
   identityKey: string
   clientVersion: string
   harnessVersion?: string
+  attentionDigest?: AttentionDigest
+}
+
+export interface DevicePresenceResponse {
+  deviceId: string
+  online: boolean
+  lastSeenAt?: number | null
+  attentionDigest?: AttentionDigest
+}
+
+export const MEMBER_RELAY_UPLOAD_CAPABILITY = 'workspace.upload.relay.100m.v1'
+export function workspaceUploadMaxBytes(mode: string | undefined, member = false): number {
+  if (mode === 'LAN' || mode === 'P2P') return 1024 ** 3
+  return (member && (mode === 'TURN' || mode === 'Relay') ? 100 : 20) * 1024 ** 2
 }
 
 export interface TransportStats {
+  memberRelayUpload?: boolean
   mode: 'LAN' | 'P2P' | 'TURN' | 'Relay' | 'Disconnected'
   connected: boolean
   rttMs?: number
@@ -605,10 +814,11 @@ export interface TransportStats {
 }
 
 /** Local plugin web route call tunneled inside the authenticated business channel. */
-export interface PluginRouteCallParams {
-  route: string
-  body: { endpoint: string; payload?: Record<string, unknown> | null }
-}
+export type PluginRouteCallParams =
+  | { route: 'api/bot' | 'api/session/uploadFileBinary'; body: { endpoint: string; payload?: Record<string, unknown> | null } }
+  | { route: 'plugin/git-worktree/worktree'; body: {
+    workspaceId: string; repoPath: string; branch: string; cutout?: boolean; name?: string
+  } }
 
 export interface PluginRouteCallResult {
   status: number
@@ -697,6 +907,8 @@ export interface HarnessApiStreamClosedData {
 export interface HarnessRemoteCallParams {
   endpoint: string
   payload: unknown
+  /** Optional archive filter for `session/list` when Host advertises `remote.session.list.archive-filter.v1`. */
+  archivedFilter?: SessionListArchivedFilter
 }
 
 export interface HarnessRemoteStreamOpenParams {
@@ -743,6 +955,10 @@ export interface HarnessRemoteStreamClosedData {
  * `compaction/end` event never fabricates success.
  */
 export const REMOTE_COMPACTION_CAPABILITY = 'remote.compaction.async.v1'
+export const REMOTE_SESSION_EVENTS_CAPABILITY = 'remote.session.events.v1'
+export const REMOTE_SESSION_LIST_ARCHIVE_FILTER_CAPABILITY = 'remote.session.list.archive-filter.v1'
+export const sessionListArchivedFilters = ['active', 'archived', 'all'] as const
+export type SessionListArchivedFilter = typeof sessionListArchivedFilters[number]
 
 /** Operation states visible to Remote clients. */
 export type RemoteCompactionState =
@@ -804,6 +1020,8 @@ export interface RemoteHistoryConfigureParams {
 export interface HarnessTransportDescription {
   capabilities: string[]
   workspaceTypes?: RemoteWorkspaceTypeDescription[]
+  sameLinkIpv6Endpoints?: string[]
+  sameLinkIpv6PairProbe?: true
 }
 
 export type CodexPermissionPreset = 'workspace-write' | 'danger-full-access'
@@ -834,6 +1052,7 @@ export interface CodexAppStreamCloseParams {
 }
 
 export interface CodexAppFrameData {
+  imageFragment?: ImageFragment
   streamId: string
   frame: {
     method: string
@@ -890,13 +1109,13 @@ export interface AgentAcpRespondParams {
 export type AcpWorkspaceToolCallEndpoint = 'workspaceFiles/list' | 'workspaceFiles/stat' | 'workspaceFiles/read' | 'workspaceFiles/readBytes' | 'workspaceFiles/readAll'
   | 'terminal/environment' | 'terminal/shells' | 'terminal/list' | 'terminal/create' | 'terminal/write' | 'terminal/resize' | 'terminal/rename' | 'terminal/close'
 export type AcpWorkspaceToolStreamEndpoint = 'workspaceFiles/changes' | 'terminal/follow' | 'terminal/retain'
-export interface AcpWorkspaceToolParams { sessionId: string; backend: 'cursor' | 'antigravity' | 'pi' | 'opencode' | 'claude' | 'hermes'; endpoint: AcpWorkspaceToolCallEndpoint; args: Record<string, unknown> }
-export interface AcpModelParams { sessionId: string; backend: 'cursor' | 'claude' | 'antigravity' | 'pi' | 'opencode' }
+export interface AcpWorkspaceToolParams { sessionId: string; backend: AcpBackend; endpoint: AcpWorkspaceToolCallEndpoint; args: Record<string, unknown> }
+export interface AcpModelParams { sessionId: string; backend: AcpBackend }
 export interface AcpModelSelectionParams extends AcpModelParams { model: string; reasoningEffort?: string }
 export interface AgentAcpStreamOpenParams {
   streamId: string
   sessionId: string
-  tool?: { backend: 'cursor' | 'antigravity' | 'pi' | 'opencode' | 'claude' | 'hermes'; endpoint: AcpWorkspaceToolStreamEndpoint; args: Record<string, unknown> }
+  tool?: { backend: AcpBackend; endpoint: AcpWorkspaceToolStreamEndpoint; args: Record<string, unknown> }
 }
 
 export interface AgentAcpStreamCloseParams {
@@ -904,6 +1123,11 @@ export interface AgentAcpStreamCloseParams {
 }
 
 export interface AgentAcpFrameData {
+  imageFragment?: ImageFragment
+  /** Host-owned prompt state at delivery. External clients can still be active. */
+  hostTurnActive?: boolean
+  /** Delivered from the offline frame buffer, never a new prompt. */
+  replayed?: true
   streamId: string
   frame: {
     method: string
@@ -996,6 +1220,24 @@ export const accountDeviceDescriptorSchema: z.ZodType<AccountDeviceDescriptor> =
   hostDeviceDescriptorSchema,
   clientDeviceDescriptorSchema,
 ])
+
+export const deviceDescriptorSchema: z.ZodType<DeviceDescriptor> = z.object({
+  deviceId: deviceIdSchema,
+  name: deviceNameSchema,
+  role: z.enum(['host', 'client']),
+  platform: devicePlatformSchema,
+  identityKey: identityKeySchema,
+  clientVersion: deviceVersionSchema,
+  harnessVersion: deviceVersionSchema.optional(),
+  attentionDigest: attentionDigestSchema.optional(),
+})
+
+export const devicePresenceResponseSchema: z.ZodType<DevicePresenceResponse> = z.object({
+  deviceId: z.string().min(1),
+  online: z.boolean(),
+  lastSeenAt: z.number().int().min(0).safe().nullable().optional(),
+  attentionDigest: attentionDigestSchema.optional(),
+})
 
 export const deviceRegistrationRequestSchema: z.ZodType<DeviceRegistrationRequest> = z.object({
   v: z.literal(PROTOCOL_VERSION),
@@ -1152,6 +1394,7 @@ export const connectRequestPayloadSchema = z.object({
 })
 
 export const connectIncomingPayloadSchema = z.object({
+  memberUploadExpiresAt: z.number().int().positive().optional(),
   relayRecoveryTicket: z.string().min(1).max(4096).optional(),
   recoveryTicket: z.string().min(1).max(4096).optional(),
   connectionId: z.string().min(1),
@@ -1168,6 +1411,8 @@ export const connectIncomingPayloadSchema = z.object({
 })
 
 export const connectAcceptedPayloadSchema = z.object({
+  webrtcFallbackTimeoutMs: z.number().int().positive().max(2_147_483_647).optional(),
+  parallelConnections: z.boolean().optional(),
   relayRecoveryTicket: z.string().min(1).max(4096).optional(),
   recoveryTicket: z.string().min(1).max(4096).optional(),
   connectionId: z.string().min(1),
@@ -1260,6 +1505,7 @@ const controlFramePayloadSchemas: Record<ControlFrameType, z.ZodType> = {
   'connection.lease.request': connectionLeaseRequestSchema,
   'connection.lease.ack': connectionLeaseAckSchema,
   'connection.lease.close': z.object({ connectionId: z.string().min(1).max(128) }),
+  'host.attention.signal': hostAttentionSignalPayloadSchema,
   'ping': pingPongPayloadSchema,
   'pong': pingPongPayloadSchema,
   'error': controlErrorPayloadSchema,
@@ -1417,11 +1663,11 @@ function parseRelayDataFrame(input: unknown): RelayDataFrame {
 }
 
 export function encodeMessage(message: RemoteMessage): Uint8Array {
-  return new TextEncoder().encode(JSON.stringify(message))
+  return encodeBinaryUpload(message) ?? encodeBinaryWorkspaceRead(message) ?? new TextEncoder().encode(JSON.stringify(message))
 }
 
 export function decodeMessage(data: Uint8Array | string): RemoteMessage {
-  return parseRemoteMessage(parseWireJson(data))
+  return parseRemoteMessage(decodeBinaryUpload(data) ?? decodeBinaryWorkspaceRead(data) ?? parseWireJson(data))
 }
 
 interface FragmentAssembly {
@@ -1440,8 +1686,16 @@ export class SecureMessageCodec {
   private nextMessageId = 1
   private readonly assemblies = new Map<number, FragmentAssembly>()
 
+  private messageLimit = MAX_SECURE_MESSAGE_BYTES
+
+  get maxMessageBytes(): number { return this.messageLimit }
+
+  enableLargeMessages(): void {
+    this.messageLimit = NEGOTIATED_SECURE_MESSAGE_BYTES
+  }
+
   encode(message: Uint8Array): Uint8Array[] {
-    if (message.byteLength > MAX_SECURE_MESSAGE_BYTES) {
+    if (message.byteLength > this.messageLimit) {
       throw new Error('Secure message exceeds the reassembly limit.')
     }
     if (message.byteLength <= SECURE_FRAGMENT_CHUNK_BYTES) return [message]
@@ -1468,7 +1722,10 @@ export class SecureMessageCodec {
   }
 
   decode(frame: Uint8Array): Uint8Array | undefined {
-    if (!isSecureFragment(frame)) return frame
+    if (!isSecureFragment(frame)) {
+      if (frame.byteLength > this.messageLimit) throw new Error('Secure message exceeds the reassembly limit.')
+      return frame
+    }
     if (frame.byteLength < SECURE_FRAGMENT_HEADER_BYTES || frame[4] !== SECURE_FRAGMENT_VERSION) {
       throw new Error('Secure fragment header is invalid.')
     }
@@ -1478,7 +1735,7 @@ export class SecureMessageCodec {
     const total = view.getUint16(11)
     const totalBytes = view.getUint32(13)
     if (messageId === 0 || total < 2 || index >= total || totalBytes <= SECURE_FRAGMENT_CHUNK_BYTES
-      || totalBytes > MAX_SECURE_MESSAGE_BYTES
+      || totalBytes > this.messageLimit
       || total !== Math.ceil(totalBytes / SECURE_FRAGMENT_CHUNK_BYTES)) {
       throw new Error('Secure fragment metadata is invalid.')
     }
@@ -1494,6 +1751,9 @@ export class SecureMessageCodec {
       if (index !== 0 || this.assemblies.size >= MAX_IN_FLIGHT_SECURE_MESSAGES) {
         throw new Error('Secure fragment sequence is invalid.')
       }
+      let reservedBytes = totalBytes
+      for (const pending of this.assemblies.values()) reservedBytes += pending.totalBytes
+      if (reservedBytes > MAX_SECURE_REASSEMBLY_BYTES) throw new Error('Secure reassembly budget exceeded.')
       assembly = { total, totalBytes, receivedBytes: 0, chunks: [] }
       this.assemblies.set(messageId, assembly)
     }
@@ -1517,6 +1777,7 @@ export class SecureMessageCodec {
 
   reset(): void {
     this.nextMessageId = 1
+    this.messageLimit = MAX_SECURE_MESSAGE_BYTES
     this.assemblies.clear()
   }
 }
@@ -1532,8 +1793,10 @@ function isSecureFragment(frame: Uint8Array): boolean {
 function assertControlFrameSize(bytes: number, type: ControlFrameType, limits: ControlFrameByteLimits): void {
   const configured = type === 'relay' ? limits.maxRelayFrameBytes : limits.maxControlFrameBytes
   const protocolMaximum = type === 'relay' ? MAX_RELAY_FRAME_BYTES : MAX_CONTROL_FRAME_BYTES
+  if (configured !== undefined && (!Number.isSafeInteger(configured) || configured <= 0)) {
+    throw new Error('Control frame limit is invalid.')
+  }
   const maximum = configured === undefined ? protocolMaximum : Math.min(protocolMaximum, configured)
-  if (!Number.isSafeInteger(maximum) || maximum <= 0) throw new Error('Control frame limit is invalid.')
   if (bytes > maximum) throw new Error(`${type === 'relay' ? 'Relay' : 'Control'} frame exceeds its limit.`)
 }
 
@@ -1542,3 +1805,10 @@ function cryptoRandomId(): string {
   if (g?.randomUUID) return g.randomUUID()
   return `msg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`
 }
+
+export * from './dsh-web.js'
+export * from './workspace-git.js'
+export * from './model-share.js'
+export * from './base64.js'
+export * from './base64url.js'
+export * from './ice-servers.js'

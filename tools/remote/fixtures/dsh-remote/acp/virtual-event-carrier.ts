@@ -1,7 +1,13 @@
 import type { AcpVirtualWorkspaceView } from './virtual-catalog.js'
 import { nativeWorkspace } from './virtual-catalog.js'
 import type { AcpClientLike, AcpSessionState, JsonRecord, PendingApproval } from './virtual-contract.js'
-import { AsyncValueQueue, record, string } from './virtual-contract.js'
+import { AsyncValueQueue, isRecord, record, string } from './virtual-contract.js'
+import {
+  emitVirtualApproval,
+  emitVirtualRemoteEvent,
+  emptyVirtualJobStream,
+  openVirtualControlStream,
+} from '../virtual-harness-core.js'
 
 /** Collaborates with one AcpVirtualHarness; never creates a second session or connection state. */
 export interface AcpEventCarrierContext {
@@ -17,6 +23,7 @@ export interface AcpEventCarrierContext {
   readonly sessions: Map<string, AcpSessionState>
   readonly nextProjectionSeq: () => number
   readonly archivedSessionIds: ReadonlySet<string>
+  readonly pinnedSessionIds: ReadonlySet<string>
 }
 
 export class AcpEventCarrier {
@@ -30,21 +37,18 @@ export class AcpEventCarrier {
       value: {
         items: this.context.visibleWorkspaces().map(nativeWorkspace),
         archivedSessionIds: [...this.context.archivedSessionIds],
-        pinnedSessionIds: [],
+        pinnedSessionIds: [...this.context.pinnedSessionIds],
       },
     })
     return queue.iterate(() => this.context.workspaceStreams.delete(queue))
   }
 
   async sessionControl(signal: AbortSignal): Promise<AsyncIterable<unknown>> {
-    const queue = new AsyncValueQueue(signal)
-    this.context.controlStreams.add(queue)
     // Session Controller treats the first control frame as the opening
     // snapshot. Without it the Client-side RemoteSnapshotStream never moves
     // to `ready`, so a workspace selected through the Remote modal remains
     // stuck on the empty shell after the page reload.
-    queue.push({ type: 'baseline', value: { projections: {} } })
-    return queue.iterate(() => this.context.controlStreams.delete(queue))
+    return openVirtualControlStream(this.context.controlStreams, { projections: {} }, signal)
   }
 
   /**
@@ -54,9 +58,7 @@ export class AcpEventCarrier {
    * instead of a terminal `method-not-found` failure that tears the page down.
    */
   emptyJobStream(endpoint: 'job/list' | 'job/follow', signal: AbortSignal): AsyncIterable<unknown> {
-    const queue = new AsyncValueQueue(signal)
-    if (endpoint === 'job/list') queue.push({ type: 'rows', jobs: [] })
-    return queue.iterate(() => queue.close())
+    return emptyVirtualJobStream(endpoint, signal)
   }
 
   async remoteEvents(signal: AbortSignal): Promise<AsyncIterable<unknown>> {
@@ -75,17 +77,11 @@ export class AcpEventCarrier {
   }
 
   emitRemoteEvent(event: string, args: unknown[]): void {
-    for (const queue of this.context.eventStreams.values()) queue.push({ type: 'emit', event, args })
+    emitVirtualRemoteEvent(this.context.eventStreams, event, args)
   }
 
   emitApproval(input: { eventId: string; agentId: string; request: JsonRecord }): void {
-    for (const queue of this.context.eventStreams.values()) queue.push({
-      type: 'waterfall',
-      event: 'approval/request',
-      eventId: input.eventId,
-      agentId: input.agentId,
-      request: input.request,
-    })
+    emitVirtualApproval(this.context.eventStreams, input)
   }
 
   async answerRemoteEvent(args: JsonRecord, signal: AbortSignal): Promise<undefined> {
@@ -95,12 +91,15 @@ export class AcpEventCarrier {
     const pending = this.context.pendingApprovals.get(eventId)
     if (pending === undefined) return undefined
     this.context.pendingApprovals.delete(eventId)
-    const decision = outcome.kind === 'result' && outcome.value === 'allowed-once'
+    const decision = outcome.kind === 'result' && (outcome.value === 'allowed-once' || outcome.value === 'answered' || isRecord(outcome.value))
       ? 'allow-once'
       : outcome.kind === 'result' && outcome.value === 'cancelled'
         ? 'cancel'
         : 'reject-once'
-    await this.context.client.respond(pending.requestHandle, decision, undefined, signal)
+    const result = outcome.kind === 'result' && isRecord(outcome.value)
+      ? { outcome: { outcome: 'answered', ...outcome.value } }
+      : undefined
+    await this.context.client.respond(pending.requestHandle, decision, result, signal)
     return undefined
   }
 

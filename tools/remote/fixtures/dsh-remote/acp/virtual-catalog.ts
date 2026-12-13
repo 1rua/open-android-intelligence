@@ -10,53 +10,58 @@ const CLAUDE_WORKSPACE_PREFIX = 'claude:cwd:'
 
 const HERMES_WORKSPACE_PREFIX = 'hermes:cwd:'
 
+const KIMI_WORKSPACE_PREFIX = 'kimi:cwd:'
+
 const CURSOR_PROVIDER = 'cursor'
 
 const OPENCODE_PROVIDER = 'opencode'
 
 /** Every ACP backend the Host can project into the Client's virtual Harness. */
-export type AcpCatalogBackend = 'cursor' | 'antigravity' | 'pi' | 'opencode' | 'claude' | 'hermes'
+export type AcpCatalogBackend = 'cursor' | 'antigravity' | 'pi' | 'opencode' | 'claude' | 'hermes' | 'kimi' | (string & {})
 
-const WORKSPACE_PREFIXES: Record<AcpCatalogBackend, string> = {
+const WORKSPACE_PREFIXES: Record<string, string> = {
   cursor: CURSOR_WORKSPACE_PREFIX,
   antigravity: AGY_WORKSPACE_PREFIX,
   pi: 'pi:cwd:',
   opencode: OPENCODE_WORKSPACE_PREFIX,
   claude: CLAUDE_WORKSPACE_PREFIX,
   hermes: HERMES_WORKSPACE_PREFIX,
+  kimi: KIMI_WORKSPACE_PREFIX,
 }
 
-const BACKEND_LABELS: Record<AcpCatalogBackend, string> = {
+const BACKEND_LABELS: Record<string, string> = {
   cursor: 'Cursor',
   antigravity: 'Antigravity',
   pi: 'Pi',
   opencode: 'OpenCode',
   claude: 'Claude',
   hermes: 'Hermes',
+  kimi: 'Kimi',
 }
 
-const BACKEND_PROVIDERS: Record<AcpCatalogBackend, string> = {
+const BACKEND_PROVIDERS: Record<string, string> = {
   cursor: CURSOR_PROVIDER,
   antigravity: 'antigravity',
   pi: 'pi',
   opencode: OPENCODE_PROVIDER,
   claude: 'claude',
   hermes: 'hermes',
+  kimi: 'kimi',
 }
 
 export function acpWorkspacePrefix(backend: AcpCatalogBackend): string {
-  return WORKSPACE_PREFIXES[backend]
+  return WORKSPACE_PREFIXES[backend] ?? `${backend}:cwd:`
 }
 
 export function acpBackendLabel(backend: AcpCatalogBackend): string {
-  return BACKEND_LABELS[backend]
+  return BACKEND_LABELS[backend] ?? backend
 }
 
 export function acpBackendProvider(backend: AcpCatalogBackend): string {
-  return BACKEND_PROVIDERS[backend]
+  return BACKEND_PROVIDERS[backend] ?? backend
 }
 
-export const ACP_CATALOG_BACKENDS: readonly AcpCatalogBackend[] = ['cursor', 'antigravity', 'pi', 'opencode', 'claude', 'hermes']
+export const ACP_CATALOG_BACKENDS: readonly AcpCatalogBackend[] = ['cursor', 'antigravity', 'pi', 'opencode', 'claude', 'hermes', 'kimi']
 
 export interface AcpVirtualWorkspaceView {
   workspaceId: string
@@ -70,7 +75,7 @@ export interface AcpVirtualWorkspaceView {
 
 /** Build a backend-scoped virtual Workspace id for an absolute Host cwd. */
 export function acpCwdWorkspaceId(path: string, backend: AcpCatalogBackend): string {
-  if (!(backend in WORKSPACE_PREFIXES)) throw new Error("An explicit ACP workspace backend is required.")
+  if (!backend || typeof backend !== 'string') throw new Error("An explicit ACP workspace backend is required.")
   return `${acpWorkspacePrefix(backend)}${encodeURIComponent(path)}`
 }
 
@@ -107,7 +112,7 @@ export async function discoverAcpVirtualWorkspaces(
           })
       }
     } catch (error) {
-      if (backend === 'pi' || backend === 'claude' || backend === 'hermes') throw error
+      if (backend === 'pi' || backend === 'claude' || backend === 'hermes' || backend === 'kimi') throw error
       // Discovery is optional for legacy backends; an unavailable Host returns no workspaces.
     }
   }

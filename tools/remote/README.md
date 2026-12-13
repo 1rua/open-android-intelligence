@@ -1,14 +1,36 @@
 # 固定 Remote 原文回归
 
 项目根目录执行 `npm run test:remote`，覆盖 ACP 投影三项观察、媒体原文与真实文件系统四项回归，
-以及原工具互通的准备顺序与失败传播。需要 Node 24.18.0 和已安装的 `integrations/oai-android-mcp` 依赖。
+原工具互通的准备顺序与失败传播，以及上游原协议的独立向量。需要 Node 24.18.0 和已安装的
+`tools/remote-interop`、`tools/remote-server`、`integrations/oai-android-mcp` 依赖。
 媒体覆盖 Codex 工作区 stat/分块、路径与符号链接隔离、ACP 原客户端 scope、Harness attachment 和 Codex 图片身份；
 不连接真实后端。`fixtures/media-upstream/source.json` 登记全部原文与原始许可，来源门禁逐字节核对 SHA-256、
 Git blob 与目录清单；固定原文不参与本项目 TypeScript 编译，本仓库 TypeScript 准备器与门禁仍参与类型检查，
 JavaScript 探针则由实际 Node 测试执行。
 
+## 版本核对与互通范围
+
+固定 `liguobao/ds-harness-remote` 正式版 `v0.6.11`，发布提交为
+`fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc`。本次核对的主线提交为
+`980e126f935d21ec1b5c456c24bbe0c40ddbd5a6`，已登记原文与所用向量在两个提交上字节相同。
+`../remote-interop/release-fixtures/source.json` 保存 npm 包完整性摘要与主线核对点。
+`npm run lock:check` 核对各来源清单、协议样本、Git 对象和分发许可。
+
+`OriginalPluginHostInteropTest` 默认执行固定客户端源码，以隔离 Server 和 Android 测试 Host
+完成 Relay、Noise 握手、工具发现和任务操作。指定 `OAI_DSH_REMOTE_ENTRY` 指向已安装的
+正式包 `dist/index.js`，并设置 `OAI_REQUIRE_INSTALLED_DISCOVERY=1`，会额外启动原生
+`ClientModeRuntime`，让它用测试注册身份、内存信任记录和已握手连接完成设备及工作区发现。
+该流程不读取用户账号凭据。仅设 `OAI_RUNTIME_VERIFY_ONLY=1` 的安装版探针使用隔离 RPC，
+只验证入口、工作区、退役任务回查和长回执读取。
+
+`upstream-protocol.test.mjs` 用官方原文执行模型共享、传输升级和二进制工作区三套向量，
+并核对清单外的网关、ACP、大消息和二进制读样本。Android 控制、账号和协商用例见
+[协议向量说明](../../apps/android/gateway-client/src/test/resources/dsh-remote/README.md)。
+
 手机原生工具至 Kotlin 门面与控制总线使用 `npm run test:phone-mcp:interop`，见
 [MCP 说明](../../integrations/oai-android-mcp/README.md)。PR/Full 运行该互通；Fast 只运行 Node 单元回归及本目录原文测试。
+
+## ACP 投影
 
 本目录保留固定上游 ACP 投影的三项隔离观察，不连接真实账号、Host、手机或后端。
 它不是本客户端发布阻塞，也不证明新客户端的手动 workspace/对话切换已经通过验收。
@@ -20,7 +42,7 @@ node --experimental-vm-modules --test tools/remote/projection-scope.test.mjs
 
 使用 Node 24.18.0，通过 Node 类型擦除与 VM 模块执行 `fixtures/dsh-remote/acp` 的固定上游原文，
 只替换后端连接、会话内容和标题展示。`source.json` 记录来源、固定提交与 SHA-256，运行前逐份核对。
-来源为 `liguobao/ds-harness-remote@ea1c0925f8be825a5f5afac32ad2d0b2c699f7f7`；
+来源为 `liguobao/ds-harness-remote@fe8a6017e4cc4ce6c44ed4c0dd57485d17490cbc`；
 `LICENSE` 保留原 MIT 文本。固定原文中的英文注释保留，不作为本仓库新增生产代码。
 
 观察事实为：原始 ACP prompt 不用旧 workspaceId 阻止同名 Session 命中当前 workspace；

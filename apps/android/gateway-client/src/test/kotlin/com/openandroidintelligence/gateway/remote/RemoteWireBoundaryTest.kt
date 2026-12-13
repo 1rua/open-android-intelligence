@@ -12,7 +12,7 @@ class RemoteWireBoundaryTest {
     @Test
     fun 所有固定文件均匹配未改写来源摘要与协议清单() {
         val entries = String(RemoteFixtures.bytes("SHA256SUMS"), Charsets.UTF_8).lineSequence().filter { it.isNotBlank() }.toList()
-        assertEquals(17, entries.size)
+        assertEquals(26, entries.size)
         val paths = mutableSetOf<String>()
         entries.forEach { line ->
             val (expected, path) = line.split("  ", limit = 2)
@@ -24,6 +24,19 @@ class RemoteWireBoundaryTest {
         RemoteFixtures.list(manifest, "suites").forEach { suite ->
             assertTrue("清单套件缺少摘要", "fixtures/protocol/v1/${RemoteFixtures.text(suite as JsonValue.JObject, "path")}" in paths)
         }
+    }
+
+    @Test
+    fun 连接协商与提醒摘要保留新字段且不混入明文() {
+        val payload = Json.of(mapOf("connectionId" to "a", "parallelConnections" to true, "webrtcFallbackTimeoutMs" to 30000))
+        val accepted = RemoteControlCodec.create("connect.accepted", payload as JsonValue.JObject, "id", 1)
+        assertEquals(Json.canonical(payload), Json.canonical(accepted.payload))
+        val suite = RemoteFixtures.json("fixtures/protocol/v1/control/attention-signal.json")
+        val row = RemoteFixtures.list(suite, "cases").first() as JsonValue.JObject
+        val original = RemoteFixtures.obj(row, "input")
+        val decoded = RemoteControlCodec.decode(Json.canonical(original).toByteArray())
+        assertEquals(Json.canonical(original), Json.canonical(decoded.toJson()))
+        assertFalse(decoded.toString().contains("attentionToken"))
     }
 
     @Test

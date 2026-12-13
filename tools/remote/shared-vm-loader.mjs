@@ -15,7 +15,7 @@ function toMap(entries) {
  */
 export async function loadVerifiedFixtures(
   fixtureRootUrl,
-  { expectedCommit, pathKey = 'path', verifyGitBlob = false } = {},
+  { expectedCommit, pathKey = 'path', verifyGitBlob = false, useFixture = false } = {},
 ) {
   const index = JSON.parse(await readFile(new URL('source.json', fixtureRootUrl), 'utf8'));
   if (expectedCommit !== undefined) {
@@ -23,17 +23,17 @@ export async function loadVerifiedFixtures(
   }
   const sources = new Map();
   for (const entry of index.files) {
-    const relativePath = entry[pathKey];
+    const relativePath = (useFixture && entry.fixture) || entry[pathKey];
     const bytes = await readFile(new URL(relativePath, fixtureRootUrl));
     assert.equal(createHash('sha256').update(bytes).digest('hex'), entry.sha256, relativePath);
-    if (verifyGitBlob && entry.gitBlob) {
+    if (verifyGitBlob) {
       assert.equal(
         createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex'),
         entry.gitBlob,
         relativePath,
       );
     }
-    sources.set(relativePath, bytes.toString('utf8'));
+    sources.set(entry[pathKey], bytes.toString('utf8'));
   }
   return { index, sources };
 }
@@ -68,7 +68,9 @@ export function createTsVmLoader({
   sources,
   doubles = new Map(),
   virtualModules = new Map(),
+  aliases = new Map(),
 } = {}) {
+  const aliasMap = toMap(aliases);
   const doublesMap = toMap(doubles);
   const virtualMap = toMap(virtualModules);
   const resolveRelative = (specifier, referencing) => (
@@ -76,6 +78,29 @@ export function createTsVmLoader({
       ? posix.normalize(posix.join(posix.dirname(referencing.identifier), specifier)).replace(/\.js$/u, '.ts')
       : specifier
   );
+  const getModule = moduleCache(sources, doublesMap, virtualMap, load);
+
+  async function load(id) {
+    const root = await getModule(id);
+    if (root.status === 'unlinked') {
+      await root.link((specifier, referencing) => {
+        const target = (doublesMap.has(specifier) || virtualMap.has(specifier))
+          ? specifier
+          : resolveRelative(specifier, referencing);
+        return getModule(aliasMap.get(target) ?? target);
+      });
+    }
+    if (root.status === 'linked') {
+      await root.evaluate();
+    }
+    return root.namespace;
+  }
+
+  return { load };
+}
+
+// 同一个依赖即使被并行请求也只编译一次，失败时释放对应的等待项。
+function moduleCache(sources, doublesMap, virtualMap, load) {
   const cache = new Map();
   const pending = new Map();
 
@@ -107,21 +132,5 @@ export function createTsVmLoader({
     }
   }
 
-  async function load(id) {
-    const root = await getModule(id);
-    if (root.status === 'unlinked') {
-      await root.link((specifier, referencing) => {
-        const target = (doublesMap.has(specifier) || virtualMap.has(specifier))
-          ? specifier
-          : resolveRelative(specifier, referencing);
-        return getModule(target);
-      });
-    }
-    if (root.status === 'linked') {
-      await root.evaluate();
-    }
-    return root.namespace;
-  }
-
-  return { load };
+  return getModule;
 }

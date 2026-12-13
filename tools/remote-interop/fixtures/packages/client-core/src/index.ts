@@ -2,31 +2,18 @@ import {
   createRpcRequest,
   decodeMessage,
   encodeMessage,
+  NEGOTIATED_SECURE_MESSAGE_BYTES,
   type EventPayload,
   type RemoteEventName,
   type RemoteMessage,
   type RpcErrorPayload,
   type RpcMethod,
   type RpcResponsePayload,
-} from '@dsh-remote/protocol'
-import type { RemoteTransport } from '@dsh-remote/webrtc'
+} from '@ds-harness-remote/protocol'
+import type { RemoteTransport } from '@ds-harness-remote/webrtc'
+import { RemoteClientError, type RemoteClientErrorCode } from './errors.js'
 
-export type RemoteClientErrorCode =
-  | 'RPC_TIMEOUT'
-  | 'RPC_ABORTED'
-  | 'TRANSPORT_CLOSED'
-  | 'CLIENT_CLOSED'
-
-export class RemoteClientError extends Error {
-  constructor(
-    readonly code: RemoteClientErrorCode,
-    message: string,
-    options?: ErrorOptions,
-  ) {
-    super(message, options)
-    this.name = 'RemoteClientError'
-  }
-}
+export { RemoteClientError, type RemoteClientErrorCode }
 
 interface PendingCall {
   method: string
@@ -48,6 +35,7 @@ export class RemoteClientCore {
   private unsubscribeClose?: () => void
   private readonly closeHandlers = new Set<(error?: Error) => void>()
   private closeNotified = false
+  private largeSecureMessages = false
   // Keep the first close reason so late stream cleanup fails without a new timer.
   private terminalCode?: 'TRANSPORT_CLOSED' | 'CLIENT_CLOSED'
 
@@ -67,6 +55,20 @@ export class RemoteClientCore {
       this.unsubscribeClose?.()
       this.unsubscribeClose = undefined
       throw error
+    }
+  }
+
+  async negotiateSecureMessageLimit(signal?: AbortSignal): Promise<void> {
+    if (!this.transport.enableLargeSecureMessages || this.largeSecureMessages) return
+    let accepted: { maxMessageBytes?: unknown }
+    try {
+      accepted = await this.rpc('remote.secure.negotiate', { maxMessageBytes: NEGOTIATED_SECURE_MESSAGE_BYTES }, signal, { timeoutMs: 5000 })
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && (error.code === 'METHOD_NOT_FOUND' || error.code === 'FEATURE_NOT_SUPPORTED')) return
+      throw error
+    }
+    if (accepted?.maxMessageBytes !== NEGOTIATED_SECURE_MESSAGE_BYTES) {
+      throw Object.assign(new Error('The Host returned an invalid secure message limit.'), { code: 'INVALID_MESSAGE' })
     }
   }
 
@@ -168,20 +170,41 @@ export class RemoteClientCore {
     if (message.type === 'rpc.error') this.handleError(message as RemoteMessage<RpcErrorPayload>)
     if (message.type === 'event') {
       const event = message.payload as EventPayload
-      for (const handler of this.eventHandlers) handler(event)
+      for (const handler of [...this.eventHandlers]) {
+        if (!this.eventHandlers.has(handler)) continue
+        try {
+          handler(event)
+        } catch (error) {
+          // One failing subscriber must neither skip remaining listeners nor tear
+          // down the underlying encrypted transport.
+          console.error('[dsh-remote] event handler error:', error instanceof Error ? error.name : 'unknown')
+        }
+      }
     }
   }
 
   private handleResponse(message: RemoteMessage<RpcResponsePayload>): void {
     const pending = this.takePending(message.payload.requestId)
     if (pending === undefined) return
-    pending.resolve(message.payload.result)
+    const result = message.payload.result
+    if (pending.method === 'remote.secure.negotiate' && typeof result === 'object' && result !== null
+      && 'maxMessageBytes' in result && result.maxMessageBytes === NEGOTIATED_SECURE_MESSAGE_BYTES) {
+      this.transport.enableLargeSecureMessages?.('incoming')
+      this.transport.enableLargeSecureMessages?.('outgoing')
+      this.largeSecureMessages = true
+    }
+    pending.resolve(result)
   }
 
   private handleError(message: RemoteMessage<RpcErrorPayload>): void {
     const pending = this.takePending(message.payload.requestId)
     if (pending === undefined) return
-    pending.reject(Object.assign(new Error(message.payload.message), { code: message.payload.code }))
+    pending.reject(Object.assign(
+      new Error(message.payload.message),
+      { code: message.payload.code },
+      message.payload.details === undefined ? undefined : { details: message.payload.details },
+      message.payload.retryable === undefined ? undefined : { retryable: message.payload.retryable },
+    ))
   }
 
   private takePending(requestId: string): PendingCall | undefined {
@@ -210,7 +233,14 @@ export class RemoteClientCore {
   private notifyClose(error?: Error): void {
     if (this.closeNotified) return
     this.closeNotified = true
-    for (const handler of this.closeHandlers) handler(error)
+    for (const handler of [...this.closeHandlers]) {
+      if (!this.closeHandlers.has(handler)) continue
+      try {
+        handler(error)
+      } catch (handlerError) {
+        console.error('[dsh-remote] close handler error:', handlerError instanceof Error ? handlerError.name : 'unknown')
+      }
+    }
   }
 }
 
@@ -238,4 +268,10 @@ export type { EventPayload, RemoteEventName, RemoteTransport }
 export * from './remote-gateway.js'
 export * from './harness-alpha-client.js'
 export * from './codex-client.js'
+export { isImageBase64, isInlineImageUrl } from './inline-image.js'
+export * from './codex-usage.js'
 export * from './acp-client.js'
+export * from './transport-upgrader.js'
+export * from './attention-client.js'
+export * from './push-target-client.js'
+export { WorkspaceDownloads } from './workspace-download.js'
