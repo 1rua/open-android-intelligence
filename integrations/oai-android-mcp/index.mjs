@@ -6,7 +6,7 @@ import { PhoneMcpBridge, registerPhoneMcpRoute } from './src/bridge.mjs';
 import { installPhoneToolConnectionGuard, invalidatePhoneToolAuthority } from './src/phone-tool-connection.mjs';
 
 export const name = 'oai-android-mcp';
-export const inject = ['dshRemoteClient', 'connection', 'webServer'];
+export const inject = ['dsHarnessRemoteClient', 'connection', 'webServer'];
 
 const HOST_AUTHORIZATION_ERRORS = new Set([
   'ACCOUNT_AUTH_REQUIRED', 'AUTH_REQUIRED', 'AUTH_INVALID', 'TOKEN_EXPIRED', 'DEVICE_REVOKED', 'DEVICE_OWNERSHIP_REQUIRED',
@@ -22,7 +22,7 @@ function authoritySnapshot(runtime) {
   try { status = runtime.status(); } catch { throw new Error('BRIDGE_AUTHORITY_UNAVAILABLE'); }
   if (!status || status.identityReady !== true || status.available !== true || status.clientAuthRequired === true) throw new Error('BRIDGE_AUTHORITY_UNAVAILABLE');
   if (typeof status.serverUrl !== 'string' || !status.serverUrl || typeof status.deviceId !== 'string' || !status.deviceId) throw new Error('BRIDGE_AUTHORITY_UNAVAILABLE');
-  // 与上游 ds-harness-remote@v0.6.5 client-runtime.ts:375 对齐：仅在配对受限或 Host 终态鉴权错误时阻断，不因本机 Host 暂态网络错误误杀健康 Client 桥。
+  // 与上游 ds-harness-remote@v0.6.11 client-runtime.ts:745 对齐：仅在配对受限或 Host 终态鉴权错误时阻断，不因本机 Host 暂态网络错误误杀健康 Client 桥。
   if (status.host && (status.host.pairingHostOnly === true || status.host.accountRequired === true || HOST_AUTHORIZATION_ERRORS.has(status.host.error))) {
     throw new Error('BRIDGE_AUTHORITY_UNAVAILABLE');
   }
@@ -42,7 +42,7 @@ function clientAuthorizationScope(api) {
   return JSON.stringify([api.baseUrl, api.store.path]);
 }
 
-/** 固定 DSH 0.6.5 用新的 ClientServerApi 处理设置页授权；凭据续期不调用 saveTokens。 */
+/** 固定 DSH 0.6.11 用新的 ClientServerApi 处理设置页授权；凭据续期不调用 saveTokens。 */
 function observeConfiguredClientAuthorization(server, revoke) {
   const scope = clientAuthorizationScope(server);
   const prototype = scope === undefined ? undefined : Object.getPrototypeOf(server);
@@ -110,7 +110,7 @@ function observeConfiguredClientAuthorization(server, revoke) {
 
 const runtimeAuthObservers = new WeakMap();
 
-/** 固定 DSH 0.6.5 的控制入口动态调用这些方法。每个 runtime 只挂一组包装。 */
+/** 固定 DSH 0.6.11 的控制入口动态调用这些方法。每个 runtime 只挂一组包装。 */
 function observeRuntimeAuthTransitions(runtime, revoke) {
   let entry = runtimeAuthObservers.get(runtime);
   if (!entry) {
@@ -265,10 +265,10 @@ export async function apply(ctx, config) {
       if (guardedRuntime) invalidatePhoneToolAuthority(guardedRuntime);
       void registration?.revoke().catch(() => console.warn('[oai-android-mcp] BRIDGE_ROUTE_DISPOSE_FAILED：旧授权已吊销，移除本机路由失败。'));
     });
-    const bridge = new PhoneMcpBridge(() => ctx.get('dshRemoteClient'), authority);
+    const bridge = new PhoneMcpBridge(() => ctx.get('dsHarnessRemoteClient'), authority);
     try {
       await bridge.bind();
-      guardedRuntime = ctx.get('dshRemoteClient');
+      guardedRuntime = ctx.get('dsHarnessRemoteClient');
       releasePhoneToolGuard = installPhoneToolConnectionGuard(guardedRuntime);
       registration = registerPhoneMcpRoute({ webServer, connection, bridge });
       const directory = dirname(config.privateConfigPath);

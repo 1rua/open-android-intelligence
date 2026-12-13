@@ -125,68 +125,68 @@ export class PhoneMcpBridge {
     const runtime = await this.#current(signal);
     const fence = connectionSnapshot(runtime);
     if (operation === 'status') return { available: true, protocol: 1, phoneOnly: true };
-    if (operation === 'list_devices') {
-      const devices = await runtime.devices(signal); await this.#current(signal, fence);
-      const items = [];
-      for (const device of devices) {
-        const connected = liveConnectedTarget(runtime.status?.());
-        // 只公开已验证的手机目录。已有连接时不另建探测连接。
-        if (device.online === false || (connected !== undefined && connected !== device.deviceId)) continue;
-        try {
-          await this.#target({ hostId: device.deviceId }, signal, false, fence);
-          items.push({ hostId: device.deviceId, name: device.name, backend: 'harness', workspaceId: 'phone-capabilities' });
-        } catch (error) {
-          if (signal.aborted) throw error;
-          await this.#current(signal, fence);
-        }
-      }
-      return { devices: items };
-    }
+    if (operation === 'list_devices') return this.#listDevices(runtime, signal, fence);
     const fixed = { hostId: args.hostId, backend: 'harness', workspaceId: 'phone-capabilities' };
-    if (operation === 'request_result' || operation === 'request_status') {
-      const receipt = this.#notDispatched(fixed, args.taskSessionId, args.targetRequestId);
-      if (receipt) {
-        if (operation === 'request_result') return receipt;
-        return { ...fixed, taskSessionId: 'control-bus', request_id: args.request_id, state: 'completed',
-          execution: { status: 'succeeded' }, result: receipt };
+    const cached = this.#cachedQuery(operation, fixed, args);
+    if (cached) return cached;
+    const write = operation === 'start' || operation === 'cancel';
+    if (!write || !this.#hasLocalDenial(operation, args)) await this.#target(args, signal, write, fence);
+    return this.#callTarget(operation, fixed, args, signal, fence);
+  }
+  async #listDevices(runtime, signal, fence) {
+    const devices = await runtime.devices(signal);
+    await this.#current(signal, fence);
+    const items = [];
+    for (const device of devices) {
+      const connected = liveConnectedTarget(runtime.status?.());
+      // 只公开已验证的手机目录。已有连接时不另建探测连接。
+      if (device.online === false || (connected !== undefined && connected !== device.deviceId)) continue;
+      try {
+        await this.#target({ hostId: device.deviceId }, signal, false, fence);
+        items.push({ hostId: device.deviceId, name: device.name, backend: 'harness', workspaceId: 'phone-capabilities' });
+      } catch (error) {
+        if (signal.aborted) throw error;
+        await this.#current(signal, fence);
       }
     }
-    const replayId = operation === 'start' ? args.request.request_id
-      : operation === 'delivery' || operation === 'cancel' ? args.request_id : undefined;
-    const replay = this.#ledger.get(replayId)?.notDispatched;
-    if (replay?.hostId !== fixed.hostId) {
-      const requiresConnected = operation === 'start' || operation === 'cancel' || (operation === 'delivery' && args.resume !== true);
-      await this.#target(args, signal, requiresConnected, fence);
-    }
-    if (operation === 'delivery') {
-      const request = { request_id: args.request_id, op: args.acknowledge ? 'push.ack_delivery' : 'push.read_delivery', args: { deliveryId: args.deliveryId, eventId: args.eventId, payloadDigest: args.payloadDigest } };
-      // 任务ID只确定归属；新request_id的ACK可以复用读取任务。恢复必须显式只查询。
-      if (args.resume && !args.taskSessionId) throw new Error('TASK_SESSION_REQUIRED');
-      return this.#dispatch(fixed, args.taskSessionId, request, signal, args.resume === true, fence);
-    }
+    return { devices: items };
+  }
+  // 未派发的请求可以离线查阅。相同请求重新提交仍由派发入口核验完整指纹。
+  #hasLocalDenial(operation, args) {
+    const replayId = operation === 'start' ? args.request.request_id : args.request_id;
+    return this.#ledger.get(replayId)?.notDispatched?.hostId === args.hostId;
+  }
+  #cachedQuery(operation, fixed, args) {
+    if (operation !== 'request_result' && operation !== 'request_status') return undefined;
+    const receipt = this.#notDispatched(fixed, args.taskSessionId, args.targetRequestId);
+    if (!receipt || operation === 'request_result') return receipt;
+    return { ...fixed, taskSessionId: 'control-bus', request_id: args.request_id, state: 'completed',
+      execution: { status: 'succeeded' }, result: receipt };
+  }
+  async #callTarget(operation, fixed, args, signal, fence) {
     if (operation === 'read_artifact') return this.#tool('remote_download_file', { ...fixed, sessionId: args.taskSessionId, path: `artifacts/${args.artifactId}` }, signal, fence);
     if (operation === 'capabilities') return this.#send(fixed, 'control-bus', { request_id: randomUUID(), op: 'phone.capabilities', args: {} }, signal, fence);
     if (operation === 'request_result') return this.#readResult(fixed, args.taskSessionId, args.targetRequestId, signal, fence);
-    if (operation === 'request_status') {
-      const request = { request_id: args.request_id, op: 'request.status', args: { targetRequestId: args.targetRequestId, targetTaskSessionId: args.taskSessionId } };
-      const receipt = await this.#send(fixed, 'control-bus', request, signal, fence);
-      if (receipt?.state === 'completed') {
-        const nested = receipt.result;
-        if (!nested || typeof nested !== 'object' || nested.request_id !== args.targetRequestId || nested.taskSessionId !== args.taskSessionId) {
-          throw Object.assign(new Error('BRIDGE_RECEIPT_IDENTITY_MISMATCH'), { taskSessionId: args.taskSessionId, state: 'outcome_unknown' });
-        }
-      }
-      return receipt;
-    }
+    if (operation === 'request_status') return this.#requestStatus(fixed, args, signal, fence);
     if (operation === 'cancel') {
       const request = { request_id: args.request_id, op: 'request.cancel', args: { targetRequestId: args.targetRequestId } };
-      return this.#dispatch(fixed, args.taskSessionId, request, signal, false, fence);
+      return this.#dispatch(fixed, args.taskSessionId, request, signal, fence);
     }
     if (!operations.has(args.request.op)) throw new Error('CONTROL_OPERATION_UNSUPPORTED');
     if (!args.taskSessionId && !['ui.dump_tree', 'ui.capture_som'].includes(args.request.op)) throw new Error('TASK_SESSION_REQUIRED');
-    return this.#dispatch(fixed, args.taskSessionId, args.request, signal, false, fence);
+    return this.#dispatch(fixed, args.taskSessionId, args.request, signal, fence);
   }
-  async #dispatch(fixed, taskSessionId, request, signal, resume = false, fence = undefined) {
+  async #requestStatus(fixed, args, signal, fence) {
+    const request = { request_id: args.request_id, op: 'request.status', args: { targetRequestId: args.targetRequestId, targetTaskSessionId: args.taskSessionId } };
+    const receipt = await this.#send(fixed, 'control-bus', request, signal, fence);
+    if (receipt?.state !== 'completed') return receipt;
+    const nested = receipt.result;
+    if (!nested || typeof nested !== 'object' || nested.request_id !== args.targetRequestId || nested.taskSessionId !== args.taskSessionId) {
+      throw Object.assign(new Error('BRIDGE_RECEIPT_IDENTITY_MISMATCH'), { taskSessionId: args.taskSessionId, state: 'outcome_unknown' });
+    }
+    return receipt;
+  }
+  async #dispatch(fixed, taskSessionId, request, signal, fence) {
     const fingerprint = createHash('sha256').update(JSON.stringify([fixed, request])).digest('hex');
     const key = request.request_id;
     const old = this.#ledger.get(key);
@@ -201,7 +201,6 @@ export class PhoneMcpBridge {
     const entry = { fingerprint, taskSessionId, pending: undefined };
     this.#ledger.set(key, entry);
     entry.pending = (async () => {
-      if (resume) return this.#readResult(fixed, entry.taskSessionId, key, signal, fence);
       try {
         if (!entry.taskSessionId) {
           const created = await this.#tool('remote_create_session', { ...fixed, operationId: randomUUID() }, signal, fence, {

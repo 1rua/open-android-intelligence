@@ -45,8 +45,6 @@ ui.tap --request-id f4b76bb2-d134-419f-a948-65059486660b {"snapshotId":"snapshot
 | 读内存结果 | `remote_read_session` | `android_request_result` | `{ ...fixed, taskSessionId, targetRequestId }`；读取当前进程内结构化结果 |
 | 精确取消 | `request.cancel`（发往原 `taskSessionId`） | `android_cancel_request` | `args: { targetRequestId }`；绕过动作队列，不取消同任务其他请求 |
 | 下载任务产物 | `remote_download_file` | `android_read_artifact` | 路径固定 `artifacts/<artifactId>`；仅限当前任务与当前持有者 |
-| 读取主动推送 | `push.read_delivery` | `android_read_delivery` | `deliveryId` (`delivery_[0-9a-f]{32}`)、`eventId` (`push_[0-9a-f]{64}`)、`payloadDigest` (`sha256:[0-9a-f]{64}`)；可选 `taskSessionId` / `resume` |
-| 确认消费推送 | `push.ack_delivery` | `android_ack_delivery` | 须与 `read_delivery` 同主体且使用新 `request_id`；原子清理手机正文 |
 
 ### 2.2 屏幕感知与控制（`ui.*`）
 
@@ -104,7 +102,7 @@ ui.tap --request-id f4b76bb2-d134-419f-a948-65059486660b {"snapshotId":"snapshot
 | --- | --- | --- |
 | `PHONE_WORKSPACE_UNAVAILABLE` | 目标设备未在线或未暴露 `harness / phone-capabilities` | 让用户确认手机端已登录同一 Remote 账号且 Virtual Host 在线 |
 | `BRIDGE_AUTHORITY_CHANGED` / `REMOTE_AUTHORIZATION_CHANGED` | DSH 注销、切换账号/Server 或连接代际已更新 | 停止旧桥任务；重新登录 DSH 并重新生成 `oai-android-mcp` 私有配置 |
-| `TASK_SESSION_REQUIRED` | 除首次读树/截图/投递读取外未传 `taskSessionId` | 先调用 `android_get_ui_tree` 或 `remote_create_session` 获取任务 ID（或对单步数据查询显式传 `"control-bus"`） |
+| `TASK_SESSION_REQUIRED` | 除首次读树/截图外未传 `taskSessionId` | 先调用 `android_get_ui_tree` 或 `remote_create_session` 获取任务 ID（或对单步数据查询显式传 `"control-bus"`） |
 | `REQUEST_ID_CONFLICT` | 同一 `request_id` 复用了不同的任务或参数 | 若查原请求请保持原任务与原参数；新操作请生成新 `request_id` |
 | `SNAPSHOT_STALE` | 窗口、前台应用、旋转或布局已变化，旧快照失效 | 重新调用 `ui.dump_tree` / `android_get_ui_tree` 获取新 `snapshotId` |
 | `CONTROL_TARGET_CONFLICT` | `ui.tap`/`ui.long_press` 同时传入或均未传 `nodeId` 与 `x/y` | 只传 `nodeId`，或只传成对的 `(x, y)` |

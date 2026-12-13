@@ -3,10 +3,9 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
-import { stripTypeScriptTypes, createRequire } from 'node:module';
-import { SourceTextModule, SyntheticModule } from 'node:vm';
+import { upstreamModules } from '../../../tools/remote-interop/upstream-modules.mjs';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { rename, mkdir, mkdtemp } from 'node:fs/promises';
+import { mkdtemp } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { PhoneMcpBridge } from '../src/bridge.mjs';
@@ -14,24 +13,8 @@ import { installPhoneToolConnectionGuard, runPhoneSessionTool, selectedPhoneTool
 const root = resolve(process.argv[2] ?? '.');
 assert.ok(process.env.JAVA_HOME, '互通探针需要 JAVA_HOME 指向 JDK 21');
 const probeHome = await mkdtemp(join(tmpdir(), 'oai-phone-tools-probe-'));
-const fixture = new URL('./fixtures/dsh-remote/', import.meta.url);
-const index=JSON.parse(readFileSync(new URL('source.json',fixture),'utf8'));
-for(const entry of index.files)assert.equal(createHash('sha256').update(readFileSync(new URL(entry.fixture,fixture))).digest('hex'),entry.sha256);
-const require = createRequire(join(root, 'integrations/oai-android-mcp/package.json'));
-const { z } = require('zod');
-const src = name => readFileSync(new URL(`${name}.ts`,fixture),'utf8');
-const names = ['remote-session-tools','remote-file-download','remote-typert-gateway','session-history-cache','session-format-compat'];
-const modules = new Map(names.map(name => [`./${name}.js`, new SourceTextModule(stripTypeScriptTypes(src(name), {mode:'transform'}), {identifier:name})]));
-class RemoteClientError extends Error { constructor(code,message){super(message);this.code=code;} }
-const realFs=await import('node:fs/promises');
-const double = { 'node:fs/promises':{...realFs,rm:async path=>{await mkdir(join(root,'.worktrees/trash'),{recursive:true});await rename(path,join(root,'.worktrees/trash',`probe-${crypto.randomUUID()}`));}}, 'node:os':{homedir:()=>probeHome}, 'zod':{z}, '@dsh-remote/client-core':{RemoteClientError}, '@dsh-remote/protocol':{HARNESS_API_TRANSFER_CHUNK_BYTES:262144, MAX_HARNESS_API_TRANSFER_BYTES:50*1024*1024}, './ids.js':{uuidV7:()=>crypto.randomUUID()}, './remote-file-upload.js':{uploadRemoteFile:()=>{throw Error('UPLOAD_NOT_REQUESTED')}} };
-const synth = new Map();
-await modules.get('./remote-session-tools.js').link(async spec => {
- if(modules.has(spec)) return modules.get(spec);
- if(!synth.has(spec)) { const values = double[spec] ?? await import(spec); synth.set(spec,new SyntheticModule(Object.keys(values),function(){for(const [k,v] of Object.entries(values))this.setExport(k,v)})); }
- return synth.get(spec);
-});
-await modules.get('./remote-session-tools.js').evaluate();
+const { load } = await upstreamModules(probeHome);
+const { RemoteSessionTools } = await load('packages/plugin/src/remote-session-tools.ts');
 const cacheRoot=join(process.env.GRADLE_USER_HOME ?? join(homedir(), '.gradle'),'caches/modules-2/files-2.1');
 const jar=(pkg,ver)=>{const base=join(cacheRoot,pkg,ver);for(const h of readdirSync(base)){for(const f of readdirSync(join(base,h))){if(f.endsWith('.jar'))return join(base,h,f)}}throw Error(`互通探针缺少运行依赖：${pkg}/${ver}`)};
 // AGP 9 内建 Kotlin 分别为测试和生产变体输出字节码，禁止回退到旧插件留下的类。
@@ -70,14 +53,14 @@ const route=(method,params)=>new Promise((resolveResponse,rejectResponse)=>{
 const listeners=new Set();
 const client={onEvent(fn){listeners.add(fn);return()=>listeners.delete(fn)},onClose(){return()=>{}},rpc:route};
 const remote={client,features:{remoteGateway:true}};
-const tools=new (modules.get('./remote-session-tools.js').namespace.RemoteSessionTools)(async(host,signal,query)=>query(remote,signal));
+const tools=new RemoteSessionTools(async(host,signal,query)=>query(remote,signal));
 const signal=new AbortController().signal;const target={hostId:'probe-phone',backend:'harness',workspaceId:'phone-capabilities'};
 try{
  const listing=await tools.run('remote_list_sessions',target,signal);assert.ok(listing.sessions.some(x=>x.sessionId==='control-bus'));
  const created=await tools.run('remote_create_session',{...target,operationId:'create-task-00000001'},signal);assert.equal(created.status,'accepted');const sessionId=created.sessionId;
  const second=await tools.run('remote_create_session',{...target,operationId:'create-task-00000002'},signal);assert.equal(second.status,'accepted');assert.notEqual(second.sessionId,sessionId);
- const request_id='native-tree-00000001';
- const sent=await tools.run('remote_send_message',{...target,sessionId,operationId:request_id,message:JSON.stringify({request_id,op:'ui.dump_tree',args:{}})},signal);assert.equal(sent.status,'accepted');
+ const treeId='native-tree-00000001';
+ const sent=await tools.run('remote_send_message',{...target,sessionId,operationId:treeId,message:JSON.stringify({request_id:treeId,op:'ui.dump_tree',args:{}})},signal);assert.equal(sent.status,'accepted');
  const waited=await tools.run('remote_wait_sessions',{targets:[{...target,sessionId}],timeoutMs:1000},signal);assert.equal(waited.sessions[0].status,'idle');
  const history=await tools.run('remote_read_session',{...target,sessionId},signal);assert.equal(history.status,'idle');assert.ok(history.records.some(r=>r.type==='assistant/message'&&r.truncated===false&&r.json.includes('probe-snapshot')));
  const downloaded=await tools.run('remote_download_file',{...target,sessionId,path:'artifacts/probe-artifact'},signal);assert.equal(downloaded.status,'downloaded');assert.equal(downloaded.bytes,18);
@@ -189,7 +172,7 @@ try{
    },
    runSessionTool: (operation, args, active) => guardedTools.run(operation, args, active),
  };
- const guardedTools = new (modules.get('./remote-session-tools.js').namespace.RemoteSessionTools)(
+ const guardedTools = new RemoteSessionTools(
    (hostId, active, query) => nativeRuntime.withToolRemote(hostId, active, async (carrier, verified) => {
      // 目录回复后，Tool 尚未执行真实载体写入。
      const wrapped = { ...carrier, client: { ...carrier.client, onEvent(handler) {

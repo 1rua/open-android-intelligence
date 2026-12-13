@@ -190,7 +190,7 @@ function install(runtime) {
     return entry.pending;
   }
 
-  // 固定 0.6.5 没有公开的已选连接句柄或 Typert 派发检查。将私有兼容适配限制在这里。
+  // 固定 0.6.11 没有公开的已选连接句柄或 Typert 派发检查。将私有兼容适配限制在这里。
   function guardCarrier(hostId, signal, query) {
     const guard = scope.getStore();
     if (this !== runtime || !guard || guard.hostId !== hostId) return withToolRemote.call(this, hostId, signal, query);
@@ -199,11 +199,11 @@ function install(runtime) {
       if (remote !== guard.remote || !isCurrent(guard)) throw new Error(block(guard));
       const guardedClient = new Proxy(remote.client, {
         get(target, key) {
-          if (key === 'rpc') return (method, params, callSignal) => {
+          if (key === 'rpc') return (method, params, ...options) => {
             if (method === 'harness.remote.call' && params?.endpoint === guard.endpoint && !isCurrent(guard)) {
               return Promise.resolve({ ok: false, error: { code: block(guard), message: '目标手机连接已变化', details: {} } });
             }
-            return target.rpc(method, params, callSignal);
+            return target.rpc(method, params, ...options);
           };
           const value = Reflect.get(target, key, target);
           return typeof value === 'function' ? value.bind(target) : value;

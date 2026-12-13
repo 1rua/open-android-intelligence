@@ -54,7 +54,7 @@ test('npm 包元数据保留 Stdio bin，并声明可加载的 Bundle 与根入�
   const index = await import(pathToFileURL(join(packageDir, 'index.mjs')).href);
   assert.equal(index.name, 'oai-android-mcp');
   assert.equal(typeof index.apply, 'function');
-  assert.deepEqual(index.inject, ['dshRemoteClient', 'connection', 'webServer']);
+  assert.deepEqual(index.inject, ['dsHarnessRemoteClient', 'connection', 'webServer']);
 });
 
 test('cordis.patch.yml 使用 loader 的 insert 语法并默认停用', async () => {

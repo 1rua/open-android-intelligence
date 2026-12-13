@@ -246,7 +246,7 @@ test('apply 在写入适配缺失时仍启用诊断，原子签发配置，卸�
   let cleanup;
   const ctx = {
     get(service) {
-      if (service === 'dshRemoteClient') return runtime;
+      if (service === 'dsHarnessRemoteClient') return runtime;
       if (service === 'connection') return { requestRejection: () => 401 };
       if (service === 'webServer') return {
         host: '127.0.0.1', port: 43123, protocol: 'http:',
@@ -297,7 +297,7 @@ test('签发桥凭据前必须身份就绪并绑定登录代次；首次使用�
     let cleanup;
     const ctx = {
       get(service) {
-        if (service === 'dshRemoteClient') return getRuntime();
+        if (service === 'dsHarnessRemoteClient') return getRuntime();
         if (service === 'connection') return { requestRejection: () => 401 };
         if (service === 'webServer') return {
           host: '127.0.0.1', port: 43123, protocol: 'http:',
@@ -487,7 +487,7 @@ const fixedSettingsTest = {
   timeout: 10_000,
 };
 
-test('固定 DSH 0.6.5 设置页重授权拦截签发、丢弃在途结果，并保留上游失败语义', fixedSettingsTest,
+test('固定 DSH 0.6.11 设置页重授权拦截签发、丢弃在途结果，并保留上游失败语义', fixedSettingsTest,
   t => assertSettingsReauthorizationRevokesBridge(t));
 
 test('桥启用前已发出的设置页重授权响应也能吊销首次签发的凭据', fixedSettingsTest,
@@ -497,7 +497,7 @@ async function assertSettingsReauthorizationRevokesBridge(t, startedBeforeBridge
   const entry = pathToFileURL(process.env.OAI_DSH_REMOTE_ENTRY);
   const manifest = JSON.parse(await readFile(new URL('../package.json', entry), 'utf8'));
   assert.equal(manifest.name, 'ds-harness-remote');
-  assert.equal(manifest.version, '0.6.5');
+  assert.equal(manifest.version, '0.6.11');
   const dsh = await import(entry.href);
   const fixtures = process.env.OAI_DSH_FIXTURES_NODE_MODULES;
   const { Context } = await import(pathToFileURL(join(fixtures, '@deepseek-ai/cordis/lib/index.js')));
@@ -567,7 +567,7 @@ async function assertSettingsReauthorizationRevokesBridge(t, startedBeforeBridge
   const connection = { requestRejection: req => req.headers['x-fixture-control'] === 'authorized' ? undefined : 401 };
   const disposeControl = control.register(connection, webServer);
   t.after(disposeControl);
-  await ctx.provide('dshRemoteClient', client);
+  await ctx.provide('dsHarnessRemoteClient', client);
   await ctx.provide('connection', connection);
   const rpc = (method, payload, authorized = true) => originalFetch(`${webServer.getOrigin()}/ds-harness-remote/${method}`, {
     method: 'POST', headers: { 'content-type': 'application/json', ...(authorized ? { 'x-fixture-control': 'authorized' } : {}) },

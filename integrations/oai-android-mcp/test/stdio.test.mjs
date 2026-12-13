@@ -7,11 +7,10 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { PhoneMcpBridge, registerPhoneMcpRoute } from '../src/bridge.mjs';
 
-test('真实 Stdio SDK tools/list 与 tools/call 严格保持 android 命名和明确任务', async () => {
-  const calls = [];
-  let connectedTargetDeviceId;
-  const bridge = new PhoneMcpBridge({
-    status() { return { connected: !!connectedTargetDeviceId, connectedTargetDeviceId, recoveryGeneration: 0 }; },
+// 仅替代测试手机的外部运行时，桥接和标准输入输出协议使用真实入口。
+function createTestBridge(connection, calls) {
+  return new PhoneMcpBridge({
+    status() { return { connected: !!connection.hostId, connectedTargetDeviceId: connection.hostId, recoveryGeneration: 0 }; },
     async devices() { return [{ deviceId: 'phone-1', name: '隔离手机' }]; },
     async discoverToolWorkspaces() { return { workspaces: [{ backend: 'harness', workspaceId: 'phone-capabilities' }] }; },
     async runSessionTool(operation, args) {
@@ -27,6 +26,24 @@ test('真实 Stdio SDK tools/list 与 tools/call 严格保持 android 命名和�
       return { sessions: [] };
     },
   }, { snapshot: () => 'isolated-authority-1' });
+}
+
+async function checkPhoneTools(client) {
+  const listed = await client.listTools();
+  assert.ok(listed.tools.length >= 15); assert.ok(listed.tools.every(tool => tool.name.startsWith('android_')));
+  assert.ok(!listed.tools.some(tool => tool.name.includes('delegate') || tool.name.includes('rpc')));
+  assert.ok(listed.tools.every(tool => !tool.name.endsWith('_delivery')));
+  for (const name of ['android_query_sms', 'android_read_notifications', 'android_send_sms', 'android_get_ui_tree']) {
+    assert.ok(listed.tools.some(tool => tool.name === name));
+  }
+  const status = await client.callTool({ name: 'android_bridge_status', arguments: {} });
+  assert.equal(status.structuredContent.phoneOnly, true);
+}
+
+test('真实 Stdio SDK tools/list 与 tools/call 严格保持 android 命名和明确任务', async () => {
+  const calls = [];
+  const connection = {};
+  const bridge = createTestBridge(connection, calls);
   let handler;
   const webServer = { host: '::1', port: 0, protocol: 'http:', getOrigin() { return `http://[::1]:${http.address().port}`; }, register(route) { handler = route.handler; return () => {}; } };
   // 测试专用 listener；生产只注册 DSH 已有的 WebServer。
@@ -39,25 +56,19 @@ test('真实 Stdio SDK tools/list 与 tools/call 严格保持 android 命名和�
     env: { ...process.env, OAI_ANDROID_BRIDGE_URL: webServer.getOrigin(), OAI_ANDROID_BRIDGE_BEARER: registration.bearer }, stderr: 'pipe' });
   try {
     await client.connect(transport);
-    const listed = await client.listTools();
-    assert.ok(listed.tools.length >= 15); assert.ok(listed.tools.every(tool => tool.name.startsWith('android_')));
-    assert.ok(!listed.tools.some(tool => tool.name.includes('delegate') || tool.name.includes('rpc')));
-    assert.ok(listed.tools.some(tool => tool.name === 'android_read_delivery'));
-    assert.ok(listed.tools.some(tool => tool.name === 'android_ack_delivery'));
-    const status = await client.callTool({ name: 'android_bridge_status', arguments: {} });
-    assert.equal(status.structuredContent.phoneOnly, true);
+    await checkPhoneTools(client);
     const fixed = { hostId: 'phone-1', backend: 'harness', workspaceId: 'phone-capabilities' };
     const startTree = { name: 'android_get_ui_tree', arguments: { ...fixed, request_id: 'request-tree-000001', args: {} } };
     const disconnected = await client.callTool(startTree);
     assert.equal(disconnected.isError, true);
     assert.match(disconnected.content[0].text, /PHONE_TARGET_NOT_CONNECTED.*Remote 面板.*未发送/u);
     assert.deepEqual(calls, []);
-    connectedTargetDeviceId = 'phone-other';
+    connection.hostId = 'phone-other';
     const wrongPhone = await client.callTool(startTree);
     assert.equal(wrongPhone.isError, true);
     assert.match(wrongPhone.content[0].text, /PHONE_TARGET_NOT_CONNECTED.*Remote 面板.*未发送/u);
     assert.deepEqual(calls, []);
-    connectedTargetDeviceId = 'phone-1';
+    connection.hostId = 'phone-1';
     const tree = await client.callTool(startTree);
     assert.equal(tree.structuredContent.taskSessionId, 'task-explicit');
     assert.equal(tree.structuredContent.state, 'awaiting_confirmation');
@@ -72,24 +83,9 @@ test('真实 Stdio SDK tools/list 与 tools/call 严格保持 android 命名和�
     const cancellation = calls.filter(call => call.operation === 'remote_send_message').at(-1);
     assert.equal(cancellation.args.sessionId, 'task-explicit'); assert.equal(JSON.parse(cancellation.args.message).op, 'request.cancel');
     assert.ok(!calls.some(call => call.operation === 'remote_interrupt_session'));
-    await checkDeliveryArguments(client, fixed, calls);
     assert.ok(calls.every(call => (call.args.targets ?? [call.args]).every(target => target.backend === 'harness' && target.workspaceId === 'phone-capabilities')));
   } finally { await client.close(); await registration.close(); await new Promise(resolve => http.close(resolve)); }
 });
-
-async function checkDeliveryArguments(client, fixed, calls) {
-  const delivery = { deliveryId: `delivery_${'1'.repeat(32)}`, eventId: `push_${'2'.repeat(64)}`, payloadDigest: `sha256:${'3'.repeat(64)}` };
-  await client.callTool({ name: 'android_read_delivery', arguments: { ...fixed, ...delivery, request_id: 'delivery-read-000001' } });
-  const deliveryCall = calls.filter(call => call.operation === 'remote_send_message').at(-1);
-  assert.equal(JSON.parse(deliveryCall.args.message).op, 'push.read_delivery');
-  assert.equal(deliveryCall.args.sessionId, 'task-explicit');
-  await client.callTool({ name: 'android_ack_delivery', arguments: {
-    ...fixed, ...delivery, taskSessionId: 'task-explicit', request_id: 'delivery-ack-0000001',
-  } });
-  const ackCall = calls.filter(call => call.operation === 'remote_send_message').at(-1);
-  assert.equal(JSON.parse(ackCall.args.message).op, 'push.ack_delivery');
-  assert.equal(ackCall.args.sessionId, 'task-explicit');
-}
 
 async function checkSmsArguments(client, target, calls) {
   const params = { recipient: '+15550001', text: '测试短信' };
@@ -136,88 +132,6 @@ test('桥路由独立复核 bearer、回环、精确 Host/Origin 和账号代际
     assert.equal(status, expected);
   }
   await registration.close();
-});
-
-test('收件请求同进程超时和受理重试复用原任务且重启显式恢复只查询', async () => {
-  const calls = []; let creates = 0; let timeout = true;
-  const runtime = {
-    status() { return { connectedTargetDeviceId: 'phone', recoveryGeneration: 0 }; },
-    async discoverToolWorkspaces() { return { workspaces: [{ backend: 'harness', workspaceId: 'phone-capabilities' }] }; },
-    async runSessionTool(operation, args) {
-      calls.push({ operation, args });
-      if (operation === 'remote_create_session') return { status: 'accepted', sessionId: `task-${++creates}` };
-      if (operation === 'remote_send_message') return { status: 'accepted' };
-      if (operation === 'remote_wait_sessions' && timeout) { timeout = false; throw new Error('WAIT_TIMEOUT'); }
-      if (operation === 'remote_read_session') return { status: 'running', records: [] };
-      return {};
-    },
-  };
-  const authority = { snapshot: () => 'epoch' };
-  const bridge = new PhoneMcpBridge(runtime, authority);
-  const args = { hostId: 'phone', backend: 'harness', workspaceId: 'phone-capabilities', request_id: 'delivery-retry-00001',
-    deliveryId: `delivery_${'1'.repeat(32)}`, eventId: `push_${'2'.repeat(64)}`, payloadDigest: `sha256:${'3'.repeat(64)}`, acknowledge: false };
-  await assert.rejects(bridge.call('delivery', args), error => error.message === 'WAIT_TIMEOUT' && error.taskSessionId === 'task-1');
-  const retried = await bridge.call('delivery', args);
-  assert.equal(retried.taskSessionId, 'task-1');
-  assert.equal((await bridge.call('delivery', args)).taskSessionId, 'task-1');
-  assert.equal(creates, 1);
-  assert.equal(calls.filter(call => call.operation === 'remote_send_message').length, 1);
-  await assert.rejects(bridge.call('delivery', { ...args, payloadDigest: `sha256:${'4'.repeat(64)}` }), /REQUEST_ID_CONFLICT/u);
-  const restarted = new PhoneMcpBridge(runtime, authority);
-  const recovered = await restarted.call('delivery', { ...args, taskSessionId: 'task-1', resume: true });
-  assert.equal(recovered.taskSessionId, 'task-1');
-  assert.equal(creates, 1);
-  assert.equal(calls.filter(call => call.operation === 'remote_send_message').length, 1);
-});
-
-
-test('同任务新ACK真实发送且相同请求与冷进程恢复只查原结果', async () => {
-  const calls = []; const results = new Map(); let reads = 0; let acknowledgements = 0;
-  const fixed = { hostId: 'phone', backend: 'harness', workspaceId: 'phone-capabilities' };
-  const runtime = {
-    status() { return { connectedTargetDeviceId: 'phone', recoveryGeneration: 0 }; },
-    async discoverToolWorkspaces() { return { workspaces: [{ backend: 'harness', workspaceId: 'phone-capabilities' }] }; },
-    async runSessionTool(operation, args) {
-      calls.push({ operation, args });
-      if (operation === 'remote_create_session') return { status: 'accepted', sessionId: 'task-1' };
-      if (operation === 'remote_send_message') {
-        const request = JSON.parse(args.message);
-        if (request.op === 'push.read_delivery') reads++;
-        if (request.op === 'push.ack_delivery') acknowledgements++;
-        if (request.op === 'request.status') {
-          results.set(request.request_id, { request_id: request.request_id, taskSessionId: 'control-bus', state: 'completed', resultAvailable: false,
-            result: { request_id: request.args.targetRequestId, taskSessionId: 'task-1', state: 'accepted', execution: { status: 'succeeded' }, resultAvailable: false } });
-          return { status: 'accepted' };
-        }
-        results.set(request.request_id, { request_id: request.request_id, state: 'completed', resultAvailable: true,
-          result: { state: request.op === 'push.ack_delivery' ? 'consumed' : 'accepted' } });
-        return { status: 'accepted' };
-      }
-      if (operation === 'remote_read_session') return { status: 'idle', records: [...results.values()].map(result => ({ json: JSON.stringify({ event: {
-        type: 'assistant/message', data: { message: { content: [{ type: 'text', text: JSON.stringify(result) }] } },
-      } }) })) };
-      return {};
-    },
-  };
-  const authority = { snapshot: () => 'epoch' };
-  const bridge = new PhoneMcpBridge(runtime, authority);
-  const args = { ...fixed, request_id: 'delivery-read-closed01', deliveryId: `delivery_${'1'.repeat(32)}`,
-    eventId: `push_${'2'.repeat(64)}`, payloadDigest: `sha256:${'3'.repeat(64)}`, acknowledge: false };
-  const read = await bridge.call('delivery', args);
-  assert.equal(read.taskSessionId, 'task-1'); assert.equal(read.result.state, 'accepted');
-  const ackArgs = { ...args, taskSessionId: read.taskSessionId, request_id: 'delivery-ack-closed001', acknowledge: true };
-  const ack = await bridge.call('delivery', ackArgs);
-  assert.equal(ack.result.state, 'consumed'); assert.equal(reads, 1); assert.equal(acknowledgements, 1);
-  assert.equal(calls.filter(call => call.operation === 'remote_create_session').length, 1);
-  await bridge.call('delivery', ackArgs);
-  await assert.rejects(bridge.call('delivery', { ...ackArgs, acknowledge: false }), /REQUEST_ID_CONFLICT/u);
-  await assert.rejects(bridge.call('delivery', { ...ackArgs, hostId: 'another-phone' }), /PHONE_TARGET_NOT_CONNECTED|REQUEST_ID_CONFLICT/u);
-  const restarted = new PhoneMcpBridge(runtime, authority);
-  assert.equal((await restarted.call('delivery', { ...ackArgs, resume: true })).result.state, 'consumed');
-  await restarted.call('delivery', { ...ackArgs, request_id: 'delivery-unknown-0001', resume: true });
-  assert.equal(reads, 1); assert.equal(acknowledgements, 1);
-  assert.equal(calls.filter(call => call.operation === 'remote_send_message').length, 3);
-  await assert.rejects(restarted.call('delivery', { ...args, resume: true }), /TASK_SESSION_REQUIRED/u);
 });
 
 test('Stdio 保留桥返回的 409 授权失效错误码，不伪装成功或笼统覆盖错误', async () => {

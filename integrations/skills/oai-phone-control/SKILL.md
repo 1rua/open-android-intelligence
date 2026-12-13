@@ -1,6 +1,6 @@
 ---
 name: oai-phone-control
-description: Read, observe, and control Android phones under the DSH Remote architecture via either native DSH tools (remote_list_hosts, remote_list_workspaces, remote_create_session, remote_send_message, remote_wait_sessions, remote_read_session, remote_download_file) or the external Stdio MCP server (oai-android-mcp / android_* tools). Use whenever an agent needs to discover an Android phone, inspect phone capabilities, dump UI trees, capture SoM screenshots, tap/swipe/scroll/input/navigate/launch apps, query SMS/notifications/call logs, send SMS, read/ack proactive push deliveries, check request receipts, or configure/troubleshoot OAI phone control under ds-harness-remote.
+description: 指导智能体通过 DSH 原生工具或外部 Stdio MCP 发现并控制 Android 手机，读取能力和任务回执，查询短信、通知与通话，执行授权操作，发送短信，以及理解主动推送直发。
 ---
 
 # OAI Phone Control (DSH Remote 架构)
@@ -25,11 +25,11 @@ description: Read, observe, and control Android phones under the DSH Remote arch
 按当前 Agent 所在运行环境选择唯一入口：
 
 1. **入口 A：原生 DSH Agent（内置 `ds-harness-remote` 工具）**
-   直接调用 `remote_list_hosts`、`remote_list_workspaces`、`remote_create_session`、`remote_send_message`、`remote_wait_sessions`、`remote_read_session`、`remote_download_file`、`remote_interrupt_session`、`remote_get_operation`。
+   无需安装手机 MCP 插件，直接调用 `remote_list_hosts`、`remote_list_workspaces`、`remote_create_session`、`remote_send_message`、`remote_wait_sessions`、`remote_read_session`、`remote_download_file`、`remote_interrupt_session`、`remote_get_operation`。
 2. **入口 B：外部 Agent（Claude Code / Codex / OpenCode / Hermes ACP 等）**
    通过电脑上 DSH 进程内桥 + `oai-android-mcp` Stdio MCP Server 调用 `android_*` 工具（如 `android_list_devices`、`android_get_ui_tree`、`android_tap` 等）。
    - 外部 Agent **不得**读取或复制 Remote 账号 token/私钥。
-   - ACP 上游 `session/new` / `session/load` 强制使用 `mcpServers: []`，外部 Agent 必须在电脑原生 MCP 配置中挂载生成的 `mcpServers["oai-android"]`。
+   - ACP 上游 `session/new` 只接受空的 `mcpServers`，`session/load` 不接受此字段，外部 Agent 必须在电脑原生 MCP 配置中挂载生成的 `mcpServers["oai-android"]`。
 
 ---
 
@@ -118,12 +118,9 @@ description: Read, observe, and control Android phones under the DSH Remote arch
 - 只读模式拒绝发送。手动模式由手机用户确认。自动模式由手机策略、`SEND_SMS`、`READ_PHONE_STATE` 和发送端口裁决。发送结果未知时使用原请求和任务标识查询。
 - **等待手机人工确认**：返回 `state: "awaiting_confirmation"`（或会话投影为 `needs_user_input`）时，提示用户在手机悬浮确认浮窗点击确认；随后用 `android_request_result` 继续读取当前进程结果，或用 `android_request_status` 查询持久回执，或用 `android_cancel_request` 精确取消原请求。
 
-### 3.4 主动推送取件
+### 3.4 主动推送消息
 
-- **主动推送取件（`android_read_delivery` → `android_ack_delivery`）**：
-  - 推送到用户已选的固定 Agent 会话。使用消息中的 `deliveryId`、`eventId`、`payloadDigest` 调用 `android_read_delivery` 读取正文。首次读取由手机用户确认，将实际认证的来访 Client 绑定到该会话目标。
-  - 若 `android_read_delivery` 超时或结果未知，优先调用 `android_request_result`；若桥已重启，可传入原 `taskSessionId`、原 `request_id` 与 `resume: true` 做**只读恢复查询**（禁止换新 `request_id` 且 `resume: false` 盲目重发）。
-  - 事件被实际解析并消费后，由同一认证主体使用相同事件引用和**新 `request_id`** 调用 `android_ack_delivery`。ACK 与手机端该目标正文清理是同一次提交。
+手机按用户的推送开关、筛选范围和目标会话直接发送完整中文通知或短信。单条消息包含来源或发件人、可选通知标题、当地时间和数字时区偏移及完整正文。超出目标限制会明确记录失败，结果未知不会自动重发。收到消息后按用户指示处理内容，手机控制仍遵守本机授权与确认规则。
 
 ---
 
