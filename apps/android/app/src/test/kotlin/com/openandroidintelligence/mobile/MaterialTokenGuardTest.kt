@@ -47,6 +47,22 @@ class MaterialTokenGuardTest {
         )
     }
 
+    @Test fun detectsConvertedNativeColorArgumentsButAcceptsResolvedColorsAndChannelMasks() {
+        val findings = findingsIn(
+            """
+            fun paint(colors: Palette, pixels: Int) {
+                setTextColor(0xff8c1d18.toInt())
+                view.setBackgroundColor((0xff_12_34_56).toInt())
+                drawable.setColor(0xFF001122L.toInt())
+                view.setTextColor(colors.onSurface)
+                view.setBackgroundColor(pixels and 0x00ff0000)
+                consume(0xff8c1d18.toInt())
+            }
+            """,
+        )
+        assertEquals(listOf(2, 3, 4).map { "HARDCODED_COLOR" to it }, findings.map { it.rule to it.line })
+    }
+
     @Test fun detectsLiteralTypographyAndMotionFactoriesIncludingAliases() {
         assertEquals(
             listOf("HARDCODED_FONT_SIZE", "HARDCODED_MOTION", "HARDCODED_MOTION"),
@@ -241,6 +257,20 @@ class MaterialTokenGuardTest {
         )
     }
 
+    @Test fun detectsExplicitGraphicsLayerReceiverWithoutFlaggingIndependentZoom() {
+        val findings = findingsIn(
+            """
+            fun transform(pressed: Boolean, zoom: Float) {
+                Modifier.graphicsLayer { this.scaleX = if (pressed) 0.96f else 1f }
+                Modifier.graphicsLayer { this.scaleY = if (pressed) 0.98f else 1f }
+                Modifier.graphicsLayer { this.scaleX = zoom; this.scaleY = zoom }
+                Modifier.graphicsLayer { model.scaleX = if (pressed) 0.96f else 1f }
+            }
+            """,
+        )
+        assertEquals(listOf(2, 3).map { "PRESS_SCALE" to it }, findings.map { it.rule to it.line })
+    }
+
     @Test fun detectsClickableLayoutUsedAsAControlButAcceptsOfficialControls() {
         assertEquals(
             listOf("HAND_DRAWN_CONTROL"),
@@ -257,6 +287,25 @@ class MaterialTokenGuardTest {
                 """,
             ),
         )
+    }
+
+    @Test fun detectsCustomSurfaceTabsAndLocalClickModifiersButAcceptsContainers() {
+        val findings = findingsIn(
+            """
+            fun actions(onTab: () -> Unit) {
+                Surface(modifier = Modifier.clickable(role = Role.Tab, onClick = onTab)) { Row { Text(label) } }
+                val m = Modifier.clickable(onClick = onTab)
+                Row(m) { Icon(vector, description) }
+                val p = m.padding(8.dp)
+                Row(modifier = p) { Text(label) }
+                Surface(onClick = onTab) { Text(label) }
+                Surface { Row(Modifier.clickable(onClick = onTab)) { Text(label) } }
+                Row(Modifier.padding(8.dp)) { Text(label) }
+                Box(Modifier.fillMaxSize().clickable(onClick = onDismiss)) { DialogContent() }
+            }
+            """,
+        )
+        assertEquals(listOf(2, 4, 6, 8).map { "HAND_DRAWN_CONTROL" to it }, findings.map { it.rule to it.line })
     }
 
     @Test fun flagsNullClickIndicationButAcceptsNullClickLabel() {

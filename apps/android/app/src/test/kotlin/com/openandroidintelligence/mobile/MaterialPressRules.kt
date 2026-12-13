@@ -9,6 +9,8 @@ import org.jetbrains.kotlin.psi.KtExpression
 import org.jetbrains.kotlin.psi.KtLambdaExpression
 import org.jetbrains.kotlin.psi.KtNameReferenceExpression
 import org.jetbrains.kotlin.psi.KtNamedFunction
+import org.jetbrains.kotlin.psi.KtQualifiedExpression
+import org.jetbrains.kotlin.psi.KtThisExpression
 import org.jetbrains.kotlin.psi.KtWhenConditionIsPattern
 import org.jetbrains.kotlin.psi.KtWhenEntry
 import org.jetbrains.kotlin.psi.KtWhenExpression
@@ -22,12 +24,17 @@ internal fun findPressScales(source: MaterialSourceFile): List<MaterialViolation
 
 private fun MaterialSourceFile.scaleValues(call: KtCallExpression): List<KtExpression> {
     val assignments = call.lambdaArguments.flatMap { it.elements<KtBinaryExpression>() }.filter {
-        it.operationToken == KtTokens.EQ && nameOf(it.left) in SCALE_AXES
+        it.operationToken == KtTokens.EQ && isLayerScale(it.left)
     }.mapNotNull { it.right }
     val named = SCALE_AXES.mapNotNull(call::namedArgument)
     val positional = if (callName(call) == "scale") listOfNotNull(call.positionalArgument(0), call.positionalArgument(1))
         else emptyList()
     return assignments + named + positional
+}
+
+private fun MaterialSourceFile.isLayerScale(target: KtExpression?): Boolean = when (target) {
+    is KtQualifiedExpression -> target.receiverExpression is KtThisExpression && nameOf(target.selectorExpression) in SCALE_AXES
+    else -> nameOf(target) in SCALE_AXES
 }
 
 private fun MaterialSourceFile.usesPressInput(expression: KtExpression): Boolean =

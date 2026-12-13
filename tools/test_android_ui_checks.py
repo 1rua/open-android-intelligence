@@ -69,3 +69,14 @@ def test_channel_specific_ui_is_included_in_the_check():
         assert all(channel + variant in sources for variant in ("Debug", "Release"))
     assert {"main", "debug", "release"} <= set(sources)
     assert "androidTest" not in sources
+
+
+def test_isolated_device_exercises_real_end_to_end_scenarios():
+    import yaml
+
+    jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/remote-client.yml").read_text(encoding="utf-8"))["jobs"]
+    emulator = next(step for step in jobs["android-accessibility"]["steps"] if "emulator-runner" in step.get("uses", ""))
+    commands = emulator["with"]["script"].splitlines()
+    install = next(i for i, command in enumerate(commands) if "adb install" in command)
+    run = next(i for i, command in enumerate(commands) if "OAI_E2E_LIVE=1" in command and "tools/e2e" in command)
+    assert install < run

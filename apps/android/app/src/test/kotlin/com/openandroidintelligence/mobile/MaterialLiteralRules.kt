@@ -115,9 +115,17 @@ private fun literalColorArgument(source: MaterialSourceFile, call: KtCallExpress
             name in setOf("rgb", "argb", "parseColor", "valueOf") ->
             call.valueArguments.mapNotNull { it.getArgumentExpression() }.firstOrNull { it.isColorLiteral() }
         name in NATIVE_COLOR_FACTORIES ->
-            call.valueArguments.mapNotNull { it.getArgumentExpression() }.firstOrNull { it.isNumber() }
+            call.valueArguments.mapNotNull { it.getArgumentExpression() }.firstOrNull { it.isNativeColorLiteral() }
         else -> null
     }
+}
+
+private fun KtExpression.isNativeColorLiteral(): Boolean {
+    if (isNumber()) return true
+    val converted = KtPsiUtil.deparenthesize(this) as? KtQualifiedExpression ?: return false
+    val conversion = converted.selectorExpression as? KtCallExpression ?: return false
+    return conversion.calleeExpression?.text in INTEGER_CONVERSIONS &&
+        conversion.valueArguments.isEmpty() && converted.receiverExpression.isNumber()
 }
 
 private fun KtExpression.isColorLiteral() = isNumber() ||
@@ -156,7 +164,10 @@ private val THEME_MODULES = setOf("conversation-ui", "design-system")
 private val TEXT_METRICS = setOf("fontSize", "lineHeight", "letterSpacing")
 private val MOTION_FACTORIES = setOf("tween", "keyframes", "keyframesWithSpline")
 private val ARGB = Regex("""0[xX](?:[0-9a-fA-F]_*){8}[uUlL]*""")
-private val NATIVE_COLOR_FACTORIES = setOf("setBackgroundColor", "setTextColor", "android.graphics.drawable.ColorDrawable")
+private val INTEGER_CONVERSIONS = setOf("toInt", "toLong")
+private val NATIVE_COLOR_FACTORIES = setOf(
+    "setBackgroundColor", "setTextColor", "setColor", "android.graphics.drawable.ColorDrawable",
+)
 private val NATIVE_COLOR_ROLES = setOf("errorContainer", "onErrorContainer")
 private val CONCRETE_COLORS = setOf(
     "Black", "DarkGray", "Gray", "LightGray", "White", "Red", "Green", "Blue", "Yellow", "Cyan", "Magenta",

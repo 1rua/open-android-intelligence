@@ -5,6 +5,7 @@ import org.jetbrains.kotlin.psi.KtCallExpression
 import org.jetbrains.kotlin.psi.KtConstantExpression
 import org.jetbrains.kotlin.psi.KtExpression
 import org.jetbrains.kotlin.psi.KtIfExpression
+import org.jetbrains.kotlin.psi.KtLambdaExpression
 import org.jetbrains.kotlin.psi.KtNameReferenceExpression
 import org.jetbrains.kotlin.psi.KtPsiUtil
 import org.jetbrains.kotlin.psi.KtQualifiedExpression
@@ -13,24 +14,38 @@ import org.jetbrains.kotlin.psi.KtWhenExpression
 internal fun findHandDrawnControls(source: MaterialSourceFile): List<MaterialViolation> =
     source.calls.filter { source.callName(it) in LAYOUTS }.mapNotNull { layout ->
         val modifier = layout.namedArgument("modifier") ?: layout.positionalArgument(0) ?: return@mapNotNull null
-        val action = source.modifierAction(modifier) ?: return@mapNotNull null
-        if (!source.buildsControlFromLayout(layout, modifier, action)) return@mapNotNull null
+        val modifiers = source.modifierCalls(modifier)
+        val action = source.modifierAction(modifiers) ?: return@mapNotNull null
+        if (!source.buildsControlFromLayout(layout, modifiers, action)) return@mapNotNull null
         source.finding("HAND_DRAWN_CONTROL", layout, action.summary())
     }
 
-private fun MaterialSourceFile.modifierAction(modifier: KtExpression): KtCallExpression? {
-    val calls = modifier.elements<KtCallExpression>().toList() + listOfNotNull(modifier as? KtCallExpression)
+private fun MaterialSourceFile.modifierCalls(modifier: KtExpression): List<KtCallExpression> {
+    // 只沿修饰符接收者追溯变量，避免将内容中的子控件归到外层布局。
+    val calls = mutableListOf<KtCallExpression>()
+    val visited = mutableSetOf<KtExpression>()
+    var current = KtPsiUtil.deparenthesize(modifier)
+    while (current != null && current !is KtLambdaExpression && visited.add(current)) {
+        calls.addAll(current.elements<KtCallExpression>())
+        val receiver = generateSequence(current) { (it as? KtQualifiedExpression)?.receiverExpression }.last()
+        val reference = receiver as? KtNameReferenceExpression ?: break
+        current = KtPsiUtil.deparenthesize(initializerOf(reference))
+    }
+    return calls
+}
+
+private fun MaterialSourceFile.modifierAction(calls: List<KtCallExpression>): KtCallExpression? {
     return calls.firstOrNull { callName(it) in CLICK_MODIFIERS } ?: calls.firstOrNull {
         callName(it) == "detectTapGestures" && it.namedArgument("onTap") != null
     }
 }
 
 private fun MaterialSourceFile.buildsControlFromLayout(
-    layout: KtCallExpression, modifier: KtExpression, action: KtCallExpression,
+    layout: KtCallExpression, calls: List<KtCallExpression>, action: KtCallExpression,
 ): Boolean {
     val role = (action.namedArgument("role") as? KtQualifiedExpression)?.selectorExpression
     if (nameOf(role) in CONTROL_ROLES) return true
-    val modifiers = modifier.elements<KtCallExpression>().map(::callName)
+    val modifiers = calls.map(::callName)
     if (modifiers.any { it in SHAPE_MODIFIERS } && modifiers.any { it in CONTAINER_STYLE }) return true
     return layout.lambdaArguments.any { lambda ->
         lambda.elements<KtCallExpression>().any { callName(it) in CONTROL_CONTENT }
@@ -125,7 +140,7 @@ internal fun KtCallExpression.positionalArgument(index: Int): KtExpression? =
 internal val CLICK_MODIFIERS = setOf(
     "clickable", "combinedClickable", "bouncyClickable", "selectable", "toggleable", "triStateToggleable",
 )
-private val LAYOUTS = setOf("Box", "BoxWithConstraints", "Row", "Column", "FlowRow", "FlowColumn")
+private val LAYOUTS = setOf("Box", "BoxWithConstraints", "Row", "Column", "FlowRow", "FlowColumn", "Surface")
 private val CONTROL_ROLES = setOf("Button", "Tab", "Checkbox", "RadioButton", "Switch", "DropdownList")
 private val SHAPE_MODIFIERS = setOf("clip", "clipToBounds")
 private val CONTAINER_STYLE = setOf("background", "border")
