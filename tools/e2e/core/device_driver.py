@@ -436,6 +436,14 @@ class AdbAndroidDriver:
         target_user = self.get_current_user_id() if user_id is None else user_id
         return self._resolve_launcher_activity_for_user(package, target_user)
 
+    def _launcher_components(self, package: str, activity: str | None, user_id: int | None) -> list[str]:
+        """默认入口跟随当前图标，调用方指定其它组件时优先启动该组件。"""
+        resolved = self._resolve_launcher_activity_for_user(package, user_id)
+        requested = self._format_component(package, activity) if activity else None
+        aliases = (resolved, requested) if activity == DEFAULT_APP_ACTIVITY else (requested, resolved)
+        components = (*aliases, self._format_component(package, ".MainActivity"))
+        return list(dict.fromkeys(component for component in components if component))
+
     def start_app(
         self,
         package: str = DEFAULT_APP_PACKAGE,
@@ -457,20 +465,7 @@ class AdbAndroidDriver:
                 timeout=self.command_timeout,
             )
 
-        resolved = self._resolve_launcher_activity_for_user(package, target_user)
-        candidates: list[str] = []
-        if not activity or activity == DEFAULT_APP_ACTIVITY:
-            if resolved:
-                candidates.append(resolved)
-            if activity:
-                candidates.append(self._format_component(package, activity))
-        else:
-            candidates.append(self._format_component(package, activity))
-            if resolved:
-                candidates.append(resolved)
-        candidates.append(self._format_component(package, ".MainActivity"))
-        candidates = list(dict.fromkeys(candidates))
-
+        candidates = self._launcher_components(package, activity, target_user)
         start_timeout = max(self.command_timeout, 25.0)
         errors: list[str] = []
         for component in candidates:
@@ -495,15 +490,7 @@ class AdbAndroidDriver:
             errors.append(f"{component}: {combined or f'code={proc.returncode}'}")
 
         monkey_proc = self._run(
-            [
-                "shell",
-                "monkey",
-                "-p",
-                package,
-                "-c",
-                "android.intent.category.LAUNCHER",
-                "1",
-            ],
+            ["shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1"],
             check=False,
             timeout=start_timeout,
         )
