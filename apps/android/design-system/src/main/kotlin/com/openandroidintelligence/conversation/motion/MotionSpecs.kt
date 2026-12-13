@@ -1,8 +1,7 @@
 package com.openandroidintelligence.conversation.motion
 
 import androidx.compose.animation.core.AnimationVector
-import androidx.compose.animation.core.FastOutLinearInEasing
-import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.SpringSpec
@@ -29,9 +28,9 @@ object MotionSpecs {
     const val StaggerStep = 40
     const val StaggerMax = 240
     val LinearOutSlowInEasing = androidx.compose.animation.core.LinearOutSlowInEasing
-    val EmphasizedEasing = FastOutSlowInEasing
-    val EmphasizedDecelerateEasing = LinearOutSlowInEasing
-    val EmphasizedAccelerateEasing = FastOutLinearInEasing
+    val EmphasizedEasing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+    val EmphasizedDecelerateEasing = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1f)
+    val EmphasizedAccelerateEasing = CubicBezierEasing(0.3f, 0f, 0.8f, 0.15f)
 
     // 待旧按压控件退役后移除这两个兼容值。
     const val PressScaleDefault = 0.97f

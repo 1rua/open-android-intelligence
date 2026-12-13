@@ -280,7 +280,7 @@ private fun rememberPrimaryActionStyle(
     val isStop = mode == UnifiedComposerPrimaryMode.STOP
     val width by animateDpAsState(
         targetValue = if (isStop) StopActionWidth else Dimensions.ComposerPrimaryAction,
-        animationSpec = MotionSpecs.spatialFast(reduced),
+        animationSpec = MotionSpecs.morph(reduced),
         label = "unified-primary-width",
     )
     val cornerPercent by animateFloatAsState(

@@ -163,6 +163,8 @@ class AccessibilityGateInstrumentedTest {
             }
         }
 
+        compose.enableAccessibilityChecks()
+        compose.onNodeWithTag("onboarding-welcome-start").assertAccessibleControl(Role.Button)
         assertWelcomeTextContrast()
         compose.runOnIdle { darkTheme.value = true }
         assertWelcomeTextContrast()

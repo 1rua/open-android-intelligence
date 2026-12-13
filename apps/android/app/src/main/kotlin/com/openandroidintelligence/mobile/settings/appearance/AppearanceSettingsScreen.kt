@@ -277,11 +277,11 @@ private fun PaletteOption(
             Box(Modifier.size(12.dp).background(colors.tertiary, CircleShape))
         }
         Column(Modifier.weight(1f)) {
-            Text(palette.label, style = MaterialTheme.typography.titleSmall)
+            Text(stringResource(palette.labelRes), style = MaterialTheme.typography.titleSmall)
             if (showIconMatch && palette == ThemePalette.EMBER) {
                 Text("图标同款", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
             }
-            Text(palette.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(stringResource(palette.descriptionRes), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         RadioButton(selected = selected, onClick = null, enabled = enabled)
     }

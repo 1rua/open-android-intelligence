@@ -19,7 +19,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
+import com.openandroidintelligence.design.components.PrimaryAction
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -213,9 +213,8 @@ fun WelcomeScreen(
                 ),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Button(
+            PrimaryAction(
                 onClick = onStart,
-                shape = MaterialTheme.shapes.medium,
                 modifier = Modifier
                     .widthIn(max = Dimensions.FormWidth)
                     .fillMaxWidth()

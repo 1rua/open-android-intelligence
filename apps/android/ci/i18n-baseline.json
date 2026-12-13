@@ -2,8 +2,8 @@
   "$schema": "i18n-baseline-v1",
   "version": 1,
   "summary": {
-    "total_entries": 1525,
-    "unique_texts": 1264
+    "total_entries": 1513,
+    "unique_texts": 1252
   },
   "entries": [
     {
@@ -8145,90 +8145,6 @@
       "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/state/WorkbenchController.kt",
       "line": 5927,
       "text": "已创建新对话",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1218",
-      "file": "apps/android/design-system/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt",
-      "line": 38,
-      "text": "炽橙",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1219",
-      "file": "apps/android/design-system/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt",
-      "line": 38,
-      "text": "OAI 标志性品牌橙色，与应用图标同款配色",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1220",
-      "file": "apps/android/design-system/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt",
-      "line": 41,
-      "text": "靛蓝",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1221",
-      "file": "apps/android/design-system/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt",
-      "line": 41,
-      "text": "沉稳的蓝紫，适合长时间阅读",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1222",
-      "file": "apps/android/design-system/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt",
-      "line": 44,
-      "text": "青碧",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1223",
-      "file": "apps/android/design-system/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt",
-      "line": 44,
-      "text": "清透的青蓝，界面更轻盈",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1224",
-      "file": "apps/android/design-system/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt",
-      "line": 47,
-      "text": "紫罗兰",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1225",
-      "file": "apps/android/design-system/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt",
-      "line": 47,
-      "text": "鲜明的紫罗兰，强调动作更醒目",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1226",
-      "file": "apps/android/design-system/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt",
-      "line": 50,
-      "text": "暖橙",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1227",
-      "file": "apps/android/design-system/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt",
-      "line": 50,
-      "text": "温暖的琥珀橙，消息氛围更亲切",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1228",
-      "file": "apps/android/design-system/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt",
-      "line": 53,
-      "text": "石墨",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1229",
-      "file": "apps/android/design-system/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt",
-      "line": 53,
-      "text": "近乎中性的单色，最安静克制",
       "action": "PENDING_MIGRATION"
     },
     {

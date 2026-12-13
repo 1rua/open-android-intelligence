@@ -195,7 +195,7 @@ fun M3MorphingButton(
         val targetWidth = if (morphed) morphedWidth else restingWidth
         val animatedWidth by animateDpAsState(
             targetValue = targetWidth,
-            animationSpec = MotionSpecs.spatialFast(reduced),
+            animationSpec = MotionSpecs.morph(reduced),
             label = "m3-morphing-button-width",
         )
         Modifier.width(animatedWidth.coerceAtLeast(Dimensions.MinimumTouchTarget))

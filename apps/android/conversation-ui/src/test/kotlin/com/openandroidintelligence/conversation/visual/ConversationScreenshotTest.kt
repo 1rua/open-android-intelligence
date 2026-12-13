@@ -8,9 +8,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import com.openandroidintelligence.design.components.PrimaryAction
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -24,6 +22,8 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertWidthIsEqualTo
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
@@ -68,7 +68,6 @@ class ConversationScreenshotTest {
 
     private lateinit var contentView: View
 
-    @OptIn(ExperimentalMaterial3ExpressiveApi::class)
     @Test
     fun lightSettingsAndExpressiveButtonHaveTwoStates() {
         var actions = 0
@@ -78,8 +77,7 @@ class ConversationScreenshotTest {
                 SettingsNavigationItem("外观与动效", onClick = {})
                 SettingsSwitchItem("系统动态取色", checked = false, onCheckedChange = {})
             }
-            Button(
-                shapes = ButtonDefaults.shapes(),
+            PrimaryAction(
                 onClick = { actions++ },
                 modifier = Modifier.testTag(EXPRESSIVE_ACTION),
             ) { Text(stringResource(UiR.string.conv_action_send)) }
@@ -145,6 +143,27 @@ class ConversationScreenshotTest {
             }
         }
         compose.onNodeWithTag(SCREENSHOT_SURFACE).assertWidthIsEqualTo(width)
+    }
+
+    @Test fun cardContainersClipTheirContentAtRestAndWhenExpanded() {
+        val open = androidx.compose.runtime.mutableStateOf(false)
+        mountSurface(width = 360.dp) {
+            val color = androidx.compose.material3.MaterialTheme.colorScheme.primaryContainer
+            com.openandroidintelligence.conversation.components.M3ExpressiveCard(
+                containerColor = color,
+            ) { Text("普通卡片", Modifier.padding(16.dp)) }
+            com.openandroidintelligence.conversation.components.M3ExpandableExpressiveCard(
+                expanded = open.value,
+                onExpandedChange = { open.value = it },
+                containerColor = color,
+                header = { Text("详情", Modifier.padding(16.dp)) },
+                expandedContent = { Text("展开内容", Modifier.padding(16.dp)) },
+            )
+        }
+        captureScreenshot(drawSurface(), "cards-resting")
+        compose.onNodeWithText("详情").performClick()
+        compose.onNodeWithText("展开内容").assertIsDisplayed()
+        captureScreenshot(drawSurface(), "cards-expanded")
     }
 
     private fun captureRestingAndPressed(name: String, actionTag: String, actionCount: () -> Int) {

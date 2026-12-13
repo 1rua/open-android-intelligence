@@ -79,7 +79,7 @@ const val TEXT_TRUNCATION_MARKER = "\n\n…[内容已截断]…\n\n"
 private const val SENDER_USER = "user"
 
 private const val THEME_SYSTEM = "SYSTEM"
-private const val DEFAULT_PALETTE = "INDIGO"
+private const val DEFAULT_PALETTE = "EMBER"
 private const val APPROVAL_WAITING = "WAITING"
 private const val APPROVAL_TEXT_ONLY = "TEXT_ONLY"
 private const val APPROVAL_SUBMITTING_PREFIX = "SUBMITTING:"

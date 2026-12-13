@@ -19,7 +19,7 @@ import kotlin.math.roundToInt
 class ThemeContrastTest {
 
     private val allSchemes = ThemePalette.entries.flatMap { palette ->
-        listOf(palette.label to palette.lightScheme(), palette.label + "-dark" to palette.darkScheme())
+        listOf(palette.name to palette.lightScheme(), palette.name + "-dark" to palette.darkScheme())
     }
 
     @Test
@@ -69,12 +69,12 @@ class ThemeContrastTest {
         ThemePalette.entries.forEach { palette ->
             val light = palette.lightScheme()
             val dark = palette.darkScheme()
-            assertTones(palette.label, surfaces(light), listOf(98, 100, 96, 94, 92, 90, 98, 87))
-            assertTones(palette.label, surfaces(dark), listOf(6, 4, 10, 12, 17, 22, 24, 6))
-            assertTones(palette.label, neutralRoles(light), listOf(98, 10, 10, 90, 30, 20, 95, 80, 50, 80))
-            assertTones(palette.label, neutralRoles(dark), listOf(6, 90, 90, 30, 80, 90, 20, 40, 60, 30))
-            accents(light).forEach { assertTones(palette.label, it, listOf(40, 100, 90, 10)) }
-            accents(dark).forEach { assertTones(palette.label, it, listOf(80, 20, 30, 90)) }
+            assertTones(palette.name, surfaces(light), listOf(98, 100, 96, 94, 92, 90, 98, 87))
+            assertTones(palette.name, surfaces(dark), listOf(6, 4, 10, 12, 17, 22, 24, 6))
+            assertTones(palette.name, neutralRoles(light), listOf(98, 10, 10, 90, 30, 20, 95, 80, 50, 80))
+            assertTones(palette.name, neutralRoles(dark), listOf(6, 90, 90, 30, 80, 90, 20, 40, 60, 30))
+            accents(light).forEach { assertTones(palette.name, it, listOf(40, 100, 90, 10)) }
+            accents(dark).forEach { assertTones(palette.name, it, listOf(80, 20, 30, 90)) }
         }
     }
 
@@ -101,7 +101,7 @@ class ThemeContrastTest {
             val dark = palette.darkScheme()
             assertEquals(palette.name, fixedRoles(light), fixedRoles(dark))
             fixedRoles(light).forEachIndexed { index, roles ->
-                assertTones(palette.label, roles, listOf(90, 80, 10, 30))
+                assertTones(palette.name, roles, listOf(90, 80, 10, 30))
                 // 同一强调色阶的固定角色应与相同明度的容器及前景共用颜色。
                 assertEquals(accents(light)[index][2], roles[0])
                 assertEquals(accents(dark)[index][0], roles[1])
@@ -159,8 +159,8 @@ class ThemeContrastTest {
         assertStateContrast("浅色基准", LightAppStateColors)
         assertStateContrast("深色基准", DarkAppStateColors)
         ThemePalette.entries.forEach { palette ->
-            assertHarmonizedContrast(palette.label, palette.lightScheme(), dark = false)
-            assertHarmonizedContrast(palette.label, palette.darkScheme(), dark = true)
+            assertHarmonizedContrast(palette.name, palette.lightScheme(), dark = false)
+            assertHarmonizedContrast(palette.name, palette.darkScheme(), dark = true)
         }
     }
 
