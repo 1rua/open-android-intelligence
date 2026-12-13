@@ -25,7 +25,7 @@ internal fun findLiteralColors(source: MaterialSourceFile): List<MaterialViolati
         source.isColorType(expression.receiverExpression) && source.nameOf(expression.selectorExpression) in CONCRETE_COLORS
     }.map { source.finding("HARDCODED_COLOR", it) }
     val native = source.file.elements<KtConstantExpression>().filter { literal ->
-        ARGB.matches(literal.text) && source.isNativeColorRole(literal)
+        source.isNativeColorRole(literal)
     }.map { source.finding("HARDCODED_COLOR", it) }
     return constructors + constants + native
 }
@@ -35,22 +35,24 @@ private fun MaterialSourceFile.isColorType(expression: KtExpression?): Boolean =
         (expression !is KtQualifiedExpression || isUiQualifier(expression.receiverExpression))
 
 private fun MaterialSourceFile.isNativeColorRole(literal: KtConstantExpression): Boolean {
+    val argb = ARGB.matches(literal.text)
     for (parent in literal.ancestors()) {
         when (parent) {
-            is KtBinaryExpression -> return parent.operationToken == KtTokens.EQ && isColorRole(nameOf(parent.left))
-            is KtValueArgument -> return isNativeColorArgument(parent)
-            is KtProperty -> return isColorRole(parent.name.orEmpty())
+            is KtBinaryExpression -> return argb && parent.operationToken == KtTokens.EQ && isColorRole(nameOf(parent.left))
+            is KtValueArgument -> return isNativeColorArgument(parent, argb)
+            is KtProperty -> return argb && isColorRole(parent.name.orEmpty())
             is KtCallExpression -> if (callName(parent) !in setOf("toInt", "toLong")) return false
         }
     }
     return false
 }
 
-private fun MaterialSourceFile.isNativeColorArgument(argument: KtValueArgument): Boolean {
-    if (isColorRole(argument.argumentName().orEmpty())) return true
+private fun MaterialSourceFile.isNativeColorArgument(argument: KtValueArgument, argb: Boolean): Boolean {
+    if (argb && isColorRole(argument.argumentName().orEmpty())) return true
     // 悬浮层构造参数均为颜色，仅在该调用内检查位置参数和 primary 等通用名称。
     val call = argument.parent.parent as? KtCallExpression ?: return false
-    return callName(call) == "PhoneControlOverlayColors" && isUiQualifier(call.qualifier())
+    return callName(call) == "PhoneControlOverlayColors" && isUiQualifier(call.qualifier()) &&
+        (argb || argument.getArgumentExpression()?.isNumericColorLiteral() == true)
 }
 
 private fun isColorRole(name: String) = name.endsWith("Color", ignoreCase = true) ||

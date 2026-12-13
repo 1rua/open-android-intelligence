@@ -77,10 +77,11 @@ class MaterialTokenGuardTest {
         val source = """
             val custom = PhoneControlOverlayColors($named)
             val fallback = PhoneControlOverlayColors($positional)
+            val signed = PhoneControlOverlayColors(primary = -1, onPrimary = 0)
             val palette = PhoneControlOverlayColors($resolved)
             val flags = Flags(primary = 0x00ff0000)
         """
-        val expected = listOf(1, 2).flatMap { line -> List(9) { "HARDCODED_COLOR" to line } }
+        val expected = listOf(1, 2).flatMap { line -> List(9) { "HARDCODED_COLOR" to line } } + List(2) { "HARDCODED_COLOR" to 3 }
         assertEquals(expected, findingsIn(source).map { it.rule to it.line })
     }
 
