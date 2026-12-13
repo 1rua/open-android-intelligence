@@ -38,12 +38,19 @@ private fun MaterialSourceFile.isNativeColorRole(literal: KtConstantExpression):
     for (parent in literal.ancestors()) {
         when (parent) {
             is KtBinaryExpression -> return parent.operationToken == KtTokens.EQ && isColorRole(nameOf(parent.left))
-            is KtValueArgument -> return isColorRole(parent.argumentName().orEmpty())
+            is KtValueArgument -> return isNativeColorArgument(parent)
             is KtProperty -> return isColorRole(parent.name.orEmpty())
             is KtCallExpression -> if (callName(parent) !in setOf("toInt", "toLong")) return false
         }
     }
     return false
+}
+
+private fun MaterialSourceFile.isNativeColorArgument(argument: KtValueArgument): Boolean {
+    if (isColorRole(argument.argumentName().orEmpty())) return true
+    // 悬浮层构造参数均为颜色，仅在该调用内检查位置参数和 primary 等通用名称。
+    val call = argument.parent.parent as? KtCallExpression ?: return false
+    return callName(call) == "PhoneControlOverlayColors" && isUiQualifier(call.qualifier())
 }
 
 private fun isColorRole(name: String) = name.endsWith("Color", ignoreCase = true) ||
@@ -109,18 +116,16 @@ private fun literalColorArgument(source: MaterialSourceFile, call: KtCallExpress
     val name = source.callName(call)
     val receiver = call.qualifier()
     return when {
-        name == "Color" && source.isUiQualifier(receiver) ->
-            call.valueArguments.mapNotNull { it.getArgumentExpression() }.firstOrNull { it.isNumber() }
+        name == "Color" && source.isUiQualifier(receiver) || name in NATIVE_COLOR_FACTORIES ->
+            call.valueArguments.mapNotNull { it.getArgumentExpression() }.firstOrNull { it.isNumericColorLiteral() }
         source.isColorType(receiver) &&
             name in setOf("rgb", "argb", "parseColor", "valueOf") ->
             call.valueArguments.mapNotNull { it.getArgumentExpression() }.firstOrNull { it.isColorLiteral() }
-        name in NATIVE_COLOR_FACTORIES ->
-            call.valueArguments.mapNotNull { it.getArgumentExpression() }.firstOrNull { it.isNativeColorLiteral() }
         else -> null
     }
 }
 
-private fun KtExpression.isNativeColorLiteral(): Boolean {
+private fun KtExpression.isNumericColorLiteral(): Boolean {
     if (isNumber()) return true
     val converted = KtPsiUtil.deparenthesize(this) as? KtQualifiedExpression ?: return false
     val conversion = converted.selectorExpression as? KtCallExpression ?: return false

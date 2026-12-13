@@ -47,20 +47,41 @@ class MaterialTokenGuardTest {
         )
     }
 
-    @Test fun detectsConvertedNativeColorArgumentsButAcceptsResolvedColorsAndChannelMasks() {
-        val findings = findingsIn(
-            """
+    @Test fun detectsConvertedColorArgumentsButAcceptsResolvedColorsAndChannelMasks() {
+        val source = """
             fun paint(colors: Palette, pixels: Int) {
                 setTextColor(0xff8c1d18.toInt())
                 view.setBackgroundColor((0xff_12_34_56).toInt())
                 drawable.setColor(0xFF001122L.toInt())
+                val fill = Color(0xff8c1d18.toInt())
+                val border = Color(0xff8c1d18.toLong())
+                val dynamic = Color(colors.onSurface.toLong())
+                val channel = Color((pixels and 0x00ff0000).toLong())
                 view.setTextColor(colors.onSurface)
                 view.setBackgroundColor(pixels and 0x00ff0000)
                 consume(0xff8c1d18.toInt())
             }
-            """,
+        """
+        assertEquals((2..6).map { "HARDCODED_COLOR" to it }, findingsIn(source).map { it.rule to it.line })
+    }
+
+    @Test fun detectsAllOverlayColorArgumentsWithoutTreatingOtherPrimaryValuesAsColors() {
+        val roles = listOf(
+            "surfaceContainerHigh", "onSurface", "onSurfaceVariant", "primary", "onPrimary",
+            "secondaryContainer", "onSecondaryContainer", "errorContainer", "onErrorContainer",
         )
-        assertEquals(listOf(2, 3, 4).map { "HARDCODED_COLOR" to it }, findings.map { it.rule to it.line })
+        val literal = "0xff8c1d18.toInt()"
+        val named = roles.joinToString { "$it = $literal" }
+        val positional = roles.joinToString { literal }
+        val resolved = roles.joinToString { "colors.$it" }
+        val source = """
+            val custom = PhoneControlOverlayColors($named)
+            val fallback = PhoneControlOverlayColors($positional)
+            val palette = PhoneControlOverlayColors($resolved)
+            val flags = Flags(primary = 0x00ff0000)
+        """
+        val expected = listOf(1, 2).flatMap { line -> List(9) { "HARDCODED_COLOR" to line } }
+        assertEquals(expected, findingsIn(source).map { it.rule to it.line })
     }
 
     @Test fun detectsLiteralTypographyAndMotionFactoriesIncludingAliases() {
@@ -242,19 +263,17 @@ class MaterialTokenGuardTest {
     }
 
     @Test fun flagsPressScaleButAcceptsUnrelatedLayoutScale() {
-        assertEquals(
-            listOf("PRESS_SCALE"),
-            rulesIn(
-                """
-                fun scaleOnPress(source: MutableInteractionSource) {
-                    val pushed by source.collectIsPressedAsState()
-                    val factor by animateFloatAsState(if (pushed) 0.96f else 1f)
-                    val motion = Modifier.graphicsLayer { scaleX = factor; scaleY = factor }
-                    val zoom = Modifier.graphicsLayer { scaleX = 1.25f; scaleY = 1.25f }
-                }
-                """,
-            ),
-        )
+        val source = """
+            fun scaleOnPress(source: MutableInteractionSource, pressed: Boolean, zoom: Float) {
+                val pushed by source.collectIsPressedAsState()
+                val factor by animateFloatAsState(if (pushed) 0.96f else 1f)
+                val motion = Modifier.graphicsLayer { scaleX = factor; scaleY = factor }
+                Modifier.scale(scale = if (pressed) 0.96f else 1f)
+                Modifier.scale(scale = zoom)
+                Modifier.graphicsLayer { scaleX = 1.25f; scaleY = 1.25f }
+            }
+        """
+        assertEquals(listOf(4, 5).map { "PRESS_SCALE" to it }, findingsIn(source).map { it.rule to it.line })
     }
 
     @Test fun detectsExplicitGraphicsLayerReceiverWithoutFlaggingIndependentZoom() {

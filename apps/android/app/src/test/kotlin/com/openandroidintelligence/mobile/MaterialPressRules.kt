@@ -27,9 +27,10 @@ private fun MaterialSourceFile.scaleValues(call: KtCallExpression): List<KtExpre
         it.operationToken == KtTokens.EQ && isLayerScale(it.left)
     }.mapNotNull { it.right }
     val named = SCALE_AXES.mapNotNull(call::namedArgument)
-    val positional = if (callName(call) == "scale") listOfNotNull(call.positionalArgument(0), call.positionalArgument(1))
-        else emptyList()
-    return assignments + named + positional
+    val factors = if (callName(call) == "scale") {
+        listOfNotNull(call.namedArgument("scale"), call.positionalArgument(0), call.positionalArgument(1))
+    } else emptyList()
+    return assignments + named + factors
 }
 
 private fun MaterialSourceFile.isLayerScale(target: KtExpression?): Boolean = when (target) {
