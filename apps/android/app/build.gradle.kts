@@ -15,7 +15,6 @@ import org.gradle.api.tasks.TaskAction
 
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
@@ -155,7 +154,7 @@ abstract class StageBundledPlugins : DefaultTask() {
     }
 }
 
-val stageBundledPlugins by tasks.registering(StageBundledPlugins::class) {
+val stageBundledPlugins = tasks.register<StageBundledPlugins>("stageBundledPlugins") {
     bundleRequired.set(requireBundledPlugins)
     pluginIds.set(bundledPlugins.joinToString(",") { "${it.name}=${it.pluginId}" })
     bundledPluginsDirectory.get().takeIf(String::isNotBlank)?.let { signedPackages.set(file(it)) }
@@ -298,7 +297,7 @@ android {
     }
     if (providers.gradleProperty("oai.testPerformance").orElse("false").get().toBooleanStrict()) {
         // 性能实验才注册公开的 Robolectric 统计插件，普通门禁不额外开启其统计器。
-        sourceSets.getByName("test").resources.srcDir("src/testPerformance/resources")
+        sourceSets.getByName("test").resources.directories.add("src/testPerformance/resources")
     }
 }
 
@@ -390,7 +389,7 @@ dependencies {
     runtimeOnly(project(":notification-host"))
     runtimeOnly(project(":device-primitives"))
 
-    implementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    implementation(platform(libs.compose.bom))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")
@@ -415,10 +414,10 @@ dependencies {
     testImplementation("androidx.test:core:1.6.1")
     // Compose 界面语义测试：禁用态条目的点击门控只在组件层保证，
     // 需要在界面层用语义树验证「点了没反应」。
-    testImplementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    testImplementation(platform(libs.compose.bom))
     testImplementation("androidx.compose.ui:ui-test-junit4")
     testImplementation("androidx.compose.ui:ui-test-manifest")
-    androidTestImplementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    androidTestImplementation(platform(libs.compose.bom))
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")

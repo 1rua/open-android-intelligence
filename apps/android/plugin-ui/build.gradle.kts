@@ -1,6 +1,5 @@
 plugins {
     id("com.android.library")
-    id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
@@ -24,7 +23,7 @@ dependencies {
     // 只读复用 conversation-ui 的 SettingsComponents 与 Dimensions/AppRadius 设计令牌。
     implementation(project(":conversation-ui"))
 
-    implementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    implementation(platform(libs.compose.bom))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.foundation:foundation")

@@ -1,6 +1,5 @@
 plugins {
     id("com.android.library")
-    id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
@@ -37,7 +36,7 @@ dependencies {
     // 时间线渲染直接读取领域类型（TimelineEntry / TimelineAttachment / ApprovalChoice）：
     // conversation-ui 对 conversation-domain 是 implementation，不会传递到本模块。
     implementation(project(":conversation-domain"))
-    implementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    implementation(platform(libs.compose.bom))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.foundation:foundation")

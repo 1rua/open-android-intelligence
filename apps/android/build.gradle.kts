@@ -1,9 +1,8 @@
 plugins {
     base
-    id("com.android.application") version "8.9.2" apply false
-    id("com.android.library") version "8.9.2" apply false
-    id("org.jetbrains.kotlin.android") version "2.1.20" apply false
-    id("org.jetbrains.kotlin.plugin.compose") version "2.1.20" apply false
+    id("com.android.application") version "9.5.3" apply false
+    id("com.android.library") version "9.5.3" apply false
+    id("org.jetbrains.kotlin.plugin.compose") version "2.2.10" apply false
 }
 
 // Keep the userspace/no-VPN surface gate attached to the root check task so
@@ -61,7 +60,9 @@ subprojects {
         extensions.configure<com.android.build.api.dsl.ApplicationExtension> {
             // Native Android 16 Live Updates are guarded at runtime; targeting
             // Android 15 keeps the existing app behaviour on older devices.
-            compileSdk = 36
+            compileSdk {
+                version = release(37) { minorApiLevel = 1 }
+            }
             defaultConfig {
                 minSdk = 31
                 targetSdk = 35
@@ -95,7 +96,9 @@ subprojects {
     }
     plugins.withId("com.android.library") {
         extensions.configure<com.android.build.api.dsl.LibraryExtension> {
-            compileSdk = 35
+            compileSdk {
+                version = release(37) { minorApiLevel = 1 }
+            }
             defaultConfig {
                 minSdk = if (project.path in appAndroid12RuntimeLibraries) 31 else 34
                 // Without this a library test APK silently runs under the legacy
@@ -108,11 +111,6 @@ subprojects {
                 sourceCompatibility = JavaVersion.VERSION_17
                 targetCompatibility = JavaVersion.VERSION_17
             }
-        }
-    }
-    plugins.withId("org.jetbrains.kotlin.android") {
-        extensions.configure<org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtension> {
-            compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
         }
     }
 }

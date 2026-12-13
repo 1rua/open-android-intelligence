@@ -380,10 +380,7 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - uses: android-actions/setup-android@v3
-        with:
-          packages: platform-tools
-          log-accepted-android-sdk-licenses: false
+      - uses: ./.github/actions/android-sdk
 
       - name: 配置 Gradle 官方分发地址
         working-directory: apps/android

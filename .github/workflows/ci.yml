@@ -103,6 +103,8 @@ jobs:
           distribution: "temurin"
           java-version: "21"
 
+      - uses: ./.github/actions/android-sdk
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
         with:

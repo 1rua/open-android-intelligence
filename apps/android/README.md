@@ -104,12 +104,12 @@ cd apps/android
 ./gradlew --no-daemon check
 ```
 
-The source scaffold currently declares Gradle 8.12, AGP 8.9.2, Kotlin 2.1.20,
-app compile SDK 36, target SDK 35 and min SDK 31. Only Android libraries in the
-Full/Play app runtime dependency closure declare min SDK 31; standalone and
-historical modules keep their separate baseline. Library modules retain compile
-SDK 35. Builds and CI use JDK 21; app bytecode remains Java 17. API 36 Robolectric
-tests require JDK 21. The Gradle wrapper JAR is included; the Android SDK and
+当前使用 Gradle 9.6.0、AGP 9.5.3、内建 Kotlin 与 Compose 编译插件 2.2.10、Compose BOM 2026.12.00。
+应用和库使用编译 SDK 37.1 与构建工具 36.0.0。Full 和 Play 的目标版本为 35，
+应用及其运行依赖的最低版本为 31，其余模块沿用既有最低版本。构建与 CI 使用 JDK 21，
+应用字节码目标为 Java 17。Robolectric API 36 测试要求 JDK 21。
+
+The Gradle wrapper JAR is included; the Android SDK and
 native AAR are external. Actual build results
 are recorded separately from controller approval under `MVP-DEP-ANDROID` and
 `MVP-DEP-TSNET`; the historical dependency evidence needs renewal.

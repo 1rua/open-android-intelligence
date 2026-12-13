@@ -8,6 +8,44 @@ from ci_planning_test_support import REPO_ROOT
 from ci_planning_test_support import impact as impact
 
 
+def _android_sdk_packages(steps):
+    import yaml
+
+    sdk_steps = []
+    for step in steps:
+        if step.get("if"):
+            continue
+        if step.get("uses") == "./.github/actions/android-sdk":
+            action = REPO_ROOT / ".github/actions/android-sdk/action.yml"
+            sdk_steps.extend(yaml.safe_load(action.read_text(encoding="utf-8"))["runs"]["steps"])
+        else:
+            sdk_steps.append(step)
+    return {
+        package
+        for step in sdk_steps
+        if not step.get("if") and step.get("uses", "").startswith("android-actions/setup-android@")
+        for package in step.get("with", {}).get("packages", "").split()
+    }
+
+
+@pytest.mark.parametrize(("workflow", "job"), [
+    (".github/actions/android-lane/action.yml", None),
+    (".github/workflows/remote-client.yml", "android-preflight"),
+    (".github/workflows/ci.yml", "android"),
+    (".github/workflows/android-apk.yml", "apk"),
+    (".github/workflows/dev-release.yml", "build-and-publish"),
+    (".github/workflows/release.yml", "build-stable-apk"),
+])
+def test_android_build_prepares_required_sdk_before_gradle(workflow, job):
+    import yaml
+
+    config = yaml.safe_load((REPO_ROOT / workflow).read_text(encoding="utf-8"))
+    steps = config["jobs"][job]["steps"] if job else config["runs"]["steps"]
+    build = next(i for i, step in enumerate(steps) if "./gradlew" in step.get("run", ""))
+    packages = _android_sdk_packages(steps[:build])
+    assert {"platform-tools", "platforms;android-37.1", "build-tools;36.0.0"} <= packages
+
+
 def test_ci_workflow_gates_each_lane_on_its_own_output():
     import yaml
 
@@ -232,7 +270,7 @@ def test_remote_ci_prepares_real_jvm_in_the_same_job_before_original_probe():
     run = next(i for i, step in enumerate(action_steps) if "phone-mcp-interop.ts" in step.get("run", ""))
     assert setup < run
     assert any(step.get("with", {}).get("java-version") == "21" for step in action_steps[:run])
-    assert any(step.get("uses", "").startswith("android-actions/setup-android@") for step in action_steps[:run])
+    assert "platform-tools" in _android_sdk_packages(action_steps[:run])
     scripts = json.loads((REPO_ROOT / "package.json").read_text())["scripts"]
     assert scripts["test:phone-mcp"] == "npm run test:phone-mcp:unit && npm run test:phone-mcp:interop"
     assert "media-source.test.mjs" in scripts["test:remote"]

@@ -114,20 +114,20 @@ class SharedTransitionsAndPredictiveBackTest {
         val from = Rect(0f, 0f, 100f, 100f)
         val to = Rect(20f, 20f, 220f, 220f)
 
-        val expressive = MotionSpecs.boundsTransform(reduced = false, expressive = true).transform(from, to)
+        val expressive = MotionSpecs.boundsTransform(reduced = false, expressive = true).createAnimationSpec(from, to)
         assertTrue(expressive is SpringSpec<Rect>)
         val expressiveSpring = expressive as SpringSpec<Rect>
         assertEquals(MotionSpecs.ExpressiveSpatialDefaultSpring.dampingRatio, expressiveSpring.dampingRatio, 0.0001f)
         assertEquals(MotionSpecs.ExpressiveSpatialDefaultSpring.stiffness, expressiveSpring.stiffness, 0.0001f)
         assertEquals(Rect.VisibilityThreshold, expressiveSpring.visibilityThreshold)
 
-        val standard = MotionSpecs.boundsTransform(reduced = false, expressive = false).transform(from, to)
+        val standard = MotionSpecs.boundsTransform(reduced = false, expressive = false).createAnimationSpec(from, to)
         assertTrue(standard is SpringSpec<Rect>)
         val standardSpring = standard as SpringSpec<Rect>
         assertEquals(MotionSpecs.SpatialDefaultSpring.dampingRatio, standardSpring.dampingRatio, 0.0001f)
         assertEquals(MotionSpecs.SpatialDefaultSpring.stiffness, standardSpring.stiffness, 0.0001f)
 
-        val reduced = MotionSpecs.boundsTransform(reduced = true, expressive = true).transform(from, to)
+        val reduced = MotionSpecs.boundsTransform(reduced = true, expressive = true).createAnimationSpec(from, to)
         assertTrue(reduced is SnapSpec<Rect>)
     }
 

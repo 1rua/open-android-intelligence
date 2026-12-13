@@ -16,6 +16,7 @@ import android.media.projection.MediaProjectionManager
 import android.os.Handler
 import android.os.Build
 import android.os.Looper
+import android.util.Log
 import android.view.WindowManager
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Semaphore
@@ -156,17 +157,7 @@ class MediaProjectionRuntime(
     override fun createAuthorizationIntent(): Intent? = projectionManager?.createScreenCaptureIntent()
 
     override fun openSession(resultCode: Int, resultData: Intent?): ProjectionDisplaySession? {
-        val manager = projectionManager ?: return null
-        if (resultData == null) return null
-        val projection = try {
-            // 前置条件：宿主已启动 foregroundServiceType="mediaProjection"
-            // 的前台服务；缺失时系统抛 SecurityException，这里折返 null。
-            manager.getMediaProjection(resultCode, resultData)
-        } catch (_: SecurityException) {
-            return null
-        } catch (_: IllegalStateException) {
-            return null
-        }
+        val projection = acquireProjection(resultCode, resultData) ?: return null
         val screen = realScreenSize() ?: run {
             runCatching { projection.stop() }
             return null
@@ -182,6 +173,22 @@ class MediaProjectionRuntime(
             session
         } catch (_: RuntimeException) {
             session.close()
+            null
+        }
+    }
+
+    private fun acquireProjection(resultCode: Int, resultData: Intent?): MediaProjection? {
+        val manager = projectionManager ?: return null
+        if (resultData == null) return null
+        return try {
+            // 前置条件：宿主已启动 foregroundServiceType="mediaProjection"
+            // 的前台服务；缺失时系统抛 SecurityException，这里折返 null。
+            manager.getMediaProjection(resultCode, resultData)
+        } catch (denied: SecurityException) {
+            Log.w("MediaProjectionRuntime", "系统拒绝投屏请求", denied)
+            null
+        } catch (unavailable: IllegalStateException) {
+            Log.w("MediaProjectionRuntime", "投屏会话不可用", unavailable)
             null
         }
     }
