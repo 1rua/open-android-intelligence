@@ -8,6 +8,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.test.core.app.ApplicationProvider
@@ -264,27 +265,20 @@ class RemoteWorkspaceUiDecouplingTest {
             withTimeout(10_000) {
                 runtime.restoreSessionIfAvailable().join()
                 runtime.selectAgent(initialAgent).join()
-                assertEquals(AgentConnectionPhase.CONNECTED, runtime.agentConnection.value.phase)
             }
         }
+        assertEquals(AgentConnectionPhase.CONNECTED, runtime.agentConnection.value.phase)
         val initialController = runtime.controller.value
 
-        compose.setContent {
-            OpenAndroidIntelligenceTheme(darkTheme = false, dynamicColor = false) {
-                RemoteConnectionSettingsScreen(
-                    runtime = runtime,
-                    presentation = SettingsPresentation.SCREEN,
-                    onBack = {},
-                    onOpenDiagnostics = {},
-                )
-            }
-        }
+        showConnectionSettings()
         val host1 = compose.onNodeWithTag("remote-host-item:host-1")
         val host2 = compose.onNodeWithTag("remote-host-item:host-2")
         val harness = compose.onNodeWithTag("remote-agent-item:harness")
         val codex = compose.onNodeWithTag("remote-agent-item:codex")
-        host1.assertIsSelected()
-        harness.assertExists()
+        val group = hasAnyAncestor(SemanticsMatcher.keyIsDefined(SemanticsProperties.SelectableGroup))
+        host1.assertIsSelected().assert(group)
+        harness.assertExists().assert(group)
+        compose.onNodeWithTag("remote-refresh-hosts").assert(!group)
         assertNoWorkspacePicker()
         try {
             host2.performScrollTo().performClick()
@@ -307,7 +301,7 @@ class RemoteWorkspaceUiDecouplingTest {
         assertEquals(true, initialController?.state?.value?.isOnline)
         compose.onAllNodesWithTag("remote-agent-item:codex").assertCountEquals(1)
         harness.assertDoesNotExist()
-        codex.assertTextContains("Codex")
+        codex.assertTextContains("Codex").assert(group)
         compose.onNodeWithText("工作站 · Codex").assertDoesNotExist()
         codex.performScrollTo().performClick()
         compose.waitUntil(5_000) {
@@ -316,6 +310,12 @@ class RemoteWorkspaceUiDecouplingTest {
                 runtime.agentConnection.value.phase == AgentConnectionPhase.CONNECTED
         }
         assertNull(runtime.agentConnection.value.errorCode)
+    }
+
+    private fun showConnectionSettings() = compose.setContent {
+        OpenAndroidIntelligenceTheme(darkTheme = false, dynamicColor = false) {
+            RemoteConnectionSettingsScreen(runtime, SettingsPresentation.SCREEN, onBack = {}, onOpenDiagnostics = {})
+        }
     }
 
     private fun assertNoWorkspacePicker() {

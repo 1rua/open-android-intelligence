@@ -17,6 +17,8 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -30,7 +32,6 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
-import com.openandroidintelligence.conversation.theme.LocalWindowMaxWidth
 import com.openandroidintelligence.conversation.theme.ThemePalette
 import com.openandroidintelligence.mobile.AppearanceSettings
 import com.openandroidintelligence.mobile.SettingsPresentation
@@ -151,6 +152,63 @@ class AppearanceSettingsScreenTest {
     }
 
     @Test
+    @Config(qualifiers = "zh-rCN-w420dp-h1200dp-160dpi")
+    fun groupedPresetsExposeSingleSelectionAndIndependentTargets() {
+        var appearance by mutableStateOf(AppearanceSettings(dynamicColor = false))
+        var calls = 0
+        compose.setContent {
+            MaterialTheme {
+                AppearanceSettingsScreen(
+                    uiState = SettingsUiState(appearance = appearance),
+                    presentation = SettingsPresentation.SCREEN, onBack = {},
+                    onSetTheme = {}, onSetDynamicColor = {}, onSetDynamicIconColor = {},
+                    onSetReduceMotion = {}, onStreamingHapticFeedbackChange = {},
+                    onSetPalette = { palette ->
+                        calls++
+                        appearance = appearance.copy(palette = palette)
+                    },
+                )
+            }
+        }
+        val radio = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton)
+        val first = compose.onNodeWithText("炽橙").assert(radio).assertIsSelected()
+        val second = compose.onNodeWithText("靛蓝").assert(radio)
+        val start = first.fetchSemanticsNode().touchBoundsInRoot
+        val next = second.fetchSemanticsNode().touchBoundsInRoot
+        assertTrue(start.height >= 48f && next.height >= 48f)
+        assertEquals("分组色板之间应保留官方间隔", 2f, next.top - start.bottom, 0.5f)
+        second.performClick().assertIsSelected()
+        compose.runOnIdle { assertEquals(1, calls) }
+    }
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w400dp-h1700dp-160dpi")
+    fun groupedMotionAndHapticSwitchesUpdateOnceAndAnnounceTheirState() {
+        var settings by mutableStateOf(AppearanceSettings())
+        var calls = 0
+        compose.setContent {
+            MaterialTheme {
+                AppearanceSettingsScreen(
+                    uiState = SettingsUiState(appearance = settings),
+                    presentation = SettingsPresentation.SCREEN,
+                    onBack = {}, onSetTheme = {}, onSetDynamicColor = {}, onSetDynamicIconColor = {}, onSetPalette = {},
+                    onSetReduceMotion = { calls++; settings = settings.copy(reduceMotion = it) },
+                    onStreamingHapticFeedbackChange = { calls++; settings = settings.copy(streamingHapticFeedback = it) },
+                )
+            }
+        }
+        val switch = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Switch)
+        val reduce = compose.onNodeWithText("减少动画").performScrollTo().assert(switch).assertIsOff()
+        val haptic = compose.onNodeWithText("震动反馈").performScrollTo().assert(switch).assertIsOff()
+        val first = reduce.fetchSemanticsNode().touchBoundsInRoot
+        val second = haptic.fetchSemanticsNode().touchBoundsInRoot
+        assertEquals("两行开关需保留官方分组间隔", 2f, second.top - first.bottom, 0.5f)
+        reduce.performClick().assertIsOn()
+        haptic.performClick().assertIsOn()
+        compose.runOnIdle { assertEquals(2, calls) }
+    }
+
+    @Test
     fun failedSaveIsVisibleAndDoesNotChangeSelectedTheme() {
         compose.setContent {
             MaterialTheme {
@@ -204,9 +262,10 @@ class AppearanceSettingsScreenTest {
     }
 
     @Test
+    @Config(qualifiers = "w420dp-h800dp-160dpi")
     fun screenModeDegradesThemeSelectorToRadioButtonsWhenLandscapeSafeInsetsShrinkContent() {
         compose.setContent {
-            CompositionLocalProvider(LocalWindowMaxWidth provides 420.dp) {
+            Box(Modifier.size(420.dp, 700.dp)) {
                 MaterialTheme {
                     SettingsPageColumn(contentPadding = PaddingValues(horizontal = 72.dp)) {
                         AppearanceEditorContent(
@@ -217,7 +276,6 @@ class AppearanceSettingsScreenTest {
                             onSetPalette = {},
                             onSetReduceMotion = {},
                             onStreamingHapticFeedbackChange = {},
-                            presentation = SettingsPresentation.SCREEN,
                         )
                     }
                 }

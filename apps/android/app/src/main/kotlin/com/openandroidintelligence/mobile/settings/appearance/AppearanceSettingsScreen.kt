@@ -5,35 +5,30 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
+import com.openandroidintelligence.conversation.components.SettingsSegmentedList
+import com.openandroidintelligence.conversation.components.SettingsSwitchItem
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.ThemePalette
 import com.openandroidintelligence.conversation.theme.supportsDynamicColor
@@ -71,7 +66,6 @@ internal fun AppearanceSettingsScreen(
                 onSetPalette = onSetPalette,
                 onSetReduceMotion = onSetReduceMotion,
                 onStreamingHapticFeedbackChange = onStreamingHapticFeedbackChange,
-                presentation = presentation,
             )
         }
     }
@@ -91,116 +85,159 @@ internal fun AppearanceEditorContent(
     onStreamingHapticFeedbackChange: ((Boolean) -> Unit)? = null,
     showAdvanced: Boolean = true,
     allowPaletteWhileDynamic: Boolean = false,
-    presentation: SettingsPresentation? = null,
 ) {
     require(
         !showAdvanced ||
             (onSetDynamicIconColor != null && onSetReduceMotion != null && onStreamingHapticFeedbackChange != null),
     )
-    var failures by remember { mutableStateOf(emptySet<String>()) }
-    fun save(control: String, action: () -> Unit) {
-        try {
-            action()
-            failures = failures - control
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            failures = failures + control
-        }
-    }
-    val surfaceColor = MaterialTheme.colorScheme.surface
-    val isDark = remember(surfaceColor) { surfaceColor.luminance() < 0.5f }
-
+    val feedback = remember { AppearanceFeedback() }
     Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceMedium)) {
         SectionLabel(stringResource(UiR.string.settings_section_theme_mode))
         SettingsSectionCard {
             ThemeSelector(
                 selected = settings.theme,
                 onboarding = !showAdvanced,
-                presentation = presentation,
-            ) { theme -> save("theme") { onSetTheme(theme) } }
-            if ("theme" in failures) AppearanceSaveFailure()
+            ) { theme -> feedback.save("theme") { onSetTheme(theme) } }
+            if ("theme" in feedback.failures) AppearanceSaveFailure()
         }
         SectionLabel(stringResource(UiR.string.settings_section_theme_color))
-        SettingsSectionCard {
-            // 引导以前只在支持动态色的设备上显示开关；设置页保留原有入口。
-            if (showAdvanced || supportsDynamicColor()) {
-                AppearanceSwitch(
+        // 引导以前只在支持动态色的设备上显示开关。设置页保留原有入口。
+        if (showAdvanced || supportsDynamicColor()) {
+            SettingsSegmentedList(1) {
+                SettingsSwitchItem(
                     headline = stringResource(UiR.string.settings_color_dynamic),
-                    // 引导页用短句，设置页给出完整规则，避免两处措辞不一致。
                     supporting = if (showAdvanced) "主题色由壁纸提取；关闭后使用预设色板" else "从当前壁纸提取配色",
                     checked = settings.dynamicColor,
-                    onCheckedChange = { value -> save("color") { onSetDynamicColor(value) } },
+                    onCheckedChange = { value -> feedback.save("color") { onSetDynamicColor(value) } },
                 )
-                if ("color" in failures) AppearanceSaveFailure()
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             }
-            if (!showAdvanced) {
-                Text("色彩主题", style = MaterialTheme.typography.titleSmall)
-                if (settings.dynamicColor) {
-                    Text("（已启用动态取色）", style = MaterialTheme.typography.bodySmall)
-                }
-            }
-            Column(Modifier.selectableGroup()) {
-                ThemePalette.entries.forEach { palette ->
-                    PaletteOption(
-                        palette = palette,
-                        isDark = isDark,
-                        showIconMatch = !showAdvanced,
-                        selected = !settings.dynamicColor && settings.palette == palette,
-                        enabled = !settings.dynamicColor || allowPaletteWhileDynamic,
-                        onSelect = { save("palette") { onSetPalette(palette) } },
-                    )
-                }
-            }
-            if ("palette" in failures) AppearanceSaveFailure()
-            Text(
-                text = if (settings.dynamicColor && allowPaletteWhileDynamic) {
-                    "已开启动态取色；选用预设色板将关闭动态取色。"
-                } else if (settings.dynamicColor) {
-                    "已开启动态取色；关闭开关后可选预设色板。"
-                } else {
-                    "使用预设色板；开启后将改用壁纸配色。"
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(vertical = Dimensions.SpaceSmall),
+            if ("color" in feedback.failures) AppearanceSaveFailure()
+        }
+        PaletteGroup(settings, showAdvanced, allowPaletteWhileDynamic, feedback, onSetPalette)
+        if (showAdvanced) {
+            AppearanceExtras(
+                settings, feedback, checkNotNull(onSetDynamicIconColor),
+                checkNotNull(onSetReduceMotion), checkNotNull(onStreamingHapticFeedbackChange),
             )
         }
-        if (showAdvanced) {
-            SectionLabel("桌面图标")
-            SettingsSectionCard {
-                AppearanceSwitch(
-                    headline = "图标动态取色",
-                    supporting = "跟随桌面主题配色，需在系统桌面开启主题图标",
-                    checked = settings.dynamicIconColor,
-                    onCheckedChange = { value -> save("icon") { checkNotNull(onSetDynamicIconColor)(value) } },
-                )
-                if ("icon" in failures) AppearanceSaveFailure()
-            }
-            SectionLabel("动效与无障碍")
-            SettingsSectionCard {
-                AppearanceSwitch(
-                    headline = "减少动画",
-                    supporting = "减少滑动与缩放过渡；遵循系统动效设置",
-                    checked = settings.reduceMotion,
-                    onCheckedChange = { value -> save("motion") { checkNotNull(onSetReduceMotion)(value) } },
-                )
-                if ("motion" in failures) AppearanceSaveFailure()
-                AppearanceSwitch(
-                    headline = stringResource(UiR.string.settings_streaming_haptic_feedback),
-                    supporting = stringResource(UiR.string.settings_streaming_haptic_feedback_description),
-                    checked = settings.streamingHapticFeedback,
-                    onCheckedChange = { value ->
-                        save("streamingHapticFeedback") {
-                            checkNotNull(onStreamingHapticFeedbackChange)(value)
-                        }
-                    },
-                )
-                if ("streamingHapticFeedback" in failures) AppearanceSaveFailure()
-            }
+    }
+}
+
+@Stable
+private class AppearanceFeedback {
+    var failures by mutableStateOf(emptySet<String>())
+        private set
+
+    fun save(control: String, action: () -> Unit) {
+        try {
+            action()
+            failures = failures - control
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: IllegalStateException) {
+            failed(control, failure)
+        } catch (failure: SecurityException) {
+            failed(control, failure)
+        } catch (failure: IllegalArgumentException) {
+            failed(control, failure)
         }
     }
+
+    private fun failed(control: String, cause: RuntimeException) {
+        android.util.Log.w("Appearance", "外观偏好保存失败 $control", cause)
+        failures = failures + control
+    }
+}
+
+@Composable
+private fun PaletteGroup(
+    settings: AppearanceSettings,
+    showAdvanced: Boolean,
+    allowPaletteWhileDynamic: Boolean,
+    feedback: AppearanceFeedback,
+    onSetPalette: (ThemePalette) -> Unit,
+) {
+    val surfaceColor = MaterialTheme.colorScheme.surface
+    val isDark = remember(surfaceColor) { surfaceColor.luminance() < 0.5f }
+
+    Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
+        if (!showAdvanced) {
+            Text("色彩主题", style = MaterialTheme.typography.titleSmall)
+            if (settings.dynamicColor) {
+                Text("（已启用动态取色）", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        Column(
+            modifier = Modifier.selectableGroup(),
+            verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
+        ) {
+            ThemePalette.entries.forEachIndexed { index, palette ->
+                PaletteOption(
+                    index = index,
+                    palette = palette,
+                    isDark = isDark,
+                    showIconMatch = !showAdvanced,
+                    selected = !settings.dynamicColor && settings.palette == palette,
+                    enabled = !settings.dynamicColor || allowPaletteWhileDynamic,
+                    onSelect = { feedback.save("palette") { onSetPalette(palette) } },
+                )
+            }
+        }
+        if ("palette" in feedback.failures) AppearanceSaveFailure()
+        Text(
+            text = if (settings.dynamicColor && allowPaletteWhileDynamic) {
+                "已开启动态取色；选用预设色板将关闭动态取色。"
+            } else if (settings.dynamicColor) {
+                "已开启动态取色；关闭开关后可选预设色板。"
+            } else {
+                "使用预设色板；开启后将改用壁纸配色。"
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(vertical = Dimensions.SpaceSmall),
+        )
+    }
+}
+
+@Composable
+private fun AppearanceExtras(
+    settings: AppearanceSettings,
+    feedback: AppearanceFeedback,
+    onSetDynamicIconColor: (Boolean) -> Unit,
+    onSetReduceMotion: (Boolean) -> Unit,
+    onStreamingHapticFeedbackChange: (Boolean) -> Unit,
+) {
+    SectionLabel("桌面图标")
+    SettingsSegmentedList(1) {
+        SettingsSwitchItem(
+            headline = "图标动态取色",
+            supporting = "跟随桌面主题配色，需在系统桌面开启主题图标",
+            checked = settings.dynamicIconColor,
+            onCheckedChange = { value -> feedback.save("icon") { onSetDynamicIconColor(value) } },
+        )
+    }
+    if ("icon" in feedback.failures) AppearanceSaveFailure()
+    SectionLabel("动效与无障碍")
+    SettingsSegmentedList(
+        {
+            SettingsSwitchItem(
+                headline = "减少动画",
+                supporting = "减少滑动与缩放过渡；遵循系统动效设置",
+                checked = settings.reduceMotion,
+                onCheckedChange = { value -> feedback.save("motion") { onSetReduceMotion(value) } },
+            )
+            if ("motion" in feedback.failures) AppearanceSaveFailure()
+        },
+        {
+            SettingsSwitchItem(
+                headline = stringResource(UiR.string.settings_streaming_haptic_feedback),
+                supporting = stringResource(UiR.string.settings_streaming_haptic_feedback_description),
+                checked = settings.streamingHapticFeedback,
+                onCheckedChange = { value -> feedback.save("streamingHapticFeedback") { onStreamingHapticFeedbackChange(value) } },
+            )
+            if ("streamingHapticFeedback" in feedback.failures) AppearanceSaveFailure()
+        },
+    )
 }
 
 @Composable
@@ -217,7 +254,6 @@ private fun AppearanceSaveFailure() {
 private fun ThemeSelector(
     selected: ThemePreference,
     onboarding: Boolean,
-    presentation: SettingsPresentation?,
     onSelect: (ThemePreference) -> Unit,
 ) {
     SettingsAdaptiveSingleChoiceSelector(
@@ -225,7 +261,6 @@ private fun ThemeSelector(
         selected = selected,
         labelOf = { themeLabel(it, onboarding) },
         onSelect = onSelect,
-        presentation = presentation,
     )
 }
 
@@ -236,24 +271,8 @@ private fun themeLabel(option: ThemePreference, onboarding: Boolean): String = w
 }
 
 @Composable
-private fun AppearanceSwitch(headline: String, supporting: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
-    Row(
-        modifier = Modifier.fillMaxWidth().heightIn(min = Dimensions.MinimumTouchTarget)
-            .toggleable(checked, role = Role.Switch, onValueChange = onCheckedChange)
-            .padding(vertical = Dimensions.SpaceSmall),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text(headline, style = MaterialTheme.typography.bodyLarge)
-            Text(supporting, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        Switch(checked = checked, onCheckedChange = null)
-    }
-}
-
-@Composable
 private fun PaletteOption(
+    index: Int,
     palette: ThemePalette,
     isDark: Boolean,
     showIconMatch: Boolean,
@@ -262,27 +281,26 @@ private fun PaletteOption(
     onSelect: () -> Unit,
 ) {
     val colors = remember(palette, isDark) { if (isDark) palette.darkScheme() else palette.lightScheme() }
-    Row(
-        modifier = Modifier.fillMaxWidth()
-            .heightIn(min = Dimensions.MinimumTouchTarget)
-            .selectable(selected = selected, enabled = enabled, role = Role.RadioButton, onClick = onSelect)
-            .then(if (enabled) Modifier else Modifier.alpha(0.6f))
-            .padding(vertical = Dimensions.SpaceSmall),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-    ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-            Box(Modifier.size(12.dp).background(colors.primary, CircleShape))
-            Box(Modifier.size(12.dp).background(colors.primaryContainer, CircleShape))
-            Box(Modifier.size(12.dp).background(colors.tertiary, CircleShape))
-        }
-        Column(Modifier.weight(1f)) {
-            Text(stringResource(palette.labelRes), style = MaterialTheme.typography.titleSmall)
-            if (showIconMatch && palette == ThemePalette.EMBER) {
-                Text("图标同款", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+    SegmentedListItem(
+        selected = selected,
+        enabled = enabled,
+        onClick = onSelect,
+        shapes = ListItemDefaults.segmentedShapes(index = index, count = ThemePalette.entries.size),
+        leadingContent = {
+            Row(horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny)) {
+                Box(Modifier.size(Dimensions.SpaceCompact).background(colors.primary, CircleShape))
+                Box(Modifier.size(Dimensions.SpaceCompact).background(colors.primaryContainer, CircleShape))
+                Box(Modifier.size(Dimensions.SpaceCompact).background(colors.tertiary, CircleShape))
             }
-            Text(stringResource(palette.descriptionRes), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        },
+        trailingContent = { RadioButton(selected = selected, onClick = null, enabled = enabled) },
+        supportingContent = { Text(stringResource(palette.descriptionRes)) },
+    ) {
+        Column {
+            Text(stringResource(palette.labelRes))
+            if (showIconMatch && palette == ThemePalette.EMBER) {
+                Text("图标同款", style = MaterialTheme.typography.labelSmall)
+            }
         }
-        RadioButton(selected = selected, onClick = null, enabled = enabled)
     }
 }

@@ -8,9 +8,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
@@ -71,6 +74,26 @@ class PushSettingsScreenTest {
         compose.onAllNodes(progress, useUnmergedTree = true).assertCountEquals(2)
         assertNoPushControls()
         assertEquals(0, directory.subscriptions.get())
+    }
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w320dp-h640dp-160dpi")
+    fun pushToggleAnnouncesWriteFailureAndOffersOneRetryAction() {
+        var calls = 0
+        compose.setContent {
+            MaterialTheme {
+                SmsPushSection(configuration.value, directory, saving = false, saveFailed = true,
+                    onConfigurationChange = { calls++; configuration.value = it },
+                )
+            }
+        }
+        val toggle = node("push-sms-enabled").assertIsOff()
+        toggle.assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Switch))
+        assertTrue(toggle.fetchSemanticsNode().touchBoundsInRoot.height >= 48f)
+        compose.onNodeWithText(label(UiR.string.settings_audit_failed))
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
+        toggle.performClick().assertIsOn()
+        compose.runOnIdle { assertEquals(1, calls) }
     }
 
     @Test fun anUnreadableJournalAfterWritingReplacesTheSwitchesWithUnavailable() {

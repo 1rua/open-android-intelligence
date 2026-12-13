@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.DrawerState
+import androidx.compose.ui.unit.Dp
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
@@ -28,7 +30,9 @@ import androidx.compose.ui.platform.testTag
 import com.openandroidintelligence.conversation.motion.FullscreenPredictiveSlideOverlay
 import com.openandroidintelligence.conversation.motion.rememberPredictiveOverlayBackController
 import com.openandroidintelligence.conversation.theme.Dimensions
-import com.openandroidintelligence.conversation.theme.LocalWindowMaxWidth
+import androidx.compose.runtime.mutableStateOf
+import com.openandroidintelligence.design.adaptive.currentAdaptiveLayout
+import com.openandroidintelligence.design.adaptive.LocalSettingsDetailHost
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
 import kotlinx.coroutines.launch
@@ -36,7 +40,7 @@ import kotlinx.coroutines.launch
 /**
  * 登录等非工作台页面的设置承载容器：
  * - 紧凑屏/手机端：使用全屏侧滑设置页面（从左向右滑入，translationX = -screenWidth -> 0；向左滑出，0 -> -screenWidth），覆盖全部宽度。
- * - 宽屏/平板端：侧边栏抽屉展示（320dp）。
+ * - 宽屏/平板端：分类在侧栏展示，进入子页后并排展示两栏。
  */
 @Composable
 internal fun PlatformSettingsDrawer(
@@ -83,7 +87,7 @@ internal fun PlatformSettingsDrawer(
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val windowMaxWidth = maxWidth
-        val expanded = windowMaxWidth >= Dimensions.ExpandedWindow
+        val expanded = currentAdaptiveLayout(maxWidth, maxHeight).supportsSideBySide
         val phoneOverlayController = rememberPredictiveOverlayBackController(
             overlayOpen = open,
             enabled = !expanded && open,
@@ -91,50 +95,13 @@ internal fun PlatformSettingsDrawer(
             onDismiss = onDismiss,
         )
 
-        CompositionLocalProvider(LocalWindowMaxWidth provides windowMaxWidth) {
+        val detail = remember { mutableStateOf(false) }
+        val update = remember { { visible: Boolean -> detail.value = visible } }
+        CompositionLocalProvider(LocalSettingsDetailHost provides if (expanded) update else null) {
             if (expanded) {
-                val drawer = rememberDrawerState(DrawerValue.Closed)
-                val scope = rememberCoroutineScope()
-                val currentDismiss by rememberUpdatedState(onDismiss)
-
-                LaunchedEffect(open, reduceMotion) {
-                    if (open) {
-                        if (reduceMotion) drawer.snapTo(DrawerValue.Open) else drawer.open()
-                    } else {
-                        if (reduceMotion) drawer.snapTo(DrawerValue.Closed) else drawer.close()
-                    }
-                }
-                LaunchedEffect(open) {
-                    if (!open) return@LaunchedEffect
-                    var wasOpeningOrOpen = false
-                    snapshotFlow { Triple(drawer.currentValue, drawer.targetValue, drawer.isAnimationRunning) }
-                        .collect { (current, target, animating) ->
-                            if (current == DrawerValue.Open || target == DrawerValue.Open) wasOpeningOrOpen = true
-                            if (wasOpeningOrOpen && current == DrawerValue.Closed && target == DrawerValue.Closed && !animating) {
-                                currentDismiss()
-                            }
-                        }
-                }
-
-                ModalNavigationDrawer(
-                    drawerState = drawer,
-                    gesturesEnabled = open,
-                    drawerContent = {
-                        ModalDrawerSheet(
-                            modifier = Modifier.width(Dimensions.DrawerWidth).testTag("platform-settings-drawer"),
-                            windowInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
-                                .only(WindowInsetsSides.Vertical + WindowInsetsSides.Start),
-                        ) {
-                            if (open || !drawer.isClosed || drawer.isAnimationRunning) {
-                                movableSettings(SettingsPresentation.SIDEBAR) {
-                                    scope.launch {
-                                        if (reduceMotion) drawer.snapTo(DrawerValue.Closed) else drawer.close()
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    content = content,
+                WideSettingsDrawer(
+                    open, onDismiss, reduceMotion, if (detail.value) windowMaxWidth else Dimensions.DrawerWidth,
+                    movableSettings, content,
                 )
             } else {
                 // 手机/紧凑端：全屏侧滑设置（同步驱动背景视差与手势预测性返回），不留侧栏缝隙或残留可见内容
@@ -148,5 +115,65 @@ internal fun PlatformSettingsDrawer(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun WideSettingsDrawer(
+    open: Boolean, onDismiss: () -> Unit, reduceMotion: Boolean, width: Dp,
+    movableSettings: @Composable (SettingsPresentation, () -> Unit) -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val drawer = rememberDrawerState(DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
+    SyncSettingsDrawer(drawer, open, reduceMotion, onDismiss)
+    ModalNavigationDrawer(
+        drawerState = drawer,
+        gesturesEnabled = open,
+        drawerContent = {
+            ModalDrawerSheet(
+                modifier = Modifier.width(width)
+                    .testTag("platform-settings-drawer"),
+                windowInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+                    .only(WindowInsetsSides.Vertical + WindowInsetsSides.Start),
+            ) {
+                if (open || !drawer.isClosed || drawer.isAnimationRunning) {
+                    movableSettings(SettingsPresentation.SIDEBAR) {
+                        scope.launch {
+                            if (reduceMotion) drawer.snapTo(DrawerValue.Closed) else drawer.close()
+                        }
+                    }
+                }
+            }
+        },
+        content = content,
+    )
+}
+
+@Composable
+private fun SyncSettingsDrawer(drawer: DrawerState, open: Boolean, reduceMotion: Boolean, onDismiss: () -> Unit) {
+    val currentDismiss by rememberUpdatedState(onDismiss)
+    LaunchedEffect(open, reduceMotion) {
+        when {
+            reduceMotion -> drawer.snapTo(if (open) DrawerValue.Open else DrawerValue.Closed)
+            open -> drawer.open()
+            else -> drawer.close()
+        }
+    }
+    ObserveDrawerDismissal(drawer, open) { currentDismiss() }
+}
+
+@Composable
+private fun ObserveDrawerDismissal(drawer: DrawerState, open: Boolean, currentDismiss: () -> Unit) {
+    LaunchedEffect(open) {
+        if (!open) return@LaunchedEffect
+        var wasOpeningOrOpen = false
+        snapshotFlow { Triple(drawer.currentValue, drawer.targetValue, drawer.isAnimationRunning) }
+            .collect { (current, target, animating) ->
+                if (current == DrawerValue.Open || target == DrawerValue.Open) wasOpeningOrOpen = true
+                if (wasOpeningOrOpen && current == DrawerValue.Closed && target == DrawerValue.Closed && !animating) {
+                    currentDismiss()
+                }
+            }
     }
 }

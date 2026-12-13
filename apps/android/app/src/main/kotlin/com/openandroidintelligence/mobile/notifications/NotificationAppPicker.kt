@@ -9,11 +9,9 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -31,21 +29,18 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -62,20 +57,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.RectangleShape
-import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
@@ -83,10 +73,9 @@ import androidx.core.graphics.drawable.toBitmap
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
 import com.openandroidintelligence.conversation.motion.AppTransitions
 import com.openandroidintelligence.conversation.motion.MotionSpecs
-import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
+import com.openandroidintelligence.design.components.AppLoadingIndicator
 import com.openandroidintelligence.mobile.SettingsPresentation
-import com.openandroidintelligence.mobile.settings.SettingsCardDivider
 import com.openandroidintelligence.mobile.settings.SettingsPillTextField
 import com.openandroidintelligence.mobile.settings.SettingsTonalPillButton
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
@@ -94,7 +83,6 @@ import com.openandroidintelligence.ui.design.isReduced
 import com.openandroidintelligence.ui.resources.R as UiR
 
 private const val PICKER_SCRIM_ALPHA = 0.24f
-private val PickerInlineToolbarMinWidth = 290.dp
 
 /** 从系统应用目录筛选，每次更改直接更新当前选择；开关采用平滑垂直过渡动画。 */
 @Composable
@@ -238,7 +226,7 @@ private fun PickerContent(view: PickerView, actions: PickerActions, query: Strin
         containerColor = containerColor,
         contentWindowInsets = if (sidebar) WindowInsets(0, 0, 0, 0) else WindowInsets.systemBars,
         topBar = { PickerTopBar(view, actions, sidebar, containerColor) },
-    ) { padding -> PickerList(view, actions, query, onSearch, padding, sidebar) }
+    ) { padding -> PickerList(view, actions, query, onSearch, padding) }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -273,7 +261,6 @@ private fun PickerList(
     query: String,
     onSearch: (String) -> Unit,
     padding: PaddingValues,
-    sidebar: Boolean,
 ) {
     LazyColumn(
         contentPadding = PaddingValues(top = Dimensions.SpaceSmall, bottom = Dimensions.SpaceLarge),
@@ -295,56 +282,36 @@ private fun PickerList(
                 modifier = Modifier.fillMaxWidth().testTag("notification-app-search"),
             )
         }
-        item(key = "notification-picker:toolbar") { PickerToolbarRow(view, actions, sidebar) }
+        item(key = "notification-picker:toolbar") { PickerToolbarRow(view, actions) }
         addPickerResults(view, actions)
     }
 }
 
+/** 优先让整组批量操作和计数并排，放不下时换行，再按实际剩余宽度拆分按钮。 */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PickerToolbarRow(view: PickerView, actions: PickerActions, sidebar: Boolean) {
-    val showBulkActions = view.loaded && !view.failed && view.filtered.isNotEmpty()
-    val viewportWidth = LocalConfiguration.current.screenWidthDp.dp
-    val maxWidth = minOf(viewportWidth, if (sidebar) Dimensions.DrawerWidth else Dimensions.ReadingWidth)
-    val availableWidth = (maxWidth - Dimensions.SpaceMedium * 2).coerceAtLeast(0.dp)
-    val compactToolbar = availableWidth < PickerInlineToolbarMinWidth * LocalDensity.current.fontScale
-    if (compactToolbar) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(vertical = Dimensions.SpaceCompact),
-            verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-        ) {
-            PickerSelectionCountText(view.selected.size, maxLines = Int.MAX_VALUE)
-            if (showBulkActions) PickerBulkActionPills(view, actions, Modifier.fillMaxWidth())
-        }
-    } else {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(vertical = Dimensions.SpaceCompact),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            PickerSelectionCountText(view.selected.size, maxLines = 1)
-            if (showBulkActions) PickerBulkActionPills(view, actions)
-        }
+private fun PickerToolbarRow(view: PickerView, actions: PickerActions) {
+    FlowRow(
+        modifier = Modifier.fillMaxWidth().padding(vertical = Dimensions.SpaceCompact),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = stringResource(UiR.string.capability_notification_select_apps, view.selected.size),
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (view.loaded && !view.failed && view.filtered.isNotEmpty()) PickerBulkActionPills(view, actions)
     }
-}
-
-@Composable
-private fun PickerSelectionCountText(count: Int, maxLines: Int) {
-    Text(
-        text = stringResource(UiR.string.capability_notification_select_apps, count),
-        style = MaterialTheme.typography.labelLarge,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        maxLines = maxLines,
-        overflow = if (maxLines == 1) TextOverflow.Ellipsis else TextOverflow.Clip,
-    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PickerBulkActionPills(view: PickerView, actions: PickerActions, modifier: Modifier = Modifier) {
+private fun PickerBulkActionPills(view: PickerView, actions: PickerActions) {
     val targets = remember(view.filtered) { view.filtered.mapTo(linkedSetOf()) { it.packageId } }
     val allSelected = view.selected.containsAll(targets)
     FlowRow(
-        modifier = modifier,
         horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
         verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
     ) {
@@ -378,7 +345,7 @@ private fun LazyListScope.addPickerResults(view: PickerView, actions: PickerActi
         }
         !view.loaded -> item(key = "notification-picker:loading") {
             SettingsSectionCard(contentPadding = PaddingValues(Dimensions.SpaceMedium)) {
-                CircularProgressIndicator(modifier = Modifier.size(Dimensions.Progress))
+                AppLoadingIndicator(modifier = Modifier.size(Dimensions.Progress))
             }
         }
         view.filtered.isEmpty() -> item(key = "notification-picker:empty") {
@@ -391,74 +358,46 @@ private fun LazyListScope.addPickerResults(view: PickerView, actions: PickerActi
             }
         }
         else -> {
-            val lastIndex = view.filtered.lastIndex
             itemsIndexed(view.filtered, key = { _, app -> app.packageId }) { index, app ->
-                PickerAppCardRow(app, index, lastIndex, view, actions)
+                PickerAppRow(app, index, view, actions)
             }
         }
     }
 }
 
-/** 保持 LazyColumn 懒加载的同时，按首/中/尾圆角拼接成统一圆角大卡片。 */
-private fun pickerItemCardShape(index: Int, lastIndex: Int): Shape = when {
-    lastIndex <= 0 -> RoundedCornerShape(AppRadius.Card)
-    index == 0 -> RoundedCornerShape(topStart = AppRadius.Card, topEnd = AppRadius.Card)
-    index == lastIndex -> RoundedCornerShape(bottomStart = AppRadius.Card, bottomEnd = AppRadius.Card)
-    else -> RectangleShape
-}
-
+/** 根据筛选后的实际顺序计算首尾圆角，整行只有一个复选操作。 */
 @Composable
-private fun PickerAppCardRow(
+private fun PickerAppRow(
     app: InstalledNotificationApp,
     index: Int,
-    lastIndex: Int,
     view: PickerView,
     actions: PickerActions,
 ) {
-    Surface(
-        shape = pickerItemCardShape(index, lastIndex),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(Modifier.fillMaxWidth()) {
-            if (index > 0) SettingsCardDivider(Modifier.padding(horizontal = Dimensions.SpaceMedium))
-            PickerAppRow(app, view, actions)
-        }
-    }
-}
-
-@Composable
-private fun PickerAppRow(app: InstalledNotificationApp, view: PickerView, actions: PickerActions) {
     val checked = app.packageId in view.selected
-    ListItem(
-        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-        headlineContent = {
-            Text(
-                text = app.label,
-                style = MaterialTheme.typography.bodyLarge,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+    val spacing = if (index > 0) Modifier.padding(top = ListItemDefaults.SegmentedGap) else Modifier
+    SegmentedListItem(
+        checked = checked,
+        enabled = view.enabled,
+        onCheckedChange = { selected ->
+            actions.select(if (selected) view.selected + app.packageId else view.selected - app.packageId)
         },
+        modifier = spacing.testTag("notification-app-${app.packageId}"),
+        shapes = ListItemDefaults.segmentedShapes(index, view.filtered.size),
+        leadingContent = { ApplicationIcon(app) },
+        trailingContent = { Checkbox(checked = checked, enabled = view.enabled, onCheckedChange = null) },
         supportingContent = {
             val description = if (app.packageId in view.installed) app.packageId
             else stringResource(UiR.string.capability_app_unavailable)
             Text(
                 text = description,
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
         },
-        leadingContent = { ApplicationIcon(app) },
-        trailingContent = { Checkbox(checked = checked, onCheckedChange = null) },
-        modifier = Modifier.testTag("notification-app-${app.packageId}")
-            .toggleable(checked, enabled = view.enabled, role = Role.Checkbox) { selected ->
-                actions.select(if (selected) view.selected + app.packageId else view.selected - app.packageId)
-            },
-    )
+    ) {
+        Text(text = app.label, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    }
 }
 
 @Composable

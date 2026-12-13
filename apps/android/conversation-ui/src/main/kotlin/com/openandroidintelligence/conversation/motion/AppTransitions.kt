@@ -132,13 +132,13 @@ object AppTransitions {
     fun navPopEnter(reduced: Boolean): EnterTransition = when {
         reduced -> fadeIn(MotionSpecs.fade(true))
         else -> slideInHorizontally(
-            animationSpec = MotionSpecs.spatialDefault(
+            animationSpec = MotionSpecs.effectsSlow(
                 reduced = false,
                 visibilityThreshold = IntOffset.VisibilityThreshold,
             ),
             initialOffsetX = { full -> -(full * ParallaxOffsetFraction).toInt() },
         ) + scaleIn(
-            animationSpec = MotionSpecs.spatialDefault(
+            animationSpec = MotionSpecs.effectsSlow(
                 reduced = false,
                 visibilityThreshold = ScaleVisibilityThreshold,
             ),

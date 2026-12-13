@@ -1,8 +1,6 @@
 package com.openandroidintelligence.conversation.components
 
-import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,18 +12,20 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.ListItemShapes
 import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.LocalRippleConfiguration
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ProvideTextStyle
-import androidx.compose.material3.Surface
+import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -38,16 +38,13 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
-import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 
-private class BooleanLatch(var latched: Boolean = false)
+private val LocalSegmentShapes = staticCompositionLocalOf<ListItemShapes?> { null }
 
-// 同一条目也被会话抽屉、附件库复用，仅在设置分组内启用新样式。
-private val LocalSettingsItemMorphing = staticCompositionLocalOf { false }
-
-private val SettingsSectionCardShape = RoundedCornerShape(AppRadius.Card)
 private val SettingsSectionCardDefaultPadding = PaddingValues(
     horizontal = Dimensions.SpaceMedium,
     vertical = Dimensions.SpaceSmall,
@@ -65,13 +62,31 @@ enum class SettingsTone {
     DANGER,
 }
 
-/**
- * 设置类「分组大卡片」。
- *
- * 一个业务分组 = 一张卡：背景走 `surfaceContainer`（强调组可用 `surfaceContainerHigh`），
- * 圆角统一 24dp，内部按 8dp 栅格排布。这是 Android 官方设置页的容器层级表达，
- * 取代之前散落的、各自 14dp 圆角的临时 Surface。
- */
+/** 动态条目由官方形状工厂按实际索引和总数决定首尾圆角。 */
+@Composable
+fun SettingsSegmentedList(
+    count: Int,
+    modifier: Modifier = Modifier,
+    item: @Composable (Int) -> Unit,
+) {
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
+    ) {
+        repeat(count) { index ->
+            val shapes = ListItemDefaults.segmentedShapes(index, count)
+            CompositionLocalProvider(LocalSegmentShapes provides shapes) { item(index) }
+        }
+    }
+}
+
+/** 固定行也通过同一分组布局呈现，避免在页面重复维护总数和索引。 */
+@Composable
+fun SettingsSegmentedList(vararg rows: @Composable () -> Unit) {
+    SettingsSegmentedList(rows.size) { index -> rows[index]() }
+}
+
+/** 卡片承载表单、提示和自定义布局，成组列表独立使用 [SettingsSegmentedList]。 */
 @Composable
 fun SettingsSectionCard(
     modifier: Modifier = Modifier,
@@ -79,15 +94,11 @@ fun SettingsSectionCard(
     contentPadding: PaddingValues = SettingsSectionCardDefaultPadding,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    Surface(
-        shape = SettingsSectionCardShape,
-        color = containerColor,
-        contentColor = MaterialTheme.colorScheme.onSurface,
+    Card(
         modifier = modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = containerColor),
     ) {
-        CompositionLocalProvider(LocalSettingsItemMorphing provides true) {
-            Column(modifier = Modifier.padding(contentPadding), content = content)
-        }
+        Column(modifier = Modifier.padding(contentPadding), content = content)
     }
 }
 
@@ -117,14 +128,7 @@ fun SettingsCardHeader(
     }
 }
 
-/**
- * 标准设置条目，基于官方 M3 [ListItem]：
- * 前置图标容器 → 标题 + 辅助说明两行排版 → 后置控件槽位。
- *
- * 行高不低于 48dp；设置分组内按下或选中时变为胶囊形，波纹随当前形状裁剪。
- * 分组外保留既有按压反馈，避免改变会话抽屉和附件库。
- * [onClick] 传 null 表示这一行只展示、不可交互。
- */
+/** 省略 selected 为普通动作，显式传入 true/false 则公开单选项状态。 */
 @Composable
 fun SettingsListItem(
     headline: String,
@@ -132,121 +136,79 @@ fun SettingsListItem(
     supporting: String? = null,
     icon: ImageVector? = null,
     tone: SettingsTone = SettingsTone.NEUTRAL,
-    selected: Boolean = false,
+    selected: Boolean? = null,
     enabled: Boolean = true,
     onClick: (() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
 ) {
-    val morphing = LocalSettingsItemMorphing.current
-    val interactive = onClick != null && enabled
-    val interactionLatched = remember(morphing) { BooleanLatch() }
-    if (morphing && interactive) {
-        interactionLatched.latched = true
-    }
-    val interactionSource = if (morphing && interactionLatched.latched) {
-        remember { MutableInteractionSource() }
+    val row = modifier.fillMaxWidth().heightIn(min = Dimensions.MinimumTouchTarget)
+    val label: @Composable () -> Unit = { Text(headline) }
+    val detail: (@Composable () -> Unit)? = supporting?.let { { Text(it) } }
+    val leading: (@Composable () -> Unit)? = icon?.let { { SettingsIconBadge(it, tone = tone, enabled = enabled) } }
+    val shapes = LocalSegmentShapes.current
+    if (shapes == null) {
+        StandardSettingsItem(row, enabled, selected, onClick, leading, trailing, detail, label)
     } else {
-        null
+        SegmentedSettingsItem(row, shapes, enabled, selected, onClick, leading, trailing, detail, label)
     }
-    SettingsListItemContent(
-        headline = headline,
-        modifier = modifier,
-        supporting = supporting,
-        icon = icon,
-        tone = tone,
-        selected = selected,
-        enabled = enabled,
-        interactionSource = interactionSource,
-        scaleOnPress = interactive,
-        interactionModifier = when {
-            morphing && interactionSource != null && onClick != null -> Modifier.clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                enabled = enabled,
-                role = Role.Button,
-                onClick = onClick,
-            )
-            interactive -> Modifier.bouncyClickable(role = Role.Button, onClick = onClick!!)
-            else -> Modifier
-        },
-        trailing = trailing,
-    )
 }
 
 @Composable
-private fun SettingsListItemContent(
-    headline: String,
+private fun StandardSettingsItem(
     modifier: Modifier,
-    supporting: String?,
-    icon: ImageVector?,
-    tone: SettingsTone,
-    selected: Boolean,
     enabled: Boolean,
-    interactionSource: MutableInteractionSource?,
-    scaleOnPress: Boolean,
-    interactionModifier: Modifier,
+    selected: Boolean?,
+    onClick: (() -> Unit)?,
+    leading: (@Composable () -> Unit)?,
     trailing: (@Composable () -> Unit)?,
+    detail: (@Composable () -> Unit)?,
+    label: @Composable () -> Unit,
 ) {
-    val morphing = LocalSettingsItemMorphing.current
-    val morphLatched = remember(morphing) { BooleanLatch() }
-    if (morphing && (interactionSource != null || selected)) {
-        morphLatched.latched = true
+    when {
+        onClick == null -> ListItem(
+            modifier = modifier, enabled = enabled, leadingContent = leading,
+            trailingContent = trailing, supportingContent = detail, content = label,
+        )
+        selected != null -> ListItem(
+            selected = selected, onClick = onClick, modifier = modifier, enabled = enabled,
+            leadingContent = leading, trailingContent = trailing, supportingContent = detail, content = label,
+        )
+        else -> ListItem(
+            onClick = onClick, modifier = modifier.semantics { role = Role.Button }, enabled = enabled,
+            leadingContent = leading, trailingContent = trailing, supportingContent = detail, content = label,
+        )
     }
-    val highlighted: Boolean
-    val feedback: Modifier
-    if (morphing) {
-        if (!morphLatched.latched) {
-            highlighted = false
-            feedback = Modifier
-        } else {
-            val pressFeedback = rememberSettingsItemPressFeedback(
-                clickSource = interactionSource,
-                enabled = enabled,
-            )
-            val pressed = pressFeedback.pressed.value
-            highlighted = selected || pressed
-            feedback = settingsItemMorphModifier(
-                highlighted = highlighted,
-                pressed = pressed,
-                scaleOnPress = scaleOnPress,
-                visualInteractionSource = pressFeedback.visualInteractionSource,
-                clipActive = pressFeedback.clipActive,
-            )
-        }
-    } else {
-        highlighted = false
-        feedback = Modifier
-    }
-    ListItem(
-        headlineContent = { Text(headline, style = MaterialTheme.typography.bodyLarge) },
-        modifier = modifier
-            .fillMaxWidth()
-            .heightIn(min = Dimensions.MinimumTouchTarget)
-            .then(if (enabled) Modifier else Modifier.alpha(0.38f))
-            .then(feedback)
-            .then(interactionModifier),
-        supportingContent = supporting?.let {
-            { Text(it, style = MaterialTheme.typography.bodyMedium) }
-        },
-        leadingContent = icon?.let { { SettingsIconBadge(icon = it, tone = tone, enabled = enabled) } },
-        trailingContent = trailing,
-        colors = ListItemDefaults.colors(
-            containerColor = if (selected && !morphing) {
-                MaterialTheme.colorScheme.surfaceContainerHighest
-            } else {
-                Color.Transparent
-            },
-            headlineColor = if (highlighted) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
-            supportingColor = if (highlighted) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-            leadingIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-        ),
-    )
 }
 
-/**
- * 开关型条目：整行可点，Switch 本身只读展示（[Switch] 的 `onCheckedChange` 置空），
- * 避免出现「点图标一个波纹、点文字又一个波纹」的双重反馈。
- */
+@Composable
+private fun SegmentedSettingsItem(
+    modifier: Modifier,
+    shapes: ListItemShapes,
+    enabled: Boolean,
+    selected: Boolean?,
+    onClick: (() -> Unit)?,
+    leading: (@Composable () -> Unit)?,
+    trailing: (@Composable () -> Unit)?,
+    detail: (@Composable () -> Unit)?,
+    label: @Composable () -> Unit,
+) {
+    when {
+        onClick == null -> SegmentedListItem(
+            shapes = shapes, modifier = modifier, enabled = enabled, leadingContent = leading,
+            trailingContent = trailing, supportingContent = detail, content = label,
+        )
+        selected != null -> SegmentedListItem(
+            selected = selected, onClick = onClick, shapes = shapes, modifier = modifier, enabled = enabled,
+            leadingContent = leading, trailingContent = trailing, supportingContent = detail, content = label,
+        )
+        else -> SegmentedListItem(
+            onClick = onClick, shapes = shapes, modifier = modifier.semantics { role = Role.Button }, enabled = enabled,
+            leadingContent = leading, trailingContent = trailing, supportingContent = detail, content = label,
+        )
+    }
+}
+
+/** 整行持有唯一的切换操作，开关只读并共享官方按压交互源。 */
 @Composable
 fun SettingsSwitchItem(
     headline: String,
@@ -258,38 +220,30 @@ fun SettingsSwitchItem(
     tone: SettingsTone = SettingsTone.NEUTRAL,
     enabled: Boolean = true,
 ) {
-    val morphing = LocalSettingsItemMorphing.current
-    val interactionLatched = remember(morphing) { BooleanLatch() }
-    if (morphing && enabled) {
-        interactionLatched.latched = true
+    val source = remember { MutableInteractionSource() }
+    val row = modifier.fillMaxWidth().heightIn(min = Dimensions.MinimumTouchTarget).semantics { role = Role.Switch }
+    val detail: (@Composable () -> Unit)? = supporting?.let { message ->
+        { Text(message, color = if (tone == SettingsTone.DANGER) MaterialTheme.colorScheme.error else Color.Unspecified) }
     }
-    val interactionSource = if (morphing && interactionLatched.latched) {
-        remember { MutableInteractionSource() }
+    val leading: (@Composable () -> Unit)? = icon?.let { { SettingsIconBadge(it, tone = tone, enabled = enabled) } }
+    val trailing: @Composable () -> Unit = {
+        // 行已经提供波纹和焦点环，只读拇指只接收按压形变，避免两层波纹重叠。
+        CompositionLocalProvider(LocalRippleConfiguration provides null) {
+            Switch(checked = checked, onCheckedChange = null, enabled = enabled, interactionSource = source)
+        }
+    }
+    val shapes = LocalSegmentShapes.current
+    if (shapes == null) {
+        ListItem(
+            checked = checked, onCheckedChange = onCheckedChange, modifier = row, enabled = enabled,
+            interactionSource = source, leadingContent = leading, trailingContent = trailing, supportingContent = detail,
+        ) { Text(headline) }
     } else {
-        null
+        SegmentedListItem(
+            checked = checked, onCheckedChange = onCheckedChange, shapes = shapes, modifier = row, enabled = enabled,
+            interactionSource = source, leadingContent = leading, trailingContent = trailing, supportingContent = detail,
+        ) { Text(headline) }
     }
-    SettingsListItemContent(
-        headline = headline,
-        modifier = modifier,
-        supporting = supporting,
-        icon = icon,
-        tone = tone,
-        selected = false,
-        enabled = enabled,
-        interactionSource = interactionSource,
-        scaleOnPress = false,
-        interactionModifier = Modifier.toggleable(
-            value = checked,
-            interactionSource = interactionSource,
-            indication = if (morphing) null else LocalIndication.current,
-            enabled = enabled,
-            role = Role.Switch,
-            onValueChange = onCheckedChange,
-        ),
-        trailing = {
-            Switch(checked = checked, onCheckedChange = null, enabled = enabled)
-        },
-    )
 }
 
 /** 跳转型条目：行尾固定 chevron 箭头。 */
@@ -302,27 +256,25 @@ fun SettingsNavigationItem(
     icon: ImageVector? = null,
     tone: SettingsTone = SettingsTone.NEUTRAL,
     enabled: Boolean = true,
+    selected: Boolean? = null,
 ) {
-    // 设置能力选择弹窗中的导航条目不在分组卡片里，也需要相同的反馈。
-    CompositionLocalProvider(LocalSettingsItemMorphing provides true) {
-        SettingsListItem(
-            headline = headline,
-            modifier = modifier,
-            supporting = supporting,
-            icon = icon,
-            tone = tone,
-            enabled = enabled,
-            onClick = onClick,
-            trailing = {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(Dimensions.SmallIcon),
-                )
-            },
-        )
-    }
+    SettingsListItem(
+        headline = headline,
+        modifier = modifier.semantics { role = Role.Button },
+        selected = selected,
+        supporting = supporting,
+        icon = icon,
+        tone = tone,
+        enabled = enabled,
+        onClick = onClick,
+        trailing = {
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = null,
+                modifier = Modifier.size(Dimensions.SmallIcon),
+            )
+        },
+    )
 }
 
 /**

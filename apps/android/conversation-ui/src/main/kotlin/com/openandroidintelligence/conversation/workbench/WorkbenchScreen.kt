@@ -46,7 +46,6 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.collectAsState
@@ -95,7 +94,7 @@ import com.openandroidintelligence.conversation.state.WorkbenchUiState
 import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.AppTextStyles
 import com.openandroidintelligence.conversation.theme.Dimensions
-import com.openandroidintelligence.conversation.theme.LocalWindowMaxWidth
+import com.openandroidintelligence.design.adaptive.currentAdaptiveLayout
 import com.openandroidintelligence.conversation.voice.ActiveVoiceRecording
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
@@ -282,16 +281,11 @@ private fun WorkbenchResponsiveHost(
         val movableBody = remember { movableContentOf<Dp> { width -> currentBody(width) } }
         if (availableWidthOverride != null) {
             Box(modifier.fillMaxSize()) {
-                CompositionLocalProvider(LocalWindowMaxWidth provides availableWidthOverride) {
-                    movableBody(availableWidthOverride)
-                }
+                movableBody(availableWidthOverride)
             }
         } else {
             BoxWithConstraints(modifier.fillMaxSize()) {
-                val measuredWidth = maxWidth
-                CompositionLocalProvider(LocalWindowMaxWidth provides measuredWidth) {
-                    movableBody(measuredWidth)
-                }
+                movableBody(maxWidth)
             }
         }
     }
@@ -312,7 +306,7 @@ private fun WorkbenchResponsiveBody(
     onRenameDraftChange: (String) -> Unit,
     onDismissRenameDialog: () -> Unit,
 ) {
-    val expanded = availableWidth >= Dimensions.ExpandedWindow
+    val expanded = currentAdaptiveLayout(maxWidth = availableWidth).supportsSideBySide
     val sidebarPanel = if (params.settingsOpen) SidebarPanel.SETTINGS else SidebarPanel.CONVERSATIONS
     ObserveDrawerAndSettingsSync(params, expanded, onSettingsFromConversationsChange)
 

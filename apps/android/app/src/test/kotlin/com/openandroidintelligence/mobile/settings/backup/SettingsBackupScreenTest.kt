@@ -4,7 +4,10 @@ import android.content.Context
 import android.content.res.Configuration
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertHasNoClickAction
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -127,6 +130,10 @@ class SettingsBackupScreenTest {
             onImport = { imports++ },
         )
         compose.onNodeWithText("备份与恢复").assertIsDisplayed()
+        val action = compose.onNodeWithText("导出设置").performScrollTo().fetchSemanticsNode()
+        val summary = compose.onNodeWithText("当前可导出内容").fetchSemanticsNode()
+        val gap = with(compose.density) { ListItemDefaults.SegmentedGap.roundToPx().toFloat() }
+        assertEquals(gap, summary.boundsInRoot.top - action.boundsInRoot.bottom, 0.1f)
         compose.onNodeWithText("当前可导出内容").performScrollTo()
             .assertIsDisplayed()
         compose.onNodeWithText("2 类设置：外观：主题深色；通知与提醒：Agent 任务通知开").assertIsDisplayed()
@@ -148,9 +155,10 @@ class SettingsBackupScreenTest {
         var exports = 0
         var imports = 0
         show(SettingsBackupUiState(busy = true, isPreparing = false), onExport = { exports++ }, onImport = { imports++ })
-        // 禁用态由「没有点击动作 + 半透明」表达：断言的是点了确实不会有任何写入。
-        compose.onNodeWithText("导出设置").assertHasNoClickAction()
-        compose.onNodeWithText("导入设置").assertHasNoClickAction()
+        // 官方列表公开禁用状态，实际触摸两个入口都不允许发起读写。
+        for (title in listOf("导出设置", "导入设置")) {
+            compose.onNodeWithText(title).performScrollTo().assertIsNotEnabled().performTouchInput { click() }
+        }
         compose.runOnIdle {
             assertEquals(0, exports)
             assertEquals(0, imports)

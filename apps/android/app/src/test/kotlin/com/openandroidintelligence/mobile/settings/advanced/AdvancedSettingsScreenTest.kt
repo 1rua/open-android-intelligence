@@ -1,6 +1,7 @@
 package com.openandroidintelligence.mobile.settings.advanced
 
 import android.app.Application
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -52,6 +53,10 @@ class AdvancedSettingsScreenTest {
         compose.onNodeWithText("帮助与反馈").performScrollTo().assertExists()
         compose.onNodeWithText("关于 OAI").performScrollTo().assertExists()
         compose.runOnIdle { assertEquals(0, updates) }
+        val update = compose.onNodeWithText("应用更新").performScrollTo().fetchSemanticsNode()
+        val backupRow = compose.onNodeWithText("备份与恢复").fetchSemanticsNode()
+        val gap = with(compose.density) { ListItemDefaults.SegmentedGap.roundToPx().toFloat() }
+        assertEquals(gap, backupRow.boundsInRoot.top - update.boundsInRoot.bottom, 0.1f)
         compose.onNodeWithText("应用更新").performScrollTo().performClick()
         compose.onNodeWithText("新手引导与连接指引").performScrollTo().performClick()
         compose.onNodeWithText("构建详情").performScrollTo().performClick()
@@ -80,6 +85,10 @@ class AdvancedSettingsScreenTest {
         compose.setContent {
             MaterialTheme { BuildDetailsContent(installed, SettingsPresentation.SIDEBAR, onBack = {}) }
         }
+        val version = compose.onNodeWithText("版本").fetchSemanticsNode()
+        val code = compose.onNodeWithText("版本代码").fetchSemanticsNode()
+        val gap = with(compose.density) { ListItemDefaults.SegmentedGap.roundToPx().toFloat() }
+        assertEquals(gap, code.boundsInRoot.top - version.boundsInRoot.bottom, 0.1f)
         compose.onNodeWithText("1.2.3").assertExists()
         compose.onNodeWithText("123").assertExists()
         compose.onNodeWithText("unknown-channel").assertExists()

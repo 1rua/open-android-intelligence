@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import com.openandroidintelligence.design.components.PrimaryAction
 import androidx.compose.material3.Surface
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -31,7 +32,7 @@ import androidx.compose.ui.unit.dp
 import com.github.takahirom.roborazzi.RoborazziOptions
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.openandroidintelligence.conversation.components.SettingsNavigationItem
-import com.openandroidintelligence.conversation.components.SettingsSectionCard
+import com.openandroidintelligence.conversation.components.SettingsSegmentedList
 import com.openandroidintelligence.conversation.components.SettingsSwitchItem
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.state.TimelineEntry
@@ -72,11 +73,10 @@ class ConversationScreenshotTest {
     fun lightSettingsAndExpressiveButtonHaveTwoStates() {
         var actions = 0
         mountSurface(width = 360.dp) {
-            SettingsSectionCard {
-                // 外观和动效是设置列表中现有的入口。
-                SettingsNavigationItem("外观与动效", onClick = {})
-                SettingsSwitchItem("系统动态取色", checked = false, onCheckedChange = {})
-            }
+            SettingsSegmentedList(
+                { SettingsNavigationItem("外观与动效", onClick = {}) },
+                { SettingsSwitchItem("系统动态取色", checked = false, onCheckedChange = {}) },
+            )
             PrimaryAction(
                 onClick = { actions++ },
                 modifier = Modifier.testTag(EXPRESSIVE_ACTION),
@@ -90,13 +90,16 @@ class ConversationScreenshotTest {
         var opens = 0
         // 单独截取真实导航行，确保按下态差异来自设置控件本身。
         mountSurface(width = 360.dp) {
-            SettingsSectionCard {
-                SettingsNavigationItem(
-                    headline = stringResource(UiR.string.settings_title_appearance),
-                    onClick = { opens++ },
-                    modifier = Modifier.testTag(SETTINGS_NAVIGATION),
-                )
-            }
+            SettingsSegmentedList(
+                {
+                    SettingsNavigationItem(
+                        headline = stringResource(UiR.string.settings_title_appearance),
+                        onClick = { opens++ },
+                        modifier = Modifier.testTag(SETTINGS_NAVIGATION),
+                    )
+                },
+                { SettingsSwitchItem("系统动态取色", checked = false, onCheckedChange = {}) },
+            )
         }
         captureRestingAndPressed("settings-navigation-light", SETTINGS_NAVIGATION) { opens }
     }
@@ -132,7 +135,7 @@ class ConversationScreenshotTest {
             val density = LocalDensity.current.density
             CompositionLocalProvider(LocalDensity provides Density(density, fontScale)) {
                 OpenAndroidIntelligenceTheme(darkTheme = dark, dynamicColor = dynamic) {
-                    Surface(Modifier.width(width).testTag(SCREENSHOT_SURFACE)) {
+                    Surface(Modifier.width(width).testTag(SCREENSHOT_SURFACE), color = MaterialTheme.colorScheme.surfaceContainerLow) {
                         Column(
                             modifier = Modifier.padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(16.dp),

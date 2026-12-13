@@ -261,8 +261,8 @@ class ExpressiveMotionNavigationTest {
         listOf(840.dp, 839.dp, 960.dp).forEach { nextWidth ->
             compose.runOnIdle { width = nextWidth }
             compose.waitForIdle()
-            compose.onNodeWithText("外观与交互").assertIsDisplayed()
-            val currentOffset = compose.onNode(androidx.compose.ui.test.hasScrollAction())
+            compose.onNodeWithText(context.getString(UiR.string.settings_section_theme_mode)).assertExists()
+            val currentOffset = compose.onNode(androidx.compose.ui.test.hasScrollAction() and androidx.compose.ui.test.hasAnyAncestor(androidx.compose.ui.test.hasTestTag("settings-navigation")))
                 .fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
             assertEquals("跨 840dp 断点移动 SettingsNavHost 后滚动位置不得丢失", initialOffset, currentOffset, 1f)
             assertEquals(0, dismissals)

@@ -2,23 +2,20 @@ package com.openandroidintelligence.mobile.plugins
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import com.openandroidintelligence.conversation.components.SettingsSwitchItem
+import com.openandroidintelligence.conversation.components.SettingsSegmentedList
+import com.openandroidintelligence.conversation.components.SettingsListItem
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.kernel.CapabilityAuthorizationMode
 import com.openandroidintelligence.kernel.CapabilityPolicy
@@ -41,11 +38,10 @@ internal fun CapabilityAuthorizationControls(
         verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
     ) {
         CapabilityPolicySwitch(title, identity, policy.enabled) { onPolicyChange(policy.copy(enabled = it)) }
-        Column(Modifier.selectableGroup()) {
-            CapabilityAuthorizationMode.entries.forEach { mode ->
-                CapabilityPolicyMode(mode, policy.mode == mode, identity) {
-                    onPolicyChange(policy.copy(mode = mode))
-                }
+        SettingsSegmentedList(CapabilityAuthorizationMode.entries.size, Modifier.selectableGroup()) { index ->
+            val mode = CapabilityAuthorizationMode.entries[index]
+            CapabilityPolicyMode(mode, policy.mode == mode, identity) {
+                onPolicyChange(policy.copy(mode = mode))
             }
         }
         if (readOnly) {
@@ -68,35 +64,26 @@ internal fun CapabilityAuthorizationControls(
 private fun CapabilityPolicySwitch(title: String, identity: String, enabled: Boolean, onChange: (Boolean) -> Unit) {
     val description = stringResource(UiR.string.capability_detail_switch_description, title)
     val status = if (enabled) UiR.string.capability_detail_policy_on else UiR.string.capability_detail_policy_off
-    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.titleSmall)
-            Text(stringResource(status), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        Switch(
-            checked = enabled,
-            onCheckedChange = onChange,
-            modifier = Modifier.testTag("capability-enabled:$identity").semantics { contentDescription = description },
-        )
-    }
+    SettingsSwitchItem(
+        headline = title,
+        supporting = stringResource(status),
+        checked = enabled,
+        onCheckedChange = onChange,
+        modifier = Modifier.testTag("capability-enabled:$identity").semantics { contentDescription = description },
+    )
 }
 
 @Composable
 private fun CapabilityPolicyMode(mode: CapabilityAuthorizationMode, selected: Boolean, identity: String, onSelect: () -> Unit) {
     val (label, description) = mode.copyResources()
-    Row(
-        modifier = Modifier.fillMaxWidth()
-            .selectable(selected = selected, role = Role.RadioButton, onClick = onSelect)
-            .testTag("capability-mode:$identity:${mode.name}")
-            .padding(vertical = Dimensions.SpaceSmall),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        RadioButton(selected = selected, onClick = null)
-        Column(Modifier.weight(1f)) {
-            Text(stringResource(label), style = MaterialTheme.typography.bodyMedium)
-            Text(stringResource(description), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-    }
+    SettingsListItem(
+        headline = stringResource(label),
+        supporting = stringResource(description),
+        selected = selected,
+        modifier = Modifier.testTag("capability-mode:$identity:${mode.name}"),
+        onClick = onSelect,
+        trailing = { RadioButton(selected = selected, onClick = null) },
+    )
 }
 
 private fun CapabilityAuthorizationMode.copyResources(): Pair<Int, Int> = when (this) {

@@ -80,6 +80,8 @@ PersistentHistoryMediaTest
 ReplyNotificationsTest
 RevisionedMediaRecoveryTest
 SettingsCapabilityUiTest
+SettingsActionTest
+AuthorizationUiTest
 SettingsHonestyCopyTest
 SettingsNavigationTest
 RuntimeDiagnosticsIntegrationTest

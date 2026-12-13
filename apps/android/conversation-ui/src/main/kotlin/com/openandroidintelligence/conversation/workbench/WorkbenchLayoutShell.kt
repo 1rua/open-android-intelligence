@@ -30,7 +30,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import com.openandroidintelligence.design.adaptive.LocalSettingsDetailHost
 import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -126,9 +129,18 @@ private fun WorkbenchTabletLayout(
     onCloseSettings: () -> Unit,
 ) {
     val sidebarTransitionRoles = remember { mutableMapOf<SidebarPanel, NavPageTransitionRole>() }
-    Row(Modifier.fillMaxSize()) {
+    val detail = remember { mutableStateOf(false) }
+    val update = remember { { visible: Boolean -> detail.value = visible } }
+    Box(Modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxSize()) {
+            Box(Modifier.width(Dimensions.DrawerWidth))
+            VerticalDivider()
+            Box(Modifier.weight(1f)) { movableMain() }
+        }
+        val width = if (detail.value && sidebarPanel == SidebarPanel.SETTINGS) Modifier.fillMaxWidth()
+            else Modifier.width(Dimensions.DrawerWidth)
         Box(
-            Modifier.width(Dimensions.DrawerWidth).fillMaxHeight()
+            width.fillMaxHeight()
                 .background(MaterialTheme.colorScheme.surfaceContainerLow)
                 .clipToBounds()
                 .windowInsetsPadding(sidebarInsets),
@@ -148,14 +160,14 @@ private fun WorkbenchTabletLayout(
                     ) {
                         when (panel) {
                             SidebarPanel.CONVERSATIONS -> savedSidebarState.SaveableStateProvider(panel) { drawerContent() }
-                            SidebarPanel.SETTINGS -> movableSettings(onCloseSettings)
+                            SidebarPanel.SETTINGS -> CompositionLocalProvider(LocalSettingsDetailHost provides update) {
+                                movableSettings(onCloseSettings)
+                            }
                         }
                     }
                 }
             }
         }
-        VerticalDivider()
-        Box(Modifier.weight(1f)) { movableMain() }
     }
 }
 

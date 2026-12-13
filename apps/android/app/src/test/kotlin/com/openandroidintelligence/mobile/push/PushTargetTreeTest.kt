@@ -7,7 +7,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -43,6 +48,22 @@ class PushTargetTreeTest {
         names = RemotePushTargetNames("Saved host", "Saved agent", "Saved workspace", "Saved chat"),
     )
     private val chosen = mutableStateOf(setOf(offline.endpoint()))
+
+    @Test fun 会话按所属助理单选且保留再次点击取消的操作() {
+        show(FakeDirectory())
+        val host = compose.onNodeWithText("Studio")
+        host.assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+        host.assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Selected))
+        openStudioWorkspace()
+        val option = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton)
+        val morning = compose.onNodeWithText("Morning").performScrollTo().assert(option)
+        val evening = compose.onNodeWithText("Evening").performScrollTo().assert(option)
+        morning.performClick().assertIsSelected()
+        evening.performClick().assertIsSelected()
+        morning.assertIsNotSelected()
+        evening.performClick().assertIsNotSelected()
+        assertEquals(setOf(offline.endpoint()), chosen.value)
+    }
 
     @Test fun 点击各层才读取子目录且每个Agent只保留一个已选会话() {
         val directory = FakeDirectory()

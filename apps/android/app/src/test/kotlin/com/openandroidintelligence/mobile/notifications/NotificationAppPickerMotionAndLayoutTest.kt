@@ -14,11 +14,14 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.SoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -101,6 +104,60 @@ class NotificationAppPickerMotionAndLayoutTest {
         compose.mainClock.advanceTimeBy(400)
         assertEquals(false, open.value)
         compose.onNodeWithTag("notification-app-picker").assertDoesNotExist()
+    }
+
+    @Test fun appRowsUseSeparateNativeTargetsAndPreserveSelectionAcrossSearch() {
+        val selected = mutableStateOf(emptySet<String>())
+        val apps = listOf(
+            InstalledNotificationApp(packageId = "com.example.mail", label = "Mail"),
+            InstalledNotificationApp(packageId = "com.example.chat", label = "Chat"),
+        )
+        var changes = 0
+        compose.setContent {
+            MaterialTheme {
+                NotificationAppPicker(
+                    apps = apps, loadFailed = false, selectedPackages = selected.value,
+                    enabled = true, saveFailed = false, presentation = SettingsPresentation.SCREEN,
+                    onSelectionChanged = { changes++; selected.value = it }, onRetry = {}, onClose = {},
+                )
+            }
+        }
+        val mail = compose.onNodeWithTag("notification-app-com.example.mail")
+        val chat = compose.onNodeWithTag("notification-app-com.example.chat")
+        val first = mail.assertIsOff().fetchSemanticsNode()
+        val second = chat.assertIsOff().fetchSemanticsNode()
+        assertEquals(Role.Checkbox, first.config[SemanticsProperties.Role])
+        assertEquals(2f, second.touchBoundsInRoot.top - first.touchBoundsInRoot.bottom, 0.5f)
+        mail.performClick().assertIsOn()
+        compose.onNodeWithTag("notification-app-search").performTextReplacement("Chat")
+        mail.assertDoesNotExist()
+        chat.performClick().assertIsOn()
+        compose.onNodeWithTag("notification-app-search").performTextReplacement("")
+        mail.assertIsOn()
+        compose.runOnIdle { assertEquals(2, changes) }
+    }
+
+    @Test
+    @Config(qualifiers = "en-w360dp-h640dp-160dpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun bulkActionsStayTogetherBelowCountWhenTheirCombinedWidthFitsTheNextRow() {
+        val mail = InstalledNotificationApp(packageId = "com.example.mail", label = "Mail")
+        compose.setContent {
+            MaterialTheme {
+                NotificationAppPicker(
+                    apps = listOf(mail), loadFailed = false, selectedPackages = setOf(mail.packageId),
+                    enabled = true, saveFailed = false, presentation = SettingsPresentation.SCREEN,
+                    onSelectionChanged = {}, onRetry = {}, onClose = {},
+                )
+            }
+        }
+        val count = context.getString(UiR.string.capability_notification_select_apps, 1)
+        val header = compose.onNodeWithText(count).fetchSemanticsNode().boundsInRoot
+        val first = compose.onNodeWithTag("notification-app-select-all").fetchSemanticsNode().boundsInRoot
+        val second = compose.onNodeWithTag("notification-app-invert-selection").fetchSemanticsNode().boundsInRoot
+        assertTrue("应在计数下方展示两枚操作", first.top >= header.bottom)
+        assertEquals(first.top, second.top, 1f)
+        assertTextCompletelyVisible(context.getString(UiR.string.capability_apps_invert_selection))
     }
 
     @Test fun `长包名严格单行省略且顶部操作胶囊正常工作`() {

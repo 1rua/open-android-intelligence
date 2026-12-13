@@ -17,7 +17,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import com.openandroidintelligence.conversation.components.SettingsListItem
 import com.openandroidintelligence.conversation.components.SettingsNavigationItem
-import com.openandroidintelligence.conversation.components.SettingsSectionCard
+import com.openandroidintelligence.conversation.components.SettingsSegmentedList
 import com.openandroidintelligence.mobile.LocalSettingsRuntime
 import com.openandroidintelligence.mobile.SettingsPresentation
 import com.openandroidintelligence.mobile.settings.SectionLabel
@@ -25,6 +25,7 @@ import com.openandroidintelligence.mobile.settings.SettingsPageColumn
 import com.openandroidintelligence.mobile.settings.SettingsPageScaffold
 import androidx.compose.ui.res.stringResource
 import com.openandroidintelligence.ui.resources.R as UiR
+import com.openandroidintelligence.mobile.updates.InstalledAppBuild
 import com.openandroidintelligence.mobile.updates.installedAppBuild
 
 private const val PROJECT_URL = "https://github.com/1rua/open-android-intelligence"
@@ -67,54 +68,69 @@ internal fun AdvancedSettingsScreen(
             AppMaintenanceSettings(onOpenUpdates, onOpenBackup, onOpenLogs)
 
             SectionLabel(stringResource(UiR.string.settings_help_feedback))
-            SettingsSectionCard {
-                SettingsNavigationItem(
-                    headline = stringResource(UiR.string.settings_tutorial),
-                    supporting = stringResource(UiR.string.settings_tutorial_desc),
-                    onClick = onReplayOnboarding,
-                )
-                SettingsNavigationItem(headline = stringResource(UiR.string.settings_docs), onClick = { openUrl(DOCUMENTATION_URL) })
-                SettingsNavigationItem(headline = stringResource(UiR.string.settings_issues), onClick = { openUrl(ISSUES_URL) })
-                if (DOCUMENTATION_URL in failedUrls || ISSUES_URL in failedUrls) ExternalLinkFailure()
-            }
-
-            SectionLabel(stringResource(UiR.string.settings_about_oai))
-            SettingsSectionCard {
-                SettingsListItem(headline = stringResource(UiR.string.settings_version), supporting = installed.versionName.ifBlank { stringResource(UiR.string.settings_unknown) })
-                SettingsListItem(
-                    headline = stringResource(UiR.string.settings_build_channel),
-                    supporting = settingsBuildChannelLabel(installed),
-                )
-                SettingsListItem(headline = stringResource(UiR.string.settings_commit), supporting = installed.commit.ifBlank { stringResource(UiR.string.settings_unknown) })
-                SettingsNavigationItem(headline = stringResource(UiR.string.settings_build_details), onClick = onOpenBuildDetails)
-                SettingsNavigationItem(headline = stringResource(UiR.string.settings_licenses), onClick = onOpenLicenses)
-                SettingsNavigationItem(headline = stringResource(UiR.string.settings_project_url), supporting = PROJECT_URL, onClick = { openUrl(PROJECT_URL) })
-                if (PROJECT_URL in failedUrls) ExternalLinkFailure()
-            }
+            SettingsSegmentedList(
+                {
+                    SettingsNavigationItem(
+                        headline = stringResource(UiR.string.settings_tutorial),
+                        supporting = stringResource(UiR.string.settings_tutorial_desc),
+                        onClick = onReplayOnboarding,
+                    )
+                },
+                { SettingsNavigationItem(stringResource(UiR.string.settings_docs), onClick = { openUrl(DOCUMENTATION_URL) }) },
+                { SettingsNavigationItem(stringResource(UiR.string.settings_issues), onClick = { openUrl(ISSUES_URL) }) },
+            )
+            if (DOCUMENTATION_URL in failedUrls || ISSUES_URL in failedUrls) ExternalLinkFailure()
+            AboutSettings(installed, onOpenBuildDetails, onOpenLicenses) { openUrl(PROJECT_URL) }
+            if (PROJECT_URL in failedUrls) ExternalLinkFailure()
         }
     }
 }
 
 @Composable
+private fun AboutSettings(
+    installed: InstalledAppBuild,
+    onBuildDetails: () -> Unit,
+    onLicenses: () -> Unit,
+    onProject: () -> Unit,
+) {
+    val unknown = stringResource(UiR.string.settings_unknown)
+    SectionLabel(stringResource(UiR.string.settings_about_oai))
+    SettingsSegmentedList(
+        { SettingsListItem(stringResource(UiR.string.settings_version), supporting = installed.versionName.ifBlank { unknown }) },
+        { SettingsListItem(stringResource(UiR.string.settings_build_channel), supporting = settingsBuildChannelLabel(installed)) },
+        { SettingsListItem(stringResource(UiR.string.settings_commit), supporting = installed.commit.ifBlank { unknown }) },
+        { SettingsNavigationItem(stringResource(UiR.string.settings_build_details), onClick = onBuildDetails) },
+        { SettingsNavigationItem(stringResource(UiR.string.settings_licenses), onClick = onLicenses) },
+        { SettingsNavigationItem(stringResource(UiR.string.settings_project_url), supporting = PROJECT_URL, onClick = onProject) },
+    )
+}
+
+@Composable
 private fun AppMaintenanceSettings(onOpenUpdates: () -> Unit, onOpenBackup: () -> Unit, onOpenLogs: () -> Unit) {
     SectionLabel(stringResource(UiR.string.settings_section_app_maintenance))
-    SettingsSectionCard {
-        SettingsNavigationItem(
-            headline = stringResource(UiR.string.settings_update_app),
-            supporting = stringResource(UiR.string.settings_update_app_desc),
-            onClick = onOpenUpdates,
-        )
-        SettingsNavigationItem(
-            headline = stringResource(UiR.string.settings_backup_restore),
-            supporting = stringResource(UiR.string.settings_backup_restore_desc),
-            onClick = onOpenBackup,
-        )
-        SettingsNavigationItem(
-            headline = stringResource(UiR.string.settings_log_title),
-            supporting = stringResource(UiR.string.settings_log_entry_desc),
-            onClick = onOpenLogs,
-        )
-    }
+    SettingsSegmentedList(
+        {
+            SettingsNavigationItem(
+                headline = stringResource(UiR.string.settings_update_app),
+                supporting = stringResource(UiR.string.settings_update_app_desc),
+                onClick = onOpenUpdates,
+            )
+        },
+        {
+            SettingsNavigationItem(
+                headline = stringResource(UiR.string.settings_backup_restore),
+                supporting = stringResource(UiR.string.settings_backup_restore_desc),
+                onClick = onOpenBackup,
+            )
+        },
+        {
+            SettingsNavigationItem(
+                headline = stringResource(UiR.string.settings_log_title),
+                supporting = stringResource(UiR.string.settings_log_entry_desc),
+                onClick = onOpenLogs,
+            )
+        },
+    )
 }
 
 @Composable

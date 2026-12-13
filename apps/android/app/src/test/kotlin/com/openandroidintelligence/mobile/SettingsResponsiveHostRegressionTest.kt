@@ -67,16 +67,35 @@ class SettingsResponsiveHostRegressionTest {
 
     @After fun close() { scope.cancel() }
 
+    @Test fun wideSettingsShowACategoryListBesideTheDetailAndKeepTheSelectedRouteWhileFolding() {
+        val environment = settingsEnvironment()
+        var width by mutableStateOf(1000.dp)
+        compose.setContent {
+            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(true)) {
+                MaterialTheme {
+                    Box(Modifier.size(width, 700.dp)) {
+                        SettingsScreen(environment, onBack = {})
+                    }
+                }
+            }
+        }
+        compose.onNodeWithText("外观与交互").performScrollTo().performClick()
+        val list = compose.onNodeWithText("连接与账号").assertIsDisplayed()
+        val detail = compose.onNodeWithText("系统动态取色").assertIsDisplayed()
+        assertTrue(list.fetchSemanticsNode().boundsInRoot.right < detail.fetchSemanticsNode().boundsInRoot.left)
+        compose.runOnIdle { width = 839.dp }
+        list.assertDoesNotExist()
+        detail.assertIsDisplayed()
+        compose.runOnIdle { width = 840.dp }
+        list.assertIsDisplayed()
+        detail.assertIsDisplayed()
+        compose.onNodeWithText("安全与隐私").performScrollTo().performClick()
+        compose.onNodeWithText(context.getString(com.openandroidintelligence.ui.resources.R.string.settings_audit_title)).performScrollTo().assertIsDisplayed()
+    }
+
     @Test fun workbenchUsesHostWidthAt840dpEvenThoughTheSettingsSlotIs320dp() {
         val runtime: LocalSettingsRuntime? = null
-        val controller = WorkbenchController(
-            scope, EmptyGateway(),
-            object : AgentCommandCatalogRepository {
-                override suspend fun get(gatewayId: String, languageCode: String) =
-                    AgentCommandCatalog(CatalogVersion("test"), emptyList())
-            },
-            { ConversationScope("profile", "gateway", "account", "installation") },
-        )
+        val controller = testWorkbenchController()
         var hostWidth by mutableStateOf(839.dp)
         compose.setContent {
             CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(true)) {
@@ -113,14 +132,7 @@ class SettingsResponsiveHostRegressionTest {
 
     @Test fun workbenchSettingsSubpageBackReturnsToOverviewAfterFoldingAcross840dp() {
         val environment = settingsEnvironment()
-        val controller = WorkbenchController(
-            scope, EmptyGateway(),
-            object : AgentCommandCatalogRepository {
-                override suspend fun get(gatewayId: String, languageCode: String) =
-                    AgentCommandCatalog(CatalogVersion("test"), emptyList())
-            },
-            { ConversationScope("profile", "gateway", "account", "installation") },
-        )
+        val controller = testWorkbenchController()
         var hostWidth by mutableStateOf(840.dp)
         var settingsOpen by mutableStateOf(true)
         lateinit var dispatcher: OnBackPressedDispatcher
@@ -135,19 +147,13 @@ class SettingsResponsiveHostRegressionTest {
                                 controller = controller,
                                 gatewayLabel = "https://gateway.example.com",
                                 onOpenSettings = { settingsOpen = true },
-                                onLogout = {},
-                                onPickCamera = {},
-                                onPickGallery = {},
-                                onPickDocument = {},
-                                onVoiceInput = {},
+                                onLogout = {}, onPickCamera = {}, onPickGallery = {},
+                                onPickDocument = {}, onVoiceInput = {},
                                 settingsOpen = settingsOpen,
                                 onSettingsOpenChange = { settingsOpen = it },
                                 settingsPanel = { close ->
                                     SettingsScreen(
-                                        environment = environment,
-                                        onBack = close,
-                                        presentation = presentation,
-                                        onRequestScreenCaptureAuthorization = {},
+                                        environment, close, presentation = presentation,
                                     )
                                 },
                             )
@@ -159,14 +165,15 @@ class SettingsResponsiveHostRegressionTest {
 
         compose.onNodeWithText("外观与交互").performScrollTo().performClick()
         compose.waitForIdle()
-        compose.onNodeWithText("连接与账号").assertDoesNotExist()
-        compose.onNodeWithText("外观与交互").assertIsDisplayed()
+        compose.onNodeWithText("连接与账号").assertIsDisplayed()
+        compose.onNode(hasText("外观与交互") and hasClickAction()).assertIsSelected()
+        compose.onNodeWithText("系统动态取色").assertIsDisplayed()
 
         compose.runOnIdle { hostWidth = 839.dp }
         compose.waitForIdle()
         compose.runOnIdle { assertTrue("从宽屏折叠至手机端时设置面板应保持打开", settingsOpen) }
         compose.onNodeWithText("连接与账号").assertDoesNotExist()
-        compose.onNodeWithText("外观与交互").assertIsDisplayed()
+        compose.onNode(hasText("外观与交互") and !hasClickAction()).assertIsDisplayed()
 
         compose.runOnIdle { dispatcher.onBackPressed() }
         compose.waitForIdle()
@@ -223,13 +230,13 @@ class SettingsResponsiveHostRegressionTest {
         }
         compose.onNodeWithText("打开设置").performClick()
         compose.onNodeWithText("外观与交互").performScrollTo().performClick()
-        compose.onNodeWithText("外观与交互").assertIsDisplayed()
-        compose.onNode(hasScrollAction()).performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 120f) }
+        compose.onNode(hasText("外观与交互") and !hasClickAction()).assertIsDisplayed()
+        compose.onNode(hasScrollAction() and !hasAnyAncestor(hasTestTag("settings-categories"))).performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 120f) }
         val offset = scrollOffset()
         assertTrue("必须先产生真实滚动状态", offset > 0f)
         for (nextWidth in widths) {
             compose.runOnIdle { width = nextWidth }
-            compose.onNodeWithText("外观与交互").assertIsDisplayed()
+            compose.onNode(hasText("外观与交互") and !hasClickAction()).assertIsDisplayed()
             assertEquals("真实设置子页的滚动位置应保留", offset, scrollOffset(), 1f)
             compose.runOnIdle { assertTrue(open); assertEquals(0, dismissals) }
         }
@@ -277,7 +284,7 @@ class SettingsResponsiveHostRegressionTest {
         val currentOffset = scrollOffset()
         // 选择两种宿主都能到达的位置，避免内容变短后切换宿主触发合法的滚动上限钳制。
         val targetOffset = 16f
-        compose.onNode(hasScrollAction()).performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, targetOffset - currentOffset) }
+        compose.onNode(hasScrollAction() and !hasAnyAncestor(hasTestTag("settings-categories"))).performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, targetOffset - currentOffset) }
         val originalNavigation = compose.runOnIdle { navigation }
         val offset = scrollOffset()
         assertEquals("编辑前须滚动生产表单", targetOffset, offset, 1f)
@@ -349,9 +356,18 @@ class SettingsResponsiveHostRegressionTest {
         }
     }
 
-    private fun scrollOffset(): Float = compose.onNode(hasScrollAction()).fetchSemanticsNode()
+    private fun scrollOffset(): Float = compose.onNode(hasScrollAction() and !hasAnyAncestor(hasTestTag("settings-categories"))).fetchSemanticsNode()
         .config[SemanticsProperties.VerticalScrollAxisRange].value()
 
+
+    private fun testWorkbenchController() = WorkbenchController(
+            scope, EmptyGateway(),
+            object : AgentCommandCatalogRepository {
+                override suspend fun get(gatewayId: String, languageCode: String) =
+                    AgentCommandCatalog(CatalogVersion("test"), emptyList())
+            },
+            { ConversationScope("profile", "gateway", "account", "installation") },
+        )
 
     private fun settingsEnvironment(): PlatformSettingsEnvironment {
         val trustMode = DeveloperTrustMode()
