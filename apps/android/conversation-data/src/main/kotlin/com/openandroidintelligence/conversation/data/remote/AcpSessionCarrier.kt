@@ -372,6 +372,14 @@ class AcpSessionCarrier(override val channel: RemoteRpcChannel, override val bac
         }
     }
 
+    /** 独立的推送连接用请求编号关联终态。普通聊天沿用原有请求格式。 */
+    internal suspend fun pushPrompt(
+        sessionId: String, requestId: String, content: List<JsonValue>, beforeDispatch: suspend () -> Unit,
+    ): JsonValue = call("session/prompt", obj(
+        "backend" to backend, "sessionId" to sessionId, "prompt" to content,
+        "_meta" to obj("openandroidintelligence/clientRequestId" to requestId),
+    ), beforeDispatch = beforeDispatch)
+
     override suspend fun prompt(sessionId: String, requestId: String, content: List<JsonValue>, model: RemoteModelSelection?): JsonValue =
         sendPrompt(sessionId, content)
 

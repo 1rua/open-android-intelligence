@@ -288,7 +288,7 @@ class OpenAndroidIntelligenceNotificationListenerService : android.service.notif
             if (!listenerConnected) return@snapshot
             val notifications = activeNotifications ?: return@snapshot
             notifications.forEach { notification ->
-                post(notification.packageName) { notification.toRawNotification() }
+                post(notification.packageName) { notification.toPushNotification() }
             }
         }
         NotificationPushSource.captureActive()
@@ -316,8 +316,28 @@ class OpenAndroidIntelligenceNotificationListenerService : android.service.notif
     }
 
     override fun onNotificationPosted(sbn: android.service.notification.StatusBarNotification) {
-        NotificationPushSource.posted(sbn.packageName) { sbn.toRawNotification() }
+        NotificationPushSource.posted(sbn.packageName) { sbn.toPushNotification() }
         session?.posted(sbn.toPassiveNotification())
+    }
+
+    /** 仅在推送范围校验后查询应用名，可见性变化或卸载时保留系统提供的包名。 */
+    private fun android.service.notification.StatusBarNotification.toPushNotification(): RawNotification {
+        val label = try {
+            val info = packageManager.getApplicationInfo(packageName, 0)
+            packageManager.getApplicationLabel(info).toString().ifBlank { packageName }
+        } catch (failure: android.content.pm.PackageManager.NameNotFoundException) {
+            fallbackPackage(packageName, failure)
+        } catch (failure: android.content.res.Resources.NotFoundException) {
+            fallbackPackage(packageName, failure)
+        } catch (failure: SecurityException) {
+            fallbackPackage(packageName, failure)
+        }
+        return toRawNotification().copy(appLabel = label)
+    }
+
+    private fun fallbackPackage(source: String, failure: Exception): String {
+        java.util.logging.Logger.getLogger("NotificationPushSource").fine("PUSH_LABEL_UNAVAILABLE:${failure.javaClass.simpleName}")
+        return source
     }
 
     private fun android.service.notification.StatusBarNotification.toPassiveNotification(): PassiveNotification =

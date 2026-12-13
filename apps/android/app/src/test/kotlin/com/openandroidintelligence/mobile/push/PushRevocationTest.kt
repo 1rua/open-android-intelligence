@@ -24,33 +24,32 @@ class PushRevocationTest {
     private fun sms(id: Long = 1) = PushSms(id, clock.epoch, "sender", "sms-sensitive-body-$id")
     private fun notification() = PushNotification("key", "test.app", clock.epoch, "title", "notification-sensitive-body")
 
-    @Test fun disablingSmsRevokesOnlyItsEventAtTheSharedEndpointAndKeepsNotificationReceipt() = runBlocking {
+    @Test fun 关闭短信推送只撤销共享目标上的短信() = runBlocking {
         val runtime = ready()
-        val sms = runtime.onSms(sms()).eventId!!
+        runtime.onSms(sms())
         val notification = runtime.onNotification(notification()).eventId!!
-        val transport = TestPushTransport { PushReceiptState.ACCEPTED }
+        val transport = TestPushTransport { PushOutcome.NOT_SENT }
         runtime.deliver(transport)
         runtime.configure(configuration().copy(sms = configuration().sms.copy(enabled = false)))
-        assertEquals(listOf(PushRevocation(endpoint, setOf(sms))), runtime.pendingRevocations())
+        assertEquals(1L, runtime.snapshot().revokedDeliveries)
         assertEquals(1, runtime.snapshot().pendingDeliveries)
-        transport.state = { PushReceiptState.CONSUMED }
+        transport.state = { PushOutcome.DELIVERED }
         val before = transport.deliveries.size
-        assertEquals(1, runtime.deliver(transport).acknowledged)
+        assertEquals(1, runtime.deliver(transport).delivered)
         assertEquals(listOf(notification), transport.deliveries.drop(before).map { it.event.eventId })
-        assertEquals(1, transport.polls)
+        assertEquals(transport.deliveries[1].requestId, transport.deliveries.last().requestId)
     }
 
-    @Test fun metadataAndRemovedBodyCommitTogetherAndRecoverWithNoLoginOrSendQueue() {
+    @Test fun 移除正文和保留去重记录一同落盘且退出登录后可恢复() {
         val memory = InMemoryOutboxPersistence()
         val runtime = ready(memory)
         val eventId = runtime.onSms(sms()).eventId!!
         var notifications = 0
-        runtime.onRevocationAvailable = {
+        runtime.onWorkAvailable = {
             notifications++
-            // Reopen the SAME encrypted blob inside the callback: the record is already durable.
-            val persisted = EncryptedPushStateStore("revocation-installation", memory, key).load()
-            assertTrue(persisted.events.isEmpty())
-            assertEquals(setOf(eventId), persisted.revocations[endpoint])
+            val persisted = runtime(memory)
+            assertEquals(0, persisted.snapshot().queuedEvents)
+            assertEquals(1L, persisted.snapshot().revokedDeliveries)
         }
         runtime.configure(PushConfiguration())
         assertEquals(1, notifications)
@@ -62,68 +61,76 @@ class PushRevocationTest {
         val reopened = runtime(memory)
         assertFalse(reopened.snapshot().hasLoggedInAccount)
         assertEquals(0, reopened.snapshot().queuedEvents)
-        assertEquals(listOf(PushRevocation(endpoint, setOf(eventId))), reopened.pendingRevocations())
-        assertTrue(reopened.acknowledgeRevocation(reopened.pendingRevocations().single()))
-        assertTrue(runtime(memory).pendingRevocations().isEmpty())
-        assertFalse(reopened.acknowledgeRevocation(PushRevocation(endpoint, setOf(eventId))))
+        reopened.configure(configuration())
+        reopened.signInForPush(endpoint)
+        assertEquals(PushCaptureStatus.DUPLICATE, reopened.onSms(sms()).status)
     }
 
-    @Test fun acknowledgingAnOldBatchKeepsNewRevocationsAndOtherEndpointGenerations() {
-        val runtime = ready()
-        val first = runtime.onSms(sms()).eventId!!
-        runtime.configure(configuration().copy(sms = configuration().sms.copy(enabled = false)))
-        val oldBatch = runtime.pendingRevocations().single()
-        runtime.configure(configuration())
-        val second = runtime.onSms(sms(2)).eventId!!
-        runtime.configure(configuration().copy(sms = configuration().sms.copy(enabled = false)))
-        assertEquals(setOf(first, second), runtime.pendingRevocations().single().eventIds)
-        assertFalse(runtime.acknowledgeRevocation(PushRevocation(endpoint.remoteTarget.copy(accountEpoch = 2).endpoint(), setOf(first, second))))
-        assertTrue(runtime.acknowledgeRevocation(oldBatch))
-        assertEquals(listOf(PushRevocation(endpoint, setOf(second))), runtime.pendingRevocations())
+    @Test fun 切换账号代次不得接管已有正文且原账号恢复后仍能投递() = runBlocking {
+        val local = ready()
+        val event = local.onSms(sms())
+        val switched = endpoint.remoteTarget.copy(accountEpoch = 2).endpoint()
+        local.signInForPush(switched)
+        assertFalse(local.isCollectionAllowed(PushKind.SMS))
+        val transport = TestPushTransport()
+        assertEquals(0, local.deliver(transport).attempted)
+        assertEquals(1, local.snapshot().pendingDeliveries)
+        local.signInForPush(endpoint)
+        assertEquals(1, local.deliver(transport).delivered)
+        assertEquals(event.eventId, transport.deliveries.single().event.eventId)
+        assertEquals(endpoint, transport.deliveries.single().endpoint)
     }
 
-    @Test fun removingOneEndpointKeepsOtherTargetsAndNeverRequestsRouteWideCleanup() {
+    @Test fun 移除一个目标不影响其他目标且重新添加也不补投() = runBlocking {
         val runtime = ready()
         runtime.configure(configuration(setOf(endpoint, other)))
         val event = runtime.onSms(sms()).eventId!!
         runtime.configure(configuration(setOf(other)))
-        assertEquals(listOf(PushRevocation(endpoint, setOf(event))), runtime.pendingRevocations())
+        runtime.configure(configuration(setOf(endpoint, other)))
+        assertEquals(1L, runtime.snapshot().revokedDeliveries)
         assertEquals(1, runtime.snapshot().pendingDeliveries)
-        assertTrue(runtime.pendingRevocations().all { it.eventIds.isNotEmpty() })
+        val transport = TestPushTransport()
+        runtime.deliver(transport)
+        assertEquals(other, transport.deliveries.single().endpoint)
+        assertEquals(event, transport.deliveries.single().event.eventId)
     }
 
-    @Test fun narrowingOneSenderRangeKeepsTheOtherSenderAndRevokesOnlyDisallowedEvent() {
+    @Test fun 收窄发件人范围只撤销被排除的正文() = runBlocking {
         val runtime = ready()
-        val first = runtime.onSms(sms().copy(senderAddress = "one")).eventId!!
+        runtime.onSms(sms().copy(senderAddress = "one"))
         val second = runtime.onSms(sms(2).copy(senderAddress = "two")).eventId!!
         runtime.configure(configuration().let { it.copy(sms = it.sms.copy(scope = SmsPushScope(setOf("two")))) })
-        assertEquals(setOf(first), runtime.pendingRevocations().single().eventIds)
-        assertFalse(second in runtime.pendingRevocations().single().eventIds)
+        assertEquals(1L, runtime.snapshot().revokedDeliveries)
         assertEquals(1, runtime.snapshot().queuedEvents)
+        val transport = TestPushTransport()
+        runtime.deliver(transport)
+        assertEquals(second, transport.deliveries.single().event.eventId)
     }
 
-    @Test fun cleanupIsBatchedWithoutDroppingIdsAndMetadataSurvivesRepeatedRestart() {
+    @Test fun 批量清理后多次重启不丢失去重记录() {
         val memory = InMemoryOutboxPersistence()
         val runtime = ready(memory)
-        val ids = (1L..140).map { runtime.onSms(sms(it)).eventId!! }.toSet()
+        val rows = (1L..140).map(::sms)
+        rows.forEach { assertEquals(PushCaptureStatus.ENQUEUED, runtime.onSms(it).status) }
         runtime.configure(PushConfiguration())
-        var reopened = runtime(memory)
-        val batches = reopened.pendingRevocations()
-        assertEquals(2, batches.size)
-        assertTrue(batches.all { it.eventIds.size <= 128 })
-        assertEquals(ids, batches.flatMap { it.eventIds }.toSet())
-        reopened.acknowledgeRevocation(batches.first())
-        reopened = runtime(memory)
-        assertEquals(batches.last().eventIds, reopened.pendingRevocations().single().eventIds)
+        assertEquals(140L, runtime(memory).snapshot().revokedDeliveries)
+        val reopened = ready(memory)
+        rows.forEach { assertEquals(PushCaptureStatus.DUPLICATE, reopened.onSms(it).status) }
+        assertEquals(0, reopened.snapshot().pendingDeliveries)
     }
 
-    @Test fun expiredContentStillLeavesDurableCleanupMetadataUntilAuthenticatedAck() {
-        val runtime = ready()
-        val id = runtime.onSms(sms()).eventId!!
+    @Test fun 离线过期后持久记录统计且移除敏感内容() {
+        val memory = InMemoryOutboxPersistence()
+        val runtime = ready(memory)
+        runtime.onSms(sms())
         runtime.onRemoteAccountChanged(null, null, null)
         clock.epoch += 73 * PUSH_HOUR_MS
         clock.elapsed += 73 * PUSH_HOUR_MS
         assertEquals(0, runtime.maintain().queuedEvents)
-        assertEquals(listOf(PushRevocation(endpoint, setOf(id))), runtime.pendingRevocations())
+        assertEquals(1L, runtime(memory).snapshot().expiredEvents)
+        val plaintext = AesGcmEncryptedBlobStore(memory, key).readPlaintext()!!
+        try {
+            assertFalse(plaintext.decodeToString().contains("sms-sensitive-body"))
+        } finally { plaintext.fill(0) }
     }
 }

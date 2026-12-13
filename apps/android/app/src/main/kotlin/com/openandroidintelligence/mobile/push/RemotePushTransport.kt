@@ -1,115 +1,70 @@
 package com.openandroidintelligence.mobile.push
 
-import java.io.IOException
-import java.util.logging.Logger
-import kotlinx.coroutines.CancellationException
+import com.openandroidintelligence.gateway.schema.Json
+import com.openandroidintelligence.gateway.schema.JsonFields
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
-/** 按持久会话身份投递引用，收件状态由本机账本和 ACK 决定。 */
+/** 仅向已选会话直发一条完整消息，目录不可用时保留原目标。 */
 class RemotePushTransport(
-    private val runtime: DevicePushRuntime,
-    private val withSession: suspend (RemotePushTarget, suspend (RemotePushSession) -> PushReceipt) -> PushReceipt?,
+    private val templates: PushMessageTemplates,
+    private val withSession: suspend (RemotePushTarget, suspend (RemotePushSession) -> PushOutcome) -> PushOutcome?,
     private val identityCurrent: (RemotePushTarget) -> Boolean,
 ) : PushTransport {
-    override suspend fun verifyEndpoint(endpoint: PushEndpoint): EndpointVerification {
-        val target = endpoint.remoteTarget
-        // 回执轮询只读本机账本，目标暂时断线也可核对已有回执。
-        return if (identityCurrent(target)) EndpointVerification.VALID else EndpointVerification.UNAVAILABLE
-    }
+    override suspend fun verifyEndpoint(endpoint: PushEndpoint): EndpointVerification =
+        if (identityCurrent(endpoint.remoteTarget)) EndpointVerification.VALID else EndpointVerification.UNAVAILABLE
 
-    override suspend fun send(delivery: PushDelivery,stillAuthorized: () -> Boolean): PushReceipt {
-        val target = delivery.endpoint.remoteTarget
-        check(stillAuthorized() && identityCurrent(target)) { "PUSH_AUTHORIZATION_CHANGED" }
-        return withSession(target) { session ->
-            check(session.target.sameIdentity(target) && session.isCurrent()) { "PUSH_SESSION_UNAVAILABLE" }
-            sendReference(delivery, target, session, stillAuthorized)
-        } ?: error("PUSH_SESSION_UNAVAILABLE")
-    }
-
-    private suspend fun sendReference(
+    override suspend fun send(
         delivery: PushDelivery,
-        target: RemotePushTarget,
-        session: RemotePushSession,
         stillAuthorized: () -> Boolean,
-    ): PushReceipt {
-        fun beforeSend() {
-            if (!stillAuthorized() || !session.isCurrent() || !identityCurrent(target)) {
-                throw RemotePushNotDispatched("PUSH_AUTHORIZATION_CHANGED")
+        beginDispatch: () -> Unit,
+    ): PushOutcome {
+        val target = delivery.endpoint.remoteTarget
+        if (!stillAuthorized() || !identityCurrent(target)) return PushOutcome.NOT_SENT
+        var dispatchStarted = false
+        val outcome = withSession(target) { session ->
+            fun beforeSend() {
+                if (!stillAuthorized() || !session.target.sameIdentity(target) || !session.isCurrent() || !identityCurrent(target)) {
+                    throw RemotePushNotDispatched("PUSH_AUTHORIZATION_CHANGED")
+                }
+            }
+            beforeSend()
+            session.sendText(delivery.requestId, delivery.event.messageText(templates), ::beforeSend) {
+                beforeSend()
+                beginDispatch()
+                dispatchStarted = true
+                // 加密提交期间随时可能撤权，写帧前再次核对。
+                beforeSend()
             }
         }
-        val ledger = runtime.remoteLedger
-        val receipt = ledger.prepare(delivery, stillAuthorized)
-        // 会话历史只接收非秘密引用，取件和确认仍需独立授权。
-        val reference = RemotePushReference(target.phoneHostDeviceId, receipt.deliveryId, receipt.eventId,
-            receipt.payloadDigest, receipt.expiresAt)
-        beforeSend()
-        if (ledger.beginDispatch(receipt.deliveryId, stillAuthorized)) {
-            dispatchReference(session, reference, ::beforeSend)
-        }
-        return poll(delivery, receipt.deliveryId, stillAuthorized)
-    }
-
-    private suspend fun dispatchReference(session: RemotePushSession, reference: RemotePushReference, beforeSend: () -> Unit) {
-        val ledger = runtime.remoteLedger
-        val state = try {
-            session.notifyReference(reference.deliveryId, reference, beforeSend)
-            RemotePushDispatchState.ACCEPTED
-        } catch (cancelled: CancellationException) {
-            finishCancelledDispatch(reference, cancelled)
-        } catch (failure: IllegalStateException) {
-            unknownDispatch(failure)
-        } catch (failure: IllegalArgumentException) {
-            unknownDispatch(failure)
-        } catch (failure: IOException) {
-            unknownDispatch(failure)
-        }
-        ledger.finishDispatch(reference.deliveryId, state)
-    }
-
-    private fun finishCancelledDispatch(reference: RemotePushReference, cancelled: CancellationException): Nothing {
-        val state = if (cancelled.provesReferenceNotSent(reference)) {
-            RemotePushDispatchState.NOT_SENT
-        } else {
-            RemotePushDispatchState.OUTCOME_UNKNOWN
-        }
-        try {
-            runtime.remoteLedger.finishDispatch(reference.deliveryId, state)
-        } catch (failure: IOException) {
-            cancelled.addSuppressed(failure)
-        } catch (failure: IllegalStateException) {
-            if (failure !== cancelled) cancelled.addSuppressed(failure)
-        }
-        throw cancelled
-    }
-
-    private fun unknownDispatch(failure: Exception): RemotePushDispatchState {
-        Logger.getLogger("RemotePushTransport").warning("PUSH_OUTCOME_UNKNOWN:${failure.javaClass.simpleName}")
-        return RemotePushDispatchState.OUTCOME_UNKNOWN
-    }
-
-    override suspend fun poll(delivery: PushDelivery,deliveryId: String,stillAuthorized: () -> Boolean): PushReceipt {
-        val target = delivery.endpoint.remoteTarget
-        fun requireCurrent() {
-            val queuedAuthorized=stillAuthorized()
-            if (!identityCurrent(target) || (!queuedAuthorized && !runtime.remoteLedger.consumedReceiptCurrent(delivery, deliveryId)))
-                throw CancellationException("PUSH_AUTHORIZATION_CHANGED")
-        }
-        requireCurrent()
-        val record = runtime.remoteLedger.receipt(deliveryId)
-            ?: return PushReceipt(delivery.endpoint, delivery.event.eventId, deliveryId, PushReceiptState.RETRY)
-        check(record.endpoint == delivery.endpoint && record.eventId == delivery.event.eventId &&
-            record.kind == delivery.event.kind) { "PUSH_RECEIPT_SCOPE_MISMATCH" }
-        requireCurrent()
-        return PushReceipt(record.endpoint, record.eventId, record.deliveryId, record.receiptState())
-    }
-
-    private fun RemotePushReceiptRecord.receiptState(): PushReceiptState = when {
-        consumed -> PushReceiptState.CONSUMED
-        dispatchState == RemotePushDispatchState.ACCEPTED -> PushReceiptState.ACCEPTED
-        else -> PushReceiptState.RETRY
-    }
-
-    /** 本机撤销已经原子移除正文，未发给远端正文，无远端缓冲需要再清理。 */
-    suspend fun revoke(revocation: PushRevocation) {
-        runtime.remoteLedger.revoke(revocation)
+        return outcome ?: if (dispatchStarted) PushOutcome.OUTCOME_UNKNOWN else PushOutcome.NOT_SENT
     }
 }
+
+private val eventTime = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss xxx", Locale.ROOT)
+
+/** 采集时按手机此时所在时区计算事件发生时的偏移，随原文加密保存。 */
+internal fun pushEventTime(sourceAt: Long): String = eventTime.format(Instant.ofEpochMilli(sourceAt).atZone(ZoneId.systemDefault()))
+
+/** 仅拼接用户选择的可读内容，保留原文中的空格和换行。 */
+private fun PushEvent.messageText(templates: PushMessageTemplates): String {
+    val payload = JsonFields.obj(Json.parse(payloadJson)) ?: throw PushStateUnavailable()
+    val row = JsonFields.obj(JsonFields.field(payload, "record")) ?: throw PushStateUnavailable()
+    fun text(name: String) = JsonFields.string(row, name).orEmpty()
+    val time = text("localTime")
+    val body = text("body")
+    return when (kind) {
+        PushKind.NOTIFICATION -> {
+            val source = text("appLabel").ifBlank { text("packageName") }
+            val title = text("title")
+            if (title.isBlank()) templates.notification.format(Locale.ROOT, source, time, body)
+            else templates.titledNotification.format(Locale.ROOT, source, title, time, body)
+        }
+        PushKind.SMS -> templates.sms.format(Locale.ROOT, text("senderAddress"), time, body)
+    }
+}
+
+/** 由应用在初始化时载入固定的中文推送格式。 */
+class PushMessageTemplates(val notification: String, val titledNotification: String, val sms: String)

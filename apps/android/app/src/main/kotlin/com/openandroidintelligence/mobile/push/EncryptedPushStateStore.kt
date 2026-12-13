@@ -2,7 +2,6 @@ package com.openandroidintelligence.mobile.push
 
 import android.content.Context
 import com.openandroidintelligence.gateway.schema.Json
-import com.openandroidintelligence.gateway.schema.JsonValue
 import com.openandroidintelligence.kernel.SmsScopeMode
 import com.openandroidintelligence.encrypted.store.AesGcmEncryptedBlobStore
 import com.openandroidintelligence.encrypted.store.AndroidKeystoreOutboxKeyProvider
@@ -38,9 +37,36 @@ class EncryptedPushStateStore(
         try {
             val bytes = blob.readPlaintext() ?: return@synchronized PushStoredState(installationId)
             try {
-                PushStateCodec.decode(bytes).also { check(it.installationId == installationId) }
+                val state = PushStateCodec.decode(bytes)
+                check(state.installationId == installationId)
+                if (PushStateCodec.isLegacy(bytes)) migrate(bytes, state) else state
             } finally { bytes.fill(0) }
-        } catch (_: Exception) { throw PushStateUnavailable() }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: IOException) {
+            throw PushStateUnavailable(failure)
+        } catch (failure: IllegalStateException) {
+            throw PushStateUnavailable(failure)
+        } catch (failure: IllegalArgumentException) {
+            throw PushStateUnavailable(failure)
+        } catch (failure: NoSuchElementException) {
+            throw PushStateUnavailable(failure)
+        } catch (failure: SecurityException) {
+            throw PushStateUnavailable(failure)
+        }
+    }
+
+    /** 完整校验安装归属和旧格式后才原子替换。写入结果无法验证时保持关闭。 */
+    private fun migrate(previous: ByteArray, state: PushStoredState): PushStoredState {
+        check(persistedMatches(previous) == true)
+        val committed = write(state.revision, state, previous).getOrThrow()
+        val expected = PushStateCodec.encode(committed)
+        try {
+            check(persistedMatches(expected) == true)
+            return committed
+        } finally {
+            expected.fill(0)
+        }
     }
 
     internal fun save(expectedRevision: Long, next: PushStoredState): PushStoredState = synchronized(lock) {
@@ -131,16 +157,19 @@ class EncryptedPushStateStore(
     }
 }
 
-/** 只读取当前版本的加密状态，保留队列、回执、撤销和扫描游标。 */
+/** 格式 8 只保存直发队列。格式 7 必须完整验证后才能迁移。 */
 internal object PushStateCodec {
-    private const val VERSION = 7
+    private const val VERSION = 8
+    private const val LEGACY = 7
+
+    fun isLegacy(bytes: ByteArray) = java.nio.ByteBuffer.wrap(bytes).int == LEGACY
 
     fun encode(state: PushStoredState): ByteArray = encodeBytes {
         writeInt(VERSION)
         text(state.installationId)
         writeLong(state.revision)
         writeLong(state.observedAtEpochMs)
-        config(state.configuration, RemotePushTarget::encodeStored)
+        config(state.configuration)
         writeLong(state.expiredEvents)
         writeLong(state.revokedDeliveries)
         writeLong(state.capacityRejections)
@@ -150,18 +179,12 @@ internal object PushStateCodec {
         state.smsCursor?.let { writeLong(it.providerId); writeLong(it.receivedAtEpochMs) }
         writeInt(state.seen.size)
         state.seen.forEach { (id, expiry) -> text(id); writeLong(expiry) }
-        writeRevocations(state.revocations)
-        writeInt(state.remoteReceipts.size)
-        state.remoteReceipts.values.forEach { writeReceipt(it) }
-        writeRecipients(state.remoteRecipients)
-        writeLong(state.authorizationGeneration)
-    }
-
-    /** 授权只绑定配置与路由身份。展示名称变更不会改变授权摘要。 */
-    fun encodeAuthorization(state: PushStoredState): ByteArray = encodeBytes {
-        writeInt(VERSION)
-        text(state.installationId)
-        config(state.configuration, RemotePushTarget::encode)
+        writeInt(state.lastFailureByTarget.size)
+        state.lastFailureByTarget.forEach { (identity, failure) ->
+            text(identity)
+            text(failure.eventId)
+            text(failure.reason.name)
+        }
         writeLong(state.authorizationGeneration)
     }
 
@@ -176,7 +199,8 @@ internal object PushStateCodec {
     }
 
     private fun DataInputStream.readState(): PushStoredState {
-        check(readInt() == VERSION)
+        val version = readInt()
+        check(version == VERSION || version == LEGACY)
         val installation = text(2_048)
         val revision = nonnegative()
         val observed = nonnegative()
@@ -184,20 +208,32 @@ internal object PushStateCodec {
         val expired = nonnegative()
         val revoked = nonnegative()
         val capacity = nonnegative()
-        val events = List(count(4_096)) { readEvent() }
+        val events = List(count(4_096)) { readEvent(version) }
         check(events.map { it.event.eventId }.distinct().size == events.size)
-        val cursor = if (readBoolean()) PushSmsCursor(readLong(), nonnegative()) else null
+        val cursor = if (flag()) PushSmsCursor(readLong(), nonnegative()) else null
         val seen = linkedMapOf<String, Long>()
         repeat(count(MAX_PUSH_SEEN_EVENTS)) {
             check(seen.put(text(128), nonnegative()) == null)
         }
-        val revocations = readRevocations()
-        val receipts = readReceipts()
-        val recipients = readRecipients()
+        val failures = if (version == LEGACY) {
+            readLegacyTail()
+            emptyMap()
+        } else readFailures()
         val authorizationGeneration = nonnegative()
         check(available() == 0 && events.all { it.event.eventId in seen })
-        return PushStoredState(installation, revision, observed, configuration, events, seen, expired, revoked,
-            capacity, cursor, revocations, receipts, recipients, authorizationGeneration)
+        // 保留原去重期限和游标。旧积压没有直发授权，整批退役。
+        val pending = if (version == LEGACY) emptyList() else events
+        return PushStoredState(installation, revision, observed, configuration, pending, seen, expired, revoked,
+            capacity, cursor, failures, authorizationGeneration)
+    }
+
+    private fun DataInputStream.readFailures(): Map<String, PushFailure> = buildMap {
+        repeat(count(MAX_PUSH_ENDPOINTS * 2)) {
+            val identity = text(128)
+            val failure = PushFailure(text(128), PushOutcome.valueOf(text(32)))
+            check(failure.reason in setOf(PushOutcome.TOO_LARGE, PushOutcome.REJECTED))
+            check(put(identity, failure) == null)
+        }
     }
 
     private fun DataOutputStream.writeEvent(queued: QueuedPushEvent) {
@@ -210,116 +246,88 @@ internal object PushStateCodec {
         writeLong(queued.retentionDeadlineEpochMs)
         strings(queued.smsMatchedKeywords)
         writeInt(queued.targets.size)
-        queued.targets.forEach { (target, deliveryId) -> endpoint(target); optional(deliveryId) }
+        queued.targets.forEach { (target, dispatch) ->
+            endpoint(target)
+            text(dispatch.requestId)
+            writeBoolean(dispatch.outcomeUnknown)
+        }
     }
 
-    private fun DataInputStream.readEvent(): QueuedPushEvent {
+    private fun DataInputStream.readEvent(version: Int): QueuedPushEvent {
         val id = text(128)
-        val kind = PushKind.entries[readInt()]
+        val kind = checkNotNull(PushKind.entries.getOrNull(readInt()))
         val captured = nonnegative()
         val expires = nonnegative()
-        val payload = text(MAX_PUSH_EVENT_BYTES)
+        val payload = text(if (version == LEGACY) 65_536 else MAX_PUSH_EVENT_BYTES)
         val deadline = nonnegative()
         val proof = strings()
         check(expires >= captured && deadline <= expires)
         check(kind == PushKind.SMS || proof.isEmpty())
         check(proof.all { it.isNotBlank() && it.length <= MAX_SMS_PUSH_FILTER_ENTRY_LENGTH })
-        val targets = linkedMapOf<PushEndpoint, String?>()
+        val targets = linkedMapOf<PushEndpoint, PushDispatch>()
         repeat(count(MAX_PUSH_ENDPOINTS)) {
             val target = endpoint()
             check(target !in targets)
-            targets[target] = optional()
+            targets[target] = if (version == LEGACY) {
+                PushDispatch(optional().orEmpty(), true)
+            } else {
+                PushDispatch(text(128).also { check(it.isNotBlank()) }, flag())
+            }
         }
         check(targets.isNotEmpty())
         return QueuedPushEvent(PushEvent(id, kind, captured, expires, payload), targets, deadline, proof)
     }
 
-    private fun DataOutputStream.writeRevocations(revocations: Map<PushEndpoint, Set<String>>) {
-        writeInt(revocations.size)
-        revocations.forEach { (target, ids) -> endpoint(target); strings(ids) }
-    }
-
-    private fun DataInputStream.readRevocations(): Map<PushEndpoint, Set<String>> = buildMap {
-        var totalIds = 0
-        repeat(count(MAX_PUSH_REVOCATION_ROUTES)) {
-            val target = endpoint()
-            val ids = List(count(MAX_PUSH_REVOCATION_IDS)) { text(128) }
-            totalIds += ids.size
-            val distinctIds = ids.toSet()
-            check(ids.isNotEmpty() && ids.size == distinctIds.size && totalIds <= MAX_PUSH_REVOCATION_IDS)
-            check(ids.all { it.isNotBlank() } && put(target, distinctIds) == null)
+    /** 只读完整的旧尾部，遇到重复、非法身份、无效状态或截断必须拒绝迁移。 */
+    private fun DataInputStream.readLegacyTail() {
+        val routes = mutableSetOf<PushEndpoint>()
+        var remaining = 131_072
+        repeat(count(4_096)) {
+            check(routes.add(endpoint()))
+            val size = count(remaining)
+            val ids = List(size) { text(128).also { check(it.isNotBlank()) } }
+            check(size > 0 && ids.toSet().size == size)
+            remaining -= size
+        }
+        val requests = mutableSetOf<String>()
+        repeat(count(131_072)) {
+            check(requests.add(text(128)))
+            endpoint()
+            text(128)
+            text(128)
+            nonnegative()
+            flag()
+            optional()
+            check(text(32) in setOf("prepared", "dispatched", "accepted", "outcome_unknown", "not_sent"))
+            check(readInt() in PushKind.entries.indices)
+        }
+        val targets = mutableSetOf<PushEndpoint>()
+        repeat(count(MAX_PUSH_ENDPOINTS * 2)) {
+            check(targets.add(endpoint()))
+            check(Regex("[0-9a-f]{64}").matches(text(128)))
+            check(Regex("sha256:[0-9a-f]{64}").matches(text(128)))
+            flag()
         }
     }
 
-    private fun DataOutputStream.writeReceipt(receipt: RemotePushReceiptRecord) {
-        text(receipt.deliveryId)
-        endpoint(receipt.endpoint)
-        text(receipt.eventId)
-        text(receipt.payloadDigest)
-        writeLong(receipt.expiresAt)
-        writeBoolean(receipt.consumed)
-        optional(receipt.readerKey)
-        text(receipt.dispatchState.storedValue)
-        writeInt(receipt.kind.ordinal)
-    }
-
-    private fun DataInputStream.readReceipts(): Map<String, RemotePushReceiptRecord> = buildMap {
-        repeat(count(MAX_PUSH_REVOCATION_IDS)) {
-            val id = text(128)
-            val target = endpoint()
-            val eventId = text(128)
-            val digest = text(128)
-            val expiresAt = nonnegative()
-            val consumed = readBoolean()
-            val reader = optional()
-            val storedState = text(32)
-            val dispatchState = RemotePushDispatchState.entries.single { it.storedValue == storedState }
-            val receipt = RemotePushReceiptRecord(id, target, eventId, digest, expiresAt, consumed,
-                reader, dispatchState, kind = PushKind.entries[readInt()])
-            check(put(id, receipt) == null)
-        }
-    }
-
-    private fun DataOutputStream.writeRecipients(recipients: Map<PushEndpoint, RemotePushRecipientBinding>) {
-        require(recipients.size <= MAX_PUSH_RECIPIENTS)
-        writeInt(recipients.size)
-        recipients.forEach { (target, binding) ->
-            endpoint(target)
-            text(binding.principalKey)
-            text(binding.configurationDigest)
-            writeBoolean(binding.active)
-        }
-    }
-
-    private fun DataInputStream.readRecipients(): Map<PushEndpoint, RemotePushRecipientBinding> = buildMap {
-        repeat(count(MAX_PUSH_RECIPIENTS)) {
-            val target = endpoint()
-            val principal = text(128)
-            val digest = text(128)
-            check(Regex("[0-9a-f]{64}").matches(principal))
-            check(Regex("sha256:[0-9a-f]{64}").matches(digest))
-            check(put(target, RemotePushRecipientBinding(principal, digest, readBoolean())) == null)
-        }
-    }
-
-    private fun DataOutputStream.config(value: PushConfiguration, encodeTarget: (RemotePushTarget) -> JsonValue) {
+    private fun DataOutputStream.config(value: PushConfiguration) {
         writeBoolean(value.notifications.enabled)
         strings(value.notifications.scope.packageIds)
         strings(value.notifications.scope.keywords)
-        endpoints(value.notifications.endpoints, encodeTarget)
+        endpoints(value.notifications.endpoints)
         writeBoolean(value.sms.enabled)
         strings(value.sms.scope.senderAddresses)
         text(value.sms.scope.mode.name)
         strings(value.sms.scope.keywords)
-        endpoints(value.sms.endpoints, encodeTarget)
+        endpoints(value.sms.endpoints)
         writeInt(value.retentionHours)
         writeInt(value.maxEvents)
         writeInt(value.maxQueueBytes)
     }
 
     private fun DataInputStream.config(): PushConfiguration {
-        val notifications = NotificationPushSettings(readBoolean(), NotificationPushScope(nonBlankStrings(1_024), nonBlankStrings(MAX_PUSH_STATE_BYTES)), endpoints())
-        val smsEnabled = readBoolean()
+        val notifications = NotificationPushSettings(flag(), NotificationPushScope(nonBlankStrings(1_024), nonBlankStrings(MAX_PUSH_STATE_BYTES)), endpoints())
+        val smsEnabled = flag()
         val senders = strings()
         val mode = SmsScopeMode.valueOf(text(64))
         val keywords = strings()
@@ -327,30 +335,30 @@ internal object PushStateCodec {
         return PushConfiguration(notifications, sms, readInt(), readInt(), readInt())
     }
 
-    private fun DataOutputStream.endpoint(value: PushEndpoint, encodeTarget: (RemotePushTarget) -> JsonValue = RemotePushTarget::encodeStored) {
+    private fun DataOutputStream.endpoint(value: PushEndpoint) {
         val target = value.remoteTarget
-        // 沿用 v7 的 Remote 字节布局，已入队事件、回执和批准摘要可原样恢复。
+        // 沿用格式 7 的目标身份和名称布局。
         text(target.origin)
         text(target.accountId)
         text(target.identity)
         writeLong(0)
         writeBoolean(true)
-        text(Json.canonical(encodeTarget(target)))
+        text(Json.canonical(target.encodeStored()))
     }
 
     private fun DataInputStream.endpoint(): PushEndpoint {
         val origin = text(1_024)
         val account = text(1_024)
         val id = text(1_024)
-        check(readLong() == 0L && readBoolean()) { "PUSH_REMOTE_TARGET_REQUIRED" }
+        check(readLong() == 0L && flag()) { "PUSH_REMOTE_TARGET_REQUIRED" }
         val target = RemotePushTarget.decode(Json.parse(text(16_384)))
         check(target.origin == origin && target.accountId == account && target.identity == id) { "PUSH_REMOTE_ENDPOINT_MISMATCH" }
         return target.endpoint()
     }
 
-    private fun DataOutputStream.endpoints(value: Set<PushEndpoint>, encodeTarget: (RemotePushTarget) -> JsonValue) {
+    private fun DataOutputStream.endpoints(value: Set<PushEndpoint>) {
         writeInt(value.size)
-        value.forEach { endpoint(it, encodeTarget) }
+        value.forEach { endpoint(it) }
     }
 
     private fun DataInputStream.endpoints(): Set<PushEndpoint> = buildSet {
@@ -370,8 +378,8 @@ internal object PushStateCodec {
             }
         }
     }
-    private fun DataOutputStream.optional(value: String?) { writeBoolean(value != null); if (value != null) text(value) }
-    private fun DataInputStream.optional() = if (readBoolean()) text(512) else null
+    private fun DataInputStream.flag() = readUnsignedByte().also { check(it in 0..1) } == 1
+    private fun DataInputStream.optional() = if (flag()) text(512) else null
     private fun DataOutputStream.text(value: String) { val bytes = value.toByteArray(); writeInt(bytes.size); write(bytes) }
     private fun DataInputStream.text(max: Int): String {
         val size = readInt()

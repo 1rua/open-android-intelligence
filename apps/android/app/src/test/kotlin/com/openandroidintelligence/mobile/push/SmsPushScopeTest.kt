@@ -45,7 +45,7 @@ class SmsPushScopeTest {
         runtime.configure(configuration(keywords(emptySet())))
         assertFalse(runtime.isCollectionAllowed(PushKind.SMS))
         assertEquals(0, runtime.snapshot().queuedEvents)
-        assertEquals(4, runtime.snapshot().pendingRevocations)
+        assertEquals(4L, runtime.snapshot().revokedDeliveries)
     }
 
     @Test fun fullBodyAndInternalProofSurviveRestartWhileOnlyBodyIsDelivered() = runBlocking {
@@ -59,10 +59,10 @@ class SmsPushScopeTest {
         assertFalse(saved.event.payloadJson.contains("CODE"))
         val restarted = DevicePushRuntime(store(memory), PushSystemAccess { true }, clock)
         restarted.signInForPush(endpoint)
-        val transport = TestPushTransport { PushReceiptState.ACCEPTED }
-        assertEquals(1, restarted.deliver(transport).accepted)
+        val transport = TestPushTransport { PushOutcome.NOT_SENT }
+        assertEquals(1, restarted.deliver(transport).pending)
         assertTrue(transport.deliveries.all { it.event.eventId == captured.eventId && it.event.payloadJson == saved.event.payloadJson })
-        assertEquals("delivery", store(memory).load().events.single().targets[endpoint])
+        assertEquals(transport.deliveries.single().requestId, store(memory).load().events.single().targets.getValue(endpoint).requestId)
         val cursor = restarted.smsCursor()
         restarted.configure(configuration(keywords(setOf("code", "new-condition"))))
         assertEquals(1, restarted.snapshot().queuedEvents)
@@ -70,46 +70,47 @@ class SmsPushScopeTest {
         restarted.configure(configuration(keywords(setOf("new-condition"))))
         assertEquals(0, restarted.snapshot().queuedEvents)
         assertEquals(cursor, restarted.smsCursor())
-        assertEquals(setOf(captured.eventId), restarted.pendingRevocations().single().eventIds)
+        assertEquals(1L, restarted.snapshot().revokedDeliveries)
     }
 
     @Test fun switchingFromAllRechecksQueuedBodyWithoutRewindingCursor() {
         val runtime = runtime(SmsPushScope())
-        val first = runtime.onSms(sms(1, body = "没有匹配内容"))
+        runtime.onSms(sms(1, body = "没有匹配内容"))
         assertEquals(1, runtime.snapshot().queuedEvents)
         val cursor = runtime.smsCursor()
         runtime.configure(configuration(keywords(setOf("code"))))
         assertEquals(0, runtime.snapshot().queuedEvents)
-        assertEquals(setOf(first.eventId), runtime.pendingRevocations().single().eventIds)
+        assertEquals(1L, runtime.snapshot().revokedDeliveries)
         assertEquals(cursor, runtime.smsCursor())
     }
 
-    @Test fun phoneAndKeywordChangesKeepOnlyProvableUnackedRowsAndExactReceiptsAndDeadlines() = runBlocking {
+    @Test fun phoneAndKeywordChangesKeepOnlyProvablePendingRowsAndExactRequestsAndDeadlines() = runBlocking {
         val memory = InMemoryOutboxPersistence()
         val runtime = runtime(SmsPushScope(), memory)
         val a = runtime.onSms(sms(1, "A", "code apple"))
         val b = runtime.onSms(sms(2, "B", "code pear"))
-        runtime.deliver(TestPushTransport { PushReceiptState.ACCEPTED })
+        runtime.deliver(TestPushTransport { PushOutcome.NOT_SENT })
         val before = store(memory).load()
         val aBefore = before.events.first { it.event.eventId == a.eventId }
         runtime.configure(configuration(SmsPushScope(setOf("A"))))
         assertEquals(1, runtime.snapshot().queuedEvents)
         assertEquals(aBefore, store(memory).load().events.single())
-        assertEquals(setOf(b.eventId), runtime.pendingRevocations().single().eventIds)
+        assertEquals(1L, runtime.snapshot().revokedDeliveries)
         assertEquals(before.smsCursor, runtime.smsCursor())
         runtime.configure(configuration(keywords(setOf("APPLE"))))
         assertEquals(aBefore, store(memory).load().events.single())
         runtime.configure(configuration(keywords(setOf("pear"))))
         assertEquals(0, runtime.snapshot().queuedEvents)
-        assertEquals(setOf(a.eventId, b.eventId), runtime.pendingRevocations().single().eventIds)
+        assertEquals(2L, runtime.snapshot().revokedDeliveries)
+        assertTrue(b.eventId in before.seen)
         assertEquals(before.seen, store(memory).load().seen)
     }
 
-    @Test fun resendAfterRestartAndBeforeEachHttpAttemptRevalidatesScope() = runBlocking {
+    @Test fun resendAfterRestartAndBeforeEachSendAttemptRevalidatesScope() = runBlocking {
         val memory = InMemoryOutboxPersistence()
         val runtime = runtime(keywords(setOf("code")), memory)
         runtime.onSms(sms(1))
-        runtime.deliver(TestPushTransport { PushReceiptState.ACCEPTED })
+        runtime.deliver(TestPushTransport { PushOutcome.NOT_SENT })
         val restarted = DevicePushRuntime(store(memory), PushSystemAccess { true }, clock)
         restarted.signInForPush(endpoint)
         val transport = TestPushTransport()
@@ -117,15 +118,15 @@ class SmsPushScopeTest {
         restarted.deliver(transport)
         assertTrue(transport.deliveries.isEmpty())
         assertEquals(0, restarted.snapshot().queuedEvents)
-        assertEquals(1, restarted.snapshot().pendingRevocations)
+        assertEquals(1L, restarted.snapshot().revokedDeliveries)
     }
 
-    @Test fun staleConfigurationCompareIsAtomicButQueueAcksAndCursorUpdatesDoNotCauseConflicts() = runBlocking {
+    @Test fun staleConfigurationCompareIsAtomicButQueueDeliveriesAndCursorUpdatesDoNotCauseConflicts() = runBlocking {
         val memory = InMemoryOutboxPersistence()
         val runtime = runtime(SmsPushScope(), memory)
         val original = runtime.snapshot().configuration
         runtime.onSms(sms(1))
-        runtime.deliver(TestPushTransport { PushReceiptState.ACCEPTED })
+        runtime.deliver(TestPushTransport { PushOutcome.NOT_SENT })
         val queued = store(memory).load()
         runtime.configure(original.copy(retentionHours = 96), expectedConfiguration = original)
         assertEquals(queued.events, store(memory).load().events)

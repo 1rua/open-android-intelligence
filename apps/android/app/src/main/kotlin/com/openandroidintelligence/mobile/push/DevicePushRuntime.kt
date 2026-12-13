@@ -34,14 +34,9 @@ class DevicePushRuntime(
     private var loginEpoch = 0L
     private var remoteAccount: Triple<String, String, Long>? = null
     private val loggedIn get() = journal.healthy && remoteAccount != null
-    internal val remoteLedger = RemotePushLedger(journal, ::routeRevision)
 
     /** Process-local hook: composition enqueues unique Android system work, never starts a poll loop. */
     @Volatile var onWorkAvailable: (() -> Unit)? = null
-    /** Cleanup metadata is already durable when this lock-free callback fires. */
-    @Volatile var onRevocationAvailable: (() -> Unit)? = null
-    @Volatile var revocationCallbackFailed: Boolean = false
-        private set
     @Volatile var schedulingFailed: Boolean = false
         private set
 
@@ -60,7 +55,6 @@ class DevicePushRuntime(
 
     fun configure(configuration: PushConfiguration, expectedConfiguration: PushConfiguration? = null): PushSnapshot {
         val cancellations: List<ActiveAttempt>
-        val notifyCleanup: Boolean
         val snapshot: PushSnapshot
         synchronized(lock) {
             journal.checkConfigurationAvailable()
@@ -68,13 +62,11 @@ class DevicePushRuntime(
             val nextConfig = configuration.frozen()
             val configurationChanged = nextConfig != state.configuration
             val now = now()
-            val remoteRevocations = mutableListOf<Pair<PushEndpoint, String>>()
             var revoked = 0L
             val events = state.events.mapNotNull { queued ->
                 val allowed = nextConfig.permitsQueued(queued)
                 val endpoints = nextConfig.endpointsFor(queued.event.kind)
                 val targets = queued.targets.filterKeys { allowed && it in endpoints }
-                remoteRevocations += (queued.targets.keys - targets.keys).map { it to queued.event.eventId }
                 revoked += queued.targets.size - targets.size
                 if (targets.isEmpty()) null else queued.copy(
                     retentionDeadlineEpochMs = minOf(
@@ -85,9 +77,9 @@ class DevicePushRuntime(
                 )
             }
             var next = state.copy(configuration = nextConfig, events = events, revokedDeliveries = state.revokedDeliveries + revoked,
-                smsCursor = state.smsCursor,
-                revocations = mergeRevocations(state.revocations, remoteRevocations),
-                remoteRecipients = if (configurationChanged) emptyMap() else state.remoteRecipients,
+                lastFailureByTarget = state.lastFailureByTarget.filterKeys { key ->
+                    (nextConfig.sms.endpoints + nextConfig.notifications.endpoints).any { it.remoteTarget.identity == key }
+                },
                 authorizationGeneration = if (configurationChanged) nextAuthorizationGeneration() else state.authorizationGeneration)
             next = prune(next, now)
             // Never silently evict unacknowledged data to save a smaller capacity setting.
@@ -97,33 +89,19 @@ class DevicePushRuntime(
             if (next != state) commitConfiguration(next, configurationChanged)
             cancellations = active.filter { !authorized(it.delivery, it.loginEpoch, it.readAuthorizationRevision) }
             snapshot = snapshotLocked()
-            notifyCleanup = state.revocations.isNotEmpty()
         }
         cancel(cancellations)
-        if (notifyCleanup) notifyRevocations()
         wakeWork()
         return snapshot
     }
 
-    /** Bounded HTTP batches; available even with no events, no enabled push, or no login. */
-    fun pendingRevocations(): List<PushRevocation> = synchronized(lock) {
-        checkHealthy()
-        state.revocations.flatMap { (endpoint, ids) ->
-            ids.toList().chunked(MAX_PUSH_REVOCATION_BATCH).map { PushRevocation(endpoint, it.toSet()) }
+    /** 急停使已经开始的采集和投递失效，即使用户随后立即恢复。 */
+    internal fun onEmergencyStop() {
+        val attempts = synchronized(lock) {
+            loginEpoch += 1
+            active.toList()
         }
-    }
-
-    /** Call only after the authenticated Core confirms this exact batch. Concurrent additions stay pending. */
-    fun acknowledgeRevocation(revocation: PushRevocation): Boolean = synchronized(lock) {
-        checkHealthy()
-        val batch = revocation.frozen()
-        val current = state.revocations[batch.endpoint] ?: return@synchronized false
-        val remaining = current - batch.eventIds
-        if (remaining.size == current.size) return@synchronized false
-        val next = state.revocations.toMutableMap()
-        if (remaining.isEmpty()) next.remove(batch.endpoint) else next[batch.endpoint] = remaining
-        commit(state.copy(revocations = next, observedAtEpochMs = now()))
-        true
+        cancel(attempts)
     }
 
     internal fun onInstallationPolicyChanged() {
@@ -137,14 +115,8 @@ class DevicePushRuntime(
         val next = if (origin != null && accountId != null && epoch != null) Triple(origin, accountId, epoch) else null
         val cancellations = synchronized(lock) {
             if (remoteAccount == next) return
-            val changed = remoteAccount != null
             remoteAccount = next
             loginEpoch += 1
-            val remaining = if (changed) emptyMap() else state.remoteRecipients.filterKeys(::accountPermits)
-            if (changed || remaining != state.remoteRecipients) {
-                commit(state.copy(remoteRecipients = remaining,
-                    authorizationGeneration = if (changed) nextAuthorizationGeneration() else state.authorizationGeneration))
-            }
             maintainLocked()
             active.toList()
         }
@@ -244,18 +216,6 @@ class DevicePushRuntime(
         snapshotLocked()
     }
 
-    internal fun revokeRemoteRecipients() = synchronized(lock) {
-        checkHealthy()
-        commit(state.copy(remoteRecipients=emptyMap(),authorizationGeneration=nextAuthorizationGeneration()))
-    }
-
-    /** 身份失效只撤销收件许可，原目标配置、事件和未ACK回执保持原归属。 */
-    internal fun invalidateRemoteRecipients(targetCurrent: (RemotePushTarget) -> Boolean) = synchronized(lock) {
-        checkHealthy()
-        val remaining = state.remoteRecipients.filterKeys { targetCurrent(it.remoteTarget) }
-        if (remaining != state.remoteRecipients) commit(state.copy(remoteRecipients=emptyMap(),authorizationGeneration=nextAuthorizationGeneration()))
-    }
-
     private fun nextAuthorizationGeneration(): Long {
         check(state.authorizationGeneration < Long.MAX_VALUE) { "PUSH_AUTHORIZATION_GENERATION_EXHAUSTED" }
         return state.authorizationGeneration+1
@@ -274,8 +234,8 @@ class DevicePushRuntime(
             runAttempt(transport, delivery)?.let(outcomes::add)
         }
         synchronized(lock) {
-            deliveryResult(outcomes.size, outcomes.count { it == AttemptOutcome.ACCEPTED },
-                outcomes.count { it == AttemptOutcome.ACKNOWLEDGED }, outcomes.count { it == AttemptOutcome.RETRY }, paused = !loggedIn)
+            deliveryResult(outcomes.size, outcomes.count { it == AttemptOutcome.DELIVERED },
+                outcomes.count { it == AttemptOutcome.FAILED }, paused = !loggedIn)
         }
     }
 
@@ -285,7 +245,8 @@ class DevicePushRuntime(
         if (!loggedIn) return@synchronized emptyList()
         val allowedKinds = PushKind.entries.filter { permittedRevision(it, null) }.toSet()
         state.events.asSequence().filter { it.event.kind in allowedKinds }
-            .flatMap { queued -> queued.targets.keys.asSequence().map { PushDelivery(queued.event, it) } }
+            .flatMap { queued -> queued.targets.asSequence().filterNot { it.value.outcomeUnknown }
+                .map { PushDelivery(queued.event, it.key, it.value.requestId.toCharArray().concatToString()) } }
             .filter { accountPermits(it.endpoint) }
             .take(limit).toList()
     }
@@ -317,7 +278,7 @@ class DevicePushRuntime(
 
     private fun retryAttempt(failure: Exception): AttemptOutcome {
         Logger.getLogger(DevicePushRuntime::class.java.name).fine("PUSH_DELIVERY_RETRY:${failure.javaClass.simpleName}")
-        return AttemptOutcome.RETRY
+        return AttemptOutcome.FAILED
     }
 
     private fun registerAttempt(running: ActiveAttempt): Boolean = synchronized(lock) {
@@ -331,10 +292,9 @@ class DevicePushRuntime(
         val queued = state.events.first { it.event.eventId == delivery.event.eventId }
         if (state.events.last() == queued && queued.targets.keys.last() == delivery.endpoint) return
         val targets = queued.targets.toMutableMap()
-        val receipt = targets.remove(delivery.endpoint)
-        targets[delivery.endpoint] = receipt
-        // The codec preserves list/map order. Persist progress before HTTP so retries,
-        // unavailable routes and interrupted batches yield without losing any receipt.
+        val dispatch = checkNotNull(targets.remove(delivery.endpoint))
+        targets[delivery.endpoint] = dispatch
+        // 出站前持久化轮转顺序，离线或中断的目标不会一直占据队首。
         commit(state.copy(
             events = state.events.filter { it.event.eventId != delivery.event.eventId } + queued.copy(targets = targets),
             observedAtEpochMs = now(),
@@ -343,45 +303,59 @@ class DevicePushRuntime(
 
     private suspend fun attempt(transport: PushTransport, delivery: PushDelivery, epoch: Long, revision: Long): AttemptOutcome {
         // 目标暂时不可达时保留原队列，直至授权撤销或到期。
-        if (transport.verifyEndpoint(delivery.endpoint) != EndpointVerification.VALID) return AttemptOutcome.RETRY
+        if (transport.verifyEndpoint(delivery.endpoint) != EndpointVerification.VALID) return AttemptOutcome.FAILED
         val stillAuthorized = { synchronized(lock) { authorized(delivery, epoch, revision) } }
         if (!stillAuthorized()) return AttemptOutcome.SKIPPED
-        val pendingId = synchronized(lock) { queuedFor(delivery)?.targets?.get(delivery.endpoint) }
-        val receipt = if (pendingId != null && remoteLedger.receipt(pendingId)?.canDispatch != true) {
-            transport.poll(delivery, pendingId, stillAuthorized)
-        } else transport.send(delivery, stillAuthorized)
-        if (!receipt.matches(delivery, pendingId)) return AttemptOutcome.RETRY
-        return synchronized(lock) { applyReceipt(delivery, receipt, epoch, revision) }
+        val outcome = try {
+            transport.send(delivery, stillAuthorized) {
+                synchronized(lock) {
+                    if (!stillAuthorized()) throw RemotePushNotDispatched("PUSH_AUTHORIZATION_CHANGED")
+                    markDispatchLocked(delivery)
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            if (cancelled.provesNotSent(delivery.requestId)) {
+                synchronized(lock) { finishLocked(delivery, PushOutcome.NOT_SENT) }
+            }
+            throw cancelled
+        }
+        return synchronized(lock) { finishLocked(delivery, outcome) }
     }
 
-    private fun applyReceipt(delivery: PushDelivery, receipt: PushReceipt, epoch: Long, revision: Long): AttemptOutcome {
-        // 接收者可能在会话通知返回之前完成 ACK，正文在此前已经原子清理。
-        if (receipt.state == PushReceiptState.CONSUMED && epoch == loginEpoch &&
-            remoteLedger.consumedReceiptCurrent(delivery, receipt.deliveryId, revision)) return AttemptOutcome.ACKNOWLEDGED
-        if (!authorized(delivery, epoch, revision)) return AttemptOutcome.SKIPPED
-        return persistReceipt(delivery, receipt)
-    }
-
-    private fun persistReceipt(delivery: PushDelivery, receipt: PushReceipt): AttemptOutcome {
+    /** 在正文提交前先把此目标封为结果未知。写失败、崩溃和失联均不能触发盲重发。 */
+    private fun markDispatchLocked(delivery: PushDelivery) {
         val queued = checkNotNull(queuedFor(delivery))
-        val targets = queued.targets.toMutableMap()
-        val outcome = when (receipt.state) {
-            PushReceiptState.CONSUMED -> {
-                targets.remove(delivery.endpoint)
-                AttemptOutcome.ACKNOWLEDGED
-            }
-            PushReceiptState.ACCEPTED -> {
-                targets[delivery.endpoint] = receipt.deliveryId
-                AttemptOutcome.ACCEPTED
-            }
-            PushReceiptState.RETRY -> return AttemptOutcome.RETRY
-        }
-        val events = state.events.mapNotNull {
-            if (it != queued) it else targets.takeIf { updated -> updated.isNotEmpty() }?.let { queued.copy(targets = it) }
-        }
-        commit(state.copy(events = events, observedAtEpochMs = now()))
-        return outcome
+        val dispatch = queued.targets.getValue(delivery.endpoint)
+        check(!dispatch.outcomeUnknown)
+        val updated = queued.copy(targets = queued.targets + (delivery.endpoint to dispatch.copy(outcomeUnknown = true)))
+        commit(state.copy(events = state.events.map { if (it === queued) updated else it }))
     }
+
+    private fun finishLocked(delivery: PushDelivery, outcome: PushOutcome): AttemptOutcome {
+        val queued = queuedFor(delivery) ?: return AttemptOutcome.SKIPPED
+        val dispatch = queued.targets.getValue(delivery.endpoint)
+        if (outcome == PushOutcome.OUTCOME_UNKNOWN) return AttemptOutcome.FAILED
+        if (outcome == PushOutcome.DELIVERED && !dispatch.outcomeUnknown) return AttemptOutcome.FAILED
+        val targets = queued.targets.toMutableMap()
+        val failures = state.lastFailureByTarget.toMutableMap()
+        if (outcome == PushOutcome.NOT_SENT) {
+            if (!dispatch.outcomeUnknown) return AttemptOutcome.FAILED
+            targets[delivery.endpoint] = dispatch.copy(outcomeUnknown = false)
+        } else {
+            targets.remove(delivery.endpoint)
+            if (outcome != PushOutcome.DELIVERED) {
+                failures[delivery.endpoint.remoteTarget.identity] = PushFailure(delivery.event.eventId, outcome)
+            }
+        }
+        val events = replaceTargets(queued, targets)
+        commit(state.copy(events = events, lastFailureByTarget = failures, observedAtEpochMs = now()))
+        return if (outcome == PushOutcome.DELIVERED) AttemptOutcome.DELIVERED else AttemptOutcome.FAILED
+    }
+
+    private fun replaceTargets(queued: QueuedPushEvent, targets: Map<PushEndpoint, PushDispatch>) =
+        state.events.mapNotNull {
+            if (it !== queued) it else if (targets.isEmpty()) null else queued.copy(targets = targets)
+        }
 
     private fun enqueue(
         kind: PushKind,
@@ -402,18 +376,32 @@ class DevicePushRuntime(
             if (nextCursor != state.smsCursor) commit(state.copy(smsCursor = nextCursor))
             return PushCaptureResult(PushCaptureStatus.DUPLICATE, id)
         }
-        val payload = Json.canonical(Json.of(mapOf("kind" to kind.name.lowercase(), "record" to record)))
-        if (payload.toByteArray().size > MAX_PUSH_EVENT_BYTES) return PushCaptureResult(PushCaptureStatus.TOO_LARGE, id)
+        val stored = record + ("localTime" to pushEventTime(sourceAt))
+        val payload = Json.canonical(Json.of(mapOf("kind" to kind.name.lowercase(), "record" to stored)))
         val expiry = minOf(now + ttl, sourceAt + ttl)
-        val event = QueuedPushEvent(PushEvent(id, kind, now, expiry, payload), endpoints.associateWith { null },
+        val event = QueuedPushEvent(PushEvent(id, kind, now, expiry, payload), endpoints.associateWith { PushDispatch() },
             smsMatchedKeywords = smsMatchedKeywords.toSet())
         val next = state.copy(events = state.events + event, seen = state.seen + (id to expiry), smsCursor = nextCursor)
         if (!hasQueueCapacity(next)) {
-            commit(state.copy(capacityRejections = state.capacityRejections + 1))
-            return PushCaptureResult(PushCaptureStatus.QUEUE_FULL, id)
+            return rejectCapacity(next, event)
         }
         commit(next)
         return PushCaptureResult(PushCaptureStatus.ENQUEUED, id)
+    }
+
+    private fun rejectCapacity(next: PushStoredState, event: QueuedPushEvent): PushCaptureResult {
+        val id = event.event.eventId
+        val rejected = state.copy(capacityRejections = state.capacityRejections + 1)
+        val alone = next.copy(events = listOf(event), seen = mapOf(id to event.event.expiresAtEpochMs))
+        if (hasQueueCapacity(alone)) {
+            // 临时满队等待已有正文出队，不能越过此条短信。
+            commit(rejected)
+            return PushCaptureResult(PushCaptureStatus.QUEUE_FULL, id)
+        }
+        val failures = event.targets.keys.associate { it.remoteTarget.identity to PushFailure(id, PushOutcome.TOO_LARGE) }
+        // 即使空队也无法容纳，记录逐目标失败后才能推进游标。
+        commit(rejected.copy(smsCursor = next.smsCursor, lastFailureByTarget = rejected.lastFailureByTarget + failures))
+        return PushCaptureResult(PushCaptureStatus.TOO_LARGE, id)
     }
 
     private fun maintainLocked() {
@@ -427,11 +415,8 @@ class DevicePushRuntime(
             observedAtEpochMs = now,
             events = events,
             seen = value.seen.filterValues { it > now },
-            remoteReceipts=value.remoteReceipts.filterValues { it.expiresAt > now },
+            lastFailureByTarget = value.lastFailureByTarget.filterValues { failure -> failure.eventId in value.seen || failure.reason == PushOutcome.TOO_LARGE },
             expiredEvents = value.expiredEvents + value.events.size - events.size,
-            revocations = mergeRevocations(value.revocations, value.events.filter { it.retentionDeadlineEpochMs <= now }.flatMap { queued ->
-                queued.targets.keys.map { it to queued.event.eventId }
-            }),
         )
     }
 
@@ -451,7 +436,7 @@ class DevicePushRuntime(
     }
 
     private fun queuedFor(delivery: PushDelivery): QueuedPushEvent? =
-        state.events.firstOrNull { it.event.eventId == delivery.event.eventId && delivery.endpoint in it.targets }
+        state.events.firstOrNull { it.event.eventId == delivery.event.eventId && it.targets[delivery.endpoint]?.requestId == delivery.requestId }
 
     private fun now() = journal.now()
     private fun commit(next: PushStoredState) = journal.commit(next)
@@ -468,18 +453,16 @@ class DevicePushRuntime(
     private fun snapshotLocked() = PushSnapshot(
         state.configuration.frozen(), state.revision, loggedIn, state.events.size,
         state.events.sumOf { it.targets.size }, encodedSize(state), state.expiredEvents,
-        state.revokedDeliveries, state.capacityRejections, state.revocations.values.sumOf { it.size },
+        state.revokedDeliveries, state.capacityRejections,
+        state.events.sumOf { queued -> queued.targets.values.count { it.outcomeUnknown } },
+        state.lastFailureByTarget.toMap(),
     )
 
-    private fun deliveryResult(attempted: Int, accepted: Int, acknowledged: Int, failures: Int, paused: Boolean) =
-        PushDeliveryResult(attempted, accepted, acknowledged, state.events.sumOf { it.targets.size }, failures, paused)
+    private fun deliveryResult(attempted: Int, delivered: Int, failures: Int, paused: Boolean) =
+        PushDeliveryResult(attempted, delivered, state.events.sumOf { it.targets.size }, failures, paused)
 
     private fun cancel(attempts: List<ActiveAttempt>) {
         attempts.forEach { it.job.cancel() }
-    }
-
-    private fun notifyRevocations() {
-        onRevocationAvailable?.let { revocationCallbackFailed = pushCallbackFailed("PUSH_REVOCATION_CALLBACK", it) }
     }
 
     private fun wakeWork() {
@@ -488,5 +471,5 @@ class DevicePushRuntime(
 
     private fun checkHealthy() = journal.checkHealthy()
     private data class ActiveAttempt(val delivery: PushDelivery, val loginEpoch: Long, val readAuthorizationRevision: Long, val job: Job)
-    private enum class AttemptOutcome { SKIPPED, ACCEPTED, ACKNOWLEDGED, RETRY }
+    private enum class AttemptOutcome { SKIPPED, DELIVERED, FAILED }
 }

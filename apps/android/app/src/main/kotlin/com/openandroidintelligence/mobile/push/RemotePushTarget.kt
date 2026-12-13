@@ -4,7 +4,6 @@ import com.openandroidintelligence.control.remote.ControlOrigin
 import com.openandroidintelligence.gateway.schema.Json
 import com.openandroidintelligence.gateway.schema.JsonFields
 import com.openandroidintelligence.gateway.schema.JsonValue
-import java.util.UUID
 import kotlinx.coroutines.CancellationException
 
 /** 四级展示名称随队列和选择保存，名称不参与投递身份。 */
@@ -84,84 +83,16 @@ data class RemotePushTarget(
 interface RemotePushSession {
     val target: RemotePushTarget
     fun isCurrent(): Boolean
-    /** 只传非秘密引用。beforeSend 仅在提交引用之前调用。 */
-    suspend fun notifyReference(requestId: String, reference: RemotePushReference, beforeSend: () -> Unit)
+    /** 准备请求与实际提交分开，准备失败不会误判为正文已发。 */
+    suspend fun sendText(requestId: String, text: String, beforeSend: () -> Unit, beginDispatch: () -> Unit): PushOutcome
 }
 
 internal class RemotePushNotDispatched(code: String, cause: Throwable? = null) : CancellationException(code) {
     init { if (cause != null) initCause(cause) }
 }
 
-internal enum class RemotePushDispatchState(val storedValue: String) {
-    PREPARED("prepared"),
-    DISPATCHED("dispatched"),
-    ACCEPTED("accepted"),
-    OUTCOME_UNKNOWN("outcome_unknown"),
-    NOT_SENT("not_sent");
+/** 取消证据只属于当前投递。旧重试产生的异常不能证明新请求没有派发。 */
+internal class RemotePushUnsent(val requestId: String) : Throwable(null, null, false, false)
 
-    // 尚未跨过持久栅栏，或有可信的未发送证据时，可以沿用原投递编号。
-    val canDispatch: Boolean get() = this == PREPARED || this == NOT_SENT
-}
-
-/** 收件回执保存精确投递状态和取件主体。 */
-internal data class RemotePushReceiptRecord(
-    val deliveryId: String,
-    val endpoint: PushEndpoint,
-    val eventId: String,
-    val payloadDigest: String,
-    val expiresAt: Long,
-    val consumed: Boolean = false,
-    val readerKey: String? = null,
-    val dispatchState: RemotePushDispatchState = RemotePushDispatchState.PREPARED,
-    val kind: PushKind,
-) {
-    val canDispatch: Boolean get() = !consumed && dispatchState.canDispatch
-}
-internal fun RemotePushReceiptRecord.isConsumedFor(delivery: PushDelivery): Boolean =
-    consumed && endpoint == delivery.endpoint && eventId == delivery.event.eventId && kind == delivery.event.kind
-
-internal fun PushDelivery.newRemotePushReceipt(): RemotePushReceiptRecord = RemotePushReceiptRecord(
-    deliveryId = "delivery_" + UUID.randomUUID().toString().replace("-", ""),
-    endpoint = endpoint,
-    eventId = event.eventId,
-    payloadDigest = Json.sha256(Json.parse(event.payloadJson)),
-    expiresAt = event.expiresAtEpochMs,
-    kind = event.kind,
-)
-
-/** 普通会话允许持久化的非秘密通知；读取权仅由手机当前可信主体与本机授权授予。 */
-data class RemotePushReference(val phoneHostId: String,val deliveryId: String,val eventId: String,val payloadDigest: String,val expiresAtEpochMs: Long) {
-    fun encode(): JsonValue = Json.of(mapOf("type" to "oai.android.delivery","version" to 2,
-        "phoneHostId" to phoneHostId,"deliveryId" to deliveryId,"eventId" to eventId,"payloadDigest" to payloadDigest,
-        "expiresAtEpochMs" to expiresAtEpochMs,"readTool" to "android_read_delivery","ackTool" to "android_ack_delivery"))
-}
-
-/** 仅本机批准写入；键为包含Host/pin/backend/workspace/session的完整端点。 */
-internal data class RemotePushRecipientBinding(
-    val principalKey: String,
-    val configurationDigest: String,
-    val active: Boolean = true,
-)
-
-/** 确认详情来自本机持久目标和认证通道，远端参数不能覆盖其中任一身份字段。 */
-internal data class RemotePushRecipientApproval(
-    val deliveryId: String,
-    val eventId: String,
-    val payloadDigest: String,
-    val endpoint: PushEndpoint,
-    val reader: com.openandroidintelligence.control.remote.RemoteControlPrincipal,
-    val configurationDigest: String,
-    val readAuthorizationRevision: Long,
-) {
-    fun localParameters(): String {
-        val target = endpoint.remoteTarget
-        return Json.canonical(Json.of(mapOf(
-            "readerKeyFingerprint" to reader.controllerKeyFingerprint,
-            "targetHostKeyFingerprint" to target.hostKeyFingerprint,
-            "targetHostName" to pushTargetName(target.names.host, target.hostDeviceId),
-            "targetAgentName" to pushTargetName(target.names.agent),
-            "workspaceName" to pushTargetName(target.names.workspace, target.workspaceId),
-            "sessionName" to pushTargetName(target.names.session, target.sessionId),
-        )))
-    }
-}
+internal fun CancellationException.provesNotSent(requestId: String): Boolean =
+    this is RemotePushNotDispatched || suppressed.any { it is RemotePushUnsent && it.requestId === requestId }

@@ -143,7 +143,6 @@ class PhoneControlOverlay(
 
     private fun confirmationCopy(capability: String, parameters: String?): Pair<String, String?> = when (capability) {
         "org.openandroidintelligence.sms.send" -> service.getString(R.string.remote_phone_sms_confirmation_title) to smsConfirmation(parameters)
-        "push.bind_recipient" -> service.getString(R.string.remote_phone_push_recipient_title) to pushRecipientConfirmation(parameters)
         else -> service.getString(R.string.remote_phone_confirm, capability) to null
     }
 
@@ -153,17 +152,6 @@ class PhoneControlOverlay(
         val text = JsonFields.string(parameters, "text") ?: unavailableParameters()
         val subscription = JsonFields.int(parameters, "boundSubscriptionId") ?: unavailableParameters()
         return service.getString(R.string.remote_phone_sms_confirmation, recipient, subscription, text)
-    }
-
-    private fun pushRecipientConfirmation(raw: String?): String {
-        val parameters = confirmationParameters(raw)
-        val readerKey = JsonFields.string(parameters, "readerKeyFingerprint") ?: unavailableParameters()
-        val hostKey = JsonFields.string(parameters, "targetHostKeyFingerprint") ?: unavailableParameters()
-        val names = listOf("targetHostName", "targetAgentName", "workspaceName", "sessionName").map { key ->
-            JsonFields.string(parameters, key) ?: service.getString(R.string.remote_phone_push_unnamed_target)
-        }
-        return service.getString(R.string.remote_phone_push_recipient_confirmation,
-            readerKey, hostKey, names[0], names[1], names[2], names[3])
     }
 
     private fun confirmationParameters(raw: String?): JsonValue.JObject {

@@ -187,9 +187,9 @@ PushTargetTreeTest
 RemotePushTargetDirectoryTest
 RemotePushAcpDeliveryTest
 RemotePushCodexDeliveryTest
+RemotePushHarnessDeliveryTest
 RemotePushChannelAccessTest
 RemotePushTransportTest
-RemotePushRecipientAuthorizationTest
 RemoteCompletionNotificationTest
 AccessibilityServiceWiringTest
 DeviceAuthorizationCopyTest
@@ -205,6 +205,7 @@ NotificationPushScopeSettingsTest
 PushRevocationTest
 PushSettingsScreenTest
 PushStateCodecTest
+PushUpgradeTest
 ScreenCapabilityPresentationTest
 ScreenCaptureSystemConsentTest
 ScreenControlConfirmationDialogTest

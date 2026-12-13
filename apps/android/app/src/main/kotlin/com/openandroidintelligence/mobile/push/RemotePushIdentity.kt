@@ -1,7 +1,6 @@
 package com.openandroidintelligence.mobile.push
 
 import android.content.Context
-import com.openandroidintelligence.control.remote.ControlAccessBinding
 import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityProtector
 import com.openandroidintelligence.gateway.remote.auth.RemoteIdentityStore
 import com.openandroidintelligence.gateway.remote.authproduction.AndroidRemoteIdentityProtector
@@ -82,12 +81,6 @@ class RemotePushIdentity internal constructor(
 
     private fun RemoteStaticIdentity.matches(device: String, key: String): Boolean =
         deviceId.value == device && fingerprint(publicKey) == key
-
-    /** 这里只核对手机账号与Virtual Host；桌面收件主体须另经本机明确批准绑定完整目标。 */
-    fun accepts(access: ControlAccessBinding,target: RemotePushTarget): Boolean = isCurrent(target) &&
-        access.authorizationEpoch == target.accountEpoch && access.principal.origin.value == target.origin &&
-        access.principal.accountId == target.accountId && access.principal.hostDeviceId == target.phoneHostDeviceId &&
-        access.principal.hostKeyFingerprint == target.phoneHostKeyFingerprint
 
     private fun fingerprint(bytes: ByteArray)="sha256:"+MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 }

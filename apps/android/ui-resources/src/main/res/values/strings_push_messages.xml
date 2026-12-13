@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 对端收到的推送固定为中文。标题为空时整行省略，正文保留采集时的空格和换行。 -->
+    <string name="push_message_notification" translatable="false">【通知】\n来源：%1$s\n时间：%2$s\n正文：\n%3$s</string>
+    <string name="push_message_notification_with_title" translatable="false">【通知】\n来源：%1$s\n标题：%2$s\n时间：%3$s\n正文：\n%4$s</string>
+    <string name="push_message_sms" translatable="false">【短信】\n发件人：%1$s\n时间：%2$s\n正文：\n%3$s</string>
+</resources>

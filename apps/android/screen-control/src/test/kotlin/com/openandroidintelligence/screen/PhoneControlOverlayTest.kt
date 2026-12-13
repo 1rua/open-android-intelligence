@@ -12,7 +12,6 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import com.google.android.material.button.MaterialButton
 import com.openandroidintelligence.control.remote.*
@@ -402,39 +401,6 @@ class PhoneControlOverlayTest {
         } finally {
             overlay.close()
         }
-    }
-
-    @Test fun 首次推送收件绑定显示可信主体和精确目标且合成点击不能批准() = runTest {
-        val service=Robolectric.buildService(ScreenAccessibilityService::class.java).create().get()
-        val overlay=PhoneControlOverlay(service)
-        try {
-            val fields = mapOf("readerKeyFingerprint" to "sha256:client-pin", "targetHostKeyFingerprint" to "sha256:host-pin",
-                "targetHostName" to "电脑", "targetAgentName" to "Codex", "workspaceName" to "项目", "sessionName" to "维护")
-            val parameters=com.openandroidintelligence.gateway.schema.Json.canonical(com.openandroidintelligence.gateway.schema.Json.of(fields))
-            val waiting=async { overlay.confirm("push-recipient-owner","push.bind_recipient",parameters) };runCurrent()
-            val confirmation=view(overlay)
-            val title=(confirmation.getChildAt(0) as TextView).text.toString()
-            val detail=((confirmation.getChildAt(1) as ScrollView).getChildAt(0) as TextView).text.toString()
-            assertEquals(service.getString(R.string.remote_phone_push_recipient_title), title)
-            fields.values.forEach { assertTrue(detail.contains(it)) }
-            val params=confirmation.layoutParams as android.view.WindowManager.LayoutParams
-            assertEquals(android.view.WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,params.type)
-            assertTrue(params.flags and android.view.WindowManager.LayoutParams.FLAG_SECURE != 0)
-            val allow=confirmation.getChildAt(2) as Button
-            allow.performClick();runCurrent();assertFalse(waiting.isCompleted)
-            press(allow);runCurrent();assertTrue(waiting.await())
-            overlay.finish("push-recipient-owner")
-        } finally { overlay.close() }
-    }
-
-    @Test fun 推送收件确认缺少真实目标详情时拒绝建立窗口() = runTest {
-        val service=Robolectric.buildService(ScreenAccessibilityService::class.java).create().get()
-        val overlay=PhoneControlOverlay(service)
-        try {
-            assertConfirmationFailure("LOCAL_CONFIRMATION_PARAMETERS_UNAVAILABLE",
-                runCatching { overlay.confirm("push-missing", "push.bind_recipient", "{}") })
-            assertNull(overlay.protectedBounds)
-        } finally { overlay.close() }
     }
 
     @Test fun smsWithoutLocalParametersCannotCreateAnApprovalWindow() = runTest {
