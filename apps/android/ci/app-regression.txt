@@ -15,6 +15,7 @@
 LocalProfileStoreTest
 RemoteLocalEntryPointsTest
 RemoteLoginPresentationTest
+LauncherEntryTest
 RemoteDeviceNameSettingTest
 RemoteRootInteractionTest
 RemoteRuntimeTest
