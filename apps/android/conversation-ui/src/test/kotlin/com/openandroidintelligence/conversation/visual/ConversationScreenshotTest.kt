@@ -1,0 +1,209 @@
+package com.openandroidintelligence.conversation.visual
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.view.View
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.MaterialExpressiveTheme
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertWidthIsEqualTo
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import com.github.takahirom.roborazzi.RoborazziOptions
+import com.github.takahirom.roborazzi.captureRoboImage
+import com.openandroidintelligence.conversation.components.SettingsNavigationItem
+import com.openandroidintelligence.conversation.components.SettingsSectionCard
+import com.openandroidintelligence.conversation.components.SettingsSwitchItem
+import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.state.TimelineEntry
+import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
+import com.openandroidintelligence.conversation.workbench.ComposerBar
+import com.openandroidintelligence.conversation.workbench.MessageTimeline
+import com.openandroidintelligence.ui.resources.R as UiR
+import java.io.File
+import kotlin.math.roundToInt
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+private const val SCREENSHOT_SURFACE = "conversation-screenshot-surface"
+private const val EXPRESSIVE_ACTION = "expressive-action"
+private const val COMPOSER_SEND = "chat-composer-send"
+private const val PRESS_SETTLE_MILLIS = 320L
+private val screenshotOptions = RoborazziOptions(
+    captureType = RoborazziOptions.CaptureType.Screenshot(),
+)
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "zh-rCN-w393dp-h720dp-mdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class ConversationScreenshotTest {
+    @get:Rule val compose = createComposeRule()
+
+    private lateinit var contentView: View
+
+    @OptIn(ExperimentalMaterial3ExpressiveApi::class)
+    @Test
+    fun lightSettingsAndExpressiveButtonHaveTwoStates() {
+        var actions = 0
+        mountSurface(width = 360.dp) {
+            SettingsSectionCard {
+                // 外观和动效是设置列表中现有的入口。
+                SettingsNavigationItem("外观与动效", onClick = {})
+                SettingsSwitchItem("系统动态取色", checked = false, onCheckedChange = {})
+            }
+            MaterialExpressiveTheme(colorScheme = MaterialTheme.colorScheme) {
+                Button(
+                    shapes = ButtonDefaults.shapes(),
+                    onClick = { actions++ },
+                    modifier = Modifier.testTag(EXPRESSIVE_ACTION),
+                ) { Text(stringResource(UiR.string.conv_action_send)) }
+            }
+        }
+        captureRestingAndPressed("settings-light", EXPRESSIVE_ACTION) { actions }
+    }
+
+    @Test
+    fun darkCompactConversationShowsRestingAndPressedSend() {
+        var sends = 0
+        mountSurface(width = 360.dp, dark = true) {
+            ConversationRegion(onSend = { sends++ })
+        }
+        captureRestingAndPressed("conversation-dark-compact", COMPOSER_SEND) { sends }
+    }
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w900dp-h720dp-mdpi")
+    fun dynamicWideConversationKeepsLargeTextInBothStates() {
+        var sends = 0
+        mountSurface(width = 840.dp, dynamic = true, fontScale = 1.5f) {
+            ConversationRegion(onSend = { sends++ })
+        }
+        captureRestingAndPressed("conversation-dynamic-wide-large-text", COMPOSER_SEND) { sends }
+    }
+
+    private fun mountSurface(
+        width: Dp,
+        dark: Boolean = false,
+        dynamic: Boolean = false,
+        fontScale: Float = 1f,
+        content: @Composable ColumnScope.() -> Unit,
+    ) {
+        compose.setContent {
+            contentView = LocalView.current
+            val density = LocalDensity.current.density
+            CompositionLocalProvider(LocalDensity provides Density(density, fontScale)) {
+                OpenAndroidIntelligenceTheme(darkTheme = dark, dynamicColor = dynamic) {
+                    Surface(Modifier.width(width).testTag(SCREENSHOT_SURFACE)) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                            content = content,
+                        )
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag(SCREENSHOT_SURFACE).assertWidthIsEqualTo(width)
+    }
+
+    private fun captureRestingAndPressed(name: String, actionTag: String, actionCount: () -> Int) {
+        val action = compose.onNodeWithTag(actionTag).assertIsDisplayed()
+        val resting = drawSurface()
+        compose.mainClock.autoAdvance = false
+        val pressed = try {
+            action.performTouchInput { down(center) }
+            compose.mainClock.advanceTimeBy(PRESS_SETTLE_MILLIS)
+            compose.runOnIdle { assertEquals("松手前不得执行操作", 0, actionCount()) }
+            drawSurface()
+        } finally {
+            action.performTouchInput { up() }
+            compose.mainClock.autoAdvance = true
+        }
+        compose.runOnIdle { assertEquals("同一次触摸只应执行一次操作", 1, actionCount()) }
+        assertFalse("真实按下画面必须区别于静息画面", resting.sameAs(pressed))
+        captureScreenshot(resting, "$name-resting")
+        captureScreenshot(pressed, "$name-pressed")
+    }
+
+    private fun drawSurface(): Bitmap {
+        val bounds = compose.onNodeWithTag(SCREENSHOT_SURFACE).fetchSemanticsNode().boundsInRoot
+        return compose.runOnIdle {
+            val bitmap = Bitmap.createBitmap(bounds.width.roundToInt(), bounds.height.roundToInt(), Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            canvas.translate(-bounds.left, -bounds.top)
+            contentView.draw(canvas)
+            bitmap
+        }
+    }
+
+    private fun captureScreenshot(bitmap: Bitmap, name: String) {
+        val golden = File("src/test/resources/screenshots/$name.png")
+        if (System.getProperty("roborazzi.test.record") != "true") {
+            check(System.getProperty("roborazzi.test.verify") == "true") { "截图测试必须启用比对" }
+            assertTrue("缺少截图基准：${golden.path}", golden.isFile)
+        }
+        bitmap.captureRoboImage(golden, screenshotOptions)
+    }
+}
+
+@Composable
+private fun ConversationRegion(onSend: () -> Unit) {
+    // 固定会话内容与消息时刻，截图无需连接实际会话。
+    MessageTimeline(
+        listOf(
+            screenshotMessage("user", "请概括今天的计划。", isUser = true),
+            screenshotMessage("assistant", "先确认同步状态，再整理今天需要跟进的事项。", isUser = false),
+        ),
+    )
+    ComposerBar(
+        draft = "继续整理明天的计划。",
+        onDraftChange = {},
+        generation = GenerationState.IDLE,
+        canSend = true,
+        onSend = onSend,
+        onStop = {},
+        onPickCamera = {},
+        onPickGallery = {},
+        onPickDocument = {},
+        onVoiceInput = {},
+        applyImePadding = false,
+    )
+}
+
+private fun screenshotMessage(key: String, text: String, isUser: Boolean) = TimelineEntry(
+    key = key,
+    sender = key,
+    text = text,
+    isUser = isUser,
+    timestamp = 0L,
+    pendingAcceptance = false,
+    batchGroupId = null,
+)
