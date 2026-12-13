@@ -73,3 +73,55 @@ def test_device_reverse_removal_reports_errors_in_both_streams(
         driver.remove_reverse_tcp(18765)
     assert offline in str(raised.value)
     assert missing in str(raised.value)
+
+
+def test_clean_launch_waits_for_system_stop_before_activity_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 还原 API 35 在清理成功返回后才处理停止消息的时序。
+    driver = AdbAndroidDriver(serial="emulator-5554", repo_root=tmp_path)
+    pending_stop = False
+    foreground = False
+
+    def fake_adb(command: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+        nonlocal pending_stop, foreground
+        response = ""
+        if "devices" in command:
+            response = "emulator-5554\tdevice\n"
+        if "clear" in command:
+            pending_stop = True
+            response = "Success"
+        if "wait-for-broadcast-barrier" in command and "--flush-broadcast-loopers" in command:
+            pending_stop = False
+        if "start" in command:
+            foreground = not pending_stop
+            response = "Status: ok\nLaunchState: UNKNOWN (0)\nComplete" if pending_stop else "Status: ok"
+        return subprocess.CompletedProcess(command, 0, stdout=response, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_adb)
+    driver.start_app(clear_data=True, user_id=0)
+    assert foreground, "清理中积压的强停消息移除了刚启动的应用"
+
+
+def test_clean_launch_waits_for_android_12_broadcasts_when_barrier_is_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Android 12 和 13 只提供等待所有广播完成的命令。
+    driver = AdbAndroidDriver(serial="emulator-5554", repo_root=tmp_path)
+    ready = False
+    launched = False
+
+    def fake_adb(command: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+        nonlocal ready, launched
+        response = "emulator-5554\tdevice\n" if "devices" in command else ""
+        if "wait-for-broadcast-barrier" in command:
+            return subprocess.CompletedProcess(command, 255, "Unknown command: wait-for-broadcast-barrier\n", "")
+        if "wait-for-broadcast-idle" in command:
+            ready = True
+        if "start" in command:
+            launched = ready
+        return subprocess.CompletedProcess(command, 0, response, "")
+
+    monkeypatch.setattr(subprocess, "run", fake_adb)
+    driver.start_app(clear_data=True, user_id=0)
+    assert launched

@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .adb_command import E2EDeviceError, run_adb_command
+from .adb_command import E2EDeviceError, clear_before_launch, run_adb_command
 from .layout_pruner import (
     SemanticNode,
     prune_android_cli_json,
@@ -450,21 +450,7 @@ class AdbAndroidDriver:
         user_args = ["--user", str(target_user)] if target_user is not None else []
 
         if clear_data:
-            clear_cmd = ["shell", "pm", "clear", *user_args, package]
-            clear_proc = self._run(
-                clear_cmd, check=False, timeout=self.command_timeout
-            )
-            clear_out = f"{clear_proc.stdout or ''}\n{clear_proc.stderr or ''}".strip()
-            lowered_clear = clear_out.lower()
-            if (
-                clear_proc.returncode != 0
-                or "failed" in lowered_clear
-                or "exception" in lowered_clear
-                or "error:" in lowered_clear
-            ):
-                raise E2EDeviceError(
-                    f"清理应用数据失败 ({' '.join(clear_cmd)}): {clear_out or f'code={clear_proc.returncode}'}"
-                )
+            clear_before_launch(self._run, package, user_args, self.command_timeout)
         elif cold:
             self._run(
                 ["shell", "am", "force-stop", *user_args, package],
