@@ -4,10 +4,10 @@ import android.content.Context
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
-import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.RippleDrawable
 import android.os.Build
+import android.provider.Settings
+import android.view.ContextThemeWrapper
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
@@ -15,7 +15,12 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import com.google.android.material.R as MaterialR
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.color.MaterialColors
+import com.google.android.material.resources.MaterialAttributes
 import com.openandroidintelligence.control.remote.PhoneControlOverlayColors
+import com.openandroidintelligence.control.remote.PhoneControlOverlayTheme
 import kotlin.math.roundToInt
 import android.R.color as SystemColor
 
@@ -31,10 +36,11 @@ internal fun systemPhoneControlOverlayColors(context: Context): PhoneControlOver
         onPrimary = color(SystemColor.system_on_primary_light, SystemColor.system_on_primary_dark),
         secondaryContainer = color(SystemColor.system_secondary_container_light, SystemColor.system_secondary_container_dark),
         onSecondaryContainer = color(SystemColor.system_on_secondary_container_light, SystemColor.system_on_secondary_container_dark),
-        errorContainer = color(SystemColor.system_error_container_light, SystemColor.system_error_container_dark),
-        onErrorContainer = color(SystemColor.system_on_error_container_light, SystemColor.system_on_error_container_dark),
+        error = color(SystemColor.system_error_light, SystemColor.system_error_dark),
+        onError = color(SystemColor.system_on_error_light, SystemColor.system_on_error_dark),
     )
-    // Android 12/13 提供动态色阶。错误容器使用 Material 3 的基准角色。
+    // Android 12 和 13 提供动态色阶，错误色从 Material 3 明暗主题中解析。
+    val theme = materialContext(context)
     return PhoneControlOverlayColors(
         surfaceContainerHigh = color(SystemColor.system_neutral1_50, SystemColor.system_neutral1_800),
         onSurface = color(SystemColor.system_neutral1_900, SystemColor.system_neutral1_100),
@@ -43,10 +49,13 @@ internal fun systemPhoneControlOverlayColors(context: Context): PhoneControlOver
         onPrimary = color(SystemColor.system_accent1_0, SystemColor.system_accent1_800),
         secondaryContainer = color(SystemColor.system_accent2_100, SystemColor.system_accent2_700),
         onSecondaryContainer = color(SystemColor.system_accent2_900, SystemColor.system_accent2_100),
-        errorContainer = if (dark) 0xff8c1d18.toInt() else 0xfff9dedc.toInt(),
-        onErrorContainer = if (dark) 0xfff9dedc.toInt() else 0xff410e0b.toInt(),
+        error = MaterialColors.getColor(theme, androidx.appcompat.R.attr.colorError, "PhoneControlOverlay"),
+        onError = MaterialColors.getColor(theme, MaterialR.attr.colorOnError, "PhoneControlOverlay"),
     )
 }
+
+private fun materialContext(context: Context) =
+    ContextThemeWrapper(context, MaterialR.style.Theme_Material3Expressive_DayNight_NoActionBar)
 
 internal class PhoneControlOverlayView(
     context: Context,
@@ -56,35 +65,41 @@ internal class PhoneControlOverlayView(
     decide: ((Boolean) -> Unit)?,
     stop: () -> Unit,
 ) : LinearLayout(context) {
-    private val heading = TextView(context).apply {
+    private val material = materialContext(context)
+    private val heading = TextView(material).apply {
         text = title
-        textSize = 16f
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        setTextAppearance(MaterialR.style.TextAppearance_Material3_TitleMedium)
         setTextColor(colors.onSurface)
     }
     private var detailView: ScrollView? = null
     private var allowButton: Button? = null
     private var denyButton: Button? = null
-    private val stopButton = button(R.string.remote_phone_stop, colors.errorContainer, colors.onErrorContainer, stop)
+    private val stopButton = button(R.string.remote_phone_stop, colors.error, colors.onError, stop)
 
     init {
         orientation = VERTICAL
         setPadding(dp(16), dp(12), dp(16), dp(12))
-        background = fill(colors.surfaceContainerHigh, 20)
+        background = GradientDrawable().apply {
+            setColor(colors.surfaceContainerHigh)
+            cornerRadius = MaterialAttributes.resolveTypedValueOrThrow(
+                material, MaterialR.attr.shapeCornerSizeExtraLarge, "PhoneControlOverlay",
+            ).getDimension(resources.displayMetrics)
+        }
         withoutShadow()
         clipChildren = true
         clipToPadding = true
         addView(heading)
         if (detail != null) {
             val scroll = ScrollView(context).apply {
-                addView(TextView(context).apply {
+                addView(TextView(material).apply {
                     text = detail
-                    textSize = 14f
+                    setTextAppearance(MaterialR.style.TextAppearance_Material3_BodyMedium)
                     setTextColor(colors.onSurfaceVariant)
                 })
             }
             detailView = scroll
-            addView(scroll, LayoutParams(LayoutParams.MATCH_PARENT, resources.displayMetrics.heightPixels / 3).apply {
+            // 受限高度优先压缩可滚动的详情，始终为拒绝和急停保留完整的实测高度。
+            addView(scroll, LayoutParams(LayoutParams.MATCH_PARENT, resources.displayMetrics.heightPixels / 3, 1f).apply {
                 topMargin = dp(8)
             })
         }
@@ -123,24 +138,32 @@ internal class PhoneControlOverlayView(
         })
     }
 
-    private fun button(label: Int, container: Int, content: Int, action: () -> Unit): Button = Button(context).apply {
+    private fun button(label: Int, container: Int, content: Int, action: () -> Unit) = MaterialButton(material).apply {
         withoutShadow()
-        backgroundTintList = null
-        background = RippleDrawable(
-            ColorStateList.valueOf((content and 0x00ffffff) or 0x1f000000),
-            fill(container, 24),
-            fill(Color.WHITE, 24),
-        )
-        minHeight = dp(48)
-        minimumHeight = dp(48)
+        backgroundTintList = ColorStateList.valueOf(container)
+        rippleColor = requireNotNull(rippleColor).forContent(content)
+        val target = MaterialAttributes.resolveMinimumAccessibleTouchTarget(material)
+        minimumHeight = maxOf(minimumHeight, target)
+        minimumWidth = maxOf(minimumWidth, target)
         isAllCaps = false
-        setPadding(dp(16), dp(8), dp(16), dp(8))
         setText(label)
         setTextColor(content)
+        val shapes = shapeAppearance
+        // 已挂载窗口在下一次按压前重读偏好，不在 View 上长期持有全局监听。
+        fun refreshMotion() {
+            val app = context.applicationContext as? PhoneControlOverlayTheme
+            val scale = Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
+            val active = scale > 0f && app?.prefersReducedOverlayMotion() != true
+            if (active != shapeAppearance.isStateful) shapeAppearance = if (active) shapes else shapes.defaultShape
+        }
+        refreshMotion()
         var physicalDown = false
         setOnTouchListener { _, event ->
             when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> physicalDown = event.deviceId != 0 && event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)
+                MotionEvent.ACTION_DOWN -> {
+                    refreshMotion()
+                    physicalDown = event.deviceId != 0 && event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)
+                }
                 MotionEvent.ACTION_CANCEL -> physicalDown = false
             }
             false
@@ -167,9 +190,19 @@ internal class PhoneControlOverlayView(
         outlineProvider = null
     }
 
-    private fun fill(color: Int, radius: Int) = GradientDrawable().apply {
-        setColor(color)
-        cornerRadius = dp(radius).toFloat()
+    /** 复用原生按钮各状态的透明度，前景随用户的实际色板变化。 */
+    private fun ColorStateList.forContent(content: Int): ColorStateList {
+        val states = arrayOf(
+            intArrayOf(android.R.attr.state_pressed),
+            intArrayOf(android.R.attr.state_focused),
+            intArrayOf(android.R.attr.state_hovered),
+            intArrayOf(),
+        )
+        val colors = IntArray(states.size) { index ->
+            val source = getColorForState(states[index], defaultColor)
+            MaterialColors.compositeARGBWithAlpha(content, Color.alpha(source))
+        }
+        return ColorStateList(states, colors)
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).roundToInt()

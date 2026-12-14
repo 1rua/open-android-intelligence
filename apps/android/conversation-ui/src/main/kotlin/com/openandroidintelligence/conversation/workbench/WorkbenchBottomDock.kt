@@ -43,7 +43,9 @@ internal fun WorkbenchBottomDock(
                 onRetry = if (failure.canRetry) config.controller::retryTimeline else null,
             )
         }
-        if (state.isOnline && !state.approvalCardsSupported && !approvalHintDismissed) {
+        // 气泡高度有限，订阅故障期间先显示可重试的错误，恢复后再显示审批提示。
+        val deferApprovalHint = config.bubbleTitle != null && subscriptionFailure != null
+        if (state.isOnline && !state.approvalCardsSupported && !approvalHintDismissed && !deferApprovalHint) {
             ApprovalUnsupportedHint(onDismiss = onDismissApprovalHint)
         }
         config.quickControlState?.let { quickState ->
@@ -80,11 +82,11 @@ private fun WorkbenchDockComposer(
         onPickCamera = config.onPickCamera,
         onPickGallery = config.onPickGallery,
         onPickDocument = config.onPickDocument,
-        onVoiceInput = config.onVoiceInput,
+        onVoiceInput = { config.onVoiceInput?.invoke() },
         recording = config.recording,
         onCancelRecording = config.onCancelRecording,
         onFinishRecording = config.onFinishRecording,
-        voiceInputEnabled = controller.canSendVoiceAttachment(state.activeThreadId),
+        voiceInputEnabled = config.onVoiceInput != null && controller.canSendVoiceAttachment(state.activeThreadId),
         attachments = state.composerAttachments,
         pendingDeliveries = state.pendingDeliveries,
         onRetryPendingDelivery = controller::retryPendingDeliveries,

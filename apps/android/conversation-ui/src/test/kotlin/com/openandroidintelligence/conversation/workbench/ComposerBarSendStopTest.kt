@@ -4,6 +4,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -14,6 +19,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.model.AttachmentDraft
 import com.openandroidintelligence.conversation.model.AttachmentDraftId
 import com.openandroidintelligence.conversation.model.AttachmentState
@@ -107,7 +113,9 @@ class ComposerBarSendStopTest {
             }
         }
 
-        compose.onNodeWithContentDescription("排队等待当前任务完成").performClick()
+        val choice = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton)
+        compose.onNodeWithContentDescription("引导当前任务").assert(choice).assertHeightIsAtLeast(48.dp)
+        compose.onNodeWithContentDescription("排队等待当前任务完成").assert(choice).assertHeightIsAtLeast(48.dp).performClick()
         assertEquals("选择模式不得提交消息", 0, queued + steered + ordinary)
         assertEquals(original, draft)
         compose.onNode(hasSetTextAction()).assertTextEquals(original)

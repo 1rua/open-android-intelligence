@@ -14,7 +14,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -25,7 +24,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -163,14 +161,14 @@ fun WorkspaceConversationBrowser(
         renameSupported = renameSupported, organizationStoredLocally = organizationStoredLocally,
         managing = managing, online = online, busyThreadIds = busyThreadIds,
     )
-    val listState = rememberLazyListState()
+    val browser = LocalWorkspaceSearch.current ?: rememberDrawerSearchState()
     val config = rememberWorkspaceBrowserRenderConfig(
-        listState = listState, workspaceMenu = workspaceMenu, activeThreadId = activeThreadId,
+        browser = browser, workspaceMenu = workspaceMenu, activeThreadId = activeThreadId,
         organization = organization, capabilities = capabilities, onOpenThread = onOpenThread,
         onCreateThread = onCreateThread, onRefresh = onRefresh, actions = actions,
         onRenameTarget = { renameTarget = it }, onDeleteTarget = { deleteTarget = it },
     )
-    WorkspaceBrowserList(modifier = modifier, listState = listState, config = config)
+    WorkspaceBrowserList(modifier = modifier, listState = browser.scroll, config = config)
     WorkspaceRenameDeleteDialogs(
         renameTarget, deleteTarget, { renameTarget = null }, { deleteTarget = null },
         { id, value -> actions.rename(id, value) }, { id -> actions.delete(id) },
@@ -179,7 +177,7 @@ fun WorkspaceConversationBrowser(
 
 @Composable
 private fun rememberWorkspaceBrowserRenderConfig(
-    listState: LazyListState,
+    browser: DrawerSearchState,
     workspaceMenu: WorkspaceMenuState,
     activeThreadId: String?,
     organization: ConversationOrganization,
@@ -191,9 +189,10 @@ private fun rememberWorkspaceBrowserRenderConfig(
     onRenameTarget: (ConversationSummary) -> Unit,
     onDeleteTarget: (ConversationSummary) -> Unit,
 ): WorkspaceBrowserRenderConfig {
-    var query by rememberSaveable { mutableStateOf("") }
-    var filter by rememberSaveable { mutableStateOf(WORKSPACE_FILTER_ALL) }
-    var collapsedKeys by rememberSaveable { mutableStateOf(emptyList<String>()) }
+    val listState = browser.scroll
+    var query by browser.query
+    val filter = browser.filter.value ?: WORKSPACE_FILTER_ALL
+    var collapsedKeys by browser.collapsed
     val data = rememberWorkspaceBrowserData(workspaceMenu.groups, organization, query, filter)
     val dragController = rememberWorkspaceDragController(
         listState, data, collapsedKeys, query, filter, capabilities.canManage, capabilities.managing,
@@ -202,7 +201,7 @@ private fun rememberWorkspaceBrowserRenderConfig(
     )
     val callbacks = WorkspaceBrowserListCallbacks(
         onQueryChange = { query = it },
-        onFilterChange = { filter = it },
+        onFilterChange = { browser.filter.value = it },
         onToggleCollapse = { key ->
             collapsedKeys = if (key in collapsedKeys) collapsedKeys - key
             else { dragController.cancelIfWorkspace(key); collapsedKeys + key }
@@ -371,7 +370,7 @@ private fun LazyListScope.workspaceGroupLoadingItem(
             Modifier.animateItem(motion.fadeSpec, motion.placementSpec, motion.fadeSpec)
                 .fillMaxWidth().padding(top = Dimensions.SpaceTiny).padding(12.dp),
             contentAlignment = Alignment.Center,
-        ) { CircularProgressIndicator(Modifier.size(Dimensions.SmallIcon), strokeWidth = Dimensions.StrokeStitch) }
+        ) { CircularProgressIndicator(Modifier.size(Dimensions.SmallIcon), strokeWidth = Dimensions.StrokeMedium) }
     }
 }
 

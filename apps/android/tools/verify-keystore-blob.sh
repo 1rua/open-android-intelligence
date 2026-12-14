@@ -15,12 +15,12 @@ fi
 probe_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 project_dir=$(cd -- "$probe_dir/../../.." && pwd)
 probe_sdk=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-"$project_dir/.toolchains/android-sdk"}}
-probe_build_tools=${ANDROID_BUILD_TOOLS_VERSION:-35.0.0}
-probe_android_jar="$probe_sdk/platforms/android-35/android.jar"
+probe_build_tools=${ANDROID_BUILD_TOOLS_VERSION:-36.0.0}
+probe_android_jar="$probe_sdk/platforms/android-37.1/android.jar"
 probe_module_jar=${OAI_ENCRYPTED_STORE_JAR:-"$project_dir/apps/android/encrypted-store/build/intermediates/compile_library_classes_jar/debug/bundleLibCompileToJarDebug/classes.jar"}
 probe_stdlib=${KOTLIN_STDLIB_JAR:-}
 if [[ -z $probe_stdlib ]]; then
-    probe_stdlib=$(rg --files "${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib/2.1.20" | rg '/kotlin-stdlib-2\.1\.20\.jar$')
+    probe_stdlib=$(rg --files "${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2/files-2.1/org.jetbrains.kotlin/kotlin-stdlib/2.2.10" | rg '/kotlin-stdlib-2\.2\.10\.jar$')
 fi
 for probe_input in "$probe_android_jar" "$probe_module_jar" "$probe_stdlib"; do
     if [[ ! -f $probe_input ]]; then

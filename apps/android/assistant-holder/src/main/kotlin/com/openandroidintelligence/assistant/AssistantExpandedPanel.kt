@@ -1,16 +1,9 @@
 package com.openandroidintelligence.assistant
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.ui.res.stringResource
-import com.openandroidintelligence.ui.resources.R as UiR
-import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
@@ -19,27 +12,19 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowDownward
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -61,7 +46,9 @@ import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
+import com.openandroidintelligence.conversation.workbench.ScrollToLatestButton
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
+import com.openandroidintelligence.ui.design.isReduced
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -79,7 +66,7 @@ internal const val ASSISTANT_INPUT_BAR_TAG = "assistant-input-bar"
 internal const val ASSISTANT_SESSION_LIST_TAG = "assistant-session-list"
 
 /**
- * 会话框的形状：外缘两角统一使用 [AppRadius.Card]（20dp），与输入栏相接的底部两角为 0。
+ * 会话框的形状：外缘两角统一使用 [AppRadius.Card]，与输入栏相接的底部两角为 0。
  *
  * 两个容器上下紧贴、各自只保留外缘圆角，拼起来才是一张完整的卡片，
  * 而不是两个独立胶囊叠在一起。
@@ -91,7 +78,7 @@ internal val ConversationBoxShape = RoundedCornerShape(
     bottomEnd = 0.dp,
 )
 
-/** 输入栏的形状：顶部两角与消息区无缝衔接（0），外缘底部使用 [AppRadius.Card]（20dp）。 */
+/** 输入栏的形状：顶部两角与消息区无缝衔接（0），外缘底部使用 [AppRadius.Card]。 */
 internal val InputBarShape = RoundedCornerShape(
     topStart = 0.dp,
     topEnd = 0.dp,
@@ -147,7 +134,7 @@ internal fun <T> AssistantExpandedPanel(
     availableHeightPx: Int? = null,
     itemContent: @Composable LazyItemScope.(T) -> Unit,
 ) {
-    val reduceMotion = LocalMotionPolicy.current.reduceMotion
+    val reduceMotion = LocalMotionPolicy.current.isReduced
     val density = LocalDensity.current
     val configuration = LocalConfiguration.current
     val listState = rememberLazyListState()
@@ -227,8 +214,6 @@ internal fun <T> AssistantExpandedPanel(
                     shape = ConversationBoxShape,
                     color = MaterialTheme.colorScheme.surfaceContainer,
                     contentColor = MaterialTheme.colorScheme.onSurface,
-                    tonalElevation = 0.dp,
-                    shadowElevation = 0.dp,
                     border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
                     // 会话框吃掉上限内除输入栏外的全部高度：整块面板永远不超过上限，
                     // 内容再多也只在内部 LazyColumn 里滚动。
@@ -272,7 +257,7 @@ internal fun <T> AssistantExpandedPanel(
                                     // 新消息追加时不需要整段跳转就可见。
                                     reverseLayout = true,
                                     contentPadding = PaddingValues(
-                                        // 横向必须留白：会话框是 28dp 圆角的 Surface，会按形状裁剪；
+                                        // 横向必须留白：会话框是圆角的 Surface，会按形状裁剪；
                                         // 没有内边距时气泡两侧会直接顶到卡片边缘被切掉。
                                         start = Dimensions.TimelineHorizontal,
                                         end = Dimensions.TimelineHorizontal,
@@ -321,55 +306,6 @@ internal fun <T> AssistantExpandedPanel(
                     }
                 }
             }
-        }
-    }
-}
-
-/**
- * 「回到最新」：用户离开最新位置后出现（对齐 App 工作台的同名按钮与规格 §6 M13）。
- *
- * 150ms 淡入 + 0.9→1 缩放；开启减少动态时只做短暂淡化，不做缩放。
- * 工作台里的同名组件是 `conversation-ui` 模块 internal 的，本模块无法直接引用，
- * 所以这里沿用同一套动效令牌重新实现，而不是自造另一套时长与曲线。
- */
-@Composable
-internal fun ScrollToLatestButton(
-    visible: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val reduced = LocalMotionPolicy.current.reduceMotion
-    AnimatedVisibility(
-        visible = visible,
-        enter = fadeIn(MotionSpecs.fade(reduced)) + if (reduced) {
-            EnterTransition.None
-        } else {
-            scaleIn(
-                animationSpec = tween(MotionSpecs.Fast, easing = MotionSpecs.EmphasizedDecelerateEasing),
-                initialScale = 0.9f,
-            )
-        },
-        exit = fadeOut(MotionSpecs.fade(reduced)) + if (reduced) {
-            ExitTransition.None
-        } else {
-            scaleOut(
-                animationSpec = tween(MotionSpecs.Fast, easing = MotionSpecs.EmphasizedAccelerateEasing),
-                targetScale = 0.9f,
-            )
-        },
-        modifier = modifier,
-    ) {
-        FilledTonalButton(
-            onClick = onClick,
-            modifier = Modifier.padding(Dimensions.SpaceSmall),
-        ) {
-            Icon(
-                imageVector = Icons.Default.ArrowDownward,
-                contentDescription = null,
-                modifier = Modifier.size(Dimensions.SmallIcon),
-            )
-            Spacer(Modifier.width(Dimensions.SpaceSmall))
-            Text(stringResource(UiR.string.assistant_expanded_scroll_to_bottom))
         }
     }
 }

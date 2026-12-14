@@ -79,7 +79,7 @@ const val TEXT_TRUNCATION_MARKER = "\n\n…[内容已截断]…\n\n"
 private const val SENDER_USER = "user"
 
 private const val THEME_SYSTEM = "SYSTEM"
-private const val DEFAULT_PALETTE = "INDIGO"
+private const val DEFAULT_PALETTE = "EMBER"
 private const val APPROVAL_WAITING = "WAITING"
 private const val APPROVAL_TEXT_ONLY = "TEXT_ONLY"
 private const val APPROVAL_SUBMITTING_PREFIX = "SUBMITTING:"
@@ -224,7 +224,7 @@ data class AssistantNoticeDto(
 /** 外观偏好；与主进程保存的设置一一对应。 */
 data class AssistantAppearanceDto(
     val theme: String = THEME_SYSTEM,
-    val dynamicColor: Boolean = false,
+    val dynamicColor: Boolean = true,
     val palette: String = DEFAULT_PALETTE,
     val reduceMotion: Boolean = false,
     val streamingHapticFeedback: Boolean = false,
@@ -946,7 +946,7 @@ private fun JSONObject.toNoticeDto(): AssistantNoticeDto = AssistantNoticeDto(
 
 private fun JSONObject.toAppearanceDto(): AssistantAppearanceDto = AssistantAppearanceDto(
     theme = stringOrEmpty("theme").ifBlank { THEME_SYSTEM },
-    dynamicColor = optBoolean("dynamicColor", false),
+    dynamicColor = optBoolean("dynamicColor", true),
     palette = stringOrEmpty("palette").ifBlank { DEFAULT_PALETTE },
     reduceMotion = optBoolean("reduceMotion", false),
     streamingHapticFeedback = optBoolean("streamingHapticFeedback", false),

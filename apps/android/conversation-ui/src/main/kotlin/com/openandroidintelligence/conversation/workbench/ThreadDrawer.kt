@@ -16,6 +16,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.MenuOpen
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.HorizontalDivider
@@ -340,20 +343,22 @@ private fun DrawerHeader(
         ) {
             Text(
                 text = stringResource(UiR.string.common_app_name),
-                style = AppTextStyles.BrandWordmark,
+                style = if (showClose) AppTextStyles.BrandWordmark else MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
+                maxLines = if (showClose) 1 else 2,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
             if (showClose) {
-                IconButton(onClick = onCloseDrawer) {
+                IconButton(onClick = onCloseDrawer, shapes = IconButtonDefaults.shapes()) {
                     Icon(
                         imageVector = Icons.Default.Close,
                         contentDescription = stringResource(UiR.string.conv_drawer_cd_close),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+            } else {
+                ConversationSidebarToggle()
             }
         }
         Spacer(Modifier.height(Dimensions.SpaceMedium))
@@ -392,3 +397,21 @@ internal fun accountConnectionLabel(
 }
 
 private val DrawerHeaderTopPadding = 20.dp
+
+/** 会话栏内的切换按钮。展开时位于标题末尾，折叠后保留在窄栏顶部。 */
+@Composable
+internal fun ConversationSidebarToggle() {
+    val sidebar = LocalConversationSidebar.current ?: return
+    val visible = sidebar.value
+    val label = if (visible) UiR.string.conv_sidebar_collapse else UiR.string.conv_sidebar_expand
+    IconButton(
+        onClick = { sidebar.value = !sidebar.value },
+        shapes = IconButtonDefaults.shapes(),
+        modifier = Modifier.size(Dimensions.MinimumTouchTarget).testTag("chat-toggle-sidebar"),
+    ) {
+        Icon(
+            if (visible) Icons.AutoMirrored.Filled.MenuOpen else Icons.Default.Menu,
+            contentDescription = stringResource(label),
+        )
+    }
+}

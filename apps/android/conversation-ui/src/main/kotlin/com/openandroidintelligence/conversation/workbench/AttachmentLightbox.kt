@@ -414,7 +414,7 @@ private fun ImageStagePlaceholder(
             if (attachment.originalState == OriginalImageState.LOADING) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(Dimensions.Progress),
-                    strokeWidth = Dimensions.StrokeStitch,
+                    strokeWidth = Dimensions.StrokeMedium,
                 )
             }
             if (onRetryOriginal != null) {
@@ -447,7 +447,7 @@ private fun StageStatusChip(
             if (showProgress) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(Dimensions.SmallIcon),
-                    strokeWidth = Dimensions.StrokeStitch,
+                    strokeWidth = Dimensions.StrokeMedium,
                 )
             }
             Text(text = text, style = MaterialTheme.typography.bodySmall)

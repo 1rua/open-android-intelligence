@@ -435,3 +435,27 @@ def test_public_result_exposes_report_write_error(device: _SnapshotDevice, tmp_p
     assert isinstance(result.execution_error, failure_drill.IntentionalDrillTimeoutError)
     assert isinstance(result.report_error, OSError)
     assert result.report_size_bytes == 0 and "报告生成失败" in result.error_summary
+
+
+def test_chat_start_timeout_preserves_error_and_only_reports_app_crash_types(
+    device: _SnapshotDevice, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 还原安装后停在系统桌面的末次语义树，并混入其它进程的崩溃信息。
+    device.nodes = [_node("launcher"), _node("workspace")]
+    crash = (
+        "E AndroidRuntime: Process: example.unrelated, PID: 101\n"
+        "E AndroidRuntime: java.io.IOException: other-device-content\n"
+        "E AndroidRuntime: Process: com.openandroidintelligence.mobile, PID: 202\n"
+        "E AndroidRuntime: java.lang.RuntimeException: private-content\n"
+        "E AndroidRuntime: Caused by: java.lang.IllegalArgumentException: private-content\n"
+    )
+    monkeypatch.setattr(device, "recent_crash_log", lambda: crash)
+
+    (result,) = cli.run_scenarios(["--scenario", "chat_smoke", "--verbose"])
+
+    assert isinstance(result.execution_error, core.SmartWaitTimeoutError)
+    assert "onboarding-welcome-start" in result.execution_error.locator_desc
+    assert "tag=launcher" in result.execution_error.last_layout_summary
+    diagnostic = capsys.readouterr().err
+    assert "java.lang.RuntimeException" in diagnostic and "java.lang.IllegalArgumentException" in diagnostic
+    assert "java.io.IOException" not in diagnostic and "content" not in diagnostic

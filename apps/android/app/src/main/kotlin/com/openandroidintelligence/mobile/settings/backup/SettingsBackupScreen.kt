@@ -28,6 +28,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.openandroidintelligence.conversation.components.SettingsListItem
 import com.openandroidintelligence.conversation.components.SettingsNavigationItem
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
+import com.openandroidintelligence.conversation.components.SettingsSegmentedList
 import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.mobile.LocalProfileStore
@@ -118,37 +119,22 @@ internal fun SettingsBackupContent(
                 }
                 return@SettingsPageColumn
             }
-            SectionLabel("备份")
-            SettingsSectionCard {
-                SettingsNavigationItem(
-                    headline = "导出设置",
-                    supporting = "保存为 JSON 文件，可带到另一台设备或重装后恢复",
-                    enabled = !state.busy && !state.isPreparing,
-                    onClick = onExport,
-                )
-                SettingsListItem(
-                    headline = "当前可导出内容",
-                    supporting = if (state.isPreparing) "正在读取…" else {
-                        "${state.exportSummary.size} 类设置：" + state.exportSummary.joinToString("；")
-                    },
-                )
-            }
-
+            ExportRows(state, onExport)
             SectionLabel("恢复")
-            SettingsSectionCard {
+            SettingsSegmentedList(1) {
                 SettingsNavigationItem(
                     headline = "导入设置",
                     supporting = "选择之前导出的 JSON 文件；导入前会先列出将被覆盖的项目",
                     enabled = !state.busy && !state.isPreparing,
                     onClick = onImport,
                 )
-                Text(
-                    "不会导入：账号密码、登录凭据、主密钥、会话历史、附件、" +
-                        "系统权限与设备能力的实际授权状态。这些仍需在手机上手确认。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
+            Text(
+                "不会导入：账号密码、登录凭据、主密钥、会话历史、附件、" +
+                    "系统权限与设备能力的实际授权状态。这些仍需在手机上手确认。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
 
             state.notice?.let { notice ->
                 SettingsSectionCard {
@@ -163,6 +149,29 @@ internal fun SettingsBackupContent(
             }
         }
     }
+}
+
+@Composable
+private fun ExportRows(state: SettingsBackupUiState, onExport: () -> Unit) {
+    SectionLabel("备份")
+    SettingsSegmentedList(
+        {
+            SettingsNavigationItem(
+                headline = "导出设置",
+                supporting = "保存为 JSON 文件，可带到另一台设备或重装后恢复",
+                enabled = !state.busy && !state.isPreparing,
+                onClick = onExport,
+            )
+        },
+        {
+            SettingsListItem(
+                headline = "当前可导出内容",
+                supporting = if (state.isPreparing) "正在读取…" else {
+                    "${state.exportSummary.size} 类设置：" + state.exportSummary.joinToString("；")
+                },
+            )
+        },
+    )
 }
 
 /** 供 UI 测试直接渲染确认框；生产代码只经由 [SettingsBackupRoute] 使用。 */

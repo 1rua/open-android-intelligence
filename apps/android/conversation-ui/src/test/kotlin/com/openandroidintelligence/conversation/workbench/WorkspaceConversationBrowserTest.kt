@@ -355,7 +355,7 @@ class WorkspaceConversationBrowserTest {
         // 支持删除时打开更多菜单并确认删除
         compose.onNodeWithContentDescription("管理会话 工作区一对话").performClick()
         compose.onNodeWithText("删除对话").performClick()
-        compose.onNodeWithText("确定删除“工作区一对话”？对话记录将从 Gateway 删除。").assertIsDisplayed()
+        compose.onNodeWithText("确定删除“工作区一对话”？对话记录将从远端删除。").assertIsDisplayed()
         compose.onNodeWithText("删除").performClick()
         compose.runOnIdle {
             assertEquals(listOf("t1"), deletedIds)

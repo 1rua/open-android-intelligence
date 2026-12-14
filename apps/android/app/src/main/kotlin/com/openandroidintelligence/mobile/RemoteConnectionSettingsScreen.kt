@@ -1,7 +1,7 @@
 package com.openandroidintelligence.mobile
 
 import android.util.Log
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Hub
@@ -16,13 +16,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
 import com.openandroidintelligence.conversation.components.SettingsListItem
 import com.openandroidintelligence.conversation.components.SettingsNavigationItem
-import com.openandroidintelligence.conversation.components.SettingsSectionCard
+import com.openandroidintelligence.conversation.components.SettingsSegmentedList
 import com.openandroidintelligence.conversation.components.SettingsTone
-import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountConnectionState
 import com.openandroidintelligence.gateway.remote.runtime.RemoteHostConnectionState
 import com.openandroidintelligence.gateway.remote.authproduction.AndroidRemoteIdentityProtector
@@ -81,13 +78,14 @@ private fun RemoteHostAndAgentSections(
 ) {
     val agents = agentConn.agentsForHost(selectedHostId)
     SectionLabel(stringResource(UiR.string.remote_hosts))
-    SettingsSectionCard {
-        agentConn.hosts.forEach { host ->
+    val hosts = agentConn.hosts
+    if (hosts.isNotEmpty()) {
+        SettingsSegmentedList(hosts.size, Modifier.selectableGroup()) { index ->
+            val host = hosts[index]
             val isSelected = selectedHostId == host.deviceId
             SettingsListItem(
                 headline = host.name,
-                modifier = Modifier.testTag("remote-host-item:${host.deviceId}")
-                    .semantics { selected = isSelected },
+                modifier = Modifier.testTag("remote-host-item:${host.deviceId}"),
                 supporting = stringResource(if (host.online) UiR.string.common_status_online else UiR.string.common_status_offline),
                 selected = isSelected,
                 icon = if (isSelected) Icons.Default.Check else Icons.Default.Hub,
@@ -95,6 +93,8 @@ private fun RemoteHostAndAgentSections(
                 onClick = { runtime.discover(host) },
             )
         }
+    }
+    SettingsSegmentedList(1) {
         SettingsListItem(
             headline = stringResource(UiR.string.remote_refresh_hosts),
             modifier = Modifier.testTag("remote-refresh-hosts"),
@@ -104,38 +104,55 @@ private fun RemoteHostAndAgentSections(
     }
 
     SectionLabel(stringResource(UiR.string.remote_available_agents))
-    SettingsSectionCard {
-        if (agents.isEmpty()) {
+    if (agents.isEmpty()) {
+        SettingsSegmentedList(1) {
             SettingsListItem(
                 headline = stringResource(UiR.string.remote_agent_none_discovered),
                 supporting = if (selectedHostId == null) stringResource(UiR.string.remote_agent_select_host_hint) else null,
             )
-        } else {
-            agents.forEach { agent ->
-                val selected = agentConn.activeAgent == agent.key
-                val switching = agentConn.switchingAgent == agent.key
-                val statusHint = when {
-                    switching -> stringResource(UiR.string.remote_agent_switching)
-                    selected -> stringResource(UiR.string.remote_agent_active)
-                    !agent.hostOnline -> stringResource(UiR.string.common_status_offline)
-                    else -> agentSelectionHint
-                }
-                SettingsListItem(
-                    headline = agent.backendName,
-                    modifier = Modifier.testTag("remote-agent-item:${agent.key.backendId.value}"),
-                    supporting = statusHint,
-                    selected = selected,
-                    icon = if (selected) Icons.Default.Check else Icons.Default.Hub,
-                    enabled = agent.hostOnline && agentConn.switchingAgent == null,
-                    onClick = { runtime.selectAgent(agent) },
-                )
-            }
         }
-        if (selectedHostId != null && selectedHostId == agentConn.browsedHostId) {
-            agentConn.backendFailures.forEach { (backend, code) ->
-                SettingsListItem(backend, supporting = remoteConnectionFailureText(code), tone = SettingsTone.DANGER)
-            }
+    } else {
+        SettingsSegmentedList(agents.size, Modifier.selectableGroup()) { index ->
+            AgentOption(agents[index], agentConn, agentSelectionHint) { runtime.selectAgent(it) }
         }
+    }
+    if (selectedHostId != null && selectedHostId == agentConn.browsedHostId) {
+        BackendFailureRows(agentConn.backendFailures)
+    }
+}
+
+@Composable
+private fun AgentOption(
+    agent: DiscoveredAgent,
+    state: AgentConnectionState,
+    hint: String?,
+    onSelect: (DiscoveredAgent) -> Unit,
+) {
+    val selected = state.activeAgent == agent.key
+    val statusHint = when {
+        state.switchingAgent == agent.key -> stringResource(UiR.string.remote_agent_switching)
+        selected -> stringResource(UiR.string.remote_agent_active)
+        !agent.hostOnline -> stringResource(UiR.string.common_status_offline)
+        else -> hint
+    }
+    SettingsListItem(
+        headline = agent.backendName,
+        modifier = Modifier.testTag("remote-agent-item:${agent.key.backendId.value}"),
+        supporting = statusHint,
+        selected = selected,
+        icon = if (selected) Icons.Default.Check else Icons.Default.Hub,
+        enabled = agent.hostOnline && state.switchingAgent == null,
+        onClick = { onSelect(agent) },
+    )
+}
+
+@Composable
+private fun BackendFailureRows(failures: Map<String, String>) {
+    if (failures.isEmpty()) return
+    val entries = failures.entries.toList()
+    SettingsSegmentedList(entries.size) { index ->
+        val (backend, code) = entries[index]
+        SettingsListItem(backend, supporting = remoteConnectionFailureText(code), tone = SettingsTone.DANGER)
     }
 }
 
@@ -158,29 +175,33 @@ internal fun RemoteConnectionSettingsScreen(
     SettingsPageScaffold(stringResource(UiR.string.conn_screen_title), presentation, onBack) { padding ->
         SettingsPageColumn(padding) {
             SectionLabel(stringResource(UiR.string.conn_section_current_connection))
-            SettingsSectionCard {
-                SettingsListItem(stringResource(UiR.string.conn_server_address_title),
-                    supporting = agentConn.account?.origin ?: stringResource(UiR.string.conn_server_address_none))
-                SettingsListItem(stringResource(UiR.string.remote_client_role),
-                    modifier = Modifier.testTag("remote-client-status"), supporting = remoteClientLabel(client))
-                SettingsListItem(stringResource(UiR.string.remote_host_role), supporting = remoteHostLabel(host))
-                RemoteDeviceNameSetting(deviceName) { name ->
-                    withContext(Dispatchers.IO) {
-                        installation.migrateActiveAccount(RemoteCredentialVault(context), AndroidRemoteIdentityProtector())
-                        installation.updateDeviceName(name)
+            SettingsSegmentedList(
+                {
+                    SettingsListItem(
+                        stringResource(UiR.string.conn_server_address_title),
+                        supporting = agentConn.account?.origin ?: stringResource(UiR.string.conn_server_address_none),
+                    )
+                },
+                {
+                    SettingsListItem(
+                        stringResource(UiR.string.remote_client_role),
+                        modifier = Modifier.testTag("remote-client-status"), supporting = remoteClientLabel(client),
+                    )
+                },
+                { SettingsListItem(stringResource(UiR.string.remote_host_role), supporting = remoteHostLabel(host)) },
+                {
+                    RemoteDeviceNameSetting(deviceName) { name ->
+                        withContext(Dispatchers.IO) {
+                            installation.migrateActiveAccount(RemoteCredentialVault(context), AndroidRemoteIdentityProtector())
+                            installation.updateDeviceName(name)
+                        }
+                        deviceName = name.trim()
                     }
-                    deviceName = name.trim()
-                }
-                SettingsNavigationItem(stringResource(UiR.string.conn_item_diagnostics), onClick = onOpenDiagnostics)
-            }
+                },
+                { SettingsNavigationItem(stringResource(UiR.string.conn_item_diagnostics), onClick = onOpenDiagnostics) },
+            )
             RemoteHostAndAgentSections(runtime, agentConn)
-            SectionLabel(stringResource(UiR.string.conn_section_account_management))
-            SettingsSectionCard {
-                SettingsListItem(stringResource(UiR.string.conn_item_current_account), icon = Icons.Default.Person,
-                    supporting = agentConn.account?.accountId ?: stringResource(UiR.string.conn_account_status_not_logged_in))
-                if (agentConn.account != null) SettingsListItem(stringResource(UiR.string.common_action_logout),
-                    tone = SettingsTone.DANGER, onClick = { confirmLogout = true })
-            }
+            AccountManagement(agentConn.account?.accountId) { confirmLogout = true }
             SectionLabel(stringResource(UiR.string.conn_section_security))
             RemoteTransportSecurityCard(agentConn.account?.origin, client, host)
         }
@@ -194,12 +215,27 @@ internal fun RemoteConnectionSettingsScreen(
 }
 
 @Composable
+private fun AccountManagement(accountId: String?, onLogout: () -> Unit) {
+    SectionLabel(stringResource(UiR.string.conn_section_account_management))
+    SettingsSegmentedList(if (accountId == null) 1 else 2) { index ->
+        if (index == 0) {
+            SettingsListItem(
+                stringResource(UiR.string.conn_item_current_account), icon = Icons.Default.Person,
+                supporting = accountId ?: stringResource(UiR.string.conn_account_status_not_logged_in),
+            )
+        } else {
+            SettingsListItem(stringResource(UiR.string.common_action_logout), tone = SettingsTone.DANGER, onClick = onLogout)
+        }
+    }
+}
+
+@Composable
 private fun RemoteTransportSecurityCard(
     origin: String?,
     client: RemoteAccountConnectionState,
     host: RemoteHostConnectionState,
 ) {
-    SettingsSectionCard {
+    SettingsSegmentedList(1) {
         val connected = client == RemoteAccountConnectionState.CONNECTED || host == RemoteHostConnectionState.ONLINE
         val address = origin?.let(ServiceAddress::parse).takeIf { connected }
         SettingsListItem(
@@ -219,7 +255,6 @@ private fun RemoteTransportSecurityCard(
 private fun RemoteLogoutConfirmDialog(onConfirm: () -> Unit, onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(AppRadius.Card),
         title = { Text(stringResource(UiR.string.conn_dialog_logout_title)) },
         text = { Text(stringResource(UiR.string.conn_dialog_logout_message)) },
         confirmButton = { TextButton(onClick = onConfirm) { Text(stringResource(UiR.string.common_action_logout)) } },
@@ -239,7 +274,6 @@ internal fun RemoteDeviceNameSetting(name: String?, onSave: suspend (String) -> 
         enabled = name != null && !saving, onClick = { draft = name.orEmpty(); failed = false; editing = true })
     if (editing) AlertDialog(
         onDismissRequest = { if (!saving) editing = false },
-        shape = RoundedCornerShape(AppRadius.Card),
         title = { Text(stringResource(UiR.string.remote_device_name)) },
         text = {
             OutlinedTextField(value = draft, onValueChange = { draft = it; failed = false }, singleLine = true,
@@ -298,14 +332,25 @@ internal fun RemoteConnectionDiagnosticsScreen(runtime: RemoteRuntime, presentat
     SettingsPageScaffold(stringResource(UiR.string.conn_item_diagnostics), presentation, onBack) { padding ->
         SettingsPageColumn(padding) {
             SectionLabel(stringResource(UiR.string.conn_section_status_diagnostics))
-            SettingsSectionCard {
-                SettingsListItem(stringResource(UiR.string.remote_client_role), supporting = remoteClientLabel(client))
-                SettingsListItem(stringResource(UiR.string.remote_host_role), supporting = remoteHostLabel(host))
-                SettingsListItem(stringResource(UiR.string.conn_item_current_agent), supporting = runtime.connectedAgentName
-                    ?: stringResource(UiR.string.conn_agent_not_fetched))
-                agentConn.errorCode?.let { SettingsListItem(stringResource(UiR.string.conn_status_failed), supporting = remoteConnectionFailureText(it), tone = SettingsTone.DANGER) }
-                agentConn.backendFailures.forEach { (backend, code) -> SettingsListItem(backend, supporting = remoteConnectionFailureText(code), tone = SettingsTone.DANGER) }
+            SettingsSegmentedList(
+                { SettingsListItem(stringResource(UiR.string.remote_client_role), supporting = remoteClientLabel(client)) },
+                { SettingsListItem(stringResource(UiR.string.remote_host_role), supporting = remoteHostLabel(host)) },
+                {
+                    SettingsListItem(
+                        stringResource(UiR.string.conn_item_current_agent),
+                        supporting = runtime.connectedAgentName ?: stringResource(UiR.string.conn_agent_not_fetched),
+                    )
+                },
+            )
+            agentConn.errorCode?.let { code ->
+                SettingsSegmentedList(1) {
+                    SettingsListItem(
+                        stringResource(UiR.string.conn_status_failed),
+                        supporting = remoteConnectionFailureText(code), tone = SettingsTone.DANGER,
+                    )
+                }
             }
+            BackendFailureRows(agentConn.backendFailures)
         }
     }
 }

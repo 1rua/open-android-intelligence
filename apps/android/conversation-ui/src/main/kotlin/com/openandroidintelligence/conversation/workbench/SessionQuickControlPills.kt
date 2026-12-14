@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
@@ -27,11 +26,15 @@ import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.VerifiedUser
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -45,11 +48,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.openandroidintelligence.conversation.components.bouncyClickable
+import com.openandroidintelligence.conversation.composer.ComposerBusyIndicator
 import com.openandroidintelligence.conversation.components.rememberExpandChevronRotation
 import com.openandroidintelligence.conversation.remote.AgentTeamSnapshot
 import com.openandroidintelligence.conversation.remote.BackgroundJobItem
@@ -57,7 +62,6 @@ import com.openandroidintelligence.conversation.remote.BackgroundJobStatus
 import com.openandroidintelligence.conversation.remote.SessionPermissionState
 import com.openandroidintelligence.conversation.remote.SessionTaskItem
 import com.openandroidintelligence.conversation.remote.SessionTaskStatus
-import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.LocalAppStateColors
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
@@ -77,14 +81,11 @@ internal fun SessionTasksInlineCard(
     val allDone = totalCount > 0 && completedCount == totalCount
     val progress = if (totalCount > 0) completedCount.toFloat() / totalCount.toFloat() else 0f
 
-    Surface(
+    OutlinedCard(
         modifier = modifier
             .fillMaxWidth()
             .testTag(SessionQuickControlTags.TASKS_CARD),
-        shape = RoundedCornerShape(AppRadius.Card),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
+        colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
     ) {
         Column(
             modifier = Modifier
@@ -146,37 +147,28 @@ private fun SessionTasksCardHeader(
         if (expanded) UiR.string.conv_quick_control_tasks_collapse_cd else UiR.string.conv_quick_control_tasks_expand_cd,
     )
 
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .bouncyClickable(role = Role.Button, onClickLabel = toggleLabel, onClick = onToggleExpand)
-            .padding(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceCompact)
-            .testTag(SessionQuickControlTags.TASKS_CARD_HEADER),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+    ListItem(
+        onClick = onToggleExpand,
+        modifier = Modifier.fillMaxWidth()
+            .heightIn(min = Dimensions.MinimumTouchTarget)
+            .testTag(SessionQuickControlTags.TASKS_CARD_HEADER)
+            .semantics {
+                role = Role.Button
+                onClick(label = toggleLabel, action = null)
+            },
+        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+        leadingContent = {
+            Icon(
+                if (allDone) Icons.Filled.CheckCircle else Icons.Outlined.Checklist,
+                contentDescription = null,
+                tint = if (allDone) stateColors.success else MaterialTheme.colorScheme.primary,
+            )
+        },
+        trailingContent = {
+            Icon(Icons.Default.ExpandMore, toggleLabel, Modifier.rotate(chevronRotation))
+        },
     ) {
-        Icon(
-            imageVector = if (allDone) Icons.Filled.CheckCircle else Icons.Outlined.Checklist,
-            contentDescription = null,
-            tint = if (allDone) stateColors.success else MaterialTheme.colorScheme.primary,
-            modifier = Modifier.size(Dimensions.SmallIcon),
-        )
-        Text(
-            text = headerText,
-            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-            color = MaterialTheme.colorScheme.onSurface,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        Icon(
-            imageVector = Icons.Default.ExpandMore,
-            contentDescription = toggleLabel,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier
-                .size(Dimensions.SmallIcon)
-                .rotate(chevronRotation),
-        )
+        Text(headerText, style = MaterialTheme.typography.titleSmall)
     }
 }
 
@@ -393,11 +385,7 @@ internal fun PermissionQuickPill(
         palette = palette,
         trailingContent = {
             if (permission.busy) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(12.dp),
-                    strokeWidth = 1.8.dp,
-                    color = palette.icon,
-                )
+                ComposerBusyIndicator(color = palette.icon)
             } else {
                 QuickPillChevron(tint = palette.content)
             }
@@ -451,39 +439,26 @@ private fun QuickControlPill(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Surface(
-        modifier = modifier
-            .heightIn(min = QuickPillMinHeight)
-            .clip(CircleShape)
-            .semantics { contentDescription = label }
-            .bouncyClickable(role = Role.Button, onClickLabel = label, onClick = onClick),
-        shape = CircleShape,
-        color = palette.container,
-        contentColor = palette.content,
+    AssistChip(
+        onClick = onClick,
+        modifier = modifier.heightIn(min = Dimensions.MinimumTouchTarget)
+            .semantics { contentDescription = label },
+        label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        leadingIcon = { Icon(leadingIcon, null, Modifier.size(AssistChipDefaults.IconSize)) },
+        trailingIcon = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
+            ) { trailingContent() }
+        },
+        colors = AssistChipDefaults.assistChipColors(
+            containerColor = palette.container,
+            labelColor = palette.content,
+            leadingIconContentColor = palette.icon,
+            trailingIconContentColor = palette.content,
+        ),
         border = BorderStroke(Dimensions.StrokeHairline, palette.border),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = Dimensions.SpaceCompact, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Icon(
-                imageVector = leadingIcon,
-                contentDescription = null,
-                tint = palette.icon,
-                modifier = Modifier.size(16.dp),
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium,
-                color = palette.content,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            trailingContent()
-        }
-    }
+    )
 }
 
-private val QuickPillMinHeight = 32.dp
 private val TasksInlineListMaxHeight = 220.dp

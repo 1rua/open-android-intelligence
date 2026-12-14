@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import traceback
 from contextlib import AbstractContextManager
 from types import TracebackType
 
-from tools.e2e.core import AuthEnvironmentManager, EvidenceRecorder
+from tools.e2e.core import DEFAULT_APP_PACKAGE, AuthEnvironmentManager, EvidenceRecorder
 
 
 class ScenarioFailure(AbstractContextManager["ScenarioFailure"]):
@@ -59,6 +60,23 @@ def print_failure_traceback(evidence: EvidenceRecorder, error: BaseException, ve
         print(_redacted_traceback(evidence, error), file=sys.stderr, end="")
 
 
+def _app_crash_types(details: str) -> list[str]:
+    """仅提取目标应用主进程的异常类名，避免在终端披露设备日志正文。"""
+    matches = []
+    in_app = False
+    for line in details.splitlines():
+        _, separator, message = line.partition("AndroidRuntime: ")
+        if not separator:
+            continue
+        if message.startswith("Process: "):
+            in_app = message.startswith(f"Process: {DEFAULT_APP_PACKAGE},")
+        elif in_app:
+            name = message.removeprefix("Caused by: ").partition(":")[0]
+            if re.fullmatch(r"(?:[a-zA-Z_][\w$]*\.)+[\w$]+(?:Exception|Error)", name):
+                matches.append(name)
+    return matches
+
+
 def record_failure(
     evidence: EvidenceRecorder, label: str, error: BaseException | None, verbose: bool,
 ) -> None:
@@ -71,7 +89,12 @@ def record_failure(
         return
 
     with ScenarioFailure() as capture:
-        evidence.capture_failure_step(label, error)
+        step = evidence.capture_failure_step(label, error)
+        if verbose:
+            # 崩溃记录可能来自此前运行，仅作诊断，不替换场景的原始结果。
+            names = _app_crash_types(step.detail)
+            if names:
+                print(f"[E2E] 应用近期异常类型 {' > '.join(names)}", file=sys.stderr)
     if capture.error is not None:
         # 设备取证意外失败时，单独记录原始错误和取证错误。
         evidence.driver = None

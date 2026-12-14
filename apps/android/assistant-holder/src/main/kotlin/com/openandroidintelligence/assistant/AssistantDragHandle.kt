@@ -1,18 +1,15 @@
 package com.openandroidintelligence.assistant
 
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -25,22 +22,26 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import com.openandroidintelligence.ui.resources.R as UiR
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
-import com.openandroidintelligence.conversation.components.M3MorphingButtonDefaults
 import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
+import com.openandroidintelligence.ui.design.isReduced
 import kotlin.math.abs
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.CoroutineScope
 
 /**
  * 整个助理唯一的顶部拖动横条。
@@ -59,6 +60,7 @@ import kotlinx.coroutines.launch
  * @param onDragProgress 拖拽进度（0..1，向上为正），宿主据此让整个浮层跟手上移；
  *   松手回弹时会回调 0，因此宿主不需要自己维护状态。
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun AssistantDragHandle(
     onRequestHandoff: () -> Unit,
@@ -76,136 +78,120 @@ internal fun AssistantDragHandle(
      */
     onDragWindowExpanded: (Boolean) -> Unit = {},
 ) {
-    val handleDescription = stringResource(UiR.string.assistant_handle_content_desc)
-    val reduceMotion = LocalMotionPolicy.current.reduceMotion
+    val reduced = LocalMotionPolicy.current.isReduced
+    val screenHeight = LocalConfiguration.current.screenHeightDp.dp
     val density = LocalDensity.current
-    val screenHeightPx = with(density) { LocalConfiguration.current.screenHeightDp.dp.toPx() }
-    // 速度阈值按 dp 换算：不同密度下「甩一下」的手感必须一致。
-    val flingThresholdPx = with(density) { HANDOFF_FLING_VELOCITY_DP.toPx() }
-    val progressDistancePx = with(density) { HANDOFF_DISTANCE_DP.toPx() }
+    val state = remember(screenHeight, density, reduced) {
+        with(density) {
+            HandleMotion(screenHeight.toPx(), HANDOFF_DISTANCE_DP.toPx(), HANDOFF_FLING_VELOCITY_DP.toPx(), reduced)
+        }
+    }
     val scope = rememberCoroutineScope()
     val currentOnRequestHandoff by rememberUpdatedState(onRequestHandoff)
     val currentOnDragProgress by rememberUpdatedState(onDragProgress)
-
-    // 跟手位移用普通状态同步更新，松手回弹才交给 Animatable：
-    // 在拖拽回调里 launch + snapTo 会让位移落后于手指一两帧。
-    var dragOffset by remember { mutableFloatStateOf(0f) }
-    // 手势累计位移（不做视觉跟手时也要有）：减少动态下横条不动，但阈值判定仍要看
-    // 用户实际拖了多远，否则「上滑进入主 App」在减少动态下会彻底失效。
-    var dragTravel by remember { mutableFloatStateOf(0f) }
-    val rebound = remember { Animatable(0f) }
-    var settling by remember { mutableStateOf(false) }
-    var pressed by remember { mutableStateOf(false) }
-    val pressScale by animateFloatAsState(
-        targetValue = if (pressed && enabled && !reduceMotion) 0.98f else 1f,
-        animationSpec = MotionSpecs.press(reduceMotion),
-        label = "assistant-handle-press",
-    )
-
-    fun reportProgress(offsetPx: Float) {
-        currentOnDragProgress(progressFraction(offsetPx, progressDistancePx))
-    }
-
-    fun settleToRest() {
-        // 减少动态：不做弹簧回弹，直接落位。横条本来就没有位移，这里只复位状态，
-        // 同步完成、不经过动画帧，用户看不到任何移动。
-        if (reduceMotion) {
-            dragOffset = 0f
-            dragTravel = 0f
-            settling = false
-            currentOnDragProgress(0f)
-            return
-        }
-        settling = true
-        scope.launch {
-            // 从当前位移开始回弹，避免松手瞬间跳回原点。
-            rebound.snapTo(dragOffset)
-            dragOffset = 0f
-            // 回弹过程逐帧上报进度：父级整层位移与透明度都读这个值，只在结束时归零
-            // 会让面板停在拖拽终点、横条单独弹回去，最后整层突然跳回原位。
-            rebound.animateTo(0f, MotionSpecs.MomentumSpring) {
-                currentOnDragProgress(progressFraction(rebound.value, progressDistancePx))
-            }
-            dragTravel = 0f
-            settling = false
-            currentOnDragProgress(0f)
-        }
-    }
-
-    val translationY = if (settling) rebound.value else dragOffset
-    val handleColor = if (enabled) {
-        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = AssistantHandleAlpha)
-    } else {
-        M3MorphingButtonDefaults.tonalColors().disabledContainerColor
-    }
-
     Box(
         modifier = modifier
             .fillMaxWidth()
             .height(Dimensions.MinimumTouchTarget)
             .testTag(AssistantCompactBarTags.HANDLE)
-            .semantics {
-                if (enabled) {
-                    contentDescription = handleDescription
-                } else {
-                    disabled()
-                }
-                this.stateDescription = stateDescription
-            }
-            .graphicsLayer {
-                scaleX = pressScale
-                scaleY = pressScale
-                this.translationY = translationY
-            }
+            .handoffSemantics(enabled, stateDescription, onRequestHandoff)
+            .graphicsLayer { translationY = state.translationY }
             .draggable(
                 orientation = Orientation.Vertical,
                 enabled = enabled,
-                state = rememberDraggableState { delta ->
-                    // 新手势打断回弹：从回弹中的位置继续跟手，不跳回旧端点。
-                    if (settling) {
-                        dragOffset = rebound.value
-                        settling = false
-                        scope.launch { rebound.stop() }
-                    }
-                    // 减少动态：横条不产生任何位移（不跟手），但仍累计手势行程，
-                    // 松手时阈值判定照常生效。
-                    dragOffset = dragOffsetStep(dragOffset, delta, reduceMotion, screenHeightPx)
-                    dragTravel += dragTravelStep(delta, screenHeightPx)
-                    // 减少动态下 dragOffset 恒为 0，进度自然也是 0（父级不做整层位移）。
-                    reportProgress(dragOffset)
-                },
-                onDragStarted = {
-                    pressed = true
-                    onDragWindowExpanded(true)
-                },
+                state = rememberDraggableState { delta -> state.drag(delta, currentOnDragProgress) },
+                onDragStarted = { onDragWindowExpanded(true) },
                 onDragStopped = { velocity ->
-                    pressed = false
-                    val reached = enabled &&
-                        shouldHandoffDrag(dragTravel, velocity, screenHeightPx, flingThresholdPx)
-                    AssistantDiagnostics.handoff(
-                        "gesture",
-                        "travel=$dragTravel velocity=$velocity screen=$screenHeightPx enabled=$enabled reached=$reached",
-                    )
-                    settleToRest()
-                    if (reached) {
-                        // 交接需要主进程回执（最长 5 秒）：窗口保持铺满，浮层才不会
-                        // 在手势结束瞬间被裁回输入栏高度而闪一下。失败时它会被收回。
-                        currentOnRequestHandoff()
-                    } else {
-                        onDragWindowExpanded(false)
-                    }
+                    val reached = state.release(velocity, enabled, scope, currentOnDragProgress)
+                    if (reached) currentOnRequestHandoff() else onDragWindowExpanded(false)
                 },
             ),
         contentAlignment = Alignment.Center,
     ) {
-        Box(
-            modifier = Modifier
-                .padding(top = Dimensions.SpaceSmall, bottom = Dimensions.SpaceTiny)
-                .width(AssistantHandleWidth)
-                .height(AssistantHandleHeight)
-                .clip(CircleShape)
-                .background(handleColor),
+        // 朗读与拖动由外层热区负责，隐藏手柄默认说明，避免重复聚焦。
+        val visual = Modifier.clearAndSetSemantics { }
+        if (enabled) {
+            BottomSheetDefaults.DragHandle(modifier = visual)
+        } else {
+            BottomSheetDefaults.DragHandle(modifier = visual, color = ButtonDefaults.buttonColors().disabledContainerColor)
+        }
+    }
+}
+
+/** 无障碍服务可以直接请求同一交接，禁用时不提供动作。 */
+@Composable
+private fun Modifier.handoffSemantics(enabled: Boolean, state: String, handoff: () -> Unit): Modifier {
+    val description = stringResource(UiR.string.assistant_handle_content_desc)
+    val openApp = stringResource(UiR.string.assistant_disconnected_action_open_app)
+    val available by rememberUpdatedState(enabled)
+    val currentHandoff by rememberUpdatedState(handoff)
+    return semantics {
+        stateDescription = state
+        if (enabled) {
+            contentDescription = description
+            customActions = listOf(CustomAccessibilityAction(openApp) {
+                if (!available) return@CustomAccessibilityAction false
+                currentHandoff()
+                true
+            })
+        } else {
+            disabled()
+        }
+    }
+}
+
+/** 视觉位移和实际滑动距离分开保存，关闭动态仍可通过上滑交接。 */
+private class HandleMotion(
+    private val screenHeightPx: Float,
+    private val progressDistancePx: Float,
+    private val flingThresholdPx: Float,
+    private val reduced: Boolean,
+) {
+    private var dragOffset by mutableFloatStateOf(0f)
+    private var travel = 0f
+    private val rebound = Animatable(0f)
+    private var settling by mutableStateOf(false)
+    private var animation: Job? = null
+    val translationY: Float get() = when {
+        reduced -> 0f
+        settling -> rebound.value
+        else -> dragOffset
+    }
+
+    fun drag(delta: Float, progress: (Float) -> Unit) {
+        if (settling) {
+            dragOffset = rebound.value
+            animation?.cancel()
+            settling = false
+        }
+        dragOffset = dragOffsetStep(dragOffset, delta, reduced, screenHeightPx)
+        travel += dragTravelStep(delta, screenHeightPx)
+        progress(progressFraction(dragOffset, progressDistancePx))
+    }
+
+    fun release(velocity: Float, enabled: Boolean, scope: CoroutineScope, progress: (Float) -> Unit): Boolean {
+        val reached = enabled && shouldHandoffDrag(travel, velocity, screenHeightPx, flingThresholdPx)
+        AssistantDiagnostics.handoff(
+            "gesture",
+            "travel=$travel velocity=$velocity screen=$screenHeightPx enabled=$enabled reached=$reached",
         )
+        travel = 0f
+        if (reduced) {
+            dragOffset = 0f
+            progress(0f)
+            return reached
+        }
+        animation = scope.launch {
+            rebound.snapTo(dragOffset)
+            settling = true
+            dragOffset = 0f
+            rebound.animateTo(0f, MotionSpecs.MomentumSpring) {
+                progress(progressFraction(value, progressDistancePx))
+            }
+            settling = false
+            progress(0f)
+        }
+        return reached
     }
 }
 
@@ -270,7 +256,3 @@ internal val HANDOFF_FLING_VELOCITY_DP = 1200.dp
 
 /** 宿主让整层跟手上移时使用的参考距离（dp）：拖满即整层上移这么多。 */
 internal val HANDOFF_DISTANCE_DP = 96.dp
-
-private val AssistantHandleWidth = 32.dp
-private val AssistantHandleHeight = 4.dp
-private const val AssistantHandleAlpha = 0.4f

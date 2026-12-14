@@ -1,10 +1,15 @@
 package com.openandroidintelligence.conversation.workbench
 
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Typography
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.TextLayoutResult
 import com.openandroidintelligence.conversation.state.TimelineEntry
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -110,7 +115,10 @@ class MarkdownRenderingComposeTest {
             }
         }
 
+        val layouts = mutableListOf<TextLayoutResult>()
         compose.onNodeWithText("遥测总览", substring = true).assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        assertEquals(Typography().titleLarge.fontSize, layouts.single().layoutInput.style.fontSize)
         compose.onNodeWithText("子系统健康度", substring = true).assertIsDisplayed()
         compose.onNodeWithText("探针明细", substring = true).assertIsDisplayed()
     }

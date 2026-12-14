@@ -43,17 +43,17 @@
 
     <!-- 引导页权限目录说明项 (PermissionCatalog) -->
     <string name="perm_catalog_notifications_title">通知</string>
-    <string name="perm_catalog_notifications_desc">接收助手回复、生成完成与审批提醒。关闭后仍可使用，但需要保持应用在前台。</string>
+    <string name="perm_catalog_notifications_desc">接收助手回复、生成完成与审批提醒。</string>
     <string name="perm_catalog_microphone_title">麦克风</string>
     <string name="perm_catalog_microphone_desc">发送语音消息。仅在按下录音时采集，音频直接发往你的助手，不进行转录。</string>
     <string name="perm_catalog_screen_capture_title">屏幕采集</string>
     <string name="perm_catalog_screen_capture_desc">圈选屏幕内容发送给助手。</string>
     <string name="perm_catalog_assistant_role_title">默认数字助理</string>
-    <string name="perm_catalog_assistant_role_desc">把这台设备上的数字助理设为 OAI。设置后可用系统 Assist 手势在任何应用中唤起助手；不设置时仍可在应用内正常对话，只是没有跨应用入口。</string>
+    <string name="perm_catalog_assistant_role_desc">将 OAI 设为默认数字助理，用系统 Assist 手势在其他应用中唤起。</string>
     <string name="perm_catalog_sms_title">短信读取</string>
-    <string name="perm_catalog_sms_desc">用于让助手查询短信验证码与消息通知。</string>
+    <string name="perm_catalog_sms_desc">让助手查询本机短信。</string>
     <string name="perm_catalog_call_log_title">通话与电话状态</string>
-    <string name="perm_catalog_call_log_desc">用于让助手查询通话记录或检测来电状态，协助进行电话管理。</string>
+    <string name="perm_catalog_call_log_desc">让助手查询本机通话记录。</string>
     <string name="perm_catalog_notification_access_title">通知使用权</string>
     <string name="perm_catalog_notification_access_desc">用于让助手查询系统其它应用通知与提醒，需在系统设置中手动开启。</string>
 

@@ -11,7 +11,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import com.openandroidintelligence.conversation.state.Loadable
 import com.openandroidintelligence.conversation.state.WorkbenchController
-import com.openandroidintelligence.conversation.theme.LocalWindowMaxWidth
 import com.openandroidintelligence.conversation.workbench.WorkbenchScreen
 import com.openandroidintelligence.gateway.remote.runtime.RemoteAccountConnectionState
 import com.openandroidintelligence.mobile.onboarding.OnboardingFlow
@@ -205,7 +204,6 @@ private fun RemoteWorkbenchScreenMount(
         onSettingsOpenChange = onSettingsOpenChange,
         settingsPanel = { close -> RemoteSettings(app, requestScreenCaptureAuthorization, presentation, close, hostOpen = workbenchSettingsOpen) },
         workspaceMenu = rememberWorkspaceMenu(agentConn, workspaceCtx, workbenchThreads, workbenchOrganization, runtime),
-        availableWidthOverride = LocalWindowMaxWidth.current,
         modelSelector = rememberComposerModelSelector(workspaceCtx, runtime),
         hostMenu = rememberDrawerHostMenu(agentConn, runtime),
         agentMenu = rememberDrawerAgentMenu(agentConn, runtime),

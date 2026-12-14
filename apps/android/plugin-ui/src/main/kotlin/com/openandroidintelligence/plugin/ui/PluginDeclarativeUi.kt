@@ -1,20 +1,30 @@
 package com.openandroidintelligence.plugin.ui
 
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Card
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.LocalRippleConfiguration
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import com.openandroidintelligence.conversation.components.SettingsListItem
-import com.openandroidintelligence.conversation.components.SettingsSectionCard
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import com.openandroidintelligence.design.components.PrimaryAction
 import com.openandroidintelligence.conversation.theme.Dimensions
 
 /**
@@ -179,17 +189,19 @@ private fun RenderComponent(component: UiComponent, onAction: PluginUiActionSink
 /** section → 分组容器。 */
 @Composable
 private fun RenderSection(section: UiComponent.Section, onAction: PluginUiActionSink) {
-    SettingsSectionCard {
-        section.label?.let { label ->
-            Text(
-                text = label,
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(vertical = Dimensions.SpaceTiny),
-            )
-        }
-        Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny)) {
-            section.children.forEach { child -> RenderComponent(child, onAction) }
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(Dimensions.SpaceMedium)) {
+            section.label?.let { label ->
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = Dimensions.SpaceTiny),
+                )
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny)) {
+                section.children.forEach { child -> RenderComponent(child, onAction) }
+            }
         }
     }
 }
@@ -197,10 +209,9 @@ private fun RenderSection(section: UiComponent.Section, onAction: PluginUiAction
 /** text → 只读文本行。 */
 @Composable
 private fun RenderText(text: UiComponent.Text) {
-    SettingsListItem(
-        headline = text.label ?: text.value,
-        supporting = if (text.label != null) text.value else null,
-    )
+    ListItem(
+        supportingContent = if (text.label != null) { { Text(text.value) } } else null,
+    ) { Text(text.label ?: text.value) }
 }
 
 /** status → 状态行；severity 只影响取自 M3 色角色的颜色。 */
@@ -211,39 +222,34 @@ private fun RenderStatus(status: UiComponent.Status) {
         UiSeverity.WARN -> MaterialTheme.colorScheme.tertiary
         UiSeverity.ERROR -> MaterialTheme.colorScheme.error
     }
-    SettingsListItem(
-        headline = status.label ?: status.value,
-        supporting = status.value,
-        trailing = {
-            Text(
-                text = status.value,
-                style = MaterialTheme.typography.labelLarge,
-                color = valueColor,
-            )
-        },
-    )
+    ListItem(
+        supportingContent = if (status.label != null) { { Text(status.value, color = valueColor) } } else null,
+    ) {
+        status.label?.let { Text(it) } ?: Text(status.value, color = valueColor)
+    }
 }
 
-/** toggle → 开关行；点击提交 set-setting，新值经 sink 交给宿主。 */
+/** 整行与只读开关共享按压反馈，宿主是开关值的唯一来源。 */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun RenderToggle(toggle: UiComponent.Toggle, onAction: PluginUiActionSink) {
     val enabled = toggle.action != null
-    SettingsListItem(
-        headline = toggle.label ?: toggle.id,
+    val source = remember { MutableInteractionSource() }
+    ListItem(
+        checked = toggle.value,
         enabled = enabled,
-        onClick = if (enabled) {
-            {
-                onAction.onAction(
-                    componentId = toggle.id,
-                    action = UiActionId.SET_SETTING,
-                    value = PluginUiActionValue.ToggleValue(!toggle.value),
-                )
-            }
-        } else {
-            null
+        interactionSource = source,
+        modifier = Modifier.semantics { role = Role.Switch },
+        onCheckedChange = { checked ->
+            toggle.action?.let { onAction.onAction(toggle.id, it, PluginUiActionValue.ToggleValue(checked)) }
         },
-        trailing = { Switch(checked = toggle.value, onCheckedChange = null, enabled = enabled) },
-    )
+        trailingContent = {
+            // 波纹交给整行，开关仅接收同一交互源的拇指形变。
+            CompositionLocalProvider(LocalRippleConfiguration provides null) {
+                Switch(checked = toggle.value, enabled = enabled, onCheckedChange = null, interactionSource = source)
+            }
+        },
+    ) { Text(toggle.label ?: toggle.id) }
 }
 
 /** select → 单选行组；选中项由宿主回灌的 value 驱动。 */
@@ -258,98 +264,57 @@ private fun RenderSelect(select: UiComponent.Select, onAction: PluginUiActionSin
                 modifier = Modifier.padding(vertical = Dimensions.SpaceTiny),
             )
         }
-        select.options.forEach { option ->
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable {
-                        onAction.onAction(
-                            componentId = select.id,
-                            action = UiActionId.SET_SETTING,
-                            value = PluginUiActionValue.ChoiceValue(option.id),
-                        )
-                    }
-                    .padding(vertical = Dimensions.SpaceTiny),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                RadioButton(selected = option.id == select.value, onClick = null)
-                Text(
-                    text = option.label,
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
+        Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
+            select.options.forEachIndexed { index, option ->
+                val selected = option.id == select.value
+                SegmentedListItem(
+                    selected = selected,
+                    enabled = select.action != null,
+                    shapes = ListItemDefaults.segmentedShapes(index, select.options.size),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = Dimensions.MinimumTouchTarget),
+                    leadingContent = {
+                        RadioButton(selected = selected, onClick = null, enabled = select.action != null)
+                    },
+                    onClick = {
+                        select.action?.let { action ->
+                            onAction.onAction(select.id, action, PluginUiActionValue.ChoiceValue(option.id))
+                        }
+                    },
+                ) { Text(option.label) }
             }
         }
     }
 }
 
-/** button → 动作行；未声明 action 的按钮只展示、不可点。 */
+/** 只执行贡献树显式声明并已通过白名单检查的动作。 */
 @Composable
 private fun RenderButton(button: UiComponent.Button, onAction: PluginUiActionSink) {
-    val action = button.action
-    SettingsListItem(
-        headline = button.label ?: button.id,
-        enabled = action != null,
-        onClick = if (action != null) {
-            {
-                onAction.onAction(
-                    componentId = button.id,
-                    action = action,
-                    value = PluginUiActionValue.NoneValue,
-                )
-            }
-        } else {
-            null
+    PrimaryAction(
+        enabled = button.action != null,
+        onClick = {
+            button.action?.let { onAction.onAction(button.id, it, PluginUiActionValue.NoneValue) }
         },
-    )
+    ) { Text(button.label ?: button.id) }
 }
 
-/** permission-request → 权限申请行；点击提交 request-grant 与能力标识。 */
 @Composable
-private fun RenderPermissionRequest(
-    request: UiComponent.PermissionRequest,
-    onAction: PluginUiActionSink,
-) {
-    val action = request.action
-    SettingsListItem(
-        headline = request.label ?: request.id,
-        supporting = request.capability,
-        enabled = action != null,
-        onClick = if (action != null) {
-            {
-                onAction.onAction(
-                    componentId = request.id,
-                    action = action,
-                    value = PluginUiActionValue.CapabilityValue(request.capability),
-                )
-            }
-        } else {
-            null
-        },
-    )
+private fun RenderPermissionRequest(request: UiComponent.PermissionRequest, onAction: PluginUiActionSink) {
+    CapabilityAction(request, request.capability, onAction)
 }
 
-/** capability-picker → 能力选择行；点击提交 select-provider 与能力标识。 */
 @Composable
-private fun RenderCapabilityPicker(
-    picker: UiComponent.CapabilityPicker,
-    onAction: PluginUiActionSink,
-) {
-    val action = picker.action
-    SettingsListItem(
-        headline = picker.label ?: picker.id,
-        supporting = picker.capability,
-        enabled = action != null,
-        onClick = if (action != null) {
-            {
-                onAction.onAction(
-                    componentId = picker.id,
-                    action = action,
-                    value = PluginUiActionValue.CapabilityValue(picker.capability),
-                )
-            }
-        } else {
-            null
+private fun RenderCapabilityPicker(picker: UiComponent.CapabilityPicker, onAction: PluginUiActionSink) {
+    CapabilityAction(picker, picker.capability, onAction)
+}
+
+@Composable
+private fun CapabilityAction(component: UiComponent, capability: String, sink: PluginUiActionSink) {
+    ListItem(
+        enabled = component.action != null,
+        modifier = Modifier.semantics { role = Role.Button },
+        supportingContent = { Text(capability) },
+        onClick = {
+            component.action?.let { sink.onAction(component.id, it, PluginUiActionValue.CapabilityValue(capability)) }
         },
-    )
+    ) { Text(component.label ?: component.id) }
 }

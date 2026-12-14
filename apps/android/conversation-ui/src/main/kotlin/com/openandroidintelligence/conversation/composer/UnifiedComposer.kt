@@ -5,6 +5,7 @@ import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -17,7 +18,6 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.rememberTextFieldState
@@ -47,7 +47,6 @@ import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.motion.ProvideSharedVisibilityScope
 import com.openandroidintelligence.conversation.motion.SharedTransitionKeys
 import com.openandroidintelligence.conversation.motion.m3SharedBounds
-import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.voice.ActiveVoiceRecording
 import com.openandroidintelligence.conversation.voice.VoiceRecordingRow
@@ -77,21 +76,25 @@ fun UnifiedComposer(
     var selectorMenuOpen by remember(state.editorKey) { mutableStateOf(false) }
     val expanded = shouldExpandComposer(state, editorBinding.effectiveText, focused, selectorMenuOpen)
     val labels = rememberComposerLabels(state, appearance)
-    val containerShape = appearance.containerShape ?: RoundedCornerShape(AppRadius.Card)
+    val containerShape = appearance.containerShape ?: MaterialTheme.shapes.largeIncreased
     val containerColor = appearance.containerColor ?: MaterialTheme.colorScheme.surfaceContainer
+    // 整个输入卡片共用一圈焦点边框，数字助理仍由宿主提供独立的轮廓。
+    val cardAppearance = if (appearance.showFocusBorder && focused) {
+        appearance.copy(borderStroke = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.primary))
+    } else appearance
 
     Column(modifier = modifier.fillMaxWidth().then(composerInsetModifier(appearance))) {
         topSlot?.invoke()
         if (cardTopSlot != null) {
             val sharedBounds = composerSharedBoundsModifier(appearance, containerShape)
             UnifiedComposerEmbeddedCardHost(
-                state, callbacks, appearance, editorBinding, labels, expanded, focused,
+                state, callbacks, cardAppearance, editorBinding, labels, expanded,
                 { focused = it }, actionState, cardTopSlot, extraLeadingActions,
                 { selectorMenuOpen = it }, containerShape, containerColor, reduced, sharedBounds,
             )
         } else {
             UnifiedComposerStandardHost(
-                state, callbacks, appearance, editorBinding, labels, expanded, focused,
+                state, callbacks, cardAppearance, editorBinding, labels, expanded,
                 { focused = it }, actionState, extraLeadingActions, { selectorMenuOpen = it },
                 containerShape, containerColor, reduced,
             )
@@ -113,7 +116,7 @@ private fun composerSharedBoundsModifier(appearance: UnifiedComposerAppearance, 
 @Composable
 private fun UnifiedComposerStandardHost(
     state: UnifiedComposerState, callbacks: UnifiedComposerCallbacks, appearance: UnifiedComposerAppearance,
-    editorBinding: SyncedComposerEditor, labels: ComposerResolvedLabels, expanded: Boolean, focused: Boolean,
+    editorBinding: SyncedComposerEditor, labels: ComposerResolvedLabels, expanded: Boolean,
     onFocusChange: (Boolean) -> Unit, actionState: ComposerActionState,
     extraLeadingActions: (@Composable RowScope.() -> Unit)?, onSelectorMenuVisibilityChanged: (Boolean) -> Unit,
     containerShape: Shape, containerColor: Color, reduced: Boolean,
@@ -134,7 +137,7 @@ private fun UnifiedComposerStandardHost(
             } else {
                 UnifiedComposerInputCard(
                     editorBinding.editor, state.editorKey, editorBinding.inputTransformation, labels, expanded,
-                    focused, onFocusChange, state, callbacks, appearance, actionState, cardTopSlot = null,
+                    onFocusChange, state, callbacks, appearance, actionState, cardTopSlot = null,
                     extraLeadingActions, onSelectorMenuVisibilityChanged, editorBinding.submitDraft, containerShape,
                     containerColor, Modifier.fillMaxWidth().then(sharedBounds),
                 )
@@ -152,7 +155,6 @@ private fun UnifiedComposerEmbeddedCardHost(
     editorBinding: SyncedComposerEditor,
     labels: ComposerResolvedLabels,
     expanded: Boolean,
-    focused: Boolean,
     onFocusChange: (Boolean) -> Unit,
     actionState: ComposerActionState,
     cardTopSlot: @Composable () -> Unit,
@@ -188,7 +190,7 @@ private fun UnifiedComposerEmbeddedCardHost(
                 } else {
                     UnifiedComposerInputCard(
                         editorBinding.editor, state.editorKey, editorBinding.inputTransformation, labels, expanded,
-                        focused, onFocusChange, state, callbacks, appearance, actionState, cardTopSlot = null,
+                        onFocusChange, state, callbacks, appearance, actionState, cardTopSlot = null,
                         extraLeadingActions, onSelectorMenuVisibilityChanged, editorBinding.submitDraft, containerShape,
                         containerColor, Modifier.fillMaxWidth(), wrapInSurface = false,
                     )
@@ -289,7 +291,7 @@ private fun SyncOwnedDraftEpoch(
             val changedEpoch = draftEpoch != editorEpochState.longValue
             editorEpochState.longValue = draftEpoch
             reportedValueState.value = draft
-            if (changedEpoch || activeEditor.text.toString() != draft) activeEditor.edit { replace(0, length, draft) }
+            if (changedEpoch || activeEditor.text.toString() != draft) activeEditor.restoreDraft(draft)
         }
     }
     LaunchedEffect(activeEditor) {
@@ -300,6 +302,12 @@ private fun SyncOwnedDraftEpoch(
                 }
             }
     }
+}
+
+// 外部草稿覆盖和成功提交均开始新的撤销历史，避免撤销时恢复已发送的内容。
+private fun TextFieldState.restoreDraft(draft: String) {
+    edit { replace(0, length, draft) }
+    undoState.clearHistory()
 }
 
 private fun shouldRestoreExternalDraft(
@@ -335,7 +343,7 @@ private fun submitComposerDraft(
         val acceptedEpoch = onSubmitWithEpoch(snapshotText, editorEpochState.longValue) ?: return
         editorEpochState.longValue = acceptedEpoch
         reportedValueState.value = ""
-        activeEditor.edit { replace(0, length, "") }
+        activeEditor.restoreDraft("")
     } else {
         if (!hasExternalEditor && snapshotText != reportedValueState.value) onReportEdit(snapshotText, editorEpochState.longValue)
         onSend()

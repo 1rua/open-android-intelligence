@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -23,6 +24,8 @@ import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import com.openandroidintelligence.conversation.theme.AppRadius
+import com.openandroidintelligence.ui.design.LocalMotionPolicy
+import com.openandroidintelligence.ui.design.MotionPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -78,6 +81,28 @@ class AssistantExpandedPanelTest {
                 }
             }
         }
+    }
+
+    @Test fun zeroSystemScaleSkipsScrollBackAnimation() {
+        val list = messages(30)
+        compose.setContent {
+            CompositionLocalProvider(LocalMotionPolicy provides MotionPolicy(durationScale = 0f)) {
+                MaterialTheme {
+                    Box(Modifier.size(360.dp, 640.dp)) {
+                        AssistantExpandedPanel(
+                            expanded = true, messages = list, itemKey = { it },
+                            itemContent = { Text(it) },
+                        )
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag(ASSISTANT_SESSION_LIST_TAG).performScrollToIndex(list.lastIndex)
+        compose.onNodeWithText("回到最新").assertIsDisplayed()
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithText("回到最新").performClick()
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithText(list.last()).assertIsDisplayed()
     }
 
     @Test fun collapsedPanelDoesNotRenderItsContent() {

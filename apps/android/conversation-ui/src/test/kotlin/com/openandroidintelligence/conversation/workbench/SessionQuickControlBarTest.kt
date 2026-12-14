@@ -5,6 +5,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOn
@@ -14,6 +15,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.remote.AgentTeamMember
 import com.openandroidintelligence.conversation.remote.AgentTeamMemberPhase
 import com.openandroidintelligence.conversation.remote.AgentTeamSnapshot
@@ -85,7 +87,7 @@ class SessionQuickControlBarTest {
         var tasks by mutableStateOf(sampleTasks(allCompleted = false))
         mountQuickControl(stateProvider = { SessionQuickControlUiState(SessionQuickControlSnapshot(tasks = tasks)) })
 
-        compose.onNodeWithTag(SessionQuickControlTags.TASKS_PILL).assertIsDisplayed()
+        compose.onNodeWithTag(SessionQuickControlTags.TASKS_PILL).assertIsDisplayed().assertHeightIsAtLeast(48.dp)
         compose.onNodeWithText("任务 1/2").assertIsDisplayed()
         compose.onNodeWithTag(SessionQuickControlTags.JOBS_PILL).assertDoesNotExist()
         compose.onNodeWithTag(SessionQuickControlTags.TASKS_CARD).assertDoesNotExist()
@@ -93,6 +95,7 @@ class SessionQuickControlBarTest {
         compose.onNodeWithTag(SessionQuickControlTags.TASKS_PILL).performClick()
         compose.waitForIdle()
         compose.onNodeWithTag(SessionQuickControlTags.TASKS_CARD).assertIsDisplayed()
+        compose.onNodeWithTag(SessionQuickControlTags.TASKS_CARD_HEADER).assertHeightIsAtLeast(48.dp)
         compose.onNodeWithText("1/2 · 进行中").assertIsDisplayed()
         compose.onNodeWithTag(SessionQuickControlTags.taskItem("t1")).assertIsDisplayed()
 
@@ -129,7 +132,7 @@ class SessionQuickControlBarTest {
         )
 
         compose.onNodeWithText("后台 1/2").assertIsDisplayed()
-        compose.onNodeWithTag(SessionQuickControlTags.JOBS_PILL).performClick()
+        compose.onNodeWithTag(SessionQuickControlTags.JOBS_PILL).assertHeightIsAtLeast(48.dp).performClick()
         compose.waitForIdle()
 
         compose.onNodeWithTag(SessionQuickControlTags.jobStopButton("job-run")).performClick()
@@ -232,13 +235,13 @@ class SessionQuickControlBarTest {
             ),
         )
 
-        compose.onNodeWithTag(SessionQuickControlTags.TEAM_PILL).performClick()
+        compose.onNodeWithTag(SessionQuickControlTags.TEAM_PILL).assertHeightIsAtLeast(48.dp).performClick()
         compose.waitForIdle()
         compose.onNodeWithTag(SessionQuickControlTags.TEAM_READONLY_BANNER).assertDoesNotExist()
-        compose.onNodeWithTag(SessionQuickControlTags.TEAM_TOGGLE).assertIsDisplayed().assertIsOn().performClick()
+        compose.onNodeWithTag(SessionQuickControlTags.TEAM_TOGGLE).assertHeightIsAtLeast(48.dp).assertIsDisplayed().assertIsOn().performClick()
         assertEquals(false, toggledValue)
 
-        compose.onNodeWithTag(SessionQuickControlTags.subagentRow("sub-1")).performClick()
+        compose.onNodeWithTag(SessionQuickControlTags.subagentRow("sub-1")).assertHeightIsAtLeast(48.dp).performClick()
         compose.waitForIdle()
         assertEquals("sub-1", openedSubagentId)
         compose.onNodeWithText("Step 1: parsed diff").assertIsDisplayed()
@@ -281,7 +284,7 @@ class SessionQuickControlBarTest {
         )
 
         compose.onNodeWithText("标准模式").assertIsDisplayed()
-        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).performClick()
+        compose.onNodeWithTag(SessionQuickControlTags.PERMISSION_PILL).assertHeightIsAtLeast(48.dp).performClick()
         compose.waitForIdle()
 
         compose.onNodeWithTag(SessionQuickControlTags.permissionOption("workspace-write")).assertIsSelected().performClick()

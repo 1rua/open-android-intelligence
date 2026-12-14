@@ -84,6 +84,8 @@ class SomCaptureSafetyTest {
             val dx = if (excluded) 10 else 0; val dy = if (excluded) 30 else 0
             assertEquals(if (excluded) 100 else 120, decoded.width)
             assertEquals(if (excluded) 160 else 200, decoded.height)
+            // 边框使用错误强调色，隐私遮罩必须始终不透明且不受主题影响。
+            assertEquals(systemPhoneControlOverlayColors(app).error, decoded.getPixel(55 - dx, 110 - dy))
             assertEquals(Color.BLACK, decoded.getPixel(75 - dx, 155 - dy))
             if (!excluded) assertEquals(Color.BLACK, decoded.getPixel(25, 45))
             assertEquals(Color.GREEN, decoded.getPixel(90 - dx, 105 - dy))
@@ -131,7 +133,7 @@ class SomCaptureSafetyTest {
         val owned = SomFrame(Bitmap.createBitmap(200, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLUE) },
             SystemClock.uptimeMillis(), rotated.display, ScreenBounds(0, 0, 200, 120), false)
         try {
-            val rendered = SomImageRenderer.render(rotated, owned, listOf(ScreenBounds(0, 0, 200, 30)))
+            val rendered = SomImageRenderer.render(app, rotated, owned, listOf(ScreenBounds(0, 0, 200, 30)))
             val image = BitmapFactory.decodeByteArray(rendered.bytes, 0, rendered.bytes.size)
             try {
                 assertEquals(200, image.width); assertEquals(120, image.height)

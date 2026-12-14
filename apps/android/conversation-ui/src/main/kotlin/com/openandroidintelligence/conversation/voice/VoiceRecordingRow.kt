@@ -2,14 +2,11 @@ package com.openandroidintelligence.conversation.voice
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.outlined.Close
@@ -20,20 +17,16 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import com.openandroidintelligence.conversation.components.M3MorphingButtonDefaults
-import com.openandroidintelligence.conversation.components.M3MorphingIconButton
-import com.openandroidintelligence.conversation.components.bouncyClickable
-import com.openandroidintelligence.conversation.motion.SharedTransitionKeys
-import com.openandroidintelligence.conversation.theme.AppRadius
+import com.openandroidintelligence.conversation.composer.ComposerActionButton
+import com.openandroidintelligence.conversation.composer.ComposerCircleIconAction
 import com.openandroidintelligence.conversation.theme.Dimensions
+import com.openandroidintelligence.ui.resources.R as UiR
 
 /**
  * 录音中的输入行：`× 取消 / 波形 + 计时 / 发送`。
@@ -56,9 +49,8 @@ fun VoiceRecordingRow(
     onSend: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val totalSeconds = elapsedMs.coerceAtLeast(0L) / 1_000L
     Surface(
-        shape = RoundedCornerShape(AppRadius.Card),
+        shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurface,
         border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
@@ -71,82 +63,49 @@ fun VoiceRecordingRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny),
         ) {
-            RecordingIconAction(
+            ComposerCircleIconAction(
                 icon = Icons.Outlined.Close,
-                contentDescription = "取消录音",
+                contentDescription = stringResource(UiR.string.conv_voice_action_cancel_cd),
                 onClick = onCancel,
             )
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(horizontal = Dimensions.SpaceSmall)
-                    .semantics(mergeDescendants = true) {
-                        contentDescription = "正在录音"
-                        stateDescription = "已录制 $totalSeconds 秒"
-                        liveRegion = LiveRegionMode.Polite
-                    },
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
+            RecordingStatus(elapsedMs, level, Modifier.weight(1f))
+            ComposerActionButton(
+                description = stringResource(UiR.string.conv_voice_action_send_cd),
+                onClick = onSend,
+                modifier = Modifier.size(Dimensions.ComposerPrimaryAction),
             ) {
-                RecordingWaveform(
-                    level = level,
-                    // 以已录时长为采样键：安静时音量不变，波形也要按真实采样节奏向前滚动。
-                    sampleKey = elapsedMs,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = formatVoiceDuration(elapsedMs),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null)
             }
-            RecordingSendAction(onClick = onSend)
         }
     }
 }
 
-/** 录音态里的圆形次要操作（取消）：视觉 44dp，触摸目标由 48dp 兜底。 */
 @Composable
-private fun RecordingIconAction(
-    icon: ImageVector,
-    contentDescription: String,
-    onClick: () -> Unit,
-) {
-    Box(
-        modifier = Modifier
-            .size(Dimensions.MinimumTouchTarget)
-            .clip(CircleShape)
-            .bouncyClickable(role = Role.Button, onClick = onClick),
-        contentAlignment = Alignment.Center,
+private fun RecordingStatus(elapsedMs: Long, level: Float, modifier: Modifier) {
+    val totalSeconds = elapsedMs.coerceAtLeast(0L) / 1_000L
+    val recording = stringResource(UiR.string.conv_voice_recording_cd)
+    val duration = stringResource(UiR.string.conv_voice_recorded_seconds, totalSeconds)
+    Row(
+        modifier = modifier
+            .padding(horizontal = Dimensions.SpaceSmall)
+            .semantics(mergeDescendants = true) {
+                contentDescription = recording
+                stateDescription = duration
+                liveRegion = LiveRegionMode.Polite
+            },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
     ) {
-        Surface(
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.surfaceContainer,
-            modifier = Modifier.size(Dimensions.ComposerControl),
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = contentDescription,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(Dimensions.Icon),
-                )
-            }
-        }
+        RecordingWaveform(
+            level = level,
+            // 以已录时长为采样键：安静时音量不变，波形也要按真实采样节奏向前滚动。
+            sampleKey = elapsedMs,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text = formatVoiceDuration(elapsedMs),
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
-}
-
-/** 录音态的主操作（发送语音）：与输入态发送键共用共享边界，同尺寸、同圆角、同底色。 */
-@Composable
-private fun RecordingSendAction(onClick: () -> Unit) {
-    M3MorphingIconButton(
-        onClick = onClick,
-        icon = Icons.AutoMirrored.Filled.Send,
-        contentDescription = "发送语音",
-        restingWidth = Dimensions.ComposerPrimaryAction,
-        morphedWidth = Dimensions.ComposerPrimaryAction,
-        height = Dimensions.ComposerPrimaryAction,
-        colors = M3MorphingButtonDefaults.primaryColors(),
-        sharedBoundsKey = SharedTransitionKeys.composerAction("send-stop"),
-    )
 }

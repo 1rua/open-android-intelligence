@@ -1,7 +1,5 @@
 package com.openandroidintelligence.conversation.workbench
 
-import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.view.View
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.lightColorScheme
@@ -9,9 +7,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -28,7 +23,6 @@ import com.openandroidintelligence.conversation.model.StreamPresentationOrigin.S
 import com.openandroidintelligence.conversation.state.StreamPresentationMetadata
 import com.openandroidintelligence.conversation.state.TimelineEntry
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlin.math.ceil
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -183,26 +177,9 @@ class StreamingReplyComposeTest {
     private fun cursorPixelCount(): Int {
         val bounds = compose.onNodeWithTag("message-bubble:reply", useUnmergedTree = true)
             .fetchSemanticsNode().boundsInRoot
-        // 与既有 MD3 绘制回归一样，Robolectric 直接绘制 View 树；复制按钮在气泡外，不会计入。
-        val image = compose.runOnIdle {
-            val bitmap = Bitmap.createBitmap(ceil(bounds.width).toInt(), ceil(bounds.height).toInt(), Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bitmap)
-            canvas.translate(-bounds.left, -bounds.top)
-            contentView.draw(canvas)
-            bitmap.asImageBitmap()
-        }.toPixelMap()
-        var count = 0
-        for (y in 0 until image.height) for (x in 0 until image.width) {
-            val color = image[x, y]
-            // 1.5dp 竖线在 mdpi 下会抗锯齿混色；检查洋红色相，不要求整像素完全不透明。
-            if (color.red > 0.6f && color.blue > 0.6f && color.green < 0.6f &&
-                color.red - color.green > 0.3f && color.blue - color.green > 0.3f && color.alpha > 0.9f) count++
-        }
-        return count
+        return compose.countCursorPixels(contentView, bounds)
     }
 
     private fun reply(text: String) = TimelineEntry("reply", "assistant", text, false, 1, false, null,
         isStreaming = true, generationId = "gen", presentation = StreamPresentationMetadata(LIVE, 1))
-
-    private companion object { val CursorColor = Color(0xFFFF00FF) }
 }

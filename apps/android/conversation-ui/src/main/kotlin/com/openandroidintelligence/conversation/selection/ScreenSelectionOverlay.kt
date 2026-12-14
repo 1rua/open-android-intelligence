@@ -1,40 +1,12 @@
 package com.openandroidintelligence.conversation.selection
 
-import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.only
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.CropFree
-import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -59,7 +31,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -73,6 +45,7 @@ import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
+import com.openandroidintelligence.ui.resources.R as UiR
 import kotlin.math.roundToInt
 
 /** 截图铺满画布时压暗的比例：选区内的原始像素保持全亮，便于确认裁剪内容。 */
@@ -109,12 +82,13 @@ fun ScreenSelectionOverlay(
     capturing: Boolean = false,
     onCanvasSizeChanged: ((IntSize) -> Unit)? = null,
 ) {
+    val description = stringResource(UiR.string.conv_selection_cd_screen)
     val hasScreenshot = screenshot != null && screenshot.width > 0 && screenshot.height > 0
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.surface)
-            .semantics { contentDescription = "屏幕圈选" },
+            .semantics { contentDescription = description },
     ) {
         when {
             hasScreenshot -> EditableSelection(
@@ -190,7 +164,7 @@ private fun EditableSelection(
     // 遮罩必须压暗整帧，用 M3 的 scrim 语义角色而不是硬编码黑色。
     val dimColor = MaterialTheme.colorScheme.scrim
     val labelCornerPx = with(density) { AppRadius.ExtraSmall.toPx() }
-    val strokePx = with(density) { Dimensions.StrokeStitch.toPx() }
+    val strokePx = with(density) { Dimensions.StrokeMedium.toPx() }
 
     Box(modifier = Modifier.fillMaxSize()) {
         // 图像层：只在截图/尺寸变化时重建缓存，不在每帧重新准备绘制参数。
@@ -462,361 +436,22 @@ private fun EditableSelection(
             modifier = Modifier.align(Alignment.BottomCenter),
         )
 
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .semantics {
-                    stateDescription = selection?.let { bounds ->
-                        "当前选区 ${(bounds.width / density.density).roundToInt()} × " +
-                            "${(bounds.height / density.density).roundToInt()} dp"
-                    } ?: "尚未选择区域"
-                },
-        )
-    }
-}
-
-@Composable
-private fun SelectionModeToggle(
-    freehand: Boolean,
-    onToggle: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    // 顶部/右侧安全区：状态栏、挖孔与横屏侧边都不能压住这个开关（规格 §7）。
-    Surface(
-        modifier = modifier
-            .windowInsetsPadding(
-                WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.End),
+        val boundsDescription = selection?.let { bounds ->
+            stringResource(
+                UiR.string.conv_selection_current_bounds,
+                (bounds.width / density.density).roundToInt(),
+                (bounds.height / density.density).roundToInt(),
             )
-            .padding(Dimensions.SpaceMedium),
-        shape = RoundedCornerShape(AppRadius.Medium),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        tonalElevation = 0.dp,
-    ) {
-        Box(
-            modifier = Modifier
-                .toggleable(
-                    value = freehand,
-                    role = Role.Switch,
-                    onValueChange = { onToggle() },
-                )
-                .heightIn(min = Dimensions.MinimumTouchTarget)
-                .padding(horizontal = Dimensions.SpaceMedium),
-            contentAlignment = Alignment.Center,
-        ) {
-            val reduced = LocalMotionPolicy.current.isReduced
-            Crossfade(
-                targetState = freehand,
-                animationSpec = MotionSpecs.effectsFast(reduced),
-                label = "selection-mode",
-            ) { isFreehand ->
-                Text(
-                    text = if (!isFreehand) "自由圈选" else "切换矩形选区",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun CapturingSelectionState(
-    onCancel: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        modifier = modifier.padding(Dimensions.SpaceLarge),
-        shape = RoundedCornerShape(AppRadius.ExtraLarge),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        tonalElevation = 0.dp,
-    ) {
-        Column(
-            modifier = Modifier.padding(Dimensions.SpaceLarge),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-        ) {
-            CircularProgressIndicator(
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(Dimensions.Progress),
-            )
-            Text("正在截取屏幕…", style = MaterialTheme.typography.titleMedium)
-            Text(
-                text = "取得这一帧之后才能圈选，请稍候。",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            OutlinedButton(
-                onClick = onCancel,
-                modifier = Modifier.heightIn(min = Dimensions.MinimumTouchTarget),
-            ) {
-                Text("取消")
-            }
-        }
-    }
-}
-
-@Composable
-private fun UnavailableSelectionState(
-    onCancel: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        modifier = modifier.padding(Dimensions.SpaceLarge),
-        shape = RoundedCornerShape(AppRadius.ExtraLarge),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        tonalElevation = 0.dp,
-    ) {
-        Column(
-            modifier = Modifier.padding(Dimensions.SpaceLarge),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-        ) {
-            Icon(
-                imageVector = Icons.Outlined.Info,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.tertiary,
-                modifier = Modifier.size(Dimensions.Progress),
-            )
-            Text("当前内容不允许共享", style = MaterialTheme.typography.titleMedium)
-            Text(
-                text = "系统没有提供可用的 Assist 截图，无法进行屏幕圈选。",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            OutlinedButton(
-                onClick = onCancel,
-                modifier = Modifier.heightIn(min = Dimensions.MinimumTouchTarget),
-            ) {
-                Text("取消")
-            }
-        }
-    }
-}
-
-@Composable
-private fun SelectionControls(
-    selection: SelectionBounds?,
-    canvasSize: IntSize,
-    validSelection: Boolean,
-    freehand: Boolean,
-    onSelectionChange: (SelectionBounds) -> Unit,
-    onConfirm: () -> Unit,
-    onCancel: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val reduceMotion = LocalMotionPolicy.current.isReduced
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .windowInsetsPadding(
-                // 底部 + 左右安全区：横屏时不会贴到刘海/手势区。
-                WindowInsets.safeDrawing.only(
-                    WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal,
-                ),
-            )
-            .padding(Dimensions.SpaceMedium),
-        shape = RoundedCornerShape(AppRadius.ExtraLarge),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        tonalElevation = 0.dp,
-    ) {
-        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-            // 小屏 / 横屏时边界滑块改为两列，减少面板高度、避免把画布挤没。
-            val twoColumns = maxWidth >= Dimensions.FormWidth
-            Column(
-                modifier = Modifier
-                    .padding(Dimensions.SpaceMedium)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.CropFree,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(Dimensions.Icon),
-                )
-                // 模式切换用 Crossfade（reduced 直达），文案本身不重复既有断言字符串。
-                Crossfade(
-                    targetState = freehand,
-                    animationSpec = MotionSpecs.effectsFast(reduceMotion),
-                    label = "selection-controls-title",
-                ) { isFreehand ->
-                    Text(
-                        text = when {
-                            isFreehand -> "沿目标边缘描绘自由选区"
-                            selection == null -> "拖动选择要分享的区域"
-                            else -> "调整选区边界后确认"
-                        },
-                        style = MaterialTheme.typography.titleSmall,
-                    )
-                }
-                Text(
-                    text = when {
-                        freehand -> "松手后可继续确认；自由圈选只保留路径内的像素。"
-                        selection == null -> "松手后仍可调整，确认后才会加入当前对话。"
-                        else -> "拖动角柄或边柄调整，也可用下方四个边界滑块精确调整。"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-
-                if (selection != null && canvasSize != IntSize.Zero) {
-                    if (twoColumns) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceMedium)) {
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-                            ) {
-                                BoundarySlider(
-                                    label = "左边界",
-                                    value = selection.left,
-                                    maximum = canvasSize.width.toFloat(),
-                                    onValueChange = { value ->
-                                        onSelectionChange(
-                                            selection.copy(left = value.coerceAtMost(selection.right)),
-                                        )
-                                    },
-                                )
-                                BoundarySlider(
-                                    label = "上边界",
-                                    value = selection.top,
-                                    maximum = canvasSize.height.toFloat(),
-                                    onValueChange = { value ->
-                                        onSelectionChange(
-                                            selection.copy(top = value.coerceAtMost(selection.bottom)),
-                                        )
-                                    },
-                                )
-                            }
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-                            ) {
-                                BoundarySlider(
-                                    label = "右边界",
-                                    value = selection.right,
-                                    maximum = canvasSize.width.toFloat(),
-                                    onValueChange = { value ->
-                                        onSelectionChange(
-                                            selection.copy(right = value.coerceAtLeast(selection.left)),
-                                        )
-                                    },
-                                )
-                                BoundarySlider(
-                                    label = "下边界",
-                                    value = selection.bottom,
-                                    maximum = canvasSize.height.toFloat(),
-                                    onValueChange = { value ->
-                                        onSelectionChange(
-                                            selection.copy(bottom = value.coerceAtLeast(selection.top)),
-                                        )
-                                    },
-                                )
-                            }
-                        }
-                    } else {
-                        BoundarySlider(
-                            label = "左边界",
-                            value = selection.left,
-                            maximum = canvasSize.width.toFloat(),
-                            onValueChange = { value ->
-                                onSelectionChange(selection.copy(left = value.coerceAtMost(selection.right)))
-                            },
-                        )
-                        BoundarySlider(
-                            label = "右边界",
-                            value = selection.right,
-                            maximum = canvasSize.width.toFloat(),
-                            onValueChange = { value ->
-                                onSelectionChange(selection.copy(right = value.coerceAtLeast(selection.left)))
-                            },
-                        )
-                        BoundarySlider(
-                            label = "上边界",
-                            value = selection.top,
-                            maximum = canvasSize.height.toFloat(),
-                            onValueChange = { value ->
-                                onSelectionChange(selection.copy(top = value.coerceAtMost(selection.bottom)))
-                            },
-                        )
-                        BoundarySlider(
-                            label = "下边界",
-                            value = selection.bottom,
-                            maximum = canvasSize.height.toFloat(),
-                            onValueChange = { value ->
-                                onSelectionChange(selection.copy(bottom = value.coerceAtLeast(selection.top)))
-                            },
-                        )
-                    }
-                }
-
-                if (selection != null && !validSelection) {
-                    Text(
-                        text = "选区至少需要 ${Dimensions.SpaceLarge.value.roundToInt()}dp，" +
-                            "并且必须位于截图范围内。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-                ) {
-                    OutlinedButton(
-                        onClick = onCancel,
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = Dimensions.MinimumTouchTarget),
-                    ) {
-                        Text("取消")
-                    }
-                    Button(
-                        onClick = onConfirm,
-                        enabled = validSelection,
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = Dimensions.MinimumTouchTarget),
-                    ) {
-                        Text("确认选区")
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun BoundarySlider(
-    label: String,
-    value: Float,
-    maximum: Float,
-    onValueChange: (Float) -> Unit,
-) {
-    val safeMaximum = maximum.coerceAtLeast(1f)
-    Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny)) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Slider(
-            value = value.coerceIn(0f, safeMaximum),
-            onValueChange = onValueChange,
-            valueRange = 0f..safeMaximum,
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = Dimensions.MinimumTouchTarget)
-                .semantics {
-                    contentDescription = "$label，可调节"
-                    stateDescription = "${value.roundToInt()}像素"
-                },
-        )
+        } ?: stringResource(UiR.string.conv_selection_none_selected)
+        Box(Modifier.fillMaxSize().semantics { stateDescription = boundsDescription })
     }
 }
 
 internal fun polygonArea(points: List<Offset>): Float {
     if (points.size < 3) return 0f
     return kotlin.math.abs(points.indices.sumOf { i ->
-        val a = points[i]; val b = points[(i + 1) % points.size]
+        val a = points[i]
+        val b = points[(i + 1) % points.size]
         (a.x * b.y - b.x * a.y).toDouble()
     }.toFloat()) / 2f
 }

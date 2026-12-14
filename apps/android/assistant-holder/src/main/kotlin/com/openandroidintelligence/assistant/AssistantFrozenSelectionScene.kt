@@ -12,10 +12,8 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -94,13 +92,12 @@ internal fun AssistantFrozenSelectionScene(
      */
     onExitFrozen: () -> Unit = {},
     beginPreparation: (() -> AutoCloseable)? = null,
+    sessionId: String? = null,
+    threadId: String? = null,
 ) {
     // 输入区自报矩形（根坐标系）：圈选层与它共用同一画布坐标系。
     var dockRect by remember { mutableStateOf<Rect?>(null) }
-    val editor = rememberTextFieldState(draft)
-    LaunchedEffect(draft) {
-        if (editor.text.toString() != draft) editor.setTextAndPlaceCursorAtEnd(draft)
-    }
+    val editor = rememberAssistantSyncedEditor(sessionId, threadId, draft, onDraftChange)
     val reportDraft: (String) -> Unit = { value ->
         val bounded = value.take(MAX_ASSISTANT_DRAFT_CHARS)
         if (editor.text.toString() != bounded) editor.setTextAndPlaceCursorAtEnd(bounded)

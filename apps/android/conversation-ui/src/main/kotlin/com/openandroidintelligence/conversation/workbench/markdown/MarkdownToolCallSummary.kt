@@ -25,10 +25,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.sp
 import com.openandroidintelligence.conversation.model.NativeExecutionStatus
 import com.openandroidintelligence.conversation.theme.AppTextStyles
 import com.openandroidintelligence.conversation.theme.Dimensions
@@ -105,8 +103,7 @@ internal fun MarkdownToolCallSummary(
         Icon(appearance.icon, description, tint = appearance.tint, modifier = Modifier.size(Dimensions.SmallIcon))
         Text(
             text = badge,
-            fontFamily = FontFamily.Monospace,
-            fontSize = 12.sp,
+            style = AppTextStyles.Mono,
             fontWeight = FontWeight.Medium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

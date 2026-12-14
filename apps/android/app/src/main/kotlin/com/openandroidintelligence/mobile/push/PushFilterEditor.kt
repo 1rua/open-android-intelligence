@@ -8,18 +8,17 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.InputChip
 import androidx.compose.material3.InputChipDefaults
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,7 +44,8 @@ internal fun PushFilterEditor(
     ignoreCase: Boolean = true,
     canAdd: (Set<String>, String) -> Boolean = { _, _ -> true },
 ) {
-    var draft by remember { mutableStateOf("") }
+    // 分类返回时恢复同一筛选器的草稿。短信关键词与电话号码共用前缀，需同时区分字段用途。
+    var draft by key(tagPrefix, labelRes) { rememberSaveable { mutableStateOf("") } }
     val entry = draft.trim()
     val duplicate = values.any { it.equals(entry, ignoreCase) }
     val canSubmit = enabled && entry.isNotEmpty() && (duplicate || canAdd(values, entry))
@@ -114,24 +114,12 @@ private fun PushFilterInput(
 @Composable
 private fun PushFilterChip(value: String, enabled: Boolean, tag: String, onRemove: () -> Unit) {
     val remove = stringResource(UiR.string.capability_push_remove_filter, value)
-    val colors = MaterialTheme.colorScheme
     InputChip(
         selected = false,
         onClick = onRemove,
-        label = { Text(value, style = MaterialTheme.typography.labelLarge) },
+        label = { Text(value) },
         enabled = enabled,
-        shape = CircleShape,
-        border = InputChipDefaults.inputChipBorder(
-            enabled = enabled,
-            selected = false,
-            borderColor = colors.outline,
-            disabledBorderColor = colors.outlineVariant,
-        ),
-        colors = InputChipDefaults.inputChipColors(
-            containerColor = colors.surfaceContainerHigh,
-            labelColor = colors.onSurface,
-            trailingIconColor = colors.onSurfaceVariant,
-        ),
+        shapes = InputChipDefaults.shapes(),
         modifier = Modifier.testTag(tag).semantics { onClick(label = remove, action = null) },
         trailingIcon = { Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(InputChipDefaults.IconSize)) },
     )

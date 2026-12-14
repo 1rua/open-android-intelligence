@@ -87,7 +87,7 @@ class ThreadDrawerSwitcherTest {
         compose.onNodeWithText("附件库").assertDoesNotExist()
         compose.onNodeWithText("退出登录").assertDoesNotExist()
 
-        val agentBounds = compose.onNodeWithTag("drawer-agent-switcher").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val agentBounds = compose.onNodeWithTag("drawer-agent-switcher").assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
         val settingsBounds = compose.onNodeWithTag("drawer-settings-button").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
         assertTrue("设置按钮应位于 Agent 选择器右侧", settingsBounds.left >= agentBounds.right - 1f)
 
@@ -122,7 +122,7 @@ class ThreadDrawerSwitcherTest {
             },
         )
 
-        compose.onNodeWithTag("drawer-host-switcher").assertIsDisplayed().assertIsEnabled()
+        compose.onNodeWithTag("drawer-host-switcher").assertHeightIsAtLeast(48.dp).assertIsDisplayed().assertIsEnabled()
         compose.onNodeWithTag("drawer-host-chevron", useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithText("djbd-cachyos").assertIsDisplayed()
         compose.onNodeWithText("dsh.r2049.cn").assertDoesNotExist()
@@ -131,11 +131,11 @@ class ThreadDrawerSwitcherTest {
         compose.onNodeWithTag("drawer-host-switcher").performClick()
         compose.waitForIdle()
         compose.onNodeWithTag("drawer-host-menu").assertIsDisplayed()
-        compose.onNodeWithTag("drawer-host-refresh").performClick()
+        compose.onNodeWithTag("drawer-host-refresh").assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp).performClick()
         compose.runOnIdle { assertEquals(1, refreshCount) }
 
-        compose.onNodeWithTag("drawer-host-option:h3").assertIsNotEnabled()
-        compose.onNodeWithTag("drawer-host-option:h2").assertIsEnabled().performClick()
+        compose.onNodeWithTag("drawer-host-option:h3").assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp).assertIsNotEnabled()
+        compose.onNodeWithTag("drawer-host-option:h2").assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp).assertIsEnabled().performClick()
         compose.waitForIdle()
 
         compose.runOnIdle { assertEquals(listOf("h2"), selectedHosts) }
@@ -150,13 +150,13 @@ class ThreadDrawerSwitcherTest {
         var agentMenu by mutableStateOf<DrawerAgentMenuState?>(multiAgentMenu { selectedAgents += it })
         mountDrawer(agentMenuProvider = { agentMenu })
 
-        compose.onNodeWithTag("drawer-agent-switcher").assertIsDisplayed().assertIsEnabled()
+        compose.onNodeWithTag("drawer-agent-switcher").assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp).assertIsDisplayed().assertIsEnabled()
         compose.onNodeWithTag("drawer-agent-chevron", useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithTag("drawer-agent-switcher").performClick()
         compose.waitForIdle()
         compose.onNodeWithTag("drawer-agent-menu").assertIsDisplayed()
-        compose.onNodeWithTag("drawer-agent-option:claude").assertIsNotEnabled()
-        compose.onNodeWithTag("drawer-agent-option:codex").assertIsEnabled().performClick()
+        compose.onNodeWithTag("drawer-agent-option:claude").assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp).assertIsNotEnabled()
+        compose.onNodeWithTag("drawer-agent-option:codex").assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp).assertIsEnabled().performClick()
         compose.waitForIdle()
         compose.runOnIdle { assertEquals(listOf("codex"), selectedAgents) }
         compose.onNodeWithTag("drawer-agent-menu").assertDoesNotExist()
@@ -164,7 +164,7 @@ class ThreadDrawerSwitcherTest {
         compose.runOnIdle { agentMenu = agentMenu?.copy(switchingAgentId = "codex") }
         compose.waitForIdle()
         compose.onNodeWithTag("drawer-agent-switching-indicator").assertIsDisplayed()
-        compose.onNodeWithTag("drawer-agent-switcher").assertIsNotEnabled()
+        compose.onNodeWithTag("drawer-agent-switcher").assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp).assertIsNotEnabled()
         compose.onNodeWithTag("drawer-agent-chevron", useUnmergedTree = true).assertDoesNotExist()
     }
 
@@ -179,7 +179,7 @@ class ThreadDrawerSwitcherTest {
         // 单 Agent 展示当前名且隐藏箭头
         compose.onNodeWithText("DSH").assertIsDisplayed()
         compose.onNodeWithTag("drawer-agent-chevron", useUnmergedTree = true).assertDoesNotExist()
-        compose.onNodeWithTag("drawer-agent-switcher").assertIsNotEnabled()
+        compose.onNodeWithTag("drawer-agent-switcher").assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp).assertIsNotEnabled()
 
         // 离线态禁用且不展开
         compose.runOnIdle {
@@ -187,7 +187,7 @@ class ThreadDrawerSwitcherTest {
             agentMenu = multiAgentMenu {}.copy(enabled = false)
         }
         compose.waitForIdle()
-        compose.onNodeWithTag("drawer-agent-switcher").assertIsNotEnabled()
+        compose.onNodeWithTag("drawer-agent-switcher").assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp).assertIsNotEnabled()
         compose.onNodeWithTag("drawer-agent-menu").assertDoesNotExist()
 
         // 在线但无数据展示诚实空态文案
@@ -199,7 +199,7 @@ class ThreadDrawerSwitcherTest {
         val expectedEmptyLabel = InstrumentationRegistry.getInstrumentation().targetContext
             .resources.getString(UiR.string.drawer_agent_empty)
         compose.onNodeWithText(expectedEmptyLabel).assertIsDisplayed()
-        compose.onNodeWithTag("drawer-agent-switcher").assertIsNotEnabled()
+        compose.onNodeWithTag("drawer-agent-switcher").assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp).assertIsNotEnabled()
     }
 
     @Test

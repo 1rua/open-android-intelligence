@@ -14,6 +14,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
@@ -26,7 +27,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.isSpecified
-import androidx.compose.ui.unit.sp
+import com.openandroidintelligence.ui.resources.R as UiR
 
 /**
  * 行内 Markdown 文本：AnnotatedString 负责样式、链接与公式占位，
@@ -70,7 +71,10 @@ fun MarkdownInlineText(
     }
     val effectiveFontSize = resolveInlineFontSize(fontSize, style)
     val effectiveColor = if (color != Color.Unspecified) color else MaterialTheme.colorScheme.onSurface
-    val (annotated, inlineContent) = inlineMathPresentation(result, laidOutSource, effectiveFontSize, effectiveColor)
+    val presentation = inlineMathPresentation(result, laidOutSource, effectiveFontSize, effectiveColor)
+    if (presentation.awaitingInitialSize) return
+    val annotated = presentation.annotated
+    val inlineContent = presentation.inlineContent
     val sourceOffsets = remember(result, laidOutSource, inlineContent.keys) {
         val embeddedMath = result.inlineMath.filter { it.id in inlineContent }
         sourceOffsetsFor(result.copy(inlineMath = embeddedMath), laidOutSource)
@@ -104,22 +108,30 @@ fun MarkdownInlineText(
 @Composable
 private fun rememberMarkdownLinkHandler(onLinkClick: ((String) -> Unit)?): (String) -> Unit {
     val context = LocalContext.current
+    val errorMessage = stringResource(UiR.string.conv_md_toast_link_open_failed)
     val uriHandler = LocalUriHandler.current
-    return remember(uriHandler, onLinkClick, context) {
+    return remember(uriHandler, onLinkClick, context, errorMessage) {
         onLinkClick ?: { url: String ->
             runCatching { uriHandler.openUri(url) }.onFailure {
-                Toast.makeText(context, "无法打开链接", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, errorMessage, Toast.LENGTH_SHORT).show()
             }
             Unit
         }
     }
 }
 
+@Composable
 private fun resolveInlineFontSize(fontSize: TextUnit, style: TextStyle): TextUnit = when {
     fontSize.isSpecified -> fontSize
     style.fontSize.isSpecified -> style.fontSize
-    else -> 16.sp
+    else -> MaterialTheme.typography.bodyLarge.fontSize
 }
+
+private data class InlineMathPresentation(
+    val annotated: AnnotatedString,
+    val inlineContent: Map<String, InlineTextContent>,
+    val awaitingInitialSize: Boolean,
+)
 
 @Composable
 private fun inlineMathPresentation(
@@ -127,17 +139,22 @@ private fun inlineMathPresentation(
     source: MarkdownSourceText?,
     fontSize: TextUnit,
     textColor: Color,
-): Pair<AnnotatedString, Map<String, InlineTextContent>> {
-    if (result.inlineMath.isEmpty()) return result.annotated to emptyMap()
+): InlineMathPresentation {
+    if (result.inlineMath.isEmpty()) return InlineMathPresentation(result.annotated, emptyMap(), awaitingInitialSize = false)
     val density = LocalDensity.current
     val content = mutableMapOf<String, InlineTextContent>()
+    var awaitingInitialSize = false
     for (span in result.inlineMath) {
         val math = key(span.id, span.latex) { rememberInlineMath(span.latex, fontSize, textColor) } ?: continue
+        if (math.awaitingInitialSize) {
+            awaitingInitialSize = true
+            continue
+        }
         content[span.id] = inlineMathContent(math, density, inlineMathSource(result, span, source))
     }
     val style = SpanStyle(color = textColor, fontFamily = FontFamily.Monospace, fontSize = fontSize)
     val text = remember(result, content.keys, style) { inlineMathFallbackText(result, content.keys, style) }
-    return text to content
+    return InlineMathPresentation(text, content, awaitingInitialSize)
 }
 
 private fun inlineMathContent(math: InlineMathRender, density: Density, source: MarkdownSourceText?): InlineTextContent {

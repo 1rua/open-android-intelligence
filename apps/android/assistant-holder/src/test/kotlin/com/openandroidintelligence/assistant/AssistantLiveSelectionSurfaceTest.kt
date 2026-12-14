@@ -3,6 +3,9 @@ package com.openandroidintelligence.assistant
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Canvas
+import android.view.View
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
@@ -59,16 +62,19 @@ class AssistantLiveSelectionSurfaceTest {
         enabled: Boolean = true,
         exclusionRects: List<Rect> = emptyList(),
         preparation: AssistantScreenPreparation? = null,
+        motion: MotionPolicy = MotionPolicy(reduceMotion = true),
     ): Pair<Results, AssistantLocalPreviews> {
         val results = Results().also { this.results = it }
+        val source = screenshot()
         compose.setContent {
+            contentView = LocalView.current
             CompositionLocalProvider(
-                LocalMotionPolicy provides MotionPolicy(reduceMotion = true),
+                LocalMotionPolicy provides motion,
             ) {
                 MaterialTheme {
                     Box(Modifier.size(400.dp, 800.dp)) {
                         AssistantLiveSelectionSurface(
-                            screenshot = screenshot(),
+                            screenshot = source,
                             previews = previews,
                             localKey = "live-selection",
                             enabled = enabled,
@@ -106,6 +112,24 @@ class AssistantLiveSelectionSurfaceTest {
     }
 
     private var results: Results? = null
+    private lateinit var contentView: View
+
+    private fun frame(): Bitmap = compose.runOnIdle {
+        Bitmap.createBitmap(contentView.width, contentView.height, Bitmap.Config.ARGB_8888).apply {
+            contentView.draw(Canvas(this))
+        }
+    }
+
+    @Test
+    fun zeroSystemScaleClearsTheStrokeWhenAttachmentIsDelivered() {
+        render(motion = MotionPolicy(durationScale = 0f))
+        val initial = frame()
+        compose.mainClock.autoAdvance = false
+        drawClosedLoop()
+        compose.mainClock.advanceTimeByFrame()
+        compose.mainClock.advanceTimeByFrame()
+        assertTrue("系统关闭动态时不能留下圈选轨迹", initial.sameAs(frame()))
+    }
 
     @Test
     fun releasingAValidLoopAutomaticallyProducesAnAttachment() {

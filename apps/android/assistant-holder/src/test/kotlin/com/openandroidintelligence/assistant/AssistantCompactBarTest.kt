@@ -62,12 +62,13 @@ class AssistantCompactBarTest {
         recording: ActiveVoiceRecording? = null,
         onRemoveAttachment: (String) -> Unit = {},
         reduceMotion: Boolean = false,
+        durationScale: Float = 1f,
         withScreenSelection: Boolean = false,
     ): TextFieldState {
         val editor = TextFieldState(editorText)
         compose.setContent {
             CompositionLocalProvider(
-                LocalMotionPolicy provides MotionPolicy(reduceMotion = reduceMotion),
+                LocalMotionPolicy provides MotionPolicy(reduceMotion = reduceMotion, durationScale = durationScale),
             ) {
                 MaterialTheme {
                     AssistantCompactBar(
@@ -332,6 +333,17 @@ class AssistantCompactBarTest {
     }
 
     // ---- 进场与展开动效 ----
+
+    @Test
+    fun zeroSystemScalePutsTheEditorAtItsFinalBoundsOnTheFirstFrame() {
+        compose.mainClock.autoAdvance = false
+        render(durationScale = 0f)
+        val input = compose.onNodeWithTag(AssistantCompactBarTags.INPUT)
+        val first = input.fetchSemanticsNode().boundsInRoot
+        compose.mainClock.advanceTimeBy(900)
+        assertEquals(first, input.fetchSemanticsNode().boundsInRoot)
+        input.assertIsDisplayed()
+    }
 
     @Test
     fun reducedMotionEntranceLandsImmediatelyWithVisibleContent() {

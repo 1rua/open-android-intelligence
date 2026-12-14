@@ -108,7 +108,9 @@ class HomeScreen(BasePage):
             self.wait_visible(self.SELF_HOSTED_LOGIN, timeout=timeout)
 
         self.fill(self.ORIGIN_INPUT, auth.origin, "填写隔离测试服务端地址")
+        self._expose_credential(self.ACCOUNT_INPUT)
         self.fill(self.ACCOUNT_INPUT, auth.fixture_account, "填写隔离测试账号")
+        self._expose_credential(self.PASSWORD_INPUT)
         self.fill(
             self.PASSWORD_INPUT,
             auth.fixture_token,
@@ -126,6 +128,11 @@ class HomeScreen(BasePage):
         # 等待表单校验通过使提交按钮可点击后再触发登录
         self.wait_visible(self.SUBMIT_ENABLED, timeout=timeout)
         self.click(self.SUBMIT_ENABLED, "提交自建服务端登录", timeout=timeout)
+
+    def _expose_credential(self, locator: BySemantics) -> None:
+        # 输入上一项后键盘可能改变窗口可视高度。保留后续 fill 对目标节点的稳定性校验。
+        if not self.is_visible(locator) and self.is_visible(self.LOGIN_CARD):
+            self.ctx.driver.hide_keyboard()
 
     def _select_host_and_agent(
         self,

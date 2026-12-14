@@ -14,6 +14,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -25,13 +27,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import com.openandroidintelligence.conversation.components.M3MorphingButton
-import com.openandroidintelligence.conversation.components.M3MorphingButtonDefaults
 import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
+import com.openandroidintelligence.ui.resources.R as UiR
 import kotlinx.coroutines.delay
 
 /**
@@ -45,7 +47,7 @@ private val TimelineItemRise = 8.dp
 /**
  * 新增项入口淡入的保持时长（毫秒）。
  *
- * 必须长于淡入动画本身（[MotionSpecs.Exit] = 200ms）：列表项一旦被判定为「不是新增」，
+ * 必须长于淡入动画本身（[MotionSpecs.fade]）：列表项一旦被判定为「不是新增」，
  * `animateItem` 的淡入参数会变回 null；留出余量才能让这一次动画完整播完。
  */
 private const val FreshKeyHoldMillis = 600L
@@ -126,7 +128,7 @@ internal fun Modifier.timelineItemRise(fresh: Boolean, reduced: Boolean): Modifi
  * 「回到最新」：用户上滑离开尾部后出现（规格 §6 M13）。
  *
  * 使用 [MotionSpecs.spatialFast] Expressive 弹簧缩放 + [MotionSpecs.fade] 淡入淡出，
- * 按钮体采用 [M3MorphingButton]；减少动态时只做短暂淡化，不做缩放与形变。
+ * 按钮体采用 [FilledTonalButton]；减少动态时只做短暂淡化，不做缩放与形变。
  *
  * 公开给系统助理界面复用：助理进程没有自己的消息列表实现，只能复用同一个按钮，
  * 才能让「回到最新」在两个宿主里保持同一套动效与文案。
@@ -158,10 +160,10 @@ fun ScrollToLatestButton(
         },
         modifier = modifier,
     ) {
-        M3MorphingButton(
+        FilledTonalButton(
             onClick = onClick,
             modifier = Modifier.padding(Dimensions.SpaceSmall),
-            colors = M3MorphingButtonDefaults.tonalColors(),
+            shapes = ButtonDefaults.shapes(),
         ) {
             Icon(
                 imageVector = Icons.Default.ArrowDownward,
@@ -169,7 +171,7 @@ fun ScrollToLatestButton(
                 modifier = Modifier.size(Dimensions.SmallIcon),
             )
             Spacer(Modifier.width(Dimensions.SpaceSmall))
-            Text("回到最新")
+            Text(stringResource(UiR.string.conv_timeline_scroll_to_latest))
         }
     }
 }

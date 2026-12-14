@@ -3171,14 +3171,6 @@ class RemoteRuntime(
         assistantControllers.entries.firstOrNull { it.value === controller }?.let { releaseAssistantSession(it.key) }
     }
 
-    internal suspend fun createBubbleThread(target: ReplyNotificationTarget): ReplyNotificationTarget {
-        check(isBubbleTargetCurrent(target)) { "REMOTE_ENDPOINT_CHANGED" }
-        val repo = repository ?: error("REMOTE_NOT_CONNECTED")
-        val local = ownerConversationScope ?: error("REMOTE_NOT_CONNECTED")
-        val created = repo.createConversation(local, "conversation_${java.util.UUID.randomUUID()}")
-        return target.copy(conversationId = created.id.value)
-    }
-
     internal suspend fun activateNotificationEndpoint(target: ReplyNotificationTarget): Boolean {
         if (isBubbleTargetCurrent(target) && repository != null) return true
         val endpoint = endpointForNotification(target) ?: return false

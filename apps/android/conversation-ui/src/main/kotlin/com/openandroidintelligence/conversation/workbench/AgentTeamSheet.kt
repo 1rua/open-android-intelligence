@@ -1,7 +1,9 @@
 package com.openandroidintelligence.conversation.workbench
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
+import com.openandroidintelligence.conversation.components.SettingsSegmentedList
+import com.openandroidintelligence.conversation.components.SettingsSwitchItem
+import com.openandroidintelligence.conversation.components.SettingsListItem
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -11,7 +13,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
@@ -23,18 +24,15 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.remote.AgentTeamMember
@@ -43,7 +41,6 @@ import com.openandroidintelligence.conversation.remote.AgentTeamSnapshot
 import com.openandroidintelligence.conversation.remote.AgentTeamTask
 import com.openandroidintelligence.conversation.remote.SessionTaskStatus
 import com.openandroidintelligence.conversation.remote.SubagentSummary
-import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.LocalAppStateColors
 import com.openandroidintelligence.ui.resources.R as UiR
@@ -64,7 +61,6 @@ fun AgentTeamBottomSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        shape = RoundedCornerShape(topStart = AppRadius.Card, topEnd = AppRadius.Card),
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         contentColor = MaterialTheme.colorScheme.onSurface,
         modifier = modifier.testTag(SessionQuickControlTags.TEAM_SHEET),
@@ -167,37 +163,14 @@ private fun AgentTeamToggleCard(
     enabled: Boolean,
     onToggle: (Boolean) -> Unit,
 ) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(AppRadius.Card),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceCompact),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact),
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(UiR.string.conv_quick_control_team_toggle_title),
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                    text = stringResource(UiR.string.conv_quick_control_team_toggle_desc),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Switch(
-                checked = enabled,
-                onCheckedChange = onToggle,
-                modifier = Modifier.testTag(SessionQuickControlTags.TEAM_TOGGLE),
-            )
-        }
+    SettingsSegmentedList(1) {
+        SettingsSwitchItem(
+            headline = stringResource(UiR.string.conv_quick_control_team_toggle_title),
+            supporting = stringResource(UiR.string.conv_quick_control_team_toggle_desc),
+            checked = enabled,
+            onCheckedChange = onToggle,
+            modifier = Modifier.testTag(SessionQuickControlTags.TEAM_TOGGLE),
+        )
     }
 }
 
@@ -252,14 +225,13 @@ private fun AgentTeamSubagentsSection(
 ) {
     if (subagents.isEmpty()) return
     SheetSectionTitle(stringResource(UiR.string.conv_quick_control_team_section_subagents))
-    Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
-        subagents.forEach { subagent ->
-            SubagentSummaryRow(
-                subagent = subagent,
-                allowFollow = subagent.canFollow && !readOnlyOnly,
-                onInspect = { onOpenSubagent(subagent.sessionId) },
-            )
-        }
+    SettingsSegmentedList(subagents.size) { index ->
+        val subagent = subagents[index]
+        SubagentSummaryRow(
+            subagent = subagent,
+            allowFollow = subagent.canFollow && !readOnlyOnly,
+            onInspect = { onOpenSubagent(subagent.sessionId) },
+        )
     }
 }
 
@@ -268,7 +240,7 @@ private fun AgentTeamMemberRow(member: AgentTeamMember) {
     val (statusRes, bg, fg) = agentTeamMemberVisual(member)
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(AppRadius.Card),
+        shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
     ) {
@@ -356,7 +328,7 @@ private fun AgentTeamTaskRow(
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(AppRadius.Card),
+        shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
     ) {
@@ -414,44 +386,17 @@ private fun SubagentSummaryRow(
     allowFollow: Boolean,
     onInspect: () -> Unit,
 ) {
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(AppRadius.Card))
-            .then(if (allowFollow) Modifier.clickable(role = Role.Button, onClick = onInspect) else Modifier)
-            .testTag(SessionQuickControlTags.subagentRow(subagent.sessionId)),
-        shape = RoundedCornerShape(AppRadius.Card),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(Dimensions.SpaceCompact),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-        ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = subagent.title,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                subagent.role?.takeIf { it.isNotBlank() }?.let { role ->
-                    Text(
-                        text = role,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+    SettingsListItem(
+        headline = subagent.title,
+        supporting = subagent.role?.takeIf { it.isNotBlank() },
+        onClick = if (allowFollow) onInspect else null,
+        modifier = Modifier.testTag(SessionQuickControlTags.subagentRow(subagent.sessionId)),
+        trailing = {
+            Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceTiny)) {
+                SubagentTrailingStatus(running = subagent.running, allowFollow = allowFollow)
             }
-            SubagentTrailingStatus(running = subagent.running, allowFollow = allowFollow)
-        }
-    }
+        },
+    )
 }
 
 @Composable

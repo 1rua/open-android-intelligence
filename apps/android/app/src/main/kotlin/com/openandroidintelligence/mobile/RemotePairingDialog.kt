@@ -4,16 +4,19 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.material3.ButtonDefaults
+import com.openandroidintelligence.design.components.AppLoadingIndicator
+import com.openandroidintelligence.conversation.theme.Dimensions
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.Lifecycle
@@ -21,7 +24,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
-import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.ui.resources.R as UiR
 
 /** 只有协议要求的服务器/Host 确认和电脑验证码步骤；验证码不提供复制或分享入口。 */
@@ -51,28 +53,34 @@ fun RemotePairingDialog(bridge: RemoteLoginEntryBridge) {
     }
     val visible = state.awaitingBrowser || state.pairingState != null
     if (!visible) return
-    RemotePairingAlertDialog(state = state, bridge = bridge)
+    RemotePairingAlertDialog(state, bridge::cancel, bridge::confirmOrigin, bridge::confirmHost, bridge::retryPairing)
 }
 
 @Composable
-private fun RemotePairingAlertDialog(
+internal fun RemotePairingAlertDialog(
     state: RemoteLoginEntryState,
-    bridge: RemoteLoginEntryBridge,
+    onCancel: () -> Unit,
+    onConfirmOrigin: () -> Unit,
+    onConfirmHost: () -> Unit,
+    onRetry: () -> Unit,
 ) {
     AlertDialog(
-        onDismissRequest = bridge::cancel,
-        shape = RoundedCornerShape(AppRadius.Card),
-        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        onDismissRequest = onCancel,
+        properties = DialogProperties(
+            // 仅核对服务与电脑身份时须显式关闭，浏览器等待、验证码和恢复步骤沿用外部点击取消。
+            dismissOnClickOutside = state.awaitingBrowser || (state.pairingState != "origin" && state.pairingState != "confirm"),
+            securePolicy = SecureFlagPolicy.SecureOn,
+        ),
         title = { Text(stringResource(if (state.awaitingBrowser) UiR.string.remote_oauth_wait_title else UiR.string.remote_pairing_title)) },
         text = { RemotePairingDialogBody(state) },
-        confirmButton = { RemotePairingConfirmButton(state, bridge) },
-        dismissButton = { TextButton(onClick = bridge::cancel) { Text(stringResource(android.R.string.cancel)) } },
+        confirmButton = { RemotePairingConfirmButton(state, onConfirmOrigin, onConfirmHost, onRetry) },
+        dismissButton = { TextButton(shapes = ButtonDefaults.shapes(), onClick = onCancel) { Text(stringResource(android.R.string.cancel)) } },
     )
 }
 
 @Composable
 private fun RemotePairingDialogBody(state: RemoteLoginEntryState) {
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact)) {
         when {
             state.awaitingBrowser -> Text(stringResource(UiR.string.remote_oauth_wait_body))
             state.pairingState == "origin" -> Text(stringResource(UiR.string.remote_pairing_origin_body))
@@ -85,22 +93,33 @@ private fun RemotePairingDialogBody(state: RemoteLoginEntryState) {
                 }
             }
         }
-        if (state.busy && !state.awaitingBrowser) CircularProgressIndicator()
-        if (state.errorCode != null) Text(stringResource(UiR.string.remote_pairing_retry_body), color = MaterialTheme.colorScheme.error)
+        if (state.busy && !state.awaitingBrowser) AppLoadingIndicator()
+        if (state.errorCode != null) {
+            Text(
+                stringResource(UiR.string.remote_pairing_retry_body),
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
     }
 }
 
 @Composable
-private fun RemotePairingConfirmButton(state: RemoteLoginEntryState, bridge: RemoteLoginEntryBridge) {
+private fun RemotePairingConfirmButton(
+    state: RemoteLoginEntryState,
+    onConfirmOrigin: () -> Unit,
+    onConfirmHost: () -> Unit,
+    onRetry: () -> Unit,
+) {
     when (state.pairingState) {
-        "origin" -> TextButton(onClick = bridge::confirmOrigin, enabled = !state.busy) {
+        "origin" -> TextButton(shapes = ButtonDefaults.shapes(), onClick = onConfirmOrigin, enabled = !state.busy) {
             Text(stringResource(UiR.string.remote_pairing_confirm_origin))
         }
-        "confirm" -> TextButton(onClick = bridge::confirmHost, enabled = !state.busy) {
+        "confirm" -> TextButton(shapes = ButtonDefaults.shapes(), onClick = onConfirmHost, enabled = !state.busy) {
             Text(stringResource(UiR.string.remote_pairing_confirm_host))
         }
         else -> if (state.errorCode != null && !state.awaitingBrowser) {
-            TextButton(onClick = bridge::retryPairing) { Text(stringResource(UiR.string.remote_pairing_recover)) }
+            TextButton(shapes = ButtonDefaults.shapes(), onClick = onRetry) { Text(stringResource(UiR.string.remote_pairing_recover)) }
         }
     }
 }

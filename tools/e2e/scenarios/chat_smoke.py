@@ -23,7 +23,7 @@ def run(ctx: E2ERuntimeContext) -> None:
         clear_data=clear_data,
     )
 
-    OnboardingScreen(ctx).complete_if_present()
+    OnboardingScreen(ctx).complete_if_present(timeout=30.0)
     HomeScreen(ctx).connect_with_isolated_endpoint(ctx.auth)
 
     chat = ChatScreen(ctx)

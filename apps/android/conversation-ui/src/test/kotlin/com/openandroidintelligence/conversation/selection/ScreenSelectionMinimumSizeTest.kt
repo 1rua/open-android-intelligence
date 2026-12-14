@@ -6,6 +6,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -70,6 +78,27 @@ class ScreenSelectionMinimumSizeTest {
     @Test
     fun screenUsesDensityThree() {
         assertEquals(3f, compose.density.density, 0.001f)
+    }
+
+    @Test fun freehandToggleHasOneShapedActionAndRestoresRectangleMode() {
+        val image = screenshot()
+        compose.setContent {
+            MaterialTheme {
+                ScreenSelectionOverlay(
+                    onCropConfirmed = { _, _, _, _ -> },
+                    onCancel = {},
+                    screenshot = image,
+                    onFreehandConfirmed = {},
+                )
+            }
+        }
+        val toggle = compose.onNodeWithText("自由圈选").assertIsOff().assertHeightIsAtLeast(48.dp)
+        toggle.assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Shape))
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Switch))
+        toggle.performClick()
+        compose.onNodeWithText("切换矩形选区").assertIsOn().performClick()
+        toggle.assertIsOff()
+        compose.onNodeWithText("确认选区").assertIsNotEnabled()
     }
 
     @Test

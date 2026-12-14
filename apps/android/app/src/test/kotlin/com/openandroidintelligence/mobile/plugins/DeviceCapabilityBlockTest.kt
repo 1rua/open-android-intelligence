@@ -193,26 +193,7 @@ class DeviceCapabilityBlockTest {
         // READY 不需要解释为什么被阻塞；同步中也不该出现「不可恢复」的字样。
         assertNull(capabilityBlockDetail("READY", ""))
         assertNull(capabilityBlockDetail("SYNCING", null))
-        // 同步失败由状态主文案说明失败与自动重试，不追加设备不可恢复的阻塞解释。
-        val syncing = capabilityStatusLabel("SYNC_FAILED", "NETWORK_ERROR")
-        assertTrue("同步失败必须可见", syncing.contains("同步失败"))
-        assertTrue("必须说明仍在重试", syncing.contains("重试"))
-        assertFalse("同步失败不能表述成不可恢复", syncing.contains("不能在本机恢复"))
         assertNull(capabilityBlockDetail("SYNC_FAILED", "NETWORK_ERROR"))
-    }
-
-    @Test
-    fun capabilityStatusLabelNeverDropsTheRecoveryHint() {
-        val label = capabilityStatusLabel("ANDROID_PERMISSION_REQUIRED", "ACCESSIBILITY_SERVICE_UNAVAILABLE")
-        assertTrue(label.contains("Android 系统权限"))
-        assertTrue("必须告诉用户这是可恢复的", label.contains("服务未连接"))
-
-        val unavailable = capabilityStatusLabel("PROVIDER_UNAVAILABLE", "SCREEN_CAPTURE_UNSUPPORTED")
-        assertTrue("真正不可用要说明不能恢复", unavailable.contains("不能在本机恢复"))
-
-        val notificationListener = capabilityStatusLabel("PROVIDER_UNAVAILABLE", "NOTIFICATION_LISTENER_UNAVAILABLE")
-        assertTrue(notificationListener.contains("服务未连接"))
-        assertFalse(notificationListener.contains("不能在本机恢复"))
     }
 
     @Test

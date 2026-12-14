@@ -1,5 +1,8 @@
 package com.openandroidintelligence.mobile
 
+import androidx.annotation.StringRes
+import com.openandroidintelligence.ui.resources.R as UiR
+
 /**
  * 对话界面协商能力位（契约 §4 的 `features.conversationUi`）在界面上的语义。
  *
@@ -22,19 +25,7 @@ object ConversationUiFeature {
     )
 }
 
-/**
- * 把一次协商折叠成每个能力键的三态：
- * `true` = 双方同意（协商交集内）；`false` = 客户端声明了但网关没同意；
- * `null` = 双方都没声明过。
- *
- * [agreed] 是**协商交集**——网关同意且客户端声明过并实现的键——所以凡是
- * 落进它的键都是 `true`，无论再拿它与 offer 求交得到什么；[requested] 是
- * 客户端 offer 的全集，落在里面却不交集里的键，就是这台网关明确没有同意的。
- *
- * 「未声明」与「声明了但被拒」必须保持可区分：前者是这台网关可能支持也可能
- * 不支持，后者是这台网关明确不支持。把 null 写成 false 会把一次可以升级的
- * 网关说成拒绝，把 false 写成 null 会把明确拒绝说成未知——两个方向都是撒谎。
- */
+/** 已协商为启用，请求过但未达成为不支持，双方都未声明时保留未知状态。 */
 fun negotiatedConversationUi(
     agreed: Set<String>,
     requested: Set<String>,
@@ -47,45 +38,38 @@ fun negotiatedConversationUi(
 }
 
 /** [negotiatedConversationUi] 的三态在界面上的固定措辞。 */
-fun conversationUiStatusLabel(agreed: Boolean?): String = when (agreed) {
-    true -> "已启用"
-    false -> "本网关不支持"
-    null -> "未声明"
+@StringRes
+fun conversationUiStatusLabel(agreed: Boolean?): Int = when (agreed) {
+    true -> UiR.string.conn_cap_enabled
+    false -> UiR.string.conn_cap_unsupported
+    null -> UiR.string.conn_cap_undeclared
 }
 
 /** 一个能力条目的呈现结论：能不能用，以及为什么。 */
 data class CapabilityPresentation(
     val enabled: Boolean,
-    val supporting: String,
+    @param:StringRes val supporting: Int,
 )
 
-/**
- * 「系统通知推送」条目的如实降级。
- *
- * 推送要成立同样需要两件事：宿主装配了真实推送采集通道（当前没有），以及
- * 网关同意镜像会话（`conversation-mirror-v1`）。
- *
- * @param pushChannelWired 宿主是否接入了推送采集通道（当前恒为 false）。
- * @param mirrorAgreed `conversation-mirror-v1` 的协商三态。
- */
+/** 推送需要宿主接入采集通道，并且协商通过会话镜像能力。 */
 fun notificationPushPresentation(
     pushChannelWired: Boolean,
     mirrorAgreed: Boolean?,
 ): CapabilityPresentation = when {
     !pushChannelWired -> CapabilityPresentation(
         enabled = false,
-        supporting = "未接入推送通道，通知推送不可用",
+        supporting = UiR.string.conn_push_channel_unavailable,
     )
     mirrorAgreed == null -> CapabilityPresentation(
         enabled = false,
-        supporting = "Gateway 未声明支持会话同步，通知推送不可用",
+        supporting = UiR.string.conn_push_mirror_undeclared,
     )
     !mirrorAgreed -> CapabilityPresentation(
         enabled = false,
-        supporting = "网关不支持会话同步，通知推送不可用",
+        supporting = UiR.string.conn_push_mirror_unsupported,
     )
     else -> CapabilityPresentation(
         enabled = true,
-        supporting = "推送通道与会话镜像均已就绪",
+        supporting = UiR.string.conn_push_ready,
     )
 }

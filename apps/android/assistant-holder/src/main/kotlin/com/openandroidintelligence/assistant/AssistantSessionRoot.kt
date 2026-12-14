@@ -11,17 +11,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.wrapContentHeight
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
-import androidx.compose.material3.Button
+import com.openandroidintelligence.design.components.PrimaryAction
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -31,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -40,7 +41,6 @@ import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
 import com.openandroidintelligence.conversation.state.TimelineEntry
-import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.voice.ActiveVoiceRecording
 import com.openandroidintelligence.conversation.workbench.AttachmentPreviewHostState
@@ -52,6 +52,7 @@ import com.openandroidintelligence.conversation.workbench.rememberExecutionTimin
 import com.openandroidintelligence.conversation.workbench.rememberFileDiffSheetState
 import com.openandroidintelligence.conversation.workbench.rememberStreamingPresentations
 import com.openandroidintelligence.conversation.workbench.rememberToolCardRevealTracker
+import com.openandroidintelligence.conversation.workbench.warmUpMarkdownMathDiskCache
 import com.openandroidintelligence.ui.resources.R as UiR
 import kotlin.math.roundToInt
 
@@ -151,7 +152,10 @@ internal fun AssistantSessionRoot(
     onAddAttachment: (AssistantAttachmentKind) -> Unit = {},
     onContentHeightChanged: (Int) -> Unit = {},
     resetOnEntry: Boolean = true,
+    sessionId: String? = null,
 ) {
+    val context = LocalContext.current
+    LaunchedEffect(context) { warmUpMarkdownMathDiskCache(context) }
     LaunchedEffect(controller, resetOnEntry) {
         if (resetOnEntry) controller.dispatch(AssistantUiEvent.SessionShown)
     }
@@ -159,7 +163,7 @@ internal fun AssistantSessionRoot(
 
     val visible = controller.state as? AssistantUiState.Visible ?: return
     val expanded = visible.surface == AssistantSurfaceState.EXPANDED_CONVERSATION
-    val editor = rememberAssistantSyncedEditor(draft, initialText, onDraftChange)
+    val editor = rememberAssistantSyncedEditor(sessionId, threadId, draft, onDraftChange, initialText)
     val reportDraft: (String) -> Unit = { value ->
         val bounded = value.take(MAX_ASSISTANT_DRAFT_CHARS)
         if (editor.text.toString() != bounded) editor.setTextAndPlaceCursorAtEnd(bounded)
@@ -194,22 +198,31 @@ internal fun AssistantSessionRoot(
 }
 
 @Composable
-private fun rememberAssistantSyncedEditor(
+internal fun rememberAssistantSyncedEditor(
+    sessionId: String?,
+    threadId: String?,
     draft: String,
-    initialText: String?,
     onDraftChange: (String) -> Unit,
+    initialText: String? = null,
 ): TextFieldState {
-    val editor = rememberTextFieldState(draft)
-    LaunchedEffect(draft) {
-        if (editor.text.toString() != draft) editor.setTextAndPlaceCursorAtEnd(draft)
+    // 不同会话即便草稿相同，也不能共用编辑器的撤销记录。
+    val editor = key(sessionId, threadId) { rememberTextFieldState(draft) }
+    LaunchedEffect(editor, draft) {
+        if (editor.text.toString() != draft) editor.restoreAssistantDraft(draft)
     }
     LaunchedEffect(initialText) {
         val seed = initialText?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
         if (editor.text.isNotEmpty() || draft.isNotEmpty()) return@LaunchedEffect
-        editor.setTextAndPlaceCursorAtEnd(seed.take(MAX_ASSISTANT_DRAFT_CHARS))
+        editor.restoreAssistantDraft(seed.take(MAX_ASSISTANT_DRAFT_CHARS))
         onDraftChange(editor.text.toString())
     }
     return editor
+}
+
+// 只有外部草稿覆盖才清除撤销历史，普通输入的同文回显保留光标和本地编辑记录。
+private fun TextFieldState.restoreAssistantDraft(draft: String) {
+    setTextAndPlaceCursorAtEnd(draft)
+    undoState.clearHistory()
 }
 
 @Composable
@@ -374,7 +387,7 @@ private fun AssistantEmptyState(
         modifier = Modifier.fillMaxWidth(),
         color = MaterialTheme.colorScheme.surfaceContainerHighest,
         contentColor = MaterialTheme.colorScheme.onSurface,
-        shape = RoundedCornerShape(AppRadius.Card),
+        shape = MaterialTheme.shapes.medium,
     ) {
         Column(
             modifier = Modifier.padding(Dimensions.SpaceMedium),
@@ -394,7 +407,7 @@ private fun AssistantEmptyState(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Button(onClick = onOpenApp) { Text(stringResource(UiR.string.assistant_disconnected_action_open_app)) }
+                PrimaryAction(onClick = onOpenApp) { Text(stringResource(UiR.string.assistant_disconnected_action_open_app)) }
             }
         }
     }

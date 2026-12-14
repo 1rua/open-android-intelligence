@@ -4,18 +4,17 @@ import android.os.Bundle
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
@@ -31,12 +30,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -217,10 +214,14 @@ private fun QuestionField(
             Text(detail, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
         }
         if (item.options.isNotEmpty()) {
-            Column(if (item.multiple) Modifier else Modifier.selectableGroup()) {
-                item.options.forEach { option ->
+            val count = item.options.size + if (customChoice) 1 else 0
+            Column(
+                if (item.multiple) Modifier else Modifier.selectableGroup(),
+                verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
+            ) {
+                item.options.forEachIndexed { index, option ->
                     val selected = option.id in answer.selectedOptionIds
-                    QuestionChoice(option.title, option.description, item.multiple, selected, editable) {
+                    QuestionChoice(option.title, option.description, item.multiple, selected, editable, index, count) {
                         val ids = when {
                             !item.multiple -> listOf(option.id)
                             selected -> answer.selectedOptionIds - option.id
@@ -235,7 +236,7 @@ private fun QuestionField(
                         description = null,
                         multiple = false,
                         selected = answer.customText != null,
-                        enabled = editable,
+                        enabled = editable, index = item.options.size, count = count,
                         modifier = Modifier.testTag(AgentQuestionCardTags.customChoice(item.id)),
                     ) { onChange(answer.copy(selectedOptionIds = emptyList(), customText = answer.customText.orEmpty())) }
                 }
@@ -260,28 +261,28 @@ private fun QuestionChoice(
     multiple: Boolean,
     selected: Boolean,
     enabled: Boolean,
+    index: Int,
+    count: Int,
     modifier: Modifier = Modifier,
     onSelect: () -> Unit,
 ) {
-    val selection = if (multiple) {
-        Modifier.toggleable(selected, enabled = enabled, role = Role.Checkbox, onValueChange = { onSelect() })
-    } else {
-        Modifier.selectable(selected, enabled = enabled, role = Role.RadioButton, onClick = onSelect)
+    val row = modifier.fillMaxWidth().heightIn(min = Dimensions.MinimumTouchTarget)
+    val shapes = ListItemDefaults.segmentedShapes(index, count)
+    val detail = description?.takeUnless(String::isBlank)?.let {
+        @Composable { Text(it, style = MaterialTheme.typography.bodySmall) }
     }
-    Row(
-        modifier = modifier.fillMaxWidth().heightIn(min = Dimensions.MinimumTouchTarget).then(selection)
-            .padding(vertical = Dimensions.SpaceTiny),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceCompact),
-    ) {
-        if (multiple) Checkbox(checked = selected, onCheckedChange = null, enabled = enabled)
-        else RadioButton(selected = selected, onClick = null, enabled = enabled)
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyMedium)
-            description?.takeUnless(String::isBlank)?.let {
-                Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
-            }
-        }
+    if (multiple) {
+        SegmentedListItem(
+            checked = selected, onCheckedChange = { onSelect() }, shapes = shapes, enabled = enabled,
+            modifier = row, supportingContent = detail,
+            leadingContent = { Checkbox(checked = selected, onCheckedChange = null, enabled = enabled) },
+        ) { Text(title, style = MaterialTheme.typography.bodyMedium) }
+    } else {
+        SegmentedListItem(
+            selected = selected, onClick = onSelect, shapes = shapes, enabled = enabled,
+            modifier = row, supportingContent = detail,
+            leadingContent = { RadioButton(selected = selected, onClick = null, enabled = enabled) },
+        ) { Text(title, style = MaterialTheme.typography.bodyMedium) }
     }
 }
 

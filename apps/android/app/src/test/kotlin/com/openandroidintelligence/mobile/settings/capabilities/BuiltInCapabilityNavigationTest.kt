@@ -9,6 +9,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
@@ -33,6 +34,7 @@ import com.openandroidintelligence.mobile.SettingsScreen
 import com.openandroidintelligence.mobile.plugins.BuiltInDeviceCapability
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -128,6 +130,33 @@ class BuiltInCapabilityNavigationTest {
         compose.onAllNodes(hasText("选择应用")).assertCountEquals(2)
     }
 
+    @Test
+    @Config(qualifiers = "zh-rCN-w1200dp-h900dp-160dpi")
+    fun wideSmsDraftSurvivesCategorySwitch() = checkKeywordDraft("sms", "快递")
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w1200dp-h900dp-160dpi")
+    fun wideNotificationDraftSurvivesCategorySwitch() = checkKeywordDraft("notification", "邮件")
+
+    private fun checkKeywordDraft(route: String, draft: String) {
+        val runtime = requireNotNull(openPage(route).devicePush?.runtime)
+        val prefix = "push-$route"
+        awaitEnabledControl("$prefix-enabled").performScrollTo().performClick()
+        if (route == "sms") awaitEnabledControl("push-sms-mode-keywords").performScrollTo().performClick()
+        awaitEnabledControl("$prefix-input").performScrollTo().performTextReplacement(draft)
+        val before = runtime.snapshot().configuration
+        assertTrue(before.sms.scope.keywords.isEmpty() && before.notifications.scope.keywords.isEmpty())
+        val categories = hasAnyAncestor(hasTestTag("settings-categories"))
+        compose.onNode(hasText("外观与交互") and categories).performScrollTo().performClick()
+        compose.onNodeWithTag("$prefix-input").assertDoesNotExist()
+        compose.onNode(hasText("设备能力与授权") and categories).performScrollTo().performClick()
+        awaitEnabledControl("$prefix-input").performScrollTo().assertTextContains(draft)
+        assertEquals("切换分类不得把草稿写入筛选规则", before, runtime.snapshot().configuration)
+        awaitEnabledControl("$prefix-add").performScrollTo().performClick()
+        awaitEnabledControl("$prefix-chip-$draft").performScrollTo().assertIsDisplayed()
+        awaitEnabledControl("$prefix-input").assertTextContains("")
+    }
+
     private fun openPage(route: String, pushAvailable: Boolean = true): OpenAndroidIntelligenceApplication {
         val app = ApplicationProvider.getApplicationContext<OpenAndroidIntelligenceApplication>()
         app.pluginHost.setDeviceCapabilityPolicy(BuiltInDeviceCapability.SMS, CapabilityPolicy(mode = CapabilityAuthorizationMode.MANUAL))
@@ -208,8 +237,9 @@ class BuiltInCapabilityNavigationTest {
     private fun assertNoRetiredSections(page: Page) {
         // 拒绝旧能力详情、旧后台配置，以及混入其他能力页的专属配置。
         val retired = listOf("运行状态", "后台任务", "短信任务", "屏幕共享（备用）", "停止当前请求",
-            "读取通知的标题与正文", "自动把通知发送给 Gateway", "推送目标", "Android 系统权限")
+            "读取通知的标题与正文", "推送目标", "Android 系统权限")
         val otherSections = listOf("通知读取范围", "选择应用", "通知主动推送", "短信主动推送") - page.sections.toSet()
+        compose.onNodeWithText("自动把通知发送给", substring = true).assertDoesNotExist()
         (retired + otherSections).forEach { compose.onNodeWithText(it).assertDoesNotExist() }
         compose.onNodeWithText("org.openandroidintelligence.", substring = true).assertDoesNotExist()
         if (page.route == "sms") compose.onNodeWithTag("grant-action:accessibility").assertDoesNotExist()

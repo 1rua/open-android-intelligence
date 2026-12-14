@@ -8,12 +8,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.FilterChip
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.role
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Accessibility
@@ -28,10 +28,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -40,7 +39,6 @@ import com.openandroidintelligence.conversation.components.SettingsListItem
 import com.openandroidintelligence.conversation.components.SettingsNavigationItem
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
 import com.openandroidintelligence.conversation.components.SettingsTone
-import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 
 /** 无障碍服务组件名；与 screen-control 模块 Manifest 中声明的类一致。 */
@@ -180,7 +178,6 @@ private fun ScreenConsentDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(AppRadius.Card),
         title = { Text("允许屏幕能力") },
         text = {
             ScreenConsentDialogBody(
@@ -244,9 +241,12 @@ private fun ScreenConsentDialogBody(
         Text(text = "有效期", style = MaterialTheme.typography.bodyLarge)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
             TTL_OPTIONS.forEachIndexed { index, (label, _) ->
-                TextButton(onClick = { onTtlSelect(index) }, modifier = Modifier.testTag("screen-consent-ttl-$index")) {
-                    Text(label, color = if (index == ttlIndex) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
-                }
+                FilterChip(
+                    selected = ttlIndex == index,
+                    onClick = { onTtlSelect(index) },
+                    label = { Text(label) },
+                    modifier = Modifier.testTag("screen-consent-ttl-$index"),
+                )
             }
         }
         Text(text = captureWarning(selected), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -262,43 +262,14 @@ private fun ConsentRow(
     testTag: String,
     onCheckedChange: (Boolean) -> Unit,
 ) {
-    val interactive = enabled
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
-        modifier = Modifier
-            .fillMaxWidth()
-            .then(
-                if (interactive) {
-                    Modifier.toggleable(
-                        value = checked,
-                        role = Role.Checkbox,
-                        onValueChange = onCheckedChange,
-                    )
-                } else {
-                    Modifier
-                },
-            )
-            .testTag(testTag),
-    ) {
-        Checkbox(checked = checked, onCheckedChange = null, enabled = enabled)
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = headline,
-                style = MaterialTheme.typography.bodyLarge,
-                color = if (enabled) {
-                    MaterialTheme.colorScheme.onSurface
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
-            )
-            Text(
-                text = supporting,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
+    ListItem(
+        checked = checked,
+        onCheckedChange = onCheckedChange,
+        enabled = enabled,
+        modifier = Modifier.testTag(testTag).semantics { role = Role.Checkbox },
+        leadingContent = { Checkbox(checked = checked, onCheckedChange = null, enabled = enabled) },
+        supportingContent = { Text(supporting) },
+    ) { Text(headline) }
 }
 
 /** 只读权限行：回答「这一项现在能不能用、为什么」。 */

@@ -34,13 +34,20 @@ await modules.get('./remote-session-tools.js').link(async spec => {
 await modules.get('./remote-session-tools.js').evaluate();
 const cacheRoot=join(process.env.GRADLE_USER_HOME ?? join(homedir(), '.gradle'),'caches/modules-2/files-2.1');
 const jar=(pkg,ver)=>{const base=join(cacheRoot,pkg,ver);for(const h of readdirSync(base)){for(const f of readdirSync(join(base,h))){if(f.endsWith('.jar'))return join(base,h,f)}}throw Error(`互通探针缺少运行依赖：${pkg}/${ver}`)};
-const classRoots = ['apps/android/gateway-client/build/tmp/kotlin-classes/debugUnitTest', 'apps/android/gateway-client/build/tmp/kotlin-classes/debug', 'apps/android/control-ports/build/tmp/kotlin-classes/debug'].map(path => join(root, path));
+// AGP 9 内建 Kotlin 分别为测试和生产变体输出字节码，禁止回退到旧插件留下的类。
+const kotlinClasses = (module, variant, task) =>
+  join(root, 'apps/android', module, 'build/intermediates/built_in_kotlinc', variant, task, 'classes');
+const classRoots = [
+  kotlinClasses('gateway-client', 'debugUnitTest', 'compileDebugUnitTestKotlin'),
+  kotlinClasses('gateway-client', 'debug', 'compileDebugKotlin'),
+  kotlinClasses('control-ports', 'debug', 'compileDebugKotlin'),
+];
 for (const [index, path] of [
  [0, 'com/openandroidintelligence/gateway/remote/facade/PhoneVirtualHostProbe.class'],
  [1, 'com/openandroidintelligence/gateway/remote/facade/PhoneControlBus.class'],
  [2, 'com/openandroidintelligence/control/remote/ControlRequestMetadata.class'],
 ]) assert.ok(existsSync(join(classRoots[index], path)), `互通探针缺少 JVM 类：${path}；请运行 npm run test:phone-mcp:interop`);
-const cp=[...classRoots,jar('org.jetbrains.kotlin/kotlin-stdlib','2.1.20'),jar('org.jetbrains.kotlinx/kotlinx-coroutines-core-jvm','1.9.0')].join(delimiter);
+const cp=[...classRoots,jar('org.jetbrains.kotlin/kotlin-stdlib','2.2.10'),jar('org.jetbrains.kotlinx/kotlinx-coroutines-core-jvm','1.9.0')].join(delimiter);
 const child=spawn(join(process.env.JAVA_HOME,'bin/java'),['-cp',cp,'com.openandroidintelligence.gateway.remote.facade.PhoneVirtualHostProbe'],{stdio:['pipe','pipe','inherit']});
 const pending=[];
 let childFailure;

@@ -12,9 +12,13 @@
 # 否则规划测试会报错。
 
 [core]
+AppScreenshotTest
+NotificationWorkbenchNavigationTest
+SensitiveConfirmationDialogTest
 LocalProfileStoreTest
 RemoteLocalEntryPointsTest
 RemoteLoginPresentationTest
+LauncherEntryTest
 RemoteDeviceNameSettingTest
 RemoteRootInteractionTest
 RemoteRuntimeTest
@@ -79,6 +83,8 @@ PersistentHistoryMediaTest
 ReplyNotificationsTest
 RevisionedMediaRecoveryTest
 SettingsCapabilityUiTest
+SettingsActionTest
+AuthorizationUiTest
 SettingsHonestyCopyTest
 SettingsNavigationTest
 RuntimeDiagnosticsIntegrationTest
@@ -121,6 +127,7 @@ CapabilityTemporaryApprovalsTest
 MessageProcessingSettingsTest
 NotificationScopeOwnershipTest
 OnboardingStateTest
+OnboardingControlsTest
 OnboardingSystemAccessTest
 PermissionCatalogTest
 PushConfigurationSerializationTest

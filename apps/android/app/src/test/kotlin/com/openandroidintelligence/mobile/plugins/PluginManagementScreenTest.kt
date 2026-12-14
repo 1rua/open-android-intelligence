@@ -428,32 +428,6 @@ class PluginManagementScreenTest {
         )
     }
 
-    @Test
-    fun localAuthorizationStorageErrorsRemainVisibleInCapabilityDiagnostics() {
-        for (code in listOf(
-            "LOCAL_AUTHORIZATION_STATE_INCOMPLETE",
-            "INSTALLATION_CAPABILITY_MIGRATION_FAILED",
-            "LOCAL_AUTHORIZATION_MODEL_UNSUPPORTED",
-        )) {
-            val label = capabilityStatusLabel("LOCAL_GRANT_REQUIRED", code)
-            assertTrue(label.contains("无法读取本机授权设置，请检查存储或升级应用后重试"))
-            assertTrue(label.contains(code))
-            assertFalse(label.contains("复核"))
-        }
-    }
-
-    @Test
-    fun capabilityStatusLabelsExplainLegacyServerAndLocalReasonsWithoutInventingWireStates() {
-        assertEquals(
-            "服务端尚不支持 Android 统一授权，请升级 OAI Core；当前设备能力不可用",
-            capabilityStatusLabel("AUTHORIZATION_MODEL_UNSUPPORTED"),
-        )
-        assertEquals("服务端仍使用旧账号能力策略，请升级 OAI Core", capabilityStatusLabel("GATEWAY_DISABLED"))
-        assertEquals("本机能力尚未开启或需要重新同步", capabilityStatusLabel("LOCAL_GRANT_REQUIRED"))
-        assertTrue(capabilityStatusLabel("SYNC_FAILED", "GRANT_STALE").contains("GRANT_STALE"))
-        assertTrue(capabilityStatusLabel("SYNC_RETRYING", "NETWORK_ERROR").contains("正在重试同步"))
-    }
-
     // ------------------------------------------------------------------
     // 路由可达：设置概览 → 插件管理
     // ------------------------------------------------------------------

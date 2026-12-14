@@ -23,8 +23,8 @@ internal const val KATEX_LOG_TAG = "OaiMarkdownMath"
 private const val MAX_MATH_BITMAP_WIDTH_PX = 4096
 private const val MAX_MATH_BITMAP_HEIGHT_PX = 2048
 private const val MAX_MATH_BITMAP_PIXELS = 4_194_304L
-private const val MAX_MATH_DISPLAY_WIDTH_PX = 16_384
-private const val MAX_MATH_DISPLAY_HEIGHT_PX = 4_096
+internal const val MAX_MATH_DISPLAY_WIDTH_PX = 16_384
+internal const val MAX_MATH_DISPLAY_HEIGHT_PX = 4_096
 
 /** 抓图计划：保留完整逻辑展示尺寸供横向滚动，同时在超宽时按安全比例缩放底层位图防止 OOM。 */
 internal data class MathCapturePlan(

@@ -1,0 +1,13 @@
+name: 配置 Android SDK
+description: 安装构建与测试使用的 Android SDK 平台和构建工具。
+
+runs:
+  using: composite
+  steps:
+    # SDK 平台与 Android 根 Gradle 工程的 compileSdk 一致，构建工具按 AGP 版本配套。
+    - uses: android-actions/setup-android@v3
+      with:
+        # 已确认 19.0 的 sdkmanager 能识别带次版本的 SDK 平台包。
+        cmdline-tools-version: '13114758'
+        packages: 'platform-tools platforms;android-37.1 build-tools;36.0.0'
+        log-accepted-android-sdk-licenses: false

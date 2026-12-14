@@ -1,6 +1,7 @@
 """执行 ADB 命令并解释调用边界的错误。"""
 
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -46,3 +47,25 @@ def run_adb_command(
             # 其他退出码和诊断仍按执行失败报告。
             raise E2EDeviceError(f"ADB 命令失败 (code={proc.returncode}): {' '.join(command)} -> {detail}")
     return proc
+
+
+def clear_before_launch(
+    run: Callable[..., subprocess.CompletedProcess[str]], package: str, user_args: list[str], timeout: float,
+) -> None:
+    """清理指定用户的应用数据，等系统处理此前排队的强制停止消息后再启动。"""
+    clear_cmd = ["shell", "pm", "clear", *user_args, package]
+    cleared = run(clear_cmd, check=False, timeout=timeout)
+    output = f"{cleared.stdout or ''}\n{cleared.stderr or ''}".strip()
+    if cleared.returncode != 0 or any(word in output.lower() for word in ("failed", "exception", "error:")):
+        # 部分版本的 pm 通过标准输出报告清理失败。
+        raise E2EDeviceError(f"清理应用数据失败 ({' '.join(clear_cmd)}): {output or f'code={cleared.returncode}'}")
+    # Android 14 起可等待既有消息而无需等待后续新广播，避免 pm clear 异步终止刚拉起的首屏。
+    barrier = run(["shell", "am", "wait-for-broadcast-barrier", "--flush-broadcast-loopers"], check=False, timeout=timeout)
+    if barrier.returncode == 0:
+        return
+    detail = "\n".join(filter(None, (_output_text(barrier.stderr), _output_text(barrier.stdout))))
+    if detail == "Unknown command: wait-for-broadcast-barrier":
+        # Android 12 和 13 兼容入口。只在系统明确不支持新命令时使用。
+        run(["shell", "am", "wait-for-broadcast-idle"], timeout=timeout)
+        return
+    raise E2EDeviceError(f"等待数据清理完成失败 (code={barrier.returncode})")

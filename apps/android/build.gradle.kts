@@ -1,9 +1,8 @@
 plugins {
     base
-    id("com.android.application") version "8.9.2" apply false
-    id("com.android.library") version "8.9.2" apply false
-    id("org.jetbrains.kotlin.android") version "2.1.20" apply false
-    id("org.jetbrains.kotlin.plugin.compose") version "2.1.20" apply false
+    id("com.android.application") version "9.5.3" apply false
+    id("com.android.library") version "9.5.3" apply false
+    id("org.jetbrains.kotlin.plugin.compose") version "2.2.10" apply false
 }
 
 // Keep the userspace/no-VPN surface gate attached to the root check task so
@@ -33,6 +32,7 @@ val appAndroid12RuntimeLibraries = setOf(
     ":conversation-data",
     ":conversation-domain",
     ":conversation-ui",
+    ":design-system",
     ":core-model",
     ":control-ports",
     ":device-primitives",
@@ -61,7 +61,9 @@ subprojects {
         extensions.configure<com.android.build.api.dsl.ApplicationExtension> {
             // Native Android 16 Live Updates are guarded at runtime; targeting
             // Android 15 keeps the existing app behaviour on older devices.
-            compileSdk = 36
+            compileSdk {
+                version = release(37) { minorApiLevel = 1 }
+            }
             defaultConfig {
                 minSdk = 31
                 targetSdk = 35
@@ -95,7 +97,9 @@ subprojects {
     }
     plugins.withId("com.android.library") {
         extensions.configure<com.android.build.api.dsl.LibraryExtension> {
-            compileSdk = 35
+            compileSdk {
+                version = release(37) { minorApiLevel = 1 }
+            }
             defaultConfig {
                 minSdk = if (project.path in appAndroid12RuntimeLibraries) 31 else 34
                 // Without this a library test APK silently runs under the legacy
@@ -110,9 +114,18 @@ subprojects {
             }
         }
     }
-    plugins.withId("org.jetbrains.kotlin.android") {
-        extensions.configure<org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtension> {
-            compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+}
+
+// 每个 Compose 模块都加载 Slack 检查。单独的 UI 门禁只选择本轮要求的规则，普通 lint 保留全部检查。
+subprojects {
+    plugins.withId("org.jetbrains.kotlin.plugin.compose") {
+        dependencies.add("lintChecks", "com.slack.lint.compose:compose-lint-checks:1.6.1")
+        if (providers.gradleProperty("oai.composeChecks").orNull == "true") {
+            val android = extensions.getByType<com.android.build.api.dsl.CommonExtension>()
+            android.lint.apply {
+                checkOnly += setOf("ComposeModifierComposed", "ComposeM2Api")
+                error += checkOnly
+            }
         }
     }
 }

@@ -114,22 +114,60 @@ class BubbleConversationTest {
             // 账号恢复或 Agent 发现还没完成：这一帧拿不到 session，控制器建不出来。
             window.bind(null, native, open) {}
             assertNull(window.controller)
-            assertNull(window.selectedConversationId)
 
             // session 到达后必须仍然进入通知指向的会话，而不是停在会话列表。
             window.bind(native, native, open) {}
             assertTrue(window.isBoundTo(native, native))
-            assertEquals("conv-a", window.selectedConversationId)
             assertEquals("conv-a", window.controller?.state?.value?.activeThreadId)
             assertEquals(listOf("conv-a"), opened)
 
-            // 用户回到列表是明确的导航选择，之后的绑定不能把他绑回聊天页。
-            window.showBrowser()
-            window.bind(native, native, open) {}
-            assertNull(window.selectedConversationId)
+            // 通过共用抽屉进入其它会话后，配置变化不能强行跳回最初的通知。
+            val active = requireNotNull(window.controller)
+            active.openThread("conv-b")
+            active.editDraft("另一条会话的草稿")
+            window.bind(native.copy(), native.copy(), open) {}
+            assertSame(active, window.controller)
+            assertEquals("conv-b", active.state.value.activeThreadId)
+            assertEquals("另一条会话的草稿", active.state.value.draft)
+            window.reopenNotification(native)
+            assertEquals("conv-a", active.state.value.activeThreadId)
+            active.openThread("conv-b")
+            assertEquals("另一条会话的草稿", active.state.value.draft)
+            assertEquals(listOf("conv-a"), opened)
         } finally {
             store.clear()
             controllers.forEach(WorkbenchController::close)
+            job.cancel()
+        }
+    }
+
+    @Test fun restoredDrawerSelectionNeverOverridesAnotherAccountAgentOrNotification() {
+        val saved = SavedStateHandle()
+        val native = target.copy(agentId = "agent-a")
+        val job = SupervisorJob()
+        val scope = CoroutineScope(job + Dispatchers.Unconfined)
+        val host = Host()
+        val open: (ReplyNotificationTarget) -> WorkbenchController = { selected ->
+            controller(scope, host).also { it.openThread(selected.conversationId) }
+        }
+        try {
+            val original = BubbleConversationWindow(saved)
+            original.bind(native, native, open, WorkbenchController::close)
+            val selected = requireNotNull(original.controller)
+            selected.openThread("thread-b")
+            original.rememberSelection(selected, "thread-b")
+            original.bind(null, native, open, WorkbenchController::close)
+            val restored = BubbleConversationWindow(saved)
+            restored.bind(native, native, open, WorkbenchController::close)
+            assertEquals("thread-b", restored.controller?.state?.value?.activeThreadId)
+            listOf(native.copy(accountId = "other"), native.copy(agentId = "other"), native.copy(conversationId = "other"))
+                .forEach { route ->
+                    restored.bind(route, route, open, WorkbenchController::close)
+                    assertEquals(route.conversationId, restored.controller?.state?.value?.activeThreadId)
+                }
+            restored.bind(null, null, open, WorkbenchController::close)
+            assertNull(restored.controller)
+        } finally {
             job.cancel()
         }
     }

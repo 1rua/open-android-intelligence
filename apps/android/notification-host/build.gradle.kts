@@ -1,6 +1,5 @@
 plugins {
     id("com.android.library")
-    id("org.jetbrains.kotlin.android")
 }
 
 // 裁决 D6：实现装配模块。桥接 policy-engine 的策略权威与

@@ -33,6 +33,7 @@ import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -73,6 +74,7 @@ import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.voice.ActiveVoiceRecording
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
+import com.openandroidintelligence.ui.design.isReduced
 import com.openandroidintelligence.ui.resources.R as UiR
 
 /** 底部悬浮输入栏：复用 [UnifiedComposer] 并保留助手弹簧进场与屏幕圈选入口。 */
@@ -100,7 +102,7 @@ internal fun AssistantCompactBar(
     cardShape: Shape? = null,
     embedAttachmentsInCard: Boolean = false,
 ) {
-    val reduceMotion = LocalMotionPolicy.current.reduceMotion
+    val reduceMotion = LocalMotionPolicy.current.isReduced
     val entranceProgress = rememberCompactBarEntrance(animateEntrance, reduceMotion)
     val entranceRisePx = with(LocalDensity.current) { CompactEntranceOvershoot.toPx() }
     var measuredHeightPx by remember { mutableIntStateOf(0) }
@@ -322,7 +324,7 @@ private fun CompactAttachmentTile(
 ) {
     val attachmentDescription = stringResource(UiR.string.assistant_compact_attachment_desc, attachment.filename)
     Surface(
-        shape = RoundedCornerShape(AppRadius.Card),
+        shape = MaterialTheme.shapes.medium,
         color = tileColor,
         contentColor = MaterialTheme.colorScheme.onSurface,
         border = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.outlineVariant),
@@ -347,6 +349,7 @@ private fun CompactAttachmentTile(
             )
             IconButton(
                 onClick = { onRemove(attachment.id) },
+                shapes = IconButtonDefaults.shapes(),
                 modifier = Modifier.size(Dimensions.MinimumTouchTarget),
             ) {
                 Icon(

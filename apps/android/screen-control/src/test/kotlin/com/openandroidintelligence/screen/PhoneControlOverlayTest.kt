@@ -3,8 +3,10 @@ package com.openandroidintelligence.screen
 import android.app.Application
 import android.content.Context
 import android.content.res.Configuration
+import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.provider.Settings
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
@@ -12,11 +14,13 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import com.google.android.material.button.MaterialButton
 import com.openandroidintelligence.control.remote.*
 import com.openandroidintelligence.gateway.remote.facade.ControlRequestParser
 import com.openandroidintelligence.gateway.remote.facade.PhoneControlBus
 import com.openandroidintelligence.gateway.remote.facade.PhoneFacadeStrings
 import com.openandroidintelligence.gateway.schema.JsonFields
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -37,6 +41,8 @@ import org.robolectric.util.ReflectionHelpers
 class PhoneControlOverlayTest {
     class ThemedApplication : Application(), PhoneControlOverlayTheme {
         lateinit var colors: PhoneControlOverlayColors
+        var reduced = false
+        override fun prefersReducedOverlayMotion(): Boolean = reduced
 
         override fun phoneControlOverlayColors(context: Context): PhoneControlOverlayColors = colors
     }
@@ -296,8 +302,60 @@ class PhoneControlOverlayTest {
         }
     }
 
-    @Test
-    @Config(sdk = [31, 34], application = ThemedApplication::class)
+    @Test @Config(sdk = [31, 33])
+    fun preUErrorRolesMeetTheLightAndDarkToneScale() {
+        val service = Robolectric.buildService(ScreenAccessibilityService::class.java).create().get()
+        for (dark in listOf(false, true)) {
+            val config = Configuration(service.resources.configuration).apply {
+                val night = if (dark) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO
+                uiMode = uiMode and Configuration.UI_MODE_NIGHT_MASK.inv() or night
+            }
+            val colors = systemPhoneControlOverlayColors(service.createConfigurationContext(config))
+            val fill = android.graphics.Color.luminance(colors.error)
+            val text = android.graphics.Color.luminance(colors.onError)
+            assertTrue("急停文字与背景的对比度须达到 4.5", (maxOf(fill, text) + 0.05f) / (minOf(fill, text) + 0.05f) >= 4.5f)
+            assertTrue("明暗主题须区别危险操作与容器底色", if (dark) fill > 0.5f && text < 0.05f else fill < 0.15f && text > 0.95f)
+        }
+    }
+
+    @Test @Config(application = ThemedApplication::class)
+    fun systemAndAppPreferencesTakeEffectBeforeEachPress() {
+        val service = Robolectric.buildService(ScreenAccessibilityService::class.java).create().get()
+        val app = service.application as ThemedApplication
+        val panel = PhoneControlOverlayView(service, systemPhoneControlOverlayColors(service), "执行中", null, null) {
+            error("取消触摸不应触发停止")
+        }
+        val stop = panel.getChildAt(1) as MaterialButton
+        stop.layout(0, 0, 300, 100)
+        for ((scale, reduced) in listOf(1f to false, 0f to false, 1f to true, 1f to false)) {
+            app.reduced = reduced
+            Settings.Global.putFloat(service.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, scale)
+            dispatchTouch(stop, MotionEvent.ACTION_DOWN)
+            assertEquals(scale > 0 && !reduced, stop.shapeAppearance.isStateful)
+            assertTrue(stop.background is RippleDrawable)
+            dispatchTouch(stop, MotionEvent.ACTION_CANCEL)
+        }
+    }
+
+    @Test fun systemStopActionUsesErrorPairInDayAndNight() {
+        val service = Robolectric.buildService(ScreenAccessibilityService::class.java).create().get()
+        for (dark in listOf(false, true)) {
+            val config = Configuration(service.resources.configuration).apply {
+                val night = if (dark) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO
+                uiMode = uiMode and Configuration.UI_MODE_NIGHT_MASK.inv() or night
+            }
+            val context = service.createConfigurationContext(config)
+            val colors = systemPhoneControlOverlayColors(context)
+            val panel = PhoneControlOverlayView(context, colors, "执行中", null, null) { error("不应触发停止") }
+            val stop = panel.getChildAt(1) as Button
+            val error = if (dark) android.R.color.system_error_dark else android.R.color.system_error_light
+            val onError = if (dark) android.R.color.system_on_error_dark else android.R.color.system_on_error_light
+            assertEquals(context.getColor(error), stop.backgroundTintList?.defaultColor)
+            assertEquals(context.getColor(onError), stop.currentTextColor)
+        }
+    }
+
+    @Test @Config(sdk = [31, 34], application = ThemedApplication::class)
     fun 原生按钮和标题使用当前深浅色角色() = runTest {
         val service = Robolectric.buildService(ScreenAccessibilityService::class.java).create().get()
         val nightModes = listOf(Configuration.UI_MODE_NIGHT_NO, Configuration.UI_MODE_NIGHT_YES)
@@ -321,12 +379,20 @@ class PhoneControlOverlayTest {
                 fun fill(view: View) = (view.background as GradientDrawable).color?.defaultColor
                 assertEquals(colors.surfaceContainerHigh, fill(root))
                 assertEquals(colors.onSurface, (root.getChildAt(0) as TextView).currentTextColor)
+                val density = service.resources.displayMetrics.density
+                assertEquals(28 * density, (root.background as GradientDrawable).cornerRadius, 1f)
                 listOf(colors.primary to colors.onPrimary, colors.secondaryContainer to colors.onSecondaryContainer,
-                    colors.errorContainer to colors.onErrorContainer).forEachIndexed { index, (container, content) ->
-                    val button = root.getChildAt(index + 1) as Button
+                    colors.error to colors.onError).forEachIndexed { index, (container, content) ->
+                    val button = root.getChildAt(index + 1) as MaterialButton
                     val ripple = button.background as RippleDrawable
                     assertTrue(ripple.isStateful)
-                    assertEquals(container, (ripple.getDrawable(0) as GradientDrawable).color?.defaultColor)
+                    assertEquals(container, button.backgroundTintList?.defaultColor)
+                    val pressed = intArrayOf(android.R.attr.state_enabled, android.R.attr.state_pressed)
+                    val overlay = requireNotNull(button.rippleColor).getColorForState(pressed, 0)
+                    assertEquals(26, Color.alpha(overlay))
+                    assertEquals(content and 0x00ffffff, overlay and 0x00ffffff)
+                    assertTrue(button.minimumHeight >= (48 * density).roundToInt())
+                    assertTrue(button.minimumWidth >= (48 * density).roundToInt())
                     assertEquals(content, button.currentTextColor)
                     assertEquals(0f, button.elevation)
                     assertNull(button.stateListAnimator)

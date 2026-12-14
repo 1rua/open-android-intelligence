@@ -88,14 +88,7 @@ runs:
         distribution: temurin
         java-version: '21'
 
-    - uses: android-actions/setup-android@v3
-      with:
-        packages: platform-tools
-        log-accepted-android-sdk-licenses: false
-
-    - name: Install Android platforms
-      shell: bash
-      run: sdkmanager 'platforms;android-35' 'platforms;android-36' 'build-tools;35.0.0'
+    - uses: ./.github/actions/android-sdk
 
     - name: 配置 Gradle 官方分发地址
       shell: bash

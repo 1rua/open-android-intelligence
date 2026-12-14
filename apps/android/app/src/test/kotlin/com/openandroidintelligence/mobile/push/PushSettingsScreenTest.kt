@@ -8,16 +8,21 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.isEnabled
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -71,6 +76,26 @@ class PushSettingsScreenTest {
         compose.onAllNodes(progress, useUnmergedTree = true).assertCountEquals(2)
         assertNoPushControls()
         assertEquals(0, directory.subscriptions.get())
+    }
+
+    @Test
+    @Config(qualifiers = "zh-rCN-w320dp-h640dp-160dpi")
+    fun pushToggleAnnouncesWriteFailureAndOffersOneRetryAction() {
+        var calls = 0
+        compose.setContent {
+            MaterialTheme {
+                SmsPushSection(configuration.value, directory, saving = false, saveFailed = true,
+                    onConfigurationChange = { calls++; configuration.value = it },
+                )
+            }
+        }
+        val toggle = node("push-sms-enabled").assertIsOff()
+        toggle.assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Switch))
+        assertTrue(toggle.fetchSemanticsNode().touchBoundsInRoot.height >= 48f)
+        compose.onNodeWithText(label(UiR.string.settings_audit_failed))
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
+        toggle.performClick().assertIsOn()
+        compose.runOnIdle { assertEquals(1, calls) }
     }
 
     @Test fun anUnreadableJournalAfterWritingReplacesTheSwitchesWithUnavailable() {
@@ -215,8 +240,10 @@ class PushSettingsScreenTest {
         node("push-sms-add").assertIsNotEnabled()
         enter("push-sms", "  Code  ")
         enter("push-sms", "code")
+        node("push-sms-input").performTextReplacement("未添加")
         assertEquals(setOf("Code"), configuration.value.sms.scope.keywords)
         chooseSmsMode("phone_numbers", SmsScopeMode.PHONE_NUMBERS)
+        node("push-sms-input").assertTextContains("")
         node("push-sms-chip-Code").assertDoesNotExist()
         enter("push-sms", " +15550001234 ")
         assertEquals(setOf("+15550001234"), configuration.value.sms.scope.senderAddresses)
@@ -226,6 +253,47 @@ class PushSettingsScreenTest {
         node("push-sms-chip-Code").performScrollTo().performClick()
         assertEquals(emptySet<String>(), configuration.value.sms.scope.keywords)
         assertEquals(setOf("+15550001234"), configuration.value.sms.scope.senderAddresses)
+    }
+
+    @Test fun draftStaysReadOnlyWhileSavingAndCannotMoveToAnotherEditor() {
+        val prefix = mutableStateOf("push-sms")
+        val enabled = mutableStateOf(true)
+        compose.setContent {
+            MaterialTheme {
+                PushFilterEditor(
+                    UiR.string.capability_push_keywords_hint, emptySet(), enabled.value, prefix.value,
+                    onChange = { error("未点击可用的添加按钮时不能写入") },
+                )
+            }
+        }
+        node("push-sms-input").performTextReplacement("快递")
+        compose.runOnIdle { enabled.value = false }
+        node("push-sms-input").assertIsNotEnabled().assertTextContains("快递")
+        node("push-sms-add").assertIsNotEnabled().performClick()
+        compose.runOnIdle { enabled.value = true }
+        node("push-sms-input").assertTextContains("快递")
+        compose.runOnIdle { prefix.value = "push-notification" }
+        node("push-notification-input").assertTextContains("")
+        node("push-notification-add").assertIsNotEnabled()
+    }
+
+    @Test fun restoredDraftBelongsOnlyToTheEditorThatSavedIt() {
+        val restoration = StateRestorationTester(compose)
+        var prefix = "push-sms"
+        restoration.setContent {
+            MaterialTheme {
+                PushFilterEditor(
+                    UiR.string.capability_push_keywords_hint, emptySet(), true, prefix,
+                    onChange = { error("恢复草稿时不能写入") },
+                )
+            }
+        }
+        node("push-sms-input").performTextReplacement("快递")
+        // 模拟重建后同一位置承载了另一类筛选器。
+        prefix = "push-notification"
+        restoration.emulateSavedInstanceStateRestore()
+        node("push-notification-input").assertTextContains("")
+        node("push-notification-add").assertIsNotEnabled()
     }
 
     @Test fun notificationUsesTheSameSingleEntryEditorAndKeepsSmsDisabled() {

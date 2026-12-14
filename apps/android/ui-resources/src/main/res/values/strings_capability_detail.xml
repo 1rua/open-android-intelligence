@@ -58,7 +58,9 @@
     <string name="capability_detail_sync_retrying">正在重试同步，尚未确认当前能力状态</string>
     <string name="capability_detail_sync_failed">设备能力同步失败，正在重试</string>
     <string name="capability_detail_sync_android_state_unknown">Android 版本未提供详细授权状态</string>
-    <string name="capability_detail_sync_status_unavailable">Gateway 未提供能力状态；请检查连接与 OAI Core 版本</string>
+    <string name="capability_detail_setting_login_required">保存失败，请先登录。</string>
+    <string name="capability_detail_sync_provider_not_selected">尚未选择此能力提供者</string>
+    <string name="capability_detail_sync_status_unavailable">服务端未提供能力状态，请检查连接与 OAI Core 版本</string>
     <string name="capability_detail_sync_waiting">等待同步当前设备能力状态</string>
     <string name="capability_detail_reason_local_changed">本机设置已变化，正在同步最新设置</string>
     <string name="capability_detail_reason_connection_changed">连接已变化，等待当前连接重新同步</string>

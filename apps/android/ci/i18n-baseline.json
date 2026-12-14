@@ -2,8 +2,8 @@
   "$schema": "i18n-baseline-v1",
   "version": 1,
   "summary": {
-    "total_entries": 1525,
-    "unique_texts": 1264
+    "total_entries": 1315,
+    "unique_texts": 1076
   },
   "entries": [
     {
@@ -35,24 +35,10 @@
       "action": "PENDING_MIGRATION"
     },
     {
-      "id": "I18N-0005",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/BubbleConversationActivity.kt",
-      "line": 66,
-      "text": "Gateway 运行环境不可用",
-      "action": "PENDING_MIGRATION"
-    },
-    {
       "id": "I18N-0006",
       "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/BubbleConversationActivity.kt",
       "line": 157,
       "text": "会话链接无效",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0007",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/BubbleConversationActivity.kt",
-      "line": 158,
-      "text": "正在连接 Gateway…",
       "action": "PENDING_MIGRATION"
     },
     {
@@ -67,20 +53,6 @@
       "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/BubbleConversationActivity.kt",
       "line": 161,
       "text": "此气泡属于其他账号，无法读取或回复",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0010",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/BubbleConversationActivity.kt",
-      "line": 162,
-      "text": "Gateway 连接失败，请在应用中重新连接",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0011",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/BubbleConversationActivity.kt",
-      "line": 163,
-      "text": "Gateway 尚未连接，请在应用中连接后重试",
       "action": "PENDING_MIGRATION"
     },
     {
@@ -270,55 +242,6 @@
       "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/ConversationAttachmentPickers.kt",
       "line": 158,
       "text": "无法打开附件选择器：${failure.message}",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0039",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/ConversationUiCapabilities.kt",
-      "line": 51,
-      "text": "已启用",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0040",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/ConversationUiCapabilities.kt",
-      "line": 52,
-      "text": "本网关不支持",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0041",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/ConversationUiCapabilities.kt",
-      "line": 53,
-      "text": "未声明",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0042",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/ConversationUiCapabilities.kt",
-      "line": 77,
-      "text": "未接入推送通道，通知推送不可用",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0043",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/ConversationUiCapabilities.kt",
-      "line": 81,
-      "text": "Gateway 未声明支持会话同步，通知推送不可用",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0044",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/ConversationUiCapabilities.kt",
-      "line": 85,
-      "text": "网关不支持会话同步，通知推送不可用",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0045",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/ConversationUiCapabilities.kt",
-      "line": 89,
-      "text": "推送通道与会话镜像均已就绪",
       "action": "PENDING_MIGRATION"
     },
     {
@@ -714,27 +637,6 @@
       "action": "PENDING_MIGRATION"
     },
     {
-      "id": "I18N-0102",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/SettingsCapabilityUi.kt",
-      "line": 47,
-      "text": "当前版本未接入任务回复通知",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0103",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/SettingsCapabilityUi.kt",
-      "line": 48,
-      "text": "系统尚未允许通知；打开开关会请求权限，或前往系统设置手动允许",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0104",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/SettingsCapabilityUi.kt",
-      "line": 49,
-      "text": "任务进行中与完成时会通知你，可直接在通知里查看并回复",
-      "action": "PENDING_MIGRATION"
-    },
-    {
       "id": "I18N-0105",
       "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/SettingsCapabilityUi.kt",
       "line": 68,
@@ -788,13 +690,6 @@
       "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/SettingsCapabilityUi.kt",
       "line": 110,
       "text": "系统未提供通知设置入口",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0113",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/SettingsCapabilityUi.kt",
-      "line": 128,
-      "text": "未绑定活动配对，授权暂不可用",
       "action": "PENDING_MIGRATION"
     },
     {
@@ -1190,13 +1085,6 @@
       "action": "PENDING_MIGRATION"
     },
     {
-      "id": "I18N-0215",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/onboarding/data/GatewayTutorials.kt",
-      "line": 129,
-      "text": "旧 Gateway 兼容入口。本阶段不参与 Core 的 Agent 适配器重构，继续按原方式连接。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
       "id": "I18N-0216",
       "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/onboarding/data/GatewayTutorials.kt",
       "line": 130,
@@ -1257,13 +1145,6 @@
       "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/onboarding/data/GatewayTutorials.kt",
       "line": 151,
       "text": "改了之后需要重启宿主。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0225",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/onboarding/data/GatewayTutorials.kt",
-      "line": 161,
-      "text": "安装 Gateway 插件",
       "action": "PENDING_MIGRATION"
     },
     {
@@ -1687,52 +1568,10 @@
       "action": "PENDING_MIGRATION"
     },
     {
-      "id": "I18N-0286",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 216,
-      "text": "保存失败：请先登录 Gateway。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0287",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 220,
-      "text": "确认插件更新",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0288",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 221,
-      "text": "该更新扩大了系统调用、联网、后台或资源范围。批准后，本机能力开关、系统权限和后台设置仍分别生效；作者和签名将再次核验。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0289",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 222,
-      "text": "批准更新",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0290",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 223,
-      "text": "取消",
-      "action": "PENDING_MIGRATION"
-    },
-    {
       "id": "I18N-0291",
       "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
       "line": 228,
       "text": "卸载损坏包",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0292",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 229,
-      "text": "将删除插件目录 $directoryName 的损坏包及其本机设置。重新安装后需要重新启用插件，并重新检查系统权限与通知读取范围。",
       "action": "PENDING_MIGRATION"
     },
     {
@@ -1750,34 +1589,6 @@
       "action": "PENDING_MIGRATION"
     },
     {
-      "id": "I18N-0295",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 239,
-      "text": "确认卸载",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0296",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 241,
-      "text": "取消",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0297",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 247,
-      "text": "确认卸载插件",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0298",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 248,
-      "text": "将停用并卸载插件 $id，清理其插件私有数据、已保存的插件专属授权和后台任务。重新安装后需要重新启用并检查相关权限。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
       "id": "I18N-0299",
       "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
       "line": 253,
@@ -1792,90 +1603,6 @@
       "action": "PENDING_MIGRATION"
     },
     {
-      "id": "I18N-0301",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 255,
-      "text": "确认卸载",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0302",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 257,
-      "text": "取消",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0303",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 264,
-      "text": "权限与能力设置",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0304",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 270,
-      "text": "这个插件没有可配置的能力。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0305",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 277,
-      "text": "风险：${entry.risk}；需要：${entry.primitives.joinToString()}",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0306",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 287,
-      "text": "关闭",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0307",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 291,
-      "text": "调用插件能力",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0308",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 298,
-      "text": "能力 ID@版本",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0309",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 299,
-      "text": "JSON 参数",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0310",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 311,
-      "text": "调用被拒绝或失败，请检查设备连接、本机能力开关、系统权限和参数。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0311",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 313,
-      "text": "执行",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0312",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 313,
-      "text": "取消",
-      "action": "PENDING_MIGRATION"
-    },
-    {
       "id": "I18N-0313",
       "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
       "line": 330,
@@ -1883,59 +1610,10 @@
       "action": "PENDING_MIGRATION"
     },
     {
-      "id": "I18N-0314",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 332,
-      "text": "需要提供服务器证书的公钥指纹（SPKI，不是证书本身指纹）或文件摘要；下载后仍会校验插件作者签名与内容。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0315",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 336,
-      "text": "插件包或索引的 HTTPS 地址",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0316",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 337,
-      "text": "证书公钥指纹 SPKI（sha256:…）",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0317",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 338,
-      "text": "文件摘要 SHA-256（可代替公钥指纹）",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0318",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 339,
-      "text": "清单中的插件 ID（直接下载插件包时留空）",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0319",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 341,
-      "text": "取消",
-      "action": "PENDING_MIGRATION"
-    },
-    {
       "id": "I18N-0320",
       "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
       "line": 345,
       "text": "下载失败，请检查地址、公钥指纹（SPKI）或文件摘要。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0321",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 346,
-      "text": "下载并校验",
       "action": "PENDING_MIGRATION"
     },
     {
@@ -2013,13 +1691,6 @@
       "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
       "line": 414,
       "text": "未安装任何插件",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0333",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 431,
-      "text": "卸载损坏包",
       "action": "PENDING_MIGRATION"
     },
     {
@@ -2170,13 +1841,6 @@
       "action": "PENDING_MIGRATION"
     },
     {
-      "id": "I18N-0355",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 510,
-      "text": "从网络地址安装",
-      "action": "PENDING_MIGRATION"
-    },
-    {
       "id": "I18N-0356",
       "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
       "line": 510,
@@ -2195,111 +1859,6 @@
       "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
       "line": 514,
       "text": "当前版本不允许安装插件",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0359",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 527,
-      "text": "服务端报告已就绪；本机权限与数据范围仍单独检查",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0360",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 528,
-      "text": "服务端仍使用旧账号能力策略，请升级 OAI Core",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0361",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 529,
-      "text": "服务端尚不支持 Android 统一授权，请升级 OAI Core；当前设备能力不可用",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0362",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 530,
-      "text": "Android 未安装对应插件",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0363",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 531,
-      "text": "Android 插件未启用",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0364",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 532,
-      "text": "本机能力尚未开启或需要重新同步",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0365",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 533,
-      "text": "需要 Android 系统权限",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0366",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 534,
-      "text": "本机采集器或监听服务未就绪",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0367",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 535,
-      "text": "尚未选择此能力提供者",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0368",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 536,
-      "text": "正在同步本机能力设置，尚未确认服务端状态",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0369",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 537,
-      "text": "正在重试同步，尚未确认当前能力状态",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0370",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 538,
-      "text": "设备能力同步失败，正在重试",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0371",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 539,
-      "text": "Android 版本未提供详细授权状态",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0372",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 540,
-      "text": "Gateway 未提供能力状态；请检查连接与 OAI Core 版本",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0373",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/plugins/PluginManagementScreen.kt",
-      "line": 541,
-      "text": "等待同步当前设备能力状态",
       "action": "PENDING_MIGRATION"
     },
     {
@@ -4088,13 +3647,6 @@
       "action": "PENDING_MIGRATION"
     },
     {
-      "id": "I18N-0629",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/settings/advanced/AdvancedSettingsScreen.kt",
-      "line": 83,
-      "text": "查看 Gateway 部署教程与权限说明",
-      "action": "PENDING_MIGRATION"
-    },
-    {
       "id": "I18N-0630",
       "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/settings/advanced/AdvancedSettingsScreen.kt",
       "line": 86,
@@ -4295,13 +3847,6 @@
       "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/settings/advanced/MessageProcessingSettings.kt",
       "line": 105,
       "text": "覆盖当前 Core 的设置",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-0659",
-      "file": "apps/android/app/src/main/kotlin/com/openandroidintelligence/mobile/settings/advanced/MessageProcessingSettings.kt",
-      "line": 124,
-      "text": "当前 Core：$gatewayUrl",
       "action": "PENDING_MIGRATION"
     },
     {
@@ -6930,45 +6475,10 @@
       "action": "PENDING_MIGRATION"
     },
     {
-      "id": "I18N-1044",
-      "file": "apps/android/assistant-holder/src/main/kotlin/com/openandroidintelligence/assistant/AssistantState.kt",
-      "line": 141,
-      "text": "Gateway 未连接",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1045",
-      "file": "apps/android/assistant-holder/src/main/kotlin/com/openandroidintelligence/assistant/AssistantState.kt",
-      "line": 142,
-      "text": "Gateway 已连接 · 正在停止生成",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1046",
-      "file": "apps/android/assistant-holder/src/main/kotlin/com/openandroidintelligence/assistant/AssistantState.kt",
-      "line": 143,
-      "text": "Gateway 已连接 · 正在生成",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1047",
-      "file": "apps/android/assistant-holder/src/main/kotlin/com/openandroidintelligence/assistant/AssistantState.kt",
-      "line": 144,
-      "text": "Gateway 已连接",
-      "action": "PENDING_MIGRATION"
-    },
-    {
       "id": "I18N-1048",
       "file": "apps/android/assistant-holder/src/main/kotlin/com/openandroidintelligence/assistant/AssistantState.kt",
       "line": 149,
       "text": "助理服务无法连接，请打开 App 后重试",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1049",
-      "file": "apps/android/assistant-holder/src/main/kotlin/com/openandroidintelligence/assistant/AssistantState.kt",
-      "line": 150,
-      "text": "请先在 App 中连接 Gateway",
       "action": "PENDING_MIGRATION"
     },
     {
@@ -7280,482 +6790,6 @@
       "action": "PENDING_MIGRATION"
     },
     {
-      "id": "I18N-1094",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 72,
-      "text": "暂时无法取得内容。请检查连接后重试；若持续失败，请检查 Gateway 服务。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1095",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 82,
-      "text": "无法连接 Gateway。请检查地址与网络，并确认 App 与插件版本一致后重试；若持续失败，请查看 Gateway 服务与日志。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1096",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 107,
-      "text": "登录已成功，但 Gateway 拒绝了事件通道的会话认证，本机授权已冻结。账号资料和历史记录已保留，请重新登录；若持续发生，请检查 Gateway 的会话与设备认证配置。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1097",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 109,
-      "text": "当前 Gateway 会话已被撤销，本机授权已冻结。账号资料和历史记录已保留，请重新登录。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1098",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 112,
-      "text": "本机会话",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1099",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 113,
-      "text": "本机授权状态",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1100",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 114,
-      "text": "本机设备功能",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1101",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 115,
-      "text": "本机附件记录",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1102",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 116,
-      "text": "本机媒体缓存",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1103",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 117,
-      "text": "本机对话历史",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1104",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 118,
-      "text": "本机工作台",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1105",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 119,
-      "text": "本机初始化",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1106",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 121,
-      "text": "登录已成功，但 App 未能完成${stage}的初始化。账号资料和历史记录已保留，请更新 App 后重试；若持续发生，请查看手机上的连接诊断。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1107",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 124,
-      "text": "会话记录保存失败，同步已暂停。请检查存储空间后重新进入会话重试；暂勿重复发送原消息。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1108",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 126,
-      "text": "会话同步数据未能处理，本机记录已保留。请重新进入会话重试；若持续失败，请检查 App 与 Core 的版本兼容性。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1109",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 127,
-      "text": "设备认证已修复，请重新登录一次以更新设备公钥。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1110",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 128,
-      "text": "网关暂时无法保存附件或发送消息（主密钥来源不可用）。请重启网关；若持续发生，请让网关部署者检查密钥文件的路径、所有者与权限。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1111",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 130,
-      "text": "审批卡暂时无法显示，命令仍在等待执行。请回复 /approve 或 /deny 完成审批。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1112",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 132,
-      "text": "审批已超时，命令未执行。如需执行请让 Agent 重新发起。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1113",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 134,
-      "text": "审批决策没有送达 Gateway，卡片已恢复为可点击，请重试。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1114",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 136,
-      "text": "引导消息已交给 Agent，由 Agent 处理当前任务。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1115",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 138,
-      "text": "实时引导只接受文本；带附件的消息请选择排队。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1116",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 139,
-      "text": "引导消息未提交，草稿已保留，请重试。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1117",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 141,
-      "text": "当前 Gateway 不支持会话管理，请安装配套网关更新后重试。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1118",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 142,
-      "text": "当前 Agent 不支持删除对话，会话记录已保留。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1119",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 143,
-      "text": "当前 Agent 不支持归档操作，会话记录已保留。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1120",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 144,
-      "text": "当前 Agent 不支持重命名对话。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1121",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 145,
-      "text": "暂无可用的会话缓存。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1122",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 146,
-      "text": "当前 Agent 已离线，请等待恢复连接后重试。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1123",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 147,
-      "text": "会话仍有发送或任务正在处理，请等待结束后再归档或删除。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1124",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 148,
-      "text": "另一端已修改文件夹或排序，已重新同步，请重试这次操作。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1125",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 149,
-      "text": "文件夹已发生变化，请刷新会话列表后重试。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1126",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 150,
-      "text": "Gateway 尚未确认这次会话修改，请刷新列表并重试。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1127",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 151,
-      "text": "历史会话同步失败，已保留本机记录。请检查连接后刷新。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1128",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 152,
-      "text": "正在等待 Agent 返回新会话，请稍候。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1129",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 154,
-      "text": "Agent 已经回话了，但没有返回新建会话的结果，无法确认新会话的标识，因此仍停留在原会话。通常意味着当前 Gateway/宿主未实现该命令入口，请重启或升级后重试。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1130",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 156,
-      "text": "该 Gateway 不支持由 App 新建对话。App 不会创建只有本机可见的会话，请升级 Gateway 或联系部署者。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1131",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 157,
-      "text": "还没有可承接新对话的会话，请先发送一条消息。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1132",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 159,
-      "text": "Agent 迟迟没有返回新建的会话，已停在原会话。请确认 Gateway 与 Agent 正在运行后重试。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1133",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 161,
-      "text": "已停止等待新建对话，仍停留在原会话。可以重新点击「新建对话」。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1134",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 162,
-      "text": "操作结果尚未确认。请刷新核实，避免重复提交。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1135",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 164,
-      "text": "新建对话失败，已停留在原会话，本地没有留下与 Gateway 不一致的会话。请检查连接后重试。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1136",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 165,
-      "text": "网关没有保存这次重命名，已恢复原标题。请确认网关版本支持会话重命名。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1137",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 166,
-      "text": "网关拒绝了这次请求的内容，请更新 App 或检查网关版本。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1138",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 167,
-      "text": "会话进度已过期，请刷新以重新同步内容。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1139",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 168,
-      "text": "网关地址不受支持，请使用 http:// 或 https:// 开头的地址。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1140",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 169,
-      "text": "Gateway 未提供可核验的 TLS 身份，已按安全要求拒绝连接。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1141",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 176,
-      "text": "App 与 Gateway 协议版本不一致（或连接已失效），连接被拒绝。请把 App 与插件升级到同一版本后重试；若刚升级过，重新登录一次即可。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1142",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 178,
-      "text": "Gateway 与当前 Agent 宿主版本不兼容，请在 Agent 端升级插件或宿主后重试。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1143",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 182,
-      "text": "Gateway 正在连接或连接未完成。请确认地址指向有效的 Gateway 服务，并检查版本与运行日志。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1144",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 183,
-      "text": "操作结果尚未确认。请刷新核实，避免重复提交。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1145",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 185,
-      "text": "Agent 无法读取附件，请重新选择文件后重试。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1146",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 187,
-      "text": "Agent 不支持处理此附件格式。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1147",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 189,
-      "text": "模型拒绝了包含附件的请求格式，请检查 Agent 端模型配置。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1148",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 191,
-      "text": "Agent 当前不可用，附件已由 Gateway 接收但尚未处理。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1149",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 192,
-      "text": "这次请求与已有操作冲突，请刷新会话核实结果。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1150",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 193,
-      "text": "登录凭据已失效，请前往账号与 Gateway 重新登录。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1151",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 194,
-      "text": "当前账号没有访问权限，请检查账号或联系 Gateway 管理员。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1152",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 195,
-      "text": "无法验证 Gateway 的安全连接，请检查地址与证书配置。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1153",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 196,
-      "text": "Gateway 附件存储空间不可用，请检查 Agent 端磁盘空间后重试。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1154",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 197,
-      "text": "Gateway 或反向代理拒绝了上传请求，请检查服务端存储与代理配置。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1155",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 198,
-      "text": "请求过于频繁，请稍后重试。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1156",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 200,
-      "text": "Gateway 一直没有返回回复。已尝试重新同步会话，若仍无内容请检查 Gateway 与 Agent 是否在运行。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1157",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 202,
-      "text": "会话同步进度尚未获 Gateway 确认，本机记录已保留。请检查连接后重新进入会话重试同步，避免重复发送原消息。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1158",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 204,
-      "text": "读取会话同步数据失败，本机记录已保留。请重新进入会话重试；若持续失败，请检查 App、Core 与 Agent 的版本兼容性。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1159",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 206,
-      "text": "与 Gateway 的实时通道已断开，暂时收不到新回复。请检查网络或 Gateway 服务后重试。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1160",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 207,
-      "text": "连接超时，请检查网络后重试。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1161",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 208,
-      "text": "暂时无法连接 Gateway，请检查网络和服务地址后重试。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
       "id": "I18N-1162",
       "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
       "line": 218,
@@ -7788,27 +6822,6 @@
       "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
       "line": 222,
       "text": "通道已断开",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1167",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 229,
-      "text": "正在连接 Gateway…",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1168",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 231,
-      "text": "连接中断，正在重连…",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1169",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/components/StateViews.kt",
-      "line": 232,
-      "text": "实时通道已断开，暂时收不到回复",
       "action": "PENDING_MIGRATION"
     },
     {
@@ -8148,90 +7161,6 @@
       "action": "PENDING_MIGRATION"
     },
     {
-      "id": "I18N-1218",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt",
-      "line": 38,
-      "text": "炽橙",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1219",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt",
-      "line": 38,
-      "text": "OAI 标志性品牌橙色，与应用图标同款配色",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1220",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt",
-      "line": 41,
-      "text": "靛蓝",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1221",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt",
-      "line": 41,
-      "text": "沉稳的蓝紫，适合长时间阅读",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1222",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt",
-      "line": 44,
-      "text": "青碧",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1223",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt",
-      "line": 44,
-      "text": "清透的青蓝，界面更轻盈",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1224",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt",
-      "line": 47,
-      "text": "紫罗兰",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1225",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt",
-      "line": 47,
-      "text": "鲜明的紫罗兰，强调动作更醒目",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1226",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt",
-      "line": 50,
-      "text": "暖橙",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1227",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt",
-      "line": 50,
-      "text": "温暖的琥珀橙，消息氛围更亲切",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1228",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt",
-      "line": 53,
-      "text": "石墨",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1229",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/theme/AppPalettes.kt",
-      "line": 53,
-      "text": "近乎中性的单色，最安静克制",
-      "action": "PENDING_MIGRATION"
-    },
-    {
       "id": "I18N-1230",
       "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/voice/RecordingWaveform.kt",
       "line": 132,
@@ -8376,20 +7305,6 @@
       "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ApprovalCard.kt",
       "line": 432,
       "text": "审批已撤回，命令没有执行",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1251",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ApprovalCard.kt",
-      "line": 433,
-      "text": "审批结果未知，请以 Gateway 记录为准",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1252",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ApprovalCard.kt",
-      "line": 483,
-      "text": "该网关不支持审批卡片，请用 /approve 文本命令回复。",
       "action": "PENDING_MIGRATION"
     },
     {
@@ -8757,125 +7672,6 @@
       "action": "PENDING_MIGRATION"
     },
     {
-      "id": "I18N-1305",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 278,
-      "text": "添加附件",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1306",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 299,
-      "text": "添加附件",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1307",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 316,
-      "text": "语音输入",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1308",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 347,
-      "text": "添加到当前对话",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1309",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 356,
-      "text": "拍照",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1310",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 357,
-      "text": "使用系统相机拍摄照片",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1311",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 364,
-      "text": "相册选择",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1312",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 365,
-      "text": "从相册选择一张或多张图片",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1313",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 372,
-      "text": "文档选择",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1314",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 373,
-      "text": "通过系统文件选择器添加文档",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1315",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 490,
-      "text": "输入消息或 / 命令...",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1316",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 569,
-      "text": "等待取消确认",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1317",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 571,
-      "text": "停止生成",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1318",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 573,
-      "text": "发送",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1319",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 812,
-      "text": "核实附件上传结果",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1320",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 812,
-      "text": "重试上传",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1321",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 822,
-      "text": "移除附件",
-      "action": "PENDING_MIGRATION"
-    },
-    {
       "id": "I18N-1322",
       "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
       "line": 846,
@@ -8936,181 +7732,6 @@
       "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
       "line": 854,
       "text": "已取消上传",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1331",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 861,
-      "text": "正在准备文件 · 已读 ${formatAttachmentSize(draft.transferredBytes)}",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1332",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 863,
-      "text": "正在上传 · ${formatAttachmentSize(draft.transferredBytes)} / ${formatAttachmentSize(totalBytes)}",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1333",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 869,
-      "text": "本机存储空间不足或暂存不可用",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1334",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 870,
-      "text": "无法读取所选文件",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1335",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 871,
-      "text": "附件完整性校验失败",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1336",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 872,
-      "text": "错误代码：${code.take(80)}",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1337",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 877,
-      "text": "消息已接收，等待回复",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1338",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 878,
-      "text": "正在接收回复",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1339",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 879,
-      "text": "正在请求停止，等待 Gateway 确认",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1340",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 880,
-      "text": "本次生成已停止",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1341",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 881,
-      "text": "本次生成失败，请检查连接后重试",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1342",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 882,
-      "text": "当前 Gateway 不支持停止生成",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1343",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 911,
-      "text": "排队等待当前任务完成",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1344",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 912,
-      "text": "排队",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1345",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 924,
-      "text": "引导当前任务",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1346",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 925,
-      "text": "引导",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1347",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 936,
-      "text": "选择方式后点击发送。排队等待本轮结束；引导发送给当前任务。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1348",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 975,
-      "text": "${delivery.attachmentCount} 个附件",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1349",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 982,
-      "text": "排队中，当前任务结束后发送",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1350",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 983,
-      "text": "正在发送",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1351",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 984,
-      "text": "发送失败，等待重连后重试",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1352",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 985,
-      "text": "发送结果未知，不会自动重发",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1353",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 991,
-      "text": "重试",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1354",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 1030,
-      "text": "（空消息）",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1355",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ComposerBar.kt",
-      "line": 1038,
-      "text": "${members.size} 条 · 等待合并",
       "action": "PENDING_MIGRATION"
     },
     {
@@ -9240,41 +7861,6 @@
       "action": "PENDING_MIGRATION"
     },
     {
-      "id": "I18N-1374",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ConversationBrowser.kt",
-      "line": 351,
-      "text": "此 Gateway 暂不支持会话管理，请更新 Gateway。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1375",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ConversationBrowser.kt",
-      "line": 352,
-      "text": "连接 Gateway 后可管理会话。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1376",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ConversationBrowser.kt",
-      "line": 353,
-      "text": "正在保存会话设置…",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1377",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ConversationBrowser.kt",
-      "line": 354,
-      "text": "文件夹与排序保存在本机；长按会话可拖动排序",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1378",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ConversationBrowser.kt",
-      "line": 355,
-      "text": "长按会话并拖动可调整顺序",
-      "action": "PENDING_MIGRATION"
-    },
-    {
       "id": "I18N-1379",
       "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ConversationBrowser.kt",
       "line": 369,
@@ -9373,20 +7959,6 @@
       "action": "PENDING_MIGRATION"
     },
     {
-      "id": "I18N-1393",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ConversationBrowser.kt",
-      "line": 478,
-      "text": "未命名对话",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1394",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ConversationBrowser.kt",
-      "line": 478,
-      "text": "确定删除“${thread.title.ifBlank { \"未命名对话\" }}”？对话记录将从 Gateway 删除。",
-      "action": "PENDING_MIGRATION"
-    },
-    {
       "id": "I18N-1395",
       "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ConversationBrowser.kt",
       "line": 486,
@@ -9482,27 +8054,6 @@
       "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ConversationBrowser.kt",
       "line": 563,
       "text": "已归档",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1409",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ConversationBrowser.kt",
-      "line": 571,
-      "text": "未命名对话",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1410",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ConversationBrowser.kt",
-      "line": 609,
-      "text": "未命名对话",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1411",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/ConversationBrowser.kt",
-      "line": 609,
-      "text": "管理会话 ${thread.title.ifBlank { \"未命名对话\" }}",
       "action": "PENDING_MIGRATION"
     },
     {
@@ -10199,13 +8750,6 @@
       "action": "PENDING_MIGRATION"
     },
     {
-      "id": "I18N-1515",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/MessageTimeline.kt",
-      "line": 974,
-      "text": "等待 Gateway 接收",
-      "action": "PENDING_MIGRATION"
-    },
-    {
       "id": "I18N-1516",
       "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/MessageTimeline.kt",
       "line": 975,
@@ -10280,13 +8824,6 @@
       "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/TimelineScaffold.kt",
       "line": 169,
       "text": "回到最新",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1527",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/WorkbenchScreen.kt",
-      "line": 252,
-      "text": "实时通道已断开，暂时收不到新回复。请检查网络或 Gateway 服务。",
       "action": "PENDING_MIGRATION"
     },
     {
@@ -10392,13 +8929,6 @@
       "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/WorkbenchScreen.kt",
       "line": 1090,
       "text": "新建对话",
-      "action": "PENDING_MIGRATION"
-    },
-    {
-      "id": "I18N-1544",
-      "file": "apps/android/conversation-ui/src/main/kotlin/com/openandroidintelligence/conversation/workbench/WorkbenchScreen.kt",
-      "line": 1108,
-      "text": "输入 / 可查看此 Gateway 提供的命令。",
       "action": "PENDING_MIGRATION"
     },
     {
