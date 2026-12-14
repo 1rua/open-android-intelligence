@@ -289,12 +289,21 @@ class MaterialTokenGuardTest {
                 Modifier.scale(scale = if (pressed) 0.96f else 1f)
                 Modifier.graphicsLayer(factor, factor)
                 Modifier.transformLayer(1f, factor)
+                Modifier.graphicsLayer(block = { scaleX = if (pressed) 0.95f else 1f })
+                Modifier.graphicsLayer({ scaleY = factor })
+                Modifier.transformLayer(block = ({ this.scaleY = factor }))
+                val shrink: GraphicsLayerScope.() -> Unit = { scaleX = factor }
+                Modifier.graphicsLayer(block = shrink)
+                Modifier.graphicsLayer(block = { scaleX = zoom; alpha = if (pressed) 0.8f else 1f })
+                Modifier.graphicsLayer(({ scaleY = zoom; rotationX = if (pressed) 1f else 0f }))
+                val rotate: GraphicsLayerScope.() -> Unit = { rotationX = if (pressed) 1f else 0f }
+                Modifier.graphicsLayer(rotate)
                 Modifier.scale(scale = zoom)
                 Modifier.graphicsLayer(zoom, zoom, if (pressed) 0.75f else 1f)
                 Modifier.graphicsLayer { scaleX = 1.25f; scaleY = 1.25f }
             }
         """
-        assertEquals(listOf(5, 6, 7, 8).map { "PRESS_SCALE" to it }, findingsIn(source).map { it.rule to it.line })
+        assertEquals(listOf(5, 6, 7, 8, 9, 10, 11, 13).map { "PRESS_SCALE" to it }, findingsIn(source).map { it.rule to it.line })
     }
 
     @Test fun detectsExplicitGraphicsLayerReceiverWithoutFlaggingIndependentZoom() {
@@ -343,10 +352,18 @@ class MaterialTokenGuardTest {
                 Row(Modifier.padding(8.dp)) { Text(label) }
                 Row(Modifier.then(m)) { Text(label) }
                 Box(Modifier.fillMaxSize().clickable(onClick = onDismiss)) { DialogContent() }
+                Row(Modifier.clickable { }, content = { Text(label) })
+                Column(content = ({ Icon(vector, description) }), modifier = m)
+                Row(m, Arrangement.Start, Alignment.CenterVertically, { Text(label) })
+                val body: @Composable () -> Unit = { Text(label) }
+                Surface(modifier = m, content = body)
+                Surface(onClick = onTab, content = { Text(label) })
+                Row(Modifier.padding(8.dp), content = { Text(label) })
+                Box(Modifier.clickable { }, content = { DialogContent() })
             }
             """,
         )
-        assertEquals(listOf(2, 4, 6, 8, 10).map { "HAND_DRAWN_CONTROL" to it }, findings.map { it.rule to it.line })
+        assertEquals(listOf(2, 4, 6, 8, 10, 12, 13, 14, 16).map { "HAND_DRAWN_CONTROL" to it }, findings.map { it.rule to it.line })
     }
 
     @Test fun flagsNullClickIndicationButAcceptsNullClickLabel() {
@@ -441,13 +458,8 @@ class MaterialTokenGuardTest {
 
     @Test fun designTokenRadiusAndDimensionsWithinSanityBounds() {
         val radii = listOf(
-            AppRadius.ExtraSmall,
-            AppRadius.Small,
-            AppRadius.Compact,
-            AppRadius.Medium,
-            AppRadius.Large,
-            AppRadius.Bubble,
-            AppRadius.ExtraLarge,
+            AppRadius.ExtraSmall, AppRadius.Small, AppRadius.Compact, AppRadius.Medium,
+            AppRadius.Large, AppRadius.Bubble, AppRadius.ExtraLarge,
         )
         assertTrue("AppRadius 令牌必须处于合理圆角区间 0.dp..48.dp", radii.all { it in 0.dp..48.dp })
         assertTrue(
@@ -456,14 +468,8 @@ class MaterialTokenGuardTest {
         )
 
         val spacings = listOf(
-            Dimensions.SpaceTiny,
-            Dimensions.SpaceSmall,
-            Dimensions.SpaceCompact,
-            Dimensions.SpaceMedium,
-            Dimensions.ScreenHorizontal,
-            Dimensions.ScreenVertical,
-            Dimensions.SpaceLarge,
-            Dimensions.SpaceXLarge,
+            Dimensions.SpaceTiny, Dimensions.SpaceSmall, Dimensions.SpaceCompact, Dimensions.SpaceMedium,
+            Dimensions.ScreenHorizontal, Dimensions.ScreenVertical, Dimensions.SpaceLarge, Dimensions.SpaceXLarge,
         )
         assertTrue("间距令牌必须处于合理正区间 1.dp..64.dp", spacings.all { it in 1.dp..64.dp })
         assertTrue(
@@ -472,12 +478,8 @@ class MaterialTokenGuardTest {
         )
 
         val icons = listOf(
-            Dimensions.SmallIcon,
-            Dimensions.Icon,
-            Dimensions.LeadingIconContainer,
-            Dimensions.DockedBall,
-            Dimensions.BrandMark,
-            Dimensions.Progress,
+            Dimensions.SmallIcon, Dimensions.Icon, Dimensions.LeadingIconContainer,
+            Dimensions.DockedBall, Dimensions.BrandMark, Dimensions.Progress,
         )
         assertTrue("图标与浮球尺寸必须在合理区间 12.dp..72.dp", icons.all { it in 12.dp..72.dp })
         assertTrue(

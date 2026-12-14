@@ -17,7 +17,7 @@ import androidx.compose.material.icons.outlined.Assistant
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Phone
-import androidx.compose.material.icons.outlined.QrCodeScanner
+import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.SimCard
 import androidx.compose.material.icons.outlined.Sms
 import androidx.compose.material3.ButtonDefaults
@@ -248,7 +248,7 @@ private fun PermissionActionRow(detail: PermissionDetail, accent: Color) {
 
 private fun PermissionEntry.icon(): ImageVector = when (id) {
     "microphone" -> Icons.Outlined.Mic
-    "camera" -> Icons.Outlined.QrCodeScanner
+    "camera" -> Icons.Outlined.PhotoCamera
     "screen_capture" -> Icons.AutoMirrored.Outlined.ScreenShare
     "sms", "sms-send" -> Icons.Outlined.Sms
     "sms-subscription" -> Icons.Outlined.SimCard

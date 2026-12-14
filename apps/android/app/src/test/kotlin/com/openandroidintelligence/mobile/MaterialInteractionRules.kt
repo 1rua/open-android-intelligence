@@ -50,9 +50,8 @@ private fun MaterialSourceFile.buildsControlFromLayout(
     if (nameOf(role) in CONTROL_ROLES) return true
     val modifiers = calls.map(::callName)
     if (modifiers.any { it in SHAPE_MODIFIERS } && modifiers.any { it in CONTAINER_STYLE }) return true
-    return layout.lambdaArguments.any { lambda ->
-        lambda.elements<KtCallExpression>().any { callName(it) in CONTROL_CONTENT }
-    }
+    val content = lambdaArgument(layout, "content") ?: return false
+    return content.elements<KtCallExpression>().any { callName(it) in CONTROL_CONTENT }
 }
 
 internal fun findMissingIndications(source: MaterialSourceFile): List<MaterialViolation> =
@@ -136,6 +135,17 @@ private fun MaterialSourceFile.isDismissScrim(click: KtCallExpression): Boolean 
 internal fun KtCallExpression.modifierChain(): List<KtCallExpression> =
     generateSequence(qualifier()) { (it as? KtQualifiedExpression)?.receiverExpression }
         .mapNotNull { (it as? KtQualifiedExpression)?.selectorExpression as? KtCallExpression }.toList()
+
+/** Kotlin 允许把末尾的代码块放在括号内、括号外或命名参数里，也可以先保存在局部变量中。 */
+internal fun MaterialSourceFile.lambdaArgument(call: KtCallExpression, name: String): KtLambdaExpression? {
+    val argument = call.namedArgument(name) ?: call.positionalArgument(call.valueArguments.lastIndex)
+    val visited = mutableSetOf<KtExpression>()
+    var value = KtPsiUtil.deparenthesize(argument)
+    while (value is KtNameReferenceExpression && visited.add(value)) {
+        value = KtPsiUtil.deparenthesize(initializerOf(value))
+    }
+    return value as? KtLambdaExpression
+}
 
 internal fun KtCallExpression.positionalArgument(index: Int): KtExpression? =
     valueArguments.getOrNull(index)?.takeIf { it.argumentName() == null }?.getArgumentExpression()

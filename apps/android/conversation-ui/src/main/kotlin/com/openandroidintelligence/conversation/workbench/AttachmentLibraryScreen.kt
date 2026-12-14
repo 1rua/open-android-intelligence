@@ -11,10 +11,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
 import com.openandroidintelligence.conversation.components.SettingsListItem
 import com.openandroidintelligence.conversation.components.SettingsTone
-import com.openandroidintelligence.conversation.components.SignalStitch
 import com.openandroidintelligence.conversation.model.AttachmentDraft
 import com.openandroidintelligence.conversation.theme.AppRadius
 import com.openandroidintelligence.conversation.theme.AppTextStyles
@@ -23,7 +21,7 @@ import com.openandroidintelligence.conversation.theme.Dimensions
 /**
  * 附件库：当前真实附件草稿 + 历史媒体。
  *
- * 视觉与设置页/抽屉同源：品牌缝线 + 字标级标题、`surfaceContainer` 卡片、
+ * 视觉与设置页/抽屉同源：字标级标题、`surfaceContainer` 卡片、
  * 分组标题 `labelMedium` + `onSurfaceVariant`。远端历史内容没有读取端口时
  * 明确呈现边界，不伪造条目。
  */
@@ -61,8 +59,6 @@ fun AttachmentLibraryScreen(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                SignalStitch(modifier = Modifier.height(LibraryStitchHeight).width(LibraryStitchWidth))
-                Spacer(Modifier.width(Dimensions.SpaceCompact))
                 Column(modifier = Modifier.weight(1f)) {
                     Text("附件", style = MaterialTheme.typography.titleLarge)
                     Text(
@@ -209,7 +205,3 @@ private fun LibrarySectionHeader(
         }
     }
 }
-
-/** 标题旁的品牌缝线尺寸：只做签名，不做整屏品牌墙。 */
-private val LibraryStitchWidth = 8.dp
-private val LibraryStitchHeight = 28.dp

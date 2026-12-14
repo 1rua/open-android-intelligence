@@ -211,7 +211,7 @@ private fun AssistantBall(expanded: Boolean) {
             .then(if (expanded) Modifier.clearAndSetSemantics {} else Modifier),
     ) {
         if (ballAlpha <= 0.01f) return@Canvas
-        val strokeWidth = Dimensions.StrokeStitch.toPx()
+        val strokeWidth = Dimensions.StrokeMedium.toPx()
         val diameter = (minOf(size.width, size.height) - Dimensions.SpaceSmall.toPx())
             .coerceAtLeast(strokeWidth * 4f)
         val topLeft = Offset(

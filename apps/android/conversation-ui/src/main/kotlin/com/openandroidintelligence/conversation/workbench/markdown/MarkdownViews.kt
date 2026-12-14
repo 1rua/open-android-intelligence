@@ -117,7 +117,7 @@ fun MarkdownHeadingView(
         else -> type.labelMedium
     }
     val color = if (level <= 2) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary
-    Column(modifier = modifier.padding(top = Dimensions.SpaceTiny, bottom = Dimensions.StrokeStitch)) {
+    Column(modifier = modifier.padding(top = Dimensions.SpaceTiny, bottom = Dimensions.StrokeMedium)) {
         MarkdownInlineText(
             text = block.text,
             colors = colors,

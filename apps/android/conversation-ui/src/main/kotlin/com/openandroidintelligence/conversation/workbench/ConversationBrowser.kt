@@ -190,14 +190,14 @@ fun ConversationBrowser(
         unarchiveSupported, renameSupported, organizationStoredLocally, managing, online,
         busyThreadIds, actions, onOpenThread, onCreateThread, onRefresh,
     )
-    var query by rememberSaveable { mutableStateOf("") }
-    var filter by rememberSaveable { mutableStateOf(selectedFolderId?.let { FOLDER_PREFIX + it } ?: ALL_THREADS) }
+    val browser = LocalConversationSearch.current ?: rememberDrawerSearchState()
+    var query by browser.query
+    val filter = browser.filter.value ?: selectedFolderId?.let { FOLDER_PREFIX + it } ?: ALL_THREADS
     val dialogs = remember { ConversationBrowserDialogState() }
-    val listState = rememberLazyListState()
-    val drag = remember(listState) { ConversationDragState(listState) }
+    val drag = remember(browser.scroll) { ConversationDragState(browser.scroll) }
     val folderId = filter.takeIf { it.startsWith(FOLDER_PREFIX) }?.removePrefix(FOLDER_PREFIX)
     val selectedFolder = organization.folders.firstOrNull { it.folderId == folderId }
-    SyncConversationFilterEffects(selectedFolderId, folderId, selectedFolder, organization.folders, filter, actions.selectFolder) { filter = it }
+    SyncConversationFilterEffects(selectedFolderId, folderId, selectedFolder, organization.folders, filter, actions.selectFolder) { browser.filter.value = it }
     LaunchedEffect(config.canManage, query, filter) { if (!config.canManage || drag.draggedId != null) drag.cancel() }
     ConversationAutoScrollEffect(drag)
     val defaultTitle = stringResource(UiR.string.conv_title_new_default)
@@ -208,7 +208,7 @@ fun ConversationBrowser(
     ConversationBrowserList(
         threads, ordered, filtered, query, filter, selectedFolder, config, dialogs, drag,
         onQueryChange = { query = it },
-        onSelectFilter = { nextFilter, nextFolder -> filter = nextFilter; actions.selectFolder(nextFolder) },
+        onSelectFilter = { nextFilter, nextFolder -> browser.filter.value = nextFilter; actions.selectFolder(nextFolder) },
         modifier = modifier,
     )
     ConversationThreadDialogs(organization, actions, dialogs)

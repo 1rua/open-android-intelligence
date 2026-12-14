@@ -98,7 +98,7 @@ internal fun AssistantLiveSelectionSurface(
     )
     val description = stringResource(UiR.string.assistant_selection_surface_desc)
     val density = LocalDensity.current
-    val stroke = with(density) { Dimensions.StrokeStitch.toPx() }
+    val stroke = with(density) { Dimensions.StrokeMedium.toPx() }
     val alpha by animateFloatAsState(
         targetValue = if (trail.visible) 1f else 0f,
         animationSpec = MotionSpecs.fade(reduced),

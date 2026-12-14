@@ -1,6 +1,19 @@
 package com.openandroidintelligence.mobile.settings
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.LargeTopAppBar
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.unit.Dp
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
@@ -100,18 +113,58 @@ internal fun SettingsOverview(
     onCategory: (String) -> Unit,
     route: String? = null,
 ) {
+    if (route == null && presentation == SettingsPresentation.SCREEN) {
+        FullSettingsOverview(onClose, onCategory)
+        return
+    }
     SettingsPageScaffold(
-        stringResource(UiR.string.settings_title),
-        presentation,
-        onClose,
-        closeSemantics = route != null || presentation == SettingsPresentation.SIDEBAR,
+        stringResource(UiR.string.settings_title), presentation, onClose, closeSemantics = true,
     ) { padding ->
-        SettingsPageColumn(padding) {
-            CategoryGroup(SettingsCategory.APPEARANCE, SettingsCategory.CONNECTION, route, onCategory)
-            CategoryGroup(SettingsCategory.NOTIFICATIONS, SettingsCategory.CAPABILITIES, route, onCategory)
-            CategoryGroup(SettingsCategory.SECURITY, SettingsCategory.ADVANCED, route, onCategory)
+        SettingsPageColumn(padding) { CategoryGroups(route, onCategory, Dimensions.MinimumTouchTarget) }
+    }
+}
+
+/** 手机总览用可折叠的大标题。空间充足时增加行内留白，横屏和大字仍能滚动到最后一项。 */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun FullSettingsOverview(onBack: () -> Unit, onCategory: (String) -> Unit) {
+    val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val background = MaterialTheme.colorScheme.surfaceContainerLow
+    Scaffold(
+        modifier = Modifier.fillMaxSize().nestedScroll(scroll.nestedScrollConnection),
+        containerColor = background,
+        topBar = {
+            LargeTopAppBar(
+                title = { Text(stringResource(UiR.string.settings_title)) },
+                navigationIcon = {
+                    IconButton(onClick = onBack, shapes = IconButtonDefaults.shapes()) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(UiR.string.common_action_back))
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = background, scrolledContainerColor = background),
+                scrollBehavior = scroll,
+            )
+        },
+    ) { padding ->
+        BoxWithConstraints(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.TopCenter) {
+            val space = Dimensions.SpaceLarge
+            val gaps = ListItemDefaults.SegmentedGap * 3
+            val height = ((maxHeight - space * 3 - Dimensions.SpaceMedium - gaps) / SettingsCategory.entries.size)
+                .coerceIn(Dimensions.MinimumTouchTarget, 112.dp)
+            Column(
+                modifier = Modifier.widthIn(max = Dimensions.ReadingWidth).fillMaxWidth().verticalScroll(rememberScrollState())
+                    .padding(horizontal = Dimensions.ScreenHorizontal).padding(top = Dimensions.SpaceSmall, bottom = space),
+                verticalArrangement = Arrangement.spacedBy(space),
+            ) { CategoryGroups(null, onCategory, height) }
         }
     }
+}
+
+@Composable
+private fun CategoryGroups(route: String?, onCategory: (String) -> Unit, height: Dp) {
+    CategoryGroup(SettingsCategory.APPEARANCE, SettingsCategory.CONNECTION, route, onCategory, height)
+    CategoryGroup(SettingsCategory.NOTIFICATIONS, SettingsCategory.CAPABILITIES, route, onCategory, height)
+    CategoryGroup(SettingsCategory.SECURITY, SettingsCategory.ADVANCED, route, onCategory, height)
 }
 
 /** 相邻入口共享组内间距，跳转详情时仍由同一个导航栈保存选中项。 */
@@ -121,14 +174,15 @@ private fun CategoryGroup(
     second: SettingsCategory,
     route: String?,
     onCategory: (String) -> Unit,
+    height: Dp,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
         listOf(first, second).forEachIndexed { index, category ->
             val active = route == category.route || (route != null && settingsOwner(route) == category.route)
             val shape = ListItemDefaults.segmentedShapes(index, 2)
-            val target = Modifier.fillMaxWidth().heightIn(min = Dimensions.MinimumTouchTarget).semantics { role = Role.Button }
+            val target = Modifier.fillMaxWidth().heightIn(min = height).semantics { role = Role.Button }
             val title = @Composable { Text(category.label, style = MaterialTheme.typography.titleMedium) }
-            val description = @Composable { Text(category.summary, style = MaterialTheme.typography.bodySmall) }
+            val description = @Composable { Text(category.summary, style = if (route == null) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall) }
             val symbol = @Composable { CategorySymbol(category, active) }
             if (route == null) {
                 SegmentedListItem(

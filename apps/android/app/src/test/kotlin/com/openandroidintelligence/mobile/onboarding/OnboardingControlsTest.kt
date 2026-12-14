@@ -136,7 +136,7 @@ class OnboardingControlsTest {
     }
 
     @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
-    @Test fun largeFontKeepsTheBrandHeadingAndStartActionDistinct() {
+    @Test fun largeFontKeepsTheIntroductionAndStartActionDistinct() {
         val context = ApplicationProvider.getApplicationContext<Application>()
         var starts = 0
         compose.setContent {
@@ -146,11 +146,13 @@ class OnboardingControlsTest {
                 }
             }
         }
-        val name = compose.onNodeWithText(context.getString(UiR.string.common_app_name)).assertIsDisplayed()
+        compose.onNodeWithText(context.getString(UiR.string.common_app_name)).assertDoesNotExist()
+        compose.onNodeWithText("Keystore", substring = true).assertDoesNotExist()
         val title = compose.onNodeWithText(context.getString(UiR.string.conn_onboarding_welcome_hero_title))
             .assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading))
         val start = compose.onNodeWithTag("onboarding-welcome-start").assertHeightIsAtLeast(48.dp)
-        assertFalse(name.fetchSemanticsNode().boundsInRoot.overlaps(title.fetchSemanticsNode().boundsInRoot))
+        title.performScrollTo().assertIsDisplayed()
+        assertFalse(title.fetchSemanticsNode().boundsInRoot.overlaps(start.fetchSemanticsNode().boundsInRoot))
         compose.onNodeWithText(context.getString(UiR.string.conn_onboarding_welcome_pill_permissions))
             .performScrollTo().assertIsDisplayed()
         start.assertIsDisplayed().performClick()
@@ -180,7 +182,9 @@ class OnboardingControlsTest {
         val login = compose.onNodeWithTag("onboarding-deploy-done")
         login.performClick()
         login.performClick()
-        compose.mainClock.advanceTimeBy(240)
+        compose.mainClock.advanceTimeBy(64)
+        compose.onNodeWithText("Open Android Intelligence").assertDoesNotExist()
+        compose.mainClock.advanceTimeBy(176)
         compose.mainClock.autoAdvance = true
         compose.runOnIdle { assertEquals(1, completions) }
     }

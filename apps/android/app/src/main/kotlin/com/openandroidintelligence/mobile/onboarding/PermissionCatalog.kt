@@ -99,8 +99,14 @@ private fun devicePermissions(enabledPluginPrimitives: Set<String>): List<Permis
             "notifications" -> "notification_access"
             else -> return@mapNotNull null
         }
+        val purpose = when (id) {
+            "sms" -> UiR.string.perm_catalog_sms_desc
+            "sms-send" -> UiR.string.onboarding_send_sms_purpose
+            "call_log" -> UiR.string.perm_catalog_call_log_desc
+            else -> request.purposeRes
+        }
         PermissionEntry(
-            id, request.labelRes, request.purposeRes, PermissionGroup.DEVICE_CAPABILITY,
+            id, request.labelRes, purpose, PermissionGroup.DEVICE_CAPABILITY,
             isSpecialSystemAccess = request.manifestPermission == null,
             availability = PermissionAvailability.AVAILABLE,
             manifestPermissions = listOfNotNull(request.manifestPermission),

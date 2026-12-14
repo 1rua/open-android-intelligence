@@ -11,6 +11,10 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.collectAsState
@@ -51,6 +55,17 @@ import kotlinx.coroutines.launch
 /** 仅模块内测试使用的组合观测缝，生产环境默认为 null，不产生额外分配或快照订阅。 */
 internal val LocalWorkbenchCompositionObserver = staticCompositionLocalOf<((String) -> Unit)?> { null }
 
+/** 只在外部导航被控制器接受后收起工作台浮层，同一会话的重复通知也要生效。 */
+@Composable
+fun WorkbenchNavigationHost(content: @Composable (onOpened: () -> Unit) -> Unit) {
+    var revision by remember { mutableLongStateOf(0L) }
+    CompositionLocalProvider(LocalWorkbenchNavigationRevision provides revision) {
+        content { revision++ }
+    }
+}
+
+internal val LocalWorkbenchNavigationRevision = compositionLocalOf { 0L }
+
 internal fun Modifier.dockBottomPadding(
     extra: Dp = 0.dp,
     bottomPx: () -> Int,
@@ -81,9 +96,6 @@ internal class TimelineReadingPosition {
     var hasBrowsedHistory = false
     var opened = false
 }
-
-/** 嵌入系统窗口时沿用同一个工作台，额外提供宿主的标题回退和关闭操作。 */
-data class WorkbenchWindowActions(val fallbackTitle: String, val onClose: () -> Unit)
 
 /**
  * 对话工作台界面：负责顶栏、时间线滚动编排、底部输入坞与响应式侧栏容器。
@@ -125,7 +137,7 @@ fun WorkbenchScreen(
     quickControlState: SessionQuickControlUiState? = null,
     quickControlCallbacks: SessionQuickControlCallbacks = SessionQuickControlCallbacks(),
     organizationStoredLocally: Boolean = false,
-    windowActions: WorkbenchWindowActions? = null,
+    bubbleTitle: String? = null,
     olderHistoryNotice: @Composable (String, () -> Unit) -> Unit = { text, dismiss ->
         WorkbenchHistoryNotice(text, dismiss)
     },
@@ -133,7 +145,8 @@ fun WorkbenchScreen(
     LocalWorkbenchCompositionObserver.current?.invoke("workbench")
     val state by controller.state.collectAsState()
     val handles = rememberWorkbenchTimelineHandles(controller, state, settingsOpen)
-    val drawer = rememberDrawerState(DrawerValue.Closed)
+    val navigation = LocalWorkbenchNavigationRevision.current
+    val drawer = key(controller, navigation) { rememberDrawerState(DrawerValue.Closed) }
     val snackbar = remember { SnackbarHostState() }
     val bottomDockHeightPx = remember { mutableIntStateOf(0) }
     val reduceMotion = LocalMotionPolicy.current.isReduced
@@ -141,7 +154,7 @@ fun WorkbenchScreen(
 
     val hostParams = WorkbenchHostParams(
         controller = controller, state = state, handles = handles, drawer = drawer, snackbar = snackbar,
-        windowActions = windowActions, bottomDockHeightPx = bottomDockHeightPx, reduceMotion = reduceMotion, gatewayLabel = gatewayLabel,
+        bubbleTitle = bubbleTitle, bottomDockHeightPx = bottomDockHeightPx, reduceMotion = reduceMotion, gatewayLabel = gatewayLabel,
         displayStreamHealth = workbenchDisplayStreamHealth(connectionHealth, state.streamHealth),
         accountName = accountName, agentName = agentName, accountAvatar = accountAvatar, onChangeAvatar = onChangeAvatar,
         settingsOpen = settingsOpen, onSettingsOpenChange = onSettingsOpenChange, settingsPanel = settingsPanel,
@@ -195,7 +208,7 @@ internal data class WorkbenchHostParams(
     val header: @Composable () -> Unit,
     val olderHistoryNotice: @Composable (String, () -> Unit) -> Unit,
     val emptyTimelineMessage: String,
-    val windowActions: WorkbenchWindowActions?,
+    val bubbleTitle: String?,
 )
 
 @OptIn(ExperimentalSharedTransitionApi::class)
@@ -206,10 +219,13 @@ private fun WorkbenchResponsiveHost(
     modifier: Modifier,
 ) {
     val scope = rememberCoroutineScope()
-    var settingsFromConversations by rememberSaveable { mutableStateOf(false) }
-    var showAttachmentLibrary by remember { mutableStateOf(false) }
-    var showRenameDialog by remember { mutableStateOf(false) }
-    var renameDraft by remember { mutableStateOf("") }
+    val navigation = LocalWorkbenchNavigationRevision.current
+    val owner = params.controller
+    val threadId = params.state.activeThreadId
+    var settingsFromConversations by rememberSaveable(owner, navigation) { mutableStateOf(false) }
+    var showAttachmentLibrary by remember(owner, threadId, navigation) { mutableStateOf(false) }
+    var showRenameDialog by remember(owner, threadId, navigation) { mutableStateOf(false) }
+    var renameDraft by remember(owner, threadId, navigation) { mutableStateOf("") }
 
     EnsureSharedTransitionHost {
         val currentBody by rememberUpdatedState<@Composable (Dp) -> Unit> { availableWidth ->

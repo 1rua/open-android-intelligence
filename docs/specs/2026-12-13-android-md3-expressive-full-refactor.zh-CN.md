@@ -39,7 +39,7 @@ related_adr:
 | 决策项 | 已确认结论 |
 | --- | --- |
 | **目标 MD3 标准代际** | **全面升级至 Google 官方最新 MD3 Expressive**（升级 Compose BOM 至最新稳定版，包含稳定版 `androidx.compose.material3` `1.5.0` 及官方 Expressive API）。 |
-| **品牌辨识度与规范边界** | 保留既有产品视觉辨识度（如对话助手左侧信号缝线等品牌语义签名），但底层全部组件、交互、状态层、令牌、字阶、圆角与动效 **100% 回归官方 MD3 标准**。 |
+| **品牌辨识度与规范边界** | 以 OAI 图标和主题预设保留产品辨识度，但底层全部组件、交互、状态层、令牌、字阶、圆角与动效 **100% 回归官方 MD3 标准**。 |
 | **全局动效方案（`MotionScheme`）** | **遵循官方最新标准**：启用 `MaterialExpressiveTheme` 默认官方 `MotionScheme.expressive()`；同时严格遵守官方布局稳定性约束（触发布局重测的容器尺寸展开/折叠不产生破坏性抖动，Effects 永不过冲，尊重系统与 App 减少动态）。 |
 | **列表与分组设置样式** | **遵循官方最新标准**：采用 M3 Expressive **Segmented List（分组圆角列表）** 与官方 `ListItem` / `ListItemShapes`，彻底移除 `SettingsItemMorph` 的 100ms 延时与整行缩水，修复 `Switch` 原生交互源联动。 |
 | **默认主题与色彩体系** | **恢复对齐 [ADR-0049](../adr/0049-default-to-android-12-dynamic-color-with-brand-fallback.md)**：Android 12+ 新安装默认开启系统动态取色（Monet）；关闭动态取色后默认回退品牌炽橙 `EMBER`，保留现有 6 套预设色板并改用 Google 官方 **HCT（`material-color-utilities`）** 生成全量角色（含 `*Fixed`），同时为扩展状态色 `success` / `warning` 接入 **Color Harmonization**。 |
@@ -113,7 +113,7 @@ related_adr:
 
 ### Phase 3：工作台、时间线、抽屉与输入坞迁移（`:conversation-ui` + `:app` 工作台宿主）
 - 将 `M3MorphingButton` / `M3MorphingIconButton` / `UnifiedComposerPrimaryAction` / `ComposerCircleIconAction` / `ComposerSelectorPill` / `SessionQuickControlPills` 全部迁移至官方 M3 Expressive `Button` / `IconButton` / `ToggleButton` / `ButtonGroup` / `AssistChip` / `FilterChip`（启用官方 `ButtonShapes` 按压形变）。
-- 将 `M3ExpressiveCard` / `M3ExpandableExpressiveCard` 迁移至官方 `Card` / `OutlinedCard` / `ElevatedCard` + 无过冲折叠动画，保留对话助手左侧信号缝线等品牌视觉签名。
+- 将 `M3ExpressiveCard` / `M3ExpandableExpressiveCard` 迁移至官方 `Card` / `OutlinedCard` / `ElevatedCard` + 无过冲折叠动画，助手气泡取消左侧竖线和端点装饰。
 - 修复 `CommandMenu` 双重按压态与混合海拔、修复全部 5 处 `<48dp` 触控热区、清理时间线/Markdown/Diff 中的裸 `Row.clickable` 自绘按钮与硬编码 `tween`/`keyframes`/`sp`。
 - 工作台大屏自适应切换为官方 `material3-adaptive` 标准骨架。
 

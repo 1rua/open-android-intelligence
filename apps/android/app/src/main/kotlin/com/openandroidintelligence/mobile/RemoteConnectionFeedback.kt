@@ -40,7 +40,7 @@ internal fun RemoteLoginPhase(busy: Boolean, error: String?, onRetry: (() -> Uni
         when {
             running -> Row(verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall)) {
-                CircularProgressIndicator(Modifier.size(Dimensions.SmallIcon), strokeWidth = Dimensions.StrokeStitch)
+                CircularProgressIndicator(Modifier.size(Dimensions.SmallIcon), strokeWidth = Dimensions.StrokeMedium)
                 Text(stringResource(UiR.string.conn_status_connecting), style = MaterialTheme.typography.bodySmall)
             }
             failure != null -> Surface(color = MaterialTheme.colorScheme.errorContainer,

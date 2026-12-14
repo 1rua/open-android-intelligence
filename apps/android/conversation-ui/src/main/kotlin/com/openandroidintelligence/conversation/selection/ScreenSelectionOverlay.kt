@@ -164,7 +164,7 @@ private fun EditableSelection(
     // 遮罩必须压暗整帧，用 M3 的 scrim 语义角色而不是硬编码黑色。
     val dimColor = MaterialTheme.colorScheme.scrim
     val labelCornerPx = with(density) { AppRadius.ExtraSmall.toPx() }
-    val strokePx = with(density) { Dimensions.StrokeStitch.toPx() }
+    val strokePx = with(density) { Dimensions.StrokeMedium.toPx() }
 
     Box(modifier = Modifier.fillMaxSize()) {
         // 图像层：只在截图/尺寸变化时重建缓存，不在每帧重新准备绘制参数。

@@ -43,7 +43,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -86,6 +85,7 @@ internal fun WorkbenchResponsiveShell(
     val sidebarInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
         .only(WindowInsetsSides.Vertical + WindowInsetsSides.Start)
     val savedSidebarState = rememberSaveableStateHolder()
+    val savedDrawer = rememberDrawerContent(drawerContent)
     val latestMainContent by rememberUpdatedState(mainContent)
     val movableMain = remember { movableContentOf { latestMainContent() } }
     val latestSettingsPanel by rememberUpdatedState(settingsPanel)
@@ -108,8 +108,7 @@ internal fun WorkbenchResponsiveShell(
             sidebarPanel = sidebarPanel,
             sidebarInsets = sidebarInsets,
             reduceMotion = reduceMotion,
-            savedSidebarState = savedSidebarState,
-            drawerContent = drawerContent,
+            drawerContent = savedDrawer,
             movableMain = movableMain,
             movableSettings = movableSettings,
             onCloseSettings = { onSettingsOpenChange(false) },
@@ -121,7 +120,7 @@ internal fun WorkbenchResponsiveShell(
             sidebarInsets = sidebarInsets,
             reduceMotion = reduceMotion,
             phoneOverlayController = phoneOverlayController,
-            drawerContent = drawerContent,
+            drawerContent = savedDrawer,
             movableMain = movableMain,
             movableSettings = movableSettings,
             dismissPhoneSettings = dismissPhoneSettings,
@@ -134,7 +133,6 @@ private fun WorkbenchTabletLayout(
     sidebarPanel: SidebarPanel,
     sidebarInsets: WindowInsets,
     reduceMotion: Boolean,
-    savedSidebarState: SaveableStateHolder,
     drawerContent: @Composable () -> Unit,
     movableMain: @Composable () -> Unit,
     movableSettings: @Composable (() -> Unit) -> Unit,
@@ -164,7 +162,7 @@ private fun WorkbenchTabletLayout(
                             .navPageTransitionDecoration(roleProvider = { sidebarTransitionRoles[panel] }, reduced = reduceMotion),
                     ) {
                         when (panel) {
-                            SidebarPanel.CONVERSATIONS -> savedSidebarState.SaveableStateProvider(panel) { drawerContent() }
+                            SidebarPanel.CONVERSATIONS -> drawerContent()
                             SidebarPanel.SETTINGS -> CompositionLocalProvider(LocalSettingsDetailHost provides update) {
                                 movableSettings(onCloseSettings)
                             }
@@ -252,8 +250,6 @@ private fun WorkbenchPhoneLayout(
     movableSettings: @Composable (() -> Unit) -> Unit,
     dismissPhoneSettings: () -> Unit,
 ) {
-    val latestPhoneDrawerContent by rememberUpdatedState(drawerContent)
-    val movablePhoneDrawer = remember { movableContentOf { latestPhoneDrawerContent() } }
     FullscreenPredictiveSlideOverlay(
         controller = phoneOverlayController,
         reduced = reduceMotion,
@@ -270,10 +266,10 @@ private fun WorkbenchPhoneLayout(
                         BackHandler(enabled = !settingsOpen && drawer.targetValue == DrawerValue.Open) {
                             scope.launch { drawer.snapTo(DrawerValue.Closed) }
                         }
-                        ModalDrawerSheet(modifier = modifier, windowInsets = sidebarInsets) { movablePhoneDrawer() }
+                        ModalDrawerSheet(modifier = modifier, windowInsets = sidebarInsets) { drawerContent() }
                     } else {
                         ModalDrawerSheet(drawerState = drawer, modifier = modifier, windowInsets = sidebarInsets) {
-                            movablePhoneDrawer()
+                            drawerContent()
                         }
                     }
                 },
@@ -320,13 +316,18 @@ internal fun WorkbenchModalOverlays(
             )
         }
     }
-    if (showRenameDialog) {
+    val activeController by rememberUpdatedState(controller)
+    val targetId = state.activeThreadId
+    if (showRenameDialog && targetId != null) {
         WorkbenchRenameThreadDialog(
             renameDraft = renameDraft,
             onRenameDraftChange = onRenameDraftChange,
             onConfirm = {
                 val trimmed = renameDraft.trim()
-                if (trimmed.isNotEmpty()) controller.renameActiveThread(trimmed)
+                // 导航与确认可能发生在同一帧，提交前再核实弹窗打开时的控制器和会话。
+                if (activeController === controller && controller.state.value.activeThreadId == targetId && trimmed.isNotEmpty()) {
+                    controller.renameThread(targetId, trimmed)
+                }
                 onDismissRenameDialog()
             },
             onDismiss = onDismissRenameDialog,

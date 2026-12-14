@@ -87,7 +87,7 @@ internal fun RemoteWorkbenchNotices(
                     if (reconnecting) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(Dimensions.SmallIcon),
-                            strokeWidth = Dimensions.StrokeStitch,
+                            strokeWidth = Dimensions.StrokeMedium,
                             color = stateColors.onWarningContainer,
                         )
                     } else {

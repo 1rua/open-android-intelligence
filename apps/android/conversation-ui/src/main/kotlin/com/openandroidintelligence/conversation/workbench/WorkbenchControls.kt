@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -17,7 +16,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AttachFile
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
@@ -50,7 +48,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.text
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
-import com.openandroidintelligence.conversation.components.SignalStitch
 import com.openandroidintelligence.conversation.components.connectionLabel
 import com.openandroidintelligence.conversation.model.RemoteTransportRoute
 import com.openandroidintelligence.conversation.model.StreamHealth
@@ -79,7 +76,6 @@ internal fun WorkbenchTopBar(
     onOpenAttachments: () -> Unit,
     onOpenSettings: () -> Unit,
     onOverflowExpandedChange: (Boolean) -> Unit,
-    onCloseWindow: (() -> Unit)? = null,
 ) {
     TopAppBar(
         windowInsets = TopAppBarDefaults.windowInsets,
@@ -113,11 +109,6 @@ internal fun WorkbenchTopBar(
                 onOpenAttachments = onOpenAttachments, onOpenSettings = onOpenSettings,
                 onOverflowExpandedChange = onOverflowExpandedChange,
             )
-            if (onCloseWindow != null) {
-                IconButton(onClick = onCloseWindow, shapes = IconButtonDefaults.shapes(), modifier = Modifier.testTag("chat-close-window")) {
-                    Icon(Icons.Default.Close, contentDescription = stringResource(UiR.string.common_action_close))
-                }
-            }
         },
     )
 }
@@ -236,7 +227,6 @@ internal fun ConversationWelcome(
             Modifier.widthIn(max = Dimensions.FormWidth).padding(Dimensions.SpaceXLarge),
             verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceMedium),
         ) {
-            SignalStitch(modifier = Modifier.height(Dimensions.BrandMark))
             Text(stringResource(UiR.string.conv_workbench_empty_headline), style = MaterialTheme.typography.headlineMedium)
             Text(
                 stringResource(UiR.string.conv_workbench_empty_subtitle),

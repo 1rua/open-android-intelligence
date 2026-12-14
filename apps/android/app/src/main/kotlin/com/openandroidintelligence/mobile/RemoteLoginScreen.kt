@@ -35,7 +35,6 @@ import androidx.compose.ui.text.input.VisualTransformation
 import com.openandroidintelligence.design.components.AppLoadingIndicator
 import com.openandroidintelligence.design.components.PrimaryAction
 import com.openandroidintelligence.conversation.components.SettingsSectionCard
-import com.openandroidintelligence.conversation.components.SignalStitch
 import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.motion.ProvideSharedVisibilityScope
 import com.openandroidintelligence.conversation.motion.SharedTransitionKeys
@@ -139,8 +138,6 @@ internal fun RemoteLoginScreen(
                     style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Spacer(Modifier.height(Dimensions.SpaceXLarge))
-            SignalStitch(modifier = Modifier.height(Dimensions.BrandMark))
-            Spacer(Modifier.height(Dimensions.SpaceCompact))
             Text(stringResource(UiR.string.remote_login_brand), style = AppTextStyles.BrandWordmark,
                 color = MaterialTheme.colorScheme.onSurface)
             Spacer(Modifier.height(Dimensions.SpaceTiny))

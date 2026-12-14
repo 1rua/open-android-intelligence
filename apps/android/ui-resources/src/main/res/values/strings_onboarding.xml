@@ -23,7 +23,6 @@
     <string name="conn_onboarding_welcome_hero_title">在手机上继续对话</string>
     <string name="conn_onboarding_welcome_hero_desc_1">通过 DSH Remote 连接电脑，</string>
     <string name="conn_onboarding_welcome_hero_desc_2">选择工作区，随时查看任务进度或接着聊。</string>
-    <string name="conn_onboarding_welcome_pill_keystore">登录凭据由 Android Keystore 保护</string>
     <string name="conn_onboarding_welcome_pill_permissions">可逐项选择设备权限，也可稍后设置</string>
     <string name="conn_onboarding_welcome_subtitle">登录 DSH Remote 后，选择你的电脑与工作区。</string>
     <string name="conn_onboarding_welcome_core_address_label">连接 DSH Remote</string>
@@ -32,10 +31,11 @@
     <string name="onboarding_access_step">权限</string>
     <string name="onboarding_guide_step">连接指引</string>
     <string name="onboarding_camera_title">相机</string>
-    <string name="onboarding_camera_purpose">扫码配对电脑。也可以改用账号登录。</string>
+    <string name="onboarding_camera_purpose">拍照上传图片</string>
+    <string name="onboarding_send_sms_purpose">使用你确认的 SIM 卡发送短信。</string>
     <string name="onboarding_notifications_more">更多通知选项</string>
     <string name="onboarding_permissions_title">选择要开启的功能</string>
-    <string name="onboarding_permissions_intro">可以全部跳过，登录和文字对话不受影响。需要时再到设置中开启。</string>
+    <string name="onboarding_permissions_intro">按需开启设备权限，也可以跳过，稍后在设置中选择。</string>
     <string name="onboarding_permissions_apps">通知与对话</string>
     <string name="onboarding_permissions_tools">跨应用协助</string>
     <string name="onboarding_permissions_device">设备能力</string>

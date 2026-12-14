@@ -26,6 +26,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.material3.Text
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.runtime.Composable
@@ -57,6 +58,7 @@ import com.openandroidintelligence.mobile.onboarding.screens.RemoteConnectionCho
 import com.openandroidintelligence.mobile.onboarding.screens.RemoteGuideScreen
 import com.openandroidintelligence.mobile.onboarding.screens.PermissionsScreen
 import com.openandroidintelligence.mobile.onboarding.screens.WelcomeScreen
+import com.openandroidintelligence.mobile.onboarding.screens.OnboardingMark
 import com.openandroidintelligence.mobile.plugins.DeviceCapabilityPermissionRequests
 import com.openandroidintelligence.ui.design.LocalMotionPolicy
 import com.openandroidintelligence.ui.design.isReduced
@@ -154,9 +156,7 @@ fun OnboardingFlow(
                 phase = revealPhase,
                 modifier = Modifier.fillMaxSize(),
             ) {
-                // 转场期间呈现登录页的品牌标识：它是登录界面的第一个元素，
-                // 被 ButtonRevealTransition 裁剪在扩展面内部，因此会真正「从按钮里长出来」。
-                // 完整登录表单由宿主在 onFinished 之后接管，此处不做第二份登录实现。
+                // 转场仅呈现应用标志，完成后交由宿主加载真实登录页。
                 RevealLandingMark()
             }
         }
@@ -393,13 +393,7 @@ private fun launchPermissionSettings(context: Context, intent: Intent) {
     }
 }
 
-/**
- * 转场期间显示的品牌标识。
- *
- * 只画「信号缝线 + 字标 + 一句说明」这三样登录页本来就有的东西，
- * 不复制登录表单——表单属于既有 Remote 连接页，引导流程不重复实现。
- * 它由 [ButtonRevealTransition] 裁剪在扩展面内，所以视觉上是随展开一起长出来的。
- */
+/** 展开过程中只显示应用标志和连接目标。 */
 @Composable
 private fun RevealLandingMark() {
     Column(
@@ -407,20 +401,12 @@ private fun RevealLandingMark() {
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        com.openandroidintelligence.conversation.components.SignalStitch(
-            modifier = Modifier.height(Dimensions.BrandMark),
-        )
-        Spacer(modifier = Modifier.height(Dimensions.SpaceCompact))
-        Text(
-            text = "Open Android Intelligence",
-            style = com.openandroidintelligence.conversation.theme.AppTextStyles.BrandWordmark,
-            color = MaterialTheme.colorScheme.onSurface,
-        )
-        Spacer(modifier = Modifier.height(Dimensions.SpaceTiny))
+        OnboardingMark(Modifier.size(Dimensions.BrandMark * 2))
+        Spacer(Modifier.height(Dimensions.SpaceMedium))
         Text(
             text = stringResource(UiR.string.conn_onboarding_welcome_connect_title),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurface,
         )
     }
 }

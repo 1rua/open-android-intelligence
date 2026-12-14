@@ -23,13 +23,15 @@ internal fun findPressScales(source: MaterialSourceFile): List<MaterialViolation
     }
 
 private fun MaterialSourceFile.scaleValues(call: KtCallExpression): List<KtExpression> {
-    val assignments = call.lambdaArguments.flatMap { it.elements<KtBinaryExpression>() }.filter {
+    // 代码块里的按压状态还可能只控制透明度或旋转，只跟踪缩放轴右侧的值。
+    val block = lambdaArgument(call, "block")
+    if (block != null) return block.elements<KtBinaryExpression>().filter {
         it.operationToken == KtTokens.EQ && isLayerScale(it.left)
     }.mapNotNull { it.right }
     val named = SCALE_AXES.mapNotNull(call::namedArgument)
     // scale 和 graphicsLayer 的前两个位置参数都可以表达两个轴的缩放。
     val factors = listOfNotNull(call.namedArgument("scale"), call.positionalArgument(0), call.positionalArgument(1))
-    return assignments + named + factors.filterNot { it is KtLambdaExpression }
+    return named + factors
 }
 
 private fun MaterialSourceFile.isLayerScale(target: KtExpression?): Boolean = when (target) {

@@ -226,6 +226,10 @@ fun ComposerCircleIconAction(
         modifier = modifier.size(Dimensions.MinimumTouchTarget),
         enabled = enabled,
         shapes = IconButtonDefaults.shapes(),
+        colors = IconButtonDefaults.filledTonalIconButtonColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        ),
     ) {
         Icon(icon, contentDescription)
     }
@@ -256,7 +260,14 @@ internal fun ComposerActionButton(
         enabled = enabled,
         modifier = modifier.then(bounds).semantics { contentDescription = description },
         shapes = IconButtonDefaults.shapes(),
-        colors = if (send) IconButtonDefaults.filledIconButtonColors() else IconButtonDefaults.filledTonalIconButtonColors(),
+        colors = if (send) {
+            IconButtonDefaults.filledIconButtonColors()
+        } else {
+            IconButtonDefaults.filledTonalIconButtonColors(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        },
         content = content,
     )
 }

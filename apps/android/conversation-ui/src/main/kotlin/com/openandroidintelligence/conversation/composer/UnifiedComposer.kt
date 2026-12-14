@@ -5,6 +5,7 @@ import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -75,21 +76,25 @@ fun UnifiedComposer(
     var selectorMenuOpen by remember(state.editorKey) { mutableStateOf(false) }
     val expanded = shouldExpandComposer(state, editorBinding.effectiveText, focused, selectorMenuOpen)
     val labels = rememberComposerLabels(state, appearance)
-    val containerShape = appearance.containerShape ?: MaterialTheme.shapes.medium
-    val containerColor = appearance.containerColor ?: MaterialTheme.colorScheme.surfaceContainerHigh
+    val containerShape = appearance.containerShape ?: MaterialTheme.shapes.largeIncreased
+    val containerColor = appearance.containerColor ?: MaterialTheme.colorScheme.surfaceContainer
+    // 整个输入卡片共用一圈焦点边框，数字助理仍由宿主提供独立的轮廓。
+    val cardAppearance = if (appearance.showFocusBorder && focused) {
+        appearance.copy(borderStroke = BorderStroke(Dimensions.StrokeHairline, MaterialTheme.colorScheme.primary))
+    } else appearance
 
     Column(modifier = modifier.fillMaxWidth().then(composerInsetModifier(appearance))) {
         topSlot?.invoke()
         if (cardTopSlot != null) {
             val sharedBounds = composerSharedBoundsModifier(appearance, containerShape)
             UnifiedComposerEmbeddedCardHost(
-                state, callbacks, appearance, editorBinding, labels, expanded,
+                state, callbacks, cardAppearance, editorBinding, labels, expanded,
                 { focused = it }, actionState, cardTopSlot, extraLeadingActions,
                 { selectorMenuOpen = it }, containerShape, containerColor, reduced, sharedBounds,
             )
         } else {
             UnifiedComposerStandardHost(
-                state, callbacks, appearance, editorBinding, labels, expanded,
+                state, callbacks, cardAppearance, editorBinding, labels, expanded,
                 { focused = it }, actionState, extraLeadingActions, { selectorMenuOpen = it },
                 containerShape, containerColor, reduced,
             )

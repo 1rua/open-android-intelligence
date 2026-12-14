@@ -10,7 +10,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import com.openandroidintelligence.conversation.components.stitchGuide
 import com.openandroidintelligence.conversation.model.ApprovalChoice
 import com.openandroidintelligence.conversation.model.GenerationState
 import com.openandroidintelligence.conversation.model.TurnFileChangeSummary
@@ -233,7 +232,6 @@ internal fun MessageRowLayout(
 private fun MessageBubble(
     isUser: Boolean,
     messageKey: String,
-    failed: Boolean = false,
     modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit,
 ) {
@@ -248,10 +246,8 @@ private fun MessageBubble(
             bottomEnd = if (isUser) AppRadius.ExtraSmall else AppRadius.Bubble,
         ),
     ) {
-        // 缝线画在气泡已有的内边距里，不影响文字宽度或内容高度。
-        val guide = if (isUser) Modifier else Modifier.stitchGuide(failed = failed)
         Column(
-            modifier = guide.padding(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceCompact),
+            modifier = Modifier.padding(horizontal = Dimensions.SpaceMedium, vertical = Dimensions.SpaceCompact),
             verticalArrangement = Arrangement.spacedBy(Dimensions.SpaceSmall),
             content = content,
         )
@@ -290,7 +286,7 @@ private fun AssistantMessageRow(
                 entry = entry,
                 presentations = presentations,
                 bubbleWrapper = { bubbleContent ->
-                    MessageBubble(false, entry.key, failed, Modifier.fillMaxWidth(), bubbleContent)
+                    MessageBubble(false, entry.key, Modifier.fillMaxWidth(), bubbleContent)
                 },
             )
         }
@@ -412,7 +408,6 @@ private fun ExecutionTurnRow(
             onDownloadAttachment = onDownloadAttachment,
             onRequestOriginalAttachment = onRequestOriginalAttachment,
             onOpenAttachmentPreview = onOpenAttachmentPreview,
-            failed = failed,
         )
         TimelineTurnFileChangesSlot(run.turnFileChanges, onOpenFileDiff)
         if (showMetadata) MessageMetadata(entry = run.finalEntry, failed = failed)
@@ -423,7 +418,6 @@ private fun ExecutionTurnRow(
 @Composable
 private fun ExecutionTurnBodySlot(
     run: AssistantExecutionRun,
-    failed: Boolean,
     presentations: StreamingPresentationRegistry?,
     onDownloadAttachment: ((String) -> Unit)?,
     onRequestOriginalAttachment: ((String) -> Unit)?,
@@ -433,7 +427,7 @@ private fun ExecutionTurnBodySlot(
         run = run,
         presentations = presentations,
         finalAnswerSlot = { _, _ ->
-            MessageBubble(false, run.finalEntry.key, failed, Modifier.fillMaxWidth()) {
+            MessageBubble(false, run.finalEntry.key, Modifier.fillMaxWidth()) {
                 StreamingReplyBody(entry = run.finalEntry, registry = presentations, finalOnly = true) { shownBlocks, presenting ->
                     MarkdownDocumentView(blocks = shownBlocks, isStreaming = presenting)
                 }

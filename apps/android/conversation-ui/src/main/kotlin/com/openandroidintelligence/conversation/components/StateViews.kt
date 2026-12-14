@@ -337,7 +337,7 @@ private fun StatusColumn(
         } else {
             CircularProgressIndicator(
                 modifier = Modifier.size(Dimensions.Progress),
-                strokeWidth = Dimensions.StrokeStitch,
+                strokeWidth = Dimensions.StrokeMedium,
             )
         }
         Text(title, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)

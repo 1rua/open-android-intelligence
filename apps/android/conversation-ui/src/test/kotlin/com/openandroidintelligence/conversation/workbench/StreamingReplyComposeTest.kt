@@ -177,7 +177,7 @@ class StreamingReplyComposeTest {
     private fun cursorPixelCount(): Int {
         val bounds = compose.onNodeWithTag("message-bubble:reply", useUnmergedTree = true)
             .fetchSemanticsNode().boundsInRoot
-        return compose.countCursorPixels(contentView, bounds, assistantBubble = bounds)
+        return compose.countCursorPixels(contentView, bounds)
     }
 
     private fun reply(text: String) = TimelineEntry("reply", "assistant", text, false, 1, false, null,

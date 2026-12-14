@@ -143,7 +143,7 @@ class StreamingReviewPresentationComposeTest {
         if (matches.isEmpty()) return 0
         assertEquals("同一回复气泡必须具有唯一布局节点", 1, matches.size)
         val bounds = matches.single().boundsInRoot
-        return compose.countCursorPixels(contentView, bounds, assistantBubble = bounds)
+        return compose.countCursorPixels(contentView, bounds)
     }
 
     private fun reply(text: String, key: String = "reply") = TimelineEntry(key, "assistant", text, false, 1, false, null,

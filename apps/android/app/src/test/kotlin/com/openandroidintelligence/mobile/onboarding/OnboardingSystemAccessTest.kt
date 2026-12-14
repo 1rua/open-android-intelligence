@@ -323,7 +323,7 @@ class OnboardingSystemAccessTest {
         }
     }
 
-    @Test fun scannerRequestsOnlyTheCamera() {
+    @Test fun photoUploadsRequestOnlyTheCamera() {
         shadowOf(activity.packageManager).setSystemFeature(PackageManager.FEATURE_CAMERA_ANY, true)
         assertSingleRequest("camera", Manifest.permission.CAMERA)
     }

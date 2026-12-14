@@ -51,7 +51,7 @@ object Dimensions {
     val TopBarContentHeight = 64.dp
     /** 悬浮球直径。 */
     val DockedBall = 48.dp
-    /** 品牌标识高度（信号缝线/登录徽章）。 */
+    /** 品牌标识高度（引导页应用图标）。 */
     val BrandMark = 48.dp
     /** 标准图标尺寸。 */
     val Icon = 24.dp
@@ -63,10 +63,8 @@ object Dimensions {
     val Progress = 24.dp
     /** 细分隔线粗细。 */
     val StrokeHairline = 1.dp
-    /** 信号缝线粗细。 */
-    val StrokeStitch = 2.dp
-    /** 助手正文左侧引导线的宽度占位（含线与留白）。 */
-    val StitchGutter = 12.dp
+    /** 进度指示与选区描边。 */
+    val StrokeMedium = 2.dp
     /** 表单最大宽度。 */
     val FormWidth = 480.dp
     /** 阅读区最大宽度：正文每行不超过约 680dp，多余空间留给边距。 */

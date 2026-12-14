@@ -44,7 +44,7 @@ internal fun WorkbenchBottomDock(
             )
         }
         // 气泡高度有限，订阅故障期间先显示可重试的错误，恢复后再显示审批提示。
-        val deferApprovalHint = config.windowActions != null && subscriptionFailure != null
+        val deferApprovalHint = config.bubbleTitle != null && subscriptionFailure != null
         if (state.isOnline && !state.approvalCardsSupported && !approvalHintDismissed && !deferApprovalHint) {
             ApprovalUnsupportedHint(onDismiss = onDismissApprovalHint)
         }

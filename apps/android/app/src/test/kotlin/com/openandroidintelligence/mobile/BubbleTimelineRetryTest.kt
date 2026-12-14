@@ -89,12 +89,13 @@ class BubbleTimelineRetryTest {
         }
     }
 
-    @Test fun newConversationStaysInTheSameWorkbenchAndCanCloseDirectly() {
+    @Test fun newConversationUsesSystemBackInsteadOfASecondWindowCloseButton() {
         val host = Host()
         withOpenBubble(host) {
             compose.onNodeWithTag("chat-new-conversation").performClick()
             compose.onNodeWithText("新建的会话").assertIsDisplayed()
-            compose.onNodeWithTag("chat-close-window").performClick()
+            compose.onNodeWithTag("chat-close-window").assertDoesNotExist()
+            compose.runOnIdle { activity.onBackPressedDispatcher.onBackPressed() }
             compose.runOnIdle {
                 assertEquals(listOf("thread-a", "new-thread"), host.timelineReads)
                 assertEquals(1, host.closes)

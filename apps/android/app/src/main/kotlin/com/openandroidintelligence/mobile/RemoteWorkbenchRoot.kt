@@ -40,6 +40,7 @@ import com.openandroidintelligence.conversation.motion.AppTransitions
 import com.openandroidintelligence.conversation.motion.MotionSpecs
 import com.openandroidintelligence.conversation.motion.ProvideSharedVisibilityScope
 import com.openandroidintelligence.conversation.state.WorkbenchController
+import com.openandroidintelligence.conversation.workbench.WorkbenchNavigationHost
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.gateway.remote.authproduction.RemoteActiveAccount
@@ -73,22 +74,24 @@ internal fun RemoteWorkbenchRoot(
     val picks = rememberConversationAttachmentPickers(controller) { runtime.controller.value === it }
     val voiceInput = rememberRemoteVoiceInput(app, runtime, activity, controller, snackbar, notice)
 
-    RemoteRootSideEffects(
-        runtime, activity, dark, agentConn.account, controller,
-        sharedAttachments, picks, pendingReply, pendingHandoff, snackbar,
-        onCloseSettings = { settings = false },
-    )
-    OpenAndroidIntelligenceTheme(
-        darkTheme = dark,
-        dynamicColor = appearance.dynamicColor,
-        palette = appearance.palette,
-        reduceMotion = appearance.reduceMotion,
-        streamingHapticFeedback = appearance.streamingHapticFeedback,
-    ) {
-        RemoteRootScaffold(
-            app, runtime, loginEntry, activity, appearance, dark, controller,
-            agentConn, settings, onSettingsChange = { settings = it }, picks, voiceInput, snackbar, notice,
+    WorkbenchNavigationHost { onOpened ->
+        RemoteRootSideEffects(
+            runtime, activity, dark, agentConn.account, controller,
+            sharedAttachments, picks, pendingReply, pendingHandoff, snackbar,
+            onCloseSettings = { settings = false }, onConversationOpened = onOpened,
         )
+        OpenAndroidIntelligenceTheme(
+            darkTheme = dark,
+            dynamicColor = appearance.dynamicColor,
+            palette = appearance.palette,
+            reduceMotion = appearance.reduceMotion,
+            streamingHapticFeedback = appearance.streamingHapticFeedback,
+        ) {
+            RemoteRootScaffold(
+                app, runtime, loginEntry, activity, appearance, dark, controller,
+                agentConn, settings, onSettingsChange = { settings = it }, picks, voiceInput, snackbar, notice,
+            )
+        }
     }
 }
 
@@ -112,6 +115,7 @@ private fun RemoteRootSideEffects(
     pendingHandoff: MutableState<AssistantHandoffKey?>,
     snackbar: SnackbarHostState,
     onCloseSettings: () -> Unit,
+    onConversationOpened: () -> Unit,
 ) {
     val uiScope = rememberCoroutineScope()
     val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -137,6 +141,7 @@ private fun RemoteRootSideEffects(
         },
         onOpened = {
             onCloseSettings()
+            onConversationOpened()
             activity.intent.data = null
         },
         onHandoffRejected = { reason -> uiScope.launch { snackbar.showSnackbar(reason) } },

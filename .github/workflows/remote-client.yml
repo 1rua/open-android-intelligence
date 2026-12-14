@@ -511,6 +511,8 @@ jobs:
               composerAnnouncesSendAndAttachmentActionsInDynamicColor \
               bubbleWindowUsesTheWorkbenchAndClosesWithoutAnExtraList \
               remoteLoginExposesProviderAndPairingActions \
+              pairingRequiresExplicitConfirmationOrCancellation \
+              commandsAndQuickTaskControlsRemainAccessible \
               toolCallAnnouncesExpandedStateAndKeepsItsOutputReadable \
               permissionGuideCanBeSkippedWithoutGrantingAnyPermission \
               sensitiveConfirmationHasAnAccessibleDenial \

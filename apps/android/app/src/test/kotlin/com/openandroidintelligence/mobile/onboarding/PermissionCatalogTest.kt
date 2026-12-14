@@ -52,15 +52,33 @@ class PermissionCatalogTest {
         assertTrue(entries.any { it.group == PermissionGroup.DEVICE_CAPABILITY })
     }
 
-    @Test fun cameraIsOnlyForOptionalQrPairing() {
+    @Test fun cameraExplainsPhotoUploadsAndStaysOptional() {
         val camera = buildVisiblePermissions(34, emptySet()).single { it.id == "camera" }
         assertEquals(listOf(Manifest.permission.CAMERA), camera.manifestPermissions)
         assertEquals(PermissionGroup.OPTIONAL, camera.group)
         assertFalse(camera.requiredForLogin)
-        assertTrue(context.getString(camera.purposeRes).contains("扫码"))
+        assertEquals("拍照上传图片", context.getString(camera.purposeRes))
     }
 
-    @Test fun deviceWithoutACameraDoesNotOfferAScannerPermission() {
+    @Test fun notificationsExplainTheAlertsTheyProvide() {
+        val entry = buildVisiblePermissions(34, emptySet()).single { it.id == "notifications" }
+        assertEquals("接收助手回复、生成完成与审批提醒。", context.getString(entry.purposeRes))
+    }
+
+    @Test fun onboardingExplainsTheActionForEachAccessWithoutRepeatedDenialMessages() {
+        val entries = buildVisiblePermissions(34, setOf("kernel.sms.send"))
+        val purposes = entries.associate { it.id to context.getString(it.purposeRes) }
+        assertTrue(purposes.getValue("sms-send").contains("SIM"))
+        assertTrue(purposes.getValue("sms-subscription").contains("核验"))
+        assertTrue(purposes.getValue("screen_capture").contains("单独确认"))
+        for (message in purposes.values) {
+            assertFalse(message, message.contains("不授权时"))
+            assertFalse(message, message.contains("不设置时"))
+            assertFalse(message, message.contains("不受影响"))
+        }
+    }
+
+    @Test fun deviceWithoutACameraDoesNotOfferAPhotoPermission() {
         val camera = buildVisiblePermissions(34, emptySet()).single { it.id == "camera" }
         shadowOf(context.packageManager).setSystemFeature(PackageManager.FEATURE_CAMERA_ANY, false)
         assertEquals(PermissionStatus.UNSUPPORTED, resolvePermissionStatus(context, camera))

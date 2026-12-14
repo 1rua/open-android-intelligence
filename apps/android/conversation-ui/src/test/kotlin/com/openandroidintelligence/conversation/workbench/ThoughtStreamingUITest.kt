@@ -460,7 +460,7 @@ class ThoughtStreamingUITest {
 
         compose.waitUntil(5_000) {
             compose.mainClock.advanceTimeByFrame()
-            cursorPixelCount(contentView, "timeline-thought-host", "turn_r5") > 3
+            cursorPixelCount(contentView, "timeline-thought-host") > 3
         }
 
         // 思考完成、正文开始流式到达，验证互不阻塞
@@ -498,7 +498,7 @@ class ThoughtStreamingUITest {
         compose.waitForIdle()
 
         assertEquals(replyText, visibleCharText('回'))
-        assertEquals(0, cursorPixelCount(contentView, "timeline-thought-host", "turn_r5"))
+        assertEquals(0, cursorPixelCount(contentView, "timeline-thought-host"))
     }
 
     @Test
@@ -583,12 +583,8 @@ class ThoughtStreamingUITest {
             .maxByOrNull { it.length }
             .orEmpty()
 
-    private fun cursorPixelCount(contentView: View, tag: String, replyKey: String? = null): Int {
+    private fun cursorPixelCount(contentView: View, tag: String): Int {
         val bounds = compose.onNodeWithTag(tag, useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
-        val bubble = replyKey?.let {
-            compose.onAllNodesWithTag("message-bubble:$it", useUnmergedTree = true)
-                .fetchSemanticsNodes().singleOrNull()?.boundsInRoot
-        }
-        return compose.countCursorPixels(contentView, bounds, bubble)
+        return compose.countCursorPixels(contentView, bounds)
     }
 }

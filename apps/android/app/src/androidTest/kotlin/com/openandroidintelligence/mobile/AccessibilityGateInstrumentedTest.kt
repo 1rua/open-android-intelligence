@@ -7,6 +7,7 @@ import androidx.annotation.RequiresApi
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Icon
@@ -62,6 +63,15 @@ import com.openandroidintelligence.conversation.components.SettingsSwitchItem
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.mobile.onboarding.screens.WelcomeScreen
 import com.openandroidintelligence.conversation.model.GenerationState
+import com.openandroidintelligence.conversation.ports.AgentCommand
+import com.openandroidintelligence.conversation.remote.SessionQuickControlSnapshot
+import com.openandroidintelligence.conversation.remote.SessionTaskItem
+import com.openandroidintelligence.conversation.remote.SessionTaskStatus
+import com.openandroidintelligence.conversation.workbench.CommandAutocompletePopup
+import com.openandroidintelligence.conversation.workbench.SessionQuickControlBar
+import com.openandroidintelligence.conversation.workbench.SessionQuickControlCallbacks
+import com.openandroidintelligence.conversation.workbench.SessionQuickControlTags
+import com.openandroidintelligence.conversation.workbench.SessionQuickControlUiState
 import com.openandroidintelligence.conversation.workbench.ComposerBar
 import com.openandroidintelligence.conversation.workbench.MarkdownToolCallView
 import com.openandroidintelligence.conversation.workbench.TimelineBlock
@@ -221,27 +231,38 @@ class AccessibilityGateInstrumentedTest {
 
     @Test fun bubbleWindowUsesTheWorkbenchAndClosesWithoutAnExtraList() {
         val title = "周末计划"
+        val activity = compose.activity
         var closes = 0
         compose.enableAccessibilityChecks()
         BubbleAccessibilitySession().use { session ->
             compose.setContent {
-                OpenAndroidIntelligenceTheme(darkTheme = true, dynamicColor = false, reduceMotion = true) {
-                    BubbleChat(
-                        controller = session.controller, status = null, pickers = session.pickers,
-                        modifier = Modifier.fillMaxSize(), title = title, onClose = { closes++ },
-                        onLogout = {}, settings = { _, _, _ -> },
-                    )
+                val density = androidx.compose.ui.platform.LocalDensity.current.density
+                androidx.compose.runtime.CompositionLocalProvider(
+                    androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(density, 1.5f),
+                ) {
+                    OpenAndroidIntelligenceTheme(darkTheme = true, dynamicColor = false, reduceMotion = true) {
+                        BubbleChat(
+                            controller = session.controller, status = null, pickers = session.pickers,
+                            modifier = Modifier.size(360.dp, 540.dp),
+                            title = title, onClose = { closes++ }, onLogout = {}, settings = { _, _, _ -> },
+                        )
+                    }
                 }
             }
             compose.onNodeWithTag("chat-workbench-root").assertIsDisplayed()
             compose.onNodeWithText(title).assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading))
             compose.onNodeWithText(resourceText(UiR.string.conv_bubble_action_session_list)).assertDoesNotExist()
-            compose.onNodeWithTag("chat-open-drawer").assertAccessibleControl(Role.Button)
             compose.onNodeWithTag("chat-new-conversation").assertAccessibleControl(Role.Button)
             compose.onNodeWithTag("chat-composer-attach").assertAccessibleControl(Role.Button)
-            compose.onNodeWithTag("chat-close-window").assertAccessibleControl(Role.Button)
-                .assert(hasContentDescription(resourceText(UiR.string.common_action_close)))
+            compose.onNodeWithTag("chat-open-drawer").assertAccessibleControl(Role.Button)
                 .tryPerformAccessibilityChecks().performClick()
+            compose.onNodeWithTag("workbench-drawer").assertIsDisplayed()
+            compose.runOnIdle { activity.onBackPressedDispatcher.onBackPressed() }
+            compose.onNodeWithTag("chat-timeline").assertIsDisplayed().tryPerformAccessibilityChecks()
+            compose.runOnIdle {
+                assertEquals(0, closes)
+                activity.onBackPressedDispatcher.onBackPressed()
+            }
             compose.runOnIdle { assertEquals(1, closes) }
         }
     }
@@ -270,6 +291,50 @@ class AccessibilityGateInstrumentedTest {
         }
         compose.onNodeWithTag("remote-login-open-settings").performScrollTo().assertAccessibleControl(Role.Button).performClick()
         compose.runOnIdle { assertEquals(listOf("scan", "github", "zhihu", "google", "settings"), actions) }
+    }
+
+    @Test fun pairingRequiresExplicitConfirmationOrCancellation() {
+        var cancelled = 0
+        compose.enableAccessibilityChecks()
+        compose.setContent {
+            OpenAndroidIntelligenceTheme(darkTheme = false, dynamicColor = false, reduceMotion = true) {
+                RemotePairingAlertDialog(
+                    RemoteLoginEntryState(pairingState = "origin"), onCancel = { cancelled++ },
+                    onConfirmOrigin = { error("取消后不能确认") }, onConfirmHost = { error("未授权") }, onRetry = {},
+                )
+            }
+        }
+        compose.onNodeWithText(resourceText(UiR.string.remote_pairing_confirm_origin))
+            .assertAccessibleControl(Role.Button).tryPerformAccessibilityChecks()
+        compose.onNodeWithText(resourceText(android.R.string.cancel)).assertAccessibleControl(Role.Button).performClick()
+        compose.runOnIdle { assertEquals(1, cancelled) }
+    }
+
+    @Test fun commandsAndQuickTaskControlsRemainAccessible() {
+        val task = SessionTaskItem("one", "整理日程", SessionTaskStatus.IN_PROGRESS)
+        val commands = listOf(AgentCommand("/plan", "计划"))
+        val snapshot = SessionQuickControlUiState(SessionQuickControlSnapshot(tasks = listOf(task)))
+        val selected = mutableStateOf("")
+        compose.enableAccessibilityChecks()
+        compose.setContent {
+            OpenAndroidIntelligenceTheme(darkTheme = true, dynamicColor = false, reduceMotion = true) {
+                Surface(Modifier.fillMaxSize()) {
+                    Box(contentAlignment = Alignment.Center) {
+                        if (selected.value.isEmpty()) {
+                            CommandAutocompletePopup(commands, "/p", onSelect = { selected.value = it })
+                        } else {
+                            SessionQuickControlBar(snapshot, SessionQuickControlCallbacks())
+                        }
+                    }
+                }
+            }
+        }
+        compose.onNodeWithText("/plan").assertAccessibleControl(Role.Button).performClick()
+        compose.runOnIdle { assertEquals("/plan", selected.value) }
+        compose.onNodeWithTag(SessionQuickControlTags.TASKS_PILL).assertAccessibleControl(Role.Button).performClick()
+        compose.onNodeWithTag(SessionQuickControlTags.TASKS_CARD_HEADER)
+            .assertAccessibleControl(Role.Button).tryPerformAccessibilityChecks()
+        compose.onNodeWithTag(SessionQuickControlTags.taskItem("one")).assertIsDisplayed()
     }
 
     @Test fun toolCallAnnouncesExpandedStateAndKeepsItsOutputReadable() {

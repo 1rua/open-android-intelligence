@@ -21,6 +21,7 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import com.openandroidintelligence.mobile.SettingsPresentation
 import org.junit.Assert.assertTrue
 import androidx.compose.ui.test.performClick
@@ -86,6 +87,8 @@ class SettingsActionTest {
         val rows = categories.map { compose.onNodeWithText(it.label) }
         val bounds = rows.map { it.fetchSemanticsNode().touchBoundsInRoot }
         val gaps = bounds.zipWithNext { current, next -> next.top - current.bottom }
+        val screen = compose.onRoot().fetchSemanticsNode().boundsInRoot
+        assertTrue("底部分组应利用可用高度", bounds.last().bottom >= screen.bottom * 0.86f)
         assertTrue("组间留白应比组内更明显", gaps[1] > gaps[0] && gaps[3] > gaps[2])
         rows.forEach { it.assertHeightIsAtLeast(48.dp).performClick() }
         assertEquals(categories.map { it.route }, routes)

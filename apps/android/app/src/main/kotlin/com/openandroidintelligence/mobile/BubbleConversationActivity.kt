@@ -41,7 +41,6 @@ import com.openandroidintelligence.conversation.state.WorkbenchController
 import com.openandroidintelligence.conversation.theme.Dimensions
 import com.openandroidintelligence.conversation.theme.OpenAndroidIntelligenceTheme
 import com.openandroidintelligence.conversation.workbench.WorkbenchScreen
-import com.openandroidintelligence.conversation.workbench.WorkbenchWindowActions
 import com.openandroidintelligence.design.components.AppLoadingIndicator
 import com.openandroidintelligence.mobile.screen.rememberScreenCaptureAuthorization
 import com.openandroidintelligence.ui.resources.R as UiR
@@ -243,7 +242,7 @@ internal fun BubbleChat(
             onPickCamera = pickers.camera, onPickGallery = pickers.gallery, onPickDocument = pickers.document,
             onPasteImages = pickers.paste, onVoiceInput = null,
             accountName = accountName, agentName = agentName, onLogout = onLogout,
-            windowActions = WorkbenchWindowActions(title.ifBlank { stringResource(UiR.string.conv_bubble_title_agent_session) }, onClose),
+            bubbleTitle = title.ifBlank { stringResource(UiR.string.conv_bubble_title_agent_session) },
             header = {
                 if (status != null) Text(
                     status.label(), Modifier.padding(horizontal = Dimensions.SpaceCompact, vertical = Dimensions.SpaceTiny),

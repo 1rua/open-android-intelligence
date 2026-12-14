@@ -22,11 +22,11 @@ import org.robolectric.annotation.GraphicsMode
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w411dp-h891dp-420dpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-class AssistantStitchTest {
+class AssistantBubbleTest {
     @get:Rule val compose = createComposeRule()
 
     @Test
-    fun assistantBodyUsesThemeLineAndEndpointWithoutNarrowingTheBubble() {
+    fun assistantBodyHasNoDecorativeLineOrEndpoint() {
         val colors = lightColorScheme()
         lateinit var root: View
         compose.setContent {
@@ -44,7 +44,7 @@ class AssistantStitchTest {
             root.draw(canvas)
             List(bitmap.height) { y -> List(strip) { x -> bitmap.getPixel(x, y) } }
         }
-        assertTrue(pixels.count { colors.primary.toArgb() in it } > pixels.size / 3)
-        assertTrue(pixels.any { colors.tertiary.toArgb() in it })
+        assertTrue(pixels.none { colors.primary.toArgb() in it })
+        assertTrue(pixels.none { colors.tertiary.toArgb() in it })
     }
 }

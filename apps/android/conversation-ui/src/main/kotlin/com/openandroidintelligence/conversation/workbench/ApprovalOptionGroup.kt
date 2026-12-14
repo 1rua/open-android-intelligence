@@ -68,7 +68,7 @@ private fun ApprovalButton(
         if (submitting) {
             CircularProgressIndicator(
                 modifier = Modifier.size(Dimensions.SmallIcon),
-                strokeWidth = Dimensions.StrokeStitch,
+                strokeWidth = Dimensions.StrokeMedium,
             )
         } else {
             Text(text = label, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
